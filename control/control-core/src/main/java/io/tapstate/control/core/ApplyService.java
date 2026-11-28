@@ -1,6 +1,8 @@
 package io.tapstate.control.core;
 
+import io.tapstate.core.catalog.ConnectorForm;
 import io.tapstate.core.catalog.TapstateCatalog;
+import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.CapabilityRules;
@@ -14,13 +16,16 @@ import io.tapstate.core.dsl.Workspace;
 import io.tapstate.core.dsl.WriteKeyRules;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
+import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
+import io.tapstate.runtime.probe.ConnectionProbe;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ArtifactBatchWrite;
 import io.tapstate.spi.store.ArtifactWrite;
+import io.tapstate.spi.store.ConnectionConfig;
 import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.SchemaStore;
 import io.tapstate.spi.store.SourceField;
@@ -48,7 +53,8 @@ import java.util.function.Supplier;
  * include only the relevant dependency/referrer closure; offline {@link #plan} keeps the historical
  * contract that the submitted batch itself is the closure. A partial Source draft also reads the
  * stored Source and retains omitted top-level fields, including its connector config; an explicitly
- * supplied config replaces the whole config map. A draft carrying a precondition reads its stored
+ * supplied config replaces the config map and keeps a saved CDC preImage value when omitted.
+ * New Sources may get that default at write time from the connection probe. A draft carrying a precondition reads its stored
  * version to report a stale edit before the atomic write check; a pipeline reads back the srs
  * switches it has already recorded so that an unedited file re-applies as a no-op.
  * {@link #apply} runs a plan and then upserts each artifact into the store by its id, skipping the
@@ -90,6 +96,7 @@ public final class ApplyService {
 
     private final Supplier<TapstateCatalog> catalog;
     private final java.util.function.Function<String, ConnectorDetail> connectorDetail;
+    private final ConnectionProbe connectionProbe;
     private final ArtifactStore store;
     private final AuditGate auditGate;
     private final SchemaStore schemas;
@@ -109,6 +116,7 @@ public final class ApplyService {
     private final CanonicalWriter writer = new CanonicalWriter();
     private static final Set<String> SOURCE_PATCH_FIELDS = Set.of(
             "metadata", "config", "mode", "tables", "srs", "execution", "experimental");
+    private static final String PRE_IMAGE = "preImage";
 
     public ApplyService(
             Supplier<TapstateCatalog> catalog, ArtifactStore store, AuditGate auditGate, SchemaStore schemas,
@@ -163,8 +171,19 @@ public final class ApplyService {
             PlanAdvisories advisories, SchemaDerivation derivation, LivePipelines live,
             ResourceAttributionPolicy attribution, StateDatabasePolicy stateDatabasePolicy,
             DeploymentProfile deploymentProfile, java.util.function.Function<String, ConnectorDetail> connectorDetail) {
+        this(catalog, store, auditGate, schemas, advisories, derivation, live, attribution,
+                stateDatabasePolicy, deploymentProfile, connectorDetail, null);
+    }
+
+    public ApplyService(
+            Supplier<TapstateCatalog> catalog, ArtifactStore store, AuditGate auditGate, SchemaStore schemas,
+            PlanAdvisories advisories, SchemaDerivation derivation, LivePipelines live,
+            ResourceAttributionPolicy attribution, StateDatabasePolicy stateDatabasePolicy,
+            DeploymentProfile deploymentProfile, java.util.function.Function<String, ConnectorDetail> connectorDetail,
+            ConnectionProbe connectionProbe) {
         this.live = live;
         this.connectorDetail = Objects.requireNonNull(connectorDetail, "connectorDetail");
+        this.connectionProbe = connectionProbe;
         this.deploymentProfile = Objects.requireNonNull(deploymentProfile, "deploymentProfile");
         this.catalog = Objects.requireNonNull(catalog, "catalog");
         this.store = Objects.requireNonNull(store, "store");
@@ -259,12 +278,17 @@ public final class ApplyService {
     }
 
     private MergedSource mergeSource(SourceResource submitted, Set<String> fields) {
-        if (fields.containsAll(SOURCE_PATCH_FIELDS)) {
+        boolean complete = fields.containsAll(SOURCE_PATCH_FIELDS);
+        if (complete && !omitsCdcPreImage(submitted)) {
             return new MergedSource(submitted, null);
         }
         Resource found = store.get(submitted.id()).orElse(null);
         if (!(found instanceof SourceResource existing)) {
             return new MergedSource(submitted, null);
+        }
+        if (complete) {
+            SourceResource merged = inheritSourcePreImage(submitted, existing);
+            return new MergedSource(merged, merged == submitted ? null : storedHash(existing));
         }
         if (!existing.connector().equals(submitted.connector()) && !fields.contains("config")) {
             throw new TapstateException(ControlError.MALFORMED_REQUEST,
@@ -280,7 +304,7 @@ public final class ApplyService {
                 fields.contains("srs") ? submitted.srs() : existing.srs(),
                 fields.contains("execution") ? submitted.execution() : existing.execution(),
                 fields.contains("experimental") ? submitted.experimental() : existing.experimental());
-        return new MergedSource(merged, storedHash(existing));
+        return new MergedSource(inheritSourcePreImage(merged, existing), storedHash(existing));
     }
 
     private record MergedSource(SourceResource resource, String storedHash) {
@@ -581,6 +605,10 @@ public final class ApplyService {
             throw new TapstateException(ControlError.MALFORMED_REQUEST,
                     Map.of("reason", "the state store must be configured through its dedicated setup API"), null);
         }
+        if (attributed instanceof SourceResource source) {
+            attributed = intent == ArtifactWrite.Intent.CREATE_ONLY && existing == null
+                    ? defaultSourcePreImage(source) : inheritSourcePreImage(source, existing);
+        }
         ApplyPlan plan = planResources(List.of(attributed), Map.of(), ValidationScope.ONLINE_SOURCE);
         PreparedArtifact prepared = plan.artifacts().getFirst();
         if (live != null) {
@@ -800,7 +828,7 @@ public final class ApplyService {
             if (toWrite.isEmpty()) {
                 return new ApplyResult(outcomes, plan.warnings());
             }
-            if (attribution.requiresSnapshotFence()) {
+            if (attributed.hasWriteFences()) {
                 List<ArtifactWrite> writes = new ArrayList<>(toWrite.stream().map(attributed::write).toList());
                 writes.set(0, writes.getFirst().guardedBy(enforced));
                 conflicted = store.writeAll(writes).refusedId();
@@ -840,11 +868,15 @@ public final class ApplyService {
         for (PreparedArtifact prepared : planned.artifacts()) {
             Resource existing = store.get(prepared.id()).orElse(null);
             Resource resource = attribution.attribute(principal, prepared.resource(), existing);
-            if (attribution.requiresSnapshotFence()) {
+            Resource effective = resource;
+            if (resource instanceof SourceResource source) {
+                effective = existing == null ? defaultSourcePreImage(source) : inheritSourcePreImage(source, existing);
+            }
+            if (attribution.requiresSnapshotFence() || effective != resource) {
                 if (existing == null) absentIds.add(prepared.id());
                 else existingHashes.put(prepared.id(), storedHash(existing));
             }
-            attributed.add(new PreparedArtifact(resource, writer.write(resource), CanonicalHash.of(resource)));
+            attributed.add(new PreparedArtifact(effective, writer.write(effective), CanonicalHash.of(effective)));
         }
         return new AttributedPlan(new ApplyPlan(
                 attributed, planned.warnings(), planned.preconditions(), planned.workspacePreconditions()),
@@ -852,11 +884,51 @@ public final class ApplyService {
     }
 
     private record AttributedPlan(ApplyPlan plan, Map<String, String> existingHashes, Set<String> absentIds) {
+        boolean hasWriteFences() {
+            return !existingHashes.isEmpty() || !absentIds.isEmpty();
+        }
+
         ArtifactWrite write(Resource resource) {
-            // The same read that supplied attribution chooses the atomic write intent. A concurrent
-            // create or delete/recreate must not let an unconditional upsert install stale provenance.
-            return absentIds.contains(resource.id()) ? ArtifactWrite.createOnly(resource)
-                    : ArtifactWrite.replaceOnly(resource, Objects.requireNonNull(existingHashes.get(resource.id())));
+            // A default chosen for an absent Source is valid only if it is still absent at commit.
+            if (absentIds.contains(resource.id())) return ArtifactWrite.createOnly(resource);
+            String existingHash = existingHashes.get(resource.id());
+            return existingHash == null ? ArtifactWrite.upsert(resource) : ArtifactWrite.replaceOnly(resource, existingHash);
+        }
+    }
+
+    private static boolean omitsCdcPreImage(SourceResource source) {
+        return source.mode() == SourceMode.CDC && !source.config().containsKey(PRE_IMAGE);
+    }
+
+    private static SourceResource inheritSourcePreImage(SourceResource source, Resource existing) {
+        return omitsCdcPreImage(source) && existing instanceof SourceResource saved
+                && saved.connector().equals(source.connector()) && saved.config().containsKey(PRE_IMAGE)
+                ? withPreImage(source, saved.config().get(PRE_IMAGE)) : source;
+    }
+
+    private SourceResource defaultSourcePreImage(SourceResource source) {
+        return connectionProbe != null && omitsCdcPreImage(source) && !storeMarked(source)
+                && connectionSupportsPreImage(source) ? withPreImage(source, true) : source;
+    }
+
+    private static SourceResource withPreImage(SourceResource source, Object preImage) {
+        var config = new LinkedHashMap<>(source.config());
+        config.put(PRE_IMAGE, preImage);
+        return new SourceResource(source.id(), source.metadata(), source.connector(), config, source.mode(),
+                source.tables(), source.srs(), source.execution(), source.experimental());
+    }
+
+    private boolean connectionSupportsPreImage(SourceResource source) {
+        try {
+            ConnectorDetail connector = connectorDetail.apply(source.connector());
+            String spec = connector == null || connector.spec() == null ? null : connector.spec().text();
+            if (spec == null || !(JsonReader.parse(spec) instanceof Map<?, ?> root)) return false;
+            Map<?, ?> field = ConnectorForm.NODE.itemsIn(root).get(PRE_IMAGE);
+            if (field == null || !"boolean".equals(field.get("type"))) return false;
+            return connectionProbe.probe(new ConnectionConfig(source.id(), source.connector(), source.config()))
+                    .supportsSourcePreImage();
+        } catch (TapstateException unavailable) {
+            return false;
         }
     }
 

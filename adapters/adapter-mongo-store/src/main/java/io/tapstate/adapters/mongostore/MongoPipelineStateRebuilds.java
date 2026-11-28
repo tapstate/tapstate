@@ -286,15 +286,23 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
         if (!expectedHash.equals(CanonicalHash.of(source))
                 || pipeline.settings() != null && pipeline.settings().readMode() == io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY
                 || !(ref instanceof io.tapstate.core.model.SourceRef.Spec spec && spec.srs())) throw fenced();
-        String actual = io.tapstate.core.model.PipelineSourceConfig.chain(ref, source);
+        String current = io.tapstate.core.model.PipelineSourceConfig.chain(ref, source);
+        String legacy = io.tapstate.core.model.PipelineSourceConfig.directCoordinate(ref, source);
         var target = completed.targetScope;
         var captures = new MongoCaptureStatePreparations(owner.client, owner.database, owner.clusterId, owner.bindings, owner.artifacts, owner.requireActive);
-        var prepared = captures.read(new CacheBusinessScope(target.clusterId(), target.bindingVersion(), target.cacheIncarnation()),
-                io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(actual)).orElseThrow(MongoPipelineStateRebuilds::fenced);
-        if(!prepared.canonicalChainId().equals(actual) || !prepared.chainId().equals(chain))throw fenced();
+        var scope = new CacheBusinessScope(target.clusterId(), target.bindingVersion(), target.cacheIncarnation());
+        var prepared = matchingFullCapture(captures, scope, current, chain)
+                .or(() -> matchingFullCapture(captures, scope, legacy, chain))
+                .orElseThrow(MongoPipelineStateRebuilds::fenced);
         captures.inspectSharedHistory(prepared, sourceId, expectedHash, pipeline.id(), CanonicalHash.of(pipeline));
         completed.requireCurrent();
         return prepared;
+    }
+
+    private static java.util.Optional<CapturePreparation> matchingFullCapture(
+            MongoCaptureStatePreparations captures, CacheBusinessScope scope, String canonical, String physical) {
+        return captures.read(scope, io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(canonical))
+                .filter(value -> value.canonicalChainId().equals(canonical) && value.chainId().equals(physical));
     }
 
     private void requireCompleted(Completed original) {

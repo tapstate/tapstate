@@ -6,6 +6,7 @@ import io.tapstate.spi.store.ConnectionTestItem;
 import io.tapstate.spi.store.ConnectionTestResult;
 import io.tapstate.spi.store.ConnectionTestResult.Outcome;
 import io.tapstate.spi.store.ConnectionTester;
+import io.tapdata.pdk.apis.entity.ConnectionOptions;
 import io.tapdata.pdk.apis.entity.TestItem;
 import io.tapdata.pdk.apis.exception.TapTestItemException;
 import io.tapdata.exception.TapCodeException;
@@ -114,10 +115,14 @@ public final class PdkConnectionTester implements ConnectionTester, AutoCloseabl
         PdkConnector connector = PdkConnector.open(config.connectorId(), ref, config.settings());
         try {
             List<TestItem> raw = new ArrayList<>();
-            drive(connector, raw::add, false);
+            ConnectionOptions options = drive(connector, raw::add, false);
             List<ConnectionTestItem> items = translate(raw, diagnostics(config.connectorId(), ref), diagnosticLocale.get());
             Outcome outcome = anyFailed(items) ? Outcome.FAILED : Outcome.PASSED;
-            return new ConnectionTestResult(config.id(), config.connectorId(), outcome, items, clock.millis());
+            boolean supportsPreImage = outcome == Outcome.PASSED && options != null && options.getCapabilities() != null
+                    && options.getCapabilities().stream().anyMatch(capability ->
+                            ConnectionOptions.CAPABILITY_SOURCE_INCREMENTAL_UPDATE_EVENT_HAVE_BEFORE.equals(capability.getId()));
+            return new ConnectionTestResult(config.id(), config.connectorId(), outcome, items, clock.millis(),
+                    false, supportsPreImage);
         } finally {
             connector.close();
         }
@@ -128,23 +133,23 @@ public final class PdkConnectionTester implements ConnectionTester, AutoCloseabl
      * connection rejection reported by a driver is a failed check. Other throwables still follow the
      * existing execution failure path.
      */
-    private static void drive(PdkConnector connector, Consumer<TestItem> sink, boolean strict) {
+    private static ConnectionOptions drive(PdkConnector connector, Consumer<TestItem> sink, boolean strict) {
         try {
-            connector.underLoader(() -> {
-                connector.connector().connectionTest(connector.context(), sink::accept);
-                return null;
-            });
+            return connector.underLoader(() -> connector.connector().connectionTest(connector.context(), sink::accept));
         } catch (TapstateException e) {
             throw e;
         } catch (TapTestItemException diagnostic) {
-            if (strict) { sink.accept(new TestItem("Connection", diagnostic, TestItem.RESULT_FAILED)); return; }
+            if (strict) {
+                sink.accept(new TestItem("Connection", diagnostic, TestItem.RESULT_FAILED));
+                return null;
+            }
             throw new TapstateException(ConnectorError.TEST_FAILED,
                     Map.of(CONNECTOR_PARAM, connector.connectorId(), "detail", detail(diagnostic)), diagnostic);
         } catch (Throwable t) {
             ConnectionRejection rejection = connectionRejection(t);
             if (rejection != null) {
                 sink.accept(rejection);
-                return;
+                return null;
             }
             if (strict && t instanceof RuntimeException runtime) throw runtime;
             if (strict && t instanceof Error error) throw error;
