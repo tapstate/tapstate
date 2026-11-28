@@ -19,21 +19,33 @@ import org.bson.BsonDocument;
 
 /** Verifies the bounded source history and successful writer callbacks of supported backlog cases. */
 final class BenchmarkBacklogProbe implements AutoCloseable {
-    static final String PROTOCOL = "mongo-backlog-pdk-ack-v1";
-    static final String JOIN_PROTOCOL = "mongo-join-backlog-pdk-upsert-ack-v1";
-    static final String UNWIND_PROTOCOL = "mongo-unwind-backlog-pdk-member-ack-v1";
-    static final String AGGREGATE_PROTOCOL = "mongo-aggregate-backlog-pdk-group-ack-v1";
+    static final String NEST_EXPECTED_ROOTS_FILE = "nest-expected-roots.jsonl";
+
+    enum Mode {
+        DIRECT("mongo-backlog-pdk-ack-v1"),
+        JOIN("mongo-join-backlog-pdk-upsert-ack-v1"),
+        UNWIND("mongo-unwind-backlog-pdk-member-ack-v1"),
+        AGGREGATE("mongo-aggregate-backlog-pdk-group-ack-v1"),
+        NEST("mongo-nest-backlog-pdk-root-ack-v1");
+
+        final String protocol;
+
+        Mode(String protocol) {
+            this.protocol = protocol;
+        }
+    }
+
     private final Path source;
+    private final Mode mode;
+    private final int outputWidth;
     private final UnaryOperator<Event> outputIdentity;
-    private final int outputElements;
-    private final int aggregateGroups;
     private boolean started;
 
-    BenchmarkBacklogProbe(Path source, boolean join, int outputElements, int aggregateGroups) {
+    BenchmarkBacklogProbe(Path source, Mode mode, int outputWidth) {
         this.source = source;
-        this.outputElements = outputElements;
-        this.aggregateGroups = aggregateGroups;
-        outputIdentity = join ? BenchmarkBacklogProbe::joinOutputIdentity : event -> event;
+        this.mode = mode;
+        this.outputWidth = outputWidth;
+        outputIdentity = mode == Mode.JOIN ? BenchmarkBacklogProbe::joinOutputIdentity : event -> event;
     }
 
     static Event joinOutputIdentity(Event source) {
@@ -59,7 +71,7 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
     }
 
     Reading finish(PhaseReport batch, long startEpochMillis, long startNanos, Predicate<Event> expectsWrite,
-            Map<String, BsonDocument> expectedTarget) throws IOException {
+            Map<String, BsonDocument> initialTarget, Map<String, BsonDocument> expectedTarget) throws IOException {
         close();
         long observedEpochMillis = System.currentTimeMillis();
         long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
@@ -76,11 +88,22 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
             records.add(new SourceRecord(fields[3], BenchmarkLatencyProbe.event(fields),
                     BsonDocument.parse(fields[4]), Long.parseLong(fields[5])));
         }
-        if (aggregateGroups > 0) {
+        if (mode == Mode.AGGREGATE) {
             return verifyAggregate(batch, records, Files.readAllLines(sibling(".ack")),
-                    startEpochMillis, observedEpochMillis, aggregateGroups, expectedTarget);
+                    startEpochMillis, observedEpochMillis, outputWidth, expectedTarget);
         }
-        if (outputElements == 0) {
+        if (mode == Mode.NEST) {
+            var reading = verifyNest(batch, records, Files.readAllLines(sibling(".ack")),
+                    startEpochMillis, observedEpochMillis, initialTarget, expectedTarget);
+            try (var writer = Files.newBufferedWriter(source.resolveSibling(NEST_EXPECTED_ROOTS_FILE))) {
+                for (BsonDocument root : expectedTarget.values()) {
+                    writer.write(root.toJson());
+                    writer.newLine();
+                }
+            }
+            return reading;
+        }
+        if (mode != Mode.UNWIND) {
             return verify(batch, records, BenchmarkLatencyProbe.read(sibling(".ack"), true),
                     startEpochMillis, observedEpochMillis, expectsWrite, outputIdentity);
         }
@@ -95,7 +118,7 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
                     Long.parseLong(fields[4])));
         }
         return verifyOutputs(batch, records, confirmations, startEpochMillis, observedEpochMillis,
-                expectsWrite, outputIdentity, outputElements);
+                expectsWrite, outputIdentity, outputWidth);
     }
 
     record OutputIdentity(Event event, int element) {}
@@ -195,6 +218,59 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
         });
         return reading(source, startEpochMillis, lastAck, acknowledgements.size());
     }
+
+    static Reading verifyNest(PhaseReport batch, List<SourceRecord> sourceRecords, List<String> acknowledgements,
+            long startEpochMillis, long observedEpochMillis, Map<String, BsonDocument> initialTarget,
+            Map<String, BsonDocument> expectedTarget) {
+        var source = verifySource(batch, sourceRecords, startEpochMillis, observedEpochMillis);
+        var rootByChild = new HashMap<Long, String>();
+        for (Map<String, BsonDocument> roots : List.of(initialTarget, expectedTarget)) {
+            roots.forEach((key, root) -> root.getArray("children").forEach(child -> {
+                long id = child.asDocument().getNumber("_id").longValue();
+                String previous = rootByChild.putIfAbsent(id, key);
+                if (previous != null && !previous.equals(key)) {
+                    throw new IllegalArgumentException("A Nest child changed its root during the fixed batch");
+                }
+            }));
+        }
+        var rootTails = new HashMap<String, Long>();
+        source.readTimes().forEach((event, time) -> {
+            String root = rootByChild.get(event.key());
+            if (root == null || !expectedTarget.containsKey(root)) {
+                throw new IllegalArgumentException("A Nest source event did not identify an expected root");
+            }
+            rootTails.merge(root, time, Math::max);
+        });
+        var latest = new HashMap<String, RootConfirmation>();
+        long lastAck = startEpochMillis;
+        for (String line : acknowledgements) {
+            String[] fields = line.split("\t", -1);
+            if (fields.length != 2) {
+                throw new IllegalArgumentException("Unrecognized Nest backlog acknowledgement");
+            }
+            var value = BsonDocument.parse(fields[0]);
+            String key = Long.toString(value.getNumber("_id").longValue());
+            long time = Long.parseLong(fields[1]);
+            if (!rootTails.containsKey(key) || time < startEpochMillis || time > observedEpochMillis) {
+                throw new IllegalArgumentException("A Nest confirmation was out of window or outside the fixed batch");
+            }
+            latest.merge(key, new RootConfirmation(value, time),
+                    (previous, current) -> current.ackMillis() >= previous.ackMillis() ? current : previous);
+            lastAck = Math.max(lastAck, time);
+        }
+        if (!latest.keySet().equals(rootTails.keySet()) || lastAck <= startEpochMillis) {
+            throw new IllegalArgumentException("An affected Nest root lacked a target acknowledgement");
+        }
+        latest.forEach((key, last) -> {
+            if (last.ackMillis() < rootTails.get(key)
+                    || !BenchmarkOperatorOracle.equivalent(expectedTarget.get(key), last.document())) {
+                throw new IllegalArgumentException("The final acknowledged Nest root did not match the drained source");
+            }
+        });
+        return reading(source, startEpochMillis, lastAck, acknowledgements.size());
+    }
+
+    private record RootConfirmation(BsonDocument document, long ackMillis) {}
 
     private record GroupConfirmation(String count, String total, long ackMillis) {}
 

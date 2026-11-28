@@ -291,14 +291,18 @@ class BenchmarkRunIT {
         boolean latencyProbe = evidence.request.getBoolean("endpoint_latency_probe", org.bson.BsonBoolean.FALSE).getValue()
                 && text(definition, "mode").equals("live-latency")
                 && (mapLatency || jsLatency || filteredLatency || copyLatency || unionLatency);
-        boolean joinBacklog = caseId.equals("join.backlog.basic.standard");
-        boolean unwindBacklog = caseId.equals("unwind.backlog.basic.standard");
-        boolean aggregateBacklog = caseId.equals("aggregate.backlog.basic.standard");
+        BenchmarkBacklogProbe.Mode backlogProof = switch (caseId) {
+            case "join.backlog.basic.standard" -> BenchmarkBacklogProbe.Mode.JOIN;
+            case "unwind.backlog.basic.standard" -> BenchmarkBacklogProbe.Mode.UNWIND;
+            case "aggregate.backlog.basic.standard" -> BenchmarkBacklogProbe.Mode.AGGREGATE;
+            case "nest.backlog.basic.standard" -> BenchmarkBacklogProbe.Mode.NEST;
+            default -> BenchmarkBacklogProbe.Mode.DIRECT;
+        };
         boolean backlogProbe = evidence.request.getBoolean("backlog_completion_probe", org.bson.BsonBoolean.FALSE).getValue()
                 && List.of("copy.backlog.fixed-iud.standard", "filter.backlog.basic.standard",
                         "union.backlog.basic.standard", "map.backlog.basic.standard", "js.backlog.basic.standard",
                         "join.backlog.basic.standard", "unwind.backlog.basic.standard",
-                        "aggregate.backlog.basic.standard").contains(caseId);
+                        "aggregate.backlog.basic.standard", "nest.backlog.basic.standard").contains(caseId);
         boolean snapshotMode = text(definition, "mode").equals("snapshot");
         String spec = text(definition, "spec");
         boolean operatorSnapshot = operators != null && snapshotMode
@@ -349,7 +353,7 @@ class BenchmarkRunIT {
             Path delegate = folder.resolve(delegateFolder).resolve("mongodb.jar");
             Files.createDirectory(delegate.getParent());
             byte[] original = Files.readAllBytes(artifact);
-            Files.write(connector, backlogProbe ? ObservedMongoConnectorJar.buildBacklogProbe(original, witness, delegate, caseId)
+            Files.write(connector, backlogProbe ? ObservedMongoConnectorJar.buildBacklogProbe(original, witness, delegate, backlogProof)
                     : ObservedMongoConnectorJar.buildLatencyProbe(original, witness, delegate, unionLatency));
             String latencyProtocol = switch (caseId) {
                 case "map.live.basic.standard" -> BenchmarkLatencyProbe.MAP_PROTOCOL;
@@ -359,22 +363,22 @@ class BenchmarkRunIT {
                 case "union.live.basic.standard" -> BenchmarkLatencyProbe.UNION_PROTOCOL;
                 default -> BenchmarkLatencyProbe.PROTOCOL;
             };
-            String backlogProtocol = switch (caseId) {
-                case "join.backlog.basic.standard" -> BenchmarkBacklogProbe.JOIN_PROTOCOL;
-                case "unwind.backlog.basic.standard" -> BenchmarkBacklogProbe.UNWIND_PROTOCOL;
-                case "aggregate.backlog.basic.standard" -> BenchmarkBacklogProbe.AGGREGATE_PROTOCOL;
-                default -> BenchmarkBacklogProbe.PROTOCOL;
-            };
-            evidence.result.put(backlogProbe ? "backlog_probe" : "latency_probe",
-                    Map.of("protocol", backlogProbe ? backlogProtocol : latencyProtocol,
+            var identity = new LinkedHashMap<>(Map.of("protocol", backlogProbe ? backlogProof.protocol : latencyProtocol,
                     "original_connector_sha256", digest(artifact), "probe_connector_sha256", digest(connector),
                     "source_file", witness.getFileName().toString(), "ack_file", witness.getFileName() + ".ack"));
+            if (backlogProof == BenchmarkBacklogProbe.Mode.NEST) {
+                identity.put("expected_roots_file", BenchmarkBacklogProbe.NEST_EXPECTED_ROOTS_FILE);
+            }
+            evidence.result.put(backlogProbe ? "backlog_probe" : "latency_probe", identity);
         } else {
             Files.copy(artifact, connector);
         }
-        int outputElements = unwindBacklog ? number(definition.getDocument("workload_spec").getDocument("scenario")
-                .getDocument("inputs").getDocument("parents"), "element_count") : 0;
-        int aggregateGroups = aggregateBacklog ? operators.aggregateGroupCount() : 0;
+        int backlogOutputWidth = switch (backlogProof) {
+            case UNWIND -> number(definition.getDocument("workload_spec").getDocument("scenario")
+                    .getDocument("inputs").getDocument("parents"), "element_count");
+            case AGGREGATE -> operators.aggregateGroupCount();
+            default -> 1;
+        };
         boolean requiresTestCommands = slowTarget || text(definition, "id").equals(HANDOFF);
         try (var owned = requiresTestCommands ? BenchmarkTargetLimit.newReplicaSet() : null) {
             if (owned != null) {
@@ -388,7 +392,7 @@ class BenchmarkRunIT {
                 var sourceDb = client.getDatabase(sourceName).withWriteConcern(WriteConcern.MAJORITY);
                 var targetDb = client.getDatabase(targetName).withReadConcern(ReadConcern.MAJORITY);
                 try (var latency = latencyProbe ? new BenchmarkLatencyProbe(witness, sourceDb, filteredLatency) : null;
-                        var backlog = backlogProbe ? new BenchmarkBacklogProbe(witness, joinBacklog, outputElements, aggregateGroups) : null;
+                        var backlog = backlogProbe ? new BenchmarkBacklogProbe(witness, backlogProof, backlogOutputWidth) : null;
                         var snapshot = snapshotProbe ? new BenchmarkSnapshotProbe(witness, snapshotProof) : null) {
                     runMongo(entry, definition, evidence, folder, operators, hot, baseLengths, seeds, sourceUri, targetUri,
                             sourceDb, targetDb, client.getDatabase("admin"), limited, latency, backlog, snapshot);
@@ -699,7 +703,7 @@ class BenchmarkRunIT {
             evidence.result.put("source_tail_token_directly_comparable", false);
             evidence.result.put("measurement_status", "insufficient-source-end-evidence");
             evidence.result.put("retained_initial_state", true);
-            evidence.backlogCompletion(backlogProbe, backlog.batch(), catchupEpochMillis, catchup, ignored -> true, Map.of());
+            evidence.backlogCompletion(backlogProbe, backlog.batch(), catchupEpochMillis, catchup, ignored -> true, Map.of(), Map.of());
         } else {
             evidence.stage = "live";
             long baseline = settled(control);
@@ -1155,7 +1159,7 @@ class BenchmarkRunIT {
                     row.getNumber("total_value").longValue())));
             evidence.result.put("expected_final_groups", groups);
         }
-        evidence.backlogCompletion(backlogProbe, backlog.batch(), startEpochMillis, start, expectsWrite, expected);
+        evidence.backlogCompletion(backlogProbe, backlog.batch(), startEpochMillis, start, expectsWrite, initial, expected);
     }
 
     private static void operatorLive(BsonDocument entry, MongoWorkloadGenerator.Prepared prepared, ControlPlane control,
@@ -1612,10 +1616,11 @@ class BenchmarkRunIT {
 
         void backlogCompletion(BenchmarkBacklogProbe probe, MongoWorkloadGenerator.PhaseReport batch,
                 long startEpochMillis, long startNanos,
-                Predicate<BenchmarkLatencyProbe.Event> expectsWrite, Map<String, BsonDocument> expectedTarget) {
+                Predicate<BenchmarkLatencyProbe.Event> expectsWrite, Map<String, BsonDocument> initialTarget,
+                Map<String, BsonDocument> expectedTarget) {
             if (probe == null) return;
             try {
-                var reading = probe.finish(batch, startEpochMillis, startNanos, expectsWrite, expectedTarget);
+                var reading = probe.finish(batch, startEpochMillis, startNanos, expectsWrite, initialTarget, expectedTarget);
                 var tails = new LinkedHashMap<String, Object>();
                 reading.sourceTails().forEach((stream, tail) -> tails.put(stream, Map.of(
                         "events", tail.events(), "resume_token", tail.token().toJson(),

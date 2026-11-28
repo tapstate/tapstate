@@ -16,6 +16,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
+import org.bson.Document;
 
 /** Captures only identities and times from the unchanged connector's CDC and confirmation callbacks. */
 public final class LatencyWitness {
@@ -153,6 +154,17 @@ public final class LatencyWitness {
             return group.longValue() + "/" + count.longValue() + "/" + total.longValue();
         }
         return "invalid";
+    }
+
+    static WriteRecordFunction nestBacklogTarget(Path file, WriteRecordFunction delegate) {
+        return target(file, delegate, event -> {
+            var row = switch (event) {
+                case TapInsertRecordEvent insert -> insert.getAfter();
+                case TapUpdateRecordEvent update -> update.getAfter();
+                default -> null;
+            };
+            return row == null ? "invalid" : new Document(row).toJson();
+        }, true);
     }
 
     static WriteRecordFunction nestSnapshotTarget(Path file, WriteRecordFunction delegate) {

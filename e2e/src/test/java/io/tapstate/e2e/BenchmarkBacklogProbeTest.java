@@ -121,6 +121,23 @@ class BenchmarkBacklogProbeTest {
                 batch(), records, List.of("5/2/15\t2019", "1/1/8\t2011", "1/1/7\t2020"), 2_000, 2_100, 8, expected));
     }
 
+    @Test
+    void nestRequiresUpdatedChildValuesInTheLastAcknowledgedRoot() {
+        BsonDocument old = BsonDocument.parse("{_id: 10, children: [{_id: 5, value: 1}, {_id: 9, value: 2}]}");
+        BsonDocument expected = BsonDocument.parse("{_id: 10, children: [{_id: 5, value: 3}, {_id: 9, value: 4}]}");
+        var initial = Map.of("10", old);
+        var drained = Map.of("10", expected);
+        var reads = List.of(LEFT, RIGHT);
+        var reading = BenchmarkBacklogProbe.verifyNest(batch(), reads,
+                List.of(old.toJson() + "\t2007", expected.toJson() + "\t2020"), 2_000, 2_100, initial, drained);
+        assertEquals(20, reading.durationMillis());
+        assertEquals(2, reading.confirmedWrites());
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkBacklogProbe.verifyNest(batch(), reads,
+                List.of(expected.toJson() + "\t2009"), 2_000, 2_100, initial, drained));
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkBacklogProbe.verifyNest(batch(), reads,
+                List.of(expected.toJson() + "\t2020", old.toJson() + "\t2021"), 2_000, 2_100, initial, drained));
+    }
+
     private static SourceRecord record(String stream, long key, String token, long readMillis) {
         return new SourceRecord(stream, new Event(0, key, 1_000),
                 new BsonDocument("_data", new BsonString(token)), readMillis);

@@ -242,7 +242,8 @@ For the Copy handoff, retain the snapshot overlap witness together with the
 latency trace for events in the scored CDC window.
 Cases without complete correlation report
 `insufficient-event-correlation`. For fixed backlog Copy, Map, JS, Filter,
-Union, Join, Unwind and Aggregate, the formal workflow enables `--backlog-completion-probe`.
+Union, Join, Unwind, Aggregate and Nest, the formal workflow enables
+`--backlog-completion-probe`.
 To reproduce the measurement, use that flag with the matching formal recipe and retain
 `source-backlog.tsv`, its `.ack` file, and `result.json`. The probe matches each
 input's first and last MongoDB tokens and event sequence against independent
@@ -251,8 +252,10 @@ each required write. Filter reports full input and confirmed output counts
 separately. Join accounts for matched fact upserts and all deletes, including
 no-op deletions for unmatched facts. Unwind verifies each parent and element
 key. Aggregate verifies each affected group's final acknowledged state after its
-last source input. The measured interval ends at the later of the final source
-observation and target callback. Independent target readback is required.
+last source input. Nest verifies the complete acknowledged root after its last
+child input, including all member values. Retain `nest-expected-roots.jsonl`
+with the acknowledgement trace for replay. The measured interval ends at the
+later of the final source observation and target callback. Independent target readback is required.
 The report retains its polling observation and indicates when callback
 evidence is insufficient. For Nest, check the identical root counts and
 the four versus sixteen children per root, then inspect `op-resource.jsonl`,
