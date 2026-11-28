@@ -170,6 +170,22 @@ class ConnectorNoteOriginTest {
     }
 
     @Test
+    void legacyOriginRequiresEachSavedNodeValueToBePresentAndUnchanged() {
+        String hash = "a".repeat(64);
+        Map<String, Object> legacy = new LinkedHashMap<>(Map.of("autoClearSlot", true, "database", "orders"));
+        legacy.put("optional", null);
+        var origin = ConnectorNoteOrigin.capture("postgres", hash, legacy);
+        assertThat(ConnectorNoteOrigin.matches(origin, "postgres", hash, legacy, Map.of())).isTrue();
+        assertThat(ConnectorNoteOrigin.matchesLegacy(origin, "postgres", hash, legacy, Map.of("autoClearSlot", true))).isTrue();
+        assertThat(ConnectorNoteOrigin.matches(origin, "postgres", hash, legacy, Map.of("autoClearSlot", false))).isFalse();
+        assertThat(ConnectorNoteOrigin.matchesLegacy(origin, "postgres", hash, legacy,
+                java.util.Collections.singletonMap("optional", null))).isTrue();
+        assertThat(ConnectorNoteOrigin.matches(origin, "postgres", hash, legacy,
+                java.util.Collections.singletonMap("neverRecorded", null))).isFalse();
+        assertThat(ConnectorNoteOrigin.matchesLegacy(origin, "postgres", "b".repeat(64), legacy, Map.of())).isFalse();
+    }
+
+    @Test
     void aSavedNumberThatCannotFitTheConnectorFieldIsRefused() {
         String schema = """
                 {"configOptions":{"node":{"properties":{

@@ -11,12 +11,19 @@ public record ConnectorRunBindings(PipelineIntentScope scope, long effectiveInte
     public enum Phase { REQUESTED, PREPARED, PUBLISHED }
 
     public record Binding(String nodeId, PipelineNode.Purpose purpose, String connectorId,
-            String version, String sha256, RequiredNoteScope notes, String captureId, String chainId) {
+            String version, String sha256, RequiredNoteScope notes, String captureId, String chainId,
+            String baseSharedChain) {
+        public Binding(String nodeId, PipelineNode.Purpose purpose, String connectorId, String version,
+                String sha256, RequiredNoteScope notes, String captureId, String chainId) {
+            this(nodeId, purpose, connectorId, version, sha256, notes, captureId, chainId, null);
+        }
+
         public Binding {
             Objects.requireNonNull(purpose, "purpose"); Objects.requireNonNull(notes, "notes");
             if (nodeId == null || nodeId.isBlank() || connectorId == null || connectorId.isBlank()
                     || version == null || version.isBlank() || sha256 == null || !sha256.matches("[a-f0-9]{64}")
                     || (captureId == null) != (chainId == null)
+                    || baseSharedChain != null && (chainId == null || baseSharedChain.isBlank())
                     || captureId != null && (captureId.isBlank() || chainId.isBlank() || purpose != PipelineNode.Purpose.CAPTURE))
                 throw new IllegalArgumentException("invalid connector execution binding");
         }

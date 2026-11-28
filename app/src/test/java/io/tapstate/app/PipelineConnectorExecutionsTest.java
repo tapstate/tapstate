@@ -76,6 +76,7 @@ class PipelineConnectorExecutionsTest {
         var original = List.of(shared(SOURCE, CHAIN, OLD_HASH), privateBinding(TARGET, OLD_HASH));
         var requested = new Handoff(2, Phase.REQUESTED, List.of(), List.of());
         when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, original, requested)));
+        when(f.notes.origin(original.getFirst().notes())).thenReturn(origin(SOURCE, OLD_HASH));
         var handoffChain = SourceCaptureIdentity.versionedSharedChain(CHAIN, NEW_HASH,
                 PipelineConnectorExecutions.discriminator(SCOPE, 2));
         var newNotes = new RequiredNoteScope(RequiredNoteOwner.forArtifact(1, new PipelineNode("flow", TARGET.id()),
@@ -296,6 +297,73 @@ class PipelineConnectorExecutionsTest {
         verify(f.connectors, never()).resolveRetained(any(), any(), any());
     }
 
+    @Test
+    void refusingAChangedSharedChainDoesNotReuseTheBindingOrPrepareAHandoff() {
+        var f = new Fixture();
+        var source = isolatedSource();
+        String versioned = SourceCaptureIdentity.versionedSharedChain(source.canonicalSharedChain(), NEW_HASH, null);
+        var old = shared(source, versioned, NEW_HASH);
+        var changed = new PipelineConnectorExecutions.Node(source.id(), source.purpose(), source.connectorId(),
+                source.settings(), "mcp-edited-key", source.nodeConfig(), "mck-edited-key");
+        when(f.notes.origin(old.notes())).thenReturn(ConnectorNoteOrigin.capturePipeline(
+                CONNECTOR, ref(NEW_HASH), source.settings(), source.nodeConfig()));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(
+                state(1, List.of(old), new Handoff(2, Phase.REQUESTED, List.of(), List.of()))));
+
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(changed), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+        verify(f.bindings, never()).prepare(any(), any());
+        verify(f.connectors, never()).resolve(CONNECTOR);
+    }
+
+    @Test
+    void restartingACompatibleVersionedCaptureKeepsItsBindingAcrossIntentRevisions() {
+        var f = new Fixture();
+        var source = isolatedSource();
+        String versioned = SourceCaptureIdentity.versionedSharedChain(source.canonicalSharedChain(), NEW_HASH,
+                PipelineConnectorExecutions.discriminator(SCOPE, 2));
+        var old = shared(source, versioned, NEW_HASH);
+        var restart = intent(SCOPE, 4, PipelineState.RUNNING);
+        when(f.notes.origin(old.notes())).thenReturn(ConnectorNoteOrigin.capturePipeline(
+                CONNECTOR, ref(NEW_HASH), source.settings(), source.nodeConfig()));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(
+                state(2, List.of(old), new Handoff(4, Phase.REQUESTED, List.of(), List.of()))));
+        when(f.bindings.prepare(restart, List.of(old))).thenReturn(
+                state(2, List.of(old), new Handoff(4, Phase.PREPARED, List.of(old), List.of())));
+
+        f.executions.prepare(restart, List.of(source), CLAIM, ACTIVE);
+
+        verify(f.bindings).prepare(restart, List.of(old));
+        verifyNoInteractions(f.consumers);
+    }
+
+    @Test
+    void oldVersionedBindingKeepsItsLegacyArtifactOnlyWhileNodeValuesMatch() {
+        var f = new Fixture();
+        var source = isolatedSource();
+        String versioned = SourceCaptureIdentity.versionedSharedChain(CHAIN, OLD_HASH, null);
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, versioned), 1);
+        var old = new Binding(source.id(), source.purpose(), CONNECTOR, "1.0", OLD_HASH, token,
+                SourceCaptureIdentity.sharedCapture(versioned), versioned);
+        when(f.notes.origin(old.notes())).thenReturn(origin(source, OLD_HASH));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(
+                state(1, List.of(old), new Handoff(2, Phase.REQUESTED, List.of(), List.of()))));
+        when(f.bindings.prepare(START, List.of(old))).thenReturn(
+                state(1, List.of(old), new Handoff(2, Phase.PREPARED, List.of(old), List.of())));
+
+        f.executions.prepare(START, List.of(source), CLAIM, ACTIVE);
+        verify(f.bindings).prepare(START, List.of(old));
+        verify(f.connectors).resolveRetained(f.notes, old.notes(), origin(source, OLD_HASH));
+
+        var changed = new PipelineConnectorExecutions.Node(source.id(), source.purpose(), CONNECTOR,
+                source.settings(), source.canonicalSharedChain(), Map.of("database", "another"), source.legacySharedChain());
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(changed), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+        verify(f.bindings, times(1)).prepare(START, List.of(old));
+    }
+
     private static PipelineConnectorExecutions.Node isolatedSource() {
         return new PipelineConnectorExecutions.Node(SOURCE.id(), SOURCE.purpose(), CONNECTOR, SOURCE.settings(),
                 SourceCaptureIdentity.pipelineShared(CONNECTOR, SOURCE.settings(), "orders", Map.of()), Map.of(), CHAIN);
@@ -363,7 +431,8 @@ class PipelineConnectorExecutionsTest {
     private static Binding shared(PipelineConnectorExecutions.Node node, String chain, String hash) {
         return new Binding(node.id(), node.purpose(), CONNECTOR, OLD_HASH.equals(hash) ? "1.0" : "2.0", hash,
                 new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1),
-                SourceCaptureIdentity.sharedCapture(chain), chain);
+                SourceCaptureIdentity.sharedCapture(chain), chain,
+                chain.equals(node.legacySharedChain()) ? chain : node.canonicalSharedChain());
     }
 
     private static Binding privateBinding(PipelineConnectorExecutions.Node node, String hash) {

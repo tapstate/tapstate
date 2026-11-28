@@ -571,7 +571,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                             .isInstanceOfSatisfying(java.util.concurrent.ExecutionException.class, failure ->
                                     assertThat(failure.getCause()).isInstanceOfSatisfying(TapstateException.class,
                                             refused -> assertThat(refused.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED)));
-                    assertThat(f.buffer.drain(bindings.bufferKey("input"),SrsRingbuffer.ringName(SHARED_CHAIN,"orders"))).isEmpty();
+                    assertThat(f.buffer.drain(bindings.bufferKey("input"),SrsRingbuffer.ringName(BOUNDED_CHAIN,"orders"))).isEmpty();
                 } finally { resume.countDown(); }
             }
         }
@@ -582,7 +582,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             Throwable failure=error?new AssertionError("close invariant"):new IllegalStateException("close invariant");
             f.closeFailure.set(failure);f.rowCount.set(3);
             var run=f.coordinator.forRun(SCOPE,PIPELINE,ORIGINAL);run.startCapture("flow",f.snapshot(),f.models());var bindings=run.captureBindings();
-            String key=bindings.bufferKey("input"),ring=SrsRingbuffer.ringName(SHARED_CHAIN,"orders");
+            String key=bindings.bufferKey("input"),ring=SrsRingbuffer.ringName(BOUNDED_CHAIN,"orders");
             try {
                 paused.awaitEntered();
                 assertThat(f.readRows).hasValue(2);

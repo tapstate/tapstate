@@ -292,24 +292,19 @@ final class PipelineConnectorExecutions {
         connectors.resolveRetained(fixed, token, origin);
         // A replacement may use the same canonical notes with a different physical chain.
         // That case is resolved directly by the capture coordinator from the existing member.
-        var known = prep.chainId().equals(canonical) ? binding(node, origin.artifactHash(), token, prep.captureId(), prep.chainId()) : null;
+        var known = prep.chainId().equals(canonical)
+                ? binding(node, origin.artifactHash(), token, prep.captureId(), prep.chainId(), canonical) : null;
         return new AttachedCapture(known);
     }
 
     private Binding select(PipelineIntentScope scope, long revision, Node node, Binding old,
             RequiredNoteStore fixed, Runnable guard) {
-        if (node.legacySharedChain() != null) {
-            if (old == null) {
-                var retained = attachedCapture(scope, node, node.legacySharedChain(), fixed, guard);
-                if (retained != null) return retained.binding();
-            } else if (old.chainId() != null) {
-                var origin = fixed.origin(old.notes());
-                if (origin.equals(ConnectorNoteOrigin.capture(node.connectorId(), old.sha256(), node.settings()))) {
-                    connectors.resolveRetained(fixed, old.notes(), origin);
-                    return old;
-                }
-            }
+        if (old == null && node.legacySharedChain() != null) {
+            var retained = attachedCapture(scope, node, node.legacySharedChain(), fixed, guard);
+            if (retained != null) return retained.binding();
         }
+        if (old != null && pinCompatibleLegacyBinding(scope, node, old, fixed)) return old;
+
         var ref = connectors.resolve(node.connectorId());
         connectors.retain(ref);
         var hash = ref.contentHash();
@@ -340,6 +335,29 @@ final class PipelineConnectorExecutions {
                 capture, prepared == null ? chain : prepared.chainId());
     }
 
+    /** Validates the source identity before reusing a binding or handing its cursor to another artifact. */
+    private boolean pinCompatibleLegacyBinding(PipelineIntentScope scope, Node node, Binding old, RequiredNoteStore fixed) {
+        if (node.canonicalSharedChain() == null && old.chainId() == null) return false;
+        if (node.canonicalSharedChain() == null || old.chainId() == null) throw rebuildRequired(scope);
+        var origin = fixed.origin(old.notes());
+        String base = old.baseSharedChain() == null ? old.notes().owner().ownerId() : old.baseSharedChain();
+        // Older versioned bindings stored only the derived chain. Their retained origin proves the settings.
+        boolean unknownBase = old.baseSharedChain() == null && base.startsWith("mcv-");
+        if (node.legacySharedChain() != null && (unknownBase || node.legacySharedChain().equals(base))
+                && ConnectorNoteOrigin.matchesLegacy(origin, node.connectorId(), old.sha256(), node.settings(), node.nodeConfig())) {
+            connectors.resolveRetained(fixed, old.notes(), origin);
+            return true;
+        }
+        if (!(unknownBase || node.canonicalSharedChain().equals(base))
+                || !ConnectorNoteOrigin.matches(origin, node.connectorId(), old.sha256(), node.settings(), node.nodeConfig()))
+            throw rebuildRequired(scope);
+        return false;
+    }
+
+    private static TapstateException rebuildRequired(PipelineIntentScope scope) {
+        return new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED, Map.of("pipeline", scope.pipelineId()), null);
+    }
+
     private void stagePrivate(Binding candidate, Binding old, Node node, RequiredNoteStore fixed) {
         var origin = node.nodeConfig() == null
                 ? ConnectorNoteOrigin.capture(candidate.connectorId(), candidate.sha256(), node.settings())
@@ -366,9 +384,13 @@ final class PipelineConnectorExecutions {
     }
 
     private Binding binding(Node node, String sha256, RequiredNoteScope token, String capture, String chain) {
+        return binding(node, sha256, token, capture, chain, node.canonicalSharedChain());
+    }
+
+    private Binding binding(Node node, String sha256, RequiredNoteScope token, String capture, String chain, String base) {
         return new Binding(node.id(), node.purpose(), node.connectorId(),
                 connectors.artifactVersion(node.connectorId(), sha256).orElseThrow(PipelineConnectorExecutions::fenced),
-                sha256, token, capture, chain);
+                sha256, token, capture, chain, base);
     }
 
     static RequiredNoteOwner chainOwner(PipelineIntentScope scope, String chain) {

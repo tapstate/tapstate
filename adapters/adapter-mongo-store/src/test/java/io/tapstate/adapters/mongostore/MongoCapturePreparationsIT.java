@@ -181,7 +181,7 @@ class MongoCapturePreparationsIT {
             var owner = new RequiredNoteOwner(scope.bindingVersion(), "pdk.chain." + chain,
                     RequiredNoteOwner.Kind.CHAIN, chain, 0);
             var candidate = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE, "mysql", "2.0",
-                    hash, new RequiredNoteScope(owner, 1), captureId, chain);
+                    hash, new RequiredNoteScope(owner, 1), captureId, chain, original.canonicalChainId());
 
             var request = new CapturePreparationRequest(scope, f.request.originalPipeline(), f.request.originalNode(),
                     f.request.sourceId(), f.request.inputs(),

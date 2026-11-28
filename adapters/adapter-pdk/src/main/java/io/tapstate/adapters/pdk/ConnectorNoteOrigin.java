@@ -54,9 +54,25 @@ public final class ConnectorNoteOrigin {
         if (origin == null || !origin.connectorId().equals(connectorId)
                 || !origin.artifactHash().equals(artifactHash)) return false;
         var payload = payload(origin);
-        if (payload.nodeConfig() == null) return origin.equals(capture(connectorId, artifactHash, settings));
+        if (payload.nodeConfig() == null) return matchesLegacySettings(payload.authored(), settings, nodeConfig);
         return sameValues(payload.authored(), settings)
                 && (nodeConfig == null || sameValues(payload.nodeConfig(), nodeConfig));
+    }
+
+    /** The legacy format kept the effective values in one map. */
+    public static boolean matchesLegacy(RequiredNoteOrigin origin, String connectorId, String artifactHash,
+            Map<String, Object> settings, Map<String, Object> nodeConfig) {
+        if (origin == null || !origin.connectorId().equals(connectorId)
+                || !origin.artifactHash().equals(artifactHash)) return false;
+        var payload = payload(origin);
+        return payload.nodeConfig() == null && matchesLegacySettings(payload.authored(), settings, nodeConfig);
+    }
+
+    private static boolean matchesLegacySettings(Map<String, Object> retained, Map<String, Object> settings,
+            Map<String, Object> nodeConfig) {
+        return sameValues(retained, settings)
+                && (nodeConfig == null || nodeConfig.entrySet().stream().allMatch(entry ->
+                        retained.containsKey(entry.getKey()) && encode(retained.get(entry.getKey())).equals(encode(entry.getValue()))));
     }
 
     private static boolean sameValues(Map<String, Object> left, Map<String, Object> right) {

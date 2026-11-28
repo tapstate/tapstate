@@ -687,9 +687,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             ConnectorRunBindings.Binding binding) {
         if (!binding.notes().owner().ownerId().startsWith("mcv-")) return false;
         var notes = stores.notes().guardedBy(() -> requireSession(session));
-        var expected = io.tapstate.adapters.pdk.ConnectorNoteOrigin.capture(
-                source.config().connectorId(), binding.sha256(), source.config().settings());
-        return notes.originIfPresent(binding.notes()).filter(expected::equals).isPresent();
+        var config = source.config();
+        return notes.originIfPresent(binding.notes()).filter(origin -> io.tapstate.adapters.pdk.ConnectorNoteOrigin.matchesLegacy(
+                origin, config.connectorId(), binding.sha256(), config.settings(), config.nodeConfig())).isPresent();
     }
 
     private void attachSharedSource(Session session, Source source, boolean newHistory, boolean retained) {
