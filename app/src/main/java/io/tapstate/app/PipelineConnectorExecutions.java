@@ -280,7 +280,11 @@ final class PipelineConnectorExecutions {
         if (prep == null) return null;
         var context = new SrsConsumerContext(new SrsConsumerKey(prep.chainId(), scope.pipelineId(), node.id()),
                 scope.stateGeneration());
-        var member = srs.srs(business(scope), guard).consumers().find(context.key()).orElse(null);
+        var consumers = srs.srs(business(scope), guard).consumers();
+        // A CONFIG preparation alone does not establish that this reader ever had a CACHE chain.
+        var member = consumers.findMembership(context.key())
+                .filter(candidate -> !candidate.detached() && context.equals(candidate.context()))
+                .flatMap(candidate -> consumers.find(context.key())).orElse(null);
         if (member == null || member.detached() || !context.equals(member.context())) return null;
         if (!prep.canonicalChainId().equals(canonical)
                 || !prep.sourceIdentityHash().equals(SourceCaptureIdentity.physical(node.connectorId(), node.settings())))

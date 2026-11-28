@@ -205,9 +205,10 @@ class PipelineConnectorExecutionsTest {
 
         var detached = new SrsConsumerMembership(originalMember.context(), originalMember.revision() + 1,
                 true, Set.of(), CLAIM);
-        when(f.consumers.find(key(CHAIN))).thenReturn(Optional.of(detached));
+        when(f.consumers.findMembership(key(CHAIN))).thenReturn(Optional.of(detached));
         f.executions.publish(START, List.of(SOURCE), CLAIM, ACTIVE);
         verify(f.bindings, times(1)).seed(START, List.of(original));
+        verify(f.consumers, times(1)).find(key(CHAIN));
     }
 
     @Test
@@ -283,6 +284,8 @@ class PipelineConnectorExecutionsTest {
         var legacy = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS, CHAIN, legacyCapture,
                 SourceCaptureIdentity.physical(CONNECTOR, source.settings()), UUID.randomUUID().toString());
         when(f.capture.read(scope, legacyCapture)).thenReturn(Optional.of(legacy));
+        when(f.consumers.find(key(CHAIN))).thenThrow(
+                new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", CHAIN), null));
         var first = intent(SCOPE, 1, PipelineState.RUNNING);
         when(f.bindings.load(SCOPE)).thenReturn(Optional.of(
                 state(0, List.of(), new Handoff(1, Phase.REQUESTED, List.of(), List.of()))));
@@ -292,7 +295,8 @@ class PipelineConnectorExecutionsTest {
 
         f.executions.prepare(first, List.of(source), CLAIM, ACTIVE);
 
-        verify(f.consumers).find(key(CHAIN));
+        verify(f.consumers).findMembership(key(CHAIN));
+        verify(f.consumers, never()).find(key(CHAIN));
         verify(f.bindings).prepare(first, List.of(selected));
         verify(f.connectors, never()).resolveRetained(any(), any(), any());
     }
@@ -418,6 +422,7 @@ class PipelineConnectorExecutionsTest {
         SrsConsumerMembership member(String chain) {
             var context = new SrsConsumerContext(key(chain), SCOPE.stateGeneration());
             var membership = new SrsConsumerMembership(context, 4, false, Set.of("orders"), CLAIM);
+            when(consumers.findMembership(context.key())).thenReturn(Optional.of(membership));
             when(consumers.find(context.key())).thenReturn(Optional.of(membership));
             when(consumers.detach(context, membership.revision(), CLAIM)).thenReturn(Optional.of(membership));
             return membership;

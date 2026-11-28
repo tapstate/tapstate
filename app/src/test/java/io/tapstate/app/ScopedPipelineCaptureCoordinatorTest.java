@@ -604,7 +604,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                 var started=(CaptureRun)call.callRealMethod();physical.set(started);return started;
             }).when(f.runtime).beginSnapshotOnly(any(),anyLong(),any(),any(),any());
             var run=f.coordinator.forRun(SCOPE,PIPELINE,ORIGINAL);run.startCapture("flow",f.snapshot(),f.models());
-            var bindings=run.captureBindings();String key=bindings.bufferKey("input"),ring=SrsRingbuffer.ringName(SHARED_CHAIN,"orders");
+            var bindings=run.captureBindings();String key=bindings.bufferKey("input"),ring=SrsRingbuffer.ringName(BOUNDED_CHAIN,"orders");
             long deadline=System.nanoTime()+Duration.ofSeconds(3).toNanos();
             while(f.readRows.get()<2 && System.nanoTime()<deadline)Thread.sleep(5);
             assertThat(f.readRows).hasValue(2);
