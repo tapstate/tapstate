@@ -147,10 +147,10 @@ final class RealProcessServer implements ServerHandle {
         return awaitPrepared(launchingPrepared(configurationUri, listenAddress, stagingDirectory, extraArguments));
     }
 
-    static RealProcessServer startPrepared(String configurationUri, Path jar,
+    static RealProcessServer startPrepared(String configurationUri, Path jar, Path stagingDirectory,
             IntFunction<List<String>> extraArguments) {
         return awaitPrepared(launching(configurationUri, null, jar, LOOPBACK,
-                List.of("-Xmx768m", "-XX:ActiveProcessorCount=2"), null, extraArguments));
+                List.of("-Xmx768m", "-XX:ActiveProcessorCount=2"), stagingDirectory, extraArguments));
     }
 
     private static RealProcessServer awaitPrepared(RealProcessServer server) {

@@ -109,33 +109,36 @@ class PipelineSourceNodeSettingsIT {
         Path input = Files.createDirectory(directory.resolve("input"));
         Path oldOutput = Files.createDirectory(directory.resolve("existing"));
         Path newOutput = Files.createDirectory(directory.resolve("newcomer"));
+        Path retainedPlugins = Files.createDirectory(directory.resolve("plugins"));
         Path orders = input.resolve("orders.csv");
         FileEndpoints.replaceTable(orders, "id,seq\n1,10\n");
+
+        String sourceYaml = """
+                version: tapstate/v1
+                kind: source
+                id: shared_orders
+                connector: e2e_file
+                config: { uri: "%s", fail_cdc: false }
+                mode: cdc
+                tables: [orders]
+                srs: { key: upgrade_orders }
+                """.formatted(input);
 
         try (var storage = PreparedNativeStore.create(); var documents = new NativeSrsDocuments(storage);
                 var files = new FileEndpoints()) {
             long originalSequence;
             Path priorJar = Path.of(System.getenv("TAPSTATE_LEGACY_SHARED_BOOT_JAR"));
-            try (var before = RealProcessServer.startPrepared(storage.configurationUri(), priorJar,
+            try (var before = RealProcessServer.startPrepared(storage.configurationUri(), priorJar, retainedPlugins,
                     port -> List.of("--tapstate.cluster.id=" + storage.clusterId(),
                             "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2"))) {
                 var control = new ControlPlane(before.baseUrl());
                 storage.loginAndAwaitBusiness(control);
                 control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
                         Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
-                control.apply(Map.of("source.tap.yml", """
-                        version: tapstate/v1
-                        kind: source
-                        id: shared_orders
-                        connector: e2e_file
-                        config: { uri: "%s", fail_cdc: false }
-                        mode: cdc
-                        tables: [orders]
-                        srs: { key: upgrade_orders }
-                        """.formatted(input), "old.tap.yml", Workspaces.targetYaml("old_output", oldOutput),
-                        "new.tap.yml", Workspaces.targetYaml("new_output", newOutput)));
+                control.apply(Map.of("source.tap.yml", sourceYaml,
+                        "old_output.tap.yml", Workspaces.targetYaml("old_output", oldOutput),
+                        existing + ".tap.yml", sharedPipelineYaml(existing, "old_output")));
                 control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
-                control.apply(Map.of(existing + ".tap.yml", sharedPipelineYaml(existing, "old_output")));
                 control.lifecycle(existing, LifecycleVerb.START);
                 awaitState(control, existing, PipelineState.RUNNING);
                 awaitRow(files, oldOutput, 1);
@@ -147,10 +150,12 @@ class PipelineSourceNodeSettingsIT {
                 originalSequence = documents.consumerReadSeq(oldChain, originalConsumer, "orders");
             }
 
-            try (var after = Tiers.REAL_PROCESS.launch(storage)) {
+            try (var after = Tiers.REAL_PROCESS.launch(storage, retainedPlugins)) {
                 var control = new ControlPlane(after.baseUrl());
                 storage.loginAndAwaitBusiness(control);
-                control.apply(Map.of(newcomer + ".tap.yml", sharedPipelineYaml(newcomer, "new_output")));
+                control.apply(Map.of("source.tap.yml", sourceYaml,
+                        "new_output.tap.yml", Workspaces.targetYaml("new_output", newOutput),
+                        newcomer + ".tap.yml", sharedPipelineYaml(newcomer, "new_output")));
                 control.lifecycle(newcomer, LifecycleVerb.START);
                 awaitState(control, newcomer, PipelineState.RUNNING);
                 awaitRow(files, newOutput, 2);
