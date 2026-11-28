@@ -8,6 +8,7 @@ import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.adapters.pdk.PdkCapturePort;
 import io.tapstate.app.fixture.PreparedPinnedSnapshotSource;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -346,21 +347,71 @@ class PreparedSrsSnapshotIT {
                     "sink", new WriterProgress(boundary, null), run.originalClaim())).isTrue();
             assertThat(f.stores.log().bounds(ringName)).isEqualTo(new SrsLogBounds(-1, -1));
 
-            var restarted = member(f.stores.log());
-            var claims = f.domain.workloadClaims(run.cacheScope());
-            try (var authorization = ExecutionAuthorization.scoped(run.cacheScope(), claims, Duration.ofSeconds(2),
-                    System::nanoTime, () -> true)) {
-                restarted.getUserContext().put(ExecutionAuthorization.USER_CONTEXT_KEY, authorization);
-                restarted.getUserContext().put(SrsStoreViews.USER_CONTEXT_KEY, f.domain);
-                var recovery = new ScopedSrsReadCursorPublisherFactory(run, quietTable).recoveryProgress(restarted);
-                var ring = new SrsRingbuffer(restarted.getRingbuffer(ringName));
-                var reader = SrsRingReader.resumingAfter(ring, recovery.sequence().orElseThrow(),
-                        recovery.confirmed().orElse(null), ignored -> {}, ringName, f.stores.log());
-                assertThat(reader.nextReadSequence()).isZero();
-            } finally {
-                restarted.shutdown();
-            }
+            assertThat(nextSequenceAfterRestart(f, quietTable)).isZero();
         });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void recoveryStartsAfterThePhysicalCeilingInEitherWriterReportOrder(boolean ceilingFirst) throws Exception {
+        withFixture(f -> {
+            var run = f.run;
+            String table = "t1";
+            String ringName = SrsRingbuffer.ringName(run.miningChainId(), table);
+            var model = new SrsModelKey(run.miningChainId(), table, run.cacheScope().cacheIncarnation(), 1, 0);
+            var shape = new SourceTable(table, List.of(new SourceField("id", "integer")), List.of("id"), List.of());
+            f.stores.models().publish(new SrsModel(model, ringName, shape, 0), f.capture);
+
+            long ceiling = SourceOrder.MAX_FRONTIER_SEQUENCE;
+            var log = f.stores.log();
+            log.storeAll(ringName, 12, List.of(new SrsLogRecord(null, Op.INSERT, 1, null,
+                    Map.of("id", 12), 0, f.capture, 1), new SrsLogRecord(null, Op.INSERT, 1, null,
+                    Map.of("id", 13), 0, f.capture, 1)));
+            log.storeAll(ringName, ceiling, List.of(new SrsLogRecord(null, Op.INSERT, 1, null,
+                    Map.of("id", 14), 0, f.capture, 1)));
+
+            var consumers = f.stores.consumers();
+            String writerRun = "before-restart";
+            var writers = Map.of(table, List.of("ceiling", "epoch-end"), "t2", List.of("sink"));
+            assertThat(consumers.beginWriterRun(run.context(), run.membershipRevision(), writerRun, writers,
+                    run.originalClaim())).isTrue();
+            var settled = new WriterProgress(new SourceOrder(1, 12), null);
+            for (String writer : writers.get(table)) {
+                assertThat(consumers.advanceWriter(run.context(), run.membershipRevision(), writerRun, table,
+                        writer, settled, run.originalClaim())).isTrue();
+            }
+
+            var atCeiling = new WriterProgressUpdate(table, "ceiling", new WriterProgress(new SourceOrder(1, ceiling), null));
+            var atEpochEnd = new WriterProgressUpdate(table, "epoch-end", new WriterProgress(new SourceOrder(1, Long.MAX_VALUE), null));
+            var reports = ceilingFirst ? List.of(atCeiling, atEpochEnd) : List.of(atEpochEnd, atCeiling);
+            for (var report : reports) {
+                assertThat(consumers.advanceWriter(run.context(), run.membershipRevision(), writerRun, report.table(),
+                        report.writerId(), report.progress(), run.originalClaim())).isTrue();
+                if (report == reports.getFirst()) {
+                    assertThat(consumers.progress(run.context()).orElseThrow().ringDoneThrough()).containsEntry(table, 12L);
+                }
+            }
+            assertThat(nextSequenceAfterRestart(f, table)).isEqualTo(ceiling + 1);
+        });
+    }
+
+    private static long nextSequenceAfterRestart(Fixture f, String table) {
+        var run = f.run;
+        var log = f.stores.log();
+        String ringName = SrsRingbuffer.ringName(run.miningChainId(), table);
+        var restarted = member(log);
+        var claims = f.domain.workloadClaims(run.cacheScope());
+        try (var authorization = ExecutionAuthorization.scoped(run.cacheScope(), claims, Duration.ofSeconds(2),
+                System::nanoTime, () -> true)) {
+            restarted.getUserContext().put(ExecutionAuthorization.USER_CONTEXT_KEY, authorization);
+            restarted.getUserContext().put(SrsStoreViews.USER_CONTEXT_KEY, f.domain);
+            var recovery = new ScopedSrsReadCursorPublisherFactory(run, table).recoveryProgress(restarted);
+            var ring = new SrsRingbuffer(restarted.getRingbuffer(ringName));
+            return SrsRingReader.resumingAfter(ring, recovery.sequence().orElseThrow(),
+                    recovery.confirmed().orElse(null), ignored -> {}, ringName, log).nextReadSequence();
+        } finally {
+            restarted.shutdown();
+        }
     }
 
     @Test void nativeProducerRejectsChangedDiscoveryBeforeReopeningTheSourceStream() throws Exception {
