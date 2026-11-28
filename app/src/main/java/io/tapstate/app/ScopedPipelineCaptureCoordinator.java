@@ -182,7 +182,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var source = StoredArtifacts.requireSource(artifacts, reference.id());
         if (!source.connector().equals("mongodb")) return result;
         var selected =
-                SourceCaptureResolution.forPipeline(pipeline, reference, source, discovered.model(source));
+                SourceCaptureResolution.forPipeline(pipeline, reference, source, discovered.model(source))
+                        .map(resolution -> resolution.forNativeScope(pipeline));
         if (selected.isEmpty()) return result;
         var scope = pass.scope();
         var canonical = selected.orElseThrow().chainId().value();
@@ -588,7 +589,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             SourceModelSnapshot models,
             WorkloadClaimFence node) {
         var frozenModel = models.modelForBinding(reference.binding(), definition);
-        var selected = SourceCaptureResolution.forPipeline(pipeline, reference, definition, frozenModel);
+        var selected = SourceCaptureResolution.forPipeline(pipeline, reference, definition, frozenModel)
+                .map(resolution -> resolution.forNativeScope(pipeline));
         if (selected.isEmpty()) return;
         boolean shared = !session.bounded && reference instanceof SourceRef.Spec spec && Boolean.TRUE.equals(spec.srs());
         var binding = session.selection.binding(reference.binding(), PipelineNode.Purpose.CAPTURE);

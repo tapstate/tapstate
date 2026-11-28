@@ -53,7 +53,7 @@ public record CaptureId(String value) {
 
     private static CaptureId of(CaptureConfig config, String srsKey, String readAxis, boolean namesStreams) {
         Objects.requireNonNull(config, "config");
-        if(!namesStreams && readAxis.equals("tail:ring"))return new CaptureId(io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(MiningChainId.forShared(config,srsKey).value()));
+        if(!namesStreams && readAxis.equals("tail:ring"))return new CaptureId(io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(MiningChainId.resolve(config,srsKey).value()));
         if(namesStreams && readAxis.equals("snapshot"))return new CaptureId(io.tapstate.core.model.canonical.SourceCaptureIdentity.snapshotCapture(MiningChainId.resolve(config,srsKey).value(),config.streams()));
         throw new IllegalStateException("unsupported capture identity axis");
     }

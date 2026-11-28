@@ -213,7 +213,8 @@ final class NativeObservationSampling {
                     || !prepared.sourceIdentityHash().equals(SourceCaptureIdentity.physical(source.connector(), settings))) return false;
             var model = SourceDiscovery.matched(Optional.ofNullable(facts.schemas().get(source.id())), source);
             if (model == null) return false;
-            var resolved = SourceCaptureResolution.forPipeline(current.pipeline(), ref, source, model);
+            var resolved = SourceCaptureResolution.forPipeline(current.pipeline(), ref, source, model)
+                    .map(resolution -> resolution.forNativeScope(current.pipeline()));
             if (resolved.isEmpty() || !resolved.get().chainId().value().equals(prepared.canonicalChainId())
                     && !LegacySharedCapture.legacyCoordinate(resolved.get(), prepared)
                     || !Set.copyOf(resolved.get().tables()).equals(entry.getValue().tables())) return false;

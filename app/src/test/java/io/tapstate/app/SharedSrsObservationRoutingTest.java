@@ -194,7 +194,7 @@ class SharedSrsObservationRoutingTest {
         var selected=new PipelineResource(pipeline.id(),null,List.of(SourceRef.spec(source.id(),true),SourceRef.spec(second.id(),true)),null,null,null,null,null);
         memory.artifacts().saveAll(List.of(second,selected));
         memory.schemas().save(new DiscoveredSourceModel(second.id(),second.connector(),1,model));
-        String canonicalSecond=SourceCaptureResolution.forPipeline(selected,second,model).orElseThrow().chainId().value();
+        String canonicalSecond=io.tapstate.core.model.PipelineSourceConfig.chain(selected,second);
         var preparedSecond=new CapturePreparation(BUSINESS,CapturePreparation.Mode.SHARED_SRS,"second-physical",
                 SourceCaptureIdentity.sharedCapture(canonicalSecond),SourceCaptureIdentity.physical(second.connector(),second.config()),
                 UUID.randomUUID().toString(),canonicalSecond,UUID.randomUUID().toString());

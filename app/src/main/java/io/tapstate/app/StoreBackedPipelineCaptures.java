@@ -100,11 +100,11 @@ final class StoreBackedPipelineCaptures implements PipelineCaptures {
             var sourceResolution = selected.orElseThrow();
             if (storePort instanceof ThreeLayerStorePort nativeStore && nativeStore.sharedStartSource(pipeline, ref)) {
                 try {
-                    var retained = nativeStore.sharedCaptureForTopology(pipeline, resolved, sourceResolution);
-                    if (retained.isPresent()) {
-                        ids.add(retained.orElseThrow());
-                        continue;
-                    }
+                    var isolated = sourceResolution.forNativeScope(pipeline);
+                    var retained = nativeStore.sharedCaptureForTopology(pipeline, resolved, isolated);
+                    ids.add(retained.orElseGet(() -> io.tapstate.core.model.canonical.SourceCaptureIdentity
+                            .sharedCapture(isolated.chainId().value())));
+                    continue;
                 } catch (TapstateException unresolvable) {
                     continue;
                 }

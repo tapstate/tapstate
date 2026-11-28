@@ -118,8 +118,7 @@ public record CaptureRunSpec(
 
     /** Shared capture state follows the physical source; direct recovery state follows its own channel. */
     public MiningChainId miningChainId() {
-        if (srsEnabled && readMode == ReadMode.SNAPSHOT_ONLY) return MiningChainId.resolve(config, srsKey);
-        return srsEnabled ? MiningChainId.forShared(config, srsKey)
+        return srsEnabled ? MiningChainId.resolve(config, srsKey)
                 : MiningChainId.forChannel(config, srsKey, pipelineId, sourceId);
     }
 

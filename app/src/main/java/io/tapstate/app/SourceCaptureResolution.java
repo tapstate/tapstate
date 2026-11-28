@@ -60,11 +60,17 @@ record SourceCaptureResolution(
             PipelineResource pipeline, SourceRef ref, SourceResource source, List<String> tables) {
         boolean direct = ref instanceof SourceRef.Spec spec && Boolean.FALSE.equals(spec.srs());
         if (tables.isEmpty()) return Optional.empty();
-        var selected = withTables(source, tables, ref).scopedTo(pipeline.id(), !direct);
-        if (direct || pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY)
-            return Optional.of(selected);
-        return Optional.of(new SourceCaptureResolution(selected.sourceId, selected.config, selected.tables,
-                selected.srsKey, new MiningChainId(PipelineSourceConfig.chain(ref, source))));
+        return Optional.of(withTables(source, tables, ref).scopedTo(pipeline.id(), !direct));
+    }
+
+    /** Native scoped capture preparations give new shared readers their own coordinate. */
+    SourceCaptureResolution forNativeScope(PipelineResource pipeline) {
+        if (pipeline.sourceReference(sourceId) instanceof SourceRef.Spec spec && !spec.srs()
+                || pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY)
+            return this;
+        String isolated = SourceCaptureIdentity.pipelineShared(
+                config.connectorId(), config.settings(), srsKey, config.nodeConfig());
+        return new SourceCaptureResolution(sourceId, config, tables, srsKey, new MiningChainId(isolated));
     }
 
     /** Current diagnostic reads use the actual attached scope; retained run handles keep their original namespace. */
@@ -83,7 +89,7 @@ record SourceCaptureResolution(
             PipelineResource pipeline, SourceRef ref, SourceResource source, SourceModel discovered,
             boolean requireAttachment) {
         return forPipeline(pipeline,ref,source,discovered).flatMap(resolution -> store instanceof ThreeLayerStorePort nativeStore
-                ?nativeStore.sharedReading(pipeline,source,resolution,requireAttachment):Optional.of(resolution));
+                ?nativeStore.sharedReading(pipeline,source,resolution.forNativeScope(pipeline),requireAttachment):Optional.of(resolution));
     }
 
     /** Resolves the same recovery namespace as the corresponding capture run. */
@@ -106,11 +112,7 @@ record SourceCaptureResolution(
      */
     List<String> progressChainIds(String pipelineId) {
         return chainId.equals(MiningChainId.forChannel(config,srsKey,pipelineId,sourceId))
-                ? Stream.of(chainId.value(), SourceCaptureIdentity.pipelineShared(
-                                config.connectorId(), config.settings(), srsKey, config.nodeConfig()),
-                        scopedTo(pipelineId, true).chainId().value(), config.directCoordinate())
-                        .filter(java.util.Objects::nonNull).distinct().toList()
-                : List.of(chainId.value());
+                ?Stream.of(chainId.value(),scopedTo(pipelineId,true).chainId().value()).distinct().toList():List.of(chainId.value());
     }
 
     private static SourceCaptureResolution withTables(SourceResource source, List<String> tables) {
