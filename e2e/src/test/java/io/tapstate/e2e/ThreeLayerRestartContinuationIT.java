@@ -625,14 +625,15 @@ class ThreeLayerRestartContinuationIT {
                 version: tapstate/v1
                 kind: pipeline
                 id: native_resume
-                source: [ { id: input, srs: %s } ]
+                source: [ { id: input, srs: %s%s } ]
                 settings: { read_mode: %s }
                 serve:
                   from: orders
                   sync:
                     - source: %s
                       on_full_load: clear
-                """.formatted(!bounded,bounded?"snapshot_only":"snapshot_and_cdc",targetId));
+                """.formatted(!bounded,preImage ? ", nodeConfig: { preImage: true }" : "",
+                        bounded?"snapshot_only":"snapshot_and_cdc",targetId));
         return resources;
     }
 

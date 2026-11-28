@@ -80,9 +80,9 @@ class ThreeLayerSharedCaptureIT {
             var resources=new LinkedHashMap<String,String>();resources.put("views.tap.yml",control.artifact("views").orElseThrow().canonicalForm());
             resources.put("input.tap.yml",source("input",sourceUri,"orders, quiet",preImage));resources.put("second.tap.yml",source("second",secondUri,"items",preImage));
             resources.put("target_b.tap.yml",target("target_b",bUri));resources.put("target_c.tap.yml",target("target_c",cUri));
-            resources.put("reader_a.tap.yml",pipeline("reader_a",List.of("input","second"),"views",List.of("orders","quiet","items")));
-            resources.put("reader_b.tap.yml",pipeline("reader_b",List.of("input"),"target_b",List.of("orders","quiet")));
-            resources.put("reader_c.tap.yml",pipeline("reader_c",List.of("second"),"target_c",List.of("items")));
+            resources.put("reader_a.tap.yml",pipeline("reader_a",List.of("input","second"),"views",List.of("orders","quiet","items"),preImage));
+            resources.put("reader_b.tap.yml",pipeline("reader_b",List.of("input"),"target_b",List.of("orders","quiet"),preImage));
+            resources.put("reader_c.tap.yml",pipeline("reader_c",List.of("second"),"target_c",List.of("items"),preImage));
             control.apply(resources);control.discoverSchema("input","mongodb",sourceSettings(sourceUri, preImage));
             control.discoverSchema("second","mongodb",sourceSettings(secondUri, preImage));
             control.lifecycle("reader_c",LifecycleVerb.START);awaitRows(mongo,second,c,"items",BOUND);
@@ -669,7 +669,12 @@ class ThreeLayerSharedCaptureIT {
         return "version: tapstate/v1\nkind: source\nid: "+id+"\nconnector: mongodb\nconfig: { isUri: true, uri: \""+uri+"\" }\n";
     }
     private static String pipeline(String id,List<String> sources,String target,List<String> tables) {
-        String references=sources.stream().map(source -> "{ id: "+source+", srs: true }").collect(java.util.stream.Collectors.joining(", "));
+        return pipeline(id,sources,target,tables,false);
+    }
+
+    private static String pipeline(String id,List<String> sources,String target,List<String> tables,boolean preImage) {
+        String node = preImage ? ", nodeConfig: { preImage: true }" : "";
+        String references=sources.stream().map(source -> "{ id: "+source+", srs: true"+node+" }").collect(java.util.stream.Collectors.joining(", "));
         return "version: tapstate/v1\nkind: pipeline\nid: "+id+"\nsource: [ "+references+" ]\nsettings: { read_mode: snapshot_and_cdc }\n"
                 +"transforms:\n  - { id: "+id+"_step, from: [ "+String.join(", ",tables)+" ], type: filter, expr: \"op != 'x'\" }\n"
                 +"serve:\n  from: "+id+"_step\n  sync:\n    - source: "+target+"\n      on_full_load: clear\n";
@@ -816,7 +821,7 @@ class ThreeLayerSharedCaptureIT {
                 version: tapstate/v1
                 kind: pipeline
                 id: %s
-                source: [ { id: input, srs: true } ]
+                source: [ { id: input, srs: true, nodeConfig: { preImage: true } } ]
                 settings: { read_mode: snapshot_and_cdc }
                 serve:
                   from: orders

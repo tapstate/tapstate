@@ -47,10 +47,10 @@ class AlertSourceFailureIT {
                         version: tapstate/v1
                         kind: pipeline
                         id: source_alarm
-                        source: src_alarm
+                        source: %s
                         settings: { read_mode: snapshot_and_cdc }
                         view: { id: source_result, from: orders, primary_key: _id }
-                        """));
+                        """.formatted(masterFailure ? "{ id: src_alarm, nodeConfig: { preImage: true } }" : "src_alarm")));
                 Map<String, Object> sourceConfig = new LinkedHashMap<>(Map.of("uri", uri, "database", sourceDb));
                 if (masterFailure) {
                     sourceConfig.put("preImage", true);

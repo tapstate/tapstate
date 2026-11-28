@@ -302,7 +302,9 @@ class RestartKeepsThePositionIT {
                       sync:
                         - source: %s
                     """
-                    .formatted(pipelineId, SOURCE_ID, COLLECTION, TARGET_ID);
+                    .formatted(pipelineId,
+                            preImage ? "{ id: " + SOURCE_ID + ", nodeConfig: { preImage: true } }" : SOURCE_ID,
+                            COLLECTION, TARGET_ID);
         }
     }
 
