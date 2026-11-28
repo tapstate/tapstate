@@ -256,6 +256,52 @@ class PipelineConnectorExecutionsTest {
     }
 
     @Test
+    void restartingALegacySharedReaderKeepsItsOriginalConnectorArtifact() {
+        var f = new Fixture();
+        var source = isolatedSource();
+        var old = shared(source, CHAIN, OLD_HASH);
+        var requested = state(1, List.of(old), new Handoff(2, Phase.REQUESTED, List.of(), List.of()));
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(requested));
+        when(f.bindings.prepare(START, List.of(old))).thenReturn(
+                state(1, List.of(old), new Handoff(2, Phase.PREPARED, List.of(old), List.of())));
+        when(f.notes.origin(old.notes())).thenReturn(origin(source, OLD_HASH));
+
+        f.executions.prepare(START, List.of(source), CLAIM, ACTIVE);
+
+        verify(f.bindings).prepare(START, List.of(old));
+        verify(f.connectors).resolveRetained(f.notes, old.notes(), origin(source, OLD_HASH));
+        verify(f.connectors, never()).resolve(CONNECTOR);
+    }
+
+    @Test
+    void aNewSharedReaderUsesTheIsolatedChainEvenWhenTheLegacyPreparationExists() {
+        var f = new Fixture();
+        var source = isolatedSource();
+        var scope = PipelineConnectorExecutions.business(SCOPE);
+        String legacyCapture = SourceCaptureIdentity.sharedCapture(CHAIN);
+        var legacy = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS, CHAIN, legacyCapture,
+                SourceCaptureIdentity.physical(CONNECTOR, source.settings()), UUID.randomUUID().toString());
+        when(f.capture.read(scope, legacyCapture)).thenReturn(Optional.of(legacy));
+        var first = intent(SCOPE, 1, PipelineState.RUNNING);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(
+                state(0, List.of(), new Handoff(1, Phase.REQUESTED, List.of(), List.of()))));
+        var selected = shared(source, source.canonicalSharedChain(), NEW_HASH);
+        when(f.bindings.prepare(first, List.of(selected))).thenReturn(
+                state(0, List.of(), new Handoff(1, Phase.PREPARED, List.of(selected), List.of())));
+
+        f.executions.prepare(first, List.of(source), CLAIM, ACTIVE);
+
+        verify(f.consumers).find(key(CHAIN));
+        verify(f.bindings).prepare(first, List.of(selected));
+        verify(f.connectors, never()).resolveRetained(any(), any(), any());
+    }
+
+    private static PipelineConnectorExecutions.Node isolatedSource() {
+        return new PipelineConnectorExecutions.Node(SOURCE.id(), SOURCE.purpose(), CONNECTOR, SOURCE.settings(),
+                SourceCaptureIdentity.pipelineShared(CONNECTOR, SOURCE.settings(), "orders", Map.of()), Map.of(), CHAIN);
+    }
+
+    @Test
     void restartingWithTheSameHashKeepsItsExistingPrivateNoteOwner() {
         var f = new Fixture();
         var oldBinding = privateBinding(TARGET, NEW_HASH);

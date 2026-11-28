@@ -145,6 +145,44 @@ class ConnectorNoteOriginTest {
     }
 
     @Test
+    void retainedNodeSettingsKeepAnExplicitNullSeparateFromAnOmittedSetting() {
+        String schema = """
+                {"configOptions":{
+                  "connection":{"properties":{"endpoint":{"type":"string"}}},
+                  "node":{"properties":{"endpoint":{"type":"string"},"autoClearSlot":{"type":"boolean"}}}
+                }}
+                """;
+        var ref = new ConnectorRef(List.of(), "unused", "2.0.8", null, schema, "a".repeat(64), false);
+        var settings = Map.<String, Object>of("endpoint", "catalog", "autoClearSlot", false);
+        Map<String, Object> node = new LinkedHashMap<>();
+        node.put("autoClearSlot", null);
+        var retained = ConnectorNoteOrigin.capturePipeline("postgres", ref, settings, node);
+        var before = ConnectorNoteOrigin.capturePipeline("postgres", ref, settings, Map.of());
+        node.clear();
+
+        var reopened = ConnectorNoteOrigin.pipelineSettings(retained);
+        assertThat(reopened.node()).containsEntry("autoClearSlot", null).doesNotContainKey("endpoint");
+        assertThat(reopened.connection()).containsEntry("endpoint", "catalog").containsEntry("autoClearSlot", null);
+        assertThat(ConnectorNoteOrigin.pipelineSettings(before).connection()).containsOnly(Map.entry("endpoint", "catalog"));
+        assertThat(ConnectorNoteOrigin.matches(retained, "postgres", ref.contentHash(), settings, node)).isFalse();
+        assertThat(ConnectorNoteOrigin.matches(retained, "postgres", ref.contentHash(), Map.of("endpoint", "other"), null)).isFalse();
+        assertThat(ConnectorNoteOrigin.matches(retained, "postgres", ref.contentHash(), settings, null)).isTrue();
+    }
+
+    @Test
+    void aSavedNumberThatCannotFitTheConnectorFieldIsRefused() {
+        String schema = """
+                {"configOptions":{"node":{"properties":{
+                  "maximumQueueSize":{"type":"string","x-component":"InputNumber"}
+                }}}}
+                """;
+        assertThatThrownBy(() -> PdkConnector.pipelineSettings("postgres", schema, Map.of(),
+                Map.of("maximumQueueSize", (long) Integer.MAX_VALUE + 1)))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(ConnectorError.CONFIG_TYPE_MISMATCH));
+    }
+
+    @Test
     void malformedSettingsDiagnosticsDoNotRetainTheSecretInput() {
         var origin = new io.tapstate.spi.store.RequiredNoteOrigin("mongo", "a".repeat(64),
                 "not-json-secret-sentinel".getBytes(java.nio.charset.StandardCharsets.UTF_8));

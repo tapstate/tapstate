@@ -1500,6 +1500,26 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void legacySharedStartResumesTheExistingMembershipAfterAClaimChanges(boolean claimChanged) {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var prior = claimChanged
+                    ? new WorkloadClaimFence(PIPELINE.key(), PIPELINE.owner(), PIPELINE.claimGeneration() - 1,
+                            PIPELINE.executionGeneration(), PIPELINE.topologyRevision())
+                    : PIPELINE;
+            var held = ownedShared(f, false, run -> run.startCapture("flow", f.snapshot(), f.models()),
+                    () -> {}, false, prior);
+            var consumers = f.sources.srs(BUSINESS, () -> {}).consumers();
+            var context = new SrsConsumerContext(new SrsConsumerKey(held.chain(), "flow", "input"), 7);
+            verify(f.configuration, never()).issueFirstCreate(any());
+            verify(consumers).findMembership(context.key());
+            verify(consumers, times(claimChanged ? 1 : 0)).attach(context, 1, Set.of("orders"), PIPELINE);
+            verify(consumers, never()).attach(eq(context), eq(0L), anySet(), any());
+            assertThat(held.run().captureBindings().logged().get("input").run().context()).isEqualTo(context);
+        }
+    }
+
     private static OwnedShared ownedShared(Fixture f) {
         return ownedShared(f,false);
     }
@@ -1512,32 +1532,46 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
     private static OwnedShared ownedShared(Fixture f, boolean openPort,
             java.util.function.Consumer<PipelineCaptureCoordinator> start, Runnable afterPort, boolean realTail) {
-        String canonical=SHARED_CHAIN,physical="srs-recovery-"+"b".repeat(64),operation=UUID.randomUUID().toString();
+        return ownedShared(f, openPort, start, afterPort, realTail, null);
+    }
+
+    private static OwnedShared ownedShared(Fixture f, boolean openPort,
+            java.util.function.Consumer<PipelineCaptureCoordinator> start, Runnable afterPort, boolean realTail,
+            WorkloadClaimFence legacyFence) {
+        String canonical=legacyFence == null ? SHARED_CHAIN : BOUNDED_CHAIN;
+        String physical="srs-recovery-"+"b".repeat(64),operation=UUID.randomUUID().toString();
         String captureId=SourceCaptureIdentity.sharedCapture(canonical);
         var prepared=new CapturePreparation(BUSINESS,CapturePreparation.Mode.SHARED_SRS,physical,captureId,
                 SourceCaptureIdentity.physical(f.source.connector(),f.source.config()),operation,canonical,UUID.randomUUID().toString());
         var capture=new WorkloadClaim(new WorkloadClaimKey("cluster",WorkloadClaimType.CAPTURE,captureId),OWNER,4,2,1,Instant.now().plusSeconds(60));
         var context=new SrsConsumerContext(new SrsConsumerKey(physical,"flow","input"),7);
-        var membership=new SrsConsumerMembership(context,1,false,Set.of("orders"),PIPELINE);
+        long revision = legacyFence != null && !legacyFence.equals(PIPELINE) ? 2 : 1;
+        var membership=new SrsConsumerMembership(context,revision,false,Set.of("orders"),PIPELINE);
         var chains=mock(SrsChainStore.class);var models=mock(SrsModelStore.class);var consumers=consumerStore();
-        var chain=new AtomicReference<>(new SrsChainState(physical,captureId,"1h",0,Set.of("orders"),Set.of(),0,null,null,1,1));
+        var chain=new AtomicReference<>(new SrsChainState(physical,captureId,"1h",0,Set.of("orders"),Set.of(),0,null,null,1,revision));
         var cursor=new ConsumerOffset(context.key().consumerId(),Map.of("orders",-1L),null,List.of(),null,0,Map.of(),ConsumerProgressKind.SRS);
-        var progress=new AtomicReference<>(new SrsConsumerProgress(context,1,0,cursor,null));
+        var progress=new AtomicReference<>(new SrsConsumerProgress(context,revision,0,cursor,null));
         when(f.configuration.issueFirstCreate(any())).thenReturn(new CaptureCreationResult.AlreadyIssued(prepared));
         when(f.configuration.inspectSharedHistory(eq(prepared),anyString(),anyString(),anyString(),anyString())).thenReturn(new CaptureSharedHistory(prepared,true));
         when(f.cache.load(prepared)).thenReturn(new CaptureCacheState(prepared,WorkloadClaimFence.from(capture),Optional.of(chain.get())));
         org.mockito.Mockito.doAnswer(call -> f.ownership.acquire(call.getArgument(0))).when(f.ownership).acquireInitial(any());
         when(f.ownership.acquire(any())).thenReturn(new CaptureOwnership.Permit(true,capture));
         when(consumers.find(context.key())).thenReturn(Optional.of(membership));
+        if (legacyFence != null) {
+            var original = new SrsConsumerMembership(context, 1, false, Set.of("orders"), legacyFence);
+            when(f.configuration.read(BUSINESS, captureId)).thenReturn(Optional.of(prepared));
+            when(consumers.findMembership(context.key())).thenReturn(Optional.of(original));
+            when(consumers.attach(context, 1, Set.of("orders"), PIPELINE)).thenReturn(Optional.of(membership));
+        }
         when(consumers.progress(context)).thenAnswer(ignored -> Optional.of(progress.get()));
         when(consumers.attached(physical)).thenReturn(new SrsConsumerTopology(BUSINESS,physical,1,List.of(membership)));
-        when(consumers.startReadingAfter(eq(context),eq(1L),eq(0L),anyMap(),eq(PIPELINE))).thenAnswer(call -> {
-            progress.set(new SrsConsumerProgress(context,1,1,cursor,null,null,call.getArgument(3)));return true;
+        when(consumers.startReadingAfter(eq(context),eq(revision),eq(0L),anyMap(),eq(PIPELINE))).thenAnswer(call -> {
+            progress.set(new SrsConsumerProgress(context,revision,1,cursor,null,null,call.getArgument(3)));return true;
         });
         when(chains.load(physical)).thenAnswer(ignored -> Optional.of(chain.get()));
         when(chains.requestTables(eq(physical),anySet(),any())).thenAnswer(ignored -> chain.get());
         when(chains.openEpoch(eq(physical),eq(0L),any())).thenAnswer(ignored -> {
-            chain.set(new SrsChainState(physical,captureId,"1h",1,Set.of("orders"),Set.of("orders"),0,null,null,1,1));
+            chain.set(new SrsChainState(physical,captureId,"1h",1,Set.of("orders"),Set.of("orders"),0,null,null,1,revision));
             return OptionalLong.of(1);
         });
         when(chains.publishServingTables(eq(physical),eq(1L),anySet(),any())).thenReturn(true);

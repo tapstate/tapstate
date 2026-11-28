@@ -23,6 +23,7 @@ import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -67,6 +68,19 @@ class LegacySharedCaptureTest {
 
         var newcomer = new PipelineIntentScope("cluster", 1, "cache", "newcomer", 7);
         assertThat(LegacySharedCapture.find(newcomer, current, RETAINED, () -> consumers)).isEmpty();
+    }
+
+    @Test
+    void aCurrentMemberCannotResumeLegacyHistoryForAnotherPhysicalSource() {
+        var consumers = mock(SrsConsumerStore.class);
+        when(consumers.findMembership(KEY)).thenReturn(Optional.of(membership(ORIGINAL.stateGeneration(), false)));
+        var anotherSource = new CapturePreparation(RETAINED.scope(), RETAINED.mode(), RETAINED.chainId(),
+                RETAINED.captureId(), SourceCaptureIdentity.physical(CONNECTOR, Map.of("database", "inventory")),
+                RETAINED.preparationId(), RETAINED.canonicalChainId(), RETAINED.birthPreparationId());
+
+        assertThatThrownBy(() -> LegacySharedCapture.find(ORIGINAL, resolution(Map.of()), anotherSource, () -> consumers))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.WORKLOAD_CLAIM_FENCED));
     }
 
     private static SourceCaptureResolution resolution(Map<String, Object> nodeConfig) {

@@ -75,6 +75,80 @@ class SharedSrsObservationRoutingTest {
         assertThat(chains.progressChainsOf("flow")).containsExactly(physical);
         verify(meta,never()).read(canonical);verify(captures,never()).issueFirstCreate(any());
     }
+    @Test
+    void anExistingLegacyReaderKeepsItsOwnConfirmedPositionUntilItsMembershipIsDetached() {
+        var legacy = legacyPreparation("srs-recovery-previous");
+        var member = legacyMember(legacy);
+        when(consumers.findMembership(member.context().key())).thenReturn(Optional.of(member));
+        var position = new ChainPosition(new SourceOrder(1, 5), "legacy-confirmation");
+        var offset = new ConsumerOffset(member.context().key().consumerId(), Map.of("orders", 5L),
+                position, List.of(), null, 0L, Map.of("orders", position), ConsumerProgressKind.SRS);
+        when(consumers.observationCursor(member.context())).thenReturn(Optional.of(offset));
+
+        var positions = new StoreBackedSinkPositions(port);
+        assertThat(positions.apply("flow")).containsOnly(entry("orders", "legacy-confirmation"));
+        verify(consumers, never()).observationCursor(topology(2).consumers().getFirst().context());
+
+        when(consumers.findMembership(member.context().key())).thenReturn(Optional.of(
+                new SrsConsumerMembership(member.context(), 2, true, Set.of(), member.commandFence())));
+        assertThat(positions.apply("flow")).containsOnly(entry("orders", "new-physical-confirmation"));
+    }
+
+    @Test
+    void aRetainedLegacyBindingCannotAuthorizeAReadWithoutTheOriginalMembership() {
+        var legacy = legacyPreparation("mck-stable");
+        var member = legacyMember(legacy);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 2);
+        var notes = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(scope, legacy.canonicalChainId()), 1);
+        var binding = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE, source.connector(),
+                "1.0", "a".repeat(64), notes, legacy.captureId(), legacy.chainId());
+        when(configuration.intents().connectorBindings().load(scope)).thenReturn(
+                Optional.of(new ConnectorRunBindings(scope, 1, List.of(binding), null)));
+
+        assertThatThrownBy(() -> new StoreBackedSinkPositions(port).apply("flow"))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        verify(consumers).findMembership(member.context().key());
+        verify(consumers, never()).observationCursor(any());
+    }
+
+    @Test
+    void topologyNamesTheClaimOfTheAttachedLegacyCaptureAndTheIsolatedIdForAnUnpreparedPipeline() {
+        var legacy = legacyPreparation("srs-recovery-previous");
+        var member = legacyMember(legacy);
+        when(consumers.findMembership(member.context().key())).thenReturn(Optional.of(member));
+        var preparations = mock(PipelineStatePreparations.class);
+        when(configuration.preparations()).thenReturn(preparations);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 2);
+        var issuer = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
+                new WorkloadOwner("node", "boot"), 1, 0, 1);
+        when(preparations.read("flow")).thenReturn(Optional.of(new PipelinePreparation("flow", 2,
+                PipelinePreparation.Phase.COMPLETE, scope, UUID.randomUUID().toString(), issuer)));
+
+        var topology = new StoreBackedPipelineCaptures(port);
+        assertThat(topology.captureIds("flow")).containsExactly(legacy.captureId());
+
+        when(preparations.read("flow")).thenReturn(Optional.of(new PipelinePreparation("flow", 2,
+                PipelinePreparation.Phase.UNASSIGNED, null, null, null)));
+        assertThat(topology.captureIds("flow")).containsExactly(preparation.captureId());
+    }
+
+    private CapturePreparation legacyPreparation(String chain) {
+        String original = "mck-stable";
+        String operation = UUID.randomUUID().toString();
+        var legacy = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, chain,
+                SourceCaptureIdentity.sharedCapture(original), preparation.sourceIdentityHash(), operation,
+                original, chain.equals(original) ? operation : UUID.randomUUID().toString());
+        when(captures.read(BUSINESS, legacy.captureId())).thenReturn(Optional.of(legacy));
+        return legacy;
+    }
+
+    private SrsConsumerMembership legacyMember(CapturePreparation legacy) {
+        var fence = topology(2).consumers().getFirst().commandFence();
+        var context = new SrsConsumerContext(new SrsConsumerKey(legacy.chainId(), "flow", "input"), 2);
+        return new SrsConsumerMembership(context, 1, false, Set.of("orders"), fence);
+    }
+
     @Test void observingOnePipelineDoesNotReadASiblingConsumersSnapshot() {
         var target = topology(2).consumers().getFirst();
         var siblingContext = new SrsConsumerContext(new SrsConsumerKey(physical,"sibling","input"),1);

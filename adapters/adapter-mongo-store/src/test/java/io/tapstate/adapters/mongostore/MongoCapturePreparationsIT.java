@@ -270,6 +270,26 @@ class MongoCapturePreparationsIT {
     }
 
     @Test
+    void legacyRoutingRequiresTheNamedMembershipAndRejectsOrphanedProgress() {
+        withFixture(CapturePreparation.Mode.SHARED_SRS, f -> {
+            var created = f.preparations().createFirst(f.issue(f.request));
+            var original = f.request.pipeline();
+            var key = new SrsConsumerKey(created.preparation().chainId(), original.pipelineId(), f.request.sourceId());
+            var context = new SrsConsumerContext(key, original.stateGeneration());
+            var consumers = f.domain.runtimeSrs(f.scope, ACTIVE).consumers();
+
+            assertThat(consumers.findMembership(key)).isEmpty();
+            var member = consumers.attach(context, 0, Set.of("orders"), f.request.originalPipeline()).orElseThrow();
+            assertThat(consumers.findMembership(key)).contains(member);
+            assertThat(consumers.findMembership(new SrsConsumerKey(key.miningChainId(), "newcomer", key.sourceId()))).isEmpty();
+
+            var rows = SystemCollections.SRS_CONSUMERS.on(f.cache);
+            assertThat(rows.deleteOne(new Document("_id.consumer", key.consumerId())).getDeletedCount()).isOne();
+            assertCode(() -> consumers.findMembership(key), IoError.SRS_CONSUMER_UNAVAILABLE);
+        });
+    }
+
+    @Test
     void sharedHistoryInspectionRejectsAConflictingPriorPhysicalIdentity() {
         sharedHistoryInspectionRefusesConflictingOrIncompleteFactsWithoutRepair("physical");
     }
