@@ -85,20 +85,20 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
     public SourceModel discoverStructure(ConnectionConfig config) { return discover(config,false); }
 
     public SourceModel discoverPipelineStructure(ConnectionConfig config) {
-        return discover(PdkConnector.openPipelineSource(config.connectorId(),
+        return discover(config.id(), PdkConnector.openPipelineSource(config.connectorId(),
                 provisioner.resolve(config.connectorId()), config.settings(), config.nodeConfig(),
                 null, null, null, null), false);
     }
 
     private SourceModel discover(ConnectionConfig config, boolean countRows) {
-        return discover(PdkConnector.open(config.connectorId(), provisioner.resolve(config.connectorId()),
-                config.settings()), countRows);
+        return discover(config.id(), PdkConnector.open(config.connectorId(),
+                provisioner.resolve(config.connectorId()), config.settings()), countRows);
     }
 
-    private SourceModel discover(PdkConnector connector, boolean countRows) {
+    private SourceModel discover(String source, PdkConnector connector, boolean countRows) {
         try {
             List<TapTable> tables = drive(connector);
-            return entered(config.id(), toSourceModel(tables, countRows?counts(connector,tables):Map.of(), null));
+            return entered(source, toSourceModel(tables, countRows?counts(connector,tables):Map.of(), null));
         } finally {
             connector.stopQuietly();
             connector.close();
