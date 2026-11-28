@@ -109,6 +109,10 @@ public final class LatencyWitness {
         return target(file, delegate, LatencyWitness::identity);
     }
 
+    static WriteRecordFunction unwindBacklogTarget(Path file, WriteRecordFunction delegate) {
+        return target(file, delegate, event -> identity(event, true));
+    }
+
     static WriteRecordFunction snapshotTarget(Path file, WriteRecordFunction delegate) {
         return target(file, delegate, LatencyWitness::snapshotKey);
     }
@@ -203,6 +207,10 @@ public final class LatencyWitness {
     }
 
     private static String identity(TapRecordEvent event) {
+        return identity(event, false);
+    }
+
+    private static String identity(TapRecordEvent event, boolean expanded) {
         Map<String, Object> row;
         int operation;
         switch (event) {
@@ -211,10 +219,15 @@ public final class LatencyWitness {
             case TapDeleteRecordEvent delete -> { operation = 2; row = delete.getBefore(); }
             default -> { return "invalid"; }
         }
-        if (row == null || !(row.get("_id") instanceof Number key) || event.getReferenceTime() == null) {
+        if (row == null || !(row.get(expanded ? "parent_identity" : "_id") instanceof Number key)
+                || event.getReferenceTime() == null) {
             return "invalid";
         }
-        return operation + "\t" + key.longValue() + "\t" + event.getReferenceTime();
+        String identity = operation + "\t" + key.longValue() + "\t" + event.getReferenceTime();
+        if (expanded) {
+            return row.get("k") instanceof Number element ? identity + "\t" + element.longValue() : "invalid";
+        }
+        return identity;
     }
 
     private static String snapshotKey(TapRecordEvent event) {

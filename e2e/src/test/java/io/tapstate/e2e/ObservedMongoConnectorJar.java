@@ -34,8 +34,10 @@ final class ObservedMongoConnectorJar {
         return build(original, witness, delegate, resource, null);
     }
 
-    static byte[] buildBacklogProbe(byte[] original, Path witness, Path delegate) throws IOException, URISyntaxException {
-        return build(original, witness, delegate, "mongo-backlog-witness-path.txt", null);
+    static byte[] buildBacklogProbe(byte[] original, Path witness, Path delegate, boolean unwind)
+            throws IOException, URISyntaxException {
+        String resource = unwind ? "mongo-unwind-backlog-witness-path.txt" : "mongo-backlog-witness-path.txt";
+        return build(original, witness, delegate, resource, null);
     }
 
     static byte[] buildSnapshotProbe(byte[] original, Path witness, Path delegate, BenchmarkSnapshotProbe.Mode mode)

@@ -21,12 +21,15 @@ import org.bson.BsonDocument;
 final class BenchmarkBacklogProbe implements AutoCloseable {
     static final String PROTOCOL = "mongo-backlog-pdk-ack-v1";
     static final String JOIN_PROTOCOL = "mongo-join-backlog-pdk-upsert-ack-v1";
+    static final String UNWIND_PROTOCOL = "mongo-unwind-backlog-pdk-member-ack-v1";
     private final Path source;
     private final UnaryOperator<Event> outputIdentity;
+    private final int outputElements;
     private boolean started;
 
-    BenchmarkBacklogProbe(Path source, boolean join) {
+    BenchmarkBacklogProbe(Path source, boolean join, int outputElements) {
         this.source = source;
+        this.outputElements = outputElements;
         outputIdentity = join ? BenchmarkBacklogProbe::joinOutputIdentity : event -> event;
     }
 
@@ -70,10 +73,26 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
             records.add(new SourceRecord(fields[3], BenchmarkLatencyProbe.event(fields),
                     BsonDocument.parse(fields[4]), Long.parseLong(fields[5])));
         }
-        return verify(batch, records, BenchmarkLatencyProbe.read(sibling(".ack"), true),
-                startEpochMillis, observedEpochMillis, expectsWrite, outputIdentity);
+        if (outputElements == 0) {
+            return verify(batch, records, BenchmarkLatencyProbe.read(sibling(".ack"), true),
+                    startEpochMillis, observedEpochMillis, expectsWrite, outputIdentity);
+        }
+        var confirmations = new ArrayList<OutputConfirmation>();
+        for (String line : Files.readAllLines(sibling(".ack"))) {
+            String[] fields = line.split("\t", -1);
+            if (fields.length != 5) {
+                throw new IllegalArgumentException("Unrecognized expanded target backlog evidence");
+            }
+            confirmations.add(new OutputConfirmation(
+                    new OutputIdentity(BenchmarkLatencyProbe.event(fields), Integer.parseInt(fields[3])),
+                    Long.parseLong(fields[4])));
+        }
+        return verifyOutputs(batch, records, confirmations, startEpochMillis, observedEpochMillis,
+                expectsWrite, outputIdentity, outputElements);
     }
 
+    record OutputIdentity(Event event, int element) {}
+    record OutputConfirmation(OutputIdentity identity, long ackMillis) {}
     record SourceRecord(String stream, Event event, BsonDocument token, long readEpochMillis) {}
     record SourceTail(int events, BsonDocument token, long readEpochMillis) {}
     record Reading(long durationMillis, long startEpochMillis, long targetAckEpochMillis,
@@ -86,6 +105,15 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
 
     static Reading verify(PhaseReport batch, List<SourceRecord> sourceRecords, List<Confirmation> confirmations,
             long startEpochMillis, long observedEpochMillis, Predicate<Event> expectsWrite, UnaryOperator<Event> outputIdentity) {
+        var outputs = confirmations.stream().map(ack -> new OutputConfirmation(new OutputIdentity(ack.event(), 0),
+                ack.ackMillis())).toList();
+        return verifyOutputs(batch, sourceRecords, outputs, startEpochMillis, observedEpochMillis,
+                expectsWrite, outputIdentity, 1);
+    }
+
+    static Reading verifyOutputs(PhaseReport batch, List<SourceRecord> sourceRecords, List<OutputConfirmation> confirmations,
+            long startEpochMillis, long observedEpochMillis, Predicate<Event> expectsWrite,
+            UnaryOperator<Event> outputIdentity, int outputElements) {
         if (!batch.complete() || batch.streams().isEmpty()) {
             throw new IllegalArgumentException("The fixed source batch is incomplete");
         }
@@ -120,19 +148,22 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
             sourceTails.put(input.getKey(), new SourceTail(records.size(), last.token(), last.readEpochMillis()));
         }
 
-        var required = new HashMap<Event, List<Long>>();
+        var required = new HashMap<OutputIdentity, List<Long>>();
         readTimes.forEach((input, time) -> {
             if (expectsWrite.test(input)) {
-                required.computeIfAbsent(outputIdentity.apply(input), ignored -> new ArrayList<>()).add(time);
+                Event output = outputIdentity.apply(input);
+                for (int element = 0; element < outputElements; element++) {
+                    required.computeIfAbsent(new OutputIdentity(output, element), ignored -> new ArrayList<>()).add(time);
+                }
             }
         });
-        var confirmed = new HashMap<Event, List<Long>>();
+        var confirmed = new HashMap<OutputIdentity, List<Long>>();
         long lastAck = startEpochMillis;
         for (var confirmation : confirmations) {
-            if (!required.containsKey(confirmation.event()) || confirmation.ackMillis() > observedEpochMillis) {
+            if (!required.containsKey(confirmation.identity()) || confirmation.ackMillis() > observedEpochMillis) {
                 throw new IllegalArgumentException("A target confirmation was out of window or outside the batch");
             }
-            confirmed.computeIfAbsent(confirmation.event(), ignored -> new ArrayList<>()).add(confirmation.ackMillis());
+            confirmed.computeIfAbsent(confirmation.identity(), ignored -> new ArrayList<>()).add(confirmation.ackMillis());
             lastAck = Math.max(lastAck, confirmation.ackMillis());
         }
         if (!confirmed.keySet().equals(required.keySet()) || lastAck <= startEpochMillis) {

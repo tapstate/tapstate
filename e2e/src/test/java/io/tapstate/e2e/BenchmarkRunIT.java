@@ -292,10 +292,11 @@ class BenchmarkRunIT {
                 && text(definition, "mode").equals("live-latency")
                 && (mapLatency || jsLatency || filteredLatency || copyLatency || unionLatency);
         boolean joinBacklog = caseId.equals("join.backlog.basic.standard");
+        boolean unwindBacklog = caseId.equals("unwind.backlog.basic.standard");
         boolean backlogProbe = evidence.request.getBoolean("backlog_completion_probe", org.bson.BsonBoolean.FALSE).getValue()
                 && List.of("copy.backlog.fixed-iud.standard", "filter.backlog.basic.standard",
                         "union.backlog.basic.standard", "map.backlog.basic.standard", "js.backlog.basic.standard",
-                        "join.backlog.basic.standard").contains(caseId);
+                        "join.backlog.basic.standard", "unwind.backlog.basic.standard").contains(caseId);
         boolean snapshotMode = text(definition, "mode").equals("snapshot");
         String spec = text(definition, "spec");
         boolean operatorSnapshot = operators != null && snapshotMode
@@ -346,7 +347,7 @@ class BenchmarkRunIT {
             Path delegate = folder.resolve(delegateFolder).resolve("mongodb.jar");
             Files.createDirectory(delegate.getParent());
             byte[] original = Files.readAllBytes(artifact);
-            Files.write(connector, backlogProbe ? ObservedMongoConnectorJar.buildBacklogProbe(original, witness, delegate)
+            Files.write(connector, backlogProbe ? ObservedMongoConnectorJar.buildBacklogProbe(original, witness, delegate, unwindBacklog)
                     : ObservedMongoConnectorJar.buildLatencyProbe(original, witness, delegate, unionLatency));
             String latencyProtocol = switch (caseId) {
                 case "map.live.basic.standard" -> BenchmarkLatencyProbe.MAP_PROTOCOL;
@@ -356,7 +357,11 @@ class BenchmarkRunIT {
                 case "union.live.basic.standard" -> BenchmarkLatencyProbe.UNION_PROTOCOL;
                 default -> BenchmarkLatencyProbe.PROTOCOL;
             };
-            String backlogProtocol = joinBacklog ? BenchmarkBacklogProbe.JOIN_PROTOCOL : BenchmarkBacklogProbe.PROTOCOL;
+            String backlogProtocol = switch (caseId) {
+                case "join.backlog.basic.standard" -> BenchmarkBacklogProbe.JOIN_PROTOCOL;
+                case "unwind.backlog.basic.standard" -> BenchmarkBacklogProbe.UNWIND_PROTOCOL;
+                default -> BenchmarkBacklogProbe.PROTOCOL;
+            };
             evidence.result.put(backlogProbe ? "backlog_probe" : "latency_probe",
                     Map.of("protocol", backlogProbe ? backlogProtocol : latencyProtocol,
                     "original_connector_sha256", digest(artifact), "probe_connector_sha256", digest(connector),
@@ -364,6 +369,8 @@ class BenchmarkRunIT {
         } else {
             Files.copy(artifact, connector);
         }
+        int outputElements = unwindBacklog ? number(definition.getDocument("workload_spec").getDocument("scenario")
+                .getDocument("inputs").getDocument("parents"), "element_count") : 0;
         boolean requiresTestCommands = slowTarget || text(definition, "id").equals(HANDOFF);
         try (var owned = requiresTestCommands ? BenchmarkTargetLimit.newReplicaSet() : null) {
             if (owned != null) {
@@ -377,7 +384,7 @@ class BenchmarkRunIT {
                 var sourceDb = client.getDatabase(sourceName).withWriteConcern(WriteConcern.MAJORITY);
                 var targetDb = client.getDatabase(targetName).withReadConcern(ReadConcern.MAJORITY);
                 try (var latency = latencyProbe ? new BenchmarkLatencyProbe(witness, sourceDb, filteredLatency) : null;
-                        var backlog = backlogProbe ? new BenchmarkBacklogProbe(witness, joinBacklog) : null;
+                        var backlog = backlogProbe ? new BenchmarkBacklogProbe(witness, joinBacklog, outputElements) : null;
                         var snapshot = snapshotProbe ? new BenchmarkSnapshotProbe(witness, snapshotProof) : null) {
                     runMongo(entry, definition, evidence, folder, operators, hot, baseLengths, seeds, sourceUri, targetUri,
                             sourceDb, targetDb, client.getDatabase("admin"), limited, latency, backlog, snapshot);

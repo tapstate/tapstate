@@ -3,6 +3,8 @@ package io.tapstate.e2e;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import io.tapstate.e2e.BenchmarkBacklogProbe.OutputConfirmation;
+import io.tapstate.e2e.BenchmarkBacklogProbe.OutputIdentity;
 import io.tapstate.e2e.BenchmarkBacklogProbe.SourceRecord;
 import io.tapstate.e2e.BenchmarkLatencyProbe.Confirmation;
 import io.tapstate.e2e.BenchmarkLatencyProbe.Event;
@@ -10,6 +12,7 @@ import io.tapstate.e2e.benchmark.MongoWorkloadGenerator.Operations;
 import io.tapstate.e2e.benchmark.MongoWorkloadGenerator.PhaseReport;
 import io.tapstate.e2e.benchmark.MongoWorkloadGenerator.Position;
 import io.tapstate.e2e.benchmark.MongoWorkloadGenerator.StreamReport;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.bson.BsonDocument;
@@ -84,6 +87,23 @@ class BenchmarkBacklogProbeTest {
         assertThrows(IllegalArgumentException.class, () -> BenchmarkBacklogProbe.verify(batch, reads,
                 List.of(new Confirmation(LEFT.event(), 2_008), new Confirmation(LEFT.event(), 2_009)),
                 2_000, 2_100, event -> true, BenchmarkBacklogProbe::joinOutputIdentity));
+    }
+
+    @Test
+    void unwindRequiresEachExpandedMemberEvenWhenTheConfirmationCountMatches() {
+        var acknowledgements = new ArrayList<OutputConfirmation>();
+        for (SourceRecord record : List.of(LEFT, RIGHT)) {
+            for (int element = 0; element < 4; element++) {
+                acknowledgements.add(new OutputConfirmation(new OutputIdentity(record.event(), element), 2_020 + element));
+            }
+        }
+        var reading = BenchmarkBacklogProbe.verifyOutputs(batch(), List.of(LEFT, RIGHT), acknowledgements,
+                2_000, 2_100, event -> true, event -> event, 4);
+        assertEquals(8, reading.confirmedWrites());
+        assertEquals(23, reading.durationMillis());
+        acknowledgements.set(1, acknowledgements.getFirst());
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkBacklogProbe.verifyOutputs(
+                batch(), List.of(LEFT, RIGHT), acknowledgements, 2_000, 2_100, event -> true, event -> event, 4));
     }
 
     private static SourceRecord record(String stream, long key, String token, long readMillis) {
