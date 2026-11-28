@@ -10,6 +10,10 @@ import java.util.Map;
 /** The bounded cause of one scoped FAILED checkpoint, with the identity that committed it. */
 final class MongoTerminalFailure {
     static final String FIELD = "terminalFailure";
+    private static final String CLAIM_GENERATION = "claimGeneration";
+    private static final String EXECUTION_GENERATION = "executionGeneration";
+    private static final String PARAMS = "params";
+    private static final String DIAGNOSTIC = "diagnostic";
     private static final int MAX_SUMMARY_BYTES = 8 * 1024;
     private static final int MAX_RECORD_BYTES = 256 * 1024;
 
@@ -17,19 +21,19 @@ final class MongoTerminalFailure {
 
     static Document encode(long epoch, WorkloadClaimFence claim, ObservationFailure failure) {
         var value = new Document("formatVersion", 1).append("epoch", epoch)
-                .append("claimGeneration", claim.claimGeneration()).append("executionGeneration", claim.executionGeneration())
-                .append("code", failure.code()).append("params", new Document(new LinkedHashMap<>(failure.params())));
+                .append(CLAIM_GENERATION, claim.claimGeneration()).append(EXECUTION_GENERATION, claim.executionGeneration())
+                .append("code", failure.code()).append(PARAMS, new Document(new LinkedHashMap<>(failure.params())));
         if (size(value) > MAX_SUMMARY_BYTES) {
             for (int characters = 256; characters > 0 && size(value) > MAX_SUMMARY_BYTES; characters /= 2) {
                 var params = new Document();
                 for (var entry : failure.params().entrySet()) params.put(entry.getKey(), clip(entry.getValue(), characters));
-                value.put("params", params);
+                value.put(PARAMS, params);
             }
-            if (size(value) > MAX_SUMMARY_BYTES) value.put("params", new Document());
+            if (size(value) > MAX_SUMMARY_BYTES) value.put(PARAMS, new Document());
         }
         if (!failure.diagnostic().isEmpty()) {
-            value.put("diagnostic", MongoRuntimeDiagnostic.document(failure.diagnostic()));
-            if (size(value) > MAX_RECORD_BYTES) value.remove("diagnostic");
+            value.put(DIAGNOSTIC, MongoRuntimeDiagnostic.document(failure.diagnostic()));
+            if (size(value) > MAX_RECORD_BYTES) value.remove(DIAGNOSTIC);
         }
         return value;
     }
@@ -39,13 +43,13 @@ final class MongoTerminalFailure {
         // owner can report the old terminal epoch, but a newly allocated execution cannot inherit it.
         if (!(state.get(FIELD) instanceof Document value) || !Integer.valueOf(1).equals(value.get("formatVersion"))
                 || !Long.valueOf(epoch).equals(value.get("epoch"))
-                || !claim.getLong("executionGeneration").equals(value.get("executionGeneration"))
-                || !(value.get("claimGeneration") instanceof Long generation)
-                || generation < 1 || generation > claim.getLong("claimGeneration")
+                || !claim.getLong(EXECUTION_GENERATION).equals(value.get(EXECUTION_GENERATION))
+                || !(value.get(CLAIM_GENERATION) instanceof Long generation)
+                || generation < 1 || generation > claim.getLong(CLAIM_GENERATION)
                 || !(value.get("code") instanceof String code) || code.isBlank()
-                || !(value.get("params") instanceof Document params)) return null;
+                || !(value.get(PARAMS) instanceof Document params)) return null;
         var summary = new Document(value);
-        Object detail = summary.remove("diagnostic");
+        Object detail = summary.remove(DIAGNOSTIC);
         if (size(summary) > MAX_SUMMARY_BYTES) return null;
         var safe = new LinkedHashMap<String, String>();
         for (var entry : params.entrySet()) {

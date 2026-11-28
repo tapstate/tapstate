@@ -457,13 +457,17 @@ class MongoCachePipelineStoresIT {
             assertThat(original.fail("orders", 0, AT, stale)).isEqualTo(new CasOutcome.Fenced(1));
             var observations = f.domain().pipelineObservations(SCOPE);
             assertThat(observations.read("orders").orElseThrow().failure()).isEqualTo(cause);
+            var measured = new Observation("orders", PipelineState.FAILED, Map.of(), Map.of(), Map.of(),
+                    cause, AT, List.of());
+            f.domain().pipelineObservations(SCOPE, f.fence(), ACTIVE).save(measured, 1);
+            assertThat(observations.read("orders")).contains(measured);
 
             var claims = f.domain().workloadClaims(BUSINESS);
             assertThat(claims.release(claims.read(KEY).orElseThrow().claim())).isTrue();
             var granted = claims.acquirePipeline(SCOPE, new WorkloadOwner("node-b", "boot-b"), 1, Duration.ofSeconds(30));
             var next = WorkloadClaimFence.from(granted.claim());
             assertThat(next.executionGeneration()).isEqualTo(f.fence().executionGeneration());
-            assertThat(observations.read("orders").orElseThrow().failure()).isEqualTo(cause);
+            assertThat(observations.read("orders")).contains(measured);
             assertCode(() -> original.fail("orders", 1, AT, stale), IoError.WORKLOAD_CLAIM_FENCED);
 
             // An older writer advances the checkpoint without clearing the new optional field.

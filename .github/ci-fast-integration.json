@@ -75,6 +75,8 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "aLateFiniteTokenStillWaitsForTheOtherWritersDurableBound"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "startPredictionDoesNotAdoptACollationAliasForACursorIdentity"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT", "method": "aBulkObservationPreservesTheSuccessfulEntryAndReportsBothFailuresInOrder"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT", "method": "aFailedCheckpointSuppliesItsCauseEvenWhenTheFirstObservationWriteFails"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT", "method": "aTerminalCauseSurvivesClaimTransferButNeverCrossesAnEpochOrExecution"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationArtifactStoreIT", "method": "clusterRetrySettingsKeepAnAtomicRevisionAndInheritIndividualOverrides"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoRequiredNoteStoreIT", "method": "artifactBindingCopiesOriginalNotesWithoutMutatingTheirOwner"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoRequiredNoteStoreIT", "method": "localArtifactMarkerRemainsBoundToTheExactOriginalAndSurvivesClear"},

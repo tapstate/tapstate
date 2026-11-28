@@ -240,13 +240,8 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         var filters = new java.util.ArrayList<Document>();
         for (var reading : readings) {
             var state = reading.actual();
-            if (state != PipelineState.FAILED && state != PipelineState.COMPLETED) continue;
-            var exact = current.get(reading.key());
-            if (exact != null && state.name().equals(exact.get(STATE)) && (state == PipelineState.FAILED
-                    ? exact.containsKey("failure") : exact.containsKey("initialLoad")
-                            || exact.get("snapshot") instanceof Document snapshot && !snapshot.isEmpty())) continue;
-            if (exact != null && state == PipelineState.FAILED && state.name().equals(exact.get(STATE))
-                    && reading.terminalFailure() != null) continue;
+            if ((state != PipelineState.FAILED && state != PipelineState.COMPLETED)
+                    || hasTerminalDetails(reading, state, current.get(reading.key()))) continue;
             var filter = scopeEpoch(reading.access(), reading.epoch()).append(STATE, state.name());
             if (state == PipelineState.FAILED) filter.append("failure", new Document("$type", "object"));
             else filter.append("$or", List.of(new Document("initialLoad", new Document("$type", "object")),
@@ -261,6 +256,12 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
                 new Document("$group", new Document("_id", "$pipelineId").append("row", new Document("$first", "$$ROOT"))))))
             result.put(row.getString("_id"), row.get("row", Document.class));
         return result;
+    }
+
+    private static boolean hasTerminalDetails(Reading reading, PipelineState state, Document exact) {
+        if (exact == null || !state.name().equals(exact.get(STATE))) return false;
+        if (state == PipelineState.FAILED) return exact.containsKey("failure") || reading.terminalFailure() != null;
+        return exact.containsKey("initialLoad") || exact.get("snapshot") instanceof Document snapshot && !snapshot.isEmpty();
     }
 
     @Override public Optional<Observation> beforeCompletion(String pipeline, long checkpointEpoch) {
