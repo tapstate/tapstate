@@ -320,7 +320,7 @@ class EngineTest {
     }
 
     @Test
-    void lostRunDoesNotTreatAnEarlierInterruptionOrADifferentStoreFailureAsShutdownNoise() {
+    void lostRunKeepsItsEarlierInterruptionWhileOrdinaryReadersStillSeeALaterTimeout() {
         var engine = new Engine(member);
         var identity = new TestRunIdentity("cache-a", 1, "boot-a", 1, 1);
         var job = engine.submitRun("orders", foreverDag(), Map.of(),
@@ -337,7 +337,8 @@ class EngineTest {
         var unavailable = new TapstateException(IoError.STORE_UNAVAILABLE,
                 Map.of("detail", "MongoTimeoutException"), null);
         record.record(unavailable);
-        assertThat(engine.failureOfLostRun("orders", identity)).containsSame(unavailable);
+        assertThat(engine.failureOfLostRun("orders", identity)).containsSame(earlier);
+        assertThat(record.get()).containsSame(unavailable);
     }
 
     @Test

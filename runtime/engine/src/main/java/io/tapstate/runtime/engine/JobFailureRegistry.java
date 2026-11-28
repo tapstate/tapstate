@@ -5,8 +5,6 @@ import com.hazelcast.jet.config.JobConfig;
 import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import io.tapstate.core.common.FailureFact;
-import io.tapstate.core.common.TapstateException;
-import io.tapstate.spi.store.IoError;
 import java.io.Serializable;
 import java.util.Map;
 import java.util.Objects;
@@ -312,7 +310,7 @@ public final class JobFailureRegistry {
         final long jobId;
         final Serializable identity;
         private FailureFact failure;
-        private FailureFact failureForLoss;
+        private FailureFact failureBeforeLoss;
         private boolean retired;
         Slot(String pipelineId, long jobId, Serializable identity) {
             this.pipelineId = pipelineId; this.jobId = jobId; this.identity = identity;
@@ -324,27 +322,23 @@ public final class JobFailureRegistry {
             if (retired || jobId == 0 || identity == null || !identity.equals(expectedIdentity)) {
                 return Optional.empty();
             }
-            if (failureForLoss == null) {
+            if (failureBeforeLoss == null) {
                 return Optional.of(new RetainedFailure(null, Map.of()));
             }
-            return Optional.of(new RetainedFailure(failureForLoss.cause(), failureForLoss.diagnostic()));
+            return Optional.of(new RetainedFailure(failureBeforeLoss.cause(), failureBeforeLoss.diagnostic()));
         }
         synchronized void captureScoped(FailureFact next, HazelcastInstance member) {
             if (retired) return;
             failure = Objects.requireNonNull(next, "failure");
-            // The store intentionally drops driver causes. Its exact sanitized interruption detail is
-            // secondary for loss reporting only if this same member was already stopping over an OOM
-            // when the job recorded it. Keep the last other cause for this job.
-            if (!(next.cause() instanceof TapstateException coded
-                    && coded.code() == IoError.STORE_UNAVAILABLE
-                    && "MongoInterruptedException".equals(coded.args().get("detail"))
-                    && MemberOutOfMemory.of(member).isPresent())) {
-                failureForLoss = next;
+            // Loss reporting keeps the last cause recorded before this member was lost to OOM.
+            // Ordinary readers can still inspect failures recorded while the member is stopping.
+            if (MemberOutOfMemory.of(member).isEmpty()) {
+                failureBeforeLoss = next;
             }
         }
         synchronized void capture(FailureFact next) { if (!retired) failure = Objects.requireNonNull(next, "failure"); }
         synchronized Optional<FailureFact> fact() { return retired ? Optional.empty() : Optional.ofNullable(failure); }
         synchronized Optional<Throwable> get() { return fact().map(FailureFact::cause); }
-        synchronized void retire() { retired = true; failure = null; failureForLoss = null; }
+        synchronized void retire() { retired = true; failure = null; failureBeforeLoss = null; }
     }
 }

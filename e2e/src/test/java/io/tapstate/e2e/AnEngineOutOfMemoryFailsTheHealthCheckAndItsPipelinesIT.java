@@ -109,12 +109,12 @@ class AnEngineOutOfMemoryFailsTheHealthCheckAndItsPipelinesIT {
     }
 
     @Test
-    void aStoreReadInterruptedDuringOutOfMemoryShutdownDoesNotHideTheLoss(
+    void failuresRecordedDuringOutOfMemoryShutdownDoNotHideTheLoss(
             @TempDir Path source, @TempDir Path target, @TempDir Path jars) {
         assertOutOfMemoryStatus(source, target, jars, true);
     }
 
-    private static void assertOutOfMemoryStatus(Path source, Path target, Path jars, boolean interruptRead) {
+    private static void assertOutOfMemoryStatus(Path source, Path target, Path jars, boolean recordShutdownFailures) {
         FileEndpoints.replaceTable(source.resolve(TABLE + ".csv"), "id,amount\n1,12\n");
 
         Set<HazelcastInstance> runningBefore = Hazelcast.getAllHazelcastInstances();
@@ -152,13 +152,13 @@ class AnEngineOutOfMemoryFailsTheHealthCheckAndItsPipelinesIT {
             assertThat(runningMembers())
                     .as("this server's member is the only one running in this JVM when the heap runs out")
                     .containsExactly(engine);
-            Runnable interruptedRead = interruptRead ? recordInterruptedReadFor(engine, storage) : () -> {};
+            Runnable afterShutdown = recordShutdownFailures ? recordShutdownFailuresFor(engine, storage) : () -> {};
             runOutOfMemoryOnAnEngineThread();
             Await.until("the engine's own out-of-memory handling to shut its member down; nothing after this "
                             + "measures anything while the member is still up",
                     () -> !isRunning(engine),
                     () -> "the member is still running");
-            interruptedRead.run();
+            afterShutdown.run();
 
             String credential = control.credential();
             Await.until("the server to stop passing its health check, and to stop reporting the pipeline as "
@@ -177,7 +177,7 @@ class AnEngineOutOfMemoryFailsTheHealthCheckAndItsPipelinesIT {
         }
     }
 
-    private static Runnable recordInterruptedReadFor(HazelcastInstance engine, PreparedNativeStore storage) {
+    private static Runnable recordShutdownFailuresFor(HazelcastInstance engine, PreparedNativeStore storage) {
         var job = engine.getJet().getJob(PIPELINE);
         assertThat(job).isNotNull();
         Serializable identity = job.getConfig().getArgument(ExecutionFailureRecorder.EXECUTION_IDENTITY_ARGUMENT);
@@ -193,15 +193,18 @@ class AnEngineOutOfMemoryFailsTheHealthCheckAndItsPipelinesIT {
         }
         assertThat(stores.supportsAdmittedCaptureStartup()).isTrue();
         assertThat(stores.withCaptureStartup(scope, () -> true)).isTrue();
-        // Use the original job's callback and the adapter's sanitized diagnostic. The real race depends on
-        // which Mongo read the stopped member interrupts, so make the callback deterministic.
+        // Use the original job's callback to deterministically record the adapter's sanitized read
+        // interruption followed by the actual refusal from the stopped member's write guard.
         return () -> {
             record.accept(new TapstateException(IoError.STORE_UNAVAILABLE,
                     Map.of("detail", "MongoInterruptedException"), null));
             assertThatThrownBy(() -> stores.withCaptureStartup(scope, () -> {
                 throw new AssertionError("the stopped member must not enter the store operation");
             })).isInstanceOfSatisfying(TapstateException.class,
-                    failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+                    failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED);
+                        record.accept(failure);
+                    });
         };
     }
 
