@@ -22,14 +22,17 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
     static final String PROTOCOL = "mongo-backlog-pdk-ack-v1";
     static final String JOIN_PROTOCOL = "mongo-join-backlog-pdk-upsert-ack-v1";
     static final String UNWIND_PROTOCOL = "mongo-unwind-backlog-pdk-member-ack-v1";
+    static final String AGGREGATE_PROTOCOL = "mongo-aggregate-backlog-pdk-group-ack-v1";
     private final Path source;
     private final UnaryOperator<Event> outputIdentity;
     private final int outputElements;
+    private final int aggregateGroups;
     private boolean started;
 
-    BenchmarkBacklogProbe(Path source, boolean join, int outputElements) {
+    BenchmarkBacklogProbe(Path source, boolean join, int outputElements, int aggregateGroups) {
         this.source = source;
         this.outputElements = outputElements;
+        this.aggregateGroups = aggregateGroups;
         outputIdentity = join ? BenchmarkBacklogProbe::joinOutputIdentity : event -> event;
     }
 
@@ -55,8 +58,8 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
         }
     }
 
-    Reading finish(PhaseReport batch, long startEpochMillis, long startNanos, Predicate<Event> expectsWrite)
-            throws IOException {
+    Reading finish(PhaseReport batch, long startEpochMillis, long startNanos, Predicate<Event> expectsWrite,
+            Map<String, BsonDocument> expectedTarget) throws IOException {
         close();
         long observedEpochMillis = System.currentTimeMillis();
         long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
@@ -72,6 +75,10 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
             }
             records.add(new SourceRecord(fields[3], BenchmarkLatencyProbe.event(fields),
                     BsonDocument.parse(fields[4]), Long.parseLong(fields[5])));
+        }
+        if (aggregateGroups > 0) {
+            return verifyAggregate(batch, records, Files.readAllLines(sibling(".ack")),
+                    startEpochMillis, observedEpochMillis, aggregateGroups, expectedTarget);
         }
         if (outputElements == 0) {
             return verify(batch, records, BenchmarkLatencyProbe.read(sibling(".ack"), true),
@@ -114,6 +121,93 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
     static Reading verifyOutputs(PhaseReport batch, List<SourceRecord> sourceRecords, List<OutputConfirmation> confirmations,
             long startEpochMillis, long observedEpochMillis, Predicate<Event> expectsWrite,
             UnaryOperator<Event> outputIdentity, int outputElements) {
+        var source = verifySource(batch, sourceRecords, startEpochMillis, observedEpochMillis);
+        var required = new HashMap<OutputIdentity, List<Long>>();
+        source.readTimes().forEach((input, time) -> {
+            if (expectsWrite.test(input)) {
+                Event output = outputIdentity.apply(input);
+                for (int element = 0; element < outputElements; element++) {
+                    required.computeIfAbsent(new OutputIdentity(output, element), ignored -> new ArrayList<>()).add(time);
+                }
+            }
+        });
+        var confirmed = new HashMap<OutputIdentity, List<Long>>();
+        long lastAck = startEpochMillis;
+        for (var confirmation : confirmations) {
+            if (!required.containsKey(confirmation.identity()) || confirmation.ackMillis() > observedEpochMillis) {
+                throw new IllegalArgumentException("A target confirmation was out of window or outside the batch");
+            }
+            confirmed.computeIfAbsent(confirmation.identity(), ignored -> new ArrayList<>()).add(confirmation.ackMillis());
+            lastAck = Math.max(lastAck, confirmation.ackMillis());
+        }
+        if (!confirmed.keySet().equals(required.keySet()) || lastAck <= startEpochMillis) {
+            throw new IllegalArgumentException("The target did not confirm the entire batch");
+        }
+        required.forEach((event, sourceTimes) -> {
+            var targetTimes = confirmed.get(event);
+            if (sourceTimes.size() != targetTimes.size()) {
+                throw new IllegalArgumentException("The target confirmation count differs from the expected writes");
+            }
+            sourceTimes.sort(Long::compareTo);
+            targetTimes.sort(Long::compareTo);
+            for (int index = 0; index < sourceTimes.size(); index++) {
+                if (targetTimes.get(index) < sourceTimes.get(index)) {
+                    throw new IllegalArgumentException("A target confirmation preceded its source read");
+                }
+            }
+        });
+        return reading(source, startEpochMillis, lastAck, confirmations.size());
+    }
+
+    static Reading verifyAggregate(PhaseReport batch, List<SourceRecord> sourceRecords, List<String> acknowledgements,
+            long startEpochMillis, long observedEpochMillis, int groups, Map<String, BsonDocument> expectedTarget) {
+        var source = verifySource(batch, sourceRecords, startEpochMillis, observedEpochMillis);
+        var groupTails = new HashMap<String, Long>();
+        source.readTimes().forEach((event, time) ->
+                groupTails.merge(Long.toString(Math.floorMod(event.key(), groups)), time, Math::max));
+        var latest = new HashMap<String, GroupConfirmation>();
+        long lastAck = startEpochMillis;
+        for (String line : acknowledgements) {
+            String[] fields = line.split("\t", -1);
+            String[] version = fields[0].split("/", -1);
+            if (fields.length != 2 || version.length != 3) {
+                throw new IllegalArgumentException("Unrecognized aggregate backlog acknowledgement");
+            }
+            String group = version[0];
+            long time = Long.parseLong(fields[1]);
+            if (!groupTails.containsKey(group) || time < startEpochMillis || time > observedEpochMillis) {
+                throw new IllegalArgumentException("An aggregate confirmation was out of window or outside the fixed batch");
+            }
+            latest.merge(group, new GroupConfirmation(version[1], version[2], time),
+                    (previous, current) -> current.ackMillis() >= previous.ackMillis() ? current : previous);
+            lastAck = Math.max(lastAck, time);
+        }
+        if (!latest.keySet().equals(groupTails.keySet()) || lastAck <= startEpochMillis) {
+            throw new IllegalArgumentException("An affected aggregate group lacked a target acknowledgement");
+        }
+        latest.forEach((key, last) -> {
+            BsonDocument group = expectedTarget.get(key);
+            String count = group == null ? "-" : Long.toString(group.getNumber("row_count").longValue());
+            String total = group == null ? "-" : Long.toString(group.getNumber("total_value").longValue());
+            if (last.ackMillis() < groupTails.get(key) || !last.count().equals(count) || !last.total().equals(total)) {
+                throw new IllegalArgumentException("The final acknowledged aggregate group did not match the drained source");
+            }
+        });
+        return reading(source, startEpochMillis, lastAck, acknowledgements.size());
+    }
+
+    private record GroupConfirmation(String count, String total, long ackMillis) {}
+
+    private record VerifiedSource(Map<Event, Long> readTimes, Map<String, SourceTail> tails) {}
+
+    private static Reading reading(VerifiedSource source, long start, long lastAck, int confirmed) {
+        long lastRead = source.tails().values().stream().mapToLong(SourceTail::readEpochMillis).max().orElseThrow();
+        return new Reading(Math.max(lastRead, lastAck) - start, start, lastAck, source.tails(),
+                source.readTimes().size(), confirmed);
+    }
+
+    private static VerifiedSource verifySource(PhaseReport batch, List<SourceRecord> sourceRecords,
+            long startEpochMillis, long observedEpochMillis) {
         if (!batch.complete() || batch.streams().isEmpty()) {
             throw new IllegalArgumentException("The fixed source batch is incomplete");
         }
@@ -148,43 +242,7 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
             sourceTails.put(input.getKey(), new SourceTail(records.size(), last.token(), last.readEpochMillis()));
         }
 
-        var required = new HashMap<OutputIdentity, List<Long>>();
-        readTimes.forEach((input, time) -> {
-            if (expectsWrite.test(input)) {
-                Event output = outputIdentity.apply(input);
-                for (int element = 0; element < outputElements; element++) {
-                    required.computeIfAbsent(new OutputIdentity(output, element), ignored -> new ArrayList<>()).add(time);
-                }
-            }
-        });
-        var confirmed = new HashMap<OutputIdentity, List<Long>>();
-        long lastAck = startEpochMillis;
-        for (var confirmation : confirmations) {
-            if (!required.containsKey(confirmation.identity()) || confirmation.ackMillis() > observedEpochMillis) {
-                throw new IllegalArgumentException("A target confirmation was out of window or outside the batch");
-            }
-            confirmed.computeIfAbsent(confirmation.identity(), ignored -> new ArrayList<>()).add(confirmation.ackMillis());
-            lastAck = Math.max(lastAck, confirmation.ackMillis());
-        }
-        if (!confirmed.keySet().equals(required.keySet()) || lastAck <= startEpochMillis) {
-            throw new IllegalArgumentException("The target did not confirm the entire batch");
-        }
-        required.forEach((event, sourceTimes) -> {
-            var targetTimes = confirmed.get(event);
-            if (sourceTimes.size() != targetTimes.size()) {
-                throw new IllegalArgumentException("The target confirmation count differs from the expected writes");
-            }
-            sourceTimes.sort(Long::compareTo);
-            targetTimes.sort(Long::compareTo);
-            for (int index = 0; index < sourceTimes.size(); index++) {
-                if (targetTimes.get(index) < sourceTimes.get(index)) {
-                    throw new IllegalArgumentException("A target confirmation preceded its source read");
-                }
-            }
-        });
-        long lastRead = sourceTails.values().stream().mapToLong(SourceTail::readEpochMillis).max().orElseThrow();
-        return new Reading(Math.max(lastRead, lastAck) - startEpochMillis, startEpochMillis, lastAck,
-                Map.copyOf(sourceTails), sourceRecords.size(), confirmations.size());
+        return new VerifiedSource(readTimes, Map.copyOf(sourceTails));
     }
 
     private Path sibling(String suffix) {

@@ -106,6 +106,21 @@ class BenchmarkBacklogProbeTest {
                 batch(), List.of(LEFT, RIGHT), acknowledgements, 2_000, 2_100, event -> true, event -> event, 4));
     }
 
+    @Test
+    void aggregateRequiresItsFinalGroupValueAfterTheGroupSourceTail() {
+        var expected = Map.of("5", BsonDocument.parse("{row_count: 2, total_value: 15}"),
+                "1", BsonDocument.parse("{row_count: 1, total_value: 8}"));
+        var records = List.of(LEFT, RIGHT);
+        var reading = BenchmarkBacklogProbe.verifyAggregate(batch(), records,
+                List.of("5/1/9\t2004", "1/1/8\t2011", "5/2/15\t2019"), 2_000, 2_100, 8, expected);
+        assertEquals(19, reading.durationMillis());
+        assertEquals(3, reading.confirmedWrites());
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkBacklogProbe.verifyAggregate(
+                batch(), records, List.of("5/2/15\t2019", "1/1/8\t2009"), 2_000, 2_100, 8, expected));
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkBacklogProbe.verifyAggregate(
+                batch(), records, List.of("5/2/15\t2019", "1/1/8\t2011", "1/1/7\t2020"), 2_000, 2_100, 8, expected));
+    }
+
     private static SourceRecord record(String stream, long key, String token, long readMillis) {
         return new SourceRecord(stream, new Event(0, key, 1_000),
                 new BsonDocument("_data", new BsonString(token)), readMillis);

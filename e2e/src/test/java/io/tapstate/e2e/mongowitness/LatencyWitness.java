@@ -129,18 +129,30 @@ public final class LatencyWitness {
     }
 
     static WriteRecordFunction aggregateSnapshotTarget(Path file, WriteRecordFunction delegate) {
+        return target(file, delegate, LatencyWitness::aggregateVersion);
+    }
+
+    static WriteRecordFunction aggregateBacklogTarget(Path file, WriteRecordFunction delegate) {
         return target(file, delegate, event -> {
-            var row = switch (event) {
-                case TapInsertRecordEvent insert -> insert.getAfter();
-                case TapUpdateRecordEvent update -> update.getAfter();
-                default -> null;
-            };
-            if (row != null && row.get("_id") instanceof Number group && row.get("row_count") instanceof Number count
-                    && row.get("total_value") instanceof Number total) {
-                return group.longValue() + "/" + count.longValue() + "/" + total.longValue();
+            if (event instanceof TapDeleteRecordEvent delete && delete.getBefore() != null
+                    && delete.getBefore().get("_id") instanceof Number group) {
+                return group.longValue() + "/-/-";
             }
-            return "invalid";
-        });
+            return aggregateVersion(event);
+        }, true);
+    }
+
+    private static String aggregateVersion(TapRecordEvent event) {
+        var row = switch (event) {
+            case TapInsertRecordEvent insert -> insert.getAfter();
+            case TapUpdateRecordEvent update -> update.getAfter();
+            default -> null;
+        };
+        if (row != null && row.get("_id") instanceof Number group && row.get("row_count") instanceof Number count
+                && row.get("total_value") instanceof Number total) {
+            return group.longValue() + "/" + count.longValue() + "/" + total.longValue();
+        }
+        return "invalid";
     }
 
     static WriteRecordFunction nestSnapshotTarget(Path file, WriteRecordFunction delegate) {

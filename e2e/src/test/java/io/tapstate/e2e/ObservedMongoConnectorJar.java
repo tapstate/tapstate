@@ -34,9 +34,13 @@ final class ObservedMongoConnectorJar {
         return build(original, witness, delegate, resource, null);
     }
 
-    static byte[] buildBacklogProbe(byte[] original, Path witness, Path delegate, boolean unwind)
+    static byte[] buildBacklogProbe(byte[] original, Path witness, Path delegate, String caseId)
             throws IOException, URISyntaxException {
-        String resource = unwind ? "mongo-unwind-backlog-witness-path.txt" : "mongo-backlog-witness-path.txt";
+        String resource = switch (caseId) {
+            case "unwind.backlog.basic.standard" -> "mongo-unwind-backlog-witness-path.txt";
+            case "aggregate.backlog.basic.standard" -> "mongo-aggregate-backlog-witness-path.txt";
+            default -> "mongo-backlog-witness-path.txt";
+        };
         return build(original, witness, delegate, resource, null);
     }
 
