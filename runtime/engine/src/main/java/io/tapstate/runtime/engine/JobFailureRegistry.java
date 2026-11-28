@@ -321,10 +321,13 @@ public final class JobFailureRegistry {
             return !retired && jobId == expectedJob && Objects.equals(identity, expectedIdentity);
         }
         synchronized Optional<RetainedFailure> retained(Serializable expectedIdentity) {
-            return !retired && jobId != 0 && identity != null && identity.equals(expectedIdentity)
-                    ? Optional.of(new RetainedFailure(failureForLoss == null ? null : failureForLoss.cause(),
-                            failureForLoss == null ? Map.of() : failureForLoss.diagnostic()))
-                    : Optional.empty();
+            if (retired || jobId == 0 || identity == null || !identity.equals(expectedIdentity)) {
+                return Optional.empty();
+            }
+            if (failureForLoss == null) {
+                return Optional.of(new RetainedFailure(null, Map.of()));
+            }
+            return Optional.of(new RetainedFailure(failureForLoss.cause(), failureForLoss.diagnostic()));
         }
         synchronized void captureScoped(FailureFact next, HazelcastInstance member) {
             if (retired) return;
