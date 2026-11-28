@@ -887,7 +887,8 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         var ids = scopes.stream().map(io.tapstate.spi.store.PipelineIntentScope::pipelineId).toList();
         var keys = accesses.stream().map(MongoCachePipelineObservationStore::claimKey).toList();
         return accesses.getFirst().transaction(session -> {
-            var states = observationRows(session, SystemCollections.CACHE_PIPELINE_STATE, ids);
+            var states = observationRows(session, SystemCollections.CACHE_PIPELINE_STATE, ids,
+                    new Document(MongoTerminalFailure.FIELD + ".diagnostic", 0));
             var claims = MongoCachePipelineObservationStore.claims(session, accesses.getFirst(), keys);
             var readings = new java.util.ArrayList<MongoCachePipelineObservationStore.Reading>();
             var result = new java.util.HashMap<String, PipelineObservationReading>();
@@ -903,7 +904,8 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             }
             if (!readings.isEmpty()) {
                 var observationKeys = readings.stream().map(MongoCachePipelineObservationStore.Reading::key).toList();
-                var observations = observationRows(session, SystemCollections.CACHE_PIPELINE_OBSERVATION, observationKeys);
+                var observations = observationRows(session, SystemCollections.CACHE_PIPELINE_OBSERVATION, observationKeys,
+                        new Document());
                 var terminal = MongoCachePipelineObservationStore.terminalDetails(session, accesses.getFirst(), readings, observations);
                 var unavailable = includeDisplayState
                         ? MongoCachePipelineObservationStore.unavailableRunning(session, accesses.getFirst(), readings, observations)
@@ -924,9 +926,11 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     }
 
     private java.util.Map<Object, Document> observationRows(com.mongodb.client.ClientSession session,
-            SystemCollections table, java.util.List<?> ids) {
+            SystemCollections table, java.util.List<?> ids, Document projection) {
         var result = new java.util.HashMap<Object, Document>();
-        for (var row : table.on(database).find(session, new Document("_id", new Document("$in", ids))))
+        var rows = table.on(database).find(session, new Document("_id", new Document("$in", ids)));
+        if (!projection.isEmpty()) rows.projection(projection);
+        for (var row : rows)
             result.put(row.get("_id"), row);
         return result;
     }

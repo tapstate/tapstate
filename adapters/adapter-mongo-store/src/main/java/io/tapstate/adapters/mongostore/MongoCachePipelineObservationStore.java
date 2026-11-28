@@ -52,6 +52,9 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         Document key() {
             return keyOfClaim(access, epoch(), claim);
         }
+        io.tapstate.core.lifecycle.ObservationFailure terminalFailure() {
+            return actual() == PipelineState.FAILED ? MongoTerminalFailure.read(state, claim, epoch()) : null;
+        }
     }
 
     static Document claimKey(MongoCachePipelineAccess access) {
@@ -173,6 +176,18 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         var actual = reading.actual();
         if (actual == PipelineState.RUNNING && !reading.live()) return Optional.empty();
         var current = decode(reading.access(), row, reading.key()).filter(value -> value.state() == actual);
+        var failure = reading.terminalFailure();
+        if (failure != null) {
+            var prior = terminal == null ? null : terminal.get("_id", Document.class);
+            var measured = current.or(() -> prior != null && prior.getLong(EXECUTION_GENERATION)
+                    .equals(reading.claim().getLong(EXECUTION_GENERATION))
+                    ? decode(reading.access(), terminal, prior) : Optional.empty());
+            return measured.map(value -> value.failure() == null ? new Observation(value.pipelineId(), value.state(),
+                            value.metrics(), value.snapshot(), value.positions(), failure, value.observedAt(), value.facts(),
+                            value.initialLoad()) : value)
+                    .or(() -> Optional.of(new Observation(reading.pipeline(), actual, Map.of(), Map.of(), Map.of(),
+                            failure, null, List.of())));
+        }
         if (terminal != null) return decode(reading.access(), terminal, terminal.get("_id", Document.class));
         if (current.isPresent()) return current;
         return switch (actual) {
@@ -230,6 +245,8 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
             if (exact != null && state.name().equals(exact.get(STATE)) && (state == PipelineState.FAILED
                     ? exact.containsKey("failure") : exact.containsKey("initialLoad")
                             || exact.get("snapshot") instanceof Document snapshot && !snapshot.isEmpty())) continue;
+            if (exact != null && state == PipelineState.FAILED && state.name().equals(exact.get(STATE))
+                    && reading.terminalFailure() != null) continue;
             var filter = scopeEpoch(reading.access(), reading.epoch()).append(STATE, state.name());
             if (state == PipelineState.FAILED) filter.append("failure", new Document("$type", "object"));
             else filter.append("$or", List.of(new Document("initialLoad", new Document("$type", "object")),

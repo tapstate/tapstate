@@ -3,6 +3,7 @@ package io.tapstate.runtime.scheduler;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CasOutcome;
 import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.spi.store.*;
 import java.time.Instant;
 import java.util.Map;
@@ -82,6 +83,11 @@ public final class ScopedPipelineStateStore implements StateStore {
         requirePipeline(pipelineId);
         WorkloadClaimFence original = Objects.requireNonNull(originalClaim.get(), "originalClaim");
         return views.pipelineStates(scope, original, requireActive).recordLeaseRecovery(pipelineId, expected, recovery, at);
+    }
+    @Override public CasOutcome fail(String pipelineId, long expectedEpoch, Instant at, ObservationFailure failure) {
+        var original = Objects.requireNonNull(originalClaim.get(), "originalClaim");
+        requirePipeline(pipelineId);
+        return views.pipelineStates(scope, original, requireActive).fail(pipelineId, expectedEpoch, at, failure);
     }
     @Override public void create(String pipelineId,String next,Instant at) { throw fenced(); }
     @Override public void delete(String pipelineId) { throw fenced(); }

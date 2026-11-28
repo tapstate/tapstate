@@ -3,6 +3,7 @@ package io.tapstate.e2e;
 import io.tapstate.app.Bootstrap;
 import io.tapstate.app.IsolatedConnectionDiagnostics;
 import io.tapstate.app.ObservationWorkerFixture;
+import io.tapstate.runtime.scheduler.LifecycleActuator;
 import io.tapstate.testsupport.MongoRenewedTopology;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
@@ -19,6 +20,8 @@ import java.net.URI;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * The product booted inside the test JVM, from its real assembly root.
@@ -280,6 +283,10 @@ final class InProcessServer implements ServerHandle {
 
     /** The real scheduled pass, for a case that controls its storage interleaving. */
     Runnable publishingObservations() {
+        return synchronousPublishingPass(convergenceDriver());
+    }
+
+    private Object convergenceDriver() {
         var passes = new java.util.ArrayList<Object>();
         for (var owner : refreshedContexts) {
             if (!owner.isActive() || !belongsToThisServer(owner)) continue;
@@ -291,7 +298,52 @@ final class InProcessServer implements ServerHandle {
             }
         }
         if (passes.size() != 1) throw new AssertionError("expected one native convergence pass: " + passes.size());
-        return synchronousPublishingPass(passes.getFirst());
+        return passes.getFirst();
+    }
+
+    /** Interleave the selected Pipeline's real work with a manually driven pass after scheduling stops. */
+    @SuppressWarnings("unchecked")
+    AutoCloseable beforeCheckingJobPresence(String pipeline, Consumer<LifecycleActuator> before)
+            throws ReflectiveOperationException {
+        Object driver = convergenceDriver();
+        awaitPublishingIdle(driver);
+        var portsField = driver.getClass().getDeclaredField("scoped");
+        portsField.setAccessible(true);
+        Object original = portsField.get(driver);
+        var components = original.getClass().getRecordComponents();
+        var types = new Class<?>[components.length];
+        var arguments = new Object[components.length];
+        for (int index = 0; index < components.length; index++) {
+            var component = components[index];
+            types[index] = component.getType();
+            var accessor = component.getAccessor();
+            accessor.setAccessible(true);
+            Object value = accessor.invoke(original);
+            arguments[index] = "actuators".equals(component.getName())
+                    ? observedActuators((Function<Object, LifecycleActuator>) value, pipeline, before)
+                    : value;
+        }
+        var constructor = original.getClass().getDeclaredConstructor(types);
+        constructor.setAccessible(true);
+        portsField.set(driver, constructor.newInstance(arguments));
+        return () -> { awaitPublishingIdle(driver); portsField.set(driver, original); };
+    }
+
+    private static Function<Object, LifecycleActuator> observedActuators(
+            Function<Object, LifecycleActuator> original, String pipeline,
+            Consumer<LifecycleActuator> before) {
+        return pass -> {
+            LifecycleActuator actuator = original.apply(pass);
+            return (LifecycleActuator) java.lang.reflect.Proxy.newProxyInstance(LifecycleActuator.class.getClassLoader(),
+                    new Class<?>[]{LifecycleActuator.class}, (proxy, method, args) -> {
+                        if ("isCarryingAJob".equals(method.getName()) && pipeline.equals(args[0])) before.accept(actuator);
+                        try {
+                            return method.invoke(actuator, args);
+                        } catch (java.lang.reflect.InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    });
+        };
     }
 
     /** The real publisher in this server's scheduled business context, for a scoped read barrier. */
