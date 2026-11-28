@@ -685,7 +685,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
 
     private boolean legacyArtifactBinding(Session session, SourceCaptureResolution source,
             ConnectorRunBindings.Binding binding) {
-        if (!binding.notes().owner().ownerId().startsWith("mcv-")) return false;
+        // A binding of the current base chain can precede reservation of its versioned note scope.
+        if (!binding.notes().owner().ownerId().startsWith("mcv-")
+                || source.chainId().value().equals(binding.baseSharedChain())) return false;
         var notes = stores.notes().guardedBy(() -> requireSession(session));
         var config = source.config();
         return notes.originIfPresent(binding.notes()).filter(origin -> io.tapstate.adapters.pdk.ConnectorNoteOrigin.matchesLegacy(
