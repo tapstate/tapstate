@@ -22,6 +22,7 @@ import io.tapstate.spi.store.ArtifactMutation;
 import io.tapstate.spi.store.ArtifactWrite;
 import io.tapstate.spi.store.AuditRecord;
 import io.tapstate.spi.store.AuditStore;
+import io.tapstate.spi.store.ConnectionTestResult;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.StoredArtifactRecord;
 import org.junit.jupiter.api.Test;
@@ -34,6 +35,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -86,6 +88,91 @@ class ApplyServiceTest {
             connector: mongodb
             config: { uri: "mongodb://10.30.0.11:27017/ods", auth_source: admin }
             """;
+
+    private static final String CDC_MG = TGT_MG + "mode: cdc\ntables: [orders]\n";
+
+    @Test
+    void materializesThePreImageDefaultOnceAndPreservesAnExplicitFalse() {
+        var probes = new AtomicInteger();
+        ApplyService preImage = withPreImageProbe(probes, true, "boolean");
+        preImage.apply("bob", List.of(draft(CDC_MG)));
+        assertThat(((SourceResource) store.get("tgt_mg").orElseThrow()).config()).containsEntry("preImage", true);
+        assertThat(preImage.validate(List.of(draft(CDC_MG))).outcomes()).singleElement()
+                .extracting(ArtifactOutcome::change).isEqualTo(ArtifactOutcome.Change.UNCHANGED);
+        assertThat(preImage.apply("bob", List.of(draft(CDC_MG))).outcomes()).singleElement()
+                .extracting(ArtifactOutcome::change).isEqualTo(ArtifactOutcome.Change.UNCHANGED);
+
+        String disabled = CDC_MG.replace("auth_source: admin", "auth_source: admin, preImage: false");
+        preImage.apply("bob", List.of(draft(disabled)));
+        assertThat(preImage.apply("bob", List.of(draft(CDC_MG))).outcomes()).singleElement()
+                .extracting(ArtifactOutcome::change).isEqualTo(ArtifactOutcome.Change.UNCHANGED);
+        preImage.create("bob", new DslParser().parse(disabled.replace("tgt_mg", "opt_out")));
+        assertThat(((SourceResource) store.get("opt_out").orElseThrow()).config()).containsEntry("preImage", false);
+        assertThat(probes.get()).isEqualTo(1);
+    }
+
+    @Test
+    void requiresBothConnectorDeclarationAndConnectionCapabilityWithoutBackfillingExistingSources() {
+        var probes = new AtomicInteger();
+        Resource legacy = new DslParser().parse(CDC_MG.replace("tgt_mg", "legacy"));
+        store.save(legacy);
+        ApplyService preImage = withPreImageProbe(probes, true, "boolean");
+        preImage.apply("bob", List.of(draft(CDC_MG.replace("tgt_mg", "legacy"))));
+        assertThat(store.get("legacy")).contains(legacy);
+        assertThat(probes.get()).isZero();
+
+        ApplyService noDeclaration = withPreImageProbe(probes, true, "string");
+        noDeclaration.create("bob", new DslParser().parse(CDC_MG.replace("tgt_mg", "undeclared")));
+        assertThat(((SourceResource) store.get("undeclared").orElseThrow()).config()).doesNotContainKey("preImage");
+        assertThat(probes.get()).isZero();
+
+        ApplyService unsupported = withPreImageProbe(probes, false, "boolean");
+        unsupported.create("bob", new DslParser().parse(CDC_MG.replace("tgt_mg", "unsupported")));
+        assertThat(((SourceResource) store.get("unsupported").orElseThrow()).config()).doesNotContainKey("preImage");
+        assertThat(probes.get()).isEqualTo(1);
+    }
+
+    @Test
+    void anApplyDefaultCannotOverwriteAConcurrentCreate() {
+        var probes = new AtomicInteger();
+        ApplyService preImage = withPreImageProbe(probes, true, "boolean");
+        Resource concurrent = new DslParser().parse(CDC_MG.replace("auth_source: admin",
+                "auth_source: admin, preImage: false"));
+        store.concurrentWriter = () -> store.save(concurrent);
+        assertThatThrownBy(() -> preImage.apply("bob", List.of(draft(CDC_MG))))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(ArtifactError.VERSION_CONFLICT));
+        assertThat(store.get("tgt_mg")).contains(concurrent);
+    }
+
+    @Test
+    void applyInheritsPreImageWhenTheSourceWasCreatedAfterThePlanningRead() {
+        var probes = new AtomicInteger();
+        ApplyService preImage = withPreImageProbe(probes, true, "boolean");
+        Resource concurrent = new DslParser().parse(CDC_MG.replace("auth_source: admin",
+                "auth_source: admin, preImage: false"));
+        store.afterRead = () -> store.save(concurrent);
+        assertThat(preImage.apply("bob", List.of(draft(CDC_MG))).outcomes()).singleElement()
+                .extracting(ArtifactOutcome::change).isEqualTo(ArtifactOutcome.Change.UNCHANGED);
+        assertThat(store.get("tgt_mg")).contains(concurrent);
+        assertThat(probes.get()).isZero();
+    }
+
+    private ApplyService withPreImageProbe(AtomicInteger probes, boolean supported, String fieldType) {
+        String spec = """
+                {"configOptions": {"node": {"properties": {"preImage": {"type": "%s"}}}}}
+                """.formatted(fieldType);
+        return new ApplyService(TapstateCatalog::load, store, new AuditGate(auditStore, FIXED_CLOCK),
+                new EmptySchemaStore(), PlanAdvisories.none(), SchemaDerivation.none(), null,
+                ResourceAttributionPolicy.onPrem(), StateDatabasePolicy.ON_PREM, DeploymentProfile.ON_PREM,
+                id -> new ConnectorDetail(id, id, "", "database", List.of(), "", false, false, "",
+                        List.of(), SpecSource.of("hash", spec), true),
+                connection -> {
+                    probes.incrementAndGet();
+                    return new ConnectionTestResult(connection.id(), connection.connectorId(),
+                            ConnectionTestResult.Outcome.PASSED, List.of(), FIXED_CLOCK.millis(), false, supported);
+                });
+    }
 
     @Test
     void managedCloudApplyPersistsServerGeneratedAttributionAndKeepsItOnReplay() {
@@ -1685,6 +1772,7 @@ class ApplyServiceTest {
         private String failOnId = null;
         /** A writer that commits between the plan's comparison and this store's write. */
         private Runnable concurrentWriter = null;
+        private Runnable afterRead = null;
 
         @Override
         public void saveAll(List<Resource> artifacts) {
@@ -1789,6 +1877,11 @@ class ApplyServiceTest {
                 throw unreadable(id);
             }
             String canonical = byId.get(id);
+            if (afterRead != null) {
+                Runnable other = afterRead;
+                afterRead = null;
+                other.run();
+            }
             return canonical == null ? Optional.empty() : Optional.of(parser.parse(canonical));
         }
 
