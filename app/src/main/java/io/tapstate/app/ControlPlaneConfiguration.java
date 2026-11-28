@@ -405,7 +405,8 @@ class ControlPlaneConfiguration {
             ArtifactStore artifactStore, ConnectorCatalogView connectorCatalogView, AuditGate auditGate,
             SchemaStore schemaStore, @Nullable NestSettings nestSettings,
             SchemaDerivation derivation, LivePipelines livePipelines,
-            ResourceAttributionPolicy attribution, StateDatabasePolicy stateDatabasePolicy) {
+            ResourceAttributionPolicy attribution, StateDatabasePolicy stateDatabasePolicy,
+            @Nullable ConnectionProbe connectionProbe) {
         // The online apply validates against the live catalog view (the bundled snapshot union the
         // connectors registered so far), so a connector registered at runtime is honoured without a restart.
         // It also reads the schema store, which is what lets it judge a row expression against the columns
@@ -440,7 +441,7 @@ class ControlPlaneConfiguration {
                         new AggregateSizingAdvisories()),
                 derivation, livePipelines, attribution, stateDatabasePolicy,
                 stateDatabasePolicy == StateDatabasePolicy.CLOUD ? DeploymentProfile.CLOUD : DeploymentProfile.ON_PREM,
-                connectorCatalogView::detail);
+                connectorCatalogView::detail, connectionProbe);
     }
 
     /** Preserves the direct assembly seam used by focused on-prem wiring tests. */
@@ -449,7 +450,7 @@ class ControlPlaneConfiguration {
             SchemaStore schemaStore, @Nullable NestSettings nestSettings,
             SchemaDerivation derivation, LivePipelines livePipelines) {
         return applyService(artifactStore, connectorCatalogView, auditGate, schemaStore, nestSettings,
-                derivation, livePipelines, ResourceAttributionPolicy.onPrem(), StateDatabasePolicy.ON_PREM);
+                derivation, livePipelines, ResourceAttributionPolicy.onPrem(), StateDatabasePolicy.ON_PREM, null);
     }
 
     @Bean

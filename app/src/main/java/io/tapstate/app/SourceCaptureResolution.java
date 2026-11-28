@@ -1,8 +1,11 @@
 package io.tapstate.app;
 
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.PipelineSourceConfig;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.runtime.srs.MiningChainId;
 import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.spi.capture.CaptureConfig;
@@ -56,8 +59,18 @@ record SourceCaptureResolution(
     static Optional<SourceCaptureResolution> forSelectedTables(
             PipelineResource pipeline, SourceRef ref, SourceResource source, List<String> tables) {
         boolean direct = ref instanceof SourceRef.Spec spec && Boolean.FALSE.equals(spec.srs());
-        return tables.isEmpty() ? Optional.empty()
-                : Optional.of(withTables(source, tables, ref).scopedTo(pipeline.id(), !direct));
+        if (tables.isEmpty()) return Optional.empty();
+        return Optional.of(withTables(source, tables, ref).scopedTo(pipeline.id(), !direct));
+    }
+
+    /** Native scoped capture preparations give new shared readers their own coordinate. */
+    SourceCaptureResolution forNativeScope(PipelineResource pipeline) {
+        if (pipeline.sourceReference(sourceId) instanceof SourceRef.Spec spec && !spec.srs()
+                || pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY)
+            return this;
+        String isolated = SourceCaptureIdentity.pipelineShared(
+                config.connectorId(), config.settings(), srsKey, config.nodeConfig());
+        return new SourceCaptureResolution(sourceId, config, tables, srsKey, new MiningChainId(isolated));
     }
 
     /** Current diagnostic reads use the actual attached scope; retained run handles keep their original namespace. */
@@ -76,7 +89,7 @@ record SourceCaptureResolution(
             PipelineResource pipeline, SourceRef ref, SourceResource source, SourceModel discovered,
             boolean requireAttachment) {
         return forPipeline(pipeline,ref,source,discovered).flatMap(resolution -> store instanceof ThreeLayerStorePort nativeStore
-                ?nativeStore.sharedReading(pipeline,source,resolution,requireAttachment):Optional.of(resolution));
+                ?nativeStore.sharedReading(pipeline,source,resolution.forNativeScope(pipeline),requireAttachment):Optional.of(resolution));
     }
 
     /** Resolves the same recovery namespace as the corresponding capture run. */
@@ -107,9 +120,10 @@ record SourceCaptureResolution(
     }
 
     private static SourceCaptureResolution withTables(SourceResource source, List<String> tables, SourceRef ref) {
-        var settings = ref == null ? source.config() : io.tapstate.core.model.PipelineSourceConfig.settings(ref, source);
-        var overrides = ref == null ? java.util.Map.<String,Object>of() : io.tapstate.core.model.PipelineSourceConfig.overrides(ref, source);
-        CaptureConfig config = new CaptureConfig(source.connector(), settings, tables, null, null, overrides);
+        var settings = ref == null ? source.config() : PipelineSourceConfig.settings(ref, source);
+        var overrides = ref == null ? java.util.Map.<String,Object>of() : PipelineSourceConfig.overrides(ref, source);
+        String directCoordinate = ref == null ? null : PipelineSourceConfig.directCoordinate(ref, source);
+        CaptureConfig config = new CaptureConfig(source.connector(), settings, tables, null, null, overrides, directCoordinate);
         String srsKey = source.srs() != null ? source.srs().key() : null;
         return new SourceCaptureResolution(
                 ref == null ? source.id() : ref.binding(), config, tables, srsKey, MiningChainId.resolve(config, srsKey));

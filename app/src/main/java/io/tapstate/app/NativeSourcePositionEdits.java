@@ -78,7 +78,8 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
                     for (var candidateRef:candidate.sources()) {
                         if (!(candidateRef instanceof SourceRef.Spec spec) || !Boolean.TRUE.equals(spec.srs())) continue;
                         var declared=StoredArtifacts.requireSource(configuration.artifacts(),candidateRef.id());
-                        if (move.getKey().equals(PipelineSourceConfig.chain(candidateRef,declared))) readers.add(candidate.id());
+                        if (move.getKey().equals(PipelineSourceConfig.chain(candidateRef, declared)))
+                            readers.add(candidate.id());
                     }
                 }
             }

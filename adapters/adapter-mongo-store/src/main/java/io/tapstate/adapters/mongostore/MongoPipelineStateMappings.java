@@ -247,7 +247,10 @@ public final class MongoPipelineStateMappings implements PipelineStateMappings {
 
     private static List<ConnectorRunBindings.Binding> connectorBindings(Document row, String field) {
         return row.getList(field, Document.class).stream().map(value -> {
-            if (!value.keySet().equals(Set.of("nodeId", "purpose", "connectorId", "version", "sha256", "notes", "captureId", "chainId")))
+            var fields = new java.util.HashSet<>(value.keySet());
+            boolean hasBase = fields.remove("baseSharedChain");
+            if (!fields.equals(Set.of("nodeId", "purpose", "connectorId", "version", "sha256", "notes", "captureId", "chainId"))
+                    || hasBase && !(value.get("baseSharedChain") instanceof String))
                 throw new IllegalArgumentException("invalid connector binding fields");
             var notes = value.get("notes", Document.class);
             if (!notes.keySet().equals(Set.of("bindingVersion", "namespace", "kind", "ownerId", "stateGeneration", "generation"))
@@ -259,7 +262,7 @@ public final class MongoPipelineStateMappings implements PipelineStateMappings {
                     RequiredNoteOwner.Kind.valueOf(notes.getString("kind")), notes.getString("ownerId"), state), generation);
             return new ConnectorRunBindings.Binding(value.getString("nodeId"), PipelineNode.Purpose.valueOf(value.getString("purpose")),
                     value.getString("connectorId"), value.getString("version"), value.getString("sha256"), scope,
-                    value.getString("captureId"), value.getString("chainId"));
+                    value.getString("captureId"), value.getString("chainId"), value.getString("baseSharedChain"));
         }).toList();
     }
 
@@ -279,9 +282,11 @@ public final class MongoPipelineStateMappings implements PipelineStateMappings {
             var notes = new Document("bindingVersion", owner.bindingVersion()).append("namespace", owner.namespace())
                     .append("kind", owner.kind().name()).append("ownerId", owner.ownerId())
                     .append("stateGeneration", owner.stateGeneration()).append("generation", token.generation());
-            return new Document("nodeId", value.nodeId()).append("purpose", value.purpose().name())
+            var binding = new Document("nodeId", value.nodeId()).append("purpose", value.purpose().name())
                     .append("connectorId", value.connectorId()).append("version", value.version()).append("sha256", value.sha256())
                     .append("notes", notes).append("captureId", value.captureId()).append("chainId", value.chainId());
+            if (value.baseSharedChain() != null) binding.append("baseSharedChain", value.baseSharedChain());
+            return binding;
         }).toList();
     }
 
