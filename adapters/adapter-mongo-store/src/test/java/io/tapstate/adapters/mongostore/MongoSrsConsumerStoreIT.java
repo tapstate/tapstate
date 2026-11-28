@@ -3282,6 +3282,159 @@ class MongoSrsConsumerStoreIT {
     }
 
     @Test
+    void theSequenceCeilingAdvancesTheFloorWhenTheRecordMatchesTheReportedEpoch() {
+        verifySequenceCeiling(true);
+    }
+
+    @Test
+    void theSequenceCeilingKeepsTheFloorWhenTheRecordHasADifferentEpoch() {
+        verifySequenceCeiling(false);
+    }
+
+    private void verifySequenceCeiling(boolean matchingEpoch) {
+        withBusiness(f -> {
+            var log = preparedTrimLog(f);
+            long ceiling = SourceOrder.MAX_FRONTIER_SEQUENCE;
+            log.storeAll(ring("orders"), ceiling, List.of(new SrsLogRecord(null, Op.INSERT, 1, null,
+                    Map.of("id", 6), 0, f.captureFence(), 1)));
+            f.consumers().attach(A, 0, Set.of("orders"), f.fenceA()).orElseThrow();
+            assertThat(f.consumers().startReadingAfter(A, 1, 0, "orders", -1, f.fenceA())).isTrue();
+            assertThat(f.consumers().beginWriterRun(A, 1, "run", Map.of("orders", List.of("writer")), f.fenceA())).isTrue();
+            var order = new SourceOrder(matchingEpoch ? 1 : 2, ceiling);
+            assertThat(f.consumers().advanceWriter(A, 1, "run", "orders", "writer",
+                    new WriterProgress(order, null), f.fenceA())).isTrue();
+            var stored = f.consumers().progress(A).orElseThrow();
+            assertThat(stored.cursor().sinkAckedByTable()).containsEntry("orders", new ChainPosition(order, null));
+            assertThat(stored.ringDoneThrough()).containsEntry("orders", matchingEpoch ? ceiling : -1L);
+            log.trim(ring("orders"), 1, f.captureFence());
+            assertThat(log.bounds(ring("orders")).trimmedThrough()).isEqualTo(matchingEpoch ? 1L : -1L);
+            if (matchingEpoch) {
+                assertThat(f.consumers().advanceWriter(A, 1, "run", "orders", "writer",
+                        point(1, Long.MAX_VALUE, null), f.fenceA())).isTrue();
+                log.trim(ring("orders"), 2, f.captureFence());
+                assertThat(log.bounds(ring("orders")).trimmedThrough()).isEqualTo(1);
+            }
+            var claims = new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()));
+            var replacement = WorkloadClaimFence.from(claims.advanceExecution(f.pipelineA(), 1,
+                    Set.of(f.pipelineA().owner().nodeId())).orElseThrow());
+            f.consumers().attachForStartup(A, Set.of("orders"), replacement).orElseThrow();
+            assertThat(f.consumers().progress(A).orElseThrow().ringDoneThrough()).isEqualTo(stored.ringDoneThrough());
+        });
+    }
+
+    @Test
+    void reattachmentRecoversAnEmptyRingFromAnOldCeiling() {
+        verifyLegacyCeilingRecovery("empty", -1);
+    }
+
+    @Test
+    void reattachmentRecoversTheRetainedRecordWithTheOriginalToken() {
+        verifyLegacyCeilingRecovery("matched-token", 1);
+    }
+
+    @Test
+    void reattachmentCannotRecoverFromARecordWithADifferentToken() {
+        verifyLegacyCeilingRecovery("different-token", SourceOrder.MAX_FRONTIER_SEQUENCE);
+    }
+
+    @Test
+    void reattachmentCannotRecoverFromATrimmedRecord() {
+        verifyLegacyCeilingRecovery("trimmed", SourceOrder.MAX_FRONTIER_SEQUENCE);
+    }
+
+    @Test
+    void reattachmentKeepsACeilingBackedByAPhysicalRecord() {
+        verifyLegacyCeilingRecovery("physical-ceiling", SourceOrder.MAX_FRONTIER_SEQUENCE);
+    }
+
+    @Test
+    void reattachmentCannotTreatReadAheadInANonemptyRingAsAnEmptyRing() {
+        verifyLegacyCeilingRecovery("read-ahead", SourceOrder.MAX_FRONTIER_SEQUENCE);
+    }
+
+    @Test
+    void reattachmentCannotTreatARingWithUnacknowledgedEventsAsEmpty() {
+        verifyLegacyCeilingRecovery("unacknowledged-events", SourceOrder.MAX_FRONTIER_SEQUENCE);
+    }
+
+    @Test
+    void reattachmentCannotBorrowProofFromAnEarlierMembership() {
+        verifyLegacyCeilingRecovery("earlier-membership", SourceOrder.MAX_FRONTIER_SEQUENCE);
+    }
+
+    private void verifyLegacyCeilingRecovery(String evidence, long expectedFloor) {
+        withBusiness(f -> {
+            var tables = Set.of("orders");
+            boolean empty = "empty".equals(evidence);
+            if (empty) publishSnapshotModels(f, tables);
+            var log = empty ? null : preparedTrimLog(f);
+            var key = new SrsModelKey(CHAIN, "orders", SCOPE.cacheIncarnation(), 1, 0);
+            long ceiling = SourceOrder.MAX_FRONTIER_SEQUENCE;
+            boolean physicalCeiling = "physical-ceiling".equals(evidence);
+            if (physicalCeiling) {
+                log.storeAll(ring("orders"), ceiling, List.of(new SrsLogRecord(null, Op.INSERT, 1, null,
+                        Map.of("id", 6), 0, f.captureFence(), 1)));
+            }
+            boolean readAhead = "read-ahead".equals(evidence);
+            if (empty || readAhead) {
+                f.chains().requestTables(CHAIN, tables, f.captureFence());
+                assertThat(f.chains().publishServingTables(CHAIN, 1, tables, f.captureFence())).isTrue();
+                long checkpointSequence = empty ? -1 : 4;
+                var position = empty ? new ChainPosition(SourceOrder.snapshotRow(1), "seam")
+                        : new ChainPosition(new SourceOrder(1, 4), "t4");
+                var checkpoint = new SrsCaptureCheckpoint(position, Map.of("orders", new SrsTableCheckpoint(key, checkpointSequence)));
+                assertThat(f.chains().checkpoint(CHAIN, 0, checkpoint, f.captureFence())).isPresent();
+            }
+            var membership = f.consumers().attach(A, 0, tables, f.fenceA()).orElseThrow();
+            assertThat(f.consumers().startReadingAfter(A, 1, 0, "orders", -1, f.fenceA())).isTrue();
+            if (readAhead) {
+                assertThat(f.consumers().advanceReadSequence(A, 1, "orders", 4, f.fenceA())).isTrue();
+            }
+            var initial = f.consumers().progress(A).orElseThrow();
+            assertThat(f.consumers().pinSnapshot(A, 1, initial.revision(), new SrsSnapshotPin(1, "seam", Map.of("orders", key)),
+                    f.fenceA())).isTrue();
+            assertThat(f.consumers().beginWriterRun(A, 1, "original", Map.of("orders", List.of("writer")), f.fenceA())).isTrue();
+            var acknowledged = switch (evidence) {
+                case "empty" -> point(1, SourceOrder.SNAPSHOT_SEQ, "seam");
+                case "read-ahead", "unacknowledged-events" -> point(1, SourceOrder.SNAPSHOT_SEQ, null);
+                case "different-token" -> point(1, 1, "wrong");
+                default -> point(1, 1, "t1");
+            };
+            assertThat(f.consumers().advanceWriter(A, 1, "original", "orders", "writer", acknowledged, f.fenceA())).isTrue();
+            if ("trimmed".equals(evidence)) log.trim(ring("orders"), 1, f.captureFence());
+            assertThat(f.consumers().advanceWriter(A, 1, "original", "orders", "writer", point(1, ceiling, null),
+                    f.fenceA())).isTrue();
+            var logical = f.consumers().progress(A).orElseThrow();
+            assertThat(logical.cursor().snapshotCompletedTables()).containsExactly("orders");
+            var claims = new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()));
+            var claim = f.pipelineA();
+            var nodes = Set.of(claim.owner().nodeId());
+            if ("earlier-membership".equals(evidence)) {
+                claim = claims.advanceExecution(claim, claim.topologyRevision(), nodes).orElseThrow();
+                membership = f.consumers().attachForStartup(A, tables, WorkloadClaimFence.from(claim)).orElseThrow();
+                assertThat(f.consumers().progress(A).orElseThrow().writerRun()).isEqualTo(logical.writerRun());
+            }
+            var legacy = new MongoSrsConsumerRecords(SCOPE).cursor(membership, logical.cursor(), logical.revision(),
+                    logical.snapshot(), logical.writerRun(), Map.of("orders", ceiling));
+            assertThat(SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(f.database()).replaceOne(id(A), legacy)
+                    .getMatchedCount()).isOne();
+            assertThat(f.consumers().progress(A).orElseThrow().ringDoneThrough()).containsEntry("orders", ceiling);
+            if (log != null && !physicalCeiling) {
+                var heldBounds = log.bounds(ring("orders"));
+                log.trim(ring("orders"), 4, f.captureFence());
+                assertThat(log.bounds(ring("orders"))).isEqualTo(heldBounds);
+            }
+
+            var replacement = WorkloadClaimFence.from(claims.advanceExecution(claim, claim.topologyRevision(), nodes).orElseThrow());
+            f.consumers().attachForStartup(A, tables, replacement).orElseThrow();
+            var restored = f.consumers().progress(A).orElseThrow();
+            assertThat(restored.ringDoneThrough()).containsEntry("orders", expectedFloor);
+            assertThat(restored.cursor()).isEqualTo(logical.cursor());
+            assertThat(restored.snapshot()).isEqualTo(logical.snapshot());
+        });
+    }
+
+    @Test
     void concurrentOriginalArrivalsNeverOverwriteTheFirstCommittedSafePlace() {
         withBusiness(f -> {
             f.consumers().attach(A,0,Set.of("orders"),f.fenceA()).orElseThrow();
