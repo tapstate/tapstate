@@ -43,6 +43,19 @@ class ScopedSrsReadCursorPublisherFactoryTest {
         assertThat(reader.confirmedPosition(f.member)).contains(position);
         assertThatThrownBy(() -> new ScopedSrsReadCursorPublisherFactory(RUN,"unselected").confirmedPosition(f.member)).satisfies(ScopedSrsReadCursorPublisherFactoryTest::refused);
     }
+    @Test void tokenlessRecoveryPositionsMustRespectThePhysicalCeilingFloor() {
+        var f = new Fixture();
+        var reader = new ScopedSrsReadCursorPublisherFactory(RUN, "orders");
+        long ceiling = SourceOrder.MAX_FRONTIER_SEQUENCE;
+        var boundary = new ChainPosition(new SourceOrder(1, ceiling), null);
+        f.held.set(progress(4, 12L, boundary));
+        assertThat(reader.confirmedPosition(f.member)).isEmpty();
+        f.held.set(progress(4, ceiling, boundary));
+        assertThat(reader.confirmedPosition(f.member)).contains(boundary);
+        var finite = new ChainPosition(new SourceOrder(1, 12), null);
+        f.held.set(progress(4, 12L, finite));
+        assertThat(reader.confirmedPosition(f.member)).contains(finite);
+    }
     @Test void replacedMembershipAndLostLocalGuardCannotReadOrWriteThroughTheOldBinding() {
         var f = new Fixture(); var reader = new ScopedSrsReadCursorPublisherFactory(RUN,"orders"); var publish = reader.resolve(f.member);
         f.held.set(progress(5,9L,null)); assertThatThrownBy(() -> reader.recoverySequence(f.member)).satisfies(ScopedSrsReadCursorPublisherFactoryTest::refused);

@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Predicate;
 
 /** Strict current membership and cursor formats; driver values never cross either resource's port. */
 final class MongoSrsConsumerRecords {
@@ -134,8 +135,7 @@ final class MongoSrsConsumerRecords {
     static Map<String,Long> confirmedFloors(ConsumerOffset cursor,Map<String,Long> retained) {
         var result = new HashMap<>(retained);
         cursor.sinkAckedByTable().forEach((table,position) -> {
-            var order = position.order();
-            if (order.epoch() > 0 && order.seq() >= 0 && order.seq() < Long.MAX_VALUE) result.merge(table,order.seq(),Math::max);
+            if (!ambiguousBoundary(position)) finiteFloor(result, table, position.order());
         });
         return Map.copyOf(result);
     }
@@ -149,12 +149,34 @@ final class MongoSrsConsumerRecords {
         }
         return Map.copyOf(result);
     }
-    static Map<String,Long> reportedFloor(ConsumerOffset cursor,Map<String,Long> retained,SrsConsumerWriterRun writers,String table,WriterProgress report) {
+    static Map<String,Long> reportedFloor(ConsumerOffset cursor,Map<String,Long> retained,SrsConsumerWriterRun writers,
+            String table,WriterProgress report,Predicate<SourceOrder> provesPhysicalBoundary) {
         var result = new HashMap<>(confirmedFloors(cursor,retained,writers));
         var landed = WriterFrontier.landed(writers.withSnapshotEpoch(null),table);
-        if (landed.isPresent() && passedSnapshot(cursor,landed.get()) && report.durableThrough().compareTo(landed.get().durableThrough()) <= 0)
-            finiteFloor(result,table,report.durableThrough());
+        if (landed.isEmpty() || !passedSnapshot(cursor, landed.get())) return Map.copyOf(result);
+
+        var durable = landed.get().durableThrough();
+        var reported = report.durableThrough();
+        if (reported.compareTo(durable) <= 0) {
+            confirmPhysicalFloor(result, table, reported, provesPhysicalBoundary);
+        }
+        // A higher report can make another writer's ceiling durable for the whole table.
+        if (durable.seq() == SourceOrder.MAX_FRONTIER_SEQUENCE && !durable.equals(reported)) {
+            confirmPhysicalFloor(result, table, durable, provesPhysicalBoundary);
+        }
         return Map.copyOf(result);
+    }
+
+    private static void confirmPhysicalFloor(Map<String,Long> result, String table, SourceOrder order,
+            Predicate<SourceOrder> provesPhysicalBoundary) {
+        if (order.epoch() > 0 && order.seq() > result.getOrDefault(table, -1L)
+                && (order.seq() != SourceOrder.MAX_FRONTIER_SEQUENCE || provesPhysicalBoundary.test(order))) {
+            finiteFloor(result, table, order);
+        }
+    }
+
+    static boolean ambiguousBoundary(ChainPosition position) {
+        return position != null && position.token() == null && position.order().seq() == SourceOrder.MAX_FRONTIER_SEQUENCE;
     }
     private static boolean passedSnapshot(ConsumerOffset cursor,WriterFrontier.Landed landed) {
         return cursor.snapshotEpoch() == 0 || WriterFrontier.passedLoad(landed,cursor.snapshotEpoch());
