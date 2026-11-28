@@ -255,7 +255,7 @@ evidence is insufficient. For Nest, check the identical root counts and
 the four versus sixteen children per root, then inspect `op-resource.jsonl`,
 `gc.log`, and the per-window coverage in both arms. Re-run the same command with
 a fresh output directory to reproduce the window under the same definition.
-The MongoDB Copy, Filter, Map, JS, Union, Unwind and Aggregate snapshot profiles
+The MongoDB Copy, Filter, Map, JS, Union, Unwind, Aggregate and Nest snapshot profiles
 and the double-Map composition support `--snapshot-completion-probe`. Retain
 `snapshot-writes.tsv.ack` and `result.json` to verify the write acknowledgements.
 For Filter and the double-Map composition, also retain `snapshot-writes.tsv`
@@ -267,6 +267,8 @@ and element keys. Completion is the later of the final parent read and final
 output confirmation.
 Aggregate retains source keys and values to recompute each group's final count
 and sum, then verifies their target acknowledgements.
+Nest checks each complete root acknowledgement against its expected child
+keys and their last input read. Keep both traces and the independent readback.
 The status polling upper bound stays available in the same report.
 
 ## Operator cases

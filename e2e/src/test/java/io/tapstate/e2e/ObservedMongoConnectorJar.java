@@ -45,6 +45,7 @@ final class ObservedMongoConnectorJar {
             case FILTERED -> "mongo-filter-snapshot-witness-path.txt";
             case UNWIND -> "mongo-unwind-snapshot-witness-path.txt";
             case AGGREGATE -> "mongo-aggregate-snapshot-witness-path.txt";
+            case NEST -> "mongo-nest-snapshot-witness-path.txt";
         };
         return build(original, witness, delegate, resource, null);
     }

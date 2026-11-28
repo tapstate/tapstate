@@ -85,4 +85,22 @@ class BenchmarkSnapshotProbeTest {
         assertThrows(IllegalArgumentException.class, () -> BenchmarkSnapshotProbe.verifyAggregate(
                 sources, groups, 2, List.of("10/4\t1010", "11/7\t1020", "12/2\t1040"), writes, 1000, 1100));
     }
+
+    @Test
+    void requiresCompleteNestMembershipAfterEveryChildRead() {
+        var sources = Set.of(10L, 11L, 12L);
+        var roots = Map.of("10", BsonDocument.parse("{children: [{_id: 11}, {_id: 12}]}"));
+        var reads = List.of("10\t1010", "11\t1020", "12\t1030");
+        var writes = List.of("10/11\t1025", "10/11,12\t1040");
+        var reading = BenchmarkSnapshotProbe.verifyNest(sources, roots, reads, writes, 1000, 1100);
+        assertEquals(40, reading.durationMillis());
+        assertEquals(2, reading.confirmed());
+        assertEquals(1, reading.confirmedGroups());
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkSnapshotProbe.verifyNest(
+                sources, roots, reads, List.of("10/11\t1025"), 1000, 1100));
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkSnapshotProbe.verifyNest(
+                sources, roots, reads, List.of("10/11,13\t1040"), 1000, 1100));
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkSnapshotProbe.verifyNest(
+                sources, roots, reads, List.of("10/11,12\t1029"), 1000, 1100));
+    }
 }

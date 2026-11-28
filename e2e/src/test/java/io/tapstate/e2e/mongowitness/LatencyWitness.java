@@ -139,8 +139,37 @@ public final class LatencyWitness {
         });
     }
 
+    static WriteRecordFunction nestSnapshotTarget(Path file, WriteRecordFunction delegate) {
+        return target(file, delegate, event -> {
+            var row = switch (event) {
+                case TapInsertRecordEvent insert -> insert.getAfter();
+                case TapUpdateRecordEvent update -> update.getAfter();
+                default -> null;
+            };
+            if (row == null || !(row.get("_id") instanceof Number root)) {
+                return "invalid";
+            }
+            Object nested = row.get("children");
+            if (nested == null) return root.longValue() + "/";
+            if (!(nested instanceof List<?> children)) return "invalid";
+            var members = new java.util.StringJoiner(",");
+            for (Object child : children) {
+                if (!(child instanceof Map<?, ?> values) || !(values.get("_id") instanceof Number key)) {
+                    return "invalid";
+                }
+                members.add(Long.toString(key.longValue()));
+            }
+            return root.longValue() + "/" + members;
+        }, true);
+    }
+
     private static WriteRecordFunction target(Path file, WriteRecordFunction delegate,
             Function<TapRecordEvent, String> describe) {
+        return target(file, delegate, describe, false);
+    }
+
+    private static WriteRecordFunction target(Path file, WriteRecordFunction delegate,
+            Function<TapRecordEvent, String> describe, boolean requireCompleteTrace) {
         return (context, events, table, consumer) -> {
             if (!active(file)) {
                 delegate.writeRecord(context, events, table, consumer);
@@ -163,6 +192,8 @@ public final class LatencyWitness {
                     lines.append(event).append('\t').append(confirmation.epochMillis).append('\n');
                 }
                 append(file.resolveSibling(file.getFileName() + ".ack"), lines);
+            } else if (requireCompleteTrace && !batch.isEmpty()) {
+                append(file.resolveSibling(file.getFileName() + ".ack"), new StringBuilder("unverified batch\n"));
             }
         };
     }

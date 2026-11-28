@@ -300,11 +300,12 @@ class BenchmarkRunIT {
         boolean operatorSnapshot = operators != null && snapshotMode
                 && List.of("specs/filter-basic.json", "specs/map-basic.json", "specs/js-basic.json",
                         "specs/mixed-double-map.json", "specs/union-basic.json", "specs/unwind-basic.json",
-                        "specs/aggregate-basic.json").contains(spec);
+                        "specs/aggregate-basic.json", "specs/nest-basic.json").contains(spec);
         boolean unionSnapshot = operatorSnapshot && spec.equals("specs/union-basic.json");
         BenchmarkSnapshotProbe.Mode snapshotProof = switch (spec) {
             case "specs/unwind-basic.json" -> BenchmarkSnapshotProbe.Mode.UNWIND;
             case "specs/aggregate-basic.json" -> BenchmarkSnapshotProbe.Mode.AGGREGATE;
+            case "specs/nest-basic.json" -> BenchmarkSnapshotProbe.Mode.NEST;
             case "specs/filter-basic.json", "specs/mixed-double-map.json" -> BenchmarkSnapshotProbe.Mode.FILTERED;
             default -> BenchmarkSnapshotProbe.Mode.DIRECT;
         };
@@ -327,6 +328,7 @@ class BenchmarkRunIT {
                 String readAndAckProtocol = switch (snapshotProof) {
                     case UNWIND -> BenchmarkSnapshotProbe.UNWIND_PROTOCOL;
                     case AGGREGATE -> BenchmarkSnapshotProbe.AGGREGATE_PROTOCOL;
+                    case NEST -> BenchmarkSnapshotProbe.NEST_PROTOCOL;
                     default -> BenchmarkSnapshotProbe.FILTER_PROTOCOL;
                 };
                 snapshotIdentity.put("protocol", readAndAckProtocol);
@@ -574,7 +576,9 @@ class BenchmarkRunIT {
                 completion.put("final_source_read_epoch_ms", reading.finalReadEpochMillis());
             }
             if (reading.confirmedGroups() != null) {
-                completion.put("confirmed_target_groups", reading.confirmedGroups());
+                String unit = probe.mode() == BenchmarkSnapshotProbe.Mode.NEST
+                        ? "confirmed_target_roots" : "confirmed_target_groups";
+                completion.put(unit, reading.confirmedGroups());
             }
             evidence.result.put("snapshot_completion", completion);
             evidence.result.put("measurement_status", "eligible");

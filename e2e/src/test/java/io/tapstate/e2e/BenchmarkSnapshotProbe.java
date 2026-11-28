@@ -24,7 +24,9 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
 
     static final String AGGREGATE_PROTOCOL = "mongo-aggregate-snapshot-pdk-read-ack-v1";
 
-    enum Mode { DIRECT, FILTERED, UNWIND, AGGREGATE }
+    static final String NEST_PROTOCOL = "mongo-nest-snapshot-pdk-read-ack-v1";
+
+    enum Mode { DIRECT, FILTERED, UNWIND, AGGREGATE, NEST }
 
     private final Mode mode;
     private final Path sourceTrace;
@@ -83,6 +85,8 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
                     startEpochMillis, limit);
             case AGGREGATE -> verifyAggregate(expected, expectedTarget, aggregateGroupCount,
                     Files.readAllLines(sourceTrace), writes, startEpochMillis, limit);
+            case NEST -> verifyNest(expected, expectedTarget, Files.readAllLines(sourceTrace), writes,
+                    startEpochMillis, limit);
         };
     }
 
@@ -182,6 +186,54 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
         }
         long lastRead = lastTimestamp(source, startEpochMillis);
         return new Reading(Math.max(lastRead, lastAck) - startEpochMillis, lastAck, writes.size(), lastRead, finalGroups.size());
+    }
+
+    static Reading verifyNest(Set<Long> expectedSources, Map<String, BsonDocument> expectedRoots,
+            List<String> reads, List<String> writes, long startEpochMillis, long limitEpochMillis) {
+        var source = readTrace(expectedSources, reads, startEpochMillis, limitEpochMillis, "source read", Long::parseLong);
+        var membersByRoot = new HashMap<String, List<Long>>();
+        var lastReadByRoot = new HashMap<String, Long>();
+        expectedRoots.forEach((root, document) -> {
+            List<Long> children = document.getArray("children").stream()
+                    .map(child -> child.asDocument().getNumber("_id").longValue()).toList();
+            membersByRoot.put(root, children);
+            long lastRead = source.get(Long.parseLong(root));
+            for (long child : children) lastRead = Math.max(lastRead, source.get(child));
+            lastReadByRoot.put(root, lastRead);
+        });
+        var finished = new HashSet<String>();
+        long lastAck = startEpochMillis;
+        for (String line : writes) {
+            String[] fields = line.split("\t", -1);
+            String[] version = fields[0].split("/", -1);
+            if (fields.length != 2 || version.length != 2) {
+                throw new IllegalArgumentException("Unrecognized Nest acknowledgement evidence");
+            }
+            List<Long> expected = membersByRoot.get(version[0]);
+            List<Long> actual = version[1].isEmpty() ? List.of()
+                    : java.util.Arrays.stream(version[1].split(",", -1)).map(Long::parseLong).toList();
+            long time = Long.parseLong(fields[1]);
+            if (expected == null || !expected.containsAll(actual) || new HashSet<>(actual).size() != actual.size()
+                    || time < startEpochMillis || time > limitEpochMillis) {
+                throw new IllegalArgumentException("Unexpected Nest acknowledgement");
+            }
+            if (actual.equals(expected)) {
+                if (time < lastReadByRoot.get(version[0])) {
+                    throw new IllegalArgumentException("A complete Nest acknowledgement preceded its last input read");
+                }
+                finished.add(version[0]);
+            }
+            lastAck = Math.max(lastAck, time);
+        }
+        if (!finished.equals(expectedRoots.keySet()) || lastAck <= startEpochMillis) {
+            throw new IllegalArgumentException("The Nest trace did not confirm every complete root document");
+        }
+        long lastRead = lastTimestamp(source, startEpochMillis);
+        return new Reading(Math.max(lastRead, lastAck) - startEpochMillis, lastAck, writes.size(), lastRead, finished.size());
+    }
+
+    Mode mode() {
+        return mode;
     }
 
     private static long aggregateSourceKey(String identity) {
