@@ -87,6 +87,23 @@ class BenchmarkSnapshotProbeTest {
     }
 
     @Test
+    void joinConfirmsMatchedFactsAfterBothInputsAndCountsTheUnmatchedTail() {
+        var sources = Set.of(1L, 10L, 11L);
+        var rows = Map.of("10", BsonDocument.parse("{dimension_id: 1}"));
+        var reads = List.of("10\t1010", "1\t1030", "11\t1050");
+        var reading = BenchmarkSnapshotProbe.verifyJoin(sources, rows, reads, List.of("10\t1040"), 1000, 1100);
+        assertEquals(50, reading.durationMillis());
+        assertEquals(1040, reading.finalAckEpochMillis());
+        assertEquals(1, reading.confirmed());
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkSnapshotProbe.verifyJoin(
+                sources, rows, reads, List.of("10\t1020"), 1000, 1100));
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkSnapshotProbe.verifyJoin(
+                sources, rows, reads.subList(0, 2), List.of("10\t1040"), 1000, 1100));
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkSnapshotProbe.verifyJoin(
+                sources, rows, reads, List.of("11\t1060"), 1000, 1100));
+    }
+
+    @Test
     void requiresCompleteNestMembershipAfterEveryChildRead() {
         var sources = Set.of(10L, 11L, 12L);
         var roots = Map.of("10", BsonDocument.parse("{children: [{_id: 11}, {_id: 12}]}"));

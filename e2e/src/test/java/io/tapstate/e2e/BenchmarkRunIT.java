@@ -300,12 +300,14 @@ class BenchmarkRunIT {
         boolean operatorSnapshot = operators != null && snapshotMode
                 && List.of("specs/filter-basic.json", "specs/map-basic.json", "specs/js-basic.json",
                         "specs/mixed-double-map.json", "specs/union-basic.json", "specs/unwind-basic.json",
-                        "specs/aggregate-basic.json", "specs/nest-basic.json", "specs/nest-fanout.json").contains(spec);
+                        "specs/aggregate-basic.json", "specs/nest-basic.json", "specs/nest-fanout.json",
+                        "specs/join-basic.json").contains(spec);
         boolean unionSnapshot = operatorSnapshot && spec.equals("specs/union-basic.json");
         BenchmarkSnapshotProbe.Mode snapshotProof = switch (spec) {
             case "specs/unwind-basic.json" -> BenchmarkSnapshotProbe.Mode.UNWIND;
             case "specs/aggregate-basic.json" -> BenchmarkSnapshotProbe.Mode.AGGREGATE;
             case "specs/nest-basic.json", "specs/nest-fanout.json" -> BenchmarkSnapshotProbe.Mode.NEST;
+            case "specs/join-basic.json" -> BenchmarkSnapshotProbe.Mode.JOIN;
             case "specs/filter-basic.json", "specs/mixed-double-map.json" -> BenchmarkSnapshotProbe.Mode.FILTERED;
             default -> BenchmarkSnapshotProbe.Mode.DIRECT;
         };
@@ -329,6 +331,7 @@ class BenchmarkRunIT {
                     case UNWIND -> BenchmarkSnapshotProbe.UNWIND_PROTOCOL;
                     case AGGREGATE -> BenchmarkSnapshotProbe.AGGREGATE_PROTOCOL;
                     case NEST -> BenchmarkSnapshotProbe.NEST_PROTOCOL;
+                    case JOIN -> BenchmarkSnapshotProbe.JOIN_PROTOCOL;
                     default -> BenchmarkSnapshotProbe.FILTER_PROTOCOL;
                 };
                 snapshotIdentity.put("protocol", readAndAckProtocol);

@@ -42,7 +42,7 @@ final class ObservedMongoConnectorJar {
             throws IOException, URISyntaxException {
         String resource = switch (mode) {
             case DIRECT -> "mongo-snapshot-witness-path.txt";
-            case FILTERED -> "mongo-filter-snapshot-witness-path.txt";
+            case FILTERED, JOIN -> "mongo-filter-snapshot-witness-path.txt";
             case UNWIND -> "mongo-unwind-snapshot-witness-path.txt";
             case AGGREGATE -> "mongo-aggregate-snapshot-witness-path.txt";
             case NEST -> "mongo-nest-snapshot-witness-path.txt";

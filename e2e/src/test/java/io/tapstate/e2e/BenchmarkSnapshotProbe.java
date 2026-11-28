@@ -26,7 +26,9 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
 
     static final String NEST_PROTOCOL = "mongo-nest-snapshot-pdk-read-ack-v1";
 
-    enum Mode { DIRECT, FILTERED, UNWIND, AGGREGATE, NEST }
+    static final String JOIN_PROTOCOL = "mongo-join-snapshot-pdk-read-ack-v1";
+
+    enum Mode { DIRECT, FILTERED, UNWIND, AGGREGATE, NEST, JOIN }
 
     private final Mode mode;
     private final Path sourceTrace;
@@ -85,6 +87,8 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
                     startEpochMillis, limit);
             case AGGREGATE -> verifyAggregate(expected, expectedTarget, aggregateGroupCount,
                     Files.readAllLines(sourceTrace), writes, startEpochMillis, limit);
+            case JOIN -> verifyJoin(expected, expectedTarget, Files.readAllLines(sourceTrace), writes,
+                    startEpochMillis, limit);
             case NEST -> verifyNest(expected, expectedTarget, Files.readAllLines(sourceTrace), writes,
                     startEpochMillis, limit);
         };
@@ -230,6 +234,26 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
         }
         long lastRead = lastTimestamp(source, startEpochMillis);
         return new Reading(Math.max(lastRead, lastAck) - startEpochMillis, lastAck, writes.size(), lastRead, finished.size());
+    }
+
+    static Reading verifyJoin(Set<Long> expectedSources, Map<String, BsonDocument> expectedRows,
+            List<String> reads, List<String> writes, long startEpochMillis, long limitEpochMillis) {
+        var source = readTrace(expectedSources, reads, startEpochMillis, limitEpochMillis, "source read", Long::parseLong);
+        var dimensionByFact = new HashMap<Long, Long>();
+        expectedRows.forEach((key, row) -> dimensionByFact.put(Long.parseLong(key),
+                row.getNumber("dimension_id").longValue()));
+        var target = readTrace(dimensionByFact.keySet(), writes, startEpochMillis, limitEpochMillis,
+                "target write", Long::parseLong);
+        target.forEach((fact, time) -> {
+            Long factRead = source.get(fact);
+            Long dimensionRead = source.get(dimensionByFact.get(fact));
+            if (factRead == null || dimensionRead == null || time < Math.max(factRead, dimensionRead)) {
+                throw new IllegalArgumentException("A Join acknowledgement lacks the preceding fact or dimension read");
+            }
+        });
+        long lastRead = lastTimestamp(source, startEpochMillis);
+        long lastAck = lastTimestamp(target, startEpochMillis);
+        return new Reading(Math.max(lastRead, lastAck) - startEpochMillis, lastAck, target.size(), lastRead, null);
     }
 
     Mode mode() {
