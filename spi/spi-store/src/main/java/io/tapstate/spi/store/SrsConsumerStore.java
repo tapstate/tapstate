@@ -18,6 +18,8 @@ public interface SrsConsumerStore {
     }
 
     Optional<SrsConsumerMembership> find(SrsConsumerKey key);
+    /** Reads the named membership for routing; the writer must still prove its revision. */
+    default Optional<SrsConsumerMembership> findMembership(SrsConsumerKey key) { return find(key); }
     /** Bounded exact original relation only; no scan of other consumers, cursors or model bodies. */
     default boolean attached(SrsConsumerRun original,String table){throw new io.tapstate.core.common.TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE,Map.of("chain",original.miningChainId()),null);}
     SrsConsumerTopology attached(String miningChainId);

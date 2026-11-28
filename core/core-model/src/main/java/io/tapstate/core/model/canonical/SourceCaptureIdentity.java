@@ -25,6 +25,14 @@ public final class SourceCaptureIdentity {
         value(input, nodeConfig);
         return "mcn-" + CanonicalHash.ofText(input.toString());
     }
+    /** Shared Pipeline captures use a separate namespace even when no node value was saved. */
+    public static String pipelineShared(String connector, Map<String, Object> settings, String key,
+            Map<String, Object> nodeConfig) {
+        String coordinate = resolve(connector, settings, key, nodeConfig);
+        if (!nodeConfig.isEmpty()) return coordinate;
+        return "mcp-" + CanonicalHash.ofText(coordinate);
+    }
+
     /** Preserves the persisted source coordinate of an independent capture. */
     public static String directCoordinate(String connector, Map<String, Object> settings, String key,
             boolean qualified) {

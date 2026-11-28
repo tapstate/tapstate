@@ -54,6 +54,13 @@ public record MiningChainId(String value) {
                 config.connectorId(), config.settings(), srsKey, config.nodeConfig()));
     }
 
+    /** Shared Pipeline reads separate their configuration from pre-isolation capture coordinates. */
+    static MiningChainId forShared(CaptureConfig config, String srsKey) {
+        if (config.directCoordinate() == null) return resolve(config, srsKey);
+        return new MiningChainId(io.tapstate.core.model.canonical.SourceCaptureIdentity.pipelineShared(
+                config.connectorId(), config.settings(), srsKey, config.nodeConfig()));
+    }
+
     /** The recovery record of one independent channel, isolated from every other reader of its source. */
     public static MiningChainId forChannel(
             CaptureConfig config, String srsKey, String pipelineId, String sourceId) {

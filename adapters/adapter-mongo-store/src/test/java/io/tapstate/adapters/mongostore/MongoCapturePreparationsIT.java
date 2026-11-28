@@ -645,7 +645,7 @@ class MongoCapturePreparationsIT {
     @Test void knownCaptureInAnotherCacheIncarnationCannotRecreateLostNecessaryNotes() {
         withFixture(CapturePreparation.Mode.SHARED_SRS,f -> {
             var source=(SourceResource)f.configuration.artifacts().get("input").orElseThrow();
-            String chain=io.tapstate.core.model.canonical.SourceCaptureIdentity.resolve(source.connector(),source.config(),null);
+            String chain=io.tapstate.core.model.canonical.SourceCaptureIdentity.pipelineShared(source.connector(), source.config(), null, Map.of());
             String capture=io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain);
             var previous=new CapturePreparation(new CacheBusinessScope(f.scope.clusterId(),f.scope.bindingVersion(),UUID.randomUUID().toString()),CapturePreparation.Mode.SHARED_SRS,
                     chain,capture,io.tapstate.core.model.canonical.SourceCaptureIdentity.physical(source.connector(),source.config()),UUID.randomUUID().toString());

@@ -165,12 +165,17 @@ final class ThreeLayerStorePort implements StorePort {
             SourceCaptureResolution canonical) {
         active();
         if (!sharedStartSource(pipeline, pipeline.sourceReference(canonical.sourceId()))) return Optional.of(canonical);
-        var binding = captureBinding(original, canonical);
-        var capture = captureId(binding, canonical);
-        var prepared = configuration.startPlanningCapture(original, business(), capture);
-        active();
-        return checkedSharedDescriptor(source, canonical, capture, binding, prepared)
+        return sharedDescriptor(original, source, canonical,
+                id -> configuration.startPlanningCapture(original, business(), id), this::startPlanningSrs)
                 .map(fixed -> canonical.onPhysicalChain(canonical.chainId().value(), fixed.chainId()));
+    }
+
+    Optional<String> sharedCaptureForTopology(io.tapstate.core.model.PipelineResource pipeline,
+            io.tapstate.core.model.SourceResource source, SourceCaptureResolution canonical) {
+        if (unprepared(pipeline.id())) return Optional.empty();
+        return sharedDescriptor(scope(pipeline.id()), source, canonical,
+                id -> configuration.capturePreparations().read(business(), id), this::metadataStores)
+                .map(CapturePreparation::captureId);
     }
 
     private ConnectorRunBindings.Binding captureBinding(PipelineIntentScope scope, SourceCaptureResolution canonical) {
@@ -182,6 +187,23 @@ final class ThreeLayerStorePort implements StorePort {
         if (binding == null) return io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(canonical.chainId().value());
         if (binding.captureId() == null) throw refused();
         return binding.captureId();
+    }
+
+    private Optional<CapturePreparation> sharedDescriptor(PipelineIntentScope original,
+            io.tapstate.core.model.SourceResource source, SourceCaptureResolution canonical,
+            java.util.function.Function<String, Optional<CapturePreparation>> read, Supplier<SrsStores> stores) {
+        var binding = captureBinding(original, canonical);
+        if (binding == null) {
+            var legacy = LegacySharedCapture.find(original, canonical, read, () -> stores.get().consumers());
+            if (legacy.isPresent()) return legacy.map(LegacySharedCapture.Retained::preparation);
+        }
+        String capture = captureId(binding, canonical);
+        var prepared = checkedSharedDescriptor(source, canonical, capture, binding, read.apply(capture));
+        active();
+        if (prepared.isPresent() && LegacySharedCapture.legacyCoordinate(canonical, prepared.orElseThrow())
+                && LegacySharedCapture.find(original, canonical, prepared.orElseThrow(), () -> stores.get().consumers()).isEmpty())
+            throw refused();
+        return prepared;
     }
 
     private Optional<CapturePreparation> checkedSharedDescriptor(io.tapstate.core.model.SourceResource source,
@@ -205,12 +227,11 @@ final class ThreeLayerStorePort implements StorePort {
                 || pipeline.settings()!=null && pipeline.settings().readMode()==io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY)
             return Optional.of(canonical);
         var original=scope(pipeline.id());
-        var binding = captureBinding(original, canonical);
-        String capture = captureId(binding, canonical);
-        var prepared = checkedSharedDescriptor(source, canonical, capture, binding, configuration.capturePreparations().read(business(), capture));
+        var prepared = sharedDescriptor(original, source, canonical,
+                id -> configuration.capturePreparations().read(business(), id), stores);
         if(prepared.isEmpty()) {
             // Start planning can leave the absent-history proof to the transaction that creates capture.
-            if (verifyMissingCapture) requireNoOrphanedCapture(canonical, capture, stores);
+            if (verifyMissingCapture) requireNoOrphanedCapture(canonical, captureId(captureBinding(original, canonical), canonical), stores);
             return requireAttachment?Optional.empty():Optional.of(canonical);
         }
         var fixed=prepared.orElseThrow();
@@ -652,11 +673,11 @@ final class ThreeLayerStorePort implements StorePort {
     Optional<ConsumerOffset> sharedSinkOffset(PlanningScope reading, io.tapstate.core.model.SourceResource source,
             SourceCaptureResolution canonical) {
         var original = reading.scope();
-        var binding = captureBinding(original, canonical);
-        var capture = captureId(binding, canonical);
-        var prepared = checkedSharedDescriptor(source, canonical, capture, binding, configuration.capturePreparations().read(business(), capture));
+        Supplier<SrsStores> stores = () -> bound.cache().srs(business(), this::active);
+        var prepared = sharedDescriptor(original, source, canonical,
+                id -> configuration.capturePreparations().read(business(), id), stores);
         if (prepared.isEmpty()) {
-            requireNoOrphanedCapture(canonical, capture, () -> bound.cache().srs(business(), this::active));
+            requireNoOrphanedCapture(canonical, captureId(captureBinding(original, canonical), canonical), stores);
             return Optional.empty();
         }
         // The cursor snapshot proves its own attachment, generation and checkpoint dependencies.

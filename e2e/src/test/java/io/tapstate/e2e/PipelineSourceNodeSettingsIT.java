@@ -6,8 +6,10 @@ import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.spi.store.PipelineStateMapping;
+import io.tapstate.spi.store.SrsConsumerId;
 import io.tapstate.testsupport.RequiresDocker;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
@@ -94,6 +96,101 @@ class PipelineSourceNodeSettingsIT {
             assertThat(control.contentHash(SOURCE)).isEqualTo(originalSource);
             assertThat(((Map<?, ?>) control.source(SOURCE).get("config")).get("fail_cdc")).isEqualTo(true);
         }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "TAPSTATE_LEGACY_SHARED_BOOT_JAR", matches = ".+")
+    void anUpgradeKeepsTheExistingSharedCursorUntilAnExplicitRebuild(@TempDir Path directory) throws Exception {
+        String existing = "orders_old";
+        String newcomer = "orders_new";
+        String oldChain = "mck-upgrade_orders";
+        String originalConsumer = SrsConsumerId.of(existing, SOURCE).value();
+        String newConsumer = SrsConsumerId.of(newcomer, SOURCE).value();
+        Path input = Files.createDirectory(directory.resolve("input"));
+        Path oldOutput = Files.createDirectory(directory.resolve("existing"));
+        Path newOutput = Files.createDirectory(directory.resolve("newcomer"));
+        Path orders = input.resolve("orders.csv");
+        FileEndpoints.replaceTable(orders, "id,seq\n1,10\n");
+
+        try (var storage = PreparedNativeStore.create(); var documents = new NativeSrsDocuments(storage);
+                var files = new FileEndpoints()) {
+            long originalSequence;
+            Path priorJar = Path.of(System.getenv("TAPSTATE_LEGACY_SHARED_BOOT_JAR"));
+            try (var before = RealProcessServer.startPrepared(storage.configurationUri(), priorJar,
+                    port -> List.of("--tapstate.cluster.id=" + storage.clusterId(),
+                            "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2"))) {
+                var control = new ControlPlane(before.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                        Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+                control.apply(Map.of("source.tap.yml", """
+                        version: tapstate/v1
+                        kind: source
+                        id: shared_orders
+                        connector: e2e_file
+                        config: { uri: "%s", fail_cdc: false }
+                        mode: cdc
+                        tables: [orders]
+                        srs: { key: upgrade_orders }
+                        """.formatted(input), "old.tap.yml", Workspaces.targetYaml("old_output", oldOutput),
+                        "new.tap.yml", Workspaces.targetYaml("new_output", newOutput)));
+                control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+                control.apply(Map.of(existing + ".tap.yml", sharedPipelineYaml(existing, "old_output")));
+                control.lifecycle(existing, LifecycleVerb.START);
+                awaitState(control, existing, PipelineState.RUNNING);
+                awaitRow(files, oldOutput, 1);
+                FileEndpoints.replaceTable(orders, "id,seq\n1,10\n2,20\n");
+                awaitRow(files, oldOutput, 2);
+                Await.until("the old capture to persist its CDC cursor", TIMEOUT,
+                        () -> documents.consumerReadSeq(oldChain, originalConsumer, "orders") > 0,
+                        () -> documents.miningChainIds().toString());
+                originalSequence = documents.consumerReadSeq(oldChain, originalConsumer, "orders");
+            }
+
+            try (var after = Tiers.REAL_PROCESS.launch(storage)) {
+                var control = new ControlPlane(after.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.apply(Map.of(newcomer + ".tap.yml", sharedPipelineYaml(newcomer, "new_output")));
+                control.lifecycle(newcomer, LifecycleVerb.START);
+                awaitState(control, newcomer, PipelineState.RUNNING);
+                awaitRow(files, newOutput, 2);
+                String newChain = documents.pipelineMembership(newcomer, SOURCE)
+                        .get("_id", org.bson.Document.class).getString("chain");
+                assertThat(newChain).isNotEqualTo(oldChain);
+                assertThat(documents.consumersOf(newChain)).containsExactly(newConsumer);
+                assertThat(documents.consumersOf(oldChain)).containsExactly(originalConsumer);
+
+                control.stop(existing, false);
+                awaitState(control, existing, PipelineState.STOPPED);
+                control.lifecycle(existing, LifecycleVerb.START);
+                awaitState(control, existing, PipelineState.RUNNING);
+                FileEndpoints.replaceTable(orders, "id,seq\n1,10\n2,20\n3,30\n");
+                awaitRow(files, oldOutput, 3);
+                Await.until("the original consumer to advance on the old chain", TIMEOUT,
+                        () -> documents.consumerReadSeq(oldChain, originalConsumer, "orders") > originalSequence,
+                        () -> String.valueOf(documents.consumerOffset(oldChain, originalConsumer)));
+
+                control.stop(existing, false);
+                awaitState(control, existing, PipelineState.STOPPED);
+                clearForUpdatedSelection(control, storage, existing);
+                control.lifecycle(existing, LifecycleVerb.START);
+                awaitState(control, existing, PipelineState.RUNNING);
+                assertThat(documents.consumersOf(newChain)).containsExactlyInAnyOrder(originalConsumer, newConsumer);
+                assertThat(documents.consumersOf(oldChain)).isEmpty();
+            }
+        }
+    }
+
+    private static String sharedPipelineYaml(String pipeline, String output) {
+        return Workspaces.pipelineYaml(pipeline, SOURCE, output, "orders")
+                .replace("source: " + SOURCE, "source: [{ id: " + SOURCE + ", srs: true }]");
+    }
+
+    private static void awaitRow(FileEndpoints files, Path output, long row) {
+        var target = EndpointAddress.uri(output.toString());
+        Await.until("row " + row + " to reach " + output.getFileName(), TIMEOUT,
+                () -> files.fetch(target, "orders", Map.of("id", row)).isPresent(),
+                () -> "row absent");
     }
 
     @Test

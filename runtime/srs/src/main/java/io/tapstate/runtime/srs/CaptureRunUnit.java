@@ -489,10 +489,14 @@ public final class CaptureRunUnit {
                 .map(CaptureRunUnit::hasRecoveryState).orElse(false);
         MiningChainId other = spec.srsEnabled()
                 ? MiningChainId.forChannel(spec.config(), spec.srsKey(), spec.pipelineId(), spec.sourceId())
-                : MiningChainId.resolve(spec.config(), spec.srsKey());
-        boolean switched = meta.read(other.value()).map(record -> record.consumerOffsets().stream()
-                .anyMatch(offset -> (offset.pipelineId().equals(spec.consumerId())
-                        || offset.pipelineId().equals(spec.pipelineId())) && hasRecoveryState(offset))).orElse(false);
+                : MiningChainId.forShared(spec.config(), spec.srsKey());
+        String legacyShared = spec.srsEnabled() ? null : spec.config().directCoordinate();
+        boolean switched = java.util.stream.Stream.of(other.value(), legacyShared)
+                .filter(Objects::nonNull).distinct().anyMatch(candidate ->
+                        meta.read(candidate).map(record -> record.consumerOffsets().stream()
+                                .anyMatch(offset -> (offset.pipelineId().equals(spec.consumerId())
+                                        || offset.pipelineId().equals(spec.pipelineId())) && hasRecoveryState(offset)))
+                                .orElse(false));
         // A position move drops the order and stamps the token. An orderless legacy checkpoint has
         // no stamp proving an explicit move. Legacy consumer state is still refused independently.
         boolean unsafeCheckpoint = plan.sharedRing() && retained.filter(record ->

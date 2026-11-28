@@ -17,11 +17,11 @@ public final class PipelineSourceConfig {
     }
 
     public static String chain(SourceRef reference, SourceResource source) {
-        return SourceCaptureIdentity.resolve(source.connector(),
+        return SourceCaptureIdentity.pipelineShared(source.connector(),
                 settings(reference, source), source.srs() == null ? null : source.srs().key(), overrides(reference, source));
     }
 
-    /** Independent captures retain their persisted coordinates for unchanged Pipeline definitions. */
+    /** The pre-isolation source coordinate also used by durable independent captures. */
     public static String directCoordinate(SourceRef reference, SourceResource source) {
         boolean qualified = overrides(reference, source).entrySet().stream().anyMatch(entry ->
                 !source.config().containsKey(entry.getKey())

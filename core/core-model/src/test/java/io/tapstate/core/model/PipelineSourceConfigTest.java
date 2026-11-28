@@ -25,7 +25,7 @@ class PipelineSourceConfigTest {
         var explicit = pipeline(Map.of("preImage", true));
         var overridden = pipeline(Map.of("preImage", false));
         String legacy = SourceCaptureIdentity.resolve(source.connector(), source.config(), source.srs().key());
-        assertThat(PipelineSourceConfig.chain(unconfigured, source)).isEqualTo(legacy);
+        assertThat(PipelineSourceConfig.chain(unconfigured, source)).isNotEqualTo(legacy);
         assertThat(PipelineSourceConfig.chain(explicit, source)).isNotEqualTo(legacy);
         assertThat(PipelineSourceConfig.overrides(explicit, source)).containsEntry("preImage", true);
         assertThat(PipelineSourceConfig.chain(overridden, source)).isNotEqualTo(legacy);

@@ -215,6 +215,7 @@ final class NativeObservationSampling {
             if (model == null) return false;
             var resolved = SourceCaptureResolution.forPipeline(current.pipeline(), ref, source, model);
             if (resolved.isEmpty() || !resolved.get().chainId().value().equals(prepared.canonicalChainId())
+                    && !LegacySharedCapture.legacyCoordinate(resolved.get(), prepared)
                     || !Set.copyOf(resolved.get().tables()).equals(entry.getValue().tables())) return false;
         }
         return true;

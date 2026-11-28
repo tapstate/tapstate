@@ -191,7 +191,7 @@ class PipelineConnectorExecutionsTest {
         var original = shared(SOURCE, CHAIN, OLD_HASH);
         var scope = PipelineConnectorExecutions.business(SCOPE);
         var prepared = new CapturePreparation(scope, CapturePreparation.Mode.SHARED_SRS,
-                CHAIN, original.captureId(), "mc-" + OLD_HASH, UUID.randomUUID().toString());
+                CHAIN, original.captureId(), SourceCaptureIdentity.physical(SOURCE.connectorId(), SOURCE.settings()), UUID.randomUUID().toString());
         when(f.bindings.load(SCOPE)).thenReturn(Optional.empty());
         when(f.capture.read(scope, original.captureId())).thenReturn(Optional.of(prepared));
         when(f.notes.origin(original.notes())).thenReturn(origin(SOURCE, OLD_HASH));

@@ -188,14 +188,26 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var canonical = selected.orElseThrow().chainId().value();
         var held = connectorExecutions == null ? null : connectorExecutions.effective(scope,
                 () -> pass.requirePipeline(scope.pipelineId())).binding(reference.binding(), PipelineNode.Purpose.CAPTURE);
-        var prepared = stores.configuration().read(stores.scope(),
-                held == null ? SourceCaptureIdentity.sharedCapture(canonical) : held.captureId());
+        Runnable guard = () -> { active(); pass.requirePipeline(scope.pipelineId()); };
+        java.util.function.Supplier<SrsConsumerStore> consumers =
+                () -> stores.sources().srs(stores.scope(), guard).consumers();
+        var configured = stores.configuration();
+        var resolution = selected.orElseThrow();
+        var legacy = held == null
+                ? LegacySharedCapture.find(scope, resolution, id -> configured.read(stores.scope(), id), consumers)
+                : Optional.<LegacySharedCapture.Retained>empty();
+        var prepared = legacy.map(LegacySharedCapture.Retained::preparation).or(() -> configured.read(stores.scope(),
+                held == null ? SourceCaptureIdentity.sharedCapture(canonical) : held.captureId()));
         if (prepared.isEmpty()) return result;
         var original = prepared.orElseThrow();
-        requirePlanningPreparation(original, canonical, io.tapstate.core.model.PipelineSourceConfig.effective(reference, source));
+        boolean grandfathered = LegacySharedCapture.legacyCoordinate(resolution, original);
+        if (grandfathered && legacy.isEmpty() && LegacySharedCapture.find(scope, resolution, original, consumers).isEmpty())
+            throw refused();
+        requirePlanningPreparation(original, grandfathered ? original.canonicalChainId() : canonical,
+                io.tapstate.core.model.PipelineSourceConfig.effective(reference, source));
         var notes = stores.notes().guardedBy(() -> { active(); pass.requirePipeline(scope.pipelineId()); });
         var token = notes.open(PipelineConnectorExecutions.chainOwner(scope, original.canonicalChainId()));
-        var origin = held == null ? stores.configuration().inspectSharedOrigin(stores.scope(), reference.binding(),
+        var origin = held == null && !grandfathered ? stores.configuration().inspectSharedOrigin(stores.scope(), reference.binding(),
                 io.tapstate.core.model.canonical.CanonicalHash.of(source), pipeline.id(),
                 io.tapstate.core.model.canonical.CanonicalHash.of(StoredArtifacts.requirePipeline(artifacts, pipeline.id())))
                 .orElseThrow(() -> new TapstateException(IoError.NOTE_SCOPE_UNAVAILABLE, Map.of(), null)) : notes.origin(token);
@@ -585,7 +597,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             binding = connectorExecutions.recoveryBinding(session.original.scope(),
                     new PipelineConnectorExecutions.Node(reference.binding(), PipelineNode.Purpose.CAPTURE,
                             definition.connector(), io.tapstate.core.model.PipelineSourceConfig.settings(reference, definition),
-                            selectedSource.chainId().value(), reference.nodeConfig()),
+                            selectedSource.chainId().value(), reference.nodeConfig(), selectedSource.config().directCoordinate()),
                     session.inputs.sourceHashes().get(reference.binding()), session.inputs.pipelineHash(), () -> requireSession(session));
         }
         var previous = session.selection.previous(reference.binding(), PipelineNode.Purpose.CAPTURE);
@@ -593,6 +605,23 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var opportunity = binding == null || binding.captureId() == null ? null
                 : stores.configuration().read(stores.scope(), binding.captureId()).orElse(null);
         boolean switching = previous != null && shared && !binding.chainId().equals(previous.chainId());
+        var resolutionBeforePreparation = selected.orElseThrow();
+        java.util.function.Supplier<SrsConsumerStore> consumers =
+                () -> stores.sources().srs(stores.scope(), () -> requireSession(session)).consumers();
+        LegacySharedCapture.Retained legacy = null;
+        if (shared && !switching) {
+            if (binding == null) {
+                legacy = LegacySharedCapture.find(session.original.scope(), resolutionBeforePreparation,
+                        id -> stores.configuration().read(stores.scope(), id), consumers).orElse(null);
+                if (legacy != null) opportunity = legacy.preparation();
+            } else if (SourceCaptureIdentity.sharedCapture(resolutionBeforePreparation.config().directCoordinate())
+                            .equals(binding.captureId())
+                    || legacyArtifactBinding(session, resolutionBeforePreparation, binding)) {
+                if (opportunity == null) throw refused();
+                legacy = LegacySharedCapture.attached(session.original.scope(), resolutionBeforePreparation,
+                        opportunity, consumers).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+            }
+        }
         var artifact = binding == null || !shared || !binding.notes().owner().ownerId().startsWith("mcv-")
                 || opportunity != null && !switching ? null
                 : new CapturePreparationRequest.SharedArtifact(binding.sha256(),
@@ -606,7 +635,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         else issued = stores.configuration().issueFirstCreate(request);
         var fixed = issued instanceof CaptureCreationResult.Issued first
                 ? first.creation().preparation() : ((CaptureCreationResult.AlreadyIssued) issued).preparation();
-        if (shared && binding == null && !selected.orElseThrow().chainId().value().equals(fixed.canonicalChainId()))
+        if (shared && binding == null && legacy == null
+                && !resolutionBeforePreparation.chainId().value().equals(fixed.canonicalChainId()))
             throw refused();
         var prepared =
                 issued instanceof CaptureCreationResult.Issued first
@@ -630,6 +660,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         source.canonicalChain = selected.orElseThrow().chainId().value();
         source.artifact = binding;
         source.previousArtifact = previous;
+        source.legacyMember = legacy == null ? null : legacy.member();
         if (shared && binding != null && (!binding.captureId().equals(prepared.preparation().captureId())
                 || !binding.chainId().equals(prepared.preparation().chainId())))
             throw refused();
@@ -648,6 +679,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             attachSharedSource(session, source, issued instanceof CaptureCreationResult.Issued first
                     && first.creation().newSharedHistory(), retained);
         }
+    }
+
+    private boolean legacyArtifactBinding(Session session, SourceCaptureResolution source,
+            ConnectorRunBindings.Binding binding) {
+        if (!binding.notes().owner().ownerId().startsWith("mcv-")) return false;
+        var notes = stores.notes().guardedBy(() -> requireSession(session));
+        var expected = io.tapstate.adapters.pdk.ConnectorNoteOrigin.capture(
+                source.config().connectorId(), binding.sha256(), source.config().settings());
+        return notes.originIfPresent(binding.notes()).filter(expected::equals).isPresent();
     }
 
     private void attachSharedSource(Session session, Source source, boolean newHistory, boolean retained) {
@@ -682,6 +722,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var fence = claim(session.original);
         var consumers = source.srs.consumers();
         Optional<SrsConsumerMembership> attached;
+        if (source.legacyMember != null) {
+            var member = source.legacyMember;
+            if (!member.context().equals(context) || !member.tables().equals(tables)) throw refused();
+            var resumed = member.commandFence().equals(fence) ? consumers.find(key).filter(member::equals)
+                    : consumers.attach(context, member.revision(), tables, fence);
+            source.consumer = SrsConsumerRun.of(session.original.scope(),
+                    resumed.orElseThrow(ScopedPipelineCaptureCoordinator::refused));
+            return;
+        }
         source.admittedStartup = (retained || newHistory) && source.owner != null && !source.positionEditsRestricted
                 && stores.sources().supportsAdmittedCaptureStartup();
         if (newHistory && !source.admittedStartup) {
@@ -1522,6 +1571,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         ConfiguredCaptureRun tailOpening;
         SrsConsumerStore.StartupPreparation startupPreparation;
         SrsConsumerProgress retainedSnapshot;
+        SrsConsumerMembership legacyMember;
 
         String canonicalChain;
         ConnectorRunBindings.Binding artifact, previousArtifact;

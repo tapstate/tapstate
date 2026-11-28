@@ -77,7 +77,9 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
                 .orElseGet(() -> artifacts.getInTransaction(session, reference.id()).filter(SourceResource.class::isInstance)
                         .map(SourceResource.class::cast).orElseThrow(MongoCaptureStatePreparations::fenced));
         String chain = PipelineSourceConfig.chain(reference, source);
-        if (!CanonicalHash.of(source).equals(sourceHash) || !original.canonicalChainId().startsWith("mcv-") && !chain.equals(original.canonicalChainId())
+        String legacy = PipelineSourceConfig.directCoordinate(reference, source);
+        if (!CanonicalHash.of(source).equals(sourceHash) || !original.canonicalChainId().startsWith("mcv-")
+                && !chain.equals(original.canonicalChainId()) && !legacy.equals(original.canonicalChainId())
                 || !SourceCaptureIdentity.sharedCapture(original.canonicalChainId()).equals(original.captureId())
                 || !SourceCaptureIdentity.physical(source.connector(), PipelineSourceConfig.settings(reference, source)).equals(original.sourceIdentityHash())) throw fenced();
         var table = SystemCollections.CAPTURE_PREPARATIONS.on(database);
@@ -154,9 +156,12 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             var mode=readMode==ReadMode.SNAPSHOT_ONLY?CapturePreparation.Mode.SNAPSHOT_ONLY:spec.srs()?CapturePreparation.Mode.SHARED_SRS:CapturePreparation.Mode.DIRECT;
             var settings = PipelineSourceConfig.settings(reference, source);
             var direct = mode == CapturePreparation.Mode.DIRECT ? PipelineSourceConfig.directCoordinate(reference, source) : null;
-            String canonical = mode==CapturePreparation.Mode.DIRECT
-                    ? SourceCaptureIdentity.directChannel(direct,pipeline.id(),reference.binding())
-                    : PipelineSourceConfig.chain(reference, source);
+            String canonical = switch (mode) {
+                case DIRECT -> SourceCaptureIdentity.directChannel(direct, pipeline.id(), reference.binding());
+                case SHARED_SRS -> PipelineSourceConfig.chain(reference, source);
+                case SNAPSHOT_ONLY -> SourceCaptureIdentity.resolve(source.connector(), settings,
+                        source.srs() == null ? null : source.srs().key(), reference.nodeConfig());
+            };
             var sharedArtifact = request.sharedArtifact();
             if (sharedArtifact != null && mode != CapturePreparation.Mode.SHARED_SRS) throw fenced();
             if (sharedArtifact != null && sharedArtifact.handoffIntentRevision() != null) {

@@ -29,7 +29,7 @@ class SharedSrsObservationRoutingTest {
             List.of(TableRef.literal("orders")),new Srs("stable",null,null,null,true),null);
     private final PipelineResource pipeline=new PipelineResource("flow",null,List.of(SourceRef.spec("input",true)),null,null,null,null,null);
     private final SourceModel model=new SourceModel(List.of(new SourceTable("orders",List.of(new SourceField("id","BIGINT")),List.of("id"),List.of())));
-    private final String canonical="mck-stable",physical="srs-recovery-fixed";
+    private final String canonical=io.tapstate.core.model.PipelineSourceConfig.chain(pipeline,source),physical="srs-recovery-fixed";
     private final CapturePreparation preparation=new CapturePreparation(BUSINESS,CapturePreparation.Mode.SHARED_SRS,physical,
             SourceCaptureIdentity.sharedCapture(canonical),SourceCaptureIdentity.physical(source.connector(),source.config()),
             UUID.randomUUID().toString(),canonical,UUID.randomUUID().toString());

@@ -1,8 +1,11 @@
 package io.tapstate.app;
 
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.PipelineSourceConfig;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.runtime.srs.MiningChainId;
 import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.spi.capture.CaptureConfig;
@@ -56,8 +59,12 @@ record SourceCaptureResolution(
     static Optional<SourceCaptureResolution> forSelectedTables(
             PipelineResource pipeline, SourceRef ref, SourceResource source, List<String> tables) {
         boolean direct = ref instanceof SourceRef.Spec spec && Boolean.FALSE.equals(spec.srs());
-        return tables.isEmpty() ? Optional.empty()
-                : Optional.of(withTables(source, tables, ref).scopedTo(pipeline.id(), !direct));
+        if (tables.isEmpty()) return Optional.empty();
+        var selected = withTables(source, tables, ref).scopedTo(pipeline.id(), !direct);
+        if (direct || pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY)
+            return Optional.of(selected);
+        return Optional.of(new SourceCaptureResolution(selected.sourceId, selected.config, selected.tables,
+                selected.srsKey, new MiningChainId(PipelineSourceConfig.chain(ref, source))));
     }
 
     /** Current diagnostic reads use the actual attached scope; retained run handles keep their original namespace. */
@@ -99,7 +106,11 @@ record SourceCaptureResolution(
      */
     List<String> progressChainIds(String pipelineId) {
         return chainId.equals(MiningChainId.forChannel(config,srsKey,pipelineId,sourceId))
-                ?Stream.of(chainId.value(),scopedTo(pipelineId,true).chainId().value()).distinct().toList():List.of(chainId.value());
+                ? Stream.of(chainId.value(), SourceCaptureIdentity.pipelineShared(
+                                config.connectorId(), config.settings(), srsKey, config.nodeConfig()),
+                        scopedTo(pipelineId, true).chainId().value(), config.directCoordinate())
+                        .filter(java.util.Objects::nonNull).distinct().toList()
+                : List.of(chainId.value());
     }
 
     private static SourceCaptureResolution withTables(SourceResource source, List<String> tables) {
@@ -107,9 +118,9 @@ record SourceCaptureResolution(
     }
 
     private static SourceCaptureResolution withTables(SourceResource source, List<String> tables, SourceRef ref) {
-        var settings = ref == null ? source.config() : io.tapstate.core.model.PipelineSourceConfig.settings(ref, source);
-        var overrides = ref == null ? java.util.Map.<String,Object>of() : io.tapstate.core.model.PipelineSourceConfig.overrides(ref, source);
-        String directCoordinate = ref == null ? null : io.tapstate.core.model.PipelineSourceConfig.directCoordinate(ref, source);
+        var settings = ref == null ? source.config() : PipelineSourceConfig.settings(ref, source);
+        var overrides = ref == null ? java.util.Map.<String,Object>of() : PipelineSourceConfig.overrides(ref, source);
+        String directCoordinate = ref == null ? null : PipelineSourceConfig.directCoordinate(ref, source);
         CaptureConfig config = new CaptureConfig(source.connector(), settings, tables, null, null, overrides, directCoordinate);
         String srsKey = source.srs() != null ? source.srs().key() : null;
         return new SourceCaptureResolution(

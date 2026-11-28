@@ -33,10 +33,10 @@ import java.util.Map;
 /** Reserves one exact artifact selection for an explicit start, and publishes it before submitting the run. */
 final class PipelineConnectorExecutions {
     record Node(String id, PipelineNode.Purpose purpose, String connectorId, Map<String, Object> settings,
-                String canonicalSharedChain, Map<String, Object> nodeConfig) {
+                String canonicalSharedChain, Map<String, Object> nodeConfig, String legacySharedChain) {
         Node(String id, PipelineNode.Purpose purpose, String connectorId, Map<String, Object> settings,
                 String canonicalSharedChain) {
-            this(id, purpose, connectorId, settings, canonicalSharedChain, null);
+            this(id, purpose, connectorId, settings, canonicalSharedChain, null, null);
         }
 
         RequiredNoteOwner privateOwner(PipelineIntentScope scope) {
@@ -168,7 +168,8 @@ final class PipelineConnectorExecutions {
             var selected = new ArrayList<Binding>();
             for (var node : nodes) {
                 var old = find(state.effective(), node.id(), node.purpose());
-                selected.add(select(scope, intent.intentRevision(), node, old, fixedNotes, guard));
+                var candidate = select(scope, intent.intentRevision(), node, old, fixedNotes, guard);
+                if (candidate != null) selected.add(candidate);
             }
             state = bindings.prepare(intent, selected);
         }
@@ -265,20 +266,50 @@ final class PipelineConnectorExecutions {
                 return binding(node, origin.artifactHash(), token, null, null);
             }).orElse(null);
         }
-        var prep = captures.guardedBy(guard).read(business(scope), SourceCaptureIdentity.sharedCapture(chain)).orElse(null);
+        var retained = attachedCapture(scope, node, node.legacySharedChain(), fixed, guard);
+        if (retained == null) retained = attachedCapture(scope, node, chain, fixed, guard);
+        return retained == null ? null : retained.binding();
+    }
+
+    private record AttachedCapture(Binding binding) {}
+
+    private AttachedCapture attachedCapture(PipelineIntentScope scope, Node node, String canonical,
+            RequiredNoteStore fixed, Runnable guard) {
+        if (canonical == null) return null;
+        var prep = captures.guardedBy(guard).read(business(scope), SourceCaptureIdentity.sharedCapture(canonical)).orElse(null);
         if (prep == null) return null;
         var context = new SrsConsumerContext(new SrsConsumerKey(prep.chainId(), scope.pipelineId(), node.id()),
                 scope.stateGeneration());
         var member = srs.srs(business(scope), guard).consumers().find(context.key()).orElse(null);
         if (member == null || member.detached() || !context.equals(member.context())) return null;
-        var token = fixed.open(chainOwner(scope, prep.canonicalChainId()));
+        if (!prep.canonicalChainId().equals(canonical)
+                || !prep.sourceIdentityHash().equals(SourceCaptureIdentity.physical(node.connectorId(), node.settings())))
+            throw fenced();
+        var token = fixed.open(chainOwner(scope, canonical));
         var origin = fixed.origin(token);
+        if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), origin.artifactHash(), node.settings(), node.nodeConfig()))
+            throw fenced();
         connectors.resolveRetained(fixed, token, origin);
-        return binding(node, origin.artifactHash(), token, prep.captureId(), prep.chainId());
+        // A replacement may use the same canonical notes with a different physical chain.
+        // That case is resolved directly by the capture coordinator from the existing member.
+        var known = prep.chainId().equals(canonical) ? binding(node, origin.artifactHash(), token, prep.captureId(), prep.chainId()) : null;
+        return new AttachedCapture(known);
     }
 
     private Binding select(PipelineIntentScope scope, long revision, Node node, Binding old,
             RequiredNoteStore fixed, Runnable guard) {
+        if (node.legacySharedChain() != null) {
+            if (old == null) {
+                var retained = attachedCapture(scope, node, node.legacySharedChain(), fixed, guard);
+                if (retained != null) return retained.binding();
+            } else if (old.chainId() != null) {
+                var origin = fixed.origin(old.notes());
+                if (origin.equals(ConnectorNoteOrigin.capture(node.connectorId(), old.sha256(), node.settings()))) {
+                    connectors.resolveRetained(fixed, old.notes(), origin);
+                    return old;
+                }
+            }
+        }
         var ref = connectors.resolve(node.connectorId());
         connectors.retain(ref);
         var hash = ref.contentHash();

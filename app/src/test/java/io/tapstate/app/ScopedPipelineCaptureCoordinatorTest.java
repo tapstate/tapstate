@@ -21,6 +21,9 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class ScopedPipelineCaptureCoordinatorTest {
+    private static final String BOUNDED_CHAIN = "mck-key";
+    private static final String SHARED_CHAIN = SourceCaptureIdentity.pipelineShared("fixture", Map.of(), "key", Map.of());
+
     @Test void aFirstSharedSnapshotUsesTheExactPostArrivalConsumerReceipt() throws Exception {
         try (var f = new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
             var old = f.streamingProgress.get();
@@ -55,7 +58,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             when(f.authorization.authorized(peer)).thenReturn(true);
             var stores = f.sources.srs(BUSINESS, () -> {});
             var consumers = stores.consumers();
-            var peerContext = new SrsConsumerContext(new SrsConsumerKey("mck-key", "peer", "input"), 11);
+            var peerContext = new SrsConsumerContext(new SrsConsumerKey(SHARED_CHAIN, "peer", "input"), 11);
             var first = new SrsConsumerMembership(f.streamingContext, 1, false, Set.of("orders"), PIPELINE);
             var second = new SrsConsumerMembership(peerContext, 1, false, Set.of("orders"), peerClaim);
             var members = new ArrayList<>(List.of(first, second));
@@ -66,19 +69,19 @@ class ScopedPipelineCaptureCoordinatorTest {
                 when(consumers.progress(member.context())).thenReturn(Optional.of(new SrsConsumerProgress(
                         member.context(), 1, 1, cursor, null, null, Map.of("orders", 0L))));
             }
-            when(consumers.attached("mck-key")).thenAnswer(call -> new SrsConsumerTopology(BUSINESS, "mck-key", members.size(), List.copyOf(members)));
+            when(consumers.attached(SHARED_CHAIN)).thenAnswer(call -> new SrsConsumerTopology(BUSINESS, SHARED_CHAIN, members.size(), List.copyOf(members)));
             var checkpoint = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 0), "retained"),
-                    Map.of("orders", new SrsTableCheckpoint(new SrsModelKey("mck-key", "orders", "cache", 1, 0), 0)));
-            var chain = new AtomicReference<>(new SrsChainState("mck-key", "mck-key", "1h", 1,
+                    Map.of("orders", new SrsTableCheckpoint(new SrsModelKey(SHARED_CHAIN, "orders", "cache", 1, 0), 0)));
+            var chain = new AtomicReference<>(new SrsChainState(SHARED_CHAIN, SHARED_CHAIN, "1h", 1,
                     Set.of("orders"), Set.of("orders"), 1, checkpoint, Instant.EPOCH, 2, 2));
-            when(stores.chains().load("mck-key")).thenAnswer(call -> Optional.of(chain.get()));
-            when(stores.chains().requestTables(eq("mck-key"), anySet(), any())).thenAnswer(call -> {
+            when(stores.chains().load(SHARED_CHAIN)).thenAnswer(call -> Optional.of(chain.get()));
+            when(stores.chains().requestTables(eq(SHARED_CHAIN), anySet(), any())).thenAnswer(call -> {
                 var old = chain.get();
                 chain.set(new SrsChainState(old.miningChainId(), old.captureId(), old.retention(), old.epoch(),
                         call.getArgument(1), old.servingTables(), 1, checkpoint, Instant.EPOCH, members.size(), members.size()));
                 return chain.get();
             });
-            when(stores.chains().openEpoch(eq("mck-key"), anyLong(), any())).thenAnswer(call -> {
+            when(stores.chains().openEpoch(eq(SHARED_CHAIN), anyLong(), any())).thenAnswer(call -> {
                 var old = chain.get();
                 chain.set(new SrsChainState(old.miningChainId(), old.captureId(), old.retention(), old.epoch() + 1,
                         old.requestedTables(), old.requestedTables(), 1, checkpoint, Instant.EPOCH, members.size(), members.size()));
@@ -117,8 +120,8 @@ class ScopedPipelineCaptureCoordinatorTest {
             var opener = f.checkedConfigurations.getFirst();
             assertThat(opener.node()).isEqualTo(new PipelineNode("flow", "input"));
             assertThat(opener.original()).isEqualTo(ORIGINAL);
-            assertThat(opener.primary().owner().namespace()).isEqualTo("pdk.chain.mck-key");
-            var extraContext = new SrsConsumerContext(new SrsConsumerKey("mck-key", "expander", "input"), 1);
+            assertThat(opener.primary().owner().namespace()).isEqualTo("pdk.chain." + SHARED_CHAIN);
+            var extraContext = new SrsConsumerContext(new SrsConsumerKey(SHARED_CHAIN, "expander", "input"), 1);
             var extraClaim = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "expander"), OWNER, 5, 6, 1);
             members.add(new SrsConsumerMembership(extraContext, 1, false, Set.of("customers"), extraClaim));
             org.springframework.test.util.ReflectionTestUtils.invokeMethod(f.coordinator, "maintenanceTick");
@@ -348,7 +351,7 @@ class ScopedPipelineCaptureCoordinatorTest {
     @Test void aLostCaptureReleasesItsOriginalClaimOnlyAfterItsPhysicalReaderClosed() {
         try(var f=new Fixture(List.of("input"),1,ReadMode.SNAPSHOT_ONLY,Duration.ofMillis(100))) {
             f.rowCount.set(32);var unavailable=new TapstateException(IoError.SRS_MODEL_UNAVAILABLE,
-                    Map.of("chain","mck-key","table","orders"),null);
+                    Map.of("chain",SHARED_CHAIN,"table","orders"),null);
             var failRenewal=new AtomicBoolean();
             doAnswer(call -> {
                 if(failRenewal.get())throw unavailable;
@@ -390,8 +393,8 @@ class ScopedPipelineCaptureCoordinatorTest {
             var gate=new ClusterMembershipGate(properties);gate.observeNodeSession(() -> true);gate.install(new ClusterMembership("cluster",1,Set.of("node","node-b","node-c")));
             gate.canCommit(Set.of("node","node-b"));var raw=new InMemoryWorkloadClaimStore();
             var ownership=new CaptureOwnership("cluster",OWNER,gate,new ClusterWorkloadClaims(raw,gate),Duration.ofSeconds(60));
-            var permit=ownership.acquire(new CaptureId("mck-key"));
-            var prepared=new CapturePreparation(BUSINESS,CapturePreparation.Mode.SHARED_SRS,"mck-key","mck-key",
+            var permit=ownership.acquire(new CaptureId(SHARED_CHAIN));
+            var prepared=new CapturePreparation(BUSINESS,CapturePreparation.Mode.SHARED_SRS,SHARED_CHAIN,SHARED_CHAIN,
                     SourceCaptureIdentity.physical(f.source.connector(),f.source.config()),UUID.randomUUID().toString());
             var node=new WorkloadClaimFence(new WorkloadClaimKey("cluster",WorkloadClaimType.NODE_SESSION,"node"),OWNER,1,0,1);
             try(var coordinator=new ScopedPipelineCaptureCoordinator(new ScopedPipelineCaptureCoordinator.Stores(BUSINESS,f.pipelines,f.sources,
@@ -423,7 +426,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             var run=f.coordinator.forRun(SCOPE,PIPELINE,ORIGINAL); run.startCapture("flow",f.snapshot(),f.models());
             var bindings=run.captureBindings(); assertThat(bindings.snapshots().get("input").epoch()).isOne();
             verify(f.snapshots,timeout(3000)).recordCount("input","orders",1,1);
-            var rows=f.buffer.drain(bindings.bufferKey("input"),SrsRingbuffer.ringName("mck-key","orders"));
+            var rows=f.buffer.drain(bindings.bufferKey("input"),SrsRingbuffer.ringName(BOUNDED_CHAIN,"orders"));
             assertThat(rows).singleElement().satisfies(row -> {
                 assertThat(row.after()).containsEntry("source","input"); assertThat(row.position().order()).isEqualTo(SourceOrder.snapshotRow(1));
             });
@@ -533,7 +536,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             var run=f.coordinator.forRun(SCOPE,PIPELINE,ORIGINAL); run.startCapture("flow",f.snapshot(),f.models()); var bindings=run.captureBindings();
             verify(f.snapshots,timeout(3000)).recordCount("left","orders",1,1);
             verify(f.snapshots,timeout(3000)).recordCount("right","orders",1,1);
-            String ring=SrsRingbuffer.ringName("mck-key","orders");
+            String ring=SrsRingbuffer.ringName(BOUNDED_CHAIN,"orders");
             assertThat(f.buffer.drain(bindings.bufferKey("left"),ring)).singleElement().satisfies(row -> assertThat(row.after()).containsEntry("source","left"));
             assertThat(f.buffer.drain(bindings.bufferKey("right"),ring)).singleElement().satisfies(row -> assertThat(row.after()).containsEntry("source","right"));
             verify(f.ownership).acquireInitial(any());verify(f.ownership).acquire(any()); assertThat(f.opened).hasValue(2);
@@ -568,7 +571,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                             .isInstanceOfSatisfying(java.util.concurrent.ExecutionException.class, failure ->
                                     assertThat(failure.getCause()).isInstanceOfSatisfying(TapstateException.class,
                                             refused -> assertThat(refused.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED)));
-                    assertThat(f.buffer.drain(bindings.bufferKey("input"),SrsRingbuffer.ringName("mck-key","orders"))).isEmpty();
+                    assertThat(f.buffer.drain(bindings.bufferKey("input"),SrsRingbuffer.ringName(SHARED_CHAIN,"orders"))).isEmpty();
                 } finally { resume.countDown(); }
             }
         }
@@ -579,7 +582,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             Throwable failure=error?new AssertionError("close invariant"):new IllegalStateException("close invariant");
             f.closeFailure.set(failure);f.rowCount.set(3);
             var run=f.coordinator.forRun(SCOPE,PIPELINE,ORIGINAL);run.startCapture("flow",f.snapshot(),f.models());var bindings=run.captureBindings();
-            String key=bindings.bufferKey("input"),ring=SrsRingbuffer.ringName("mck-key","orders");
+            String key=bindings.bufferKey("input"),ring=SrsRingbuffer.ringName(SHARED_CHAIN,"orders");
             try {
                 paused.awaitEntered();
                 assertThat(f.readRows).hasValue(2);
@@ -601,7 +604,7 @@ class ScopedPipelineCaptureCoordinatorTest {
                 var started=(CaptureRun)call.callRealMethod();physical.set(started);return started;
             }).when(f.runtime).beginSnapshotOnly(any(),anyLong(),any(),any(),any());
             var run=f.coordinator.forRun(SCOPE,PIPELINE,ORIGINAL);run.startCapture("flow",f.snapshot(),f.models());
-            var bindings=run.captureBindings();String key=bindings.bufferKey("input"),ring=SrsRingbuffer.ringName("mck-key","orders");
+            var bindings=run.captureBindings();String key=bindings.bufferKey("input"),ring=SrsRingbuffer.ringName(SHARED_CHAIN,"orders");
             long deadline=System.nanoTime()+Duration.ofSeconds(3).toNanos();
             while(f.readRows.get()<2 && System.nanoTime()<deadline)Thread.sleep(5);
             assertThat(f.readRows).hasValue(2);
@@ -1509,7 +1512,7 @@ class ScopedPipelineCaptureCoordinatorTest {
     }
     private static OwnedShared ownedShared(Fixture f, boolean openPort,
             java.util.function.Consumer<PipelineCaptureCoordinator> start, Runnable afterPort, boolean realTail) {
-        String canonical="mck-key",physical="srs-recovery-"+"b".repeat(64),operation=UUID.randomUUID().toString();
+        String canonical=SHARED_CHAIN,physical="srs-recovery-"+"b".repeat(64),operation=UUID.randomUUID().toString();
         String captureId=SourceCaptureIdentity.sharedCapture(canonical);
         var prepared=new CapturePreparation(BUSINESS,CapturePreparation.Mode.SHARED_SRS,physical,captureId,
                 SourceCaptureIdentity.physical(f.source.connector(),f.source.config()),operation,canonical,UUID.randomUUID().toString());
@@ -1574,7 +1577,7 @@ class ScopedPipelineCaptureCoordinatorTest {
 
     @Test void aTrustedReplacementUsesPhysicalRingsWhileKeepingCanonicalCaptureNotesAndHistory() {
         try(var f=new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
-            String canonical="mck-key",physical="srs-recovery-"+"b".repeat(64),operation=UUID.randomUUID().toString();
+            String canonical=SHARED_CHAIN,physical="srs-recovery-"+"b".repeat(64),operation=UUID.randomUUID().toString();
             String captureId=SourceCaptureIdentity.sharedCapture(canonical);
             var prepared=new CapturePreparation(BUSINESS,CapturePreparation.Mode.SHARED_SRS,physical,captureId,
                     SourceCaptureIdentity.physical(f.source.connector(),f.source.config()),operation,canonical,UUID.randomUUID().toString());
@@ -1628,7 +1631,7 @@ class ScopedPipelineCaptureCoordinatorTest {
 
     @Test void aReplacementFreshFullCallbackKeepsItsCanonicalIdentityInThePublishedCaptureBinding() {
         try(var f=new Fixture(ReadMode.SNAPSHOT_AND_CDC)) {
-            String canonical="mck-key",physical="srs-recovery-"+"c".repeat(64),captureId=SourceCaptureIdentity.sharedCapture(canonical);
+            String canonical=SHARED_CHAIN,physical="srs-recovery-"+"c".repeat(64),captureId=SourceCaptureIdentity.sharedCapture(canonical);
             var prepared=new CapturePreparation(BUSINESS,CapturePreparation.Mode.SHARED_SRS,physical,captureId,
                     SourceCaptureIdentity.physical(f.source.connector(),f.source.config()),UUID.randomUUID().toString(),canonical,UUID.randomUUID().toString());
             var capture=new WorkloadClaim(new WorkloadClaimKey("cluster",WorkloadClaimType.CAPTURE,captureId),OWNER,4,2,1,Instant.now().plusSeconds(60));
@@ -1773,7 +1776,7 @@ class ScopedPipelineCaptureCoordinatorTest {
         try(var f=new Fixture(List.of("input"),8,ReadMode.SNAPSHOT_AND_CDC,Duration.ofSeconds(10),"mongodb")) {
             var observed=new SourceTable("orders",List.of(new SourceField("new-sample","STRING(20480)")),List.of(),List.of());
             f.memory.schemas().save(new DiscoveredSourceModel("input","mongodb",1,new SourceModel(List.of(observed))));
-            String canonical="mck-key";String captureId=SourceCaptureIdentity.sharedCapture(canonical);
+            String canonical=SHARED_CHAIN;String captureId=SourceCaptureIdentity.sharedCapture(canonical);
             var prepared=new CapturePreparation(BUSINESS,CapturePreparation.Mode.SHARED_SRS,canonical,captureId,
                     SourceCaptureIdentity.physical(f.source.connector(),f.source.config()),UUID.randomUUID().toString());
             when(f.configuration.read(BUSINESS,captureId)).thenReturn(Optional.of(prepared));
@@ -1827,7 +1830,7 @@ class ScopedPipelineCaptureCoordinatorTest {
         PausedRead pausedRead;
         PausedRead pauseSecondRead() {pausedRead=new PausedRead();return pausedRead;}
         final WorkloadClaim capture;
-        final SrsConsumerContext streamingContext = new SrsConsumerContext(new SrsConsumerKey("mck-key", "flow", "input"), 7);
+        final SrsConsumerContext streamingContext = new SrsConsumerContext(new SrsConsumerKey(SHARED_CHAIN, "flow", "input"), 7);
         final AtomicReference<SrsConsumerProgress> streamingProgress = new AtomicReference<>();
         Fixture(ReadMode mode) { this(List.of("input"), 8, mode); }
         Fixture() { this(List.of("input")); }
@@ -1852,8 +1855,8 @@ class ScopedPipelineCaptureCoordinatorTest {
                     new Settings(null,null,null,null,mode,"latest"),null);
             memory.artifacts().create(pipeline);
             boolean bounded = mode == ReadMode.SNAPSHOT_ONLY;
-            String id = bounded ? SourceCaptureIdentity.snapshotCapture("mck-key", Set.of("orders")) : "mck-key";
-            var prepared=new CapturePreparation(BUSINESS,bounded?CapturePreparation.Mode.SNAPSHOT_ONLY:CapturePreparation.Mode.SHARED_SRS,"mck-key",id,SourceCaptureIdentity.physical(source.connector(),source.config()),UUID.randomUUID().toString());
+            String id = bounded ? SourceCaptureIdentity.snapshotCapture(BOUNDED_CHAIN, Set.of("orders")) : SHARED_CHAIN;
+            var prepared=new CapturePreparation(BUSINESS,bounded?CapturePreparation.Mode.SNAPSHOT_ONLY:CapturePreparation.Mode.SHARED_SRS,bounded ? BOUNDED_CHAIN : SHARED_CHAIN,id,SourceCaptureIdentity.physical(source.connector(),source.config()),UUID.randomUUID().toString());
             capture=new WorkloadClaim(new WorkloadClaimKey("cluster",WorkloadClaimType.CAPTURE,id),bounded?OWNER:new WorkloadOwner("remote","remote-boot"),1,0,1,Instant.now().plusSeconds(60));
             when(configuration.issueFirstCreate(any())).thenReturn(new CaptureCreationResult.AlreadyIssued(prepared));
             if (!bounded) when(configuration.inspectSharedHistory(eq(prepared),anyString(),anyString(),anyString(),anyString())).thenReturn(new CaptureSharedHistory(prepared,false));
@@ -1902,7 +1905,7 @@ class ScopedPipelineCaptureCoordinatorTest {
             if (!bounded) streaming();
         }
         private SrsConsumerProgress progress(boolean complete, long membership, long epoch) {
-            var key = new SrsModelKey("mck-key", "orders", "cache", 1, 0);
+            var key = new SrsModelKey(SHARED_CHAIN, "orders", "cache", 1, 0);
             var cursor = new ConsumerOffset(streamingContext.key().consumerId(), Map.of("orders", 0L), null,
                     complete ? List.of("orders") : List.of(), "seam", epoch, Map.of(), ConsumerProgressKind.SRS);
             return new SrsConsumerProgress(streamingContext, membership, 1, cursor,
@@ -1910,7 +1913,7 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
 
         private static SrsChainState streamingChain() {
-            return new SrsChainState("mck-key", "mck-key", "1h", 1, Set.of("orders"), Set.of("orders"),
+            return new SrsChainState(SHARED_CHAIN, SHARED_CHAIN, "1h", 1, Set.of("orders"), Set.of("orders"),
                     0, null, null, 1, 1);
         }
 
@@ -1925,11 +1928,11 @@ class ScopedPipelineCaptureCoordinatorTest {
                     new SrsConsumerMembership(streamingContext, 1, false, Set.of("orders"), PIPELINE)));
             when(consumers.progress(streamingContext)).thenAnswer(ignored -> Optional.ofNullable(streamingProgress.get()));
             var chains = mock(SrsChainStore.class);
-            when(chains.load("mck-key")).thenReturn(Optional.of(streamingChain()));
+            when(chains.load(SHARED_CHAIN)).thenReturn(Optional.of(streamingChain()));
             var models = mock(SrsModelStore.class);
-            var key = new SrsModelKey("mck-key", "orders", "cache", 1, 0);
+            var key = new SrsModelKey(SHARED_CHAIN, "orders", "cache", 1, 0);
             when(models.publishedForNewSnapshot(anyString(), anyMap())).thenReturn(Optional.of(Map.of("orders",
-                    new SrsModel(key, SrsRingbuffer.ringName("mck-key", "orders"), new SourceTable("orders", List.of(), List.of(), List.of()), 0))));
+                    new SrsModel(key, SrsRingbuffer.ringName(SHARED_CHAIN, "orders"), new SourceTable("orders", List.of(), List.of(), List.of()), 0))));
             when(sources.srs(any(), any())).thenReturn(new SrsStores(chains, models, mock(SrsLogStore.class), consumers));
             org.mockito.stubbing.Answer<CaptureRun> snapshot = call -> {
                 var preparation = mock(SrsSnapshotPreparation.class);

@@ -97,8 +97,20 @@ final class StoreBackedPipelineCaptures implements PipelineCaptures {
                 // It reads none of this source's tables, and its start opens no capture on it.
                 continue;
             }
+            var sourceResolution = selected.orElseThrow();
+            if (storePort instanceof ThreeLayerStorePort nativeStore && nativeStore.sharedStartSource(pipeline, ref)) {
+                try {
+                    var retained = nativeStore.sharedCaptureForTopology(pipeline, resolved, sourceResolution);
+                    if (retained.isPresent()) {
+                        ids.add(retained.orElseThrow());
+                        continue;
+                    }
+                } catch (TapstateException unresolvable) {
+                    continue;
+                }
+            }
             CaptureRunSpec runSpec = StoreBackedPipelineCaptureCoordinator.deriveSpec(
-                    pipelineId, pipeline.settings(), resolved, selected.orElseThrow(), spec.srs());
+                    pipelineId, pipeline.settings(), resolved, sourceResolution, spec.srs());
             ids.add(CaptureId.of(runSpec).value());
         }
         return List.copyOf(ids);
