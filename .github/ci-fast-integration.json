@@ -24,6 +24,7 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoPipelineIntentStoreIT"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT", "method": "sharedNoteLookupsRespectPipelineNodeSettingsAndTheCurrentArtifactHash"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT", "method": "aVersionedCaptureGrantRequiresTheExactPreparedRevisionAndRetainsItsArtifact"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT", "method": "legacyRoutingRequiresTheNamedMembershipAndRejectsOrphanedProgress"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT", "method": "sharedHistoryInspectionRejectsAConflictingPriorPhysicalIdentity"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT", "method": "sharedHistoryInspectionRejectsMissingNoteScope"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "rebuildClaimsTheRevisionBeforeAlertWritesCanInvalidateInputValidation"},

@@ -77,7 +77,9 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
                 .orElseGet(() -> artifacts.getInTransaction(session, reference.id()).filter(SourceResource.class::isInstance)
                         .map(SourceResource.class::cast).orElseThrow(MongoCaptureStatePreparations::fenced));
         String chain = PipelineSourceConfig.chain(reference, source);
-        if (!CanonicalHash.of(source).equals(sourceHash) || !original.canonicalChainId().startsWith("mcv-") && !chain.equals(original.canonicalChainId())
+        String legacy = PipelineSourceConfig.directCoordinate(reference, source);
+        if (!CanonicalHash.of(source).equals(sourceHash) || !original.canonicalChainId().startsWith("mcv-")
+                && !chain.equals(original.canonicalChainId()) && !legacy.equals(original.canonicalChainId())
                 || !SourceCaptureIdentity.sharedCapture(original.canonicalChainId()).equals(original.captureId())
                 || !SourceCaptureIdentity.physical(source.connector(), PipelineSourceConfig.settings(reference, source)).equals(original.sourceIdentityHash())) throw fenced();
         var table = SystemCollections.CAPTURE_PREPARATIONS.on(database);
@@ -152,12 +154,14 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             if(!(reference instanceof SourceRef.Spec spec))throw new IllegalStateException("a capture requires a materialized source switch");
             var readMode=pipeline.settings()==null || pipeline.settings().readMode()==null?ReadMode.SNAPSHOT_AND_CDC:pipeline.settings().readMode();
             var mode=readMode==ReadMode.SNAPSHOT_ONLY?CapturePreparation.Mode.SNAPSHOT_ONLY:spec.srs()?CapturePreparation.Mode.SHARED_SRS:CapturePreparation.Mode.DIRECT;
-            String key=source.srs()==null?null:source.srs().key();
             var settings = PipelineSourceConfig.settings(reference, source);
-            var overrides = PipelineSourceConfig.overrides(reference, source);
-            String canonical = mode==CapturePreparation.Mode.DIRECT
-                    ? SourceCaptureIdentity.directChannel(source.connector(),settings,key,pipeline.id(),reference.binding(),overrides)
-                    : PipelineSourceConfig.chain(reference, source);
+            var direct = mode == CapturePreparation.Mode.DIRECT ? PipelineSourceConfig.directCoordinate(reference, source) : null;
+            String canonical = switch (mode) {
+                case DIRECT -> SourceCaptureIdentity.directChannel(direct, pipeline.id(), reference.binding());
+                case SHARED_SRS -> PipelineSourceConfig.chain(reference, source);
+                case SNAPSHOT_ONLY -> SourceCaptureIdentity.resolve(source.connector(), settings,
+                        source.srs() == null ? null : source.srs().key(), reference.nodeConfig());
+            };
             var sharedArtifact = request.sharedArtifact();
             if (sharedArtifact != null && mode != CapturePreparation.Mode.SHARED_SRS) throw fenced();
             if (sharedArtifact != null && sharedArtifact.handoffIntentRevision() != null) {
@@ -174,7 +178,7 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             String capture=switch(mode){
                 case SHARED_SRS -> SourceCaptureIdentity.sharedCapture(chain);
                 case SNAPSHOT_ONLY -> SourceCaptureIdentity.snapshotCapture(chain,tables);
-                case DIRECT -> SourceCaptureIdentity.directCapture(source.connector(),settings,key,pipeline.id(),reference.binding(),pipeline.settings()==null?null:pipeline.settings().startFrom(),tables,overrides);
+                case DIRECT -> SourceCaptureIdentity.directCapture(direct,pipeline.id(),reference.binding(),pipeline.settings()==null?null:pipeline.settings().startFrom(),tables);
             };
             var preparation=new CapturePreparation(scope,mode,chain,capture,SourceCaptureIdentity.physical(source.connector(),settings),operation);
             var table=SystemCollections.CAPTURE_PREPARATIONS.on(database);var existing=table.find(session,new Document("_id",MongoCapturePreparationFacts.id(scope,capture))).first();

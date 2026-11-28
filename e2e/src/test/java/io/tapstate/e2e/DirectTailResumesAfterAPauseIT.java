@@ -166,7 +166,7 @@ class DirectTailResumesAfterAPauseIT {
         Map<String, String> resources = new LinkedHashMap<>();
         resources.put(SOURCE_ID + ".tap.yml", sourceYaml(sourceUri, pipelineId + "_src", preImage));
         resources.put(TARGET_ID + ".tap.yml", targetYaml(targetUri, pipelineId + "_tgt"));
-        resources.put("pipeline.tap.yml", pipelineYaml(pipelineId));
+        resources.put("pipeline.tap.yml", pipelineYaml(pipelineId, preImage));
         control.apply(resources);
         Map<String, Object> sourceConfig = new LinkedHashMap<>(Map.of("uri", sourceUri, "database", pipelineId + "_src"));
         if (preImage) {
@@ -178,13 +178,13 @@ class DirectTailResumesAfterAPauseIT {
     }
 
     /** The pipeline that does not buffer: the switch is off, and that is the only thing unusual here. */
-    private static String pipelineYaml(String pipelineId) {
+    private static String pipelineYaml(String pipelineId, boolean preImage) {
         return """
                 version: tapstate/v1
                 kind: pipeline
                 id: %s
                 source:
-                  - { id: %s, srs: false }
+                  - { id: %s, srs: false%s }
                 settings: { read_mode: snapshot_and_cdc }
                 transforms:
                   - { id: all_rows, from: [%s], type: filter, expr: "true" }
@@ -193,7 +193,7 @@ class DirectTailResumesAfterAPauseIT {
                   sync:
                     - source: %s
                 """
-                .formatted(pipelineId, SOURCE_ID, COLLECTION, TARGET_ID);
+                .formatted(pipelineId, SOURCE_ID, preImage ? ", nodeConfig: { preImage: true }" : "", COLLECTION, TARGET_ID);
     }
 
     private static String sourceYaml(String uri, String database, boolean preImage) {

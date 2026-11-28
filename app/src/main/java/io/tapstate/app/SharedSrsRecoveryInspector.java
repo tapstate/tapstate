@@ -58,13 +58,19 @@ final class SharedSrsRecoveryInspector {
             var source=StoredArtifacts.requireSource(artifacts,ref.id());
             var settings=io.tapstate.core.model.PipelineSourceConfig.settings(ref,source);
             String canonical=io.tapstate.core.model.PipelineSourceConfig.chain(ref,source);
-            if(!canonical.equals(selection.canonicalChain()) || !SourceCaptureIdentity.physical(source.connector(),settings).equals(observed.previous().sourceIdentityHash())
-                    || !origin.equals(ConnectorNoteOrigin.capture(source.connector(),origin.artifactHash(),settings)))throw fenced();
+            var retained = io.tapstate.core.model.PipelineSourceConfig.directCoordinate(ref, source);
+            if ((!canonical.equals(selection.canonicalChain()) && !retained.equals(selection.canonicalChain()))
+                    || !SourceCaptureIdentity.physical(source.connector(),settings).equals(observed.previous().sourceIdentityHash())
+                    || !ConnectorNoteOrigin.matches(origin,source.connector(),origin.artifactHash(),settings,ref.nodeConfig()))throw fenced();
         }
         for(var resource:artifacts.list())if(resource instanceof SourceResource source) {
-            String canonical=SourceCaptureIdentity.resolve(source.connector(),source.config(),source.srs()==null?null:source.srs().key());
-            if(canonical.equals(selection.canonicalChain()) && (!SourceCaptureIdentity.physical(source.connector(),source.config())
-                    .equals(observed.previous().sourceIdentityHash()) || !origin.equals(ConnectorNoteOrigin.capture(source.connector(),origin.artifactHash(),source.config()))))throw fenced();
+            String key = source.srs() == null ? null : source.srs().key();
+            String canonical = SourceCaptureIdentity.pipelineShared(source.connector(), source.config(), key, Map.of());
+            String legacy = SourceCaptureIdentity.resolve(source.connector(), source.config(), key);
+            if ((canonical.equals(selection.canonicalChain()) || legacy.equals(selection.canonicalChain()))
+                    && (!SourceCaptureIdentity.physical(source.connector(),source.config())
+                    .equals(observed.previous().sourceIdentityHash())
+                    || !ConnectorNoteOrigin.matches(origin,source.connector(),origin.artifactHash(),source.config(),Map.of())))throw fenced();
         }
         String dependency=CanonicalHash.ofText(JsonWriter.write(List.of("shared-srs-recovery",observed.controlHash(),definitions,
                 token.generation(),origin.connectorId(),origin.artifactHash(),CanonicalHash.ofText(Base64.getEncoder().encodeToString(origin.settings())))));

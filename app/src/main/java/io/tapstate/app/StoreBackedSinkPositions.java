@@ -60,7 +60,7 @@ final class StoreBackedSinkPositions implements Function<String, Map<String, Str
                 throw unresolved;
             }
             if (resolution == null) continue;
-            resolutions.put(binding, resolution);
+            resolutions.put(binding, nativeStore == null ? resolution : resolution.forNativeScope(pipeline.get()));
             boolean direct = ref instanceof io.tapstate.core.model.SourceRef.Spec spec && !spec.srs();
             if (nativeStore != null && !direct && (pipeline.get().settings() == null
                     || pipeline.get().settings().readMode() != io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY))

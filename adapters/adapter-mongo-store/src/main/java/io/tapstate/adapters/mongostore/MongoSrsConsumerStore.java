@@ -750,6 +750,24 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
         Objects.requireNonNull(key, "key");
         return transaction(session -> Optional.ofNullable(view(session, key.miningChainId()).members().get(key.consumerId())));
     }
+    @Override public Optional<SrsConsumerMembership> findMembership(SrsConsumerKey key) {
+        Objects.requireNonNull(key, "key");
+        return transaction(session -> {
+            var filter = new Document("_id", records.id(key));
+            var row = MongoValidationMetadata.read(session, SystemCollections.SRS_CONSUMERS.on(database),
+                    filter, null, 256 * 1024);
+            if (row == null) {
+                var orphan = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(database)
+                        .find(session, filter).projection(new Document("_id", 1)).first();
+                if (orphan != null) throw unavailable(key.miningChainId());
+                return Optional.empty();
+            }
+            var member = records.membership(row);
+            if (!key.equals(member.context().key())) throw unavailable(key.miningChainId());
+            return Optional.of(member);
+        });
+    }
+
     @Override public boolean attached(SrsConsumerRun original,String table){
         Objects.requireNonNull(original);Objects.requireNonNull(table);
         if(table.isBlank()||table.length()>512||!scope.equals(new CacheBusinessScope(original.scope().clusterId(),original.scope().bindingVersion(),original.scope().cacheIncarnation())))throw unavailable(original.miningChainId());

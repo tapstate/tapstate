@@ -49,7 +49,7 @@ class AlertSourceFailureIT {
                         version: tapstate/v1
                         kind: pipeline
                         id: source_alarm
-                        source: src_alarm
+                        source: { id: src_alarm, nodeConfig: { preImage: true } }
                         settings: { read_mode: snapshot_and_cdc }
                         view: { id: source_result, from: orders, primary_key: _id }
                         """));
