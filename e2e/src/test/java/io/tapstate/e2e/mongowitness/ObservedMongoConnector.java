@@ -40,6 +40,12 @@ public final class ObservedMongoConnector implements TapConnector {
     @Override
     public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecs) {
         delegate.registerCapabilities(functions, codecs);
+        Path aggregateSnapshot = witnessPath("mongo-aggregate-snapshot-witness-path.txt");
+        if (aggregateSnapshot != null) {
+            functions.supportBatchRead(LatencyWitness.aggregateSnapshotSource(aggregateSnapshot, functions.getBatchReadFunction()));
+            functions.supportWriteRecord(LatencyWitness.aggregateSnapshotTarget(aggregateSnapshot, functions.getWriteRecordFunction()));
+            return;
+        }
         Path unwindSnapshot = witnessPath("mongo-unwind-snapshot-witness-path.txt");
         if (unwindSnapshot != null) {
             functions.supportBatchRead(LatencyWitness.snapshotSource(unwindSnapshot, functions.getBatchReadFunction()));

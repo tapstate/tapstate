@@ -22,7 +22,9 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
     static final String UNION_PROTOCOL = "mongo-union-snapshot-pdk-ack-v1";
     static final String UNWIND_PROTOCOL = "mongo-unwind-snapshot-pdk-read-ack-v1";
 
-    enum Mode { DIRECT, FILTERED, UNWIND }
+    static final String AGGREGATE_PROTOCOL = "mongo-aggregate-snapshot-pdk-read-ack-v1";
+
+    enum Mode { DIRECT, FILTERED, UNWIND, AGGREGATE }
 
     private final Mode mode;
     private final Path sourceTrace;
@@ -55,8 +57,8 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
         }
     }
 
-    Reading finish(List<MongoCollection<BsonDocument>> sources, Set<String> expectedTargetKeys,
-            long startEpochMillis, long startNanos) throws IOException {
+    Reading finish(List<MongoCollection<BsonDocument>> sources, Map<String, BsonDocument> expectedTarget,
+            int aggregateGroupCount, long startEpochMillis, long startNanos) throws IOException {
         close();
         long limit = System.currentTimeMillis();
         long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
@@ -77,17 +79,20 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
         return switch (mode) {
             case DIRECT -> verify(expected, writes, startEpochMillis, limit);
             case FILTERED -> verifyFiltered(expected, Files.readAllLines(sourceTrace), writes, startEpochMillis, limit);
-            case UNWIND -> verifyUnwind(expected, expectedTargetKeys, Files.readAllLines(sourceTrace), writes,
+            case UNWIND -> verifyUnwind(expected, expectedTarget.keySet(), Files.readAllLines(sourceTrace), writes,
                     startEpochMillis, limit);
+            case AGGREGATE -> verifyAggregate(expected, expectedTarget, aggregateGroupCount,
+                    Files.readAllLines(sourceTrace), writes, startEpochMillis, limit);
         };
     }
 
-    record Reading(long durationMillis, long finalAckEpochMillis, int confirmed, Long finalReadEpochMillis) {}
+    record Reading(long durationMillis, long finalAckEpochMillis, int confirmed, Long finalReadEpochMillis,
+                   Integer confirmedGroups) {}
 
     static Reading verify(Set<Long> expected, List<String> acknowledgements, long startEpochMillis, long limitEpochMillis) {
         var confirmed = readTrace(expected, acknowledgements, startEpochMillis, limitEpochMillis, "target write", Long::parseLong);
         long lastAck = lastTimestamp(confirmed, startEpochMillis);
-        return new Reading(lastAck - startEpochMillis, lastAck, confirmed.size(), null);
+        return new Reading(lastAck - startEpochMillis, lastAck, confirmed.size(), null, null);
     }
 
     static Reading verifyFiltered(Set<Long> expected, List<String> reads, List<String> writes,
@@ -103,7 +108,7 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
         });
         long lastRead = lastTimestamp(source, startEpochMillis);
         long lastAck = lastTimestamp(target, startEpochMillis);
-        return new Reading(Math.max(lastRead, lastAck) - startEpochMillis, lastAck, target.size(), lastRead);
+        return new Reading(Math.max(lastRead, lastAck) - startEpochMillis, lastAck, target.size(), lastRead, null);
     }
 
     static Reading verifyUnwind(Set<Long> expectedParents, Set<String> expectedOutputs,
@@ -119,7 +124,78 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
         });
         long lastRead = lastTimestamp(source, startEpochMillis);
         long lastAck = lastTimestamp(target, startEpochMillis);
-        return new Reading(Math.max(lastRead, lastAck) - startEpochMillis, lastAck, target.size(), lastRead);
+        return new Reading(Math.max(lastRead, lastAck) - startEpochMillis, lastAck, target.size(), lastRead, null);
+    }
+
+    static Reading verifyAggregate(Set<Long> expectedSources, Map<String, BsonDocument> expectedGroups,
+            int groupCount, List<String> reads, List<String> writes, long startEpochMillis, long limitEpochMillis) {
+        var source = readTrace(expectedSources, reads, startEpochMillis, limitEpochMillis, "source read",
+                BenchmarkSnapshotProbe::aggregateSourceKey);
+        var groupReads = new HashMap<String, GroupRead>();
+        for (String line : reads) {
+            String identity = line.split("\t", -1)[0];
+            int split = identity.indexOf('/');
+            long key = aggregateSourceKey(identity);
+            long value = Long.parseLong(identity.substring(split + 1));
+            String group = Integer.toString(Math.floorMod(key, groupCount));
+            groupReads.merge(group, new GroupRead(1, value, source.get(key)), GroupRead::merge);
+        }
+        if (!groupReads.keySet().equals(expectedGroups.keySet())) {
+            throw new IllegalArgumentException("The aggregate source trace does not contain the expected groups");
+        }
+        expectedGroups.forEach((id, group) -> {
+            GroupRead read = groupReads.get(id);
+            if (read.count() != group.getNumber("row_count").longValue()
+                    || read.total() != group.getNumber("total_value").longValue()) {
+                throw new IllegalArgumentException("The aggregate source trace has the wrong group values");
+            }
+        });
+        var finalGroups = new HashSet<String>();
+        long lastAck = startEpochMillis;
+        for (String line : writes) {
+            String[] fields = line.split("\t", -1);
+            String[] version = fields[0].split("/", -1);
+            if (fields.length != 2 || version.length != 3) {
+                throw new IllegalArgumentException("Unrecognized aggregate acknowledgement evidence");
+            }
+            BsonDocument group = expectedGroups.get(version[0]);
+            long count = Long.parseLong(version[1]);
+            long total = Long.parseLong(version[2]);
+            long time = Long.parseLong(fields[1]);
+            if (group == null || count < 1 || count > group.getNumber("row_count").longValue()
+                    || time < startEpochMillis || time > limitEpochMillis) {
+                throw new IllegalArgumentException("Unexpected aggregate acknowledgement");
+            }
+            if (count == group.getNumber("row_count").longValue()) {
+                if (total != group.getNumber("total_value").longValue()) {
+                    throw new IllegalArgumentException("A final aggregate acknowledgement has the wrong total");
+                }
+                if (time < groupReads.get(version[0]).lastRead()) {
+                    throw new IllegalArgumentException("A final aggregate acknowledgement preceded its last input read");
+                }
+                finalGroups.add(version[0]);
+            }
+            lastAck = Math.max(lastAck, time);
+        }
+        if (!finalGroups.equals(expectedGroups.keySet()) || lastAck <= startEpochMillis) {
+            throw new IllegalArgumentException("The aggregate trace did not confirm every final group");
+        }
+        long lastRead = lastTimestamp(source, startEpochMillis);
+        return new Reading(Math.max(lastRead, lastAck) - startEpochMillis, lastAck, writes.size(), lastRead, finalGroups.size());
+    }
+
+    private static long aggregateSourceKey(String identity) {
+        int split = identity.indexOf('/');
+        if (split < 0) {
+            throw new IllegalArgumentException("Unrecognized aggregate source identity");
+        }
+        return Long.parseLong(identity.substring(0, split));
+    }
+
+    private record GroupRead(long count, long total, long lastRead) {
+        GroupRead merge(GroupRead other) {
+            return new GroupRead(count + other.count, total + other.total, Math.max(lastRead, other.lastRead));
+        }
     }
 
     private static <K> Map<K, Long> readTrace(Set<K> expected, List<String> lines, long startEpochMillis,

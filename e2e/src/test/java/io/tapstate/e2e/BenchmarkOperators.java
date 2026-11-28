@@ -176,7 +176,7 @@ final class BenchmarkOperators {
                 : BenchmarkOperatorOracle.expected(scenario, byTable);
     }
 
-    private int aggregateGroupCount() {
+    int aggregateGroupCount() {
         return specification.getDocument("parameters").getInt32("group_count").getValue();
     }
 

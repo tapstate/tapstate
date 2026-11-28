@@ -299,10 +299,12 @@ class BenchmarkRunIT {
         String spec = text(definition, "spec");
         boolean operatorSnapshot = operators != null && snapshotMode
                 && List.of("specs/filter-basic.json", "specs/map-basic.json", "specs/js-basic.json",
-                        "specs/mixed-double-map.json", "specs/union-basic.json", "specs/unwind-basic.json").contains(spec);
+                        "specs/mixed-double-map.json", "specs/union-basic.json", "specs/unwind-basic.json",
+                        "specs/aggregate-basic.json").contains(spec);
         boolean unionSnapshot = operatorSnapshot && spec.equals("specs/union-basic.json");
         BenchmarkSnapshotProbe.Mode snapshotProof = switch (spec) {
             case "specs/unwind-basic.json" -> BenchmarkSnapshotProbe.Mode.UNWIND;
+            case "specs/aggregate-basic.json" -> BenchmarkSnapshotProbe.Mode.AGGREGATE;
             case "specs/filter-basic.json", "specs/mixed-double-map.json" -> BenchmarkSnapshotProbe.Mode.FILTERED;
             default -> BenchmarkSnapshotProbe.Mode.DIRECT;
         };
@@ -322,9 +324,12 @@ class BenchmarkRunIT {
                     "protocol", protocol, "original_connector_sha256", digest(artifact),
                     "probe_connector_sha256", digest(connector), "ack_file", witness.getFileName() + ".ack"));
             if (snapshotProof != BenchmarkSnapshotProbe.Mode.DIRECT) {
-                snapshotIdentity.put("protocol", snapshotProof == BenchmarkSnapshotProbe.Mode.UNWIND
-                        ? BenchmarkSnapshotProbe.UNWIND_PROTOCOL
-                        : BenchmarkSnapshotProbe.FILTER_PROTOCOL);
+                String readAndAckProtocol = switch (snapshotProof) {
+                    case UNWIND -> BenchmarkSnapshotProbe.UNWIND_PROTOCOL;
+                    case AGGREGATE -> BenchmarkSnapshotProbe.AGGREGATE_PROTOCOL;
+                    default -> BenchmarkSnapshotProbe.FILTER_PROTOCOL;
+                };
+                snapshotIdentity.put("protocol", readAndAckProtocol);
                 snapshotIdentity.put("source_file", witness.getFileName().toString());
             } else if (unionSnapshot) {
                 snapshotIdentity.put("protocol", BenchmarkSnapshotProbe.UNION_PROTOCOL);
@@ -552,20 +557,24 @@ class BenchmarkRunIT {
         evidence.result.put("snapshot_landed", control.initialLoad(PIPELINE).orElseThrow());
         evidence.window("readback");
         if (probe != null) {
-            recordSnapshotCompletion(probe, List.of(source), java.util.Set.of(), startEpochMillis, start, evidence);
+            recordSnapshotCompletion(probe, List.of(source), Map.of(), 0, startEpochMillis, start, evidence);
         }
     }
 
     private static void recordSnapshotCompletion(BenchmarkSnapshotProbe probe, List<MongoCollection<BsonDocument>> sources,
-            java.util.Set<String> expectedTargetKeys, long startEpochMillis, long startNanos, Evidence evidence) {
+            Map<String, BsonDocument> expectedTarget, int aggregateGroupCount,
+            long startEpochMillis, long startNanos, Evidence evidence) {
         try {
-            var reading = probe.finish(sources, expectedTargetKeys, startEpochMillis, startNanos);
+            var reading = probe.finish(sources, expectedTarget, aggregateGroupCount, startEpochMillis, startNanos);
             var completion = new LinkedHashMap<String, Object>(Map.of(
                     "status", "eligible", "started_epoch_ms", startEpochMillis,
                     "final_target_ack_epoch_ms", reading.finalAckEpochMillis(), "confirmed_target_writes", reading.confirmed(),
                     "completion_ms", reading.durationMillis(), "clock_resolution_ms", 1));
             if (reading.finalReadEpochMillis() != null) {
                 completion.put("final_source_read_epoch_ms", reading.finalReadEpochMillis());
+            }
+            if (reading.confirmedGroups() != null) {
+                completion.put("confirmed_target_groups", reading.confirmedGroups());
             }
             evidence.result.put("snapshot_completion", completion);
             evidence.result.put("measurement_status", "eligible");
@@ -871,7 +880,9 @@ class BenchmarkRunIT {
             evidence.window("readback");
             if (snapshotProbe != null) {
                 var inputs = operators.sources().stream().map(table -> source.getCollection(table, BsonDocument.class)).toList();
-                recordSnapshotCompletion(snapshotProbe, inputs, initial.keySet(), initialStartEpochMillis, initialStart, evidence);
+                int aggregateGroupCount = operators.scenario.equals("aggregate-basic") ? operators.aggregateGroupCount() : 0;
+                recordSnapshotCompletion(snapshotProbe, inputs, initial, aggregateGroupCount,
+                        initialStartEpochMillis, initialStart, evidence);
             }
             verifyOperator(operators, target, initial, evidence);
             return;

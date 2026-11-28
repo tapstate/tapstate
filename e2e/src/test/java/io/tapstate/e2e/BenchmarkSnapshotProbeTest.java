@@ -4,7 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import org.bson.BsonDocument;
 import org.junit.jupiter.api.Test;
 
 class BenchmarkSnapshotProbeTest {
@@ -63,5 +65,24 @@ class BenchmarkSnapshotProbeTest {
         assertEquals(3, reading.confirmed());
         assertThrows(IllegalArgumentException.class, () -> BenchmarkSnapshotProbe.verifyUnwind(
                 SOURCE_KEYS, outputs, sources, List.of("10/0\t1020", "10/1\t1030", "11/2\t1065"), 1000, 1100));
+    }
+
+    @Test
+    void requiresEachFinalAggregateValueAfterItsLastInput() {
+        var sources = Set.of(10L, 11L, 12L);
+        var groups = Map.of("0", BsonDocument.parse("{row_count: 2, total_value: 5}"),
+                "1", BsonDocument.parse("{row_count: 1, total_value: 7}"));
+        var reads = List.of("10/3\t1010", "11/7\t1020", "12/2\t1040");
+        var writes = List.of("0/1/3\t1015", "1/1/7\t1030", "0/2/5\t1065");
+        var reading = BenchmarkSnapshotProbe.verifyAggregate(sources, groups, 2, reads, writes, 1000, 1100);
+        assertEquals(65, reading.durationMillis());
+        assertEquals(3, reading.confirmed());
+        assertEquals(2, reading.confirmedGroups());
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkSnapshotProbe.verifyAggregate(
+                sources, groups, 2, reads, writes.subList(0, 2), 1000, 1100));
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkSnapshotProbe.verifyAggregate(
+                sources, groups, 2, reads, List.of("1/1/7\t1030", "0/2/5\t1039"), 1000, 1100));
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkSnapshotProbe.verifyAggregate(
+                sources, groups, 2, List.of("10/4\t1010", "11/7\t1020", "12/2\t1040"), writes, 1000, 1100));
     }
 }

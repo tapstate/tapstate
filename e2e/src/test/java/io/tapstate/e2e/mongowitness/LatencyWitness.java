@@ -73,6 +73,22 @@ public final class LatencyWitness {
     }
 
     static BatchReadFunction snapshotSource(Path file, BatchReadFunction delegate) {
+        return snapshotSource(file, delegate, LatencyWitness::snapshotKey);
+    }
+
+    static BatchReadFunction aggregateSnapshotSource(Path file, BatchReadFunction delegate) {
+        return snapshotSource(file, delegate, event -> {
+            if (event instanceof TapInsertRecordEvent insert && insert.getAfter() != null
+                    && insert.getAfter().get("_id") instanceof Number key
+                    && insert.getAfter().get("value") instanceof Number value) {
+                return key.longValue() + "/" + value.longValue();
+            }
+            return "invalid";
+        });
+    }
+
+    private static BatchReadFunction snapshotSource(Path file, BatchReadFunction delegate,
+            Function<TapRecordEvent, String> describe) {
         return (context, table, offset, size, downstream) -> delegate.batchRead(context, table, offset, size,
                 (events, next) -> {
                     if (active(file)) {
@@ -80,7 +96,7 @@ public final class LatencyWitness {
                         var lines = new StringBuilder();
                         for (var event : events) {
                             if (event instanceof TapRecordEvent record) {
-                                lines.append(snapshotKey(record)).append('\t').append(read).append('\n');
+                                lines.append(describe.apply(record)).append('\t').append(read).append('\n');
                             }
                         }
                         append(file, lines);
@@ -103,6 +119,21 @@ public final class LatencyWitness {
                     && insert.getAfter().get("parent_identity") instanceof Number parent
                     && insert.getAfter().get("k") instanceof Number element) {
                 return parent.longValue() + "/" + element.longValue();
+            }
+            return "invalid";
+        });
+    }
+
+    static WriteRecordFunction aggregateSnapshotTarget(Path file, WriteRecordFunction delegate) {
+        return target(file, delegate, event -> {
+            var row = switch (event) {
+                case TapInsertRecordEvent insert -> insert.getAfter();
+                case TapUpdateRecordEvent update -> update.getAfter();
+                default -> null;
+            };
+            if (row != null && row.get("_id") instanceof Number group && row.get("row_count") instanceof Number count
+                    && row.get("total_value") instanceof Number total) {
+                return group.longValue() + "/" + count.longValue() + "/" + total.longValue();
             }
             return "invalid";
         });
