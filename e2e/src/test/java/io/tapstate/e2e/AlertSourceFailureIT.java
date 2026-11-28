@@ -1,6 +1,7 @@
 package io.tapstate.e2e;
 
 import com.mongodb.client.MongoClients;
+import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.model.SourceResource;
@@ -28,22 +29,23 @@ class AlertSourceFailureIT {
                     var storage=PreparedNativeStore.withBorrowedMaster("alert-source-"+suffix,"e2e","e2e-password",target);
                     var server=InProcessServer.startPrepared(storage,List.of("--logging.level.io.tapstate.app.NativeBusinessContext=DEBUG","--logging.level.io.tapstate.app.BuiltinResourceSignals=DEBUG"))) {
                 var sourceDatabase = sourceClient.getDatabase(sourceDb);
-                if (masterFailure) {
-                    sourceDatabase.runCommand(new Document("create", "orders")
-                            .append("changeStreamPreAndPostImages", new Document("enabled", true)));
-                }
+                sourceDatabase.runCommand(new Document("create", "orders")
+                        .append("changeStreamPreAndPostImages", new Document("enabled", true)));
                 var collection = sourceDatabase.getCollection("orders");
                 collection.insertOne(new Document("_id", 1).append("name", "before"));
                 var control=new ControlPlane(server.baseUrl());storage.loginAndAwaitBusiness(control);control.registerConnector("mongodb",ConnectorJars.bytesFor("mongodb"));
+                if (!masterFailure) {
+                    disableStreamReadRetry(control);
+                }
                 control.apply(Map.of("source.tap.yml","""
                         version: tapstate/v1
                         kind: source
                         id: src_alarm
                         connector: mongodb
-                        config: { uri: "%s", database: "%s"%s }
+                        config: { uri: "%s", database: "%s", preImage: true }
                         mode: cdc
                         tables: [orders]
-                        """.formatted(uri, sourceDb, masterFailure ? ", preImage: true" : ""), "pipeline.tap.yml", """
+                        """.formatted(uri, sourceDb), "pipeline.tap.yml", """
                         version: tapstate/v1
                         kind: pipeline
                         id: source_alarm
@@ -51,11 +53,7 @@ class AlertSourceFailureIT {
                         settings: { read_mode: snapshot_and_cdc }
                         view: { id: source_result, from: orders, primary_key: _id }
                         """));
-                Map<String, Object> sourceConfig = new LinkedHashMap<>(Map.of("uri", uri, "database", sourceDb));
-                if (masterFailure) {
-                    sourceConfig.put("preImage", true);
-                }
-                control.discoverSchema("src_alarm", "mongodb", sourceConfig);
+                control.discoverSchema("src_alarm", "mongodb", Map.of("uri", uri, "database", sourceDb, "preImage", true));
                 for(var pair:Map.of("source-failure","source.connection-failed","pipeline-failure","pipeline.failed").entrySet())
                     control.alert("configuration/save",Map.of("kind","RULE","id",pair.getKey(),"etag","0","form",Map.of("name",pair.getValue(),"typeId",pair.getValue(),
                             "resourceKinds",List.of(pair.getKey().equals("source-failure")?"source":"pipeline"),"allResources",true,"resources",List.of(),"parameters",Map.of(),"enabled",true)));
@@ -115,6 +113,22 @@ class AlertSourceFailureIT {
                 Files.writeString(Path.of(System.getProperty("tapstate.t8.source-receipt",masterFailure?"/tmp/w4-t8-master-receipt.json":"/tmp/w4-t8-source-receipt.json")),JsonWriter.write(evidence));
             }finally{try(var cleanup=MongoClients.create(targetUri)){cleanup.getDatabase(targetDb).drop();}}
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void disableStreamReadRetry(ControlPlane control) {
+        var settings = (Map<String, Object>) JsonReader.parse(control.retrySettings().body());
+        var defaults = (Map<String, Object>) settings.get("defaults");
+        var operations = new LinkedHashMap<>((Map<String, Map<String, Object>>) settings.get("operations"));
+        var streamRead = new LinkedHashMap<>(operations.getOrDefault("stream-read", Map.of()));
+        streamRead.put("enabled", false);
+        operations.put("stream-read", streamRead);
+        var response = control.replaceRetrySettings(((Number) settings.get("revision")).longValue(), defaults, operations);
+        assertThat(response.statusCode()).isEqualTo(200);
+        var saved = (Map<String, Object>) JsonReader.parse(control.retrySettings().body());
+        assertThat(saved.get("defaults")).isEqualTo(defaults);
+        var savedOperations = (Map<String, Map<String, Object>>) saved.get("operations");
+        assertThat(savedOperations.get("stream-read")).containsEntry("enabled", false);
     }
 
     private static Optional<Map<?, ?>> activeAlert(Map<String, Object> center, String type, String kind, String id) {
