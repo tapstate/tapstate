@@ -60,6 +60,32 @@ class BenchmarkBacklogProbeTest {
                 2_000, 2_100, RIGHT.event()::equals));
     }
 
+    @Test
+    void joinRequiresBothUpsertsWhenInsertAndUpdateShareOneSourceClockTick() {
+        var update = new SourceRecord(LEFT.stream(), new Event(1, LEFT.event().key(), LEFT.event().epochMillis()),
+                new BsonDocument("_data", new BsonString("update-tail")), 2_010);
+        var operations = new Operations(1, 1, 0);
+        var first = new Position(LEFT.token(), new BsonTimestamp(1, 1));
+        var last = new Position(update.token(), new BsonTimestamp(1, 2));
+        var clockSequence = BenchmarkLatencyProbe.digest(List.of(new Confirmation(LEFT.event(), 0),
+                new Confirmation(update.event(), 0)));
+        var stream = new StreamReport(operations, operations, operations, null, first, last, null, 2, 0,
+                null, clockSequence, null);
+        var batch = new PhaseReport("fixed", null, null, 0, 0, null, null, null, false, 0, 0, null,
+                Map.of(LEFT.stream(), stream), true);
+        var reads = List.of(LEFT, update);
+        var secondAck = new Confirmation(LEFT.event(), 2_019);
+        var result = BenchmarkBacklogProbe.verify(batch, reads, List.of(secondAck, LEFT_ACK), 2_000, 2_100,
+                event -> true, BenchmarkBacklogProbe::joinOutputIdentity);
+        assertEquals(19, result.durationMillis());
+        assertEquals(2, result.confirmedWrites());
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkBacklogProbe.verify(batch, reads,
+                List.of(secondAck), 2_000, 2_100, event -> true, BenchmarkBacklogProbe::joinOutputIdentity));
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkBacklogProbe.verify(batch, reads,
+                List.of(new Confirmation(LEFT.event(), 2_008), new Confirmation(LEFT.event(), 2_009)),
+                2_000, 2_100, event -> true, BenchmarkBacklogProbe::joinOutputIdentity));
+    }
+
     private static SourceRecord record(String stream, long key, String token, long readMillis) {
         return new SourceRecord(stream, new Event(0, key, 1_000),
                 new BsonDocument("_data", new BsonString(token)), readMillis);

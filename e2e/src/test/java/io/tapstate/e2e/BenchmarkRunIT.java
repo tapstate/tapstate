@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import org.bson.BsonDocument;
@@ -290,11 +291,11 @@ class BenchmarkRunIT {
         boolean latencyProbe = evidence.request.getBoolean("endpoint_latency_probe", org.bson.BsonBoolean.FALSE).getValue()
                 && text(definition, "mode").equals("live-latency")
                 && (mapLatency || jsLatency || filteredLatency || copyLatency || unionLatency);
-        boolean filteredBacklog = caseId.equals("filter.backlog.basic.standard");
+        boolean joinBacklog = caseId.equals("join.backlog.basic.standard");
         boolean backlogProbe = evidence.request.getBoolean("backlog_completion_probe", org.bson.BsonBoolean.FALSE).getValue()
-                && (filteredBacklog || List.of("copy.backlog.fixed-iud.standard",
-                        "union.backlog.basic.standard", "map.backlog.basic.standard",
-                        "js.backlog.basic.standard").contains(caseId));
+                && List.of("copy.backlog.fixed-iud.standard", "filter.backlog.basic.standard",
+                        "union.backlog.basic.standard", "map.backlog.basic.standard", "js.backlog.basic.standard",
+                        "join.backlog.basic.standard").contains(caseId);
         boolean snapshotMode = text(definition, "mode").equals("snapshot");
         String spec = text(definition, "spec");
         boolean operatorSnapshot = operators != null && snapshotMode
@@ -355,8 +356,9 @@ class BenchmarkRunIT {
                 case "union.live.basic.standard" -> BenchmarkLatencyProbe.UNION_PROTOCOL;
                 default -> BenchmarkLatencyProbe.PROTOCOL;
             };
+            String backlogProtocol = joinBacklog ? BenchmarkBacklogProbe.JOIN_PROTOCOL : BenchmarkBacklogProbe.PROTOCOL;
             evidence.result.put(backlogProbe ? "backlog_probe" : "latency_probe",
-                    Map.of("protocol", backlogProbe ? BenchmarkBacklogProbe.PROTOCOL : latencyProtocol,
+                    Map.of("protocol", backlogProbe ? backlogProtocol : latencyProtocol,
                     "original_connector_sha256", digest(artifact), "probe_connector_sha256", digest(connector),
                     "source_file", witness.getFileName().toString(), "ack_file", witness.getFileName() + ".ack"));
         } else {
@@ -375,7 +377,7 @@ class BenchmarkRunIT {
                 var sourceDb = client.getDatabase(sourceName).withWriteConcern(WriteConcern.MAJORITY);
                 var targetDb = client.getDatabase(targetName).withReadConcern(ReadConcern.MAJORITY);
                 try (var latency = latencyProbe ? new BenchmarkLatencyProbe(witness, sourceDb, filteredLatency) : null;
-                        var backlog = backlogProbe ? new BenchmarkBacklogProbe(witness, filteredBacklog) : null;
+                        var backlog = backlogProbe ? new BenchmarkBacklogProbe(witness, joinBacklog) : null;
                         var snapshot = snapshotProbe ? new BenchmarkSnapshotProbe(witness, snapshotProof) : null) {
                     runMongo(entry, definition, evidence, folder, operators, hot, baseLengths, seeds, sourceUri, targetUri,
                             sourceDb, targetDb, client.getDatabase("admin"), limited, latency, backlog, snapshot);
@@ -686,7 +688,7 @@ class BenchmarkRunIT {
             evidence.result.put("source_tail_token_directly_comparable", false);
             evidence.result.put("measurement_status", "insufficient-source-end-evidence");
             evidence.result.put("retained_initial_state", true);
-            evidence.backlogCompletion(backlogProbe, backlog.batch(), catchupEpochMillis, catchup);
+            evidence.backlogCompletion(backlogProbe, backlog.batch(), catchupEpochMillis, catchup, ignored -> true);
         } else {
             evidence.stage = "live";
             long baseline = settled(control);
@@ -1126,7 +1128,17 @@ class BenchmarkRunIT {
         evidence.result.put("target_settled_units", settled(control));
         evidence.result.put("source_captured_changes", capturedChanges(control));
         verifyOperator(operators, target, expected, evidence);
-        evidence.backlogCompletion(backlogProbe, backlog.batch(), startEpochMillis, start);
+        Predicate<BenchmarkLatencyProbe.Event> expectsWrite = switch (operators.scenario) {
+            case "filter-basic" -> event -> BenchmarkOperatorOracle.evenKey(event.key());
+            // Dimensions and fact join keys stay fixed. Prewrite deletes only existing facts.
+            // Join emits deletes for unmatched facts as well as writes for matched facts.
+            case "join-basic" -> event -> {
+                String id = Long.toString(event.key());
+                return event.operation() == 2 || initial.containsKey(id) || expected.containsKey(id);
+            };
+            default -> key -> true;
+        };
+        evidence.backlogCompletion(backlogProbe, backlog.batch(), startEpochMillis, start, expectsWrite);
     }
 
     private static void operatorLive(BsonDocument entry, MongoWorkloadGenerator.Prepared prepared, ControlPlane control,
@@ -1582,10 +1594,11 @@ class BenchmarkRunIT {
         }
 
         void backlogCompletion(BenchmarkBacklogProbe probe, MongoWorkloadGenerator.PhaseReport batch,
-                long startEpochMillis, long startNanos) {
+                long startEpochMillis, long startNanos,
+                Predicate<BenchmarkLatencyProbe.Event> expectsWrite) {
             if (probe == null) return;
             try {
-                var reading = probe.finish(batch, startEpochMillis, startNanos);
+                var reading = probe.finish(batch, startEpochMillis, startNanos, expectsWrite);
                 var tails = new LinkedHashMap<String, Object>();
                 reading.sourceTails().forEach((stream, tail) -> tails.put(stream, Map.of(
                         "events", tail.events(), "resume_token", tail.token().toJson(),

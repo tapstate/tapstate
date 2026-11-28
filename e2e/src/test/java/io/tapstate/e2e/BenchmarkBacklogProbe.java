@@ -14,18 +14,24 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 import org.bson.BsonDocument;
 
 /** Verifies the bounded source history and successful writer callbacks of supported backlog cases. */
 final class BenchmarkBacklogProbe implements AutoCloseable {
     static final String PROTOCOL = "mongo-backlog-pdk-ack-v1";
+    static final String JOIN_PROTOCOL = "mongo-join-backlog-pdk-upsert-ack-v1";
     private final Path source;
-    private final Predicate<Event> expectsWrite;
+    private final UnaryOperator<Event> outputIdentity;
     private boolean started;
 
-    BenchmarkBacklogProbe(Path source, boolean filtersOddKeys) {
+    BenchmarkBacklogProbe(Path source, boolean join) {
         this.source = source;
-        expectsWrite = event -> !filtersOddKeys || BenchmarkOperatorOracle.evenKey(event.key());
+        outputIdentity = join ? BenchmarkBacklogProbe::joinOutputIdentity : event -> event;
+    }
+
+    static Event joinOutputIdentity(Event source) {
+        return source.operation() == 1 ? new Event(0, source.key(), source.epochMillis()) : source;
     }
 
     void start() {
@@ -46,7 +52,8 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
         }
     }
 
-    Reading finish(PhaseReport batch, long startEpochMillis, long startNanos) throws IOException {
+    Reading finish(PhaseReport batch, long startEpochMillis, long startNanos, Predicate<Event> expectsWrite)
+            throws IOException {
         close();
         long observedEpochMillis = System.currentTimeMillis();
         long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
@@ -64,7 +71,7 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
                     BsonDocument.parse(fields[4]), Long.parseLong(fields[5])));
         }
         return verify(batch, records, BenchmarkLatencyProbe.read(sibling(".ack"), true),
-                startEpochMillis, observedEpochMillis, expectsWrite);
+                startEpochMillis, observedEpochMillis, expectsWrite, outputIdentity);
     }
 
     record SourceRecord(String stream, Event event, BsonDocument token, long readEpochMillis) {}
@@ -74,6 +81,11 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
 
     static Reading verify(PhaseReport batch, List<SourceRecord> sourceRecords, List<Confirmation> confirmations,
             long startEpochMillis, long observedEpochMillis, Predicate<Event> expectsWrite) {
+        return verify(batch, sourceRecords, confirmations, startEpochMillis, observedEpochMillis, expectsWrite, event -> event);
+    }
+
+    static Reading verify(PhaseReport batch, List<SourceRecord> sourceRecords, List<Confirmation> confirmations,
+            long startEpochMillis, long observedEpochMillis, Predicate<Event> expectsWrite, UnaryOperator<Event> outputIdentity) {
         if (!batch.complete() || batch.streams().isEmpty()) {
             throw new IllegalArgumentException("The fixed source batch is incomplete");
         }
@@ -108,23 +120,40 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
             sourceTails.put(input.getKey(), new SourceTail(records.size(), last.token(), last.readEpochMillis()));
         }
 
-        var confirmed = new HashSet<Event>();
+        var required = new HashMap<Event, List<Long>>();
+        readTimes.forEach((input, time) -> {
+            if (expectsWrite.test(input)) {
+                required.computeIfAbsent(outputIdentity.apply(input), ignored -> new ArrayList<>()).add(time);
+            }
+        });
+        var confirmed = new HashMap<Event, List<Long>>();
         long lastAck = startEpochMillis;
         for (var confirmation : confirmations) {
-            Long readTime = readTimes.get(confirmation.event());
-            if (readTime == null || !expectsWrite.test(confirmation.event()) || !confirmed.add(confirmation.event())
-                    || confirmation.ackMillis() < readTime || confirmation.ackMillis() > observedEpochMillis) {
-                throw new IllegalArgumentException("A target confirmation was out of window, ambiguous or outside the batch");
+            if (!required.containsKey(confirmation.event()) || confirmation.ackMillis() > observedEpochMillis) {
+                throw new IllegalArgumentException("A target confirmation was out of window or outside the batch");
             }
+            confirmed.computeIfAbsent(confirmation.event(), ignored -> new ArrayList<>()).add(confirmation.ackMillis());
             lastAck = Math.max(lastAck, confirmation.ackMillis());
         }
-        long requiredWrites = readTimes.keySet().stream().filter(expectsWrite).count();
-        if (confirmed.size() != requiredWrites || lastAck <= startEpochMillis) {
+        if (!confirmed.keySet().equals(required.keySet()) || lastAck <= startEpochMillis) {
             throw new IllegalArgumentException("The target did not confirm the entire batch");
         }
+        required.forEach((event, sourceTimes) -> {
+            var targetTimes = confirmed.get(event);
+            if (sourceTimes.size() != targetTimes.size()) {
+                throw new IllegalArgumentException("The target confirmation count differs from the expected writes");
+            }
+            sourceTimes.sort(Long::compareTo);
+            targetTimes.sort(Long::compareTo);
+            for (int index = 0; index < sourceTimes.size(); index++) {
+                if (targetTimes.get(index) < sourceTimes.get(index)) {
+                    throw new IllegalArgumentException("A target confirmation preceded its source read");
+                }
+            }
+        });
         long lastRead = sourceTails.values().stream().mapToLong(SourceTail::readEpochMillis).max().orElseThrow();
         return new Reading(Math.max(lastRead, lastAck) - startEpochMillis, startEpochMillis, lastAck,
-                Map.copyOf(sourceTails), sourceRecords.size(), confirmed.size());
+                Map.copyOf(sourceTails), sourceRecords.size(), confirmations.size());
     }
 
     private Path sibling(String suffix) {
