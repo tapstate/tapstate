@@ -268,7 +268,8 @@ output confirmation.
 Aggregate retains source keys and values to recompute each group's final count
 and sum, then verifies their target acknowledgements.
 Nest checks each complete root acknowledgement against its expected child
-keys and their last input read. Keep both traces and the independent readback.
+keys and their last input read. Keep both traces and the independent readback
+for each arm of the fanout case.
 The status polling upper bound stays available in the same report.
 
 ## Operator cases
