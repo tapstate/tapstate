@@ -282,8 +282,15 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         }
         boolean submissionAttempted = false;
         try {
-            if (ports.connectorExecutions() != null)
-                ports.connectorExecutions().prepare(pass.intent(), prepared.connectorNodes(), command, this::require);
+            if (ports.connectorExecutions() != null) {
+                try {
+                    ports.connectorExecutions().prepare(pass.intent(), prepared.connectorNodes(), command, this::require);
+                } catch (RingNotOpenYet waiting) {
+                    manifest = null;
+                    waitForCapture();
+                    return;
+                }
+            }
             try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_OPERATOR_DATABASES)) {
                 var databases = prepared.operatorPlan().orElseThrow().nestDatabases().values();
                 if (!databases.isEmpty()) pass.prepareOperatorDatabases(command, databases, this::require);
@@ -321,8 +328,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             if (!captureOpened) {
                 ports.releaseHot().accept(manifest);
                 manifest = null;
-                PipelineDiagnostics.event("waiting_for_capture_ring");
-                signal(PipelineRunStage.WAITING_FOR_CAPTURE, PipelineRunProgressEvents.Edge.ENTERED);
+                waitForCapture();
                 return;
             }
             signal(PipelineRunStage.WAITING_FOR_CAPTURE, PipelineRunProgressEvents.Edge.LEFT);
@@ -374,6 +380,11 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             }
             throw failed;
         }
+    }
+
+    private void waitForCapture() {
+        PipelineDiagnostics.event("waiting_for_capture_ring");
+        signal(PipelineRunStage.WAITING_FOR_CAPTURE, PipelineRunProgressEvents.Edge.ENTERED);
     }
 
     private PipelineRunProgressEvents.Event event(WorkloadClaimFence originalClaim, PipelineRunStage stage,

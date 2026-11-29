@@ -360,6 +360,24 @@ final class InProcessServer implements ServerHandle {
         return publishers.getFirst();
     }
 
+    /** Hold one real start between committing capture preparation and opening the shared origin. */
+    @SuppressWarnings("unchecked")
+    AutoCloseable beforeResolvingSharedCaptureSource(String sourceId, Consumer<Object> before) throws ReflectiveOperationException {
+        var owners = refreshedContexts.stream().filter(owner -> owner.isActive() && belongsToThisServer(owner)
+                && owner.containsLocalBean("pipelineCaptureCoordinator")).toList();
+        if (owners.size() != 1) throw new AssertionError("expected one native capture coordinator: " + owners.size());
+        var coordinator = owners.getFirst().getBean("pipelineCaptureCoordinator");
+        var identities = coordinator.getClass().getDeclaredField("sharedStartupSourceIdentities");
+        identities.setAccessible(true);
+        var original = (Function<String, ?>) identities.get(coordinator);
+        Function<String, ?> held = id -> {
+            if (sourceId.equals(id)) before.accept(coordinator);
+            return original.apply(id);
+        };
+        identities.set(coordinator, held);
+        return () -> identities.set(coordinator, original);
+    }
+
     /** Test-only mutation access; no production setting admits a serial worker pool. */
     java.util.concurrent.ThreadPoolExecutor convergenceWorkers() {
         for (var owner : refreshedContexts) {

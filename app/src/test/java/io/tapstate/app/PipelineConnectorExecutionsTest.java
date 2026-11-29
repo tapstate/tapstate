@@ -34,6 +34,7 @@ import io.tapstate.spi.store.WorkloadClaimType;
 import io.tapstate.spi.store.WorkloadOwner;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -416,12 +417,26 @@ class PipelineConnectorExecutionsTest {
         var source = preImageSource(Map.of());
         retainPreFixCapture(enabled, source);
         var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
-        when(enabled.notes.origin(token)).thenReturn(ConnectorNoteOrigin.capturePipeline(CONNECTOR,
-                preImageRef(), source.settings(), Map.of()));
+        when(enabled.notes.originIfPresent(token)).thenReturn(Optional.of(ConnectorNoteOrigin.capturePipeline(CONNECTOR,
+                preImageRef(), source.settings(), Map.of())));
         prepareEmptySelection(enabled);
         enabled.executions.prepare(START, List.of(source), CLAIM, ACTIVE);
         verify(enabled.bindings).prepare(eq(START), any());
         verifyNoInteractions(enabled.consumers);
+    }
+
+    @Test
+    void anEmptyRetiredNoteGenerationStillRefusesTheReader() {
+        var f = new Fixture();
+        var source = preImageSource(Map.of());
+        retainPreFixCapture(f, source);
+        var owner = PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN);
+        when(f.notes.open(owner)).thenReturn(new RequiredNoteScope(owner, 2));
+
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(source), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        refused -> assertThat(refused.code()).isEqualTo(IoError.NOTE_SCOPE_UNAVAILABLE));
+        verify(f.bindings, never()).prepare(any(), any());
     }
 
     private static PipelineConnectorExecutions.Node preImageSource(Map<String, Object> nodeConfig) {
@@ -477,10 +492,10 @@ class PipelineConnectorExecutionsTest {
         when(f.capture.read(scope, preparation.captureId())).thenReturn(Optional.of(preparation));
         when(f.connectors.resolve(CONNECTOR)).thenReturn(preImageRef());
         var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
-        when(f.notes.origin(token)).thenReturn(new io.tapstate.spi.store.RequiredNoteOrigin(CONNECTOR, OLD_HASH, """
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.of(new io.tapstate.spi.store.RequiredNoteOrigin(CONNECTOR, OLD_HASH, """
                 ["pipeline-source-settings-v2",["map",{"database":["string","orders"],"preImage":["boolean",true]}],\
                 ["map",{}],["map",{"database":["string","orders"]}],["map",{}]]
-                """.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                """.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
         when(f.bindings.load(SCOPE)).thenReturn(Optional.of(
                 state(0, List.of(), new Handoff(START.intentRevision(), Phase.REQUESTED, List.of(), List.of()))));
         return preparation;
@@ -534,7 +549,8 @@ class PipelineConnectorExecutionsTest {
             var stores = mock(SrsStores.class);
             when(stores.consumers()).thenReturn(consumers);
             when(srs.srs(PipelineConnectorExecutions.business(SCOPE), ACTIVE)).thenReturn(stores);
-            executions = new PipelineConnectorExecutions(intents, capture, notes, srs, connectors, scope -> false);
+            executions = new PipelineConnectorExecutions(intents, capture, notes, srs, connectors, scope -> false,
+                    Duration.ofSeconds(30));
         }
 
         SrsConsumerMembership member(String chain) {
