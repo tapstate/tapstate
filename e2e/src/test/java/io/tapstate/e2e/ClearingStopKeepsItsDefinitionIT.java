@@ -31,6 +31,8 @@ import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -59,13 +61,16 @@ class ClearingStopKeepsItsDefinitionIT {
                 var config = inspection(storage);
                 var srs = StoreDocuments.nativeSrsAt(storage.cacheUri())) {
             var control = startFixture(storage, server, fixture);
+            Await.until("the baseline position to be durable", BOUND,
+                    () -> ordersPosition(srs) >= 0, () -> String.valueOf(control.pipelineStatus(PIPELINE)));
+            long baseline = ordersPosition(srs);
             var files = new FileEndpoints();
             files.insert(EndpointAddress.uri(fixture.source().toString()), "orders", List.of(Map.of("id", 2L, "seq", 2L)));
             Await.until("a CDC row to reach the target", BOUND,
                     () -> files.fetch(EndpointAddress.uri(fixture.target().toString()), "orders", Map.of("id", 2L)).isPresent(),
                     () -> String.valueOf(control.pipelineStatus(PIPELINE)));
             Await.until("the delivered CDC position to be durable", BOUND,
-                    () -> !confirmedPosition(srs).isEmpty(), () -> String.valueOf(control.pipelineStatus(PIPELINE)));
+                    () -> ordersPosition(srs) > baseline, () -> String.valueOf(control.pipelineStatus(PIPELINE)));
 
             var running = intent(config);
             control.apply(fixture.withPipeline(REVISION_C));
@@ -302,13 +307,26 @@ class ClearingStopKeepsItsDefinitionIT {
         }
     }
 
-    @Test void anApplyAfterCompletionConflictsOnlyWithTheCarriedStart(@TempDir Path directory) throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void anApplyAfterCompletionConflictsOnlyWithTheCarriedStart(boolean sourceOnly, @TempDir Path directory)
+            throws Exception {
         var fixture = setup(directory);
         try (var mongo = ClearStateCompletionInterleaving.startMongo();
                 var storage = PreparedNativeStore.createOn(mongo);
                 var server = InProcessServer.startPrepared(storage);
                 var config = inspection(storage)) {
-            var control = startFixture(storage, server, fixture);
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            String root = sourceOnly ? REVISION_B.replace("source: " + SOURCE,
+                    "source: [{ id: " + SOURCE + ", srs: false }]") : REVISION_B;
+            var original = fixture.withPipeline(root);
+            startFixture(server, fixture, original, control);
+            String resource = sourceOnly ? SOURCE : PIPELINE;
+            String revisionB = control.contentHash(resource);
+            var edited = sourceOnly
+                    ? Map.of(SOURCE_FILE, Workspaces.cdcSourceYaml(SOURCE, fixture.source().resolve(".")))
+                    : fixture.withPipeline(REVISION_C);
             var clear = requestClear(control, config);
             var clearAtBarrier = new AtomicReference<PipelineStateMapping>();
             var intentAtBarrier = new AtomicReference<PipelineIntentSnapshot>();
@@ -320,28 +338,31 @@ class ClearingStopKeepsItsDefinitionIT {
                 assertThat(successor.desired().targetState()).isEqualTo(PipelineState.RUNNING);
                 assertThat(successor.desired().revision()).isEqualTo(clear.desired().revision());
                 intentAtBarrier.set(successor);
-                control.apply(fixture.withPipeline(REVISION_C));
-                revisionC.set(control.contentHash(PIPELINE));
-                assertThat(revisionC.get()).isNotEqualTo(clear.desired().revision());
+                control.apply(edited);
+                revisionC.set(control.contentHash(resource));
+                assertThat(revisionC.get()).isNotEqualTo(revisionB);
+                if (sourceOnly) assertThat(control.contentHash(PIPELINE)).isEqualTo(clear.desired().revision());
             })) {
                 control.startAnswering(PIPELINE, "target-not-empty", "keep");
                 String conflict = IoError.CLEARED_PIPELINE_START_VERSION_CONFLICT.code();
                 driveUntil(server, control, "version conflict for the carried Start",
-                        () -> control.failureCode(PIPELINE).filter(conflict::equals).isPresent());
+                        () -> control.state(PIPELINE).filter(PipelineState.FAILED::equals).isPresent());
+                assertThat(control.failureCode(PIPELINE)).contains(conflict);
                 assertThat(control.failure(PIPELINE).orElseThrow().params())
                         .containsEntry("pipeline", PIPELINE)
-                        .containsEntry("requested", clear.desired().revision())
+                        .containsEntry("requested", revisionB)
                         .containsEntry("latest", revisionC.get());
                 assertThat(control.state(PIPELINE)).contains(PipelineState.FAILED);
                 assertThat(mapping(config)).isEqualTo(clearAtBarrier.get());
                 assertThat(intent(config)).isEqualTo(intentAtBarrier.get());
             }
+            if (sourceOnly) control.apply(original);
             control.stop(PIPELINE, false);
             awaitState(server, control, PipelineState.STOPPED);
             control.startAnswering(PIPELINE, "target-not-empty", "keep");
             awaitState(server, control, PipelineState.RUNNING);
             assertThat(mapping(config)).isEqualTo(clearAtBarrier.get());
-            assertThat(intent(config).desired().revision()).isEqualTo(revisionC.get());
+            assertThat(intent(config).desired().revision()).isEqualTo(control.contentHash(PIPELINE));
         }
     }
 
@@ -409,6 +430,11 @@ class ClearingStopKeepsItsDefinitionIT {
 
     private static PipelineIntentSnapshot intent(MongoConfigurationDomain config) {
         return config.intents().load(PIPELINE).orElseThrow();
+    }
+
+    private static long ordersPosition(StoreDocuments srs) {
+        return confirmedPosition(srs).stream().filter(entry -> "orders".equals(entry.getString("table")))
+                .mapToLong(entry -> entry.getLong("sequence")).findFirst().orElse(-1L);
     }
 
     private static List<Document> confirmedPosition(StoreDocuments srs) {

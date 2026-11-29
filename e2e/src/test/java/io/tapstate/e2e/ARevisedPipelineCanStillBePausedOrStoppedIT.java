@@ -99,8 +99,13 @@ class ARevisedPipelineCanStillBePausedOrStoppedIT {
                         + "Status after the edit: " + statusAfterEdit + ". The same request succeeded after restoring the original hash.",
                         refusal);
             }
-            assertThat(configuration.intents().load(PIPELINE).orElseThrow().desired().targetState())
+            var accepted = configuration.intents().load(PIPELINE).orElseThrow().desired();
+            assertThat(accepted.targetState())
                     .isEqualTo(verb == LifecycleVerb.PAUSE ? PipelineState.PAUSED : PipelineState.STOPPED);
+            if (!purgeState) {
+                assertThat(accepted.revision()).isEqualTo(started.desired().revision());
+                assertThat(accepted.assemblyRevision()).isEqualTo(started.desired().assemblyRevision());
+            }
         }
     }
 

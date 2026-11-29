@@ -78,6 +78,7 @@ import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ConsumerProgressKind;
 import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineCachePreparations;
 import io.tapstate.spi.store.SourceIndex;
 import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SourceTable;
@@ -257,15 +258,29 @@ final class StoreBackedDagSource implements DagSource {
         String latest = io.tapstate.core.model.canonical.CanonicalHash.of(original);
         String requested = pass.intent().desired().revision();
         if (!latest.equals(requested)) {
-            if (storePort instanceof ThreeLayerStorePort nativeStore && nativeStore.forPass(pass).isUnstartedClearSuccessor()) {
-                throw new TapstateException(IoError.CLEARED_PIPELINE_START_VERSION_CONFLICT,
-                        Map.of("pipeline", pipelineId, "requested", requested, "latest", latest), null);
-            }
+            if (isUnstartedClearSuccessor(pass)) throw clearedStartConflict(pipelineId, requested, latest);
             throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
         }
-        StartPreparation prepared = prepareCapturedStart(snapshot, pipelineId, defaultDatabase, pass.derivedSchemas(), pass, connectorInputs);
+        StartPreparation prepared;
+        try {
+            prepared = prepareCapturedStart(snapshot, pipelineId, defaultDatabase, pass.derivedSchemas(), pass, connectorInputs);
+        } catch (PipelineCachePreparations.BoundSourceRevisionChanged changed) {
+            if (isUnstartedClearSuccessor(pass)) {
+                throw clearedStartConflict(pipelineId, changed.requested(), changed.latest());
+            }
+            throw changed;
+        }
         pass.requirePipeline(pipelineId);
         return prepared;
+    }
+
+    private boolean isUnstartedClearSuccessor(PipelineConvergencePass pass) {
+        return storePort instanceof ThreeLayerStorePort nativeStore && nativeStore.forPass(pass).isUnstartedClearSuccessor();
+    }
+
+    private static TapstateException clearedStartConflict(String pipelineId, String requested, String latest) {
+        return new TapstateException(IoError.CLEARED_PIPELINE_START_VERSION_CONFLICT,
+                Map.of("pipeline", pipelineId, "requested", requested, "latest", latest), null);
     }
 
     private StartPreparation prepareCapturedStart(ReadOnlyArtifactSnapshot snapshot, String pipelineId, String defaultDatabase,
