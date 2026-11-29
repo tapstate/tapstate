@@ -30,7 +30,7 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT", "method": "sharedHistoryInspectionRejectsMissingNoteScope"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "rebuildClaimsTheRevisionBeforeAlertWritesCanInvalidateInputValidation"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "clearingPinsAuthoringDependenciesThroughRegistrationAndCompletion"},
-  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "aDriftedClearAllowsOnlyRestoringItsAcceptedDefinition"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "aDriftedClearCannotRestoreUnprovenInputsOrBlockOtherWrites"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "aRacingBeginRollsBackItsProvisionalRevisionAndReturnsTheWinner"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "saturationAtBeginReservesTwoConfigurationVersionAdvances"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "completedDeletionReusesTheSameIdWithoutResettingClaimOrCheckpointHistory"},

@@ -260,7 +260,7 @@ class ClearingStopKeepsItsDefinitionIT {
         }
     }
 
-    @Test void aLegacyDriftedClearCanRestoreOnlyItsAcceptedDefinition(@TempDir Path directory) throws Exception {
+    @Test void aLegacyDriftedClearCannotResumeWithoutProvenDependencies(@TempDir Path directory) throws Exception {
         var fixture = setup(directory);
         try (var mongo = ClearStateCompletionInterleaving.startMongo();
                 var storage = PreparedNativeStore.createOn(mongo).retainingConnectorDirectory();
@@ -287,22 +287,14 @@ class ClearingStopKeepsItsDefinitionIT {
                 String driftedHash = control.contentHash(PIPELINE);
                 assertThat(driftedHash).isNotEqualTo(clear.desired().revision());
                 expectConflict(control, fixture.withPipeline(REVISION_D), PIPELINE);
-                expectConflict(control, fixture.withChangedSource(REVISION_B), SOURCE);
+                control.apply(fixture.withChangedSource(REVISION_C));
+                var refusal = control.applyExpectingRefusal(fixture.withChangedSource(REVISION_B));
+                assertThat(refusal.status()).isEqualTo(409);
+                assertThat(refusal.code()).isEqualTo(IoError.PIPELINE_CLEAR_UNPROVEN.code());
+                assertThat(refusal.params()).containsEntry("pipeline", PIPELINE);
                 assertThat(intent(config)).isEqualTo(clear);
                 assertThat(control.contentHash(PIPELINE)).isEqualTo(driftedHash);
-                control.apply(fixture.workspace());
-                assertThat(control.contentHash(PIPELINE)).isEqualTo(clear.desired().revision());
-                Await.until("completion of the recovered Stop", BOUND, () -> completed(config, clear),
-                        () -> String.valueOf(control.pipelineStatus(PIPELINE)));
-                Await.until("the recovered Stop to settle", BOUND,
-                        () -> control.state(PIPELINE).filter(PipelineState.STOPPED::equals).isPresent(),
-                        () -> String.valueOf(control.pipelineStatus(PIPELINE)));
-                var result = intent(config);
-                assertThat(result.intentRevision()).isEqualTo(clear.intentRevision() + 1);
-                assertThat(result.desired().targetState()).isEqualTo(PipelineState.STOPPED);
-                assertThat(result.desired().revision()).isEqualTo(clear.desired().revision());
-                control.apply(fixture.withPipeline(REVISION_C));
-                assertThat(control.contentHash(PIPELINE)).isEqualTo(driftedHash);
+                assertThat(mapping(config).stateGeneration()).isEqualTo(clear.scope().stateGeneration());
             }
         }
     }

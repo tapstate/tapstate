@@ -1756,7 +1756,7 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
-    @Test void aDriftedClearAllowsOnlyRestoringItsAcceptedDefinition() {
+    @Test void aDriftedClearCannotRestoreUnprovenInputsOrBlockOtherWrites() {
         withFixture(f -> {
             var rows = SystemCollections.PIPELINES.on(f.config);
             var key = new Document("_id", "flow");
@@ -1784,16 +1784,19 @@ class MongoCachePipelineRebuildsIT {
             assertCode(() -> artifacts.delete("flow", driftedHash), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
             assertCode(() -> artifacts.replace("flow", driftedHash, differentPipeline),
                     IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
-            assertCode(() -> artifacts.writeAll(List.of(ArtifactWrite.replaceOnly(accepted, driftedHash),
-                    ArtifactWrite.replaceOnly(editedView, CanonicalHash.of(view)))), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
             assertThat(f.version()).isEqualTo(before);
             assertThat(rows.find(key).first()).isEqualTo(drifted);
             assertThat(artifacts.get(view.id())).contains(view);
 
-            assertThat(artifacts.replace("flow", driftedHash, accepted)).isEqualTo(ArtifactMutation.REPLACED);
-            assertThat(artifacts.get("flow")).contains(accepted);
-            assertCode(() -> artifacts.delete(view.id(), CanonicalHash.of(view)), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
-            assertThat(f.version()).isEqualTo(before + 1);
+            assertThat(artifacts.replace(view.id(), CanonicalHash.of(view), editedView)).isEqualTo(ArtifactMutation.REPLACED);
+            assertCode(() -> artifacts.replace("flow", driftedHash, accepted), IoError.PIPELINE_CLEAR_UNPROVEN);
+            assertCode(() -> artifacts.writeAll(List.of(ArtifactWrite.replaceOnly(accepted, driftedHash),
+                    ArtifactWrite.replaceOnly(view, CanonicalHash.of(editedView)))), IoError.PIPELINE_CLEAR_UNPROVEN);
+            var independent = new io.tapstate.core.model.ViewResource("independent_view", null, "id", null, null);
+            assertThat(artifacts.create(independent)).isEqualTo(ArtifactMutation.CREATED);
+            assertThat(rows.find(key).first()).isEqualTo(drifted);
+            assertThat(artifacts.get(view.id())).contains(editedView);
+            assertThat(f.version()).isEqualTo(before + 2);
             assertThat(f.configuration.intents().load("flow")).contains(request.intent());
         });
     }
