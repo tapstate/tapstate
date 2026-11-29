@@ -509,6 +509,10 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         return client == expectedClient && database.getName().equals(expectedDatabase);
     }
 
+    MongoConfigurationArtifactStore configurationArtifacts() {
+        return new MongoConfigurationArtifactStore(client, database, ciphers);
+    }
+
     Optional<StorageBinding> loadForTransaction(ClientSession session) {
         return load(session).map(Loaded::binding);
     }

@@ -10,6 +10,7 @@ import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.ReplaceOptions;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.DslError;
 import io.tapstate.core.dsl.ReferenceGraph;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.Resource;
@@ -412,6 +413,26 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             }
         }
         return Map.copyOf(result);
+    }
+
+    /** Proves the declared dependencies before a clearing Stop starts protecting them. */
+    void requireClearingDependencies(ClientSession session, Document pipeline) {
+        requireKind(pipeline, "pipeline");
+        var pending = new ArrayDeque<Resource>();
+        var checked = new HashSet<ReferenceGraph.Edge>();
+        pending.add(decode(pipeline));
+        while (!pending.isEmpty()) {
+            Resource parent = pending.remove();
+            for (var edge : ReferenceGraph.declaredReferences(parent)) {
+                if (!checked.add(edge)) continue;
+                Document row = find(session, edge.id(), Set.of(edge.kind()));
+                if (row == null || !edge.id().equals(row.getString("_id"))) {
+                    throw new TapstateException(DslError.MISSING_REFERENCE,
+                            Map.of("ref", edge.id(), "path", parent.id() + "." + edge.kind()), null);
+                }
+                pending.add(decode(row));
+            }
+        }
     }
 
     /** The caller has already advanced the CONFIG version in this transaction. */

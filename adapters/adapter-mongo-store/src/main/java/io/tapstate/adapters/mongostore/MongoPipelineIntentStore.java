@@ -895,14 +895,19 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                     throw clearUnproven(scope.pipelineId());
                 if (desired.targetState() == PipelineState.RUNNING) throw fenced();
             }
+            Document artifact = null;
             if (pending == null) {
-                Document artifact = pipelines.find(session, new Document("_id", scope.pipelineId())).first();
+                artifact = pipelines.find(session, new Document("_id", scope.pipelineId())).first();
                 if (artifact == null) throw fenced();
                 if (desired != null && !desired.revision().equals(artifact.get("contentHash"))
                         && !retainsRun(held, desired)) return ClearingStopWrite.VERSION_CONFLICT;
             }
             if (desired == null && current != null && Boolean.TRUE.equals(current.get("deleted"))) return ClearingStopWrite.SAVED;
             ConfigurationVersion.advance(session, versions, client);
+            if (artifact != null && desired != null && desired.targetState() == PipelineState.STOPPED && desired.purgeState()
+                    && preparationPhase(scope, generation) == PipelinePreparation.Phase.COMPLETE) {
+                bindings.configurationArtifacts().requireClearingDependencies(session, artifact);
+            }
             writeIntent(session, scope, revision, desired, pending, current, generation, explicitStart);
             return ClearingStopWrite.SAVED;
         });

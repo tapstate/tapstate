@@ -5,7 +5,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope;
 import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.dsl.DslError;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.spi.store.IoError;
@@ -13,6 +15,7 @@ import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineStateMapping;
 import io.tapstate.spi.store.SrsConsumerId;
 import io.tapstate.testsupport.DockerGate;
+import jakarta.servlet.Filter;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -20,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -27,10 +31,14 @@ import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 
 class ClearingStopKeepsItsDefinitionIT {
     private static final Duration BOUND = Duration.ofSeconds(45);
     private static final String PIPELINE = "clearing_pipeline";
+    private static final String STOP_PATH = "/api/pipelines/" + PIPELINE + ":stop";
     private static final String PIPELINE_FILE = PIPELINE + ".tap.yml";
     private static final String SOURCE = "clearing_source";
     private static final String SOURCE_FILE = SOURCE + ".tap.yml";
@@ -103,6 +111,92 @@ class ClearingStopKeepsItsDefinitionIT {
             assertThat(mapping(config)).isEqualTo(completed);
             control.apply(fixture.withChangedSource(REVISION_C));
             assertThat(control.contentHash(PIPELINE)).isNotEqualTo(beforeStart);
+        }
+    }
+
+    @Test void aClearRefusesAWrongKindDependencyUntilItIsRestored(@TempDir Path directory) throws Exception {
+        var fixture = setup(directory);
+        String viewId = "clearing_view";
+        String viewFile = viewId + ".tap.yml";
+        String view = """
+                version: tapstate/v1
+                kind: view
+                id: clearing_view
+                primary_key: id
+                """;
+        var workspace = fixture.withPipeline(REVISION_B + "view: { use: clearing_view, from: clearing_pipeline_step }\n");
+        workspace.put(viewFile, view);
+        StopCommands.RECEIPTS.clear();
+        try (var mongo = ClearStateCompletionInterleaving.startMongo();
+                var storage = PreparedNativeStore.createOn(mongo);
+                var server = InProcessServer.startPrepared(storage, List.of("--spring.main.sources=" + StopCommands.class.getName()));
+                var config = inspection(storage)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector("mongodb", ConnectorJars.managedMongoBytes());
+            startFixture(server, fixture, workspace, control);
+            var running = intent(config);
+            var active = mapping(config);
+            String viewHash = control.contentHash(viewId);
+            control.apply(Map.of(viewFile, """
+                    version: tapstate/v1
+                    kind: transform
+                    id: clearing_view
+                    type: map
+                    fields: { id: false }
+                    """));
+            var replacement = control.artifact(viewId).orElseThrow();
+            assertThat(replacement.kind()).isEqualTo("transform");
+            assertThat(replacement.contentHash()).isNotEqualTo(viewHash);
+            assertThat(control.contentHash(PIPELINE)).isEqualTo(running.desired().revision());
+            long revision = config.configurationRevision();
+
+            var response = control.sourceResponse("POST", STOP_PATH, Map.of("purgeState", true), null);
+            var refusal = ControlPlane.interpretRefusal(response.statusCode(), response.body(), "clearing " + PIPELINE);
+            assertThat(refusal.status()).isEqualTo(400);
+            assertThat(refusal.code()).isEqualTo(DslError.MISSING_REFERENCE.code());
+            assertThat(refusal.params()).containsEntry("ref", viewId).containsEntry("path", PIPELINE + ".view");
+            assertThat(intent(config)).isEqualTo(running);
+            assertThat(mapping(config)).isEqualTo(active);
+            assertThat(config.configurationRevision()).isEqualTo(revision);
+            StopCommands.requireBudget("abortTransaction", 2);
+
+            control.apply(Map.of(viewFile, view));
+            assertThat(control.contentHash(viewId)).isEqualTo(viewHash);
+            var clear = requestClear(control, config);
+            StopCommands.requireBudget("commitTransaction", 3);
+            awaitSuccessor(server, config, clear);
+            awaitState(server, control, PipelineState.STOPPED);
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    public static class StopCommands {
+        private static final LinkedBlockingQueue<Map<String, Object>> RECEIPTS = new LinkedBlockingQueue<>();
+
+        @Bean FilterRegistrationBean<Filter> observeStopCommands() {
+            var registration = new FilterRegistrationBean<Filter>((request, response, chain) -> {
+                try (var observation = MongoHttpDiagnosticsScope.open()) {
+                    try { chain.doFilter(request, response); }
+                    finally { RECEIPTS.add(observation.snapshot()); }
+                }
+            });
+            registration.addUrlPatterns(STOP_PATH);
+            registration.setOrder(Integer.MIN_VALUE);
+            return registration;
+        }
+
+        private static void requireBudget(String completion, long maxViewReads) throws InterruptedException {
+            var receipt = RECEIPTS.poll(5, TimeUnit.SECONDS);
+            assertThat(receipt).containsEntry("complete", true);
+            var groups = ((List<?>) receipt.get("mongo_groups")).stream().<Map<?, ?>>map(row -> (Map<?, ?>) row).toList();
+            assertThat(groups).anySatisfy(group -> assertThat(group.get("command")).isEqualTo(completion));
+            // The request also resolves the pipeline id and checks the active binding on success.
+            String views = SystemCollections.VIEW_DEFINITIONS.collectionName();
+            long reads = groups.stream().filter(group -> views.equals(group.get("collection"))
+                    && "find".equals(group.get("command")))
+                    .mapToLong(group -> ((Number) group.get("started")).longValue()).sum();
+            assertThat(reads).as("View lookups for %s in %s", completion, groups).isBetween(1L, maxViewReads);
         }
     }
 
@@ -240,15 +334,20 @@ class ClearingStopKeepsItsDefinitionIT {
     private static ControlPlane startFixture(PreparedNativeStore storage, InProcessServer server, Fixture fixture) {
         var control = new ControlPlane(server.baseUrl());
         storage.loginAndAwaitBusiness(control);
+        startFixture(server, fixture, fixture.workspace(), control);
+        return control;
+    }
+
+    private static void startFixture(InProcessServer server, Fixture fixture, Map<String, String> workspace,
+            ControlPlane control) {
         control.registerConnector(E2eConnectorJar.CONNECTOR_ID, fixture.connector());
         control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", fixture.source().toString()));
-        control.apply(fixture.workspace());
+        control.apply(workspace);
         control.lifecycle(PIPELINE, LifecycleVerb.START);
         Await.until("the original pipeline to run", BOUND,
                 () -> control.state(PIPELINE).filter(PipelineState.RUNNING::equals).isPresent(),
                 () -> String.valueOf(control.pipelineStatus(PIPELINE)));
         assertThat(server.stopPublishingObservations()).isEqualTo(1);
-        return control;
     }
 
     private static PipelineIntentSnapshot requestClear(ControlPlane control, MongoConfigurationDomain config) {
