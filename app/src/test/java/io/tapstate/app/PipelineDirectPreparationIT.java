@@ -1083,7 +1083,7 @@ class PipelineDirectPreparationIT {
         when(mixed.artifacts()).thenReturn(f.configuration.artifacts());
         var schemas = f.cache.schemas(f.business(), ACTIVE);
         when(mixed.schemas()).thenReturn(schemas);
-        when(mixed.startSchemas()).thenReturn(schemas);
+        when(mixed.startSchemas()).thenReturn(f.cache.admittedStartSchemas(f.business(), ACTIVE));
         var views=mock(PipelineStoreViews.class,org.mockito.AdditionalAnswers.delegatesTo(f.cache));
         var inputs=new AtomicReference<List<SinkPreparationStore.Input>>();
         doAnswer(call -> {
