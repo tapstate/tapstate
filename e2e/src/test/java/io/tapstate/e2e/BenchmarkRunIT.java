@@ -288,7 +288,7 @@ class BenchmarkRunIT {
         boolean unionLatency = caseId.equals("union.live.basic.standard");
         boolean unwindLatency = caseId.equals("unwind.live.basic.standard");
         boolean aggregateLatency = caseId.equals("aggregate.live.basic.standard");
-        boolean nestLatency = caseId.equals("nest.live.basic.standard");
+        boolean nestLatency = caseId.equals("nest.live.basic.standard") || caseId.equals("nest.live.child-update.standard");
         boolean copyLatency = operators == null
                 && (caseId.equals(HANDOFF) || text(definition, "spec").equals("specs/copy-basic.json"));
         boolean latencyProbe = evidence.request.getBoolean("endpoint_latency_probe", org.bson.BsonBoolean.FALSE).getValue()
@@ -366,7 +366,7 @@ class BenchmarkRunIT {
                 case "union.live.basic.standard" -> BenchmarkLatencyProbe.UNION_PROTOCOL;
                 case "unwind.live.basic.standard" -> BenchmarkLatencyProbe.UNWIND_PROTOCOL;
                 case "aggregate.live.basic.standard" -> BenchmarkAggregateLiveLatency.PROTOCOL;
-                case "nest.live.basic.standard" -> BenchmarkNestLiveLatency.PROTOCOL;
+                case "nest.live.basic.standard", "nest.live.child-update.standard" -> BenchmarkNestLiveLatency.PROTOCOL;
                 default -> BenchmarkLatencyProbe.PROTOCOL;
             };
             var identity = new LinkedHashMap<>(Map.of("protocol", backlogProbe ? backlogProof.protocol : latencyProtocol,
@@ -1204,7 +1204,7 @@ class BenchmarkRunIT {
         long[] warmOutput = new long[1];
         evidence.window("warmup");
         boolean aggregateLatency = latencyProbe != null && operators.scenario.equals("aggregate-basic");
-        boolean nestLatency = latencyProbe != null && operators.scenario.equals("nest-basic");
+        boolean nestLatency = latencyProbe != null && List.of("nest-basic", "nest-child-update").contains(operators.scenario);
         Map<String, BsonDocument> nestInitial = nestLatency ? operators.expected(source) : Map.of();
         var nestCounterStart = nestLatency ? BenchmarkNestLiveLatency.counter(control, PIPELINE) : null;
         var nestWarmBoundary = new BenchmarkNestLiveLatency.CountBoundary[1];
