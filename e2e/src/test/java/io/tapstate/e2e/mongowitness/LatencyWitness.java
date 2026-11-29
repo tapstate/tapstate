@@ -23,6 +23,15 @@ public final class LatencyWitness {
     private LatencyWitness() {}
 
     static StreamReadFunction source(Path file, StreamReadFunction delegate, boolean recordPositions) {
+        return source(file, delegate, recordPositions, LatencyWitness::identity);
+    }
+
+    static StreamReadFunction aggregateLiveSource(Path file, StreamReadFunction delegate) {
+        return source(file, delegate, true, LatencyWitness::aggregateLiveEvent);
+    }
+
+    private static StreamReadFunction source(Path file, StreamReadFunction delegate, boolean recordPositions,
+            Function<TapRecordEvent, String> describe) {
         return (context, tables, offset, size, downstream) -> delegate.streamRead(context, tables, offset, size,
                 new StreamReadConsumer() {
                     @Override
@@ -32,7 +41,7 @@ public final class LatencyWitness {
                             long readMillis = recordPositions ? System.currentTimeMillis() : 0;
                             for (var event : events) {
                                 if (event instanceof TapRecordEvent record) {
-                                    lines.append(identity(record));
+                                    lines.append(describe.apply(record));
                                     if (recordPositions) {
                                         lines.append('\t').append(record.getTableId())
                                                 .append('\t').append(record.getExactlyOnceId())
@@ -141,6 +150,33 @@ public final class LatencyWitness {
             }
             return aggregateVersion(event);
         }, true);
+    }
+
+    static WriteRecordFunction aggregateLiveTarget(Path file, WriteRecordFunction delegate) {
+        return target(file, delegate, event -> {
+            String version = event instanceof TapDeleteRecordEvent delete && delete.getBefore() != null
+                    && delete.getBefore().get("_id") instanceof Number group
+                    ? group.longValue() + "/0/0" : aggregateVersion(event);
+            return version + "\t" + event.getReferenceTime();
+        }, true);
+    }
+
+    private static String aggregateLiveEvent(TapRecordEvent event) {
+        var before = switch (event) {
+            case TapUpdateRecordEvent update -> update.getBefore();
+            case TapDeleteRecordEvent delete -> delete.getBefore();
+            default -> null;
+        };
+        var after = switch (event) {
+            case TapInsertRecordEvent insert -> insert.getAfter();
+            case TapUpdateRecordEvent update -> update.getAfter();
+            default -> null;
+        };
+        return identity(event) + "\t" + aggregateValue(before) + "\t" + aggregateValue(after);
+    }
+
+    private static String aggregateValue(Map<String, Object> row) {
+        return row != null && row.get("value") instanceof Number value ? Long.toString(value.longValue()) : "-";
     }
 
     private static String aggregateVersion(TapRecordEvent event) {

@@ -287,11 +287,12 @@ class BenchmarkRunIT {
         boolean filteredLatency = caseId.equals("filter.live.basic.standard");
         boolean unionLatency = caseId.equals("union.live.basic.standard");
         boolean unwindLatency = caseId.equals("unwind.live.basic.standard");
+        boolean aggregateLatency = caseId.equals("aggregate.live.basic.standard");
         boolean copyLatency = operators == null
                 && (caseId.equals(HANDOFF) || text(definition, "spec").equals("specs/copy-basic.json"));
         boolean latencyProbe = evidence.request.getBoolean("endpoint_latency_probe", org.bson.BsonBoolean.FALSE).getValue()
                 && text(definition, "mode").equals("live-latency")
-                && (mapLatency || jsLatency || filteredLatency || copyLatency || unionLatency || unwindLatency);
+                && (mapLatency || jsLatency || filteredLatency || copyLatency || unionLatency || unwindLatency || aggregateLatency);
         BenchmarkBacklogProbe.Mode backlogProof = switch (caseId) {
             case "join.backlog.basic.standard" -> BenchmarkBacklogProbe.Mode.JOIN;
             case "unwind.backlog.basic.standard" -> BenchmarkBacklogProbe.Mode.UNWIND;
@@ -355,7 +356,7 @@ class BenchmarkRunIT {
             Files.createDirectory(delegate.getParent());
             byte[] original = Files.readAllBytes(artifact);
             Files.write(connector, backlogProbe ? ObservedMongoConnectorJar.buildBacklogProbe(original, witness, delegate, backlogProof)
-                    : ObservedMongoConnectorJar.buildLatencyProbe(original, witness, delegate, unionLatency, unwindLatency));
+                    : ObservedMongoConnectorJar.buildLatencyProbe(original, witness, delegate, unionLatency, unwindLatency, aggregateLatency));
             String latencyProtocol = switch (caseId) {
                 case "map.live.basic.standard" -> BenchmarkLatencyProbe.MAP_PROTOCOL;
                 case "js.live.basic.standard" -> BenchmarkLatencyProbe.JS_PROTOCOL;
@@ -363,6 +364,7 @@ class BenchmarkRunIT {
                 case HANDOFF -> BenchmarkLatencyProbe.HANDOFF_PROTOCOL;
                 case "union.live.basic.standard" -> BenchmarkLatencyProbe.UNION_PROTOCOL;
                 case "unwind.live.basic.standard" -> BenchmarkLatencyProbe.UNWIND_PROTOCOL;
+                case "aggregate.live.basic.standard" -> BenchmarkAggregateLiveLatency.PROTOCOL;
                 default -> BenchmarkLatencyProbe.PROTOCOL;
             };
             var identity = new LinkedHashMap<>(Map.of("protocol", backlogProbe ? backlogProof.protocol : latencyProtocol,
@@ -785,6 +787,11 @@ class BenchmarkRunIT {
 
     private static void recordLiveLatency(BsonDocument entry, MongoWorkloadGenerator.Live run, Evidence evidence,
             BenchmarkLatencyProbe probe) {
+        recordLiveLatency(entry, run, evidence, probe, null);
+    }
+
+    private static void recordLiveLatency(BsonDocument entry, MongoWorkloadGenerator.Live run, Evidence evidence,
+            BenchmarkLatencyProbe probe, BenchmarkAggregateLiveLatency.Input aggregate) {
         var trial = entry.getDocument("case").getDocument("workload_spec").getDocument("measurements")
                 .getDocument("live-latency").getDocument("trial");
         var threshold = trial.getDocument("p99");
@@ -796,16 +803,21 @@ class BenchmarkRunIT {
                 ? LiveLatencyEligibility.assess(run.measured().streams().get(RECORDS).observed().total(),
                         List.of(), false, minimumP95, minimumP99, coverage)
                 : latencyReading(probe, run, minimumP95, minimumP99, coverage,
-                        Duration.ofSeconds(number(trial.getDocument("candidate"), "max_drain_seconds")), evidence);
+                        Duration.ofSeconds(number(trial.getDocument("candidate"), "max_drain_seconds")), evidence, aggregate);
         evidence.result.put("live_latency", latency);
         evidence.result.put("measurement_status", latency.status().equals("eligible")
                 ? "endpoint-latency-observed" : "insufficient-event-correlation");
     }
 
     private static LiveLatencyEligibility.Reading latencyReading(BenchmarkLatencyProbe probe,
-            MongoWorkloadGenerator.Live run, int minimumP95, int minimumP99, double coverage, Duration drain, Evidence evidence) {
+            MongoWorkloadGenerator.Live run, int minimumP95, int minimumP99, double coverage, Duration drain, Evidence evidence,
+            BenchmarkAggregateLiveLatency.Input aggregate) {
         String stream = run.measured().streams().keySet().iterator().next();
-        var measured = probe.finish(run, stream, minimumP95, minimumP99, coverage, drain);
+        var measured = aggregate == null ? probe.finish(run, stream, minimumP95, minimumP99, coverage, drain)
+                : probe.finishAggregate(run, aggregate, minimumP95, minimumP99, coverage, drain);
+        if (measured.aggregateGroups() != null) {
+            evidence.result.put("aggregate_live_groups", measured.aggregateGroups());
+        }
         evidence.result.put("latency_source_clock_resolution_ms", 1000);
         evidence.result.put("latency_minimum_p95_samples", minimumP95);
         evidence.result.put("latency_minimum_p99_samples", minimumP99);
@@ -1179,6 +1191,15 @@ class BenchmarkRunIT {
         var warmRows = new LinkedHashMap<String, BsonDocument>();
         long[] warmOutput = new long[1];
         evidence.window("warmup");
+        boolean aggregateLatency = latencyProbe != null && operators.scenario.equals("aggregate-basic");
+        var initialRows = new LinkedHashMap<Long, Long>();
+        if (aggregateLatency) {
+            var collection = source.getCollection("records", BsonDocument.class);
+            var fields = new BsonDocument("_id", new BsonInt32(1)).append("value", new BsonInt32(1));
+            collection.find().projection(fields).forEach(row -> initialRows.put(
+                    row.getNumber("_id").longValue(), row.getNumber("value").longValue()));
+            evidence.result.put("aggregate_live_initial_values", initialRows);
+        }
         if (latencyProbe != null) {
             evidence.result.put("latency_probe_error", "Probe window or drain did not complete");
             latencyProbe.start();
@@ -1210,7 +1231,8 @@ class BenchmarkRunIT {
         awaitOperatorPhase(entry, control, target, operators, expected, warm, run.measured(),
                 warmRows.equals(expected) ? -1 : warmOutput[0]);
         evidence.phase("ack_wait_with_readback", drained);
-        evidence.result.put("target_settled_delta", settled(control) - warmOutput[0]);
+        long settledWrites = settled(control) - warmOutput[0];
+        evidence.result.put("target_settled_delta", settledWrites);
         var actual = capturedChanges(control);
         var window = new LinkedHashMap<String, Long>();
         run.measured().streams().keySet().forEach(name ->
@@ -1219,7 +1241,16 @@ class BenchmarkRunIT {
         evidence.result.put("measurement_status", "insufficient-event-correlation");
         evidence.window("readback");
         verifyOperator(operators, target, expected, evidence);
-        if (latencyProbe != null) recordLiveLatency(entry, run, evidence, latencyProbe);
+        if (aggregateLatency) {
+            var groups = new LinkedHashMap<String, List<Long>>();
+            expected.forEach((key,row) -> groups.put(key, List.of(row.getNumber("row_count").longValue(),
+                    row.getNumber("total_value").longValue())));
+            evidence.result.put("aggregate_live_verified_final_groups", groups);
+            var input = new BenchmarkAggregateLiveLatency.Input(initialRows, groups, operators.aggregateGroupCount(), settledWrites);
+            recordLiveLatency(entry, run, evidence, latencyProbe, input);
+        } else if (latencyProbe != null) {
+            recordLiveLatency(entry, run, evidence, latencyProbe);
+        }
         if (operators.scenario.equals("join-steady-state")) {
             var factRows = source.getCollection("facts").countDocuments();
             var dimensionRows = source.getCollection("dimensions").countDocuments();

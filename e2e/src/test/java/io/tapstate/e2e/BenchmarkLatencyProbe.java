@@ -76,7 +76,8 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
     }
 
     record Result(LiveLatencyEligibility.Reading reading, String reason, Long startEpochMillis,
-                  Long endExclusiveEpochMillis, Integer excludedEvents, Map<String, InputWindow> inputs) {}
+                  Long endExclusiveEpochMillis, Integer excludedEvents, Map<String, InputWindow> inputs,
+                  BenchmarkAggregateLiveLatency.Evidence aggregateGroups) {}
 
     record InputWindow(long startEpochMillis, long endExclusiveEpochMillis, int sourceEvents, int confirmedEvents) {}
 
@@ -107,9 +108,41 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
                     event -> !filtered || BenchmarkOperatorOracle.evenKey(event.key()));
             var reading = LiveLatencyEligibility.assess(correlation.expected(), correlation.samples(),
                     true, minimumP95, minimumP99, coverage);
-            return new Result(reading, null, start, finish, filtered ? expected - correlation.expected() : null, Map.of());
+            return new Result(reading, null, start, finish, filtered ? expected - correlation.expected() : null, Map.of(), null);
         } catch (IOException | IllegalArgumentException unavailable) {
             return insufficient(expected, minimumP95, coverage, unavailable.getMessage());
+        }
+    }
+
+    Result finishAggregate(Live live, BenchmarkAggregateLiveLatency.Input input,
+            int minimumP95, int minimumP99, double requiredCoverage, Duration drain) {
+        var measured = live.measured().streams().get("records");
+        int expectedEvents = measured.observed().total();
+        try {
+            Files.deleteIfExists(path(".active"));
+            if (!initialClock || !clockMatches() || measured.first() == null || measured.last() == null) {
+                return insufficient(expectedEvents, minimumP95, requiredCoverage,
+                        "Aggregate latency requires comparable clocks and independent source boundaries");
+            }
+            long start = measured.first().clusterTime().getTime() * 1000L;
+            long end = (measured.last().clusterTime().getTime() + 1L) * 1000;
+            long drainEnd = live.measured().writesFinishedAt().plus(drain).toEpochMilli();
+            var samples = BenchmarkAggregateLiveLatency.replay(input, Files.readAllLines(source),
+                    Files.readAllLines(path(".ack")), live.warmup().streams().get("records"), measured, start, end, drainEnd);
+            var proof = samples.evidence();
+            var reading = LiveLatencyEligibility.assess(proof.scoringGroups(), samples.latencies(),
+                    true, minimumP95, minimumP99, requiredCoverage);
+            if ((double) proof.confirmedSourceEvents() / expectedEvents < requiredCoverage) {
+                reading = new LiveLatencyEligibility.Reading("insufficient-evidence", reading.expected(), reading.valid(),
+                        reading.coverage(), null, null, null, null, "Aggregate source coverage below threshold");
+            } else if (reading.status().equals("eligible")) {
+                reading = new LiveLatencyEligibility.Reading(reading.status(), reading.expected(), reading.valid(),
+                        reading.coverage(), "correlated-aggregate-group-to-target-v1",
+                        reading.p50Nanos(), reading.p95Nanos(), reading.p99Nanos(), null);
+            }
+            return new Result(reading, null, start, end, null, Map.of(), proof);
+        } catch (IOException | IllegalArgumentException | org.bson.json.JsonParseException unavailable) {
+            return insufficient(expectedEvents, minimumP95, requiredCoverage, unavailable.getMessage());
         }
     }
 
@@ -164,7 +197,7 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
         long start = windows.values().stream().mapToLong(InputWindow::startEpochMillis).min().orElseThrow();
         long end = windows.values().stream().mapToLong(InputWindow::endExclusiveEpochMillis).max().orElseThrow();
         var reading = LiveLatencyEligibility.assess(expected, samples, true, minimumP95, minimumP99, coverage);
-        return new Result(reading, null, start, end, null, windows);
+        return new Result(reading, null, start, end, null, windows, null);
     }
 
     private boolean clockMatches() {
@@ -180,7 +213,7 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
     }
 
     private static Result insufficient(int expected, int minimum, double coverage, String reason) {
-        return new Result(LiveLatencyEligibility.assess(expected, List.of(), false, minimum, coverage), reason, null, null, null, Map.of());
+        return new Result(LiveLatencyEligibility.assess(expected, List.of(), false, minimum, coverage), reason, null, null, null, Map.of(), null);
     }
 
     record Event(int operation, long key, long epochMillis) {}
@@ -258,26 +291,7 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
             StreamReport warmup, StreamReport measured, long scoringStart, long scoringEnd, long drainEnd,
             Predicate<Event> expectsWrite) {
         int warmEvents = warmup == null ? 0 : warmup.observed().total();
-        int scoredEvents = measured.observed().total();
-        if (source.size() != warmEvents + scoredEvents
-                || (warmEvents > 0 && !digest(source.subList(0, warmEvents)).equals(warmup.sourceClockSequenceSha256()))
-                || !digest(source.subList(warmEvents, source.size())).equals(measured.sourceClockSequenceSha256())) {
-            throw new IllegalArgumentException("Connector events did not match independently observed source windows");
-        }
-        var distinct = new HashSet<Event>();
-        for (int index = 0; index < source.size(); index++) {
-            Event event = source.get(index).event();
-            // Independent sequence digests disambiguate cohorts sharing the boundary second.
-            boolean invalidTime = index < warmEvents
-                    ? event.epochMillis() > scoringStart
-                    : event.epochMillis() < scoringStart || event.epochMillis() >= scoringEnd;
-            if (invalidTime) {
-                throw new IllegalArgumentException("The independent source cohort did not match the connector's time window");
-            }
-            if (!distinct.add(event)) {
-                throw new IllegalArgumentException("A source identity is ambiguous or replayed");
-            }
-        }
+        var distinct = validateSourceCohorts(source, warmup, measured, scoringStart, scoringEnd);
         Map<Event, Long> acknowledgements = new HashMap<>();
         for (var targetAck : target) {
             Event event = targetAck.event();
@@ -304,6 +318,32 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
             }
         }
         return new Correlation(samples, expected);
+    }
+
+    static HashSet<Event> validateSourceCohorts(List<Confirmation> source, StreamReport warmup,
+            StreamReport measured, long scoringStart, long scoringEnd) {
+        int warmEvents = warmup == null ? 0 : warmup.observed().total();
+        int scoredEvents = measured.observed().total();
+        if (source.size() != warmEvents + scoredEvents
+                || (warmEvents > 0 && !digest(source.subList(0, warmEvents)).equals(warmup.sourceClockSequenceSha256()))
+                || !digest(source.subList(warmEvents, source.size())).equals(measured.sourceClockSequenceSha256())) {
+            throw new IllegalArgumentException("Connector events did not match independently observed source windows");
+        }
+        var distinct = new HashSet<Event>();
+        for (int index = 0; index < source.size(); index++) {
+            Event event = source.get(index).event();
+            // Independent sequence digests disambiguate cohorts sharing the boundary second.
+            boolean invalidTime = index < warmEvents
+                    ? event.epochMillis() > scoringStart
+                    : event.epochMillis() < scoringStart || event.epochMillis() >= scoringEnd;
+            if (invalidTime) {
+                throw new IllegalArgumentException("The independent source cohort did not match the connector's time window");
+            }
+            if (!distinct.add(event)) {
+                throw new IllegalArgumentException("A source identity is ambiguous or replayed");
+            }
+        }
+        return distinct;
     }
 
     static String digest(List<Confirmation> events) {

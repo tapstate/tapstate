@@ -28,8 +28,11 @@ final class ObservedMongoConnectorJar {
         return build(original, witness, delegate, "mongo-write-witness-path.txt", wrapperVersion);
     }
 
-    static byte[] buildLatencyProbe(byte[] original, Path witness, Path delegate, boolean multipleInputs, boolean unwind)
-            throws IOException, URISyntaxException {
+    static byte[] buildLatencyProbe(byte[] original, Path witness, Path delegate, boolean multipleInputs, boolean unwind,
+            boolean aggregateLatency) throws IOException, URISyntaxException {
+        if (aggregateLatency) {
+            return build(original, witness, delegate, "mongo-aggregate-live-witness-path.txt", null);
+        }
         String resource;
         if (unwind) {
             resource = "mongo-unwind-latency-witness-path.txt";
