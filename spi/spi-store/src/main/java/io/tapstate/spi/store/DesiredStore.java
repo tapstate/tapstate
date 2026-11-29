@@ -51,17 +51,18 @@ public interface DesiredStore {
         return readForStart(pipelineId);
     }
 
-    /** Writes a retained transition against the intent on which the caller decided it. */
-    default void saveRetainedTransition(DesiredState desired, StartIntent original) {
-        save(desired);
+    /** Writes against the observed intent, or returns false if the store only supports a plain upsert. */
+    default boolean commitRetainedTransition(DesiredState desired, StartIntent original) {
+        return false;
     }
 
     default ClearingStopIntent readForClearingStop(String pipelineId) {
         return new ClearingStopIntent(readForStart(pipelineId), false);
     }
 
-    default void saveClearingStop(DesiredState desired, ClearingStopIntent original) {
-        save(desired);
+    /** Writes against the observed clearing intent, or returns false if the store only supports a plain upsert. */
+    default boolean commitClearingStop(DesiredState desired, ClearingStopIntent original) {
+        return false;
     }
 
     default void saveStart(DesiredState desired, StartIntent original) {

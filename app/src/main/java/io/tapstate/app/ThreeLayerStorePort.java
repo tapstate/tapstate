@@ -400,11 +400,12 @@ final class ThreeLayerStorePort implements StorePort {
             @Override public void saveStart(DesiredState desired, StartIntent original) {
                 saveStart(desired, original, Optional.empty());
             }
-            @Override public void saveRetainedTransition(DesiredState desired, StartIntent original) {
+            @Override public boolean commitRetainedTransition(DesiredState desired, StartIntent original) {
                 active();
                 var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
                 if (!scope.pipelineId().equals(desired.pipelineId())) throw refused();
                 submit(desired, scope, original.desired(), original.revision(), Optional.empty(), false);
+                return true;
             }
             @Override public ClearingStopIntent readForClearingStop(String pipeline) {
                 active();
@@ -423,18 +424,18 @@ final class ThreeLayerStorePort implements StorePort {
                 return new ClearingStopIntent(new StartIntent(observed, Optional.of(scope),
                         current.map(PipelineIntentSnapshot::intentRevision).orElse(0L)), prepared);
             }
-            @Override public void saveClearingStop(DesiredState desired, ClearingStopIntent clearing) {
+            @Override public boolean commitClearingStop(DesiredState desired, ClearingStopIntent clearing) {
                 active();
                 var original = clearing.original();
                 var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
                 var result = configuration.intents().guardedBy(ThreeLayerStorePort.this::active)
                         .compareAndSetClearingStop(scope, original.revision(), desired);
-                switch (result) {
-                    case SAVED -> { }
+                return switch (result) {
+                    case SAVED -> true;
                     case VERSION_CONFLICT -> throw new TapstateException(io.tapstate.control.core.PipelineError.VERSION_CONFLICT,
                             Map.of("id", desired.pipelineId()), null);
                     case FENCED -> throw refused();
-                }
+                };
             }
             @Override public boolean commitRetainedStart(DesiredState desired, StartIntent original, StartPreparation captured) {
                 if (!deferFirstStart || original.revision() < 1 || desired.purgeState()) return false;

@@ -349,11 +349,13 @@ public final class PipelineLifecycleService {
                 .map(StoredResource::contentHash).filter(expectedContentHash::equals).isEmpty()) {
             throw new TapstateException(PipelineError.VERSION_CONFLICT, Map.of("id", next.pipelineId()), null);
         }
-        if (observed.clearing() != null) {
-            desired.saveClearingStop(next, observed.clearing());
-        } else if (observed.retained() != null) {
-            desired.saveRetainedTransition(next, observed.retained());
-        } else if (checked == null) {
+        if (observed.clearing() != null && desired.commitClearingStop(next, observed.clearing())) {
+            return next;
+        }
+        if (observed.retained() != null && desired.commitRetainedTransition(next, observed.retained())) {
+            return next;
+        }
+        if (checked == null) {
             desired.save(next);
         } else {
             desired.saveStart(next, checked.intent(), preparation);
