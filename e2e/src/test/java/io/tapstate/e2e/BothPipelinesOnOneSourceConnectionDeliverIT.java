@@ -94,6 +94,7 @@ class BothPipelinesOnOneSourceConnectionDeliverIT {
             var chains = SystemCollections.SRS_CHAINS.on(raw.getDatabase(storage.cacheDatabase()));
             var entered = new CountDownLatch(1);
             var heldCoordinator = new AtomicReference<Object>();
+            Document reservedChain;
             try (var barrier = server.beforeResolvingSharedCaptureSource("first_source", coordinator -> {
                 heldCoordinator.set(coordinator);
                 entered.countDown();
@@ -117,6 +118,8 @@ class BothPipelinesOnOneSourceConnectionDeliverIT {
                     assertThat(SystemCollections.PDK_NOTE_ORIGINS.on(config).countDocuments(
                             new Document("_id.namespace", new Document("$regex", "^pdk[.]chain[.]")))).isZero();
                     assertThat(chains.countDocuments()).isOne();
+                    reservedChain = chains.find().first();
+                    assertThat(reservedChain).isNotNull().containsEntry("epoch", 0L);
                     control.lifecycle("second_pipeline", LifecycleVerb.START);
                     Await.until("the concurrent reader to wait for the unfinished origin", Duration.ofSeconds(15), () -> {
                         assertThat(control.failureCode("second_pipeline"))
@@ -134,8 +137,9 @@ class BothPipelinesOnOneSourceConnectionDeliverIT {
             Await.until("both readers to deliver using the original capture", () -> count(mongo, firstTarget) == SEEDED_ROWS
                     && count(mongo, secondTarget) == SEEDED_ROWS, () -> reading(control, mongo, firstTarget, secondTarget));
             assertThat(chains.countDocuments()).isOne();
-            var chain = chains.find().first();
-            assertThat(chain).isNotNull();
+            // Publishing the first serving ring advances the reserved chain from epoch zero to one.
+            assertThat(chains.find().first()).containsEntry("_id", reservedChain.get("_id"))
+                    .containsEntry("epoch", 1L);
             String checkpoint = Await.answered("the second reader's durable position",
                     () -> control.durablePosition("second_pipeline", TABLE));
             try (var connection = SharedMySql.connect(mysql); var statement = connection.createStatement()) {
@@ -146,8 +150,8 @@ class BothPipelinesOnOneSourceConnectionDeliverIT {
             Await.answered("the existing reader's durable position to advance", () -> control
                     .durablePosition("second_pipeline", TABLE).filter(position -> !position.equals(checkpoint)));
             assertThat(chains.countDocuments()).isOne();
-            assertThat(chains.find().first()).containsEntry("_id", chain.get("_id"))
-                    .containsEntry("epoch", chain.get("epoch"));
+            assertThat(chains.find().first()).containsEntry("_id", reservedChain.get("_id"))
+                    .containsEntry("epoch", 1L);
         }
     }
 
