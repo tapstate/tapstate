@@ -1716,6 +1716,132 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void clearingPinsAuthoringDependenciesThroughRegistrationAndCompletion() {
+        withFixture(f -> {
+            f.advance("flow");
+            var request = modelFullRequest(f);
+            var artifacts = f.configuration.artifacts();
+            var target = (SourceResource) artifacts.get("target").orElseThrow();
+            var replacement = new SourceResource("target", null, "mongodb", Map.of("uri", "mongodb://changed.invalid/db"),
+                    null, null, null, null);
+            var view = artifacts.get("reusable_view").orElseThrow();
+            var nextView = new io.tapstate.core.model.ViewResource("reusable_view", null, "order_id", null, null);
+            var unrelated = new io.tapstate.core.model.ViewResource("independent_view", null, "id", null, null);
+
+            assertThat(artifacts.replace(view.id(), CanonicalHash.of(view), view)).isEqualTo(ArtifactMutation.REPLACED);
+            long before = f.version();
+            assertThatThrownBy(() -> artifacts.writeAll(List.of(ArtifactWrite.createOnly(unrelated),
+                    ArtifactWrite.replaceOnly(replacement, CanonicalHash.of(target)))))
+                    .isInstanceOfSatisfying(TapstateException.class, e -> {
+                        assertThat(e.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                        assertThat(e.args()).containsEntry("pipeline", "flow").containsEntry("id", "target");
+                    });
+            assertThat(f.version()).isEqualTo(before);
+            assertThat(artifacts.get("target")).contains(target);
+            assertThat(artifacts.get(unrelated.id())).isEmpty();
+            assertThat(artifacts.create(unrelated)).isEqualTo(ArtifactMutation.CREATED);
+
+            var pending = f.configuration.rebuilds().begin(request);
+            long registered = f.version();
+            assertThat(f.configuration.intents().compareAndSetClearingStop(request.originalScope(),
+                    request.intent().intentRevision(), request.intent().desired()))
+                    .isEqualTo(PipelineIntentStore.ClearingStopWrite.SAVED);
+            assertThat(f.version()).isEqualTo(registered);
+            assertCode(() -> artifacts.replace(view.id(), CanonicalHash.of(view), nextView),
+                    IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertThat(artifacts.get(view.id())).contains(view);
+            var receipt = f.rebuilds().prepare(pending, f.node, TTL, AT);
+            assertThat(f.configuration.rebuilds().complete(receipt).scope()).isEqualTo(request.targetScope());
+            assertThat(artifacts.replace(view.id(), CanonicalHash.of(view), nextView)).isEqualTo(ArtifactMutation.REPLACED);
+        });
+    }
+
+    @Test void aDriftedClearCannotRestoreUnprovenInputsOrBlockOtherWrites() {
+        withFixture(f -> {
+            var rows = SystemCollections.PIPELINES.on(f.config);
+            var key = new Document("_id", "flow");
+            var drifted = rows.find(key).first();
+            assertThat(drifted).isNotNull();
+            String driftedHash = drifted.getString("contentHash");
+            f.advance("flow");
+            var request = modelFullRequest(f);
+            var artifacts = f.configuration.artifacts();
+            var accepted = artifacts.get("flow").orElseThrow();
+            var view = artifacts.get("reusable_view").orElseThrow();
+            var editedView = new io.tapstate.core.model.ViewResource(view.id(), null, "order_id", null, null);
+            var differentPipeline = new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    metadata: {description: Another definition}
+                    source: []
+                    """);
+            assertThat(driftedHash).isNotEqualTo(request.intent().desired().revision());
+            // An older writer could leave this previously published row behind after accepting the clear.
+            assertThat(rows.replaceOne(key, drifted).getModifiedCount()).isOne();
+            long before = f.version();
+
+            assertCode(() -> artifacts.delete("flow", driftedHash), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertCode(() -> artifacts.replace("flow", driftedHash, differentPipeline),
+                    IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertThat(f.version()).isEqualTo(before);
+            assertThat(rows.find(key).first()).isEqualTo(drifted);
+            assertThat(artifacts.get(view.id())).contains(view);
+
+            assertThat(artifacts.replace(view.id(), CanonicalHash.of(view), editedView)).isEqualTo(ArtifactMutation.REPLACED);
+            assertCode(() -> artifacts.replace("flow", driftedHash, accepted), IoError.PIPELINE_CLEAR_UNPROVEN);
+            assertCode(() -> artifacts.writeAll(List.of(ArtifactWrite.replaceOnly(accepted, driftedHash),
+                    ArtifactWrite.replaceOnly(view, CanonicalHash.of(editedView)))), IoError.PIPELINE_CLEAR_UNPROVEN);
+            var independent = new io.tapstate.core.model.ViewResource("independent_view", null, "id", null, null);
+            assertThat(artifacts.create(independent)).isEqualTo(ArtifactMutation.CREATED);
+            assertThat(rows.find(key).first()).isEqualTo(drifted);
+            assertThat(artifacts.get(view.id())).contains(editedView);
+            assertThat(f.version()).isEqualTo(before + 2);
+            assertThat(f.configuration.intents().load("flow")).contains(request.intent());
+        });
+    }
+
+    @Test void aPendingClearCanRestoreAMissingDependencyWithoutChangingValidOnes() {
+        withFixture(f -> {
+            f.advance("flow");
+            var request = modelFullRequest(f);
+            var artifacts = f.configuration.artifacts();
+            var view = artifacts.get("reusable_view").orElseThrow();
+            var target = artifacts.get("target").orElseThrow();
+            var editedTarget = new SourceResource("target", null, "mongodb", Map.of("uri", "mongodb://changed.invalid/db"),
+                    null, null, null, null);
+            var wrongKind = new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: transform
+                    id: reusable_view
+                    type: map
+                    fields: { id: false }
+                    """);
+
+            var key = new Document("_id", view.id());
+            assertThat(SystemCollections.VIEW_DEFINITIONS.on(f.config).deleteOne(key).getDeletedCount()).isOne();
+            long before = f.version();
+            var mapping = f.mapping();
+            assertCode(() -> f.configuration.rebuilds().begin(request), IoError.PIPELINE_INTENT_FENCED);
+            assertCode(() -> artifacts.create(wrongKind), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertThatThrownBy(() -> artifacts.writeAll(List.of(ArtifactWrite.createOnly(view),
+                    ArtifactWrite.replaceOnly(editedTarget, CanonicalHash.of(target)))))
+                    .isInstanceOfSatisfying(TapstateException.class, e -> {
+                        assertThat(e.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                        assertThat(e.args()).containsEntry("pipeline", "flow").containsEntry("id", "target");
+                    });
+            assertThat(f.version()).isEqualTo(before);
+            assertThat(f.mapping()).isEqualTo(mapping);
+            assertThat(artifacts.get(view.id())).isEmpty();
+            assertThat(artifacts.get(target.id())).contains(target);
+
+            assertThat(artifacts.create(view)).isEqualTo(ArtifactMutation.CREATED);
+            assertThat(f.configuration.intents().load("flow")).contains(request.intent());
+            var pending = f.configuration.rebuilds().begin(request);
+            assertThat(pending.request()).isEqualTo(request);
+        });
+    }
+
     @Test void rebuildClaimsTheRevisionBeforeAlertWritesCanInvalidateInputValidation() {
         withFixture(f -> {
             var request = f.request(0);

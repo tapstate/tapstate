@@ -147,7 +147,7 @@ final class MongoConfigurationImportStore implements ConfigurationImportStore {
                     return candidate;
                 });
             } catch (TapstateException failure) {
-                if (failure.code() == IoError.CONFIGURATION_IMPORT_REFUSED) {
+                if (failure.code() == IoError.CONFIGURATION_IMPORT_REFUSED || failure.code() == IoError.CLEARING_PIPELINE_INPUT_CONFLICT) {
                     try { abortKnown(original,attempt.status().attempts()); }
                     catch (RuntimeException cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
                 }

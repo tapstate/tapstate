@@ -86,6 +86,18 @@ class ApiExceptionHandlerTest {
     }
 
     @Test
+    void clearingPipelineInputRefusalNamesThePipelineAndResource() {
+        var params = Map.<String, Object>of("pipeline", "flow", "id", "source");
+        var refused = handler.handle(new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT, params, null));
+
+        assertThat(refused.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(refused.getBody().code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT.code());
+        assertThat(refused.getBody().params()).isEqualTo(params);
+        assertThat(refused.getBody().message()).contains("flow", "source");
+        assertThat(refused.getBody().solution()).contains("clearing Stop", "retry");
+    }
+
+    @Test
     void migratedStoreRefusalsKeepTheirExplicitStatuses() {
         for (var definition : List.of(io.tapstate.core.common.StoreErrorDefinitions.INITIALIZATION_REFUSED,
                 io.tapstate.core.common.StoreErrorDefinitions.AI_PROVIDER_SCHEMA_UNSUPPORTED))
