@@ -84,7 +84,7 @@ final class PipelineConnectorExecutions {
     private record OriginWait(PipelineIntentSnapshot intent, CapturePreparation preparation, long started) {}
 
     private static final class OriginPending extends RuntimeException {
-        private final CapturePreparation preparation;
+        private final transient CapturePreparation preparation;
 
         OriginPending(CapturePreparation preparation) {
             super(null, null, false, false);

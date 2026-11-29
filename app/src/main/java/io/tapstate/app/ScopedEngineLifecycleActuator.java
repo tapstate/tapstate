@@ -212,6 +212,41 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     private void startOwned(String pipeline) {
         requireId(pipeline); engine.refuseIfLost(id());
         progressStartRevision = progress.startRevision(pass.intent());
+        var startup = checkStartupPrerequisites();
+        var prepared = startup.prepared();
+        var originalBeforeStart = original;
+        stopPreviousStart();
+        var execution = advanceStartClaim(prepared, originalBeforeStart);
+        bindStartProgress(pipeline, startup);
+        boolean submissionAttempted = false;
+        try {
+            if (!prepareConnectorBindings(prepared)) return;
+            prepareOperatorDatabases(prepared);
+            var planned = prepared.plan(); requireLocal();
+            var members = planned.members();
+            if (!openCapture(prepared, members)) return;
+            var built = buildAndRecordPlan(prepared, planned, members, execution, startup.shared());
+            checkingStart = false;
+            try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_JET_SUBMIT)) {
+                require();
+                submissions.attempting(manifest); submissionAttempted = true;
+                run = during(PipelineRunStage.ENGINE_JOB_SUBMITTING,
+                        () -> engine.submitRun(id(), built.dag(), prepared.capacity().mapDatabases(), prepared.capacity().settings(), manifest));
+                submissions.returned(manifest); require();
+                signal(PipelineRunStage.WAITING_FOR_ENGINE, PipelineRunProgressEvents.Edge.ENTERED);
+                PipelineDiagnostics.job(run.jobId());
+                PipelineDiagnostics.event("jet_submission_returned");
+            }
+        } catch (RuntimeException | Error failed) {
+            handleStartFailure(pipeline, failed, submissionAttempted);
+            throw failed;
+        }
+    }
+
+    private record StartupPrerequisites(DagSource.StartPreparation prepared, Set<String> shared,
+            java.time.Instant planReady, java.time.Instant connectorsReady) {}
+
+    private StartupPrerequisites checkStartupPrerequisites() {
         DagSource.StartPreparation prepared;
         Set<String> shared;
         java.time.Instant planReady;
@@ -244,20 +279,22 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         } catch (TapstateException refused) {
             ownership.startRefusedBeforeItsRun(pass.scope(),command); throw refused;
         }
-        var originalBeforeStart = original;
+        return new StartupPrerequisites(prepared, shared, planReady, connectorsReady);
+    }
+
+    private void stopPreviousStart() {
         try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_STOP_PREVIOUS)) {
             if (run != null || capture != null || manifest != null || original != null || pass.displacedExecution() > 0) {
                 during(PipelineRunStage.WAITING_FOR_PREVIOUS_RUN, () -> { stopOriginal(); return null; });
             }
         }
+    }
+
+    private PipelineActuationOwnership.Execution advanceStartClaim(DagSource.StartPreparation prepared,
+            ExecutionFence originalBeforeStart) {
         PipelineActuationOwnership.Execution execution;
         try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_EXECUTION_CLAIM)) {
-            var binding = pass.metricState() == null ? null : pass.metricState().latestBinding();
-            boolean retryingResume = binding != null && binding.revision() == pass.intent().intentRevision()
-                    && binding.fence().equals(command) && (run == null || !isCurrentRun()
-                            || run.jobId() == binding.baseline().jobId());
-            boolean resumeExecution = Boolean.TRUE.equals(coldResume) || retryingResume
-                    || (pass.metricState() != null && pass.metricState().unavailable());
+            boolean resumeExecution = shouldResumeExecution();
             execution = during(PipelineRunStage.RUN_RESOURCES_PREPARING, () -> resumeExecution
                     ? ownership.beginExecution(pass.scope(), command, pass.intent().intentRevision())
                     : ownership.beginExecution(pass.scope(), command));
@@ -271,6 +308,20 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             run = null; capture = boundCapture(original);
             PipelineDiagnostics.execution(original);
         }
+        return execution;
+    }
+
+    private boolean shouldResumeExecution() {
+        var metrics = pass.metricState();
+        var binding = metrics == null ? null : metrics.latestBinding();
+        boolean retryingResume = binding != null && binding.revision() == pass.intent().intentRevision()
+                && binding.fence().equals(command) && (run == null || !isCurrentRun()
+                        || run.jobId() == binding.baseline().jobId());
+        return Boolean.TRUE.equals(coldResume) || retryingResume || (metrics != null && metrics.unavailable());
+    }
+
+    private void bindStartProgress(String pipeline, StartupPrerequisites startup) {
+        var prepared = startup.prepared();
         if (progress != PipelineRunProgressEvents.NONE) {
             var definition = prepared.artifactSnapshot().orElseThrow().get(pipeline)
                     .filter(io.tapstate.core.model.PipelineResource.class::isInstance)
@@ -278,107 +329,107 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             var settings = definition == null ? null : definition.settings();
             var mode = definition == null ? null : settings == null || settings.readMode() == null
                     ? PipelineRunProgress.Mode.SNAPSHOT_AND_CDC : PipelineRunProgress.Mode.valueOf(settings.readMode().name());
-            progress.bind(pass.intent(), command, progressStartRevision, mode, planReady, connectorsReady);
+            progress.bind(pass.intent(), command, progressStartRevision, mode, startup.planReady(), startup.connectorsReady());
         }
-        boolean submissionAttempted = false;
+    }
+
+    private boolean prepareConnectorBindings(DagSource.StartPreparation prepared) {
+        if (ports.connectorExecutions() == null) return true;
         try {
-            if (ports.connectorExecutions() != null) {
-                try {
-                    ports.connectorExecutions().prepare(pass.intent(), prepared.connectorNodes(), command, this::require);
-                } catch (RingNotOpenYet waiting) {
-                    manifest = null;
-                    waitForCapture();
-                    return;
-                }
+            ports.connectorExecutions().prepare(pass.intent(), prepared.connectorNodes(), command, this::require);
+            return true;
+        } catch (RingNotOpenYet waiting) {
+            manifest = null;
+            waitForCapture();
+            return false;
+        }
+    }
+
+    private void prepareOperatorDatabases(DagSource.StartPreparation prepared) {
+        try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_OPERATOR_DATABASES)) {
+            var databases = prepared.operatorPlan().orElseThrow().nestDatabases().values();
+            if (!databases.isEmpty()) pass.prepareOperatorDatabases(command, databases, this::require);
+        }
+    }
+
+    private boolean openCapture(DagSource.StartPreparation prepared, List<String> members) {
+        Runnable openCapture;
+        try (var captureInputs = new PipelineStartWork<Runnable>()) {
+            var captureClaim = command;
+            java.util.function.Supplier<Runnable> prepareCapture = () -> during(PipelineRunStage.SOURCE_CAPTURE_PREPARING,
+                    captureClaim, () -> capture.prepareCaptureStart(id(),
+                            prepared.artifactSnapshot().orElseThrow(), prepared.sourceModels().orElseThrow()));
+            captureInputs.tryStart(PipelineDiagnostics.branch(Phase.PIPELINE_CAPTURE_INPUTS, prepareCapture));
+            try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_OPERATOR_MAPS)) {
+                during(PipelineRunStage.RUN_RESOURCES_PREPARING, () -> {
+                    ports.operators().prepare(manifest, prepared.operatorPlan().orElseThrow().capacities(), members, this::require);
+                    return null;
+                });
             }
-            try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_OPERATOR_DATABASES)) {
-                var databases = prepared.operatorPlan().orElseThrow().nestDatabases().values();
-                if (!databases.isEmpty()) pass.prepareOperatorDatabases(command, databases, this::require);
+            openCapture = captureInputs.awaitOrRun(() ->
+                    PipelineDiagnostics.measure(id(), Phase.PIPELINE_CAPTURE_INPUTS, prepareCapture));
+        }
+        boolean captureOpened = during(PipelineRunStage.SOURCE_CAPTURE_PREPARING, () -> {
+            try {
+                requireCapturePreparation();
+                PipelineDiagnostics.measure(id(), Phase.PIPELINE_CAPTURE_START, () -> {
+                    openCapture.run();
+                    return null;
+                });
+                return true;
+            } catch (RingNotOpenYet waiting) {
+                return false;
             }
-            var planned = prepared.plan(); requireLocal();
-            var members = planned.members();
-            Runnable openCapture;
-            try (var captureInputs = new PipelineStartWork<Runnable>()) {
-                var captureClaim = command;
-                java.util.function.Supplier<Runnable> prepareCapture = () -> during(PipelineRunStage.SOURCE_CAPTURE_PREPARING,
-                        captureClaim, () -> capture.prepareCaptureStart(id(),
-                                prepared.artifactSnapshot().orElseThrow(), prepared.sourceModels().orElseThrow()));
-                captureInputs.tryStart(PipelineDiagnostics.branch(Phase.PIPELINE_CAPTURE_INPUTS, prepareCapture));
-                try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_OPERATOR_MAPS)) {
-                    during(PipelineRunStage.RUN_RESOURCES_PREPARING, () -> {
-                        ports.operators().prepare(manifest, prepared.operatorPlan().orElseThrow().capacities(), members, this::require);
-                        return null;
-                    });
-                }
-                openCapture = captureInputs.awaitOrRun(() ->
-                        PipelineDiagnostics.measure(id(), Phase.PIPELINE_CAPTURE_INPUTS, prepareCapture));
-            }
-            boolean captureOpened = during(PipelineRunStage.SOURCE_CAPTURE_PREPARING, () -> {
-                try {
-                    requireCapturePreparation();
-                    PipelineDiagnostics.measure(id(), Phase.PIPELINE_CAPTURE_START, () -> {
-                        openCapture.run();
-                        return null;
-                    });
-                    return true;
-                } catch (RingNotOpenYet waiting) {
-                    return false;
-                }
-            });
-            if (!captureOpened) {
-                ports.releaseHot().accept(manifest);
-                manifest = null;
-                waitForCapture();
-                return;
-            }
-            signal(PipelineRunStage.WAITING_FOR_CAPTURE, PipelineRunProgressEvents.Edge.LEFT);
-            try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_CAPTURE_BIND)) {
-                var bindings = capture.captureBindings();
-                require();
-                pass.bindCapture(command, bindings);
-            }
-            DagSource.StartPlan built;
-            try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_DAG_BUILD)) {
-                built = during(PipelineRunStage.ENGINE_JOB_SUBMITTING, () -> planned.build(original));
-                requireLocal();
-            }
-            if (!members.equals(built.planned().members())) throw new IllegalStateException("topology changed its prepared members");
-            if (ports.connectorExecutions() != null)
-                ports.connectorExecutions().publish(pass.intent(), prepared.connectorNodes(), command, this::require);
-            try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_PLAN_RECORD)) {
-                var recorder = Objects.requireNonNull(ports.plans().apply(original,command),"fixed plan recorder");
-                var previous = recorder.last(id());
-                var plan = EngineLifecycleActuator.planOf(id(),execution,built.planned(),clock.instant(),prepared.sinkConnectors(),shared)
-                        .replacing(previous);
-                require();
-                recorder.record(plan);
-            }
-            checkingStart = false;
-            try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_JET_SUBMIT)) {
-                require();
-                submissions.attempting(manifest); submissionAttempted = true;
-                run = during(PipelineRunStage.ENGINE_JOB_SUBMITTING,
-                        () -> engine.submitRun(id(), built.dag(), prepared.capacity().mapDatabases(), prepared.capacity().settings(), manifest));
-                submissions.returned(manifest); require();
-                signal(PipelineRunStage.WAITING_FOR_ENGINE, PipelineRunProgressEvents.Edge.ENTERED);
-                PipelineDiagnostics.job(run.jobId());
-                PipelineDiagnostics.event("jet_submission_returned");
-            }
-        } catch (RuntimeException | Error failed) {
-            if (!(failed instanceof VirtualMachineError) && capture != null) {
-                openingFailure = capture.openingFailureFact(pipeline, failed);
-            }
-            if (submissionAttempted && run == null) {
-                // The original writer may exist. A later pass must observe this exact manifest before proceeding.
-                invalidated = true;
-            } else {
-                try {
-                    cleanupFailedStart();
-                    if (ports.connectorExecutions() != null)
-                        ports.connectorExecutions().abandon(pass.intent(), command, this::require);
-                } catch (RuntimeException | Error cleanup) { if (cleanup != failed) failed.addSuppressed(cleanup); }
-            }
-            throw failed;
+        });
+        if (!captureOpened) {
+            ports.releaseHot().accept(manifest);
+            manifest = null;
+            waitForCapture();
+            return false;
+        }
+        signal(PipelineRunStage.WAITING_FOR_CAPTURE, PipelineRunProgressEvents.Edge.LEFT);
+        return true;
+    }
+
+    private DagSource.StartPlan buildAndRecordPlan(DagSource.StartPreparation prepared, DagSource.PlannedStart planned,
+            List<String> members, PipelineActuationOwnership.Execution execution, Set<String> shared) {
+        try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_CAPTURE_BIND)) {
+            var bindings = capture.captureBindings();
+            require();
+            pass.bindCapture(command, bindings);
+        }
+        DagSource.StartPlan built;
+        try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_DAG_BUILD)) {
+            built = during(PipelineRunStage.ENGINE_JOB_SUBMITTING, () -> planned.build(original));
+            requireLocal();
+        }
+        if (!members.equals(built.planned().members())) throw new IllegalStateException("topology changed its prepared members");
+        if (ports.connectorExecutions() != null)
+            ports.connectorExecutions().publish(pass.intent(), prepared.connectorNodes(), command, this::require);
+        try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_PLAN_RECORD)) {
+            var recorder = Objects.requireNonNull(ports.plans().apply(original,command),"fixed plan recorder");
+            var previous = recorder.last(id());
+            var plan = EngineLifecycleActuator.planOf(id(),execution,built.planned(),clock.instant(),prepared.sinkConnectors(),shared)
+                    .replacing(previous);
+            require();
+            recorder.record(plan);
+        }
+        return built;
+    }
+
+    private void handleStartFailure(String pipeline, Throwable failed, boolean submissionAttempted) {
+        if (!(failed instanceof VirtualMachineError) && capture != null) {
+            openingFailure = capture.openingFailureFact(pipeline, failed);
+        }
+        if (submissionAttempted && run == null) {
+            // The original writer may exist. A later pass must observe this exact manifest before proceeding.
+            invalidated = true;
+        } else {
+            try {
+                cleanupFailedStart();
+                if (ports.connectorExecutions() != null)
+                    ports.connectorExecutions().abandon(pass.intent(), command, this::require);
+            } catch (RuntimeException | Error cleanup) { if (cleanup != failed) failed.addSuppressed(cleanup); }
         }
     }
 

@@ -820,6 +820,28 @@ class ScopedEngineLifecycleActuatorTest {
         var actor = actuator(); actor.start("p"); assertThat(actor.isCarryingAJob("p")).isFalse(); assertThat(actor.failure("p")).isEmpty();
         verify(previous,never()).failure(); verify(engine,never()).submitRun(anyString(),any(),anyMap(),any(),any(OperatorRunManifest.class));
     }
+    @Test void waitingForAnOriginDefersTheStartBeforePreparingAnyRuntimeResources() {
+        var bindings = mock(PipelineConnectorExecutions.class);
+        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture")))
+                .when(bindings).prepare(eq(pass.intent()), anyList(), any(), any());
+        var original = ports();
+        var local = new ScopedEngineLifecycleActuator.Ports(original.operators(), original.releaseHot(),
+                original.rebuild(), original.plans(), original.capturePreparationLease(), bindings);
+        var state = new AtomicReference<>(PipelineRunProgress.empty("waiting-origin"));
+        var waitingAt = Instant.parse("2026-11-28T00:00:00Z");
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.fixed(waitingAt, ZoneOffset.UTC), local, submissions,
+                event -> state.updateAndGet(event::applyTo));
+
+        actor.start("p");
+
+        assertThat(state.get().active()).containsExactly(
+                new PipelineRunProgress.Activity(PipelineRunStage.WAITING_FOR_CAPTURE, waitingAt));
+        assertThat(prepared).isEmpty();
+        verify(fixedCapture, never()).prepareCaptureStart(anyString(), any(), any());
+        verify(bindings, never()).abandon(any(), any(), any());
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
     @Test void openingCaptureOnTheNextPassEndsItsWaitBeforeTheEngineStarts() {
         var startingProgress = new AtomicReference<>(PipelineRunProgress.empty("same-start"));
         // Reduce the actual events without a binding reset, which can also clear the old activity.

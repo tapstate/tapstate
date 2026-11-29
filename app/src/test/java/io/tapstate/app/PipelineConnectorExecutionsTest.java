@@ -439,6 +439,44 @@ class PipelineConnectorExecutionsTest {
         verify(f.bindings, never()).prepare(any(), any());
     }
 
+    @Test
+    void anUnfinishedOriginDefersBindingSelectionUntilTheSameCaptureIsReadable() {
+        var f = new Fixture();
+        var source = new PipelineConnectorExecutions.Node(SOURCE.id(), SOURCE.purpose(), CONNECTOR,
+                SOURCE.settings(), CHAIN, Map.of(), null);
+        retainPreFixCapture(f, source);
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.empty());
+
+        for (int pass = 0; pass < 2; pass++) {
+            assertThatThrownBy(() -> f.executions.prepare(START, List.of(source), CLAIM, ACTIVE))
+                    .isInstanceOf(RingNotOpenYet.class);
+        }
+        verify(f.bindings, never()).prepare(any(), any());
+        verify(f.connectors, never()).retain(any());
+
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.of(ConnectorNoteOrigin.capturePipeline(
+                CONNECTOR, preImageRef(), source.settings(), source.nodeConfig())));
+        prepareEmptySelection(f);
+        f.executions.prepare(START, List.of(source), CLAIM, ACTIVE);
+
+        verify(f.bindings).prepare(START, List.of(shared(source, CHAIN, NEW_HASH)));
+    }
+
+    @Test
+    void anOriginThatOutlastsTheCaptureWaitStillRefusesTheReader() {
+        var f = new Fixture(Duration.ZERO);
+        var source = preImageSource(Map.of());
+        retainPreFixCapture(f, source);
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
+        when(f.notes.originIfPresent(token)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> f.executions.prepare(START, List.of(source), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        refused -> assertThat(refused.code()).isEqualTo(IoError.NOTE_SCOPE_UNAVAILABLE));
+        verify(f.bindings, never()).prepare(any(), any());
+    }
+
     private static PipelineConnectorExecutions.Node preImageSource(Map<String, Object> nodeConfig) {
         return new PipelineConnectorExecutions.Node(SOURCE.id(), SOURCE.purpose(), CONNECTOR,
                 Map.of("database", "orders", "preImage", true), "mcn-requested", nodeConfig, null, CHAIN);
@@ -535,6 +573,10 @@ class PipelineConnectorExecutionsTest {
         final PipelineConnectorExecutions executions;
 
         Fixture() {
+            this(Duration.ofSeconds(30));
+        }
+
+        Fixture(Duration captureWait) {
             when(intents.guardedBy(ACTIVE)).thenReturn(intents);
             when(intents.connectorBindings()).thenReturn(bindings);
             when(intents.executionBindings(SCOPE)).thenCallRealMethod();
@@ -550,7 +592,7 @@ class PipelineConnectorExecutionsTest {
             when(stores.consumers()).thenReturn(consumers);
             when(srs.srs(PipelineConnectorExecutions.business(SCOPE), ACTIVE)).thenReturn(stores);
             executions = new PipelineConnectorExecutions(intents, capture, notes, srs, connectors, scope -> false,
-                    Duration.ofSeconds(30));
+                    captureWait);
         }
 
         SrsConsumerMembership member(String chain) {
