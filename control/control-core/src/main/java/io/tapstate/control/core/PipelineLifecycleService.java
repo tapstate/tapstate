@@ -207,20 +207,24 @@ public final class PipelineLifecycleService {
         PipelineState current = currentState(prior, checkpoint);
         // Clearing retained state is meaningful after a keeping stop. A repeated keeping stop remains
         // illegal, including while a clearing operation is pending, so it cannot withdraw that decision.
-        boolean clearStopped = verb == LifecycleVerb.STOP && purgeState && current == PipelineState.STOPPED;
+        boolean clearingStop = verb == LifecycleVerb.STOP && purgeState;
+        boolean clearStopped = clearingStop && current == PipelineState.STOPPED;
         PipelineState target = clearStopped ? PipelineState.STOPPED : LifecycleMachine.transition(current, verb);
+
+        String priorRevision = prior.map(DesiredState::revision).orElse(latest);
+        // A clearing stop prepares replacement state from the published definition while retiring the
+        // existing run. When that definition has moved on, the stop must carry the version it prepares.
+        boolean adoptsLatest = verb == LifecycleVerb.START || clearStopped
+                || (clearingStop && !priorRevision.equals(latest));
 
         // What the latest artifact would be assembled from, alongside what it hashes to. Both are taken off
         // the same canonical structure, so a field that moves one moves the other and the two cannot drift
         // into disagreeing about what changed.
-        boolean adoptsLatest = verb == LifecycleVerb.START || clearStopped;
         String latestAssembly = adoptsLatest
                 ? io.tapstate.core.model.canonical.AssemblyIdentity.of(latestArtifact.resource())
                 : artifacts.assemblyIdentityOf(pipelineId).orElse(null);
 
-        // A clearing stop on an already stopped Pipeline prepares the latest published inputs.
-        // Other non-start verbs keep the revision of the run they are acting on.
-        String runRevision = adoptsLatest ? latest : prior.map(DesiredState::revision).orElse(latest);
+        String runRevision = adoptsLatest ? latest : priorRevision;
 
         // A resume over an edit made while the pipeline was paused. The refusal is right whenever carrying
         // on would run the pipeline as it was against a definition that has moved; it is wrong only when
