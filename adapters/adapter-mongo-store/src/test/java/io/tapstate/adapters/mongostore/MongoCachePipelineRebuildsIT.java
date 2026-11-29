@@ -1756,6 +1756,48 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void aDriftedClearAllowsOnlyRestoringItsAcceptedDefinition() {
+        withFixture(f -> {
+            var rows = SystemCollections.PIPELINES.on(f.config);
+            var key = new Document("_id", "flow");
+            var drifted = rows.find(key).first();
+            assertThat(drifted).isNotNull();
+            String driftedHash = drifted.getString("contentHash");
+            f.advance("flow");
+            var request = modelFullRequest(f);
+            var artifacts = f.configuration.artifacts();
+            var accepted = artifacts.get("flow").orElseThrow();
+            var view = artifacts.get("reusable_view").orElseThrow();
+            var editedView = new io.tapstate.core.model.ViewResource(view.id(), null, "order_id", null, null);
+            var differentPipeline = new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    metadata: {description: Another definition}
+                    source: []
+                    """);
+            assertThat(driftedHash).isNotEqualTo(request.intent().desired().revision());
+            // An older writer could leave this previously published row behind after accepting the clear.
+            assertThat(rows.replaceOne(key, drifted).getModifiedCount()).isOne();
+            long before = f.version();
+
+            assertCode(() -> artifacts.delete("flow", driftedHash), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertCode(() -> artifacts.replace("flow", driftedHash, differentPipeline),
+                    IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertCode(() -> artifacts.writeAll(List.of(ArtifactWrite.replaceOnly(accepted, driftedHash),
+                    ArtifactWrite.replaceOnly(editedView, CanonicalHash.of(view)))), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertThat(f.version()).isEqualTo(before);
+            assertThat(rows.find(key).first()).isEqualTo(drifted);
+            assertThat(artifacts.get(view.id())).contains(view);
+
+            assertThat(artifacts.replace("flow", driftedHash, accepted)).isEqualTo(ArtifactMutation.REPLACED);
+            assertThat(artifacts.get("flow")).contains(accepted);
+            assertCode(() -> artifacts.delete(view.id(), CanonicalHash.of(view)), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertThat(f.version()).isEqualTo(before + 1);
+            assertThat(f.configuration.intents().load("flow")).contains(request.intent());
+        });
+    }
+
     @Test void rebuildClaimsTheRevisionBeforeAlertWritesCanInvalidateInputValidation() {
         withFixture(f -> {
             var request = f.request(0);
