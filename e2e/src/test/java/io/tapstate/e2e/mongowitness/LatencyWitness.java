@@ -26,6 +26,33 @@ public final class LatencyWitness {
         return source(file, delegate, recordPositions, LatencyWitness::identity);
     }
 
+    static StreamReadFunction joinDimensionSource(Path file, StreamReadFunction delegate) {
+        return source(file, delegate, true, event -> {
+            var row = event instanceof TapUpdateRecordEvent update ? update.getAfter() : null;
+            var score = row == null ? null : row.get("score");
+            return identity(event) + "\t" + optionalNumber(score);
+        });
+    }
+
+    static WriteRecordFunction joinDimensionTarget(Path file, WriteRecordFunction delegate) {
+        return target(file, delegate, event -> {
+            Map<String, Object> row = switch (event) {
+                case TapInsertRecordEvent insert -> insert.getAfter();
+                case TapUpdateRecordEvent update -> update.getAfter();
+                case TapDeleteRecordEvent delete -> delete.getBefore();
+                default -> null;
+            };
+            String dimension = row == null ? "-" : optionalNumber(row.get("dimension_id"));
+            String score = row == null || event instanceof TapDeleteRecordEvent
+                    ? "-" : optionalNumber(row.get("dimension_value"));
+            return identity(event) + "\t" + dimension + "\t" + score;
+        }, true);
+    }
+
+    private static String optionalNumber(Object value) {
+        return value instanceof Number number ? Long.toString(number.longValue()) : "-";
+    }
+
     static StreamReadFunction aggregateLiveSource(Path file, StreamReadFunction delegate) {
         return source(file, delegate, true, LatencyWitness::aggregateLiveEvent);
     }

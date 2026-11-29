@@ -189,6 +189,34 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
         }
     }
 
+    Result finishJoinDimension(Live live, BenchmarkJoinDimensionLatency.Input input,
+            int minimumP95, int minimumP99, double coverage, Duration drain) {
+        var scored = live.measured().streams().get("dimensions");
+        int expected = scored.observed().total();
+        try {
+            Files.deleteIfExists(path(".active"));
+            if (!initialClock || !clockMatches() || scored.first() == null || scored.last() == null) {
+                return insufficient(expected, minimumP95, coverage,
+                        "Join dimension latency requires comparable clocks and independent source boundaries");
+            }
+            long start = scored.first().clusterTime().getTime() * 1000L;
+            long end = (scored.last().clusterTime().getTime() + 1L) * 1000;
+            long drainEnd = live.measured().writesFinishedAt().plus(drain).toEpochMilli();
+            var correlation = BenchmarkJoinDimensionLatency.correlate(input, Files.readAllLines(source),
+                    Files.readAllLines(path(".ack")), live.warmup().streams().get("dimensions"), scored, start, end, drainEnd);
+            var reading = LiveLatencyEligibility.assess(correlation.expected(), correlation.samples(),
+                    true, minimumP95, minimumP99, coverage);
+            if (reading.status().equals("eligible")) {
+                reading = new LiveLatencyEligibility.Reading(reading.status(), reading.expected(), reading.valid(),
+                        reading.coverage(), "correlated-join-dimension-group-to-target-v1",
+                        reading.p50Nanos(), reading.p95Nanos(), reading.p99Nanos(), null);
+            }
+            return new Result(reading, null, start, end, expected - correlation.expected(), Map.of(), null, null);
+        } catch (IOException | IllegalArgumentException | org.bson.json.JsonParseException unavailable) {
+            return insufficient(expected, minimumP95, coverage, unavailable.getMessage());
+        }
+    }
+
     private Result finishByInput(Live live, int expected, int minimumP95, int minimumP99,
             double coverage, Duration drain) throws IOException {
         var inputByEvent = new HashMap<Event, String>();

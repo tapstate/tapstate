@@ -73,6 +73,12 @@ public final class ObservedMongoConnector implements TapConnector {
             functions.supportStreamRead(LatencyWitness.nestLiveSource(nestLive, functions.getStreamReadFunction()));
             return;
         }
+        Path joinDimension = witnessPath("mongo-join-dimension-live-witness-path.txt");
+        if (joinDimension != null) {
+            functions.supportStreamRead(LatencyWitness.joinDimensionSource(joinDimension, functions.getStreamReadFunction()));
+            functions.supportWriteRecord(LatencyWitness.joinDimensionTarget(joinDimension, functions.getWriteRecordFunction()));
+            return;
+        }
         Path aggregateLive = witnessPath("mongo-aggregate-live-witness-path.txt");
         if (aggregateLive != null) {
             functions.supportWriteRecord(LatencyWitness.aggregateLiveTarget(aggregateLive, functions.getWriteRecordFunction()));

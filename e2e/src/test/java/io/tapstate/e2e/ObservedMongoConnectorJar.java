@@ -29,7 +29,10 @@ final class ObservedMongoConnectorJar {
     }
 
     static byte[] buildLatencyProbe(byte[] original, Path witness, Path delegate, boolean multipleInputs, boolean unwind,
-            boolean aggregateLatency, boolean nestLatency) throws IOException, URISyntaxException {
+            boolean aggregateLatency, boolean nestLatency, boolean joinDimensionLatency) throws IOException, URISyntaxException {
+        if (joinDimensionLatency) {
+            return build(original, witness, delegate, "mongo-join-dimension-live-witness-path.txt", null);
+        }
         if (nestLatency) {
             return build(original, witness, delegate, "mongo-nest-live-witness-path.txt", null);
         }
