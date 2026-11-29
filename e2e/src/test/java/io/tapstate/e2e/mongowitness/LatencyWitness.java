@@ -30,6 +30,10 @@ public final class LatencyWitness {
         return source(file, delegate, true, LatencyWitness::aggregateLiveEvent);
     }
 
+    static StreamReadFunction nestLiveSource(Path file, StreamReadFunction delegate) {
+        return source(file, delegate, true, LatencyWitness::nestLiveEvent);
+    }
+
     private static StreamReadFunction source(Path file, StreamReadFunction delegate, boolean recordPositions,
             Function<TapRecordEvent, String> describe) {
         return (context, tables, offset, size, downstream) -> delegate.streamRead(context, tables, offset, size,
@@ -190,6 +194,21 @@ public final class LatencyWitness {
             return group.longValue() + "/" + count.longValue() + "/" + total.longValue();
         }
         return "invalid";
+    }
+
+    private static String nestLiveEvent(TapRecordEvent event) {
+        var before = switch (event) {
+            case TapUpdateRecordEvent update -> update.getBefore();
+            case TapDeleteRecordEvent delete -> delete.getBefore();
+            default -> null;
+        };
+        var after = switch (event) {
+            case TapInsertRecordEvent insert -> insert.getAfter();
+            case TapUpdateRecordEvent update -> update.getAfter();
+            default -> null;
+        };
+        return identity(event) + "\t" + (before == null ? "-" : new Document(before).toJson())
+                + "\t" + (after == null ? "-" : new Document(after).toJson());
     }
 
     static WriteRecordFunction nestBacklogTarget(Path file, WriteRecordFunction delegate) {

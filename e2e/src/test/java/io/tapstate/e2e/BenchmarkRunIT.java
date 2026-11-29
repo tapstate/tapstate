@@ -288,11 +288,12 @@ class BenchmarkRunIT {
         boolean unionLatency = caseId.equals("union.live.basic.standard");
         boolean unwindLatency = caseId.equals("unwind.live.basic.standard");
         boolean aggregateLatency = caseId.equals("aggregate.live.basic.standard");
+        boolean nestLatency = caseId.equals("nest.live.basic.standard");
         boolean copyLatency = operators == null
                 && (caseId.equals(HANDOFF) || text(definition, "spec").equals("specs/copy-basic.json"));
         boolean latencyProbe = evidence.request.getBoolean("endpoint_latency_probe", org.bson.BsonBoolean.FALSE).getValue()
                 && text(definition, "mode").equals("live-latency")
-                && (mapLatency || jsLatency || filteredLatency || copyLatency || unionLatency || unwindLatency || aggregateLatency);
+                && (mapLatency || jsLatency || filteredLatency || copyLatency || unionLatency || unwindLatency || aggregateLatency || nestLatency);
         BenchmarkBacklogProbe.Mode backlogProof = switch (caseId) {
             case "join.backlog.basic.standard" -> BenchmarkBacklogProbe.Mode.JOIN;
             case "unwind.backlog.basic.standard" -> BenchmarkBacklogProbe.Mode.UNWIND;
@@ -356,7 +357,7 @@ class BenchmarkRunIT {
             Files.createDirectory(delegate.getParent());
             byte[] original = Files.readAllBytes(artifact);
             Files.write(connector, backlogProbe ? ObservedMongoConnectorJar.buildBacklogProbe(original, witness, delegate, backlogProof)
-                    : ObservedMongoConnectorJar.buildLatencyProbe(original, witness, delegate, unionLatency, unwindLatency, aggregateLatency));
+                    : ObservedMongoConnectorJar.buildLatencyProbe(original, witness, delegate, unionLatency, unwindLatency, aggregateLatency, nestLatency));
             String latencyProtocol = switch (caseId) {
                 case "map.live.basic.standard" -> BenchmarkLatencyProbe.MAP_PROTOCOL;
                 case "js.live.basic.standard" -> BenchmarkLatencyProbe.JS_PROTOCOL;
@@ -365,6 +366,7 @@ class BenchmarkRunIT {
                 case "union.live.basic.standard" -> BenchmarkLatencyProbe.UNION_PROTOCOL;
                 case "unwind.live.basic.standard" -> BenchmarkLatencyProbe.UNWIND_PROTOCOL;
                 case "aggregate.live.basic.standard" -> BenchmarkAggregateLiveLatency.PROTOCOL;
+                case "nest.live.basic.standard" -> BenchmarkNestLiveLatency.PROTOCOL;
                 default -> BenchmarkLatencyProbe.PROTOCOL;
             };
             var identity = new LinkedHashMap<>(Map.of("protocol", backlogProbe ? backlogProof.protocol : latencyProtocol,
@@ -787,11 +789,12 @@ class BenchmarkRunIT {
 
     private static void recordLiveLatency(BsonDocument entry, MongoWorkloadGenerator.Live run, Evidence evidence,
             BenchmarkLatencyProbe probe) {
-        recordLiveLatency(entry, run, evidence, probe, null);
+        recordLiveLatency(entry, run, evidence, probe, null, null);
     }
 
     private static void recordLiveLatency(BsonDocument entry, MongoWorkloadGenerator.Live run, Evidence evidence,
-            BenchmarkLatencyProbe probe, BenchmarkAggregateLiveLatency.Input aggregate) {
+            BenchmarkLatencyProbe probe, BenchmarkAggregateLiveLatency.Input aggregate,
+            BenchmarkNestLiveLatency.Input nest) {
         var trial = entry.getDocument("case").getDocument("workload_spec").getDocument("measurements")
                 .getDocument("live-latency").getDocument("trial");
         var threshold = trial.getDocument("p99");
@@ -803,7 +806,7 @@ class BenchmarkRunIT {
                 ? LiveLatencyEligibility.assess(run.measured().streams().get(RECORDS).observed().total(),
                         List.of(), false, minimumP95, minimumP99, coverage)
                 : latencyReading(probe, run, minimumP95, minimumP99, coverage,
-                        Duration.ofSeconds(number(trial.getDocument("candidate"), "max_drain_seconds")), evidence, aggregate);
+                        Duration.ofSeconds(number(trial.getDocument("candidate"), "max_drain_seconds")), evidence, aggregate, nest);
         evidence.result.put("live_latency", latency);
         evidence.result.put("measurement_status", latency.status().equals("eligible")
                 ? "endpoint-latency-observed" : "insufficient-event-correlation");
@@ -811,10 +814,19 @@ class BenchmarkRunIT {
 
     private static LiveLatencyEligibility.Reading latencyReading(BenchmarkLatencyProbe probe,
             MongoWorkloadGenerator.Live run, int minimumP95, int minimumP99, double coverage, Duration drain, Evidence evidence,
-            BenchmarkAggregateLiveLatency.Input aggregate) {
+            BenchmarkAggregateLiveLatency.Input aggregate, BenchmarkNestLiveLatency.Input nest) {
         String stream = run.measured().streams().keySet().iterator().next();
-        var measured = aggregate == null ? probe.finish(run, stream, minimumP95, minimumP99, coverage, drain)
-                : probe.finishAggregate(run, aggregate, minimumP95, minimumP99, coverage, drain);
+        BenchmarkLatencyProbe.Result measured;
+        if (aggregate != null) {
+            measured = probe.finishAggregate(run, aggregate, minimumP95, minimumP99, coverage, drain);
+        } else if (nest != null) {
+            measured = probe.finishNest(run, nest, minimumP95, minimumP99, coverage, drain);
+        } else {
+            measured = probe.finish(run, stream, minimumP95, minimumP99, coverage, drain);
+        }
+        if (measured.nestGroups() != null) {
+            evidence.result.put("nest_live_groups", measured.nestGroups());
+        }
         if (measured.aggregateGroups() != null) {
             evidence.result.put("aggregate_live_groups", measured.aggregateGroups());
         }
@@ -1192,6 +1204,15 @@ class BenchmarkRunIT {
         long[] warmOutput = new long[1];
         evidence.window("warmup");
         boolean aggregateLatency = latencyProbe != null && operators.scenario.equals("aggregate-basic");
+        boolean nestLatency = latencyProbe != null && operators.scenario.equals("nest-basic");
+        Map<String, BsonDocument> nestInitial = nestLatency ? operators.expected(source) : Map.of();
+        var nestCounterStart = nestLatency ? BenchmarkNestLiveLatency.counter(control, PIPELINE) : null;
+        var nestWarmBoundary = new BenchmarkNestLiveLatency.CountBoundary[1];
+        if (nestLatency) {
+            evidence.result.put("nest_live_initial_roots",
+                    nestInitial.values().stream().map(BsonDocument::toJson).toList());
+            evidence.result.put("nest_live_initial_counter", nestCounterFacts(nestCounterStart));
+        }
         var initialRows = new LinkedHashMap<Long, Long>();
         if (aggregateLatency) {
             var collection = source.getCollection("records", BsonDocument.class);
@@ -1214,7 +1235,13 @@ class BenchmarkRunIT {
                             && BenchmarkOperatorOracle.difference(operators, target, expected) == null);
             warmRows.putAll(expected);
             warm.putAll(expectedInputs);
-            warmOutput[0] = settled(control);
+            if (nestLatency) {
+                nestWarmBoundary[0] = reconcileNestCount(entry, control, latencyProbe, nestCounterStart, "warmup");
+                evidence.result.put("nest_live_warm_counter", nestCounterFacts(nestWarmBoundary[0].counter()));
+                warmOutput[0] = nestWarmBoundary[0].counter().rows();
+            } else {
+                warmOutput[0] = settled(control);
+            }
             if (latencyProbe != null) latencyProbe.awaitScoringBoundary();
             evidence.window("measurement");
         };
@@ -1247,7 +1274,15 @@ class BenchmarkRunIT {
                     row.getNumber("total_value").longValue())));
             evidence.result.put("aggregate_live_verified_final_groups", groups);
             var input = new BenchmarkAggregateLiveLatency.Input(initialRows, groups, operators.aggregateGroupCount(), settledWrites);
-            recordLiveLatency(entry, run, evidence, latencyProbe, input);
+            recordLiveLatency(entry, run, evidence, latencyProbe, input, null);
+        } else if (nestLatency) {
+            evidence.result.put("nest_live_verified_final_roots", expected.values().stream().map(BsonDocument::toJson).toList());
+            evidence.result.put("nest_live_immediate_settled_delta", settledWrites);
+            var drain = reconcileNestCount(entry, control, latencyProbe, nestCounterStart, "drain");
+            evidence.result.put("nest_live_drain_counter", nestCounterFacts(drain.counter()));
+            evidence.result.put("target_settled_delta", drain.counter().rows() - warmOutput[0]);
+            var input = new BenchmarkNestLiveLatency.Input(nestInitial, expected, nestCounterStart, nestWarmBoundary[0], drain);
+            recordLiveLatency(entry, run, evidence, latencyProbe, null, input);
         } else if (latencyProbe != null) {
             recordLiveLatency(entry, run, evidence, latencyProbe);
         }
@@ -1545,6 +1580,24 @@ class BenchmarkRunIT {
         var values = entry.getArray("mix");
         return new WorkloadRecipe.Mix(values.get(0).asInt32().getValue(), values.get(1).asInt32().getValue(),
                 values.get(2).asInt32().getValue());
+    }
+
+    private static BenchmarkNestLiveLatency.CountBoundary reconcileNestCount(BsonDocument entry, ControlPlane control,
+            BenchmarkLatencyProbe probe, BenchmarkNestLiveLatency.Counter initial, String phase) {
+        var boundary = new BenchmarkNestLiveLatency.CountBoundary[1];
+        waitFor(entry, "timestamped Nest " + phase + " counter at the confirmed root count", () -> {
+            var counter = BenchmarkNestLiveLatency.counter(control, PIPELINE);
+            var trace = probe.nestTraceBoundary();
+            if (trace == null || trace.rows() == 0 || !counter.matches(initial, trace)) return false;
+            boundary[0] = new BenchmarkNestLiveLatency.CountBoundary(counter, trace);
+            return true;
+        });
+        return boundary[0];
+    }
+
+    private static Map<String, Object> nestCounterFacts(BenchmarkNestLiveLatency.Counter counter) {
+        return Map.of("counting_since", counter.countingSince().toString(),
+                "observed_at", counter.observedAt().toString(), "records_out", counter.rows());
     }
 
     private static long settled(ControlPlane control) {

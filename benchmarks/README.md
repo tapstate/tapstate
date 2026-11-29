@@ -233,7 +233,7 @@ retain the request and summary from each command. Check the keys and values prod
 Check live warm-up and window counts and final readback,
 and backlog source history, zero snapshot rows on resume, confirmed writes and
 final readback. Review `measurement_status` independently from execution `status`.
-Copy, Map, JS, Filter, Union, Unwind and Aggregate live cases can collect source and target callbacks
+Copy, Map, JS, Filter, Union, Unwind, Aggregate and Nest basic live cases collect source and target callbacks
 with `--endpoint-latency-probe`. Filter records intentionally excluded source
 events separately. Confirmation coverage uses all retained events.
 Union verifies event history and confirmation coverage separately for both
@@ -244,6 +244,10 @@ For Aggregate, each confirmed group state contributes one sample. Its start is
 the first source event in the consecutive group of changes covered by that
 confirmation. The report retains source-event coverage as well as group
 sample counts, and excludes groups crossing warm-up or exceeding the drain.
+For Nest basic, a complete confirmed root version contributes one sample. The
+start is the first child event covered by that root confirmation. The benchmark
+reconciles warm-up and drain counts using timestamped observations of the same
+counter. The confirmation callback sets the latency endpoint.
 For the Copy handoff, retain the snapshot overlap witness together with the
 latency trace for events in the scored CDC window.
 Cases without complete correlation report

@@ -77,7 +77,8 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
 
     record Result(LiveLatencyEligibility.Reading reading, String reason, Long startEpochMillis,
                   Long endExclusiveEpochMillis, Integer excludedEvents, Map<String, InputWindow> inputs,
-                  BenchmarkAggregateLiveLatency.Evidence aggregateGroups) {}
+                  BenchmarkAggregateLiveLatency.Evidence aggregateGroups,
+                  BenchmarkNestLiveLatency.Evidence nestGroups) {}
 
     record InputWindow(long startEpochMillis, long endExclusiveEpochMillis, int sourceEvents, int confirmedEvents) {}
 
@@ -108,7 +109,7 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
                     event -> !filtered || BenchmarkOperatorOracle.evenKey(event.key()));
             var reading = LiveLatencyEligibility.assess(correlation.expected(), correlation.samples(),
                     true, minimumP95, minimumP99, coverage);
-            return new Result(reading, null, start, finish, filtered ? expected - correlation.expected() : null, Map.of(), null);
+            return new Result(reading, null, start, finish, filtered ? expected - correlation.expected() : null, Map.of(), null, null);
         } catch (IOException | IllegalArgumentException unavailable) {
             return insufficient(expected, minimumP95, coverage, unavailable.getMessage());
         }
@@ -140,7 +141,49 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
                         reading.coverage(), "correlated-aggregate-group-to-target-v1",
                         reading.p50Nanos(), reading.p95Nanos(), reading.p99Nanos(), null);
             }
-            return new Result(reading, null, start, end, null, Map.of(), proof);
+            return new Result(reading, null, start, end, null, Map.of(), proof, null);
+        } catch (IOException | IllegalArgumentException | org.bson.json.JsonParseException unavailable) {
+            return insufficient(expectedEvents, minimumP95, requiredCoverage, unavailable.getMessage());
+        }
+    }
+
+    BenchmarkNestLiveLatency.TraceBoundary nestTraceBoundary() {
+        try {
+            return BenchmarkNestLiveLatency.traceBoundary(path(".ack"));
+        } catch (IOException | NumberFormatException pending) {
+            return null;
+        }
+    }
+
+    Result finishNest(Live live, BenchmarkNestLiveLatency.Input input,
+            int minimumP95, int minimumP99, double requiredCoverage, Duration drain) {
+        var measured = live.measured().streams().get("children");
+        int expectedEvents = measured.observed().total();
+        try {
+            Files.deleteIfExists(path(".active"));
+            if (!initialClock || !clockMatches() || measured.first() == null || measured.last() == null) {
+                return insufficient(expectedEvents, minimumP95, requiredCoverage,
+                        "Nest latency requires comparable clocks and independent source boundaries");
+            }
+            long start = measured.first().clusterTime().getTime() * 1000L;
+            long end = (measured.last().clusterTime().getTime() + 1L) * 1000;
+            long drainEnd = live.measured().writesFinishedAt().plus(drain).toEpochMilli();
+            try (var target = Files.newBufferedReader(path(".ack"))) {
+                var samples = BenchmarkNestLiveLatency.replay(input, Files.readAllLines(source), target,
+                        live.warmup().streams().get("children"), measured, start, end, drainEnd);
+                var proof = samples.evidence();
+                var reading = LiveLatencyEligibility.assess(proof.scoringGroups(), samples.latencies(),
+                        true, minimumP95, minimumP99, requiredCoverage);
+                if ((double) proof.confirmedSourceEvents() / expectedEvents < requiredCoverage) {
+                    reading = new LiveLatencyEligibility.Reading("insufficient-evidence", reading.expected(), reading.valid(),
+                            reading.coverage(), null, null, null, null, "Nest source coverage below threshold");
+                } else if (reading.status().equals("eligible")) {
+                    reading = new LiveLatencyEligibility.Reading(reading.status(), reading.expected(), reading.valid(),
+                            reading.coverage(), "correlated-nest-root-group-to-target-v1",
+                            reading.p50Nanos(), reading.p95Nanos(), reading.p99Nanos(), null);
+                }
+                return new Result(reading, null, start, end, null, Map.of(), null, proof);
+            }
         } catch (IOException | IllegalArgumentException | org.bson.json.JsonParseException unavailable) {
             return insufficient(expectedEvents, minimumP95, requiredCoverage, unavailable.getMessage());
         }
@@ -197,7 +240,7 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
         long start = windows.values().stream().mapToLong(InputWindow::startEpochMillis).min().orElseThrow();
         long end = windows.values().stream().mapToLong(InputWindow::endExclusiveEpochMillis).max().orElseThrow();
         var reading = LiveLatencyEligibility.assess(expected, samples, true, minimumP95, minimumP99, coverage);
-        return new Result(reading, null, start, end, null, windows, null);
+        return new Result(reading, null, start, end, null, windows, null, null);
     }
 
     private boolean clockMatches() {
@@ -213,7 +256,7 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
     }
 
     private static Result insufficient(int expected, int minimum, double coverage, String reason) {
-        return new Result(LiveLatencyEligibility.assess(expected, List.of(), false, minimum, coverage), reason, null, null, null, Map.of(), null);
+        return new Result(LiveLatencyEligibility.assess(expected, List.of(), false, minimum, coverage), reason, null, null, null, Map.of(), null, null);
     }
 
     record Event(int operation, long key, long epochMillis) {}

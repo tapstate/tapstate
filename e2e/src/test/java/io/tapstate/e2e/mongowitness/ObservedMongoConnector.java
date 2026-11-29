@@ -67,6 +67,12 @@ public final class ObservedMongoConnector implements TapConnector {
             functions.supportWriteRecord(LatencyWitness.snapshotTarget(snapshot, functions.getWriteRecordFunction()));
             return;
         }
+        Path nestLive = witnessPath("mongo-nest-live-witness-path.txt");
+        if (nestLive != null) {
+            functions.supportWriteRecord(LatencyWitness.nestBacklogTarget(nestLive, functions.getWriteRecordFunction()));
+            functions.supportStreamRead(LatencyWitness.nestLiveSource(nestLive, functions.getStreamReadFunction()));
+            return;
+        }
         Path aggregateLive = witnessPath("mongo-aggregate-live-witness-path.txt");
         if (aggregateLive != null) {
             functions.supportWriteRecord(LatencyWitness.aggregateLiveTarget(aggregateLive, functions.getWriteRecordFunction()));
