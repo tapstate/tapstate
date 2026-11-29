@@ -444,12 +444,13 @@ class PipelineConnectorExecutionsTest {
         var f = new Fixture();
         var source = new PipelineConnectorExecutions.Node(SOURCE.id(), SOURCE.purpose(), CONNECTOR,
                 SOURCE.settings(), CHAIN, Map.of(), null);
+        var nodes = List.of(source);
         retainPreFixCapture(f, source);
         var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
         when(f.notes.originIfPresent(token)).thenReturn(Optional.empty());
 
         for (int pass = 0; pass < 2; pass++) {
-            assertThatThrownBy(() -> f.executions.prepare(START, List.of(source), CLAIM, ACTIVE))
+            assertThatThrownBy(() -> f.executions.prepare(START, nodes, CLAIM, ACTIVE))
                     .isInstanceOf(RingNotOpenYet.class);
         }
         verify(f.bindings, never()).prepare(any(), any());
@@ -458,7 +459,7 @@ class PipelineConnectorExecutionsTest {
         when(f.notes.originIfPresent(token)).thenReturn(Optional.of(ConnectorNoteOrigin.capturePipeline(
                 CONNECTOR, preImageRef(), source.settings(), source.nodeConfig())));
         prepareEmptySelection(f);
-        f.executions.prepare(START, List.of(source), CLAIM, ACTIVE);
+        f.executions.prepare(START, nodes, CLAIM, ACTIVE);
 
         verify(f.bindings).prepare(START, List.of(shared(source, CHAIN, NEW_HASH)));
     }

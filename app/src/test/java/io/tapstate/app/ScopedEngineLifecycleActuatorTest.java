@@ -842,6 +842,17 @@ class ScopedEngineLifecycleActuatorTest {
         verify(bindings, never()).abandon(any(), any(), any());
         verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
     }
+    @Test void aStartupErrorReleasesTheAttemptedResourcesBeforeRethrowingTheSameError() {
+        var failure = new AssertionError("partially prepared operator resources");
+        onPrepare = () -> { throw failure; };
+        var actor = actuator();
+
+        assertThatThrownBy(() -> actor.start("p")).isSameAs(failure);
+
+        assertThat(prepared).containsExactly(manifest(2));
+        assertThat(released).contains(manifest(2));
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
     @Test void openingCaptureOnTheNextPassEndsItsWaitBeforeTheEngineStarts() {
         var startingProgress = new AtomicReference<>(PipelineRunProgress.empty("same-start"));
         // Reduce the actual events without a binding reset, which can also clear the old activity.

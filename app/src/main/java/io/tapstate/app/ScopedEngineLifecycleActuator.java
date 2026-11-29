@@ -209,6 +209,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         }
     }
 
+    @SuppressWarnings("java:S1181") // Preserve startup cleanup and uncertain submission tracking before rethrowing the original error.
     private void startOwned(String pipeline) {
         requireId(pipeline); engine.refuseIfLost(id());
         progressStartRevision = progress.startRevision(pass.intent());
