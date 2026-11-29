@@ -226,6 +226,11 @@ def check(workflows, contexts, inputs):
         and "github.ref_type == 'branch'" in cloud_dev, 'Cloud dev image dispatch must exclude tag refs'
     assert '.github/scripts/next-version.sh "$BUMP" origin/main' in cloud_dev, \
         'Cloud dev version calculation must use the tagged main history'
+    cloud_staging = next(step for step in re.split(r'(?m)(?=^      - )', cloud_dev)
+                         if '- name: stage the locked connector and license bytes' in step)
+    assert 'TAPSTATE_OP_DOWNLOAD_RETRY: "1"' in cloud_staging \
+        and 'TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS: "1"' in cloud_staging, \
+        'Cloud dev connector staging must retry transient downloads and log transfer timing'
     assert '--dev-source-sha' not in cloud_dev, \
         'all branches must publish the canonical dev tag without a source suffix'
     assert 'bash deploy/cloud/ghcr-publish.sh publish-dev' in cloud_dev, \
@@ -394,6 +399,8 @@ for original, replacement in [
     ('- name: register the checked image in the dev Cloud version catalog',
      "- name: register the checked image in the dev Cloud version catalog\n        if: github.ref == 'refs/heads/main'"),
     ('.github/scripts/next-version.sh "$BUMP" origin/main', '.github/scripts/next-version.sh "$BUMP" HEAD'),
+    ('TAPSTATE_OP_DOWNLOAD_RETRY: "1"', 'TAPSTATE_OP_DOWNLOAD_RETRY: "0"'),
+    ('TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS: "1"', 'TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS: "0"'),
     ('bash deploy/cloud/ghcr-publish.sh publish-dev', 'bash deploy/cloud/ghcr-publish.sh publish'),
     ('--version "$VERSION" --expected-digest "$DIGEST"',
      '--version "$VERSION" --expected-digest "$DIGEST" --dev-source-sha "${{ steps.source.outputs.sha }}"'),
