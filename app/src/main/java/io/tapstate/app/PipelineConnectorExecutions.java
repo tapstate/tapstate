@@ -325,6 +325,11 @@ final class PipelineConnectorExecutions {
         connectors.retain(ref);
         var hash = ref.contentHash();
         if (old != null && old.connectorId().equals(node.connectorId()) && old.sha256().equals(hash)) return old;
+        return selectArtifactBinding(scope, revision, node, old, hash, fixed, guard);
+    }
+
+    private Binding selectArtifactBinding(PipelineIntentScope scope, long revision, Node node, Binding old,
+            String hash, RequiredNoteStore fixed, Runnable guard) {
         if (node.canonicalSharedChain() == null) {
             var owner = old == null ? node.privateOwner(scope)
                     : RequiredNoteOwner.forArtifact(scope.bindingVersion(), new PipelineNode(scope.pipelineId(), node.id()),
