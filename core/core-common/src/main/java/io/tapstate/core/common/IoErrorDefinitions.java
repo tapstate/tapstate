@@ -105,6 +105,12 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition SHARED_CAPTURE_SETTINGS_CONFLICT =
             DEFINITIONS.define(46, Severity.ERROR, Set.of("source", "capture", "pipelines"));
 
+    public static final ProductErrorDefinition CLEARED_PIPELINE_START_VERSION_CONFLICT =
+            DEFINITIONS.define(47, Severity.ERROR, Set.of(PIPELINE, "requested", "latest"));
+
+    public static final ProductErrorDefinition CLEARING_PIPELINE_INPUT_CONFLICT =
+            DEFINITIONS.define(48, Severity.ERROR, Set.of(PIPELINE, "id"));
+
     private IoErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

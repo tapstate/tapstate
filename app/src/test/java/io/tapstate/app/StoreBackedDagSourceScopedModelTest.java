@@ -1,12 +1,17 @@
 package io.tapstate.app;
 
 import com.hazelcast.function.SupplierEx;
+import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.ParallelismBudget;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.runtime.engine.SinkAckFactory;
+import io.tapstate.runtime.engine.nest.NestSettings;
+import io.tapstate.runtime.srs.SourcePlacement;
 import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.store.*;
 import org.junit.jupiter.api.Test;
@@ -20,6 +25,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class StoreBackedDagSourceScopedModelTest {
     private static final PipelineIntentScope SCOPE = new PipelineIntentScope("cluster-a", 1, "cache-a", "p", 7);
@@ -72,6 +79,29 @@ class StoreBackedDagSourceScopedModelTest {
                 .isInstanceOfSatisfying(TapstateException.class,
                         failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
         assertThat(calls).hasValue(0);
+    }
+
+    @Test void aSourceVersionConflictRequiresProofOfTheUnstartedClearSuccessor() {
+        var f = fixture(false);
+        var pass = f.pass(() -> {});
+        var port = mock(ThreeLayerStorePort.class);
+        when(port.artifacts()).thenReturn(f.store.artifacts());
+        when(port.startSchemas()).thenReturn(f.store.schemas());
+        when(port.forPass(pass)).thenReturn(port);
+        when(port.isUnstartedClearSuccessor()).thenReturn(true, false);
+        var changed = new PipelineCachePreparations.BoundSourceRevisionChanged(SCOPE.pipelineId(),
+                CanonicalHash.ofText("original-source"), CanonicalHash.ofText("edited-source"));
+        var source = StoreBackedDagSource.scopedRoot(port, NestSettings.defaults(), StoreReachability.assumingReachable(),
+                SourcePlacement.anyMember(), false, () -> List.of(ORIGINAL.owner().nodeId()), ParallelismBudget.DEFAULTS,
+                mock(RequiredNoteStore.class), mock(ConnectorProvisioner.class), f.store.artifacts(), ignored -> false,
+                (fence, epochs) -> SinkAckFactory.NONE, (scopePass, snapshot, models) -> { throw changed; });
+        assertThatThrownBy(() -> source.prepareStart(pass, "default"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CLEARED_PIPELINE_START_VERSION_CONFLICT);
+                    assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(
+                            Map.of("pipeline", SCOPE.pipelineId(), "requested", changed.requested(), "latest", changed.latest()));
+                });
+        assertThatThrownBy(() -> source.prepareStart(pass, "default")).isSameAs(changed);
     }
 
     @Test void theReadinessOverloadPreservesExistingScopedDagImplementations() {

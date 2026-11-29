@@ -205,24 +205,46 @@ public final class PipelineLifecycleService {
             throw new TapstateException(PipelineError.VERSION_CONFLICT, Map.of("id", pipelineId), null);
         }
 
-        Optional<DesiredState> prior = checked == null ? desired.read(pipelineId) : checked.prior();
-        Optional<CheckpointDoc> checkpoint = checked == null ? actualCheckpoint.apply(pipelineId) : checked.checkpoint();
-        DesiredState next = nextIntent(pipelineId, verb, purgeState, latestArtifact, prior, checkpoint);
+        var observed = readIntent(pipelineId, verb, purgeState, checked);
+        DesiredState next = nextIntent(pipelineId, verb, purgeState, latestArtifact, observed);
         return auditGate.dispatch(OPERATIONS.get(verb),
                 new AuditContext(principal, pipelineId, expectedContentHash, detail),
-                () -> saveIntent(next, expectedContentHash, checked, plan));
+                () -> saveIntent(next, expectedContentHash, checked, plan, observed));
+    }
+
+    private record ObservedIntent(Optional<DesiredState> prior, Optional<CheckpointDoc> checkpoint,
+            DesiredStore.StartIntent retained, DesiredStore.ClearingStopIntent clearing, boolean retryingClear) { }
+
+    private ObservedIntent readIntent(String pipelineId, LifecycleVerb verb, boolean purgeState, Startable checked) {
+        if (checked != null) {
+            return new ObservedIntent(checked.prior(), checked.checkpoint(), null, null, false);
+        }
+        if (verb == LifecycleVerb.STOP && purgeState) {
+            var clearing = desired.readForClearingStop(pipelineId);
+            var prior = clearing.original().desired();
+            boolean retryingClear = clearing.prepared()
+                    && prior.filter(value -> value.targetState() == PipelineState.STOPPED && value.purgeState()).isPresent();
+            var checkpoint = retryingClear ? Optional.<CheckpointDoc>empty() : actualCheckpoint.apply(pipelineId);
+            return new ObservedIntent(prior, checkpoint, null, clearing, retryingClear);
+        }
+        if (verb == LifecycleVerb.PAUSE || verb == LifecycleVerb.STOP) {
+            var retained = desired.readForRetainedTransition(pipelineId);
+            return new ObservedIntent(retained.desired(), actualCheckpoint.apply(pipelineId), retained, null, false);
+        }
+        return new ObservedIntent(desired.read(pipelineId), actualCheckpoint.apply(pipelineId), null, null, false);
     }
 
     private DesiredState nextIntent(String pipelineId, LifecycleVerb verb, boolean purgeState,
-            StoredResource latestArtifact, Optional<DesiredState> prior, Optional<CheckpointDoc> checkpoint) {
-        PipelineState current = currentState(prior, checkpoint);
+            StoredResource latestArtifact, ObservedIntent observed) {
+        var prior = observed.prior();
+        PipelineState current = currentState(prior, observed.checkpoint());
         // Clearing retained state is meaningful after a keeping stop. A repeated keeping stop remains
         // illegal, including while a clearing operation is pending, so it cannot withdraw that decision.
         boolean clearingStop = verb == LifecycleVerb.STOP && purgeState;
         boolean clearStopped = clearingStop && current == PipelineState.STOPPED;
         PipelineState target = clearStopped ? PipelineState.STOPPED : LifecycleMachine.transition(current, verb);
 
-        RunRevision run = resolveRunRevision(pipelineId, verb, latestArtifact, prior, clearingStop, clearStopped);
+        RunRevision run = resolveRunRevision(pipelineId, verb, latestArtifact, observed, clearStopped);
 
         // A start written while a stop is still the pipeline's intent is not two things happening in
         // turn. There is one slot for the intent and the converge side samples it rather than
@@ -242,20 +264,25 @@ public final class PipelineLifecycleService {
         boolean clears =
                 purgeState || (rebuildAfterStop && prior.map(DesiredState::purgeState).orElse(false));
         boolean startAfterCompletion = verb == LifecycleVerb.START && current == PipelineState.COMPLETED;
-        Long stampedAt = rebuildAfterStop || startAfterCompletion ? checkpoint.map(CheckpointDoc::epoch).orElse(null) : null;
+        Long stampedAt = rebuildAfterStop || startAfterCompletion
+                ? observed.checkpoint().map(CheckpointDoc::epoch).orElse(null) : null;
+        String assemblyRevision = rebuildAfterStop && clears
+                ? prior.map(DesiredState::assemblyRevision).orElse(null) : run.assemblyRevision();
 
-        return new DesiredState(pipelineId, target, run.revision(), clears, run.assemblyRevision(),
+        return new DesiredState(pipelineId, target, run.revision(), clears, assemblyRevision,
                 run.reassemble() || rebuildAfterStop || startAfterCompletion, stampedAt);
     }
 
     private RunRevision resolveRunRevision(String pipelineId, LifecycleVerb verb, StoredResource latestArtifact,
-            Optional<DesiredState> prior, boolean clearingStop, boolean clearStopped) {
+            ObservedIntent observed, boolean clearStopped) {
+        var prior = observed.prior();
         String latest = latestArtifact.contentHash();
         String priorRevision = prior.map(DesiredState::revision).orElse(latest);
-        // A clearing stop prepares replacement state from the published definition while retiring the
-        // existing run. When that definition has moved on, the stop must carry the version it prepares.
-        boolean adoptsLatest = verb == LifecycleVerb.START || clearStopped
-                || (clearingStop && !priorRevision.equals(latest));
+        // A new clearing stop uses the published definition to replace a prepared generation or to
+        // handle an edit since the run began. A retry keeps the already accepted definition.
+        var clearing = observed.clearing();
+        boolean adoptsLatest = verb == LifecycleVerb.START || (clearing != null && !observed.retryingClear()
+                && (clearStopped || clearing.prepared() || !priorRevision.equals(latest)));
 
         // What the latest artifact would be assembled from, alongside what it hashes to. Both are taken off
         // the same canonical structure, so a field that moves one moves the other and the two cannot drift
@@ -306,7 +333,8 @@ public final class PipelineLifecycleService {
 
     private record RunRevision(String revision, String assemblyRevision, boolean reassemble) { }
 
-    private DesiredState saveIntent(DesiredState next, String expectedContentHash, Startable checked, StartPlan plan) {
+    private DesiredState saveIntent(DesiredState next, String expectedContentHash, Startable checked, StartPlan plan,
+            ObservedIntent observed) {
         var preparation = checked == null || plan == null
                 ? Optional.<DesiredStore.StartPreparation>empty() : plan.preparation().get();
         if (checked != null && preparation.isPresent()
@@ -320,6 +348,12 @@ public final class PipelineLifecycleService {
                 && artifacts.getResource(next.pipelineId())
                 .map(StoredResource::contentHash).filter(expectedContentHash::equals).isEmpty()) {
             throw new TapstateException(PipelineError.VERSION_CONFLICT, Map.of("id", next.pipelineId()), null);
+        }
+        if (observed.clearing() != null && desired.commitClearingStop(next, observed.clearing())) {
+            return next;
+        }
+        if (observed.retained() != null && desired.commitRetainedTransition(next, observed.retained())) {
+            return next;
         }
         if (checked == null) {
             desired.save(next);

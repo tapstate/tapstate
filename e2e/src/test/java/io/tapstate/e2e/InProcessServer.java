@@ -302,8 +302,21 @@ final class InProcessServer implements ServerHandle {
     }
 
     /** Interleave the selected Pipeline's real work with a manually driven pass after scheduling stops. */
-    @SuppressWarnings("unchecked")
     AutoCloseable beforeCheckingJobPresence(String pipeline, Consumer<LifecycleActuator> before)
+            throws ReflectiveOperationException {
+        return beforeActuation(pipeline, "isCarryingAJob", before);
+    }
+
+    /** Interleave a definition write before the selected Pipeline's next start checks its revision. */
+    AutoCloseable beforeStartingJob(String pipeline, Runnable before) throws ReflectiveOperationException {
+        var armed = new java.util.concurrent.atomic.AtomicBoolean(true);
+        return beforeActuation(pipeline, "start", ignored -> {
+            if (armed.compareAndSet(true, false)) before.run();
+        });
+    }
+
+    @SuppressWarnings("unchecked")
+    private AutoCloseable beforeActuation(String pipeline, String operation, Consumer<LifecycleActuator> before)
             throws ReflectiveOperationException {
         Object driver = convergenceDriver();
         awaitPublishingIdle(driver);
@@ -320,7 +333,7 @@ final class InProcessServer implements ServerHandle {
             accessor.setAccessible(true);
             Object value = accessor.invoke(original);
             arguments[index] = "actuators".equals(component.getName())
-                    ? observedActuators((Function<Object, LifecycleActuator>) value, pipeline, before)
+                    ? observedActuators((Function<Object, LifecycleActuator>) value, pipeline, operation, before)
                     : value;
         }
         var constructor = original.getClass().getDeclaredConstructor(types);
@@ -330,13 +343,13 @@ final class InProcessServer implements ServerHandle {
     }
 
     private static Function<Object, LifecycleActuator> observedActuators(
-            Function<Object, LifecycleActuator> original, String pipeline,
+            Function<Object, LifecycleActuator> original, String pipeline, String operation,
             Consumer<LifecycleActuator> before) {
         return pass -> {
             LifecycleActuator actuator = original.apply(pass);
             return (LifecycleActuator) java.lang.reflect.Proxy.newProxyInstance(LifecycleActuator.class.getClassLoader(),
                     new Class<?>[]{LifecycleActuator.class}, (proxy, method, args) -> {
-                        if ("isCarryingAJob".equals(method.getName()) && pipeline.equals(args[0])) before.accept(actuator);
+                        if (operation.equals(method.getName()) && pipeline.equals(args[0])) before.accept(actuator);
                         try {
                             return method.invoke(actuator, args);
                         } catch (java.lang.reflect.InvocationTargetException e) {

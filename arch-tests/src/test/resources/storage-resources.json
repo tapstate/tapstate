@@ -2754,14 +2754,14 @@
     {
       "id": "mongo.config.operator_generations",
       "resourceVersion": 6,
-      "proposalVersion": 8,
+      "proposalVersion": 9,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "operator_generations"
       ],
-      "responsibility": "Stable Pipeline state generations, preparation and bounded previous/target recovery scopes. A separate validationPreparation field records only independent validation first-birth/closure authority for this Pipeline; it does not issue production preparation, store production models, or provide a validation oracle. A single optional validationCountOwner v1 annex binds manual COUNT write authority to the current validation preparation and owner tenure. An optional connectorBindings version 1 field holds the effective binding and at most one unfinished handoff for this Pipeline state generation. Each binding identifies the original start intent revision and node purpose, the exact connector ID, release version, SHA-256, note scope, and shared capture and chain IDs where applicable. The handoff tracks candidate preparation, publication and cleanup. An optional version-1 first clearing Stop result records the original scope and Stop intent revision, exact current intent revision, and CLEARED or UNPROVEN. A current enabled CONFIG transaction fences the original mapping and intent. Its success consumes the clearing intent in the same generation after a read-only CACHE absence proof and CONFIG revalidation; an unproven result retains the original Stop and authority. A later intent or scope cannot reuse this result.",
+      "responsibility": "Stable Pipeline state generations, preparation and bounded previous/target recovery scopes. A separate validationPreparation field records only independent validation first-birth/closure authority for this Pipeline; it does not issue production preparation, store production models, or provide a validation oracle. A single optional validationCountOwner v1 annex binds manual COUNT write authority to the current validation preparation and owner tenure. An optional connectorBindings version 1 field holds the effective binding and at most one unfinished handoff for this Pipeline state generation. Each binding identifies the original start intent revision and node purpose, the exact connector ID, release version, SHA-256, note scope, and shared capture and chain IDs where applicable. The handoff tracks candidate preparation, publication and cleanup. An optional version-1 first clearing Stop result records the original scope and Stop intent revision, exact current intent revision, and CLEARED or UNPROVEN. A current enabled CONFIG transaction fences the original mapping and intent. Its success consumes the clearing intent in the same generation after a read-only CACHE absence proof and CONFIG revalidation; an unproven result retains the original Stop and authority. A later intent or scope cannot reuse this result. Ordinary clearing retains its authoring protection across the active and rebuilding phases. The registered operation still verifies the original scope, claim, checkpoint and input closure. An exact CACHE receipt is verified separately before the CONFIG completion transaction publishes one successor and consumes its clearing intent. Completion is durable even if a carried Start is refused when its expected definition moves afterward. The recorded target scope and result intent revision identify that carried Start without rereading a superseded definition as cleanup authority. No record or field is added.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoPipelineStateMappings",
         "io.tapstate.adapters.mongostore.MongoStorageRecoveryCommands",
@@ -3231,14 +3231,14 @@
     {
       "id": "mongo.config.pipeline_intents",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pipeline_intents"
       ],
-      "responsibility": "Latest desired Pipeline intent and its current deferred first-start rejection. An optional pair of document identifier and field name for DOCUMENT_UNREADABLE is written with the rejection under the same CONFIG transaction and intent fence. Retry replaces the previous rejection. Existing records without the pair retain generic diagnostics. Upgrade requires all readers to support the optional pair before it is written. Older binaries reject intent records containing startFailureParams, so program-only rollback against retained CONFIG data containing such records is unsupported. To roll back, restore the pre-upgrade CONFIG backup together with the older binary.",
+      "responsibility": "Latest desired Pipeline intent and its current deferred first-start rejection. An optional pair of document identifier and field name for DOCUMENT_UNREADABLE is written with the rejection under the same CONFIG transaction and intent fence. Retry replaces the previous rejection. Existing records without the pair retain generic diagnostics. Upgrade requires all readers to support the optional pair before it is written. Older binaries reject intent records containing startFailureParams, so program-only rollback against retained CONFIG data containing such records is unsupported. To roll back, restore the pre-upgrade CONFIG backup together with the older binary. For a prepared active generation, an accepted clearing Stop protects its exact applied Pipeline revision and transitive authoring dependencies. The intent, scope and CONFIG authoring version authorize protection in the same transaction as artifact mutations. An old unregistered clearing intent whose root definition drifted cannot resume by applying its recorded root revision when the original dependency versions cannot be proven. The refusal leaves the original intent and generation intact and does not reserve writes to dependencies on the basis of the drifted definition. A same-revision Start may carry the clearing request until registration. Repeated clearing requests retain the current operation. The completion transaction consumes the clearing flag and lifts the authoring protection. The rule uses the existing intent fields without adding a record, field, or index.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoPipelineIntentStore"
       ],

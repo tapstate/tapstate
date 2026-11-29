@@ -9,6 +9,7 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.*;
 import org.bson.Document;
@@ -186,6 +187,33 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
     @Override public java.util.Optional<PipelinePreparation> completed(PipelineRebuildRequest original) {
         Objects.requireNonNull(original, "original");
         return transaction(session -> completedInTransaction(session, original));
+    }
+
+    @Override public boolean isUnstartedClearSuccessor(PipelineIntentSnapshot start) {
+        Objects.requireNonNull(start, "start");
+        var desired = start.desired();
+        if (desired == null || desired.targetState() != PipelineState.RUNNING || desired.purgeState()
+                || desired.reassemble() || desired.rebuiltAtStateEpoch() != null) return false;
+        var scope = start.scope();
+        return transaction(session -> {
+            if (intents.loadInTransaction(session, scope.pipelineId()).filter(start::equals).isEmpty()) return false;
+            var mapping = SystemCollections.OPERATOR_GENERATIONS.on(database)
+                    .find(session, new Document("_id", scope.pipelineId())).first();
+            if (mapping == null || !mapping.containsKey("stateRebuild")) return false;
+            var state = MongoPipelineStateMappings.decode(scope.pipelineId(), mapping);
+            if (state.phase() != PipelineStateMapping.Phase.ACTIVE || state.stateGeneration() != scope.stateGeneration()) return false;
+            var prepared = MongoPipelinePreparationFacts.decode(scope.pipelineId(), mapping, clusterId);
+            requireCompletedPrior(mapping, prepared);
+            var annex = mapping.get("stateRebuild", Document.class);
+            if (!scope.equals(prepared.scope()) || annexVersion(annex, true) != 2
+                    || annex.get("result", Document.class).getLong("intentRevision") != start.intentRevision()) return false;
+            return MongoPipelineStateMappings.connectorBindings(mapping)
+                    .filter(value -> value.scope().equals(scope) && value.effectiveIntentRevision() == 0)
+                    .map(ConnectorRunBindings::handoff)
+                    .filter(handoff -> handoff.phase() == ConnectorRunBindings.Phase.REQUESTED
+                            && handoff.intentRevision() == start.intentRevision())
+                    .isPresent();
+        });
     }
 
     void requireCompletedStopPurge(PipelineIntentSnapshot purge, String operation, WorkloadClaimFence node) {
