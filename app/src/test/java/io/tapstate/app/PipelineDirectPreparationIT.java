@@ -1079,8 +1079,11 @@ class PipelineDirectPreparationIT {
     }
     private static List<SinkPreparationStore.Input> buildBoundedDag(Fixture f,
             io.tapstate.adapters.pdk.ConnectorProvisioner provisioner,PipelineCaptureBindings bindings) {
-        var mixed=mock(StorePort.class);when(mixed.artifacts()).thenReturn(f.configuration.artifacts());
-        when(mixed.schemas()).thenReturn(f.cache.schemas(f.business(),ACTIVE));
+        var mixed = mock(ThreeLayerStorePort.class);
+        when(mixed.artifacts()).thenReturn(f.configuration.artifacts());
+        var schemas = f.cache.schemas(f.business(), ACTIVE);
+        when(mixed.schemas()).thenReturn(schemas);
+        when(mixed.startSchemas()).thenReturn(schemas);
         var views=mock(PipelineStoreViews.class,org.mockito.AdditionalAnswers.delegatesTo(f.cache));
         var inputs=new AtomicReference<List<SinkPreparationStore.Input>>();
         doAnswer(call -> {
