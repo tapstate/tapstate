@@ -32,6 +32,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.*;
 
@@ -1950,11 +1951,15 @@ class MongoCachePipelineRebuildsIT {
 
     private static void withFixture(Scenario scenario) { withFixture(false, scenario); }
     private static void withFixture(boolean shared, Scenario scenario) {
+        withFixture(CONFIG::getReplicaSetUrl, CACHE::getReplicaSetUrl, shared, scenario);
+    }
+
+    static void withFixture(Function<String, String> configUri, Function<String, String> cacheUri, boolean shared, Scenario scenario) {
         String suffix=UUID.randomUUID().toString().replace("-","");String configName="rebuild_cfg_"+suffix,cacheName="rebuild_cache_"+suffix;
-        try(var configClient=MongoClients.create(CONFIG.getReplicaSetUrl());var cacheClient=MongoClients.create(CACHE.getReplicaSetUrl())) {
+        try(var configClient=MongoClients.create(configUri.apply(configName));var cacheClient=MongoClients.create(cacheUri.apply(cacheName))) {
             var cfg=configClient.getDatabase(configName);var cache=cacheClient.getDatabase(cacheName);
-            var settings=new MongoConnectionSettings(CONFIG.getReplicaSetUrl(configName),null,Duration.ofSeconds(5));
-            var connection=new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,CACHE.getReplicaSetUrl(cacheName),cacheName,null);
+            var settings=new MongoConnectionSettings(configUri.apply(configName),null,Duration.ofSeconds(5));
+            var connection=new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,cacheUri.apply(cacheName),cacheName,null);
             try(var configuration=MongoConfigurationBootstrap.prepare(settings,"cluster-a","installation-a","setup-a",1);
                 var domain=MongoCacheDomain.connect(connection,Duration.ofSeconds(5),"rebuild-test")) {
                 var master=new SourceResource(StorageBinding.defaultSourceId(StorageBinding.Mode.OP),null,"mongodb",Map.of("uri","mongodb://master.invalid/master"),null,null,null,null);
@@ -1975,7 +1980,7 @@ class MongoCachePipelineRebuildsIT {
             } finally {cfg.drop();cache.drop();}
         } catch(RuntimeException|Error failure){throw failure;}catch(Exception failure){throw new AssertionError(failure);}
     }
-    private record Fixture(MongoConfigurationDomain configuration,MongoDatabase config,MongoClient cacheClient,MongoDatabase cache,MongoCacheDomain domain,
+    record Fixture(MongoConfigurationDomain configuration,MongoDatabase config,MongoClient cacheClient,MongoDatabase cache,MongoCacheDomain domain,
             StorageBinding.Connection connection,CacheBusinessScope business,PipelineIntentScope scope,WorkloadClaimFence node) {
         void initialSharedSource() { initialSharedSource("flow"); }
         void initialSharedSource(String id) {
@@ -2029,5 +2034,5 @@ class MongoCachePipelineRebuildsIT {
         Map<String,List<Document>> snapshot(){var result=new java.util.TreeMap<String,List<Document>>();for(var table:SystemCollections.values())if(table.database()==SystemCollections.Database.CACHE&&table!=SystemCollections.CACHE_CONNECTOR_ARTIFACTS)
             result.put(table.name(),table.on(cache).find().sort(new Document("_id",1)).into(new ArrayList<>()));return result;}
     }
-    @FunctionalInterface private interface Scenario{void run(Fixture fixture)throws Exception;}
+    @FunctionalInterface interface Scenario{void run(Fixture fixture)throws Exception;}
 }

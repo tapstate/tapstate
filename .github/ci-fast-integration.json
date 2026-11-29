@@ -31,6 +31,7 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "aRacingBeginRollsBackItsProvisionalRevisionAndReturnsTheWinner"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "saturationAtBeginReservesTwoConfigurationVersionAdvances"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "completedDeletionReusesTheSameIdWithoutResettingClaimOrCheckpointHistory"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "reopenedCleanupUsesOnlyTheFrozenDeletedScopeAfterItsReplacementIsRunning"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "concurrentIndependentCacheClientsPublishOneSuccessorAndReplayItsOriginalReceipt"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheRateHistoryStoreIT", "method": "runtimeSamplingBudgetAlsoBoundsAMetadataStall"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoDirectChannelStoreIT", "method": "laterCompletedBatchesCannotSkipTheBlockedPrefixAndThenSettleTogether"},
