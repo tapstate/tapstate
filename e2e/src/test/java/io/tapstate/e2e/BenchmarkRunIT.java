@@ -486,7 +486,7 @@ class BenchmarkRunIT {
                         try {
                             if (operators != null) {
                                 operatorRun(entry, prepared, control, sourceDb, targetDb, operators, evidence, hot,
-                                        backlogProbe, latencyProbe, snapshotProbe);
+                                        backlogProbe, latencyProbe, snapshotProbe, storage);
                             } else {
                                 if (snapshot) {
                                     mongoSnapshot(entry, control, source, evidence, snapshotProbe);
@@ -923,7 +923,7 @@ class BenchmarkRunIT {
     private static void operatorRun(BsonDocument entry, MongoWorkloadGenerator.Prepared prepared, ControlPlane control,
             MongoDatabase source, MongoDatabase target, BenchmarkOperators operators, Evidence evidence,
             MongoWorkloadGenerator.HotKeys hot, BenchmarkBacklogProbe backlogProbe, BenchmarkLatencyProbe latencyProbe,
-            BenchmarkSnapshotProbe snapshotProbe) {
+            BenchmarkSnapshotProbe snapshotProbe, PreparedNativeStore storage) {
         boolean lifecycle = operators.scenario.equals("join-lifecycle-release");
         String mode = lifecycle ? "live-latency" : text(entry.getDocument("case"), "mode");
         evidence.stage = "initial-state";
@@ -986,6 +986,12 @@ class BenchmarkRunIT {
         if (mode.equals("backlog-throughput")) {
             operatorBacklog(entry, prepared, control, source, target, operators, evidence, anchor, mix, backlogProbe);
         } else {
+            if (text(entry.getDocument("case"), "id").equals("join.live.hot-update.wide")) {
+                // The original session can expire during drain after the long initial load.
+                long loginStarted = System.nanoTime();
+                storage.loginAndAwaitBusiness(control);
+                evidence.phase("live_fixture_login", loginStarted);
+            }
             operatorLive(entry, prepared, control, source, target, operators, evidence, mix, hot, latencyProbe, anchor);
         }
     }
