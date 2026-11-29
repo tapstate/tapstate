@@ -254,8 +254,15 @@ final class StoreBackedDagSource implements DagSource {
         pass.requirePipeline(pipelineId);
         ReadOnlyArtifactSnapshot snapshot = ReadOnlyArtifactSnapshot.captureForStart(artifacts(), pipelineId);
         PipelineResource original = StoredArtifacts.requirePipeline(snapshot, pipelineId);
-        if (!io.tapstate.core.model.canonical.CanonicalHash.of(original).equals(pass.intent().desired().revision()))
-            throw new TapstateException(io.tapstate.spi.store.IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+        String latest = io.tapstate.core.model.canonical.CanonicalHash.of(original);
+        String requested = pass.intent().desired().revision();
+        if (!latest.equals(requested)) {
+            if (storePort instanceof ThreeLayerStorePort nativeStore && nativeStore.forPass(pass).isUnstartedClearSuccessor()) {
+                throw new TapstateException(IoError.CLEARED_PIPELINE_START_VERSION_CONFLICT,
+                        Map.of("pipeline", pipelineId, "requested", requested, "latest", latest), null);
+            }
+            throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+        }
         StartPreparation prepared = prepareCapturedStart(snapshot, pipelineId, defaultDatabase, pass.derivedSchemas(), pass, connectorInputs);
         pass.requirePipeline(pipelineId);
         return prepared;

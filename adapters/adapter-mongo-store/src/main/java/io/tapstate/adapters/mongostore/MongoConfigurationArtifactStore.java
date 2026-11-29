@@ -10,6 +10,8 @@ import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.ReplaceOptions;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.ReferenceGraph;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceResource;
@@ -22,11 +24,15 @@ import io.tapstate.spi.store.ArtifactMutation;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ArtifactWrite;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelinePreparation;
+import io.tapstate.spi.store.PipelineStateMapping;
 import io.tapstate.spi.store.StoredArtifactRecord;
 import org.bson.Document;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -131,6 +137,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 MongoSourceIdentity.requireWritable(MongoSourceIdentitySchema.read(session, database,
                         ciphers.current().activeKeyId()), stored, id);
             }
+            requireClearingInputsUnchanged(session, List.of(), Set.of(id));
             requireRebuildDependenciesUnchanged(session, Set.of(id));
             if ("pipeline".equals(stored.getString("kind"))) stateMappings.refuseRemoval(session, id);
             else stateMappings.requireNoRetainedIdentity(session, id);
@@ -170,6 +177,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 }
             }
         }
+        requireClearingInputsUnchanged(session, requested, Set.of());
         requireRebuildDependenciesUnchanged(session, requested.stream().map(write -> write.resource().id()).collect(java.util.stream.Collectors.toSet()));
         Map<String, Set<PipelineConnectorNodes.Identity>> before = privateNodes(session);
         for (ArtifactWrite write : requested) write(session, write);
@@ -198,12 +206,13 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             if (row == null || !expected.getValue().equals(row.getString("contentHash")))
                 throw new Refused(expected.getKey(), ArtifactMutation.VERSION_CONFLICT);
         }
+        ArtifactWrite write = expectedHash == null ? ArtifactWrite.createOnly(pipeline)
+                : ArtifactWrite.replaceOnly(pipeline, expectedHash);
+        requireClearingInputsUnchanged(session, List.of(write), Set.of());
         requireRebuildDependenciesUnchanged(session, Set.of(pipeline.id()));
         Set<PipelineConnectorNodes.Identity> before = existing instanceof PipelineResource old
                 ? privateNodes(old, captured) : Set.of();
         var after = privateNodes(pipeline, captured);
-        ArtifactWrite write = expectedHash == null ? ArtifactWrite.createOnly(pipeline)
-                : ArtifactWrite.replaceOnly(pipeline, expectedHash);
         Document operator = write(session, write, observed);
         return reservePublishedScopes(session, pipeline.id(), before, after, operator);
     }
@@ -403,6 +412,81 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             }
         }
         return Map.copyOf(result);
+    }
+
+    /** The caller has already advanced the CONFIG version in this transaction. */
+    private void requireClearingInputsUnchanged(ClientSession session, List<ArtifactWrite> writes, Set<String> removals) {
+        if (writes.isEmpty() && removals.isEmpty()) return;
+        var cache = bindings.cachePreparationForTransaction(session).orElse(null);
+        if (cache == null) return;
+        String cluster = cache.businessScope().clusterId();
+        var intentStore = new MongoPipelineIntentStore(client, database, cluster, bindings);
+        var pending = intentStore.loadClearingForAuthoring(session, cache);
+        if (pending.isEmpty()) return;
+
+        Map<String, List<Resource>> replacements = new LinkedHashMap<>();
+        for (var write : writes) {
+            Resource resource = write.resource();
+            replacements.computeIfAbsent(resource.id(), ignored -> new ArrayList<>()).add(resource);
+        }
+        Map<String, Optional<Document>> known = new HashMap<>();
+        for (var intent : pending) {
+            var desired = intent.desired();
+            if (desired.targetState() != PipelineState.STOPPED
+                    && !(desired.targetState() == PipelineState.RUNNING && desired.reassemble())) continue;
+            String pipelineId = intent.scope().pipelineId();
+            var row = mappings.find(session, new Document("_id", pipelineId)).first();
+            var mapping = MongoPipelineStateMappings.decode(pipelineId, row);
+            var preparation = MongoPipelinePreparationFacts.decode(pipelineId, row, cluster);
+            boolean sameGeneration = mapping.stateGeneration() == intent.scope().stateGeneration();
+            if (sameGeneration && preparation.phase() != PipelinePreparation.Phase.COMPLETE) continue;
+            boolean canRestore = mapping.phase() == PipelineStateMapping.Phase.ACTIVE && sameGeneration
+                    && intent.scope().equals(preparation.scope());
+
+            Document stored = known.computeIfAbsent(pipelineId, id -> Optional.ofNullable(find(session, id)))
+                    .orElseThrow(() -> unreadable(pipelineId, "references"));
+            if (!(decode(stored) instanceof PipelineResource root)) throw unreadable(pipelineId, "references");
+            String pinnedHash = desired.revision();
+            String currentHash = stored.getString("contentHash");
+            var proposed = replacements.getOrDefault(pipelineId, List.of());
+            boolean restoring = proposed.stream().anyMatch(candidate -> !CanonicalHash.of(candidate).equals(currentHash));
+            if (removals.contains(pipelineId) || restoring && (!canRestore
+                    || pinnedHash.equals(currentHash) || proposed.stream().anyMatch(candidate ->
+                            !(candidate instanceof PipelineResource) || !pinnedHash.equals(CanonicalHash.of(candidate))))) {
+                throw clearingInputConflict(pipelineId, pipelineId);
+            }
+            requireClearingClosureUnchanged(session, restoring ? proposed.getFirst() : root, restoring,
+                    replacements, removals, known);
+        }
+    }
+
+    private void requireClearingClosureUnchanged(ClientSession session, Resource root, boolean restoring,
+            Map<String, List<Resource>> replacements, Set<String> removals, Map<String, Optional<Document>> known) {
+        var queue = new ArrayDeque<Resource>();
+        var visited = new HashSet<String>();
+        queue.add(root);
+        while (!queue.isEmpty()) {
+            Resource parent = queue.remove();
+            if (!visited.add(parent.id())) continue;
+            for (var edge : ReferenceGraph.declaredReferences(parent)) {
+                String id = edge.id();
+                var stored = known.computeIfAbsent(id, key -> Optional.ofNullable(find(session, key)));
+                String hash = stored.map(row -> row.getString("contentHash")).orElse(null);
+                if (removals.contains(id) || replacements.getOrDefault(id, List.of()).stream()
+                        .anyMatch(candidate -> !CanonicalHash.of(candidate).equals(hash))) {
+                    throw clearingInputConflict(root.id(), id);
+                }
+                if (stored.isPresent() && edge.kind().equals(stored.orElseThrow().getString("kind"))) {
+                    queue.add(decode(stored.orElseThrow()));
+                } else if (restoring) {
+                    throw clearingInputConflict(root.id(), id);
+                }
+            }
+        }
+    }
+
+    private static TapstateException clearingInputConflict(String pipelineId, String artifactId) {
+        return new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT, Map.of("pipeline", pipelineId, "id", artifactId), null);
     }
 
     /** A pending rebuild keeps its exact authoring dependencies; unrelated configuration remains writable. */

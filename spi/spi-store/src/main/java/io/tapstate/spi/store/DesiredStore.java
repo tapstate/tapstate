@@ -27,6 +27,7 @@ public interface DesiredStore {
     Optional<DesiredState> read(String pipelineId);
 
     record StartIntent(Optional<DesiredState> desired, Optional<PipelineIntentScope> scope, long revision) {}
+    record ClearingStopIntent(StartIntent original, boolean prepared) {}
     record StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs) {}
 
     record StartEntry(io.tapstate.core.model.PipelineResource pipeline, StartIntent intent, Optional<CheckpointDoc> checkpoint) {}
@@ -43,6 +44,24 @@ public interface DesiredStore {
 
     default StartIntent readForStart(String pipelineId) {
         return new StartIntent(read(pipelineId), Optional.empty(), 0);
+    }
+
+    /** Reads the current intent and the coordinates a retained transition must still match. */
+    default StartIntent readForRetainedTransition(String pipelineId) {
+        return readForStart(pipelineId);
+    }
+
+    /** Writes a retained transition against the intent on which the caller decided it. */
+    default void saveRetainedTransition(DesiredState desired, StartIntent original) {
+        save(desired);
+    }
+
+    default ClearingStopIntent readForClearingStop(String pipelineId) {
+        return new ClearingStopIntent(readForStart(pipelineId), false);
+    }
+
+    default void saveClearingStop(DesiredState desired, ClearingStopIntent original) {
+        save(desired);
     }
 
     default void saveStart(DesiredState desired, StartIntent original) {

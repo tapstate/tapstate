@@ -1715,6 +1715,46 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void clearingPinsAuthoringDependenciesThroughRegistrationAndCompletion() {
+        withFixture(f -> {
+            f.advance("flow");
+            var request = modelFullRequest(f);
+            var artifacts = f.configuration.artifacts();
+            var target = (SourceResource) artifacts.get("target").orElseThrow();
+            var replacement = new SourceResource("target", null, "mongodb", Map.of("uri", "mongodb://changed.invalid/db"),
+                    null, null, null, null);
+            var view = artifacts.get("reusable_view").orElseThrow();
+            var nextView = new io.tapstate.core.model.ViewResource("reusable_view", null, "order_id", null, null);
+            var unrelated = new io.tapstate.core.model.ViewResource("independent_view", null, "id", null, null);
+
+            assertThat(artifacts.replace(view.id(), CanonicalHash.of(view), view)).isEqualTo(ArtifactMutation.REPLACED);
+            long before = f.version();
+            assertThatThrownBy(() -> artifacts.writeAll(List.of(ArtifactWrite.createOnly(unrelated),
+                    ArtifactWrite.replaceOnly(replacement, CanonicalHash.of(target)))))
+                    .isInstanceOfSatisfying(TapstateException.class, e -> {
+                        assertThat(e.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                        assertThat(e.args()).containsEntry("pipeline", "flow").containsEntry("id", "target");
+                    });
+            assertThat(f.version()).isEqualTo(before);
+            assertThat(artifacts.get("target")).contains(target);
+            assertThat(artifacts.get(unrelated.id())).isEmpty();
+            assertThat(artifacts.create(unrelated)).isEqualTo(ArtifactMutation.CREATED);
+
+            var pending = f.configuration.rebuilds().begin(request);
+            long registered = f.version();
+            assertThat(f.configuration.intents().compareAndSetClearingStop(request.originalScope(),
+                    request.intent().intentRevision(), request.intent().desired()))
+                    .isEqualTo(PipelineIntentStore.ClearingStopWrite.SAVED);
+            assertThat(f.version()).isEqualTo(registered);
+            assertCode(() -> artifacts.replace(view.id(), CanonicalHash.of(view), nextView),
+                    IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertThat(artifacts.get(view.id())).contains(view);
+            var receipt = f.rebuilds().prepare(pending, f.node, TTL, AT);
+            assertThat(f.configuration.rebuilds().complete(receipt).scope()).isEqualTo(request.targetScope());
+            assertThat(artifacts.replace(view.id(), CanonicalHash.of(view), nextView)).isEqualTo(ArtifactMutation.REPLACED);
+        });
+    }
+
     @Test void rebuildClaimsTheRevisionBeforeAlertWritesCanInvalidateInputValidation() {
         withFixture(f -> {
             var request = f.request(0);

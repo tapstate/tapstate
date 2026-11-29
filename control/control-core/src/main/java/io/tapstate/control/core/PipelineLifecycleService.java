@@ -202,8 +202,16 @@ public final class PipelineLifecycleService {
             throw new TapstateException(PipelineError.VERSION_CONFLICT, Map.of("id", pipelineId), null);
         }
 
-        Optional<DesiredState> prior = checked == null ? desired.read(pipelineId) : checked.prior();
-        Optional<CheckpointDoc> checkpoint = checked == null ? actualCheckpoint.apply(pipelineId) : checked.checkpoint();
+        boolean retainsRun = verb == LifecycleVerb.PAUSE || verb == LifecycleVerb.STOP && !purgeState;
+        var retainedIntent = retainsRun ? desired.readForRetainedTransition(pipelineId) : null;
+        var clearingIntent = verb == LifecycleVerb.STOP && purgeState ? desired.readForClearingStop(pipelineId) : null;
+        Optional<DesiredState> prior = clearingIntent != null ? clearingIntent.original().desired()
+                : retainedIntent != null ? retainedIntent.desired()
+                : checked == null ? desired.read(pipelineId) : checked.prior();
+        boolean retryingClear = clearingIntent != null && clearingIntent.prepared()
+                && prior.filter(value -> value.targetState() == PipelineState.STOPPED && value.purgeState()).isPresent();
+        Optional<CheckpointDoc> checkpoint = retryingClear ? Optional.empty()
+                : checked == null ? actualCheckpoint.apply(pipelineId) : checked.checkpoint();
         PipelineState current = currentState(prior, checkpoint);
         // Clearing retained state is meaningful after a keeping stop. A repeated keeping stop remains
         // illegal, including while a clearing operation is pending, so it cannot withdraw that decision.
@@ -213,13 +221,14 @@ public final class PipelineLifecycleService {
         // What the latest artifact would be assembled from, alongside what it hashes to. Both are taken off
         // the same canonical structure, so a field that moves one moves the other and the two cannot drift
         // into disagreeing about what changed.
-        boolean adoptsLatest = verb == LifecycleVerb.START || clearStopped;
+        boolean adoptsLatest = verb == LifecycleVerb.START
+                || !retryingClear && (clearStopped || clearingIntent != null && clearingIntent.prepared());
         String latestAssembly = adoptsLatest
                 ? io.tapstate.core.model.canonical.AssemblyIdentity.of(latestArtifact.resource())
                 : artifacts.assemblyIdentityOf(pipelineId).orElse(null);
 
-        // A clearing stop on an already stopped Pipeline prepares the latest published inputs.
-        // Other non-start verbs keep the revision of the run they are acting on.
+        // A new clearing stop prepares the latest published inputs when it replaces a prepared generation.
+        // A retry uses the previously accepted inputs, and a retained transition keeps its run revision.
         String runRevision = adoptsLatest ? latest : prior.map(DesiredState::revision).orElse(latest);
 
         // A resume over an edit made while the pipeline was paused. The refusal is right whenever carrying
@@ -273,7 +282,8 @@ public final class PipelineLifecycleService {
         // artifact's assembly here would state that the run matches a definition nobody checked it
         // against. The next resume would then find the two equal and rebuild over a change that is not
         // safe to rebuild over. Unknown stays unknown, which costs a refusal that a start clears.
-        String runAssembly = adoptsLatest || reassemble
+        boolean carriesClear = rebuildAfterStop && clears;
+        String runAssembly = (adoptsLatest || reassemble) && !carriesClear
                 ? latestAssembly
                 : prior.map(DesiredState::assemblyRevision).orElse(null);
 
@@ -293,7 +303,9 @@ public final class PipelineLifecycleService {
                             .map(StoredResource::contentHash).filter(expectedContentHash::equals).isPresent()) {
                         throw new TapstateException(PipelineError.VERSION_CONFLICT, Map.of("id", pipelineId), null);
                     }
-                    if (checked == null) desired.save(next);
+                    if (clearingIntent != null) desired.saveClearingStop(next, clearingIntent);
+                    else if (retainedIntent != null) desired.saveRetainedTransition(next, retainedIntent);
+                    else if (checked == null) desired.save(next);
                     else desired.saveStart(next, checked.intent(), preparation);
                     return next;
                 });

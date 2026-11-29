@@ -182,5 +182,13 @@
   "TS0480045": {
     "message": "The clearing Stop for pipeline '{pipeline}' could not be confirmed.",
     "solution": "Keep the original pipeline state. Save its status and available logs, and ask your deployment administrator to inspect the original preparation and cache evidence."
+  },
+  "TS0480046": {
+    "message": "Pipeline '{pipeline}' is clearing state and currently uses resource '{id}'.",
+    "solution": "Wait for the clearing Stop to complete, then retry the write."
+  },
+  "TS0480047": {
+    "message": "Pipeline '{pipeline}' finished clearing state. Its accepted Start expected revision '{requested}'. The current applied revision is '{latest}'.",
+    "solution": "Run 'tapstate stop {pipeline} --keep-state', then recheck the applied definition and start checks before starting again."
   }
 }
