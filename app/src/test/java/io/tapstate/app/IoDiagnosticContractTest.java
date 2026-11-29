@@ -18,16 +18,20 @@ class IoDiagnosticContractTest {
         var clearUnproven = IoError.PIPELINE_CLEAR_UNPROVEN;
         assertThat(clearUnproven.code()).isEqualTo("TS0480045");
         assertThat(clearUnproven.placeholders()).containsExactly("pipeline");
-        var clearingInputConflict = IoError.CLEARING_PIPELINE_INPUT_CONFLICT;
-        assertThat(clearingInputConflict.code()).isEqualTo("TS0480046");
-        assertThat(clearingInputConflict.placeholders()).containsExactlyInAnyOrder("pipeline", "id");
+        var captureConflict = IoError.SHARED_CAPTURE_SETTINGS_CONFLICT;
+        assertThat(captureConflict.code()).isEqualTo("TS0480046");
+        assertThat(captureConflict.placeholders()).containsExactlyInAnyOrder("source", "capture", "pipelines");
         var clearedStartVersionConflict = IoError.CLEARED_PIPELINE_START_VERSION_CONFLICT;
         assertThat(clearedStartVersionConflict.code()).isEqualTo("TS0480047");
         assertThat(clearedStartVersionConflict.placeholders()).containsExactlyInAnyOrder("pipeline", "requested", "latest");
+        var clearingInputConflict = IoError.CLEARING_PIPELINE_INPUT_CONFLICT;
+        assertThat(clearingInputConflict.code()).isEqualTo("TS0480048");
+        assertThat(clearingInputConflict.placeholders()).containsExactlyInAnyOrder("pipeline", "id");
         var codesWithoutHistoricalAliases = Set.of(commitOutcomeUnknown, keyMoveUncertain,
-                IoError.KEY_MOVE_NOT_INSTALLED, clearUnproven, clearingInputConflict, clearedStartVersionConflict);
+                IoError.KEY_MOVE_NOT_INSTALLED, clearUnproven, captureConflict, clearedStartVersionConflict,
+                clearingInputConflict);
         var codes = List.of(IoError.values());
-        assertThat(codes).hasSize(47);
+        assertThat(codes).hasSize(48);
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {
             var params = new HashMap<String, Object>();
