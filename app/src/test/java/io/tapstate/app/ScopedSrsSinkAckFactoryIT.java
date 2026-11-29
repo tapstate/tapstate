@@ -64,13 +64,14 @@ class ScopedSrsSinkAckFactoryIT {
                 var captureGrant=((CaptureCreationResult.Issued)configuration.capturePreparations().issueFirstCreate(
                         new CapturePreparationRequest(physical,original,WorkloadClaimFence.from(node),"source",inputs))).creation();
                 var firstCapture=cache.capturePreparations(business,() -> {}).createFirst(captureGrant);
+                String chainId = firstCapture.preparation().chainId();
                 var capture=WorkloadClaimFence.from(claims.acquire(firstCapture.claim().key(),owner,1,Duration.ofMinutes(2)).claim());
-                var stores = cache.srs(business,() -> {}); stores.chains().prepare("mck-chain","retention",capture);
-                assertThat(stores.chains().openEpoch("mck-chain",0,capture)).hasValue(1);
-                var model = new SrsModel(new SrsModelKey("mck-chain","orders",business.cacheIncarnation(),1,0),"ring",
+                var stores = cache.srs(business,() -> {}); stores.chains().prepare(chainId,"retention",capture);
+                assertThat(stores.chains().openEpoch(chainId,0,capture)).hasValue(1);
+                var model = new SrsModel(new SrsModelKey(chainId,"orders",business.cacheIncarnation(),1,0),"ring",
                         new SourceTable("orders",List.of(new SourceField("id","integer")),List.of("id"),List.of()),0);
                 stores.models().publish(model,capture);
-                var context = new SrsConsumerContext(new SrsConsumerKey("mck-chain","pipeline","source"),1);
+                var context = new SrsConsumerContext(new SrsConsumerKey(chainId,"pipeline","source"),1);
                 var membership = stores.consumers().attach(context,0,Set.of("orders"),original).orElseThrow();
                 assertThat(stores.consumers().pinSnapshot(context,membership.revision(),0,new SrsSnapshotPin(7,"owner-seam",Map.of("orders",model.key())),original)).isTrue();
                 assertThat(stores.consumers().startReadingAfter(context,membership.revision(),1,"orders",-1,original)).isTrue();
@@ -96,7 +97,7 @@ class ScopedSrsSinkAckFactoryIT {
                     assertThat(confirmed.cursor().sinkAcked()).isEqualTo(new ChainPosition(new SourceOrder(7,4),"slow-4"));
                     assertThat(readerFactory.recoverySequence(member)).hasValue(4);
                     assertThat(readerFactory.confirmedPosition(member)).contains(confirmed.cursor().sinkAcked());
-                    assertThat(stores.chains().load("mck-chain").orElseThrow().checkpoint()).isNull();
+                    assertThat(stores.chains().load(chainId).orElseThrow().checkpoint()).isNull();
                     if (!heldAtMongo) {
                         claims.advanceExecution(running,1,Set.of(owner.nodeId())).orElseThrow();
                         assertThatThrownBy(() -> slow.advance("source.orders",new ChainPosition(new SourceOrder(7,99),"late"),original)).isInstanceOf(TapstateException.class);
