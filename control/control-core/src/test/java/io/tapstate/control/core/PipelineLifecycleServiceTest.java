@@ -310,6 +310,34 @@ class PipelineLifecycleServiceTest {
     }
 
     @Test
+    void clearingStopAfterFailureUsesTheNewlyAppliedDefinition() {
+        artifacts.save(PIPELINE_V1);
+        service.start("alice", "pl1");
+        checkpoint = Optional.of(new CheckpointDoc("pl1", "FAILED", 8L, FIXED));
+        artifacts.save(PIPELINE_V2);
+
+        DesiredState written = service.stop("alice", "pl1", true);
+
+        assertThat(written).isEqualTo(new DesiredState("pl1", PipelineState.STOPPED,
+                revisionOf(PIPELINE_V2), true, assemblyOf(PIPELINE_V2), false));
+        assertThat(desired.read("pl1")).contains(written);
+    }
+
+    @Test
+    void keepingStopAfterFailureRetainsTheOriginalRunRevision() {
+        artifacts.save(PIPELINE_V1);
+        service.start("alice", "pl1");
+        checkpoint = Optional.of(new CheckpointDoc("pl1", "FAILED", 8L, FIXED));
+        artifacts.save(PIPELINE_V2);
+
+        DesiredState written = service.stop("alice", "pl1", false);
+
+        assertThat(written).isEqualTo(new DesiredState("pl1", PipelineState.STOPPED,
+                revisionOf(PIPELINE_V1), false, assemblyOf(PIPELINE_V1), false));
+        assertThat(desired.read("pl1")).contains(written);
+    }
+
+    @Test
     void aStartWrittenStraightAfterAStopAsksForTheRunToBeBuiltAgain() {
         artifacts.save(PIPELINE_V1);
         service.start("alice", "pl1");

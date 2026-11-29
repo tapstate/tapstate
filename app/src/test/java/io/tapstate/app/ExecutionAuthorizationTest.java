@@ -166,6 +166,74 @@ class ExecutionAuthorizationTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aNewCaptureRefreshesAnInFlightPredecessorOrMissingProof(boolean missing) throws Exception {
+        var scope = new CacheBusinessScope("cluster-a", 1, "cache");
+        var key = new WorkloadClaimKey("cluster-a", WorkloadClaimType.CAPTURE, "orders");
+        var predecessor = new WorkloadClaim(key, NODE_A, 1, 0, 1, java.time.Instant.EPOCH);
+        var current = new WorkloadClaim(key, NODE_A, 2, 0, 1, java.time.Instant.EPOCH);
+        var expected = WorkloadClaimFence.from(current);
+        var acquired = new AtomicReference<WorkloadClaimReading>();
+        var readStarted = new CountDownLatch(1);
+        var returnOldProof = new CountDownLatch(1);
+        var store = mock(WorkloadClaimStore.class);
+        when(store.read(key)).thenAnswer(call -> {
+            var snapshot = acquired.get();
+            if (snapshot != null) return Optional.of(snapshot);
+            readStarted.countDown();
+            if (!returnOldProof.await(5, TimeUnit.SECONDS)) throw new AssertionError("proof read not released");
+            return missing ? Optional.empty() : Optional.of(new WorkloadClaimReading(predecessor, Duration.ZERO));
+        });
+
+        try (var guard = ExecutionAuthorization.scoped(scope, store, WINDOW, nanos::get, () -> true);
+             var callers = Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                var old = callers.submit(() -> guard.requireCapture(scope, WorkloadClaimFence.from(predecessor)));
+                assertThat(readStarted.await(3, TimeUnit.SECONDS)).isTrue();
+                acquired.set(new WorkloadClaimReading(current, TTL));
+                var next = new java.util.concurrent.FutureTask<>(() -> guard.requireCapture(scope, expected));
+                var waiter = Thread.ofPlatform().daemon().start(next);
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3))
+                        .until(() -> waiter.getState() == Thread.State.TIMED_WAITING);
+                returnOldProof.countDown();
+
+                assertThatThrownBy(() -> old.get(3, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(TapstateException.class);
+                assertThat(next.get(3, TimeUnit.SECONDS)).isEqualTo(expected);
+                assertThat(guard.requireCaptureLocal(scope, expected)).isEqualTo(expected);
+            } finally {
+                returnOldProof.countDown();
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"expired", "replaced", "scope", "missing"})
+    void aFreshCaptureProofStillRejectsAnExpiredReplacedOrInvalidClaim(String loss) {
+        var scope = new CacheBusinessScope("cluster-a", 1, "cache");
+        var key = new WorkloadClaimKey("cluster-a", WorkloadClaimType.CAPTURE, "orders");
+        var current = new WorkloadClaim(key, NODE_A, 2, 0, 1, java.time.Instant.EPOCH);
+        var replacement = new WorkloadClaim(key, NODE_B, 3, 0, 1, java.time.Instant.EPOCH);
+        var store = mock(WorkloadClaimStore.class);
+        switch (loss) {
+            case "expired" -> when(store.read(key)).thenReturn(
+                    Optional.of(new WorkloadClaimReading(current, Duration.ZERO)));
+            case "replaced" -> when(store.read(key)).thenReturn(
+                    Optional.of(new WorkloadClaimReading(replacement, TTL)));
+            case "scope" -> when(store.read(key)).thenThrow(new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null));
+            case "missing" -> when(store.read(key)).thenReturn(Optional.empty());
+            default -> throw new AssertionError(loss);
+        }
+
+        try (var guard = ExecutionAuthorization.scoped(scope, store, WINDOW, nanos::get, () -> true)) {
+            assertThatThrownBy(() -> guard.requireCapture(scope, WorkloadClaimFence.from(current)))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+            verify(store).read(key);
+        }
+    }
+
     @Test void aSlowScopedProofIsSharedWithoutBlockingAnotherPipeline() throws Exception {
         submittedRun();
         var orders = new WorkloadClaimKey("cluster-a", WorkloadClaimType.PIPELINE_ACTUATION, "orders");

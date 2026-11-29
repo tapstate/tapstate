@@ -178,8 +178,12 @@ class AStopThatClearsTakesTheAssemblyStateWithItIT {
                     () -> !heldBy(mongo, assemblyStateUri, suffix).isEmpty(),
                     () -> "the shared state store held " + mongo.collections(assemblyStateUri));
 
+            var originalScope = NativePipelineScopes.current(storage, suffix);
             control.stop(suffix, false);
             awaitState(control, suffix, PipelineState.STOPPED);
+            assertThat(NativePipelineScopes.current(storage, suffix))
+                    .as("a retaining stop preserves the original assembly and checkpoint scope")
+                    .isEqualTo(originalScope);
 
             assertThat(heldBy(mongo, assemblyStateUri, suffix))
                     .as("the assembly state this pipeline held, after a stop that was asked to keep -- the "
@@ -188,6 +192,9 @@ class AStopThatClearsTakesTheAssemblyStateWithItIT {
 
             control.lifecycle(suffix, LifecycleVerb.START);
             awaitState(control, suffix, PipelineState.RUNNING);
+            assertThat(NativePipelineScopes.current(storage, suffix))
+                    .as("the restart resumes the retained assembly and checkpoint scope")
+                    .isEqualTo(originalScope);
 
             // The claim. A child added under a root the earlier run assembled has to reach that root's
             // document, which only a run that can still read what it kept is able to do.
