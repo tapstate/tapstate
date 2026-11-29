@@ -280,7 +280,7 @@ final class StoreBackedDagSource implements DagSource {
 
     private static TapstateException clearedStartConflict(String pipelineId, String requested, String latest) {
         return new TapstateException(IoError.CLEARED_PIPELINE_START_VERSION_CONFLICT,
-                Map.of("pipeline", pipelineId, "requested", requested, "latest", latest), null);
+                Map.of(PIPELINE_PARAMETER, pipelineId, "requested", requested, "latest", latest), null);
     }
 
     private StartPreparation prepareCapturedStart(ReadOnlyArtifactSnapshot snapshot, String pipelineId, String defaultDatabase,
