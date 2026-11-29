@@ -476,12 +476,14 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                             !(candidate instanceof PipelineResource) || !pinnedHash.equals(CanonicalHash.of(candidate))))) {
                 throw clearingInputConflict(pipelineId, pipelineId);
             }
-            requireClearingClosureUnchanged(session, restoring ? proposed.getFirst() : root, restoring,
-                    replacements, removals, known);
+            boolean allowDependencyRepair = canRestore && pinnedHash.equals(currentHash);
+            requireClearingClosurePreserved(session, restoring ? proposed.getFirst() : root, restoring,
+                    allowDependencyRepair, replacements, removals, known);
         }
     }
 
-    private void requireClearingClosureUnchanged(ClientSession session, Resource root, boolean restoring,
+    private void requireClearingClosurePreserved(ClientSession session, Resource root, boolean restoringRoot,
+            boolean allowDependencyRepair,
             Map<String, List<Resource>> replacements, Set<String> removals, Map<String, Optional<Document>> known) {
         var queue = new ArrayDeque<Resource>();
         var visited = new HashSet<String>();
@@ -491,19 +493,34 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             if (!visited.add(parent.id())) continue;
             for (var edge : ReferenceGraph.declaredReferences(parent)) {
                 String id = edge.id();
-                var stored = known.computeIfAbsent(id, key -> Optional.ofNullable(find(session, key)));
-                String hash = stored.map(row -> row.getString("contentHash")).orElse(null);
-                if (removals.contains(id) || replacements.getOrDefault(id, List.of()).stream()
-                        .anyMatch(candidate -> !CanonicalHash.of(candidate).equals(hash))) {
-                    throw clearingInputConflict(root.id(), id);
-                }
-                if (stored.isPresent() && edge.kind().equals(stored.orElseThrow().getString("kind"))) {
-                    queue.add(decode(stored.orElseThrow()));
-                } else if (restoring) {
-                    throw clearingInputConflict(root.id(), id);
-                }
+                if (removals.contains(id)) throw clearingInputConflict(root.id(), id);
+                var stored = known.computeIfAbsent(id, key -> Optional.ofNullable(find(session, key))).orElse(null);
+                var dependency = clearingDependencyAfterWrite(root.id(), edge, stored,
+                        replacements.getOrDefault(id, List.of()), restoringRoot, allowDependencyRepair);
+                if (dependency != null) queue.add(dependency);
             }
         }
+    }
+
+    private Resource clearingDependencyAfterWrite(String pipelineId, ReferenceGraph.Edge edge, Document stored,
+            List<Resource> proposed, boolean restoringRoot, boolean allowDependencyRepair) {
+        String storedHash = stored == null ? null : stored.getString("contentHash");
+        boolean changed = proposed.stream().anyMatch(candidate -> !CanonicalHash.of(candidate).equals(storedHash));
+        if (stored != null && edge.kind().equals(stored.getString("kind"))) {
+            if (changed) throw clearingInputConflict(pipelineId, edge.id());
+            return decode(stored);
+        }
+        if (!changed && !restoringRoot) return null;
+
+        // An older version could accept a clear with an unresolved dependency.
+        if (!changed || !allowDependencyRepair) throw clearingInputConflict(pipelineId, edge.id());
+        var repair = proposed.getFirst();
+        String repairHash = CanonicalHash.of(repair);
+        if (!edge.kind().equals(repair.kind())
+                || proposed.stream().anyMatch(candidate -> !repairHash.equals(CanonicalHash.of(candidate)))) {
+            throw clearingInputConflict(pipelineId, edge.id());
+        }
+        return repair;
     }
 
     private static TapstateException clearingInputConflict(String pipelineId, String artifactId) {

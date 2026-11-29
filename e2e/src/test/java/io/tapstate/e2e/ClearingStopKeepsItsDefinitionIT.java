@@ -130,7 +130,12 @@ class ClearingStopKeepsItsDefinitionIT {
         try (var mongo = ClearStateCompletionInterleaving.startMongo();
                 var storage = PreparedNativeStore.createOn(mongo);
                 var server = InProcessServer.startPrepared(storage, List.of("--spring.main.sources=" + StopCommands.class.getName()));
-                var config = inspection(storage)) {
+                var config = inspection(storage);
+                var client = MongoClients.create(storage.configurationUri())) {
+            var database = client.getDatabase(storage.configurationDatabase());
+            var views = SystemCollections.VIEW_DEFINITIONS.on(database);
+            var transforms = SystemCollections.TRANSFORM_DEFINITIONS.on(database);
+            var key = new Document("_id", viewId);
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
             control.registerConnector("mongodb", ConnectorJars.managedMongoBytes());
@@ -161,10 +166,23 @@ class ClearingStopKeepsItsDefinitionIT {
             assertThat(config.configurationRevision()).isEqualTo(revision);
             StopCommands.requireBudget("abortTransaction", 2);
 
+            var wrongKind = transforms.find(key).first();
+            assertThat(wrongKind).isNotNull();
             control.apply(Map.of(viewFile, view));
             assertThat(control.contentHash(viewId)).isEqualTo(viewHash);
             var clear = requestClear(control, config);
             StopCommands.requireBudget("commitTransaction", 3);
+
+            // An older writer could leave an accepted clear with this wrong-kind dependency.
+            assertThat(views.deleteOne(key).getDeletedCount()).isOne();
+            transforms.insertOne(wrongKind);
+            assertThat(server.publishObservationsOnce()).isEqualTo(1);
+            assertThat(mapping(config)).isEqualTo(active);
+            assertThat(intent(config)).isEqualTo(clear);
+
+            control.apply(Map.of(viewFile, view));
+            assertThat(control.contentHash(viewId)).isEqualTo(viewHash);
+            assertThat(intent(config)).isEqualTo(clear);
             awaitSuccessor(server, config, clear);
             awaitState(server, control, PipelineState.STOPPED);
         }

@@ -1798,6 +1798,47 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void aPendingClearCanRestoreAMissingDependencyWithoutChangingValidOnes() {
+        withFixture(f -> {
+            f.advance("flow");
+            var request = modelFullRequest(f);
+            var artifacts = f.configuration.artifacts();
+            var view = artifacts.get("reusable_view").orElseThrow();
+            var target = artifacts.get("target").orElseThrow();
+            var editedTarget = new SourceResource("target", null, "mongodb", Map.of("uri", "mongodb://changed.invalid/db"),
+                    null, null, null, null);
+            var wrongKind = new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: transform
+                    id: reusable_view
+                    type: map
+                    fields: { id: false }
+                    """);
+
+            var key = new Document("_id", view.id());
+            assertThat(SystemCollections.VIEW_DEFINITIONS.on(f.config).deleteOne(key).getDeletedCount()).isOne();
+            long before = f.version();
+            var mapping = f.mapping();
+            assertCode(() -> f.configuration.rebuilds().begin(request), IoError.PIPELINE_INTENT_FENCED);
+            assertCode(() -> artifacts.create(wrongKind), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertThatThrownBy(() -> artifacts.writeAll(List.of(ArtifactWrite.createOnly(view),
+                    ArtifactWrite.replaceOnly(editedTarget, CanonicalHash.of(target)))))
+                    .isInstanceOfSatisfying(TapstateException.class, e -> {
+                        assertThat(e.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                        assertThat(e.args()).containsEntry("pipeline", "flow").containsEntry("id", "target");
+                    });
+            assertThat(f.version()).isEqualTo(before);
+            assertThat(f.mapping()).isEqualTo(mapping);
+            assertThat(artifacts.get(view.id())).isEmpty();
+            assertThat(artifacts.get(target.id())).contains(target);
+
+            assertThat(artifacts.create(view)).isEqualTo(ArtifactMutation.CREATED);
+            assertThat(f.configuration.intents().load("flow")).contains(request.intent());
+            var pending = f.configuration.rebuilds().begin(request);
+            assertThat(pending.request()).isEqualTo(request);
+        });
+    }
+
     @Test void rebuildClaimsTheRevisionBeforeAlertWritesCanInvalidateInputValidation() {
         withFixture(f -> {
             var request = f.request(0);
