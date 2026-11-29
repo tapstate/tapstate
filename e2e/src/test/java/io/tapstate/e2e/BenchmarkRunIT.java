@@ -286,11 +286,12 @@ class BenchmarkRunIT {
         boolean jsLatency = caseId.equals("js.live.basic.standard");
         boolean filteredLatency = caseId.equals("filter.live.basic.standard");
         boolean unionLatency = caseId.equals("union.live.basic.standard");
+        boolean unwindLatency = caseId.equals("unwind.live.basic.standard");
         boolean copyLatency = operators == null
                 && (caseId.equals(HANDOFF) || text(definition, "spec").equals("specs/copy-basic.json"));
         boolean latencyProbe = evidence.request.getBoolean("endpoint_latency_probe", org.bson.BsonBoolean.FALSE).getValue()
                 && text(definition, "mode").equals("live-latency")
-                && (mapLatency || jsLatency || filteredLatency || copyLatency || unionLatency);
+                && (mapLatency || jsLatency || filteredLatency || copyLatency || unionLatency || unwindLatency);
         BenchmarkBacklogProbe.Mode backlogProof = switch (caseId) {
             case "join.backlog.basic.standard" -> BenchmarkBacklogProbe.Mode.JOIN;
             case "unwind.backlog.basic.standard" -> BenchmarkBacklogProbe.Mode.UNWIND;
@@ -354,13 +355,14 @@ class BenchmarkRunIT {
             Files.createDirectory(delegate.getParent());
             byte[] original = Files.readAllBytes(artifact);
             Files.write(connector, backlogProbe ? ObservedMongoConnectorJar.buildBacklogProbe(original, witness, delegate, backlogProof)
-                    : ObservedMongoConnectorJar.buildLatencyProbe(original, witness, delegate, unionLatency));
+                    : ObservedMongoConnectorJar.buildLatencyProbe(original, witness, delegate, unionLatency, unwindLatency));
             String latencyProtocol = switch (caseId) {
                 case "map.live.basic.standard" -> BenchmarkLatencyProbe.MAP_PROTOCOL;
                 case "js.live.basic.standard" -> BenchmarkLatencyProbe.JS_PROTOCOL;
                 case "filter.live.basic.standard" -> BenchmarkLatencyProbe.FILTER_PROTOCOL;
                 case HANDOFF -> BenchmarkLatencyProbe.HANDOFF_PROTOCOL;
                 case "union.live.basic.standard" -> BenchmarkLatencyProbe.UNION_PROTOCOL;
+                case "unwind.live.basic.standard" -> BenchmarkLatencyProbe.UNWIND_PROTOCOL;
                 default -> BenchmarkLatencyProbe.PROTOCOL;
             };
             var identity = new LinkedHashMap<>(Map.of("protocol", backlogProbe ? backlogProof.protocol : latencyProtocol,
@@ -373,9 +375,11 @@ class BenchmarkRunIT {
         } else {
             Files.copy(artifact, connector);
         }
+        int expandedElements = unwindLatency || backlogProof == BenchmarkBacklogProbe.Mode.UNWIND
+                ? number(definition.getDocument("workload_spec").getDocument("scenario")
+                        .getDocument("inputs").getDocument("parents"), "element_count") : 0;
         int backlogOutputWidth = switch (backlogProof) {
-            case UNWIND -> number(definition.getDocument("workload_spec").getDocument("scenario")
-                    .getDocument("inputs").getDocument("parents"), "element_count");
+            case UNWIND -> expandedElements;
             case AGGREGATE -> operators.aggregateGroupCount();
             default -> 1;
         };
@@ -391,7 +395,7 @@ class BenchmarkRunIT {
             try (var client = MongoClients.create(sourceUri)) {
                 var sourceDb = client.getDatabase(sourceName).withWriteConcern(WriteConcern.MAJORITY);
                 var targetDb = client.getDatabase(targetName).withReadConcern(ReadConcern.MAJORITY);
-                try (var latency = latencyProbe ? new BenchmarkLatencyProbe(witness, sourceDb, filteredLatency) : null;
+                try (var latency = latencyProbe ? new BenchmarkLatencyProbe(witness, sourceDb, filteredLatency, expandedElements) : null;
                         var backlog = backlogProbe ? new BenchmarkBacklogProbe(witness, backlogProof, backlogOutputWidth) : null;
                         var snapshot = snapshotProbe ? new BenchmarkSnapshotProbe(witness, snapshotProof) : null) {
                     runMongo(entry, definition, evidence, folder, operators, hot, baseLengths, seeds, sourceUri, targetUri,
@@ -800,7 +804,8 @@ class BenchmarkRunIT {
 
     private static LiveLatencyEligibility.Reading latencyReading(BenchmarkLatencyProbe probe,
             MongoWorkloadGenerator.Live run, int minimumP95, int minimumP99, double coverage, Duration drain, Evidence evidence) {
-        var measured = probe.finish(run, RECORDS, minimumP95, minimumP99, coverage, drain);
+        String stream = run.measured().streams().keySet().iterator().next();
+        var measured = probe.finish(run, stream, minimumP95, minimumP99, coverage, drain);
         evidence.result.put("latency_source_clock_resolution_ms", 1000);
         evidence.result.put("latency_minimum_p95_samples", minimumP95);
         evidence.result.put("latency_minimum_p99_samples", minimumP99);

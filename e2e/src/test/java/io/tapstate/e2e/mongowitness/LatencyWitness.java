@@ -110,7 +110,7 @@ public final class LatencyWitness {
         return target(file, delegate, LatencyWitness::identity);
     }
 
-    static WriteRecordFunction unwindBacklogTarget(Path file, WriteRecordFunction delegate) {
+    static WriteRecordFunction unwindMemberTarget(Path file, WriteRecordFunction delegate) {
         return target(file, delegate, event -> identity(event, true));
     }
 

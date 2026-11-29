@@ -82,9 +82,11 @@ public final class ObservedMongoConnector implements TapConnector {
             return;
         }
         Path unwindBacklog = witnessPath("mongo-unwind-backlog-witness-path.txt");
-        if (unwindBacklog != null) {
-            functions.supportWriteRecord(LatencyWitness.unwindBacklogTarget(unwindBacklog, functions.getWriteRecordFunction()));
-            functions.supportStreamRead(LatencyWitness.source(unwindBacklog, functions.getStreamReadFunction(), true));
+        Path unwindLatency = witnessPath("mongo-unwind-latency-witness-path.txt");
+        Path unwind = unwindBacklog == null ? unwindLatency : unwindBacklog;
+        if (unwind != null) {
+            functions.supportWriteRecord(LatencyWitness.unwindMemberTarget(unwind, functions.getWriteRecordFunction()));
+            functions.supportStreamRead(LatencyWitness.source(unwind, functions.getStreamReadFunction(), unwindBacklog != null));
             return;
         }
         Path backlog = witnessPath("mongo-backlog-witness-path.txt");

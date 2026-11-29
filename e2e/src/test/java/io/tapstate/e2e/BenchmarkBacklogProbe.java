@@ -107,16 +107,9 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
             return verify(batch, records, BenchmarkLatencyProbe.read(sibling(".ack"), true),
                     startEpochMillis, observedEpochMillis, expectsWrite, outputIdentity);
         }
-        var confirmations = new ArrayList<OutputConfirmation>();
-        for (String line : Files.readAllLines(sibling(".ack"))) {
-            String[] fields = line.split("\t", -1);
-            if (fields.length != 5) {
-                throw new IllegalArgumentException("Unrecognized expanded target backlog evidence");
-            }
-            confirmations.add(new OutputConfirmation(
-                    new OutputIdentity(BenchmarkLatencyProbe.event(fields), Integer.parseInt(fields[3])),
-                    Long.parseLong(fields[4])));
-        }
+        var confirmations = BenchmarkLatencyProbe.readMembers(sibling(".ack")).stream()
+                .map(ack -> new OutputConfirmation(new OutputIdentity(ack.event(), ack.element()), ack.ackMillis()))
+                .toList();
         return verifyOutputs(batch, records, confirmations, startEpochMillis, observedEpochMillis,
                 expectsWrite, outputIdentity, outputWidth);
     }

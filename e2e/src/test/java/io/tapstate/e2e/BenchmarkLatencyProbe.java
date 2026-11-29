@@ -31,16 +31,19 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
     static final String FILTER_PROTOCOL = "mongo-filter-pdk-ack-v1";
     static final String HANDOFF_PROTOCOL = "mongo-copy-handoff-pdk-ack-v1";
     static final String UNION_PROTOCOL = "mongo-union-pdk-ack-v1";
+    static final String UNWIND_PROTOCOL = "mongo-unwind-live-pdk-member-ack-v1";
     private static final long CLOCK_ALLOWANCE_MILLIS = 100;
     private final Path source;
     private final MongoDatabase mongo;
     private final boolean filtered;
+    private final int outputElements;
     private boolean initialClock;
 
-    BenchmarkLatencyProbe(Path source, MongoDatabase mongo, boolean filtered) {
+    BenchmarkLatencyProbe(Path source, MongoDatabase mongo, boolean filtered, int outputElements) {
         this.source = source;
         this.mongo = mongo;
         this.filtered = filtered;
+        this.outputElements = outputElements;
     }
 
     void start() {
@@ -97,7 +100,9 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
             long finish = (measured.last().clusterTime().getTime() + 1L) * 1000;
             long end = live.measured().writesFinishedAt().plus(drain).toEpochMilli();
             List<Confirmation> observed = read(source, false);
-            List<Confirmation> confirmed = read(path(".ack"), true);
+            List<Confirmation> confirmed = outputElements == 0
+                    ? read(path(".ack"), true)
+                    : completeMemberAcknowledgements(observed, readMembers(path(".ack")), outputElements);
             var correlation = correlate(observed, confirmed, warmup, measured, start, finish, end,
                     event -> !filtered || BenchmarkOperatorOracle.evenKey(event.key()));
             var reading = LiveLatencyEligibility.assess(correlation.expected(), correlation.samples(),
@@ -189,6 +194,48 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
             parsed.add(new Confirmation(event(fields), ack ? Long.parseLong(fields[3]) : 0));
         }
         return parsed;
+    }
+
+    record MemberAcknowledgement(Event event, int element, long ackMillis) {}
+
+    static List<MemberAcknowledgement> readMembers(Path path) throws IOException {
+        var members = new ArrayList<MemberAcknowledgement>();
+        for (String line : Files.readAllLines(path)) {
+            String[] fields = line.split("\t", -1);
+            if (fields.length != 5) {
+                throw new IllegalArgumentException("Unrecognized expanded target acknowledgement");
+            }
+            members.add(new MemberAcknowledgement(event(fields), Integer.parseInt(fields[3]), Long.parseLong(fields[4])));
+        }
+        return members;
+    }
+
+    static List<Confirmation> completeMemberAcknowledgements(List<Confirmation> source, List<MemberAcknowledgement> target,
+            int outputElements) {
+        var observed = new HashSet<Event>();
+        source.forEach(record -> observed.add(record.event()));
+        var acknowledgements = new HashMap<Event, long[]>();
+        for (var ack : target) {
+            if (!observed.contains(ack.event()) || ack.element() < 0 || ack.element() >= outputElements
+                    || ack.ackMillis() < ack.event().epochMillis()) {
+                throw new IllegalArgumentException("An expanded acknowledgement did not match a source member");
+            }
+            long[] times = acknowledgements.computeIfAbsent(ack.event(), ignored -> new long[outputElements]);
+            if (times[ack.element()] != 0) {
+                throw new IllegalArgumentException("An expanded member acknowledgement was repeated");
+            }
+            times[ack.element()] = ack.ackMillis();
+        }
+        var completed = new ArrayList<Confirmation>();
+        acknowledgements.forEach((event, times) -> {
+            long latest = 0;
+            for (long time : times) {
+                if (time == 0) return;
+                latest = Math.max(latest, time);
+            }
+            completed.add(new Confirmation(event, latest));
+        });
+        return completed;
     }
 
     static Event event(String[] fields) {

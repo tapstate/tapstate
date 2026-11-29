@@ -28,9 +28,14 @@ final class ObservedMongoConnectorJar {
         return build(original, witness, delegate, "mongo-write-witness-path.txt", wrapperVersion);
     }
 
-    static byte[] buildLatencyProbe(byte[] original, Path witness, Path delegate, boolean multipleInputs)
+    static byte[] buildLatencyProbe(byte[] original, Path witness, Path delegate, boolean multipleInputs, boolean unwind)
             throws IOException, URISyntaxException {
-        String resource = multipleInputs ? "mongo-union-latency-witness-path.txt" : "mongo-latency-witness-path.txt";
+        String resource;
+        if (unwind) {
+            resource = "mongo-unwind-latency-witness-path.txt";
+        } else {
+            resource = multipleInputs ? "mongo-union-latency-witness-path.txt" : "mongo-latency-witness-path.txt";
+        }
         return build(original, witness, delegate, resource, null);
     }
 

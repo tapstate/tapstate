@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.e2e.BenchmarkLatencyProbe.Confirmation;
 import io.tapstate.e2e.BenchmarkLatencyProbe.Event;
+import io.tapstate.e2e.BenchmarkLatencyProbe.MemberAcknowledgement;
 import io.tapstate.e2e.benchmark.MongoWorkloadGenerator.Live;
 import io.tapstate.e2e.benchmark.MongoWorkloadGenerator.Operations;
 import io.tapstate.e2e.benchmark.MongoWorkloadGenerator.PhaseReport;
@@ -19,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -42,6 +44,21 @@ class BenchmarkLatencyProbeTest {
         var actual = correlate(SOURCES, acks, window(observed(WARMUP)), window(observed(UPDATE, DELETE, INSERT)), 2_000, 3_000, 2_600);
         assertEquals(List.of(new LiveLatencyEligibility.Sample("1", 50_000_000),
                 new LiveLatencyEligibility.Sample("2", 600_000_000)), actual);
+    }
+
+    @Test
+    void onlyScoresAnUnwindSourceAfterEveryDistinctExpandedMemberIsConfirmed() {
+        var members = new ArrayList<>(List.of(
+                new MemberAcknowledgement(UPDATE, 0, 2_070),
+                new MemberAcknowledgement(UPDATE, 1, 2_090),
+                new MemberAcknowledgement(UPDATE, 2, 2_080),
+                new MemberAcknowledgement(UPDATE, 3, 2_050),
+                new MemberAcknowledgement(INSERT, 0, 2_110)));
+        assertEquals(List.of(new Confirmation(UPDATE, 2_090)),
+                BenchmarkLatencyProbe.completeMemberAcknowledgements(SOURCES, members, 4));
+        members.set(1, new MemberAcknowledgement(UPDATE, 0, 2_090));
+        assertThrows(IllegalArgumentException.class,
+                () -> BenchmarkLatencyProbe.completeMemberAcknowledgements(SOURCES, members, 4));
     }
 
     @Test
@@ -95,7 +112,7 @@ class BenchmarkLatencyProbeTest {
         Path witness = directory.resolve("copy");
         Files.writeString(witness, "0\t1\t1000\n0\t2\t1000\n0\t3\t3000\n");
         Files.writeString(witness.resolveSibling("copy.ack"), "0\t1\t1000\t1960\n0\t2\t1000\t2200\n0\t3\t3000\t3100\n");
-        try (var probe = new BenchmarkLatencyProbe(witness, fixtureClock(), false)) {
+        try (var probe = new BenchmarkLatencyProbe(witness, fixtureClock(), false, 0)) {
             probe.start();
             var result = probe.finish(live, "records", 2, 100, 1, Duration.ofSeconds(2));
             assertNull(result.reason());
@@ -123,7 +140,7 @@ class BenchmarkLatencyProbeTest {
                 0\t13\t2000\tleft\t{}\t0
                 """);
         String leftAcks = "0\t11\t2000\t2120\n0\t12\t2000\t2140\n0\t13\t2000\t2160\n";
-        try (var probe = new BenchmarkLatencyProbe(witness, fixtureClock(), false)) {
+        try (var probe = new BenchmarkLatencyProbe(witness, fixtureClock(), false, 0)) {
             Files.writeString(acknowledgements, leftAcks);
             probe.start();
             var incomplete = probe.finish(live, "records", 1, 10, 0.70, Duration.ofSeconds(2));
