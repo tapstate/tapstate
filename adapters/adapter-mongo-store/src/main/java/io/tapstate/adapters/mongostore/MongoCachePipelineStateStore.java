@@ -6,6 +6,9 @@ import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CasOutcome;
 import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.ObservationFailure;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.StateStore;
 import io.tapstate.spi.store.ResumeMetrics;
@@ -179,6 +182,15 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
 
     @Override public CasOutcome transitionMetrics(String pipelineId, long expectedEpoch, String nextStateJson,
             Instant touchTime, ResumeMetrics.Transition transition) {
+        return transition(pipelineId, expectedEpoch, nextStateJson, touchTime, transition, null);
+    }
+
+    @Override public CasOutcome fail(String pipelineId, long expectedEpoch, Instant touchTime, ObservationFailure failure) {
+        return transition(pipelineId, expectedEpoch, StateJson.of(PipelineState.FAILED), touchTime, null, failure);
+    }
+
+    private CasOutcome transition(String pipelineId, long expectedEpoch, String nextStateJson,
+            Instant touchTime, ResumeMetrics.Transition transition, ObservationFailure failure) {
         access.requirePipeline(pipelineId); Objects.requireNonNull(nextStateJson, "stateJson"); Objects.requireNonNull(touchTime, "touchTime");
         if (expectedEpoch < 0) throw new IllegalArgumentException("expected epoch must be nonnegative");
         return access.checkpointWithPreparedState((session, current) -> {
@@ -186,8 +198,13 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             long epoch = current.getLong("epoch");
             if (epoch != expectedEpoch) return new CasOutcome.Fenced(epoch);
             var values = new Document("stateJson", nextStateJson).append("touchMillis", touchTime.toEpochMilli());
+            if (failure != null) {
+                values.append(MongoTerminalFailure.FIELD, MongoTerminalFailure.encode(epoch + 1, access.originalClaim(), failure));
+            } else if (current.get(MongoTerminalFailure.FIELD) != null) {
+                values.append(MongoTerminalFailure.FIELD, null);
+            }
             var previous = MongoStateStore.leaseRecovery(current);
-            boolean failed = io.tapstate.core.lifecycle.StateJson.of(io.tapstate.core.lifecycle.PipelineState.FAILED).equals(nextStateJson);
+            boolean failed = StateJson.of(PipelineState.FAILED).equals(nextStateJson);
             if (previous != null && !failed) values.append("leaseRecovery", null);
             MongoResumeMetrics.transition(access, session, current, values, transition);
             access.updateState(session, current, values, true);

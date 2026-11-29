@@ -30,6 +30,76 @@ class PipelineSourceNodeSettingsIT {
     private static final Duration TIMEOUT = Duration.ofSeconds(90);
 
     @Test
+    void aNewConnectorVersionCanStartTwoSharedReadersWhileTheOriginalKeepsDelivering(@TempDir Path directory)
+            throws Exception {
+        String original = "reader_original";
+        String first = "reader_new_first";
+        String second = "reader_new_second";
+        Path input = Files.createDirectory(directory.resolve("input"));
+        Path oldOutput = Files.createDirectory(directory.resolve("old_output"));
+        Path firstOutput = Files.createDirectory(directory.resolve("first_output"));
+        Path secondOutput = Files.createDirectory(directory.resolve("second_output"));
+        Path newConnector = Files.createDirectory(directory.resolve("new_connector"));
+        Path orders = input.resolve("orders.csv");
+        FileEndpoints.replaceTable(orders, "id,seq\n1,10\n");
+
+        try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
+                var documents = new NativeSrsDocuments(storage); var files = new FileEndpoints()) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            control.apply(Map.of("source.tap.yml", """
+                    version: tapstate/v1
+                    kind: source
+                    id: shared_orders
+                    connector: e2e_file
+                    config: { uri: "%s" }
+                    mode: cdc
+                    tables: [orders]
+                    srs: { key: versioned_first_start }
+                    """.formatted(input),
+                    "old_output.tap.yml", Workspaces.targetYaml("old_output", oldOutput),
+                    "first_output.tap.yml", Workspaces.targetYaml("first_output", firstOutput),
+                    "second_output.tap.yml", Workspaces.targetYaml("second_output", secondOutput),
+                    original + ".tap.yml", sharedPipelineYaml(original, "old_output"),
+                    first + ".tap.yml", sharedPipelineYaml(first, "first_output"),
+                    second + ".tap.yml", sharedPipelineYaml(second, "second_output")));
+            control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            control.lifecycle(original, LifecycleVerb.START);
+            awaitRow(files, oldOutput, 1);
+            String oldChain = chainFor(documents, original);
+
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildVersionInto(newConnector, "2.0")));
+            control.lifecycle(first, LifecycleVerb.START);
+            control.lifecycle(second, LifecycleVerb.START);
+            awaitStartupRow(control, files, first, firstOutput);
+            awaitStartupRow(control, files, second, secondOutput);
+
+            String newChain = chainFor(documents, first);
+            assertThat(newChain).startsWith("mcv-").isNotEqualTo(oldChain);
+            assertThat(chainFor(documents, second)).isEqualTo(newChain);
+            assertThat(chainFor(documents, original)).isEqualTo(oldChain);
+            FileEndpoints.replaceTable(orders, "id,seq\n1,10\n2,20\n");
+            awaitRow(files, oldOutput, 2);
+            awaitRow(files, firstOutput, 2);
+            awaitRow(files, secondOutput, 2);
+        }
+    }
+
+    private static String chainFor(NativeSrsDocuments documents, String pipeline) {
+        return documents.pipelineMembership(pipeline, SOURCE).get("_id", org.bson.Document.class).getString("chain");
+    }
+
+    private static void awaitStartupRow(ControlPlane control, FileEndpoints files, String pipeline, Path output) {
+        var target = EndpointAddress.uri(output.toString());
+        Await.until(pipeline + " to deliver its first row", TIMEOUT, () -> {
+            assertThat(control.failure(pipeline)).as(pipeline + " startup failure").isEmpty();
+            return files.fetch(target, "orders", Map.of("id", 1L)).isPresent();
+        }, () -> control.pipelineStatus(pipeline).toString());
+    }
+
+    @Test
     void onlyTheNodeWithAnExplicitValueFailsEvenWhenTheSourceHasTheSameValue(@TempDir Path directory) throws Exception {
         Path input = Files.createDirectory(directory.resolve("input"));
         Path healthyOutput = Files.createDirectory(directory.resolve("healthy"));

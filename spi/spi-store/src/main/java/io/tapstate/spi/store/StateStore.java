@@ -2,6 +2,9 @@ package io.tapstate.spi.store;
 
 import io.tapstate.core.lifecycle.CasOutcome;
 import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.ObservationFailure;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
 import java.time.Instant;
 import java.util.Optional;
 
@@ -63,6 +66,11 @@ public interface StateStore {
     default CasOutcome transitionMetrics(String id, long epoch, String next, Instant at,
             ResumeMetrics.Transition transition) {
         throw new UnsupportedOperationException("metric transitions require a scoped checkpoint");
+    }
+
+    /** Atomically records a terminal failure where the scoped checkpoint supports a cause. */
+    default CasOutcome fail(String pipelineId, long expectedEpoch, Instant at, ObservationFailure failure) {
+        return compareAndSwap(pipelineId, expectedEpoch, StateJson.of(PipelineState.FAILED), at);
     }
 
     /** Records one bounded recovery attempt under the original live checkpoint fence. */

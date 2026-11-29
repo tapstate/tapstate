@@ -896,7 +896,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 ConnectorProvisioner connectors, Engine engine, PipelineCaptureCoordinator captures, PipelineAlertRuntime alerts,
                 ScopedSinkStateProvider resourceAlerts, ProcessObservationWriter observationWrites, PeriodicObservations periodicObservations,
                 PipelineConvergences pipelineConvergences, CloudRuntimeSettings cloud, PipelineConnectorExecutions connectorExecutions,
-                NativePipelineRunProgressPublisher runProgress) {
+                NativePipelineRunProgressPublisher runProgress, io.tapstate.core.logging.SecretRedactor redactor) {
             var operators = new HazelcastOperatorReadiness(member, Duration.ofSeconds(60));
             HazelcastOperatorReadiness.bindTerminalRead(member,
                     original -> !actuator.hasPendingSubmission(original.pipelineId()), owner.memberStorage::requireNode);
@@ -957,7 +957,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                                             rebuilds.resume(intent.scope(), engine.captureRun(pipelineId).map(Engine.Run::operatorManifest));
                                         }
                                     }), observationSampling, observationWrites, stopped), periodicObservations, pipelineConvergences)
-                    .withRunProgress(runProgress);
+                    .withRunProgress(runProgress).withFailureRedactor(redactor);
         }
         @Bean(destroyMethod = "close") PipelineStatusDiagnostics nativePipelineStatusDiagnostics(NativeBusinessContext owner, Engine engine,
                 PipelineActuationOwnership ownership, HazelcastExecutionPlans plans, HazelcastInstance member) {
