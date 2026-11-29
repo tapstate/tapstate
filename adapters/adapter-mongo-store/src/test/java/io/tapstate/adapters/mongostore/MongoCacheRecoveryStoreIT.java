@@ -421,7 +421,8 @@ class MongoCacheRecoveryStoreIT {
         fixture(f -> {
             var scope=f.domain.bindings().cachePreparation().orElseThrow().businessScope();var captures=f.domain.capturePreparations();
             assertThat(captures.inspectSharedOrigin(scope,"source",CanonicalHash.of(SOURCE))).isEmpty();
-            String chain=SourceCaptureIdentity.resolve(SOURCE.connector(),SOURCE.config(),null),capture=SourceCaptureIdentity.sharedCapture(chain);
+            String chain = SourceCaptureIdentity.pipelineShared(SOURCE.connector(), SOURCE.config(), null, Map.of());
+            String capture = SourceCaptureIdentity.sharedCapture(chain);
             var previous=new CapturePreparation(new CacheBusinessScope("cluster",1,f.previous.cacheIncarnation()),CapturePreparation.Mode.SHARED_SRS,
                     chain,capture,SourceCaptureIdentity.physical(SOURCE.connector(),SOURCE.config()),UUID.randomUUID().toString());
             f.config.getCollection("capture_preparations").insertOne(MongoCapturePreparationFacts.row(previous));
