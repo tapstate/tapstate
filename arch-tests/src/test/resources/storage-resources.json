@@ -51,6 +51,14 @@
         "A genuinely absent prior observation remains unknown. An encoded handoff over the bound emits the existing DOCUMENT_TOO_LARGE diagnostic and leaves the affected continuation metrics unavailable. It never publishes an invented total, truncates a known total or blocks command acceptance, Jet admission or row delivery. Store unavailability follows the existing fenced transaction retry policy."
       ]
     },
+    "pipeline-terminal-failure": {
+      "goal": "Restore the original bounded failure of the current FAILED checkpoint after observation publication fails, a process restarts or its claim changes hands within the original CACHE. Preserve the existing resume metric handoff.",
+      "entry": "Use the existing prepared Pipeline and CACHE checkpoint, claim and observation reads. Fill in an absent failure from the checkpoint only for its original physical Pipeline scope and current terminal epoch and execution. Keep existing observation and lease-recovery fallbacks for rows without the field. The field grants no execution or recovery authority.",
+      "prerequisites": [
+        "The terminal transition must have committed, and the original CACHE and its identity must remain. If the original cause is gone before commit or the CACHE is lost, the historical cause can remain unknown.",
+        "Old documents require no migration. Older readers ignore the field and older writers can leave it behind. An earlier epoch or execution cannot supply a later failure. A failure written by an older process has only the previous recovery behavior. The existing resume metric handoff still uses its documented writer and downgrade boundary."
+      ]
+    },
     "authentication": {
       "goal": "Re-enter through the original account or Cloud identity without resurrecting old sessions.",
       "entry": "Original OP login or Cloud exchange after native authentication preparation.",
@@ -3565,28 +3573,32 @@
     },
     {
       "id": "mongo.cache.pipeline_state",
-      "resourceVersion": 2,
-      "proposalVersion": 2,
+      "resourceVersion": 3,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "pipeline_state"
       ],
-      "responsibility": "Actual durable Pipeline checkpoint/state in its original scope, with an optional private resume metric handoff. Freeze the candidate with the existing PAUSE checkpoint compare-and-set; bind the original rebuilding intent at the existing RESUME state transition and update the successor in the existing allocator transaction that also updates the checkpoint write fence. Reuse the full old scope, epoch and claim to read the exact observation within the original CACHE client/session. Jet termination, capture admission and Job submission stay outside those transactions. Ordinary HTTP and steady-state sampling use existing commands. A qualifying PAUSE transaction attempt adds at most one find by complete observation key, without any independent write, transaction, lease or allocation.",
+      "responsibility": "Actual durable Pipeline checkpoint/state in its original scope. Atomically commit FAILED and the optional terminalFailure with the existing epoch compare-and-set and full execution claim proof in the same CACHE client and session. Recovery reads the original failure code, safe named parameters and optional redacted technical detail from the already-read checkpoint without reporting a new failure. List reads omit the technical detail. The existing private resume metric handoff still follows the pipeline-resume-metric-continuation profile: freeze at PAUSE, bind at the rebuilding RESUME and update the successor in the existing allocator transaction. A qualifying PAUSE adds at most one find by full observation key. Jet termination, capture admission and Job submission stay outside those transactions.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCachePipelineStateStore",
         "io.tapstate.adapters.mongostore.MongoCacheWorkloadClaimStore"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.MongoCachePipelineStateStore"
+        "io.tapstate.adapters.mongostore.MongoCachePipelineStateStore",
+        "io.tapstate.adapters.mongostore.MongoCachePipelineObservationStore",
+        "io.tapstate.adapters.mongostore.MongoCacheDomain"
       ],
-      "recovery": "pipeline-resume-metric-continuation",
+      "recovery": "pipeline-terminal-failure",
       "consistency": "cache",
-      "growth": "At most one optional handoff per existing Pipeline checkpoint, holding one applied baseline and one pause candidate, with a strict one MiB combined encoded BSON limit including metadata, metric names, attributes and values. Existing metric cardinality limits still apply. No new collection, index, per-record growth, attempt history or extra cleanup task.",
+      "growth": "At most one terminal failure per existing Pipeline checkpoint, at most 256 KiB complete BSON including identity and optional technical detail, with at most 8 KiB for the summary and identity. Drop optional detail first and bound safe parameter values while retaining the primary error code and committing the state. Preserve the independent one MiB combined BSON limit and metric cardinality bounds for one resume metric baseline and pause candidate. Clear obsolete terminal failure on the next lifecycle transition. No new collection, index, attempt history or cleanup task.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/ManagedMongoStoreIsolationIT.java",
-        "app/src/test/java/io/tapstate/app/ScopedResumeMetricsTest.java"
+        "app/src/test/java/io/tapstate/app/ScopedResumeMetricsTest.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCachePipelineStoresIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/AnIndependentFailureStaysFailedAfterItsDriverLeavesIT.java"
       ]
     },
     {

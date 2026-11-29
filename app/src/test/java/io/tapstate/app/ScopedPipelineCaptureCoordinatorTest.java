@@ -1500,6 +1500,62 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aCurrentVersionedBindingDoesNotProbeLegacyNotesBeforeOpening(boolean reserved) {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
+            String base = SourceCaptureResolution.forPipeline(pipeline, f.source, null).orElseThrow()
+                    .forNativeScope(pipeline).chainId().value();
+            var binding = versionedBinding(f, base, base);
+            var missing = new TapstateException(IoError.NOTE_SCOPE_UNAVAILABLE, Map.of(), null);
+            when(f.notes.originIfPresent(binding.notes())).thenThrow(missing);
+            var expected = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "preparation reached"), null);
+            if (reserved) {
+                var prepared = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, binding.chainId(),
+                        binding.captureId(), SourceCaptureIdentity.physical(f.source.connector(), f.source.config()), UUID.randomUUID().toString());
+                when(f.configuration.read(BUSINESS, binding.captureId())).thenReturn(Optional.of(prepared));
+                when(f.cache.load(prepared)).thenThrow(expected);
+            } else {
+                when(f.configuration.issueFirstCreate(any())).thenThrow(expected);
+            }
+
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models())).isSameAs(expected);
+            verify(f.notes, never()).originIfPresent(binding.notes());
+            if (reserved) verify(f.configuration, never()).issueFirstCreate(any());
+            else verify(f.configuration).issueFirstCreate(any());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aLegacyVersionedBindingStillRefusesUnavailableNotes(boolean hasLegacyBase) {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var binding = versionedBinding(f, BOUNDED_CHAIN, hasLegacyBase ? BOUNDED_CHAIN : null);
+            var missing = new TapstateException(IoError.NOTE_SCOPE_UNAVAILABLE, Map.of(), null);
+            when(f.notes.originIfPresent(binding.notes())).thenThrow(missing);
+
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models())).isSameAs(missing);
+            verify(f.configuration, never()).issueFirstCreate(any());
+        }
+    }
+
+    private static ConnectorRunBindings.Binding versionedBinding(Fixture fixture, String chainBase, String recordedBase) {
+        String hash = "a".repeat(64);
+        String chain = SourceCaptureIdentity.versionedSharedChain(chainBase, hash, null);
+        var binding = new ConnectorRunBindings.Binding(fixture.source.id(), PipelineNode.Purpose.CAPTURE,
+                fixture.source.connector(), "1.0", hash,
+                new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1),
+                SourceCaptureIdentity.sharedCapture(chain), chain, recordedBase);
+        var executions = mock(PipelineConnectorExecutions.class);
+        when(executions.selection(eq(SCOPE), any()))
+                .thenReturn(new PipelineConnectorExecutions.Selection(1, List.of(binding), List.of()));
+        fixture.coordinator.withConnectorExecutions(executions);
+        return binding;
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void legacySharedStartResumesTheExistingMembershipAfterAClaimChanges(boolean claimChanged) {
@@ -1517,6 +1573,23 @@ class ScopedPipelineCaptureCoordinatorTest {
             verify(consumers, times(claimChanged ? 1 : 0)).attach(context, 1, Set.of("orders"), PIPELINE);
             verify(consumers, never()).attach(eq(context), eq(0L), anySet(), any());
             assertThat(held.run().captureBindings().logged().get("input").run().context()).isEqualTo(context);
+        }
+    }
+
+    @Test void aLegacyVersionedBindingStillResumesItsExistingMembership() {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var binding = versionedBinding(f, BOUNDED_CHAIN, null);
+            var pipeline = (PipelineResource) f.memory.artifacts().get("flow").orElseThrow();
+            var origin = ConnectorNoteOrigin.capture(f.source.connector(), binding.sha256(),
+                    PipelineSourceConfig.settings(pipeline, f.source));
+            when(f.notes.originIfPresent(binding.notes())).thenReturn(Optional.of(origin));
+            var held = ownedShared(f, false, run -> run.startCapture("flow", f.snapshot(), f.models()),
+                    () -> {}, false, PIPELINE, binding);
+
+            var context = new SrsConsumerContext(new SrsConsumerKey(binding.chainId(), "flow", "input"), 7);
+            assertThat(held.run().captureBindings().logged().get("input").run().context()).isEqualTo(context);
+            verify(f.configuration, never()).issueFirstCreate(any());
+            verify(f.sources.srs(BUSINESS, () -> {}).consumers(), never()).attach(eq(context), eq(0L), anySet(), any());
         }
     }
 
@@ -1538,11 +1611,19 @@ class ScopedPipelineCaptureCoordinatorTest {
     private static OwnedShared ownedShared(Fixture f, boolean openPort,
             java.util.function.Consumer<PipelineCaptureCoordinator> start, Runnable afterPort, boolean realTail,
             WorkloadClaimFence legacyFence) {
-        String canonical=legacyFence == null ? SHARED_CHAIN : BOUNDED_CHAIN;
-        String physical="srs-recovery-"+"b".repeat(64),operation=UUID.randomUUID().toString();
+        return ownedShared(f, openPort, start, afterPort, realTail, legacyFence, null);
+    }
+
+    private static OwnedShared ownedShared(Fixture f, boolean openPort,
+            java.util.function.Consumer<PipelineCaptureCoordinator> start, Runnable afterPort, boolean realTail,
+            WorkloadClaimFence legacyFence, ConnectorRunBindings.Binding versioned) {
+        String canonical = versioned == null ? (legacyFence == null ? SHARED_CHAIN : BOUNDED_CHAIN) : versioned.chainId();
+        String physical = versioned == null ? "srs-recovery-" + "b".repeat(64) : canonical;
+        String operation = UUID.randomUUID().toString();
         String captureId=SourceCaptureIdentity.sharedCapture(canonical);
         var prepared=new CapturePreparation(BUSINESS,CapturePreparation.Mode.SHARED_SRS,physical,captureId,
-                SourceCaptureIdentity.physical(f.source.connector(),f.source.config()),operation,canonical,UUID.randomUUID().toString());
+                SourceCaptureIdentity.physical(f.source.connector(),f.source.config()),operation,canonical,
+                versioned == null ? UUID.randomUUID().toString() : operation);
         var capture=new WorkloadClaim(new WorkloadClaimKey("cluster",WorkloadClaimType.CAPTURE,captureId),OWNER,4,2,1,Instant.now().plusSeconds(60));
         var context=new SrsConsumerContext(new SrsConsumerKey(physical,"flow","input"),7);
         long revision = legacyFence != null && !legacyFence.equals(PIPELINE) ? 2 : 1;

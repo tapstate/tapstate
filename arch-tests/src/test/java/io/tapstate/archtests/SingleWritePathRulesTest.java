@@ -30,15 +30,26 @@ class SingleWritePathRulesTest {
 
     private static JavaClasses tapstateClasses;
 
-    /** A call that writes actual pipeline state: {@code StateStore.compareAndSwap} or {@code create}. */
+    /** External entry points for a checkpoint write, including an atomic terminal failure. */
     private static final DescribedPredicate<JavaMethodCall> WRITES_ACTUAL_STATE =
             new DescribedPredicate<>("a call that writes actual pipeline state") {
                 @Override
                 public boolean test(JavaMethodCall call) {
                     return call.getTargetOwner().isAssignableTo(StateStore.class)
-                            && (call.getName().equals("compareAndSwap") || call.getName().equals("create"));
+                            && switch (call.getName()) {
+                                case "create", "fail" -> true;
+                                case "compareAndSwap" -> !isStateStoreFailureDelegation(call);
+                                default -> false;
+                            };
                 }
             };
+
+    private static boolean isStateStoreFailureDelegation(JavaMethodCall call) {
+        var owner = call.getOriginOwner();
+        return owner.isEquivalentTo(StateStore.class) && owner.equals(call.getTargetOwner())
+                && call.getOrigin().getName().equals("fail")
+                && call.getTarget().getRawParameterTypes().size() == 4;
+    }
 
     /** A call that runs a system-data changeset: {@code ChangeSet.up}. */
     private static final DescribedPredicate<JavaMethodCall> RUNS_A_CHANGESET =
