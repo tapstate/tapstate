@@ -307,7 +307,8 @@ final class StoreBackedDagSource implements DagSource {
             nodes.add(new PipelineConnectorExecutions.Node(reference.binding(), PipelineNode.Purpose.CAPTURE,
                     source.connector(), PipelineSourceConfig.settings(reference, source),
                     shared ? selection.orElseThrow().forNativeScope(pipeline).chainId().value() : null, reference.nodeConfig(),
-                    shared ? selection.orElseThrow().config().directCoordinate() : null));
+                    shared ? selection.orElseThrow().config().directCoordinate() : null,
+                    shared ? PipelineSourceConfig.chain(io.tapstate.core.model.SourceRef.bare(source.id()), source) : null, source.id()));
         }
         if (pipeline.view() instanceof ViewBlock.Inline view) {
             var source = StoredArtifacts.requireSource(artifacts(), ViewTargetResolver.resolve(view, viewStoreId()).sourceId());

@@ -33,7 +33,17 @@ import java.util.Map;
 /** Reserves one exact artifact selection for an explicit start, and publishes it before submitting the run. */
 final class PipelineConnectorExecutions {
     record Node(String id, PipelineNode.Purpose purpose, String connectorId, Map<String, Object> settings,
+                String canonicalSharedChain, Map<String, Object> nodeConfig, String legacySharedChain,
+                String sourceSharedChain, String sourceResourceId) {
+        Node(String id, PipelineNode.Purpose purpose, String connectorId, Map<String, Object> settings,
+                String canonicalSharedChain, Map<String, Object> nodeConfig, String legacySharedChain,
+                String sourceSharedChain) {
+            this(id, purpose, connectorId, settings, canonicalSharedChain, nodeConfig, legacySharedChain, sourceSharedChain, id);
+        }
+        Node(String id, PipelineNode.Purpose purpose, String connectorId, Map<String, Object> settings,
                 String canonicalSharedChain, Map<String, Object> nodeConfig, String legacySharedChain) {
+            this(id, purpose, connectorId, settings, canonicalSharedChain, nodeConfig, legacySharedChain, canonicalSharedChain);
+        }
         Node(String id, PipelineNode.Purpose purpose, String connectorId, Map<String, Object> settings,
                 String canonicalSharedChain) {
             this(id, purpose, connectorId, settings, canonicalSharedChain, null, null);
@@ -310,6 +320,8 @@ final class PipelineConnectorExecutions {
         if (old != null && pinCompatibleLegacyBinding(scope, node, old, fixed)) return old;
 
         var ref = connectors.resolve(node.connectorId());
+        if (old == null && node.sourceSharedChain() != null && node.nodeConfig() != null)
+            requireCompatibleSourceCapture(scope, node, ref, fixed, guard);
         connectors.retain(ref);
         var hash = ref.contentHash();
         if (old != null && old.connectorId().equals(node.connectorId()) && old.sha256().equals(hash)) return old;
@@ -337,6 +349,35 @@ final class PipelineConnectorExecutions {
         var noteOwner = chainOwner(scope, chain);
         return binding(node, hash, prepared == null ? new RequiredNoteScope(noteOwner, 1) : fixed.open(noteOwner),
                 capture, prepared == null ? chain : prepared.chainId());
+    }
+
+    private void requireCompatibleSourceCapture(PipelineIntentScope scope, Node node,
+            io.tapstate.adapters.pdk.ConnectorRef ref, RequiredNoteStore fixed, Runnable guard) {
+        var existing = captures.guardedBy(guard).read(business(scope),
+                SourceCaptureIdentity.sharedCapture(node.sourceSharedChain()));
+        if (existing.isEmpty()) return;
+        var preparation = existing.orElseThrow();
+        if (preparation.mode() != io.tapstate.spi.store.CapturePreparation.Mode.SHARED_SRS
+                || !preparation.sourceIdentityHash().equals(SourceCaptureIdentity.physical(node.connectorId(), node.settings()))) return;
+        var token = fixed.open(chainOwner(scope, preparation.canonicalChainId()));
+        var origin = fixed.origin(token);
+        if (ConnectorNoteOrigin.sourcePreImageMatches(origin, ref, node.settings(), node.nodeConfig())) return;
+        if (!node.sourceSharedChain().equals(node.canonicalSharedChain())) {
+            var requested = captures.guardedBy(guard).read(business(scope),
+                    SourceCaptureIdentity.sharedCapture(node.canonicalSharedChain())).orElse(null);
+            if (requested != null && requested.mode() == io.tapstate.spi.store.CapturePreparation.Mode.SHARED_SRS
+                    && requested.sourceIdentityHash().equals(SourceCaptureIdentity.physical(node.connectorId(), node.settings()))) {
+                var retained = fixed.originIfPresent(fixed.open(chainOwner(scope, requested.canonicalChainId())));
+                if (retained.filter(value -> ConnectorNoteOrigin.matches(value, node.connectorId(), ref.contentHash(),
+                        node.settings(), node.nodeConfig()) && ConnectorNoteOrigin.sourcePreImageMatches(
+                                value, ref, node.settings(), node.nodeConfig())).isPresent()) return;
+            }
+        }
+        var topology = srs.srs(business(scope), guard).consumers().attached(preparation.chainId());
+        var pipelines = topology.consumers().stream().map(member -> member.context().key().pipelineId())
+                .distinct().sorted().collect(java.util.stream.Collectors.joining(", "));
+        throw new TapstateException(IoError.SHARED_CAPTURE_SETTINGS_CONFLICT,
+                Map.of("source", node.sourceResourceId(), "capture", preparation.captureId(), "pipelines", pipelines), null);
     }
 
     /** Validates the source identity before reusing a binding or handing its cursor to another artifact. */

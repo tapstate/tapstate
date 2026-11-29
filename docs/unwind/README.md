@@ -201,6 +201,32 @@ runtime requires every parent key column and at least one other column. A missin
 empty or key-only previous image stops with
 `TS0450007`. For MySQL CDC, configure full
 binlog row images. For MongoDB CDC, enable source collection pre-images.
+
+For a connector that declares a boolean `preImage` node option, an explicit
+Pipeline value takes precedence. An omitted value uses the Source's saved
+PreImage default. Other node options remain local to each Pipeline.
+
+An existing shared capture keeps its recorded settings and checkpoint on an
+ordinary restart. If it was created without PreImage before upgrading, a new
+reader that requires PreImage stops with `TS0480046` before joining that capture
+or starting another CDC capture. The diagnostic identifies the Source, retained
+capture and attached readers. Enabling the option only on the new reader does
+not repair that retained capture.
+
+Have the deployment administrator coordinate this transition:
+
+1. Stop all affected readers with their state kept and confirm the old capture
+   has stopped. Do not run replacement readers alongside it.
+2. Apply a new `srs.key` on the Source and the same explicit
+   `nodeConfig: { preImage: true }` on every affected Pipeline source reference.
+3. Clear each affected Pipeline's state with `stop <pipeline>` without
+   `--keep-state`, and wait for clearing to finish. This discards the readers'
+   checkpoints and operator state. Check the target's clear/append/fail policy
+   and arrange target cleanup or a new target before the next full read.
+4. Start the readers and verify their full read, updates and deletes. Readers
+   with these same settings share the replacement capture. The old capture's
+   retained records are not deleted by this procedure.
+
 A full document without the optional array field is allowed when it has another
 non-key field. A document consisting only of its key cannot be distinguished from
 a partial image and is refused.

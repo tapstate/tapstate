@@ -201,6 +201,33 @@ class ConnectorNoteOriginTest {
     }
 
     @Test
+    void preImageCompatibilityUsesRecordedEffectiveValuesAndTheDeclaredOption() {
+        String schema = """
+                {"configOptions":{"node":{"properties":{"preImage":{"type":"boolean"}}}}}
+                """;
+        var ref = new ConnectorRef(List.of(), "unused", "2.0.8", null, schema, "a".repeat(64), false);
+        var settings = Map.<String, Object>of("preImage", true);
+        var disabled = ConnectorNoteOrigin.capturePipeline("demo", ref, settings, Map.of("preImage", false));
+        var enabled = ConnectorNoteOrigin.capturePipeline("demo", ref, settings, Map.of());
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(disabled, ref, settings, Map.of())).isFalse();
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(disabled, ref, settings, Map.of("preImage", true))).isFalse();
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(disabled, ref, settings, Map.of("preImage", false))).isTrue();
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(enabled, ref, settings, Map.of())).isTrue();
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(enabled, ref, settings, Map.of("preImage", false))).isTrue();
+        var preFix = new RequiredNoteOrigin("demo", ref.contentHash(), """
+                ["pipeline-source-settings-v2",["map",{"preImage":["boolean",true]}],\
+                ["map",{}],["map",{}],["map",{}]]
+                """.getBytes(StandardCharsets.UTF_8));
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(preFix, ref, settings, Map.of())).isFalse();
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(preFix, ref, settings, Map.of("preImage", true))).isFalse();
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(preFix, ref, settings, Map.of("preImage", false))).isTrue();
+        var unknown = new ConnectorRef(List.of(), "unused", "2.0.8", null, null, "a".repeat(64), false);
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(disabled, unknown, settings, Map.of())).isTrue();
+        var legacy = ConnectorNoteOrigin.capture("demo", ref.contentHash(), settings);
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(legacy, ref, settings, Map.of())).isTrue();
+    }
+
+    @Test
     void restartingAnExistingCaptureUsesItsRecordedProjection(@TempDir Path dir) {
         String schema = """
                 {"configOptions":{"node":{"properties":{"preImage":{"type":"boolean"}}}}}

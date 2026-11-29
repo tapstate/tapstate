@@ -102,6 +102,9 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition PIPELINE_CLEAR_UNPROVEN =
             DEFINITIONS.define(45, Severity.ERROR, Set.of(PIPELINE));
 
+    public static final ProductErrorDefinition SHARED_CAPTURE_SETTINGS_CONFLICT =
+            DEFINITIONS.define(46, Severity.ERROR, Set.of("source", "capture", "pipelines"));
+
     private IoErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {
