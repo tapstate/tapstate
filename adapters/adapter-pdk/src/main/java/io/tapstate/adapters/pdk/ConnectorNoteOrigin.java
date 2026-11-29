@@ -87,6 +87,16 @@ public final class ConnectorNoteOrigin {
 
     static PdkConnector.PipelineSettings pipelineSettings(RequiredNoteOrigin origin) { return payload(origin).effective(); }
 
+    /** Checks requested pre-images against retained settings without exposing connection credentials. */
+    public static boolean sourcePreImageMatches(RequiredNoteOrigin origin, ConnectorRef ref,
+            Map<String, Object> settings, Map<String, Object> nodeConfig) {
+        var expected = PdkConnector.pipelineSettings(origin.connectorId(), ref.spec(), settings, nodeConfig).node();
+        if (!Boolean.TRUE.equals(expected.get("preImage"))) return true;
+        var saved = payload(origin);
+        var actual = saved.effective() == null ? saved.authored() : saved.effective().node();
+        return Boolean.TRUE.equals(actual.get("preImage"));
+    }
+
     @SuppressWarnings("unchecked")
     private static Map<String, Object> decodedMap(Object encoded) {
         if (decode(encoded) instanceof Map<?, ?> map) return (Map<String, Object>) map;

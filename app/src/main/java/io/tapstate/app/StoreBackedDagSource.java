@@ -303,11 +303,7 @@ final class StoreBackedDagSource implements DagSource {
             var source = StoredArtifacts.requireSource(artifacts(), reference.id());
             var selection = SourceCaptureResolution.forPipeline(pipeline, reference, source, models.modelForBinding(reference.binding(), source));
             if (selection.isEmpty()) continue;
-            boolean shared = !bounded && reference instanceof io.tapstate.core.model.SourceRef.Spec spec && spec.srs();
-            nodes.add(new PipelineConnectorExecutions.Node(reference.binding(), PipelineNode.Purpose.CAPTURE,
-                    source.connector(), PipelineSourceConfig.settings(reference, source),
-                    shared ? selection.orElseThrow().forNativeScope(pipeline).chainId().value() : null, reference.nodeConfig(),
-                    shared ? selection.orElseThrow().config().directCoordinate() : null));
+            nodes.add(captureConnectorNode(pipeline, reference, source, selection.orElseThrow(), bounded));
         }
         if (pipeline.view() instanceof ViewBlock.Inline view) {
             var source = StoredArtifacts.requireSource(artifacts(), ViewTargetResolver.resolve(view, viewStoreId()).sourceId());
@@ -321,6 +317,16 @@ final class StoreBackedDagSource implements DagSource {
             }
         }
         return List.copyOf(nodes);
+    }
+
+    private static PipelineConnectorExecutions.Node captureConnectorNode(PipelineResource pipeline,
+            io.tapstate.core.model.SourceRef reference, SourceResource source, SourceCaptureResolution selection, boolean bounded) {
+        boolean shared = !bounded && reference instanceof io.tapstate.core.model.SourceRef.Spec spec && spec.srs();
+        return new PipelineConnectorExecutions.Node(reference.binding(), PipelineNode.Purpose.CAPTURE,
+                source.connector(), PipelineSourceConfig.settings(reference, source),
+                shared ? selection.forNativeScope(pipeline).chainId().value() : null, reference.nodeConfig(),
+                shared ? selection.config().directCoordinate() : null,
+                shared ? PipelineSourceConfig.chain(io.tapstate.core.model.SourceRef.bare(source.id()), source) : null, source.id());
     }
 
     StoreBackedDagSource withRuntimeBindings(PipelineConnectorExecutions executions, String defaultSourceId) {

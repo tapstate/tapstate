@@ -95,6 +95,9 @@ public enum IoError implements TapstateErrorCode {
     /** Issued first-state authority has incomplete or inconsistent CACHE history; no counters may be recreated. */
     PIPELINE_STATE_REBUILD_REQUIRED(IoErrorDefinitions.PIPELINE_STATE_REBUILD_REQUIRED),
 
+    /** A new reader requires pre-images that the retained shared capture cannot supply. */
+    SHARED_CAPTURE_SETTINGS_CONFLICT(IoErrorDefinitions.SHARED_CAPTURE_SETTINGS_CONFLICT),
+
     /** Missing canonical capture history requires explicitly confirmed Cluster cache recovery. */
     CAPTURE_STATE_REBUILD_REQUIRED(IoErrorDefinitions.CAPTURE_STATE_REBUILD_REQUIRED),
 

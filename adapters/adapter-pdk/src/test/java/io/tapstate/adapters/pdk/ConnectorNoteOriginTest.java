@@ -4,12 +4,14 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.RequiredNoteOwner;
+import io.tapstate.spi.store.RequiredNoteOrigin;
 import io.tapstate.spi.store.RequiredNoteScope;
 import io.tapstate.spi.store.RequiredNoteStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -167,6 +169,96 @@ class ConnectorNoteOriginTest {
         assertThat(ConnectorNoteOrigin.matches(retained, "postgres", ref.contentHash(), settings, node)).isFalse();
         assertThat(ConnectorNoteOrigin.matches(retained, "postgres", ref.contentHash(), Map.of("endpoint", "other"), null)).isFalse();
         assertThat(ConnectorNoteOrigin.matches(retained, "postgres", ref.contentHash(), settings, null)).isTrue();
+    }
+
+    @Test
+    void newPipelineOriginsPreserveOnlyTheDeclaredSourcePreImageDefault() {
+        String schema = """
+                {"configOptions":{"node":{"properties":{
+                  "preImage":{"type":"boolean"},"batchSize":{"type":"integer"}
+                }}}}
+                """;
+        var ref = new ConnectorRef(List.of(), "unused", "2.0.8", null, schema, "a".repeat(64), false);
+        for (boolean saved : List.of(true, false)) {
+            var settings = Map.<String, Object>of("uri", "database-x", "preImage", saved, "batchSize", 10);
+            var omitted = ConnectorNoteOrigin.capturePipeline("demo", ref, settings, Map.of());
+            var explicit = ConnectorNoteOrigin.capturePipeline("demo", ref, settings, Map.of("preImage", !saved));
+
+            assertThat(ConnectorNoteOrigin.pipelineSettings(omitted).node()).containsOnly(Map.entry("preImage", saved));
+            assertThat(ConnectorNoteOrigin.pipelineSettings(omitted).connection())
+                    .containsOnly(Map.entry("uri", "database-x"), Map.entry("preImage", saved));
+            assertThat(ConnectorNoteOrigin.pipelineSettings(explicit).node()).containsOnly(Map.entry("preImage", !saved));
+            assertThat(ConnectorNoteOrigin.matches(omitted, "demo", ref.contentHash(), settings, Map.of())).isTrue();
+        }
+
+        var saved = Map.<String, Object>of("preImage", true);
+        var missing = PdkConnector.pipelineSettings("demo", null, saved, Map.of());
+        var unsupported = PdkConnector.pipelineSettings("demo", schema.replace("boolean", "string"), saved, Map.of());
+        assertThat(missing.node()).isEmpty();
+        assertThat(unsupported.node()).isEmpty();
+        assertThat(unsupported.connection()).doesNotContainKey("preImage");
+        assertThat(PdkConnector.pipelineSettings("demo", schema, Map.of(), Map.of()).node()).isEmpty();
+    }
+
+    @Test
+    void preImageCompatibilityUsesRecordedEffectiveValuesAndTheDeclaredOption() {
+        String schema = """
+                {"configOptions":{"node":{"properties":{"preImage":{"type":"boolean"}}}}}
+                """;
+        var ref = new ConnectorRef(List.of(), "unused", "2.0.8", null, schema, "a".repeat(64), false);
+        var settings = Map.<String, Object>of("preImage", true);
+        var disabled = ConnectorNoteOrigin.capturePipeline("demo", ref, settings, Map.of("preImage", false));
+        var enabled = ConnectorNoteOrigin.capturePipeline("demo", ref, settings, Map.of());
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(disabled, ref, settings, Map.of())).isFalse();
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(disabled, ref, settings, Map.of("preImage", true))).isFalse();
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(disabled, ref, settings, Map.of("preImage", false))).isTrue();
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(enabled, ref, settings, Map.of())).isTrue();
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(enabled, ref, settings, Map.of("preImage", false))).isTrue();
+        var preFix = new RequiredNoteOrigin("demo", ref.contentHash(), """
+                ["pipeline-source-settings-v2",["map",{"preImage":["boolean",true]}],\
+                ["map",{}],["map",{}],["map",{}]]
+                """.getBytes(StandardCharsets.UTF_8));
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(preFix, ref, settings, Map.of())).isFalse();
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(preFix, ref, settings, Map.of("preImage", true))).isFalse();
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(preFix, ref, settings, Map.of("preImage", false))).isTrue();
+        var unknown = new ConnectorRef(List.of(), "unused", "2.0.8", null, null, "a".repeat(64), false);
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(disabled, unknown, settings, Map.of())).isTrue();
+        var legacy = ConnectorNoteOrigin.capture("demo", ref.contentHash(), settings);
+        assertThat(ConnectorNoteOrigin.sourcePreImageMatches(legacy, ref, settings, Map.of())).isTrue();
+    }
+
+    @Test
+    void restartingAnExistingCaptureUsesItsRecordedProjection(@TempDir Path dir) {
+        String schema = """
+                {"configOptions":{"node":{"properties":{"preImage":{"type":"boolean"}}}}}
+                """;
+        String hash = "a".repeat(64);
+        var settings = Map.<String, Object>of("preImage", true);
+        // The earlier Pipeline projection recorded the Source setting but omitted it from both effective maps.
+        var original = new RequiredNoteOrigin("demo", hash, """
+                ["pipeline-source-settings-v2",["map",{"preImage":["boolean",true]}],\
+                ["map",{}],["map",{}],["map",{}]]
+                """.getBytes(StandardCharsets.UTF_8));
+        var primary = new RequiredNoteScope(new RequiredNoteOwner(1, "pdk.state.p1.capture.src",
+                RequiredNoteOwner.Kind.PIPELINE, "p1", 1), 1);
+        var global = new RequiredNoteScope(new RequiredNoteOwner(1, "pdk.global-state",
+                RequiredNoteOwner.Kind.GLOBAL, "cluster-a", 0), 1);
+        RequiredNoteStore store = (RequiredNoteStore) Proxy.newProxyInstance(RequiredNoteStore.class.getClassLoader(),
+                new Class<?>[]{RequiredNoteStore.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "guardedBy" -> proxy;
+                    case "origin" -> original;
+                    default -> throw new AssertionError("unexpected note operation: " + method.getName());
+                });
+        var scopes = ConnectorNoteScopes.of(store, namespace -> namespace.equals("pdk.global-state") ? global : primary,
+                () -> {});
+        var ref = new ConnectorRef(List.of(Synthetic.discoverableSource(dir)), "synthetic.Discoverable", "2.0.8", null,
+                schema, hash, false);
+
+        try (var connector = PdkConnector.openPipelineSource("demo", ref, settings, Map.of(),
+                new PipelineNode("p1", "src"), null, null, scopes)) {
+            assertThat(connector.context().getNodeConfig()).doesNotContainKey("preImage");
+            assertThat(connector.context().getConnectionConfig()).doesNotContainKey("preImage");
+        }
     }
 
     @Test

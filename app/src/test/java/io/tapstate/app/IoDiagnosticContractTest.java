@@ -18,8 +18,11 @@ class IoDiagnosticContractTest {
         var clearUnproven = IoError.PIPELINE_CLEAR_UNPROVEN;
         assertThat(clearUnproven.code()).isEqualTo("TS0480045");
         assertThat(clearUnproven.placeholders()).containsExactly("pipeline");
+        var captureConflict = IoError.SHARED_CAPTURE_SETTINGS_CONFLICT;
+        assertThat(captureConflict.code()).isEqualTo("TS0480046");
+        assertThat(captureConflict.placeholders()).containsExactlyInAnyOrder("source", "capture", "pipelines");
         var codes = List.of(IoError.values());
-        assertThat(codes).hasSize(45);
+        assertThat(codes).hasSize(46);
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {
             var params = new HashMap<String, Object>();
@@ -27,7 +30,7 @@ class IoDiagnosticContractTest {
             assertThat(code.severity()).isEqualTo(Severity.ERROR);
             assertThat(code.code()).matches("TS048(?!0000)[0-9]{4}");
             if (code != commitOutcomeUnknown && code != keyMoveUncertain && code != IoError.KEY_MOVE_NOT_INSTALLED
-                    && code != clearUnproven) {
+                    && code != clearUnproven && code != captureConflict) {
                 String legacy = "io." + code.name().toLowerCase(Locale.ROOT).replace('_', '-');
                 assertThat(catalog.render(code.code(), params)).isEqualTo(catalog.render(legacy, params));
             }

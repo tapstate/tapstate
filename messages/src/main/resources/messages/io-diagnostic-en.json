@@ -182,5 +182,9 @@
   "TS0480045": {
     "message": "The clearing Stop for pipeline '{pipeline}' could not be confirmed.",
     "solution": "Keep the original pipeline state. Save its status and available logs, and ask your deployment administrator to inspect the original preparation and cache evidence."
+  },
+  "TS0480046": {
+    "message": "Source '{source}' requires PreImage, but retained shared capture '{capture}' was created without it. Existing readers: {pipelines}.",
+    "solution": "Ask the deployment administrator to stop all affected readers, assign a new shared capture key to the Source, enable PreImage consistently in every reader, and clear their state before a full reload. Plan checkpoint loss and target cleanup first. An ordinary restart keeps the old capture settings."
   }
 }
