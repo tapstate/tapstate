@@ -117,6 +117,7 @@ final class ExecutionAuthorization implements AutoCloseable {
         final AtomicBoolean storeReading = new AtomicBoolean();
         long nextRead;
         long revision;
+        long publishedReadStartedAt;
         boolean reading;
         boolean lastReadSucceeded;
         boolean superseded;
@@ -567,8 +568,9 @@ final class ExecutionAuthorization implements AutoCloseable {
                 if (liveMatch(result, matches)) return entry;
                 if (entry != null && !precedes.test(entry)
                         && (result.denied() || !matches.test(entry))) return null;
-                // A matching proof spent in flight still needs a fresh reading within this wait.
+                // A capture read already in flight can still describe the tenure before acquisition.
                 if (proof.revision != initialRevision
+                        && (key.type() != WorkloadClaimType.CAPTURE || proof.publishedReadStartedAt - startedAt >= 0)
                         && (entry == null || result.denied() || !matches.test(entry))) return null;
                 if (entry == null && result.denied() && proof.readFailure != null
                         && System.nanoTime() - proof.nextRead < 0) return null;
@@ -635,6 +637,7 @@ final class ExecutionAuthorization implements AutoCloseable {
     }
 
     private void readScopedProof(ReadKey key, ScopedProof proof) {
+        long readStartedAt = System.nanoTime();
         long startedAt = nanoTime.getAsLong();
         ProofResult result = null;
         boolean scopeRead = false;
@@ -660,7 +663,7 @@ final class ExecutionAuthorization implements AutoCloseable {
                 LOG.debug("Could not refresh {} authorization for {}", key.type(), key.pipelineId(), unavailable);
             }
         } finally {
-            publishScopedProof(key, proof, result, scopeRead);
+            publishScopedProof(key, proof, result, scopeRead, readStartedAt);
         }
     }
 
@@ -672,7 +675,8 @@ final class ExecutionAuthorization implements AutoCloseable {
     }
 
     @SuppressWarnings("java:S2445")
-    private void publishScopedProof(ReadKey key, ScopedProof proof, ProofResult result, boolean scopeRead) {
+    private void publishScopedProof(ReadKey key, ScopedProof proof, ProofResult result, boolean scopeRead,
+            long readStartedAt) {
         // Publish and retire older scopes in one order. No store calls take either monitor.
         synchronized (scopedProofs) {
             synchronized (proof) {
@@ -693,6 +697,7 @@ final class ExecutionAuthorization implements AutoCloseable {
                                 retireOlderScopes(key);
                             }
                         }
+                        proof.publishedReadStartedAt = readStartedAt;
                         proof.revision++;
                     }
                     // A failed refresh retains any still-valid proof without moving its deadline.
