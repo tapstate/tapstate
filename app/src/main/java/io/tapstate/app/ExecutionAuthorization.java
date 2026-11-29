@@ -566,14 +566,7 @@ final class ExecutionAuthorization implements AutoCloseable {
                 result = proof.result;
                 var entry = result.entry();
                 if (liveMatch(result, matches)) return entry;
-                if (entry != null && !precedes.test(entry)
-                        && (result.denied() || !matches.test(entry))) return null;
-                // A capture read already in flight can still describe the tenure before acquisition.
-                if (proof.revision != initialRevision
-                        && (key.type() != WorkloadClaimType.CAPTURE || proof.publishedReadStartedAt - startedAt >= 0)
-                        && (entry == null || result.denied() || !matches.test(entry))) return null;
-                if (entry == null && result.denied() && proof.readFailure != null
-                        && System.nanoTime() - proof.nextRead < 0) return null;
+                if (refusesScopedProof(key, proof, matches, precedes, initialRevision, startedAt)) return null;
 
                 long left = 3 * windowNanos - (System.nanoTime() - startedAt);
                 if (left <= 0) throw proofUnavailable(key);
@@ -587,6 +580,21 @@ final class ExecutionAuthorization implements AutoCloseable {
             }
         }
         return null;
+    }
+
+    /** Caller holds the proof monitor so the result, revision and read start describe one publication. */
+    private static boolean refusesScopedProof(ReadKey key, ScopedProof proof, Predicate<Entry> matches,
+            Predicate<Entry> precedes, long initialRevision, long waitStartedAt) {
+        var result = proof.result;
+        var entry = result.entry();
+        if (entry != null && !precedes.test(entry) && (result.denied() || !matches.test(entry))) return true;
+        // A capture read already in flight can still describe the tenure before acquisition.
+        boolean currentRead = key.type() != WorkloadClaimType.CAPTURE
+                || proof.publishedReadStartedAt - waitStartedAt >= 0;
+        if (proof.revision != initialRevision && currentRead
+                && (entry == null || result.denied() || !matches.test(entry))) return true;
+        return entry == null && result.denied() && proof.readFailure != null
+                && System.nanoTime() - proof.nextRead < 0;
     }
 
     private boolean liveMatch(ProofResult result, Predicate<Entry> matches) {
@@ -683,20 +691,7 @@ final class ExecutionAuthorization implements AutoCloseable {
                 proof.reading = false;
                 if (!closed.get() && !proof.superseded && scopedProofs.get(key) == proof) {
                     if (result != null) {
-                        var previous = proof.result.entry();
-                        if (result.denied() || previous != null && (result.entry() == null
-                                || !previous.claim().equals(result.entry().claim()))) dropLeases(key);
-                        if (key.scope() != null && !proof.scopeProved && newerScopeProved(key)) {
-                            proof.superseded = true;
-                            proof.result = new ProofResult(null, true);
-                        } else {
-                            proof.result = result;
-                            // A successful scoped read confirms the generation even before it has a claim.
-                            if (scopeRead && key.scope() != null && !proof.scopeProved) {
-                                proof.scopeProved = true;
-                                retireOlderScopes(key);
-                            }
-                        }
+                        publishScopedResult(key, proof, result, scopeRead);
                         proof.publishedReadStartedAt = readStartedAt;
                         proof.revision++;
                     }
@@ -707,6 +702,24 @@ final class ExecutionAuthorization implements AutoCloseable {
                     proof.lastReadSucceeded = scopeRead;
                 }
                 proof.notifyAll();
+            }
+        }
+    }
+
+    /** Caller holds both publication monitors, including while retiring older scopes. */
+    private void publishScopedResult(ReadKey key, ScopedProof proof, ProofResult result, boolean scopeRead) {
+        var previous = proof.result.entry();
+        if (result.denied() || previous != null && (result.entry() == null
+                || !previous.claim().equals(result.entry().claim()))) dropLeases(key);
+        if (key.scope() != null && !proof.scopeProved && newerScopeProved(key)) {
+            proof.superseded = true;
+            proof.result = new ProofResult(null, true);
+        } else {
+            proof.result = result;
+            // A successful scoped read confirms the generation even before it has a claim.
+            if (scopeRead && key.scope() != null && !proof.scopeProved) {
+                proof.scopeProved = true;
+                retireOlderScopes(key);
             }
         }
     }
