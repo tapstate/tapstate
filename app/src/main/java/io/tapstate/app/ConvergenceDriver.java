@@ -5,7 +5,9 @@ import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.logging.SecretRedactor;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.runtime.scheduler.ConvergeResult;
 import io.tapstate.runtime.scheduler.ConvergeStatus;
@@ -89,9 +91,14 @@ final class ConvergenceDriver implements AutoCloseable {
     private final PeriodicObservations periodicObservations;
     private final PipelineConvergences pipelineConvergences;
     private PipelineRunProgressEvents runProgress = PipelineRunProgressEvents.NONE;
+    private SecretRedactor failureRedactor = new SecretRedactor();
 
     ConvergenceDriver withRunProgress(PipelineRunProgressEvents events) {
         runProgress = Objects.requireNonNull(events);
+        return this;
+    }
+    ConvergenceDriver withFailureRedactor(SecretRedactor redactor) {
+        failureRedactor = Objects.requireNonNull(redactor);
         return this;
     }
     private final Map<String, PipelineIntentScope> unavailableObservations = new ConcurrentHashMap<>();
@@ -613,11 +620,8 @@ final class ConvergenceDriver implements AutoCloseable {
             discardPeriodic(pipelineId);
             ObservationFailure failure;
             if (result.status() == ConvergeStatus.FAILED) {
-                // The job died on its own; the converge side moved the pipeline to the observable FAILED
-                // state. This is the only pass that holds the cause, so it goes two ways: coded onto the
-                // observation, so a read face can say why, and into the log with its code and stack.
-                // Every later pass while the checkpoint stays FAILED publishes null and the publisher
-                // carries the stored reason forward — durably, so it survives a process restart too.
+                // Only the winning transition logs and counts a new failure. Subsequent passes read
+                // the stored reason along with the observation and do not report another failure.
                 failure = failedObservation(pipelineId, result);
             } else failure = null;
             PipelineConvergencePass sampledPass = pass;
@@ -670,9 +674,8 @@ final class ConvergenceDriver implements AutoCloseable {
                     .ifPresent(observed -> runProgress.observation(pass.intent(), pass.claim(), observed)));
         };
         BooleanSupplier currentIntent = () -> currentIntent(pass);
-        if (stopOperation) return converger.convergeScoped(pass.intent(), state, actuator, rebuilds,
-                beforeCompletion, currentIntent, true);
-        return converger.convergeScoped(pass.intent(), state, actuator, rebuilds, beforeCompletion, currentIntent);
+        return converger.convergeScoped(pass.intent(), state, actuator, rebuilds, beforeCompletion, currentIntent,
+                stopOperation, fact -> failureProjection(pipelineId, fact));
     }
 
     private void expectingPublication(PipelineConvergencePass pass) {
@@ -802,9 +805,18 @@ final class ConvergenceDriver implements AutoCloseable {
                 && (sampler == null || sampler.idle(pass.scope()));
     }
 
-    private static ObservationFailure failedObservation(String pipelineId, ConvergeResult result) {
+    private ObservationFailure failureProjection(String pipelineId, FailureFact fact) {
+        var primary = PipelineFailures.of(pipelineId, fact.cause(), fact.diagnostic(), fact.publicFailure());
+        var safeParams = new java.util.LinkedHashMap<String, String>();
+        primary.params().forEach((name, value) -> safeParams.put(name,
+                SecretRedactor.redactConnectionDiagnostic(failureRedactor.redactLog(value), List.of())));
+        return new ObservationFailure(primary.code(), safeParams, primary.diagnostic());
+    }
+
+    private ObservationFailure failedObservation(String pipelineId, ConvergeResult result) {
         var original = result.failure().orElse(null);
-        var failure = PipelineFailures.of(pipelineId, original, result.diagnostic(), result.publicFailure());
+        var failure = original == null ? PipelineFailures.of(pipelineId, null, result.diagnostic(), result.publicFailure())
+                : failureProjection(pipelineId, new FailureFact(original, result.diagnostic(), result.publicFailure()));
         var logDiagnostic = original == null ? failure.diagnostic()
                 : io.tapstate.core.logging.FailureLogSnapshot.of(new io.tapstate.core.common.FailureFact(
                         original, failure.diagnostic(), result.publicFailure()));

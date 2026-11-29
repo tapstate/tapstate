@@ -1,14 +1,19 @@
 package io.tapstate.e2e;
 
+import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.DockerGate;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -27,6 +32,89 @@ class AnIndependentFailureStaysFailedAfterItsDriverLeavesIT {
     @BeforeAll
     static void requireDocker() {
         DockerGate.require();
+    }
+
+    @Test
+    void aFailedCheckpointRetainsItsCauseAfterTheObservationIsLostAndTheProcessRestarts(@TempDir Path directory)
+            throws IOException {
+        byte[] connector = Files.readAllBytes(E2eConnectorJar.buildInto(directory));
+        Path source = Files.createDirectories(directory.resolve("src"));
+        Path target = Files.createDirectories(directory.resolve("tgt"));
+        try (FileEndpoints files = new FileEndpoints();
+                PreparedNativeStore storage = PreparedNativeStore.create().retainingConnectorDirectory();
+                var mongo = MongoClients.create(storage.cacheUri())) {
+            files.seed(EndpointAddress.uri(source.toString()), TABLE, SeedRows.generated(3));
+            ControlPlane.Failure original;
+            try (InProcessServer server = InProcessServer.startPrepared(storage)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
+                control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+                control.apply(resources(source, target));
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                original = Await.answered("the original coded sink failure", () -> control.failure(PIPELINE));
+                assertThat(original.code()).isEqualTo("TS0060027");
+                assertThat(original.params()).containsEntry("connector", E2eConnectorJar.CONNECTOR_ID);
+                assertThat(server.stopPublishingObservations()).isEqualTo(1);
+                server.awaitObservationWorkersIdle();
+            }
+            var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(mongo.getDatabase(storage.cacheDatabase()));
+            assertThat(observations.deleteMany(new Document("pipelineId", PIPELINE)).getDeletedCount()).isPositive();
+
+            try (InProcessServer server = InProcessServer.startPrepared(storage)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                assertThat(control.state(PIPELINE)).contains(PipelineState.FAILED);
+                assertThat(control.failure(PIPELINE)).contains(original);
+            }
+        }
+    }
+
+    @Test
+    void aSinkThatFailsDuringTheJobPresenceCheckKeepsTheSameExecution(@TempDir Path directory) throws Exception {
+        byte[] connector = Files.readAllBytes(E2eConnectorJar.buildInto(directory));
+        Path source = Files.createDirectories(directory.resolve("src"));
+        Path target = Files.createDirectories(directory.resolve("tgt"));
+        Path signals = Files.createDirectories(directory.resolve("signals"));
+        Path release = signals.resolve("release");
+        try (FileEndpoints files = new FileEndpoints(); PreparedNativeStore storage = PreparedNativeStore.create();
+                InProcessServer server = InProcessServer.startPrepared(storage)) {
+            try {
+                files.seed(EndpointAddress.uri(source.toString()), TABLE, SeedRows.generated(3));
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
+                control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+                control.apply(resources(source, target, ", hold_writes: \"" + signals + "\""));
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                Await.until("the original running job to reach the sink gate",
+                        () -> Files.exists(signals.resolve("waiting")) && control.state(PIPELINE).filter(PipelineState.RUNNING::equals).isPresent(),
+                        () -> String.valueOf(control.pipelineStatus(PIPELINE)));
+                long generation = control.executionGenerationOf(PIPELINE).orElseThrow();
+                assertThat(server.stopPublishingObservations()).isEqualTo(1);
+
+                var released = new AtomicBoolean();
+                try (var gate = server.beforeCheckingJobPresence(PIPELINE, actuator -> {
+                    if (!released.compareAndSet(false, true)) return;
+                    assertThat(actuator.failureFact(PIPELINE)).isEmpty();
+                    try {
+                        Files.writeString(release, "");
+                    } catch (IOException failure) {
+                        throw new UncheckedIOException(failure);
+                    }
+                    Await.answered("the original Jet job's sink failure", () -> actuator.failureFact(PIPELINE));
+                })) {
+                    assertThat(server.publishObservationsOnce()).isEqualTo(1);
+                }
+
+                assertThat(released).isTrue();
+                assertThat(control.executionGenerationOf(PIPELINE)).contains(generation);
+                assertThat(control.state(PIPELINE)).contains(PipelineState.FAILED);
+                assertThat(control.failureCode(PIPELINE)).contains("TS0060027");
+            } finally {
+                Files.writeString(release, "");
+            }
+        }
     }
 
     @Test
@@ -80,6 +168,10 @@ class AnIndependentFailureStaysFailedAfterItsDriverLeavesIT {
     }
 
     private static Map<String, String> resources(Path source, Path target) {
+        return resources(source, target, "");
+    }
+
+    private static Map<String, String> resources(Path source, Path target, String targetSettings) {
         Map<String, String> resources = new LinkedHashMap<>();
         resources.put(SOURCE + ".tap.yml", """
                 version: tapstate/v1
@@ -95,8 +187,8 @@ class AnIndependentFailureStaysFailedAfterItsDriverLeavesIT {
                 kind: source
                 id: %s
                 connector: %s
-                config: { uri: "%s", fail_writes: true }
-                """.formatted(TARGET, E2eConnectorJar.CONNECTOR_ID, target));
+                config: { uri: "%s", fail_writes: true%s }
+                """.formatted(TARGET, E2eConnectorJar.CONNECTOR_ID, target, targetSettings));
         resources.put(PIPELINE + ".tap.yml", """
                 version: tapstate/v1
                 kind: pipeline
