@@ -18,6 +18,10 @@ import verdict
 
 
 CACHE_SETUP_STEPS = {"Restore the selected Maven cache", "Verify the selected Maven cache"}
+DOCUMENT_CONTENT_FIELDS = (
+    "nest_live_initial_roots", "nest_live_verified_final_roots",
+    "join_live_initial_facts", "join_live_verified_final_facts",
+)
 
 
 def missing_batch_reason(folder, job):
@@ -162,6 +166,14 @@ def collect(inputs, artifacts, attempt, job_results, *, jobs=(), artifact_index=
             row["evidence"] = {"artifact": artifact["name"], "artifact_id": artifact.get("id"),
                                "result_path": raw_path if (artifacts / artifact["name"] / raw_path).is_file()
                                else "run/summary.json"}
+        for arm in report.arms_for(row).values():
+            # Full documents remain in the linked batch result.
+            documents = {field: arm.pop(field) for field in DOCUMENT_CONTENT_FIELDS if field in arm}
+            if documents:
+                arm["document_evidence"] = {
+                    field: {"count": len(value), "sha256": catalog.digest(value)}
+                    for field, value in documents.items()
+                }
     if blocked_cache_batches:
         result["case_verdicts"] = verdict.case_verdicts(result["results"], reference)
     result["repeat_counts"] = dict(Counter(row["status"] for row in result["results"]))

@@ -295,6 +295,11 @@ class ActionsRunTest(unittest.TestCase):
             root = Path(directory)
             folder = root / "performance-batch-1-0"
             (folder / "run").mkdir(parents=True)
+            documents = ['{"_id":1,"children":[1,2]}', '{"_id":2,"children":[3]}']
+            rows[0]["nest_live_initial_roots"] = documents
+            raw_result = folder / "run" / good / "1" / "result.json"
+            raw_result.parent.mkdir(parents=True)
+            runner.write_json(raw_result, rows[0])
             (folder / "environment.txt").write_text("Image ubuntu24 version-1\nModel name: Fixture CPU\n")
             index = root / "artifacts.json"
             runner.write_json(index, {"artifacts": [
@@ -331,6 +336,12 @@ class ActionsRunTest(unittest.TestCase):
                 self.assertEqual(attempt, data["github_attempt"])
                 self.assertEqual({"completed": 2, "failed": 1}, data["case_counts"])
                 self.assertEqual({"failed": 2, "completed": 4}, data["repeat_counts"])
+                first = data["results"][0]
+                self.assertNotIn("nest_live_initial_roots", first)
+                self.assertEqual({"count": 2, "sha256": catalog.digest(documents)},
+                                 first["document_evidence"]["nest_live_initial_roots"])
+                self.assertEqual(f"run/{good}/1/result.json", first["evidence"]["result_path"])
+                self.assertEqual(documents, json.loads(raw_result.read_text())["nest_live_initial_roots"])
                 self.assertEqual(readback_failure, data["results"][2]["reason"])
                 self.assertIn("different target keys", markdown)
                 self.assertNotIn("x" * 300, markdown)
