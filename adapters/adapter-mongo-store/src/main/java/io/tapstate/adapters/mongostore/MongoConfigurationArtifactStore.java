@@ -438,12 +438,14 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     /** The caller has already advanced the CONFIG version in this transaction. */
     private void requireClearingInputsUnchanged(ClientSession session, List<ArtifactWrite> writes, Set<String> removals) {
         if (writes.isEmpty() && removals.isEmpty()) return;
+        var clearing = SystemCollections.PIPELINE_INTENTS.on(database)
+                .find(session, new Document("purgeState", true).append("deleted", false)).into(new ArrayList<>());
+        if (clearing.isEmpty()) return;
         var cache = bindings.cachePreparationForTransaction(session).orElse(null);
         if (cache == null) return;
         String cluster = cache.businessScope().clusterId();
         var intentStore = new MongoPipelineIntentStore(client, database, cluster, bindings);
-        var pending = intentStore.loadClearingForAuthoring(session, cache);
-        if (pending.isEmpty()) return;
+        var pending = intentStore.decodeClearingForAuthoring(session, cache, clearing);
 
         Map<String, List<Resource>> replacements = new LinkedHashMap<>();
         for (var write : writes) {

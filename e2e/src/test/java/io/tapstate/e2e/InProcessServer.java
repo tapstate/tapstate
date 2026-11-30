@@ -433,6 +433,32 @@ final class InProcessServer implements ServerHandle {
         return false;
     }
 
+    /** Injects an owned fault after HTTP admission and before the real atomic authoring write. */
+    AutoCloseable aroundAuthoringWrite(Runnable before, Runnable after) throws ReflectiveOperationException {
+        var services = new java.util.HashSet<io.tapstate.control.core.ApplyService>();
+        for (var owner : refreshedContexts) {
+            if (owner.isActive() && belongsToThisServer(owner))
+                services.addAll(owner.getBeansOfType(io.tapstate.control.core.ApplyService.class).values());
+        }
+        if (services.size() != 1) throw new AssertionError("expected one native apply service: " + services.size());
+        var service = services.iterator().next();
+        var selected = service.getClass().getDeclaredField("store");
+        selected.setAccessible(true);
+        var original = selected.get(service);
+        var armed = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var observed = java.lang.reflect.Proxy.newProxyInstance(io.tapstate.spi.store.ArtifactStore.class.getClassLoader(),
+                new Class<?>[]{io.tapstate.spi.store.ArtifactStore.class}, (proxy, method, args) -> {
+                    boolean write = (method.getName().equals("saveAll") || method.getName().equals("writeAll"))
+                            && armed.compareAndSet(true, false);
+                    if (write) before.run();
+                    try { return method.invoke(original, args); }
+                    catch (java.lang.reflect.InvocationTargetException failed) { throw failed.getCause(); }
+                    finally { if (write) after.run(); }
+                });
+        selected.set(service, observed);
+        return () -> selected.set(service, original);
+    }
+
     /** Observe the real selected guard on its executing thread; the original check always runs. */
     AutoCloseable observeManagedAuthorization(java.util.function.Consumer<String> before,
             java.util.function.BiConsumer<String, java.util.Map<String, Object>> after) {
