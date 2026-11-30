@@ -546,6 +546,17 @@ class MongoCachePipelineRebuildsIT {
 
     @Test void reservedSharedRecoveryBlocksFullAndRetirementEvenAfterTheSourceReferenceWasRemoved() {
         withFixture(f -> {
+            var intent = f.configuration.intents().load("flow").orElseThrow();
+            var marker = seedSharedGate(f, f.scope, MongoCapturePreparationFacts.RecoveryPhase.RESERVED);
+            assertThat(f.configuration.intents().compareAndSet(f.scope, intent.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, intent.desired().revision(), false))).isTrue();
+            var stopping = f.configuration.intents().loadForActuation("flow").orElseThrow();
+            assertThat(stopping.scope()).isEqualTo(f.scope);
+            assertThat(stopping.desired().targetState()).isEqualTo(PipelineState.STOPPED);
+            assertThat(stopping.desired().purgeState()).isFalse();
+            assertThat(f.mapping().get("sharedRecovery")).isEqualTo(marker);
+        });
+        withFixture(f -> {
             var intent=f.configuration.intents().load("flow").orElseThrow();
             assertThat(f.configuration.intents().compareAndSet(f.scope,intent.intentRevision(),
                     new DesiredState("flow",PipelineState.STOPPED,intent.desired().revision(),true))).isTrue();
@@ -560,13 +571,15 @@ class MongoCachePipelineRebuildsIT {
             assertCode(() -> f.configuration.retirements().begin(deletion),IoError.PIPELINE_STATE_REBUILD_REQUIRED);
             assertThat(f.snapshot()).isEqualTo(before);assertThat(f.mapping()).isEqualTo(mapping);assertThat(f.version()).isEqualTo(version);
             var stopped=f.configuration.intents().load("flow").orElseThrow();
-            assertThat(f.configuration.intents().compareAndSet(f.scope,stopped.intentRevision(),
-                    new DesiredState("flow",PipelineState.STOPPED,stopped.desired().revision(),false))).isTrue();
+            assertCode(() -> f.configuration.intents().compareAndSet(f.scope, stopped.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, stopped.desired().revision(), false)),
+                    IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertThat(f.configuration.intents().load("flow")).contains(stopped);
+            assertThat(f.snapshot()).isEqualTo(before);
+            assertThat(f.mapping()).isEqualTo(mapping);
             assertThat(f.mapping().get("sharedRecovery")).isEqualTo(marker);
-            var stopping=f.configuration.intents().loadForActuation("flow").orElseThrow();
-            assertThat(stopping.scope()).isEqualTo(f.scope);
-            assertThat(stopping.desired().targetState()).isEqualTo(PipelineState.STOPPED);
-            assertThat(stopping.desired().purgeState()).isFalse();
+            assertThat(f.version()).isEqualTo(version);
+            assertThat(f.configuration.intents().loadForActuation("flow")).isEmpty();
         });
     }
 
@@ -583,7 +596,8 @@ class MongoCachePipelineRebuildsIT {
                     new DesiredState("flow",PipelineState.STOPPED,stopped.desired().revision(),true))).isTrue();
             var clearing=f.configuration.intents().load("flow").orElseThrow();
             assertThat(f.configuration.intents().compareAndSet(f.scope,clearing.intentRevision(),
-                    new DesiredState("flow",PipelineState.RUNNING,clearing.desired().revision(),true))).isTrue();
+                    new DesiredState("flow", PipelineState.RUNNING, clearing.desired().revision(), true,
+                            clearing.desired().assemblyRevision(), true, f.state().getLong("epoch")))).isTrue();
             assertThat(f.configuration.intents().loadForActuation("flow").orElseThrow().desired().purgeState()).isTrue();
             SystemCollections.PIPELINE_INTENTS.on(f.config).updateOne(new Document("_id","flow"),
                     new Document("$set",new Document("purgeState",false)));
