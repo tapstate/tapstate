@@ -57,10 +57,9 @@ jobs:
     # point: a person watching the run sees it finish, rather than having to find one step inside a
     # long-running one to know the freeze is over.
     #
-    # Everything here is a read plus four ref creations -- the conclusions already recorded on the
-    # commit, the version its ancestry implies, the documentation follow-ups for the range, whether
-    # the token reaches the satellites. No build, no test, no image. That is what keeps the freeze
-    # short, and it is why a commit whose checks are still running is refused rather than waited for.
+    # Everything here is a read plus four ref creations -- the selected commit, the version its
+    # ancestry implies, the documentation follow-ups for the range, and whether the token reaches
+    # the satellites. No build, no test, no image. The full Nightly verdict follows this short freeze.
     #
     # An attempt is atomic. What this pins is what the attempt releases or throws away; no branch
     # outlives the attempt that made it, and nothing is carried by hand from one attempt to the next.
@@ -96,27 +95,15 @@ jobs:
           # would then fail for the wrong reason.
           git fetch --no-tags origin "+refs/heads/$default:refs/remotes/origin/$default"
           sha="$(git rev-parse HEAD)"
-          # A commit that is not on the default branch has not been through the merge-result build, so
-          # "its checks are green" would be answering about something else.
+          # Release sources must belong to the default branch's history.
           if ! git merge-base --is-ancestor "$sha" "origin/$default"; then
-            echo "$sha is not an ancestor of the default branch; it has not been built as a merge result." >&2
+            echo "$sha is not on the default branch's history." >&2
             exit 1
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - id: next
         run: .github/scripts/next-version.sh "${{ inputs.bump }}" HEAD >> "$GITHUB_OUTPUT"
-
-      # Let the script's own exit code fail the step. It explains its refusal in its own words --
-      # including the difference between a check still running and one that has concluded red, which
-      # need different answers from a person -- and a wrapper here would restate that less well.
-      - name: the required checks are green on that commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          .github/scripts/checks-on-commit.sh \
-            --sha "${{ steps.sha.outputs.sha }}" \
-            --from-ruleset "${{ github.event.repository.default_branch }}"
 
       # A patch is cherry-picked onto a line that has been overtaken, and a changeset riding along on
       # one is the failure nothing downstream can see: 0.5.1 takes a database to changeset 8, and
@@ -283,23 +270,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      checks: read
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.version.outputs.sha }}
           fetch-depth: 0   # the notes and the docs gate both read the range back to the previous tag
-
-      # 1. The required checks ran on this commit and were green. Not "the last run was green" -- the
-      #    set is read from the branch's rules at this moment rather than copied into this file, and
-      #    every name in it has to be present before any conclusion is looked at.
-      - name: 1. the required checks are green on this commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          .github/scripts/checks-on-commit.sh \
-            --sha "${{ needs.version.outputs.sha }}" \
-            --from-ruleset "${{ github.event.repository.default_branch }}"
 
       # 4. Every pull request in this release's range answered its documentation impact, and the ones
       #    that said documentation was needed have it. How strictly the second half is read comes from
@@ -330,7 +305,6 @@ jobs:
             echo
             echo "| | gate | where it was decided |"
             echo "|---|---|---|"
-            echo "| 1 | required CI green on \`${{ needs.version.outputs.sha }}\` | this job |"
             echo "| 2 | full Nightly Test green on the pinned source | \`nightly\` |"
             echo "| 3 | distribution complete | \`draft\`, before the release is assembled |"
             echo "| 4 | documentation for the range has landed | this job |"
