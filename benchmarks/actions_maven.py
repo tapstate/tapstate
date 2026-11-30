@@ -21,7 +21,6 @@ DIGEST = re.compile(r"[a-f0-9]{64}")
 CACHE_PREFIX = re.compile(r"perf-maven-v2-Linux-X64-[a-f0-9]{64}-")
 CENTRAL_REQUEST = re.compile(r"^(?:\[INFO\] )?Downloading from central:", re.MULTILINE)
 CENTRAL_429 = re.compile(r"from/to central .*?(?:HTTP Status: 429|status code: 429)", re.IGNORECASE)
-OFFLINE_ARTIFACT_MISS = re.compile(r"in offline mode and the artifact .*? has not been downloaded")
 MAVEN_GOALS = (
     "-pl", "app,e2e", "-am", "-Dtest=BenchmarkRunIT",
     "-Dsurefire.failIfNoSpecifiedTests=false", "-Dapi.version=1.44", "clean", "package",
@@ -94,12 +93,6 @@ def refresh(maven, repository, evidence, stop_at, receipt, env):
         time.sleep(delay)
 
 
-def verify_offline(maven, repository, log_path, stop_at, env):
-    with log_path.open("w", encoding="utf-8") as log:
-        return within_budget(stop_at, [str(maven), "-B", "-o", f"-Dmaven.repo.local={repository}",
-                                       *MAVEN_GOALS], log=log, env=env) == 0
-
-
 def prepare(args):
     args.evidence.mkdir(parents=True, exist_ok=True)
     receipt = {
@@ -149,20 +142,12 @@ def prepare(args):
             shutil.copytree(home, stage / "maven-home")
             maven = stage / "maven-home" / "bin" / "mvn"
             environment = {**os.environ, "MAVEN_HOME": str(maven.parent.parent)}
-            offline_log = args.evidence / "offline.log"
-            verified = False
-            if args.warm_key:
-                receipt["stage"] = "offline-verification"
-                verified = verify_offline(maven, repository, offline_log, args.stop_at, environment)
-                if not verified:
-                    if not OFFLINE_ARTIFACT_MISS.search(offline_log.read_text(errors="replace")):
-                        raise ValueError("The package and benchmark test entry point failed offline")
-                    offline_log.rename(args.evidence / "warm-offline.log")
-            if not verified:
-                receipt["stage"] = "refresh"
-                refresh(maven, repository, args.evidence, args.stop_at, receipt, environment)
-                receipt["stage"] = "offline-verification"
-                if not verify_offline(maven, repository, offline_log, args.stop_at, environment):
+            receipt["stage"] = "refresh"
+            refresh(maven, repository, args.evidence, args.stop_at, receipt, environment)
+            receipt["stage"] = "offline-verification"
+            with (args.evidence / "offline.log").open("w", encoding="utf-8") as log:
+                if within_budget(args.stop_at, [str(maven), "-B", "-o", f"-Dmaven.repo.local={repository}",
+                                                *MAVEN_GOALS], log=log, env=environment):
                     raise ValueError("The package and benchmark test entry point failed offline")
             receipt["stage"] = "cache-save"
             for pattern in ("*.lastUpdated", "resolver-status.properties"):

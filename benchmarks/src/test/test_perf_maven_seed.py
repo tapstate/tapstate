@@ -145,56 +145,6 @@ class MavenSeedTest(unittest.TestCase):
                     self.assertIn(receipt["cache_key"], output.read_text())
                     self.assertFalse((store / "repository" / "resolver-status.properties").exists())
 
-    def test_warm_cache_refreshes_only_when_offline_resolution_needs_an_artifact(self):
-        missing_artifact = (
-            "[ERROR] Cannot access central (https://repo.maven.apache.org/maven2) in offline mode "
-            "and the artifact example:plugin:jar:1 has not been downloaded from it before."
-        )
-        for first_error, expected in ((None, ["-o"]), (missing_artifact, ["-o", "-U", "-o"]),
-                                      ("[ERROR] Compilation failed", ["-o"])):
-            with self.subTest(first_error=first_error), TemporaryDirectory() as directory:
-                root = Path(directory)
-                inputs, _ = write_manifest(root)
-                store = root / "store"
-                maven_home(store / "maven-home")
-                repository = store / "repository"
-                repository.mkdir()
-                (repository / "plugin.jar").write_bytes(b"plugin")
-                key = PREFIX + actions_maven.store_digest(store)
-                args = Namespace(evidence=root / "evidence", inputs=inputs, store=store,
-                                 prefix=PREFIX, warm_key=key, legacy_hit=False, stop_at=1000)
-                output = root / "job-output"
-                env = {"GITHUB_SHA": SHA, "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
-                       "GITHUB_OUTPUT": str(output)}
-                attempts = []
-
-                def command(stop_at, argv, *, log=None, env=None):
-                    if argv[0] == "rsync":
-                        source, target = map(Path, argv[-2:])
-                        (target / "plugin.jar").write_bytes((source / "plugin.jar").read_bytes())
-                        return 0
-                    attempts.append(argv[2])
-                    if len(attempts) == 1 and first_error:
-                        log.write(first_error)
-                        return 1
-                    return 0
-
-                with patch.dict(actions_maven.os.environ, env), \
-                        patch.object(actions_maven, "within_budget", side_effect=command), \
-                        patch("sys.stdout", new_callable=StringIO):
-                    if first_error == "[ERROR] Compilation failed":
-                        with self.assertRaisesRegex(ValueError, "failed offline"):
-                            actions_maven.prepare(args)
-                    else:
-                        actions_maven.prepare(args)
-                self.assertEqual(expected, attempts)
-                receipt = json.loads((args.evidence / "receipt.json").read_bytes())
-                self.assertEqual(int(first_error == missing_artifact), receipt["refresh_attempts"])
-                self.assertEqual(first_error == missing_artifact, (args.evidence / "warm-offline.log").is_file())
-                if output.exists():
-                    self.assertEqual(key[-64:], actions_maven.verify_store(store, receipt["cache_key"]))
-                self.assertEqual(first_error != "[ERROR] Compilation failed", output.exists())
-
     def test_seed_failure_reports_every_repeat_and_its_bound_cause(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
