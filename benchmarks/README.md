@@ -347,8 +347,7 @@ python3 -B benchmarks/runner.py run --suite memory --repeats 3 --rows 96 \
   namespace filter. The source-minus-target deficit compares the measured source
   events with target events visible at the majority frontier marker. The
   failpoint release, delayed commands, eventual acknowledgements, and target
-  readback are recorded separately. The endpoint latency probe correlates
-  each arm's scored events and target acknowledgements within its drain window.
+  readback are recorded separately.
 - Steady Join updates existing keys and reports three equal measurement
   subwindows and logical cardinality. Lifecycle Join stops three times within
   one JVM and observes the target collection during each stopped window. It

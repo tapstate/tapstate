@@ -289,7 +289,7 @@ class BenchmarkRunIT {
         boolean aggregateLatency = caseId.equals("aggregate.live.basic.standard");
         boolean nestLatency = caseId.equals("nest.live.basic.standard") || caseId.equals("nest.live.child-update.standard");
         boolean copyLatency = operators == null
-                && (slowTarget || caseId.equals(HANDOFF) || text(definition, "spec").equals("specs/copy-basic.json"));
+                && (caseId.equals(HANDOFF) || text(definition, "spec").equals("specs/copy-basic.json"));
         boolean latencyProbe = evidence.request.getBoolean("endpoint_latency_probe", org.bson.BsonBoolean.FALSE).getValue()
                 && text(definition, "mode").equals("live-latency")
                 && (mapLatency || jsLatency || filteredLatency || copyLatency || unionLatency || unwindLatency
