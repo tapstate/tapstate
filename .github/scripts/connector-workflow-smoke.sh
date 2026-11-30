@@ -96,7 +96,9 @@ def check(text):
     assert '-Dit.test=' not in text  # No second selector list can drift from source inventory.
 check(workflow)
 assert 'options: [upstream, release]' in nightly and 'default: upstream' in nightly
-assert 'connector-inputs: upstream' in release
+assert 'uses: ./.github/workflows/real-connectors.yml' in nightly
+assert "inputs.connector-inputs != 'release'" in nightly
+assert 'uses: ./.github/workflows/real-connectors.yml' not in release
 assert 'gh workflow run real-connectors.yml' not in release
 mutations = [
     ('  real-connectors:', '  real-connectors-renamed:'),

@@ -15,6 +15,9 @@ on:
       onprem-only:
         type: boolean
         default: false
+      skip-smoke:
+        type: boolean
+        default: false
     secrets:
       RELEASE_SATELLITE_TOKEN:
         required: true
@@ -452,10 +455,12 @@ jobs:
             --web-revision '${{ inputs.web-sha }}' --web-profile onprem \
             --boot-jar-sha256 '${{ needs.server-image.outputs.boot_jar_sha256 }}'
       - name: install the local OCI archive importer
+        if: ${{ !inputs.skip-smoke }}
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends skopeo
       - name: run both checked images with their real Boot entrypoints
+        if: ${{ !inputs.skip-smoke }}
         timeout-minutes: 30
         shell: bash
         run: |
