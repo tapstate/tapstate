@@ -97,10 +97,38 @@ class NightlyGateTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "ended with cancelled"):
             self.gate.require()
 
+    def test_waits_for_default_dispatch_title_to_be_replaced_and_run_to_finish(self):
+        provisional = self.run_record(status="queued", conclusion=None, display_title="Nightly Test")
+        registered = self.run_record(status="in_progress", conclusion=None)
+        self.stage_dispatch(provisional)
+        self.set_jobs(1, ["verify-full-nightly"])
+        observed = iter([provisional, provisional, registered, self.run_record()])
+
+        def read_api(endpoint, *options):
+            if endpoint == f"{self.gate.runs}/1":
+                return next(observed)
+            return self.read_api(endpoint, *options)
+
+        with (
+            patch.dict(NightlyGate.require.__globals__, {"read_json": read_api}),
+            patch.object(self.gate, "dispatch", wraps=self.gate.dispatch) as dispatch,
+            patch("time.sleep"),
+        ):
+            self.gate.require()
+        dispatch.assert_called_once_with()
+        self.assertIn("Passed Nightly Test", self.summary.read_text())
+
     def test_dispatched_run_with_wrong_sha_cannot_pass(self):
         self.stage_dispatch(self.run_record(display_title=f"Full Nightly Test @ {OTHER_SHA}"))
-        with self.assertRaisesRegex(RuntimeError, "identity does not match"):
+        with patch("time.sleep") as sleep, self.assertRaisesRegex(RuntimeError, "identity does not match"):
             self.gate.require()
+        sleep.assert_not_called()
+
+    def test_default_dispatch_title_cannot_pass_if_registration_never_finishes(self):
+        self.stage_dispatch(self.run_record(status="queued", conclusion=None, display_title="Nightly Test"))
+        with patch("time.monotonic", side_effect=[0, 1, 30]):
+            with self.assertRaisesRegex(RuntimeError, "identity does not match"):
+                self.gate.require()
 
     def test_first_attempt_failure_blocks_release_despite_a_green_rerun(self):
         self.runs = [self.run_record(run_attempt=2)]

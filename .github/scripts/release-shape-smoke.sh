@@ -334,6 +334,8 @@ done
 has "and refuses a branch that exists"    version 'already exists'
 
 # The Nightly verdict precedes the production builds, which still verify their own assets.
+hasnt "the pin temporarily omits required main CI lookups" version 'checks-on-commit[.]sh|\-\-from-ruleset'
+hasnt "the release gates temporarily omit required main CI lookups" gates 'checks-on-commit[.]sh|\-\-from-ruleset|required CI green'
 has "the Nightly gate follows the short pin job" nightly '^    needs: version$'
 has "the Nightly gate receives the pinned source" nightly 'SOURCE_SHA:.*needs[.]version[.]outputs[.]sha'
 has "the Nightly gate runs the dispatch-and-reuse helper" nightly 'run: python3 [.]github/scripts/release-nightly[.]py'

@@ -87,6 +87,9 @@ inputs are verifiable. Release
 then builds the pinned versions and verifies the distribution. CLI, MCP and
 paired OP and Cloud runtime smoke execute in Nightly.
 
+Release temporarily omits the separate required-main-CI status lookups in its
+pin and gates jobs. The full Nightly gate must pass before release builds start.
+
 For a pre-merge OP candidate, select the Runtime work branch and pass the
 matching full Web commit SHA as `candidate-op-web-sha`. Nightly runs the same
 on-prem image and native archive build used for release. Download the archive
