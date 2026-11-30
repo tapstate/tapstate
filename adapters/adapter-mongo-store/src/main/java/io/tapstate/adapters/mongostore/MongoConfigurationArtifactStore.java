@@ -59,6 +59,8 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             .readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true))
             .build();
+    private static final int INVENTORY_ID_BATCH_SIZE = 64;
+    private static final int INVENTORY_ID_BATCH_BYTES = 16 * 1024;
 
     private final MongoClient client;
     private final MongoDatabase database;
@@ -1054,27 +1056,57 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             }
             List<Resource> resources = new ArrayList<>();
             Set<String> exactLookupIds = new HashSet<>();
-            for (Document document : stored) {
-                String id = document.getString("_id");
-                if (!readable.containsKey(id)) continue;
-                try {
-                    // Emptiness is collation-independent; every populated collection still resolves
-                    // the ID under its own collation in this same transaction snapshot.
-                    Document found = find(session, id, populated);
-                    if (found != null) {
-                        Resource resource = readable.get(found.getString("_id"));
+            List<String> readableIds = List.copyOf(readable.keySet());
+            for (int at = 0; at < readableIds.size(); at += INVENTORY_ID_BATCH_SIZE) {
+                var ids = readableIds.subList(at, Math.min(at + INVENTORY_ID_BATCH_SIZE, readableIds.size()));
+                boolean exact = exactInventoryBatch(session, ids, populated);
+                for (String id : ids) {
+                    try {
+                        Resource resource = readable.get(id);
+                        if (!exact) {
+                            Document found = find(session, id, populated);
+                            if (found == null) continue;
+                            resource = readable.get(found.getString("_id"));
+                        }
                         if (resource != null) {
                             resources.add(resource);
-                            // Only this key was proven to resolve to itself under every collection's collation.
                             if (id.equals(resource.id())) exactLookupIds.add(id);
                         }
+                    } catch (TapstateException failure) {
+                        if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
                     }
-                } catch (TapstateException failure) {
-                    if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
                 }
             }
             return new ReadableInventory(resources, Optional.empty(), Optional.empty(), exactLookupIds);
         });
+    }
+
+    private boolean exactInventoryBatch(ClientSession session, List<String> ids, Set<String> populated) {
+        // Three bytes per UTF-16 code unit bounds the UTF-8 size, including surrogate pairs.
+        if (ids.stream().mapToLong(id -> 3L * id.length()).sum() > INVENTORY_ID_BATCH_BYTES) return false;
+        var filter = new Document("_id", new Document("$in", ids));
+        // The collection's default collation applies to both the indexed match and the comparison
+        // against every requested ID. Java equality then distinguishes an exact ID from an alias.
+        var matching = new Document("$filter", new Document("input", new Document("$literal", ids))
+                .append("as", "requestedId").append("cond", new Document("$eq", List.of("$$requestedId", "$_id"))));
+        var boundedId = new Document("$cond", List.of(
+                new Document("$lte", List.of(new Document("$strLenBytes", "$_id"), INVENTORY_ID_BATCH_BYTES)),
+                "$_id", false));
+        var stages = List.of(new Document("$match", filter),
+                new Document("$project", new Document("_id", boundedId).append("matches", matching)));
+        var remaining = new HashSet<>(ids);
+        for (var entry : collections.entrySet()) {
+            if (!populated.contains(entry.getKey())) continue;
+            try (var cursor = entry.getValue().aggregate(session, stages).batchSize(INVENTORY_ID_BATCH_SIZE).iterator()) {
+                while (cursor.hasNext()) {
+                    var row = cursor.next();
+                    if (!(row.get("_id") instanceof String id)
+                            || !row.getList("matches", String.class).equals(List.of(id))
+                            || !remaining.remove(id)) return false;
+                }
+            }
+        }
+        return remaining.isEmpty();
     }
 
     @Override public ReadableInventory readableInventory(String kind, String id) {
