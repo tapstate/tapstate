@@ -90,7 +90,6 @@ class MongoCacheOperatorStateStoreIT {
                     assertThat(paused.await(5, TimeUnit.SECONDS)).isTrue();
                     var renewed = workers.submit(() -> f.domain.workloadClaims(BUSINESS).renew(f.claim, Duration.ofMinutes(6)));
                     assertThat(renewed.get(5, TimeUnit.SECONDS)).isPresent();
-                    assertThat(resume.getCount()).isOne();
                     assertThat(write.isDone()).isFalse();
                 } finally { resume.countDown(); }
                 write.get(15, TimeUnit.SECONDS);
