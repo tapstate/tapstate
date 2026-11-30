@@ -314,7 +314,13 @@ jobs:
             docker image inspect mongo:7.0 --format '{{json .RepoDigests}}' > "$output/mongo-image.json"
           export MAVEN_ARGS="${MAVEN_ARGS:+$MAVEN_ARGS }-Dmaven.repo.local=$STORE/repository"
           bash "$budget_script" "application build" mvn -B -o -T 2 -pl app,e2e -am -DskipTests package > "$output/build.log" 2>&1
-          sha256sum app/target/app-0.8.0-boot.jar "$RUNNER_TEMP/connectors/"*.jar > "$output/artifacts.sha256"
+          mapfile -t boot_jars < <(find app/target -maxdepth 1 -type f -name 'app-*-boot.jar')
+          if (( ${#boot_jars[@]} != 1 )); then
+            printf 'Expected exactly one packaged application boot JAR.\n' >&2
+            exit 1
+          fi
+          boot_jar=${boot_jars[0]}
+          sha256sum "$boot_jar" "$RUNNER_TEMP/connectors/"*.jar > "$output/artifacts.sha256"
           if (( STOP_AT <= $(date +%s) )); then
             printf 'The batch budget expired before measurement.\n' > "$output/expired.txt"
             exit 124
@@ -327,7 +333,7 @@ jobs:
             --manifest "$RUNNER_TEMP/performance-inputs/manifest.json" --batch "$BATCH" \
             --stop-at-epoch-seconds "$STOP_AT" --endpoint-latency-probe --backlog-completion-probe \
             --snapshot-completion-probe --offline "${diagnostic_probes[@]}" \
-            --connectors "$RUNNER_TEMP/connectors" --output "$output/run"
+            --boot-jar "$boot_jar" --connectors "$RUNNER_TEMP/connectors" --output "$output/run"
       - name: Upload batch evidence
         uses: actions/upload-artifact@v4
         if: always()

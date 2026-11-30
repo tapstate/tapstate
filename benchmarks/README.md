@@ -197,13 +197,16 @@ git status --short
 git rev-parse HEAD
 java -version
 mvn -B -pl app,cli,e2e -am -DskipTests package
-java -jar cli/target/cli-0.8.0.jar --version
+version=$(sed -n 's:.*<revision>\([^<]*\)</revision>.*:\1:p' pom.xml)
+boot_jar="app/target/app-${version}-boot.jar"
+cli_jar="cli/target/cli-${version}.jar"
+java -jar "$cli_jar" --version
 
 evidence=$(mktemp -d "${TMPDIR:-/tmp}/tapstate-perf.XXXXXXXX")
 python3 -B deploy/cloud/prepare-test-inputs.py --mongodb-only --with-dummy \
   --output "$evidence/connectors"
 git rev-parse HEAD > "$evidence/revision.txt"
-shasum -a 256 app/target/app-0.8.0-boot.jar cli/target/cli-0.8.0.jar \
+shasum -a 256 "$boot_jar" "$cli_jar" \
   "$evidence/connectors/"*.jar > "$evidence/artifacts.sha256"
 python3 -B benchmarks/runner.py list --format json > "$evidence/catalog.json"
 ```
@@ -225,7 +228,7 @@ for case_id in mixed.snapshot.double-map.standard copy.live.basic.standard \
     > "$evidence/$case_id.definition.json"
   python3 -B benchmarks/runner.py run --id "$case_id" --repeats 1 \
     --rows 96 --backlog-events 20 --rate 8 --measurement-seconds 6 \
-    --timeout-seconds 90 --boot-jar app/target/app-0.8.0-boot.jar \
+    --timeout-seconds 90 --boot-jar "$boot_jar" \
     --connectors "$evidence/connectors" --output "$evidence/$case_id"
 done
 ```

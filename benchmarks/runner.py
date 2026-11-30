@@ -204,7 +204,13 @@ def run_entries(entries, binding, args, manifest=None):
     deadline = getattr(args, "stop_at_epoch_seconds", None)
     if deadline is not None and deadline <= time.time():
         raise ValueError("The batch measurement deadline has already expired")
-    if not args.boot_jar.is_file() or not args.connectors.is_dir():
+    boot_jar = args.boot_jar
+    if boot_jar is None:
+        packaged = [path for path in (ROOT / "app/target").glob("app-*-boot.jar") if path.is_file()]
+        if len(packaged) != 1:
+            raise ValueError("Expected one packaged application boot JAR; use --boot-jar to select it")
+        boot_jar = packaged[0]
+    if not boot_jar.is_file() or not args.connectors.is_dir():
         raise ValueError("Supply the candidate OP boot jar and pinned connector directory")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -225,7 +231,7 @@ def run_entries(entries, binding, args, manifest=None):
     write_json(request_file, request)
     command = [
         "mvn", "-B", "-pl", "e2e", "-am", "-Dtest=BenchmarkRunIT", "-Dsurefire.failIfNoSpecifiedTests=false",
-        f"-Dtapstate.e2e.boot-jar={args.boot_jar.resolve()}",
+        f"-Dtapstate.e2e.boot-jar={boot_jar.resolve()}",
         f"-Dtapstate.benchmarks.request={request_file}",
         f"-Dtapstate.e2e.resource-owner={run_id}",
         "-Dapi.version=1.44", "test",
@@ -465,7 +471,7 @@ def main():
     execute.add_argument("--manifest", type=Path)
     execute.add_argument("--batch", type=int, default=0)
     execute.add_argument("--connectors", type=Path, required=True)
-    execute.add_argument("--boot-jar", type=Path, default=ROOT / "app/target/app-0.8.0-boot.jar")
+    execute.add_argument("--boot-jar", type=Path, help="Select the candidate boot JAR when more than one is present.")
     execute.add_argument("--output", type=Path, required=True)
     execute.add_argument("--offline", action="store_true")
     execute.add_argument("--endpoint-latency-probe", action="store_true",
