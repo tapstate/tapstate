@@ -546,6 +546,17 @@ class MongoCachePipelineRebuildsIT {
 
     @Test void reservedSharedRecoveryBlocksFullAndRetirementEvenAfterTheSourceReferenceWasRemoved() {
         withFixture(f -> {
+            var intent = f.configuration.intents().load("flow").orElseThrow();
+            var marker = seedSharedGate(f, f.scope, MongoCapturePreparationFacts.RecoveryPhase.RESERVED);
+            assertThat(f.configuration.intents().compareAndSet(f.scope, intent.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, intent.desired().revision(), false))).isTrue();
+            var stopping = f.configuration.intents().loadForActuation("flow").orElseThrow();
+            assertThat(stopping.scope()).isEqualTo(f.scope);
+            assertThat(stopping.desired().targetState()).isEqualTo(PipelineState.STOPPED);
+            assertThat(stopping.desired().purgeState()).isFalse();
+            assertThat(f.mapping().get("sharedRecovery")).isEqualTo(marker);
+        });
+        withFixture(f -> {
             var intent=f.configuration.intents().load("flow").orElseThrow();
             assertThat(f.configuration.intents().compareAndSet(f.scope,intent.intentRevision(),
                     new DesiredState("flow",PipelineState.STOPPED,intent.desired().revision(),true))).isTrue();
@@ -560,13 +571,15 @@ class MongoCachePipelineRebuildsIT {
             assertCode(() -> f.configuration.retirements().begin(deletion),IoError.PIPELINE_STATE_REBUILD_REQUIRED);
             assertThat(f.snapshot()).isEqualTo(before);assertThat(f.mapping()).isEqualTo(mapping);assertThat(f.version()).isEqualTo(version);
             var stopped=f.configuration.intents().load("flow").orElseThrow();
-            assertThat(f.configuration.intents().compareAndSet(f.scope,stopped.intentRevision(),
-                    new DesiredState("flow",PipelineState.STOPPED,stopped.desired().revision(),false))).isTrue();
+            assertCode(() -> f.configuration.intents().compareAndSet(f.scope, stopped.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, stopped.desired().revision(), false)),
+                    IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertThat(f.configuration.intents().load("flow")).contains(stopped);
+            assertThat(f.snapshot()).isEqualTo(before);
+            assertThat(f.mapping()).isEqualTo(mapping);
             assertThat(f.mapping().get("sharedRecovery")).isEqualTo(marker);
-            var stopping=f.configuration.intents().loadForActuation("flow").orElseThrow();
-            assertThat(stopping.scope()).isEqualTo(f.scope);
-            assertThat(stopping.desired().targetState()).isEqualTo(PipelineState.STOPPED);
-            assertThat(stopping.desired().purgeState()).isFalse();
+            assertThat(f.version()).isEqualTo(version);
+            assertThat(f.configuration.intents().loadForActuation("flow")).isEmpty();
         });
     }
 
@@ -583,7 +596,8 @@ class MongoCachePipelineRebuildsIT {
                     new DesiredState("flow",PipelineState.STOPPED,stopped.desired().revision(),true))).isTrue();
             var clearing=f.configuration.intents().load("flow").orElseThrow();
             assertThat(f.configuration.intents().compareAndSet(f.scope,clearing.intentRevision(),
-                    new DesiredState("flow",PipelineState.RUNNING,clearing.desired().revision(),true))).isTrue();
+                    new DesiredState("flow", PipelineState.RUNNING, clearing.desired().revision(), true,
+                            clearing.desired().assemblyRevision(), true, f.state().getLong("epoch")))).isTrue();
             assertThat(f.configuration.intents().loadForActuation("flow").orElseThrow().desired().purgeState()).isTrue();
             SystemCollections.PIPELINE_INTENTS.on(f.config).updateOne(new Document("_id","flow"),
                     new Document("$set",new Document("purgeState",false)));
@@ -1713,6 +1727,48 @@ class MongoCachePipelineRebuildsIT {
             SystemCollections.CACHE_JOIN_FACTS.on(f.cache).insertOne(new Document("_id",new Document("placement",new Document("scope",MongoPipelinePreparationFacts.scope(pending.request().targetScope())))).append("untracked",true));
             assertCode(() -> f.configuration.rebuilds().complete(receipt),IoError.PIPELINE_STATE_REBUILD_REQUIRED);
             assertThat(f.mapping()).isEqualTo(before);assertThat(f.version()).isEqualTo(version);
+        });
+    }
+
+    @Test void authoringRetriesAfterAConcurrentClearingStopAndPreservesItsPinnedInputs() {
+        withFixture(f -> {
+            f.advance("flow");
+            var original = f.configuration.artifacts().get("flow").orElseThrow();
+            var replacement = new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    metadata: {description: edit during clearing}
+                    source: []
+                    """);
+            var held = f.configuration.intents().load("flow").orElseThrow();
+            var clear = new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(original), true);
+            var writes = new AtomicInteger();
+            var listener = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    var name = event.getCommandName();
+                    if ((!name.equals("findAndModify") && !name.equals("update"))
+                            || !event.getCommand().getString(name).getValue().equals("configuration_version")) return;
+                    if (writes.incrementAndGet() == 1) {
+                        assertThat(f.configuration.intents().compareAndSetClearingStop(f.scope, held.intentRevision(), clear))
+                                .isEqualTo(PipelineIntentStore.ClearingStopWrite.SAVED);
+                    }
+                }
+            };
+            long before = f.version();
+            var material = SystemCollections.CLUSTER_KEYS.on(f.config).find().first().getString("material");
+            var cipher = new SourceConfigCipher(java.util.Base64.getUrlDecoder().decode(material));
+            try (var observed = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(CONFIG.getReplicaSetUrl()))
+                    .addCommandListener(listener).build())) {
+                var artifacts = new MongoConfigurationArtifactStore(observed, observed.getDatabase(f.config.getName()), cipher);
+                assertCode(() -> artifacts.replace("flow", CanonicalHash.of(original), replacement),
+                        IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            }
+            assertThat(writes.get()).isGreaterThanOrEqualTo(2);
+            assertThat(f.configuration.artifacts().get("flow")).contains(original);
+            assertThat(f.configuration.intents().load("flow").orElseThrow().desired()).isEqualTo(clear);
+            assertThat(f.version()).isEqualTo(before + 1);
         });
     }
 

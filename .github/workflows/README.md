@@ -73,11 +73,19 @@ admission.
 the full Join performance matrix, native CLI and MCP bundles for four
 platforms, the paired Cloud and OP image smoke, release-script self-tests,
 and distribution completeness. A manual run with `reactor-only` validates
-only the full reactor on the selected branch. The release gate requires the
-shared full reactor regression on the pinned release commit; its existing
-required status checks include Sonar. Nightly only stores
-Actions artifacts. GitHub Release, GHCR pushes and Cloud registration belong
-to the separate release workflow.
+only the full reactor on the selected branch. A full dispatch from the default
+branch can pass a `source-sha` on that branch's history to test an earlier commit.
+Nightly only stores Actions artifacts. GitHub Release, GHCR pushes and Cloud
+registration belong to the separate release workflow.
+
+Release requires a successful full Nightly Test for the exact pinned Tapstate
+commit with the default upstream connector inputs. It reuses an eligible
+success, waits for an active run or dispatches the full suite if one has never
+run. An unsuccessful full suite stops release before packaging. Existing
+scheduled and manual runs can qualify when their full coverage and connector
+inputs are verifiable. Release
+then builds the pinned versions and verifies the distribution. CLI, MCP and
+paired OP and Cloud runtime smoke execute in Nightly.
 
 For a pre-merge OP candidate, select the Runtime work branch and pass the
 matching full Web commit SHA as `candidate-op-web-sha`. Nightly runs the same
@@ -92,7 +100,7 @@ are silent.
 
 ## Real connector fixture inputs
 
-The real-connectors workflow is called by Nightly Test and release. Its default
+The real-connectors workflow is called by Nightly Test. Its default
 Nightly input policy builds seven checked upstream connector kinds,
 including `mongodb-atlas` and `aws-rds-mysql`. Connector production uses Maven
 3.9.16 with a verified distribution checksum. Its snapshot manifest, sealed JAR
