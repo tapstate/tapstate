@@ -220,7 +220,14 @@ class NestThrottleCoalescesHotRootIT {
      */
     private long awaitSettledSends(ControlPlane control) {
         long deadline = System.nanoTime() + TIMEOUT.toNanos();
-        long last = recordCount(control);
+        var first = control.recordCount(pipelineId);
+        while (first.isEmpty() && System.nanoTime() - deadline < 0) {
+            sleep(SETTLE_POLL);
+            first = control.recordCount(pipelineId);
+        }
+        long last = first.orElseThrow(() -> new AssertionError(
+                "no record count is published for " + pipelineId + " within the wait bound. metrics: "
+                        + control.metrics(pipelineId)));
         long steadyFor = 0;
         while (System.nanoTime() - deadline < 0) {
             sleep(SETTLE_POLL);
