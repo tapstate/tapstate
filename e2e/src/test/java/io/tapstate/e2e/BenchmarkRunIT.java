@@ -285,12 +285,15 @@ class BenchmarkRunIT {
         boolean filteredLatency = caseId.equals("filter.live.basic.standard");
         boolean unionLatency = caseId.equals("union.live.basic.standard");
         boolean unwindLatency = caseId.equals("unwind.live.basic.standard");
-        boolean joinDimensionLatency = List.of("join.live.hot-update.standard", "join.live.hot-update.wide").contains(caseId);
+        boolean joinWideLatency = caseId.equals("join.live.hot-update.wide")
+                && evidence.request.getBoolean("join_wide_latency_probe", org.bson.BsonBoolean.FALSE).getValue();
+        boolean joinDimensionLatency = caseId.equals("join.live.hot-update.standard") || joinWideLatency;
         boolean aggregateLatency = caseId.equals("aggregate.live.basic.standard");
         boolean nestLatency = caseId.equals("nest.live.basic.standard") || caseId.equals("nest.live.child-update.standard");
         boolean copyLatency = operators == null
                 && (caseId.equals(HANDOFF) || text(definition, "spec").equals("specs/copy-basic.json"));
-        boolean latencyProbe = evidence.request.getBoolean("endpoint_latency_probe", org.bson.BsonBoolean.FALSE).getValue()
+        boolean latencyProbe = (evidence.request.getBoolean("endpoint_latency_probe", org.bson.BsonBoolean.FALSE).getValue()
+                || joinWideLatency)
                 && text(definition, "mode").equals("live-latency")
                 && (mapLatency || jsLatency || filteredLatency || copyLatency || unionLatency || unwindLatency
                         || aggregateLatency || nestLatency || joinDimensionLatency);

@@ -217,6 +217,7 @@ def run_entries(entries, binding, args, manifest=None):
         "connector_dir": str(args.connectors.resolve()),
         "output": str(output),
         "endpoint_latency_probe": getattr(args, "endpoint_latency_probe", False),
+        "join_wide_latency_probe": getattr(args, "join_wide_latency_probe", False),
         "backlog_completion_probe": getattr(args, "backlog_completion_probe", False),
         "snapshot_completion_probe": getattr(args, "snapshot_completion_probe", False),
     }
@@ -469,6 +470,8 @@ def main():
     execute.add_argument("--offline", action="store_true")
     execute.add_argument("--endpoint-latency-probe", action="store_true",
                          help="Observe source events and target confirmations on supported MongoDB live cases.")
+    execute.add_argument("--join-wide-latency-probe", action="store_true",
+                         help="Explicitly enable the experimental endpoint latency probe for Join hot-update wide.")
     execute.add_argument("--backlog-completion-probe", action="store_true",
                          help="Observe source tails and final acknowledgements on supported fixed backlog cases.")
     execute.add_argument("--snapshot-completion-probe", action="store_true",

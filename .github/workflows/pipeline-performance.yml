@@ -24,6 +24,10 @@ on:
       baseline_version:
         description: Previously published baseline version, or leave empty for the current release
         type: string
+      join_wide_latency_probe:
+        description: Enable the experimental Join hot-update wide latency probe for this manual run
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -284,6 +288,7 @@ jobs:
         if: steps.budget.outputs.run == 'true'
         env:
           STOP_AT: ${{ steps.budget.outputs.stop-at }}
+          JOIN_WIDE_LATENCY_PROBE: ${{ github.event_name == 'workflow_dispatch' && inputs.join_wide_latency_probe }}
         shell: bash
         run: |
           set -euo pipefail
@@ -314,10 +319,14 @@ jobs:
             printf 'The batch budget expired before measurement.\n' > "$output/expired.txt"
             exit 124
           fi
+          diagnostic_probes=()
+          if [[ "$JOIN_WIDE_LATENCY_PROBE" == 'true' ]]; then
+            diagnostic_probes+=(--join-wide-latency-probe)
+          fi
           python3 -B benchmarks/runner.py run \
             --manifest "$RUNNER_TEMP/performance-inputs/manifest.json" --batch "$BATCH" \
             --stop-at-epoch-seconds "$STOP_AT" --endpoint-latency-probe --backlog-completion-probe \
-            --snapshot-completion-probe --offline \
+            --snapshot-completion-probe --offline "${diagnostic_probes[@]}" \
             --connectors "$RUNNER_TEMP/connectors" --output "$output/run"
       - name: Upload batch evidence
         uses: actions/upload-artifact@v4

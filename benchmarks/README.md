@@ -246,6 +246,10 @@ For both Join hot-update profiles, each dimension change with affected facts
 contributes one sample after the last required fact acknowledgement. The probe
 checks every fact key, the updated dimension value or deletion, and source
 history. The benchmark independently verifies the final target rows.
+The formal Join hot-update wide case uses the original MongoDB connector for
+RSS measurement. To collect supplemental endpoint latency, use
+`--join-wide-latency-probe` or enable the Join wide latency probe in a manual
+Pipeline Performance run.
 For Aggregate, each confirmed group state contributes one sample. Its start is
 the first source event in the consecutive group of changes covered by that
 confirmation. The report retains source-event coverage as well as group
