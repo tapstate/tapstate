@@ -308,7 +308,7 @@ jobs:
           bash "$budget_script" "MongoDB image inspection" \
             docker image inspect mongo:7.0 --format '{{json .RepoDigests}}' > "$output/mongo-image.json"
           export MAVEN_ARGS="${MAVEN_ARGS:+$MAVEN_ARGS }-Dmaven.repo.local=$STORE/repository"
-          bash "$budget_script" "application build" mvn -B -o -pl app,e2e -am -DskipTests package > "$output/build.log" 2>&1
+          bash "$budget_script" "application build" mvn -B -o -T 2 -pl app,e2e -am -DskipTests package > "$output/build.log" 2>&1
           sha256sum app/target/app-0.8.0-boot.jar "$RUNNER_TEMP/connectors/"*.jar > "$output/artifacts.sha256"
           if (( STOP_AT <= $(date +%s) )); then
             printf 'The batch budget expired before measurement.\n' > "$output/expired.txt"
