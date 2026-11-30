@@ -110,10 +110,10 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         return Optional.ofNullable(intents.find(session, new Document("_id", pipelineId)).first()).map(this::decode);
     }
 
-    List<PipelineIntentSnapshot> loadClearingForAuthoring(ClientSession session, CachePreparation checkedCache) {
+    List<PipelineIntentSnapshot> decodeClearingForAuthoring(ClientSession session, CachePreparation checkedCache,
+            List<Document> clearing) {
         if (!session.hasActiveTransaction()) throw new IllegalStateException("clearing inputs require the authoring transaction");
-        return intents.find(session, new Document("purgeState", true).append("deleted", false))
-                .map(row -> decodeCurrent(session, row, checkedCache)).into(new ArrayList<>());
+        return clearing.stream().map(row -> decodeCurrent(session, row, checkedCache)).toList();
     }
     void rebindStopped(ClientSession session, io.tapstate.spi.store.PipelineCacheRecovery recovery, String pipelineHash) {
         var target = recovery.targetScope();

@@ -6,10 +6,9 @@
 #
 # One dispatch, two halves, with a person in the middle:
 #
-#   1. machine   work out the version -> write it into all six places that pin it -> build and smoke
-#                four native CLI binaries -> build both server image architectures into a local
-#                archive -> pass the applicable gates -> build and push the pinned Cloud dev candidate and
-#                create a DRAFT release, which is private and creates no tag
+#   1. machine   pin the source and version -> require full Nightly Test for that source -> package
+#                four native CLI binaries and both image architectures -> verify the distribution
+#                -> create a DRAFT release -> build and push the pinned Cloud dev candidate
 #   2. person    validate the Cloud dev image by digest, then read the draft on the Releases page,
 #                edit the body if it needs it, and Approve or Reject in Actions
 #   3. machine   publish the draft, which creates the tag -> push the image archive -> point the
@@ -76,7 +75,6 @@ jobs:
       tag: ${{ steps.next.outputs.tag }}
       is_latest: ${{ steps.next.outputs.is_latest }}
       sha: ${{ steps.sha.outputs.sha }}
-      full_ci_already_required: ${{ steps.sha.outputs.full_ci_already_required }}
       web_sha: ${{ steps.web-pin.outputs.sha }}
       # The tag the version was counted up from. Two jobs downstream need the same range -- the
       # documentation gate and the notes -- and working it out a second time is a second chance to
@@ -105,10 +103,6 @@ jobs:
             exit 1
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          # Earlier commits already had to pass the full reactor in their main build.
-          if [[ ! -f .github/ci-fast-integration.json ]]; then
-            echo "full_ci_already_required=true" >> "$GITHUB_OUTPUT"
-          fi
 
       - id: next
         run: .github/scripts/next-version.sh "${{ inputs.bump }}" HEAD >> "$GITHUB_OUTPUT"
@@ -239,56 +233,53 @@ jobs:
             echo "A fix goes to the default branch, and the next attempt starts from there."
           } >> "$GITHUB_STEP_SUMMARY"
 
-  cli-native:
+  nightly:
     needs: version
+    name: Require full Nightly Test for the pinned commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    concurrency:
+      group: release-nightly-${{ needs.version.outputs.sha }}
+      queue: max
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release-nightly.py
+          sparse-checkout-cone-mode: false
+      - name: Reuse or dispatch the exact full Nightly run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.version.outputs.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: python3 .github/scripts/release-nightly.py "$SOURCE_SHA" "$DEFAULT_BRANCH"
+
+  cli-native:
+    needs: [version, nightly]
     uses: ./.github/workflows/cli-native.yml
     with:
       source-sha: ${{ needs.version.outputs.sha }}
       release-version: ${{ needs.version.outputs.version }}
+      skip-smoke: true
 
   release-images:
-    needs: version
+    needs: [version, nightly]
     uses: ./.github/workflows/release-images.yml
     with:
       source-sha: ${{ needs.version.outputs.sha }}
       web-sha: ${{ needs.version.outputs.web_sha }}
       release-version: ${{ needs.version.outputs.version }}
+      skip-smoke: true
     secrets:
       RELEASE_SATELLITE_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
       CLOUD_ARTIFACT_KEY: ${{ secrets.CLOUD_ARTIFACT_KEY }}
 
-  connectors:
-    needs: version
-    uses: ./.github/workflows/real-connectors.yml
-    with:
-      source-sha: ${{ needs.version.outputs.sha }}
-      connector-inputs: upstream
-    secrets:
-      ENTERPRISE_CONNECTORS_READ_TOKEN: ${{ secrets.ENTERPRISE_CONNECTORS_READ_TOKEN }}
-      TAPSTATE_ATLAS_TEST_URI: ${{ secrets.TAPSTATE_ATLAS_TEST_URI }}
-      TAPSTATE_ATLAS_STANDARD_URI: ${{ secrets.TAPSTATE_ATLAS_STANDARD_URI }}
-
-  join-perf:
-    needs: version
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/join-perf.yml
-    with:
-      source-sha: ${{ needs.version.outputs.sha }}
-      trend-workflow: release.yml
-
-  reactor-regression:
-    needs: version
-    uses: ./.github/workflows/reactor-regression.yml
-    with:
-      source-sha: ${{ needs.version.outputs.sha }}
-      full-ci-already-verified: ${{ needs.version.outputs.full_ci_already_required == 'true' }}
-
   gates:
-    # The reactor regression, native CLI, paired Cloud/OP smoke, connector shards and full join matrix must
-    # succeed in this run on the selected source before the draft or approval can open.
-    needs: [version, reactor-regression, connectors, join-perf, cli-native, release-images]
+    needs: [version, nightly, cli-native, release-images]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -298,16 +289,6 @@ jobs:
         with:
           ref: ${{ needs.version.outputs.sha }}
           fetch-depth: 0   # the notes and the docs gate both read the range back to the previous tag
-
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: release-tooling
-          sparse-checkout: .github/scripts/release-gate-selftests.sh
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: The gates still decide the way they are supposed to
-        run: bash release-tooling/.github/scripts/release-gate-selftests.sh
 
       # 1. The required checks ran on this commit and were green. Not "the last run was green" -- the
       #    set is read from the branch's rules at this moment rather than copied into this file, and
@@ -350,13 +331,11 @@ jobs:
             echo "| | gate | where it was decided |"
             echo "|---|---|---|"
             echo "| 1 | required CI green on \`${{ needs.version.outputs.sha }}\` | this job |"
-            echo "| 2 | release smoke green | \`cli-native\` and \`cloud-image\` |"
+            echo "| 2 | full Nightly Test green on the pinned source | \`nightly\` |"
             echo "| 3 | distribution complete | \`draft\`, before the release is assembled |"
             echo "| 4 | documentation for the range has landed | this job |"
             echo "| 5 | release notes assemble | draft, before the release is assembled |"
-            echo "| 6 | real-connector lane green on that commit | \`connectors\` |"
             echo "| 7 | satellite token reaches every satellite | this job |"
-            echo "| 8 | join performance lane green on that commit | \`join-perf\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   cloud-dev:
@@ -917,7 +896,7 @@ jobs:
     # Guarded on the version output rather than on the pin job's result: a pin that failed part way
     # through creating four refs is exactly the case with orphans to clear, and its job result is
     # `failure`. The output exists as soon as the version was computed, which is before any ref.
-    needs: [version, cloud-dev, draft, approve, publish, satellites, cloud-ghcr, roadmap, write-back]
+    needs: [version, nightly, cloud-dev, draft, approve, publish, satellites, cloud-ghcr, roadmap, write-back]
     if: >-
       always()
       && needs.version.outputs.version != ''

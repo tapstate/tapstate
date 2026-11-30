@@ -1,4 +1,5 @@
 [
+  {"module": "e2e", "class": "io.tapstate.e2e.AuthoringRequiresItsOriginalGlobalScopeIT"},
   {"module": "app", "class": "io.tapstate.app.AlertNotificationPlannerIT", "method": "aLongCloudEpisodeSendsFaultAndRecoveryEmail"},
   {"module": "app", "class": "io.tapstate.app.CloudClusterContextCarriesTheCurrentEgressAddressIT"},
   {"module": "app", "class": "io.tapstate.app.PipelineLaunchLatencyIT", "method": "nativeLaunchStagesKeepTheirRequestCostsVisible"},
