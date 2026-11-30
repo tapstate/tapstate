@@ -45,7 +45,7 @@ class AuthoringRequiresItsOriginalGlobalScopeIT {
                     () -> notes.insertOne(global))) {
                 var refused = control.sourceResponse("POST", "/api/artifacts:apply", drafts, null);
                 assertThat(refused.statusCode()).as(refused.body()).isEqualTo(500);
-                assertThat(((Map<?, ?>) JsonReader.parse(refused.body())).get("code")).isEqualTo("TS0480030");
+                assertThat(Document.parse(refused.body())).containsEntry("code", "TS0480030");
             }
             assertThat(SystemCollections.SOURCES.on(database).find(new Document("_id", "scope_input")).first()).isNull();
             assertThat(SystemCollections.SOURCES.on(database).find(new Document("_id", "scope_target")).first()).isNull();

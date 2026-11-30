@@ -25,6 +25,7 @@ import io.tapstate.spi.store.ArtifactMutation;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ArtifactWrite;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelinePreparation;
 import io.tapstate.spi.store.PipelineStateMapping;
 import io.tapstate.spi.store.StoredArtifactRecord;
@@ -454,40 +455,46 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         }
         Map<String, Optional<Document>> known = new HashMap<>();
         for (var intent : pending) {
-            var desired = intent.desired();
-            if (desired.targetState() != PipelineState.STOPPED
-                    && !(desired.targetState() == PipelineState.RUNNING && desired.reassemble())) continue;
-            String pipelineId = intent.scope().pipelineId();
-            var row = mappings.find(session, new Document("_id", pipelineId)).first();
-            var mapping = MongoPipelineStateMappings.decode(pipelineId, row);
-            var preparation = MongoPipelinePreparationFacts.decode(pipelineId, row, cluster);
-            boolean sameGeneration = mapping.stateGeneration() == intent.scope().stateGeneration();
-            if (sameGeneration && preparation.phase() != PipelinePreparation.Phase.COMPLETE) continue;
-            boolean activePrepared = mapping.phase() == PipelineStateMapping.Phase.ACTIVE && sameGeneration
-                    && intent.scope().equals(preparation.scope());
-
-            Document stored = known.computeIfAbsent(pipelineId, id -> Optional.ofNullable(find(session, id)))
-                    .orElseThrow(() -> unreadable(pipelineId, "references"));
-            if (!(decode(stored) instanceof PipelineResource root)) throw unreadable(pipelineId, "references");
-            String pinnedHash = desired.revision();
-            String currentHash = stored.getString("contentHash");
-            var proposed = replacements.getOrDefault(pipelineId, List.of());
-            boolean changesRoot = proposed.stream().anyMatch(candidate -> !CanonicalHash.of(candidate).equals(currentHash));
-            if (removals.contains(pipelineId)) throw clearingInputConflict(pipelineId, pipelineId);
-            if (activePrepared && !pinnedHash.equals(currentHash)) {
-                if (changesRoot) {
-                    if (proposed.stream().allMatch(candidate -> candidate instanceof PipelineResource
-                            && pinnedHash.equals(CanonicalHash.of(candidate)))) {
-                        throw new TapstateException(IoError.PIPELINE_CLEAR_UNPROVEN, Map.of("pipeline", pipelineId), null);
-                    }
-                    throw clearingInputConflict(pipelineId, pipelineId);
-                }
-                // The drifted definition cannot identify the accepted dependency closure.
-                continue;
-            }
-            if (changesRoot) throw clearingInputConflict(pipelineId, pipelineId);
-            requireClearingClosurePreserved(session, root, activePrepared, replacements, removals, known);
+            requireClearingIntentUnchanged(session, intent, cluster, replacements, removals, known);
         }
+    }
+
+    private void requireClearingIntentUnchanged(ClientSession session, PipelineIntentSnapshot intent, String cluster,
+            Map<String, List<Resource>> replacements, Set<String> removals, Map<String, Optional<Document>> known) {
+        var desired = intent.desired();
+        if (desired.targetState() != PipelineState.STOPPED
+                && !(desired.targetState() == PipelineState.RUNNING && desired.reassemble())) return;
+        String pipelineId = intent.scope().pipelineId();
+        var row = mappings.find(session, new Document("_id", pipelineId)).first();
+        var mapping = MongoPipelineStateMappings.decode(pipelineId, row);
+        var preparation = MongoPipelinePreparationFacts.decode(pipelineId, row, cluster);
+        boolean sameGeneration = mapping.stateGeneration() == intent.scope().stateGeneration();
+        if (sameGeneration && preparation.phase() != PipelinePreparation.Phase.COMPLETE) return;
+        boolean activePrepared = mapping.phase() == PipelineStateMapping.Phase.ACTIVE && sameGeneration
+                && intent.scope().equals(preparation.scope());
+
+        Document stored = known.computeIfAbsent(pipelineId, id -> Optional.ofNullable(find(session, id)))
+                .orElseThrow(() -> unreadable(pipelineId, "references"));
+        if (!(decode(stored) instanceof PipelineResource root)) throw unreadable(pipelineId, "references");
+        if (removals.contains(pipelineId)) throw clearingInputConflict(pipelineId, pipelineId);
+
+        String pinnedHash = desired.revision();
+        String currentHash = stored.getString("contentHash");
+        boolean drifted = activePrepared && !pinnedHash.equals(currentHash);
+        requireClearingRootUnchanged(pipelineId, pinnedHash, currentHash, drifted,
+                replacements.getOrDefault(pipelineId, List.of()));
+        // The drifted definition cannot identify the accepted dependency closure.
+        if (!drifted) requireClearingClosurePreserved(session, root, activePrepared, replacements, removals, known);
+    }
+
+    private static void requireClearingRootUnchanged(String pipelineId, String pinnedHash, String currentHash,
+            boolean drifted, List<Resource> proposed) {
+        if (proposed.stream().noneMatch(candidate -> !CanonicalHash.of(candidate).equals(currentHash))) return;
+        if (drifted && proposed.stream().allMatch(candidate -> candidate instanceof PipelineResource
+                && pinnedHash.equals(CanonicalHash.of(candidate)))) {
+            throw new TapstateException(IoError.PIPELINE_CLEAR_UNPROVEN, Map.of("pipeline", pipelineId), null);
+        }
+        throw clearingInputConflict(pipelineId, pipelineId);
     }
 
     private void requireClearingClosurePreserved(ClientSession session, Resource root, boolean allowDependencyRepair,
