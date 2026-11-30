@@ -72,6 +72,8 @@ args = sys.argv[1:]
 if 'sonar:sonar' not in args or '-Dsonar.projectKey=tapstate' not in args:
     print('unexpected scanner invocation', file=sys.stderr)
     sys.exit(2)
+if '-Dsonar.projectVersion=1.2.3' not in args:
+    sys.exit('the recorded main version was lost before scanning')
 wait = False
 timeout = 300
 for arg in args:

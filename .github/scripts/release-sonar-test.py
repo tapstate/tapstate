@@ -133,6 +133,7 @@ esac
         curl.chmod(0o755)
         maven = root / "mvn"
         maven.write_text("""#!/usr/bin/env bash
+set -e
 [[ " $* " == *' -Dsonar.branch.name=main '* ]]
 [[ " $* " == *' -Dsonar.projectVersion=1.2.3 '* ]]
 [[ " $* " == *" -Dsonar.scm.revision=$FIXTURE_SHA "* ]]
