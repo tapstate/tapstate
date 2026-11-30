@@ -74,7 +74,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         var beans = context.getDefaultListableBeanFactory();
         beans.setConversionService(org.springframework.boot.convert.ApplicationConversionService.getSharedInstance());
         beans.registerSingleton("nativeBusinessContext", this);
-        port = new ThreeLayerStorePort(configuration, original, this::preparePipeline, this::prepareStartIntent, true);
+        port = new ThreeLayerStorePort(configuration, original, this::prepareStartIntent);
         beans.registerSingleton("storePort", port);
         beans.registerSingleton("storageBindingStore", configuration.bindings());
         var diagnosticCandidate = parent.getBeanProvider(IsolatedConnectionDiagnostics.class).getIfAvailable();
@@ -219,8 +219,13 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 && ownership.hasLocalWriterLease(original);
     }
 
-    private void preparePipeline(PipelineIntentScope scope) {
+    private void prepareStartIntent(PipelineIntentScope scope, long intentRevision, PipelinePreparationInputs captured) {
         original.requireBusiness();
+        var preparer = context.getBean(PipelineFirstStatePreparer.class);
+        if (captured != null) {
+            preparer.prepareForStartIntent(scope, captured, intentRevision);
+            return;
+        }
         var snapshot = ReadOnlyArtifactSnapshot.capture(context.getBean(ArtifactStore.class));
         var authored = StoredArtifacts.requirePipeline(snapshot, scope.pipelineId());
         var expanded = PipelineInlining.inline(authored, snapshot);
@@ -228,16 +233,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         expanded.sourceIds().forEach(id -> sources.put(id, StoredArtifacts.requireSource(snapshot, id)));
         var models = SourceModelSnapshot.capture(scope.pipelineId(), sources.values(), port.schemas());
         var inputs = models.preparationInputs(scope, authored, expanded, sources);
-        preparePipeline(scope, inputs);
-    }
-
-    private void preparePipeline(PipelineIntentScope scope, PipelinePreparationInputs inputs) {
-        original.requireBusiness();
-        context.getBean(PipelineFirstStatePreparer.class).prepare(scope, inputs);
-    }
-    private void prepareStartIntent(PipelineIntentScope scope, PipelinePreparationInputs inputs) {
-        original.requireBusiness();
-        context.getBean(PipelineFirstStatePreparer.class).prepareForStartIntent(scope, inputs);
+        preparer.prepareForStartIntent(scope, inputs, intentRevision);
+        preparer.verifyRetainedSources(scope, inputs);
     }
     private StoreBackedDerivedSchemas.Command modelCommand(String pipeline, PipelineActuationOwnership ownership) {
         return modelCommand(pipeline, ownership, false);
@@ -672,9 +669,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         }
 
         @Bean PipelineConnectorExecutions pipelineConnectorExecutions(NativeBusinessContext owner,
-                ConnectorProvisioner connectors) {
+                ConnectorProvisioner connectors, ClusterProperties cluster) {
             return new PipelineConnectorExecutions(owner.configuration.intents(), owner.configuration.capturePreparations(),
-                    owner.configuration.requiredNotes(), owner.memberStorage.sourceViews(), connectors, owner::captureRecoveryPinned);
+                    owner.configuration.requiredNotes(), owner.memberStorage.sourceViews(), connectors, owner::captureRecoveryPinned,
+                    cluster.getWorkloadClaimTtl());
         }
         @Bean(destroyMethod = "close") PipelineCaptureCoordinator pipelineCaptureCoordinator(NativeBusinessContext owner,
                 NodeSessionLease node, ExecutionAuthorization authorization, CaptureOwnership ownership, ClusterProperties cluster,
@@ -898,7 +896,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 HazelcastInstance member, HazelcastExecutionPlans plans, RebuildAdmission admission, Clock clock, ClusterProperties cluster, HazelcastProperties hz,
                 ConnectorProvisioner connectors, Engine engine, PipelineCaptureCoordinator captures, PipelineAlertRuntime alerts,
                 ScopedSinkStateProvider resourceAlerts, ProcessObservationWriter observationWrites, PeriodicObservations periodicObservations,
-                PipelineConvergences pipelineConvergences, CloudRuntimeSettings cloud, PipelineConnectorExecutions connectorExecutions) {
+                PipelineConvergences pipelineConvergences, CloudRuntimeSettings cloud, PipelineConnectorExecutions connectorExecutions,
+                NativePipelineRunProgressPublisher runProgress, io.tapstate.core.logging.SecretRedactor redactor) {
             var operators = new HazelcastOperatorReadiness(member, Duration.ofSeconds(60));
             HazelcastOperatorReadiness.bindTerminalRead(member,
                     original -> !actuator.hasPendingSubmission(original.pipelineId()), owner.memberStorage::requireNode);
@@ -941,7 +940,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             return ConvergenceDriver.scoped(converger, observations, samples, export,
                     () -> owner.active.get() && node.active() && (cluster.getProfile() == ClusterProperties.Profile.SINGLE || membership.businessEligible()),
                     ownership, new ConvergenceDriver.ScopedPorts(owner.configuration.intents(), owner.original.cache(),
-                            owner.memberStorage::requireNode, pass -> actuator.forPass(pass, ports), pass -> {
+                            owner.memberStorage::requireNode, pass -> actuator.forPass(pass, ports, runProgress), pass -> {
                                 if (admission instanceof ClusterRebuildAdmission rebuildAdmission) {
                                     rebuildAdmission.observeScope(pass.scope(), () -> owner.pipelineLogWindow(pass.scope().pipelineId()));
                                 }
@@ -958,7 +957,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                                         try (var ignored = ownership.enterPass(intent.scope())) {
                                             rebuilds.resume(intent.scope(), engine.captureRun(pipelineId).map(Engine.Run::operatorManifest));
                                         }
-                                    }), observationSampling, observationWrites, stopped), periodicObservations, pipelineConvergences);
+                                    }), observationSampling, observationWrites, stopped), periodicObservations, pipelineConvergences)
+                    .withRunProgress(runProgress).withFailureRedactor(redactor);
         }
         @Bean(destroyMethod = "close") PipelineStatusDiagnostics nativePipelineStatusDiagnostics(NativeBusinessContext owner, Engine engine,
                 PipelineActuationOwnership ownership, HazelcastExecutionPlans plans, HazelcastInstance member) {
@@ -966,6 +966,15 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     owner.configuration.intents(), owner.configuration.preparations(), engine, ownership, owner.active::get,
                     owner.original.cache()::pipelineStates,
                     new NativePipelineLifecycleState(engine, plans, ExecutionAuthorization.of(member)::observedAuthorization, owner.active::get));
+        }
+        @Bean io.tapstate.control.core.PipelineRunProgressQuery nativePipelineRunProgressQuery(NativeBusinessContext owner) {
+            return new NativePipelineRunProgressQuery(owner.original.preparation().businessScope(),
+                    owner.configuration.intents(), owner.configuration.preparations(), owner.active::get, owner.original.cache());
+        }
+        @Bean(destroyMethod = "close") NativePipelineRunProgressPublisher pipelineRunProgressPublisher(
+                NativeBusinessContext owner, HazelcastInstance member, Engine engine) {
+            return new NativePipelineRunProgressPublisher(owner.original.cache(), owner.original.preparation().businessScope(),
+                    owner.configuration.intents(), owner.memberStorage::requireNode, member, engine);
         }
         @Bean(initMethod = "start", destroyMethod = "")
         RetiredPipelinePayloadCleanup retiredPipelinePayloadCleanup(NativeBusinessContext owner, NodeSessionLease node) {

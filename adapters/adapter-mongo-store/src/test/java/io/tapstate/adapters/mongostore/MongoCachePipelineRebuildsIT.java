@@ -32,6 +32,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.*;
 
@@ -545,6 +546,17 @@ class MongoCachePipelineRebuildsIT {
 
     @Test void reservedSharedRecoveryBlocksFullAndRetirementEvenAfterTheSourceReferenceWasRemoved() {
         withFixture(f -> {
+            var intent = f.configuration.intents().load("flow").orElseThrow();
+            var marker = seedSharedGate(f, f.scope, MongoCapturePreparationFacts.RecoveryPhase.RESERVED);
+            assertThat(f.configuration.intents().compareAndSet(f.scope, intent.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, intent.desired().revision(), false))).isTrue();
+            var stopping = f.configuration.intents().loadForActuation("flow").orElseThrow();
+            assertThat(stopping.scope()).isEqualTo(f.scope);
+            assertThat(stopping.desired().targetState()).isEqualTo(PipelineState.STOPPED);
+            assertThat(stopping.desired().purgeState()).isFalse();
+            assertThat(f.mapping().get("sharedRecovery")).isEqualTo(marker);
+        });
+        withFixture(f -> {
             var intent=f.configuration.intents().load("flow").orElseThrow();
             assertThat(f.configuration.intents().compareAndSet(f.scope,intent.intentRevision(),
                     new DesiredState("flow",PipelineState.STOPPED,intent.desired().revision(),true))).isTrue();
@@ -559,13 +571,15 @@ class MongoCachePipelineRebuildsIT {
             assertCode(() -> f.configuration.retirements().begin(deletion),IoError.PIPELINE_STATE_REBUILD_REQUIRED);
             assertThat(f.snapshot()).isEqualTo(before);assertThat(f.mapping()).isEqualTo(mapping);assertThat(f.version()).isEqualTo(version);
             var stopped=f.configuration.intents().load("flow").orElseThrow();
-            assertThat(f.configuration.intents().compareAndSet(f.scope,stopped.intentRevision(),
-                    new DesiredState("flow",PipelineState.STOPPED,stopped.desired().revision(),false))).isTrue();
+            assertCode(() -> f.configuration.intents().compareAndSet(f.scope, stopped.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, stopped.desired().revision(), false)),
+                    IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertThat(f.configuration.intents().load("flow")).contains(stopped);
+            assertThat(f.snapshot()).isEqualTo(before);
+            assertThat(f.mapping()).isEqualTo(mapping);
             assertThat(f.mapping().get("sharedRecovery")).isEqualTo(marker);
-            var stopping=f.configuration.intents().loadForActuation("flow").orElseThrow();
-            assertThat(stopping.scope()).isEqualTo(f.scope);
-            assertThat(stopping.desired().targetState()).isEqualTo(PipelineState.STOPPED);
-            assertThat(stopping.desired().purgeState()).isFalse();
+            assertThat(f.version()).isEqualTo(version);
+            assertThat(f.configuration.intents().loadForActuation("flow")).isEmpty();
         });
     }
 
@@ -582,7 +596,8 @@ class MongoCachePipelineRebuildsIT {
                     new DesiredState("flow",PipelineState.STOPPED,stopped.desired().revision(),true))).isTrue();
             var clearing=f.configuration.intents().load("flow").orElseThrow();
             assertThat(f.configuration.intents().compareAndSet(f.scope,clearing.intentRevision(),
-                    new DesiredState("flow",PipelineState.RUNNING,clearing.desired().revision(),true))).isTrue();
+                    new DesiredState("flow", PipelineState.RUNNING, clearing.desired().revision(), true,
+                            clearing.desired().assemblyRevision(), true, f.state().getLong("epoch")))).isTrue();
             assertThat(f.configuration.intents().loadForActuation("flow").orElseThrow().desired().purgeState()).isTrue();
             SystemCollections.PIPELINE_INTENTS.on(f.config).updateOne(new Document("_id","flow"),
                     new Document("$set",new Document("purgeState",false)));
@@ -1715,6 +1730,235 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void authoringRetriesAfterAConcurrentClearingStopAndPreservesItsPinnedInputs() {
+        withFixture(f -> {
+            f.advance("flow");
+            var original = f.configuration.artifacts().get("flow").orElseThrow();
+            var replacement = new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    metadata: {description: edit during clearing}
+                    source: []
+                    """);
+            var held = f.configuration.intents().load("flow").orElseThrow();
+            var clear = new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(original), true);
+            var writes = new AtomicInteger();
+            var listener = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    var name = event.getCommandName();
+                    if ((!name.equals("findAndModify") && !name.equals("update"))
+                            || !event.getCommand().getString(name).getValue().equals("configuration_version")) return;
+                    if (writes.incrementAndGet() == 1) {
+                        assertThat(f.configuration.intents().compareAndSetClearingStop(f.scope, held.intentRevision(), clear))
+                                .isEqualTo(PipelineIntentStore.ClearingStopWrite.SAVED);
+                    }
+                }
+            };
+            long before = f.version();
+            var material = SystemCollections.CLUSTER_KEYS.on(f.config).find().first().getString("material");
+            var cipher = new SourceConfigCipher(java.util.Base64.getUrlDecoder().decode(material));
+            try (var observed = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(CONFIG.getReplicaSetUrl()))
+                    .addCommandListener(listener).build())) {
+                var artifacts = new MongoConfigurationArtifactStore(observed, observed.getDatabase(f.config.getName()), cipher);
+                assertCode(() -> artifacts.replace("flow", CanonicalHash.of(original), replacement),
+                        IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            }
+            assertThat(writes.get()).isGreaterThanOrEqualTo(2);
+            assertThat(f.configuration.artifacts().get("flow")).contains(original);
+            assertThat(f.configuration.intents().load("flow").orElseThrow().desired()).isEqualTo(clear);
+            assertThat(f.version()).isEqualTo(before + 1);
+        });
+    }
+
+    @Test void clearingPinsAuthoringDependenciesThroughRegistrationAndCompletion() {
+        withFixture(f -> {
+            f.advance("flow");
+            var request = modelFullRequest(f);
+            var artifacts = f.configuration.artifacts();
+            var target = (SourceResource) artifacts.get("target").orElseThrow();
+            var replacement = new SourceResource("target", null, "mongodb", Map.of("uri", "mongodb://changed.invalid/db"),
+                    null, null, null, null);
+            var view = artifacts.get("reusable_view").orElseThrow();
+            var nextView = new io.tapstate.core.model.ViewResource("reusable_view", null, "order_id", null, null);
+            var unrelated = new io.tapstate.core.model.ViewResource("independent_view", null, "id", null, null);
+
+            assertThat(artifacts.replace(view.id(), CanonicalHash.of(view), view)).isEqualTo(ArtifactMutation.REPLACED);
+            long before = f.version();
+            assertThatThrownBy(() -> artifacts.writeAll(List.of(ArtifactWrite.createOnly(unrelated),
+                    ArtifactWrite.replaceOnly(replacement, CanonicalHash.of(target)))))
+                    .isInstanceOfSatisfying(TapstateException.class, e -> {
+                        assertThat(e.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                        assertThat(e.args()).containsEntry("pipeline", "flow").containsEntry("id", "target");
+                    });
+            assertThat(f.version()).isEqualTo(before);
+            assertThat(artifacts.get("target")).contains(target);
+            assertThat(artifacts.get(unrelated.id())).isEmpty();
+            assertThat(artifacts.create(unrelated)).isEqualTo(ArtifactMutation.CREATED);
+
+            var pending = f.configuration.rebuilds().begin(request);
+            long registered = f.version();
+            assertThat(f.configuration.intents().compareAndSetClearingStop(request.originalScope(),
+                    request.intent().intentRevision(), request.intent().desired()))
+                    .isEqualTo(PipelineIntentStore.ClearingStopWrite.SAVED);
+            assertThat(f.version()).isEqualTo(registered);
+            assertCode(() -> artifacts.replace(view.id(), CanonicalHash.of(view), nextView),
+                    IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertThat(artifacts.get(view.id())).contains(view);
+            var receipt = f.rebuilds().prepare(pending, f.node, TTL, AT);
+            assertThat(f.configuration.rebuilds().complete(receipt).scope()).isEqualTo(request.targetScope());
+            assertThat(artifacts.replace(view.id(), CanonicalHash.of(view), nextView)).isEqualTo(ArtifactMutation.REPLACED);
+        });
+    }
+
+    @Test void aDriftedClearCannotRestoreUnprovenInputsOrBlockOtherWrites() {
+        withFixture(f -> {
+            var rows = SystemCollections.PIPELINES.on(f.config);
+            var key = new Document("_id", "flow");
+            var drifted = rows.find(key).first();
+            assertThat(drifted).isNotNull();
+            String driftedHash = drifted.getString("contentHash");
+            f.advance("flow");
+            var request = modelFullRequest(f);
+            var artifacts = f.configuration.artifacts();
+            var accepted = artifacts.get("flow").orElseThrow();
+            var view = artifacts.get("reusable_view").orElseThrow();
+            var editedView = new io.tapstate.core.model.ViewResource(view.id(), null, "order_id", null, null);
+            var differentPipeline = new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    metadata: {description: Another definition}
+                    source: []
+                    """);
+            assertThat(driftedHash).isNotEqualTo(request.intent().desired().revision());
+            // An older writer could leave this previously published row behind after accepting the clear.
+            assertThat(rows.replaceOne(key, drifted).getModifiedCount()).isOne();
+            long before = f.version();
+
+            assertCode(() -> artifacts.delete("flow", driftedHash), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertCode(() -> artifacts.replace("flow", driftedHash, differentPipeline),
+                    IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertThat(f.version()).isEqualTo(before);
+            assertThat(rows.find(key).first()).isEqualTo(drifted);
+            assertThat(artifacts.get(view.id())).contains(view);
+
+            assertThat(artifacts.replace(view.id(), CanonicalHash.of(view), editedView)).isEqualTo(ArtifactMutation.REPLACED);
+            assertCode(() -> artifacts.replace("flow", driftedHash, accepted), IoError.PIPELINE_CLEAR_UNPROVEN);
+            assertCode(() -> artifacts.writeAll(List.of(ArtifactWrite.replaceOnly(accepted, driftedHash),
+                    ArtifactWrite.replaceOnly(view, CanonicalHash.of(editedView)))), IoError.PIPELINE_CLEAR_UNPROVEN);
+            var independent = new io.tapstate.core.model.ViewResource("independent_view", null, "id", null, null);
+            assertThat(artifacts.create(independent)).isEqualTo(ArtifactMutation.CREATED);
+            assertThat(rows.find(key).first()).isEqualTo(drifted);
+            assertThat(artifacts.get(view.id())).contains(editedView);
+            assertThat(f.version()).isEqualTo(before + 2);
+            assertThat(f.configuration.intents().load("flow")).contains(request.intent());
+        });
+    }
+
+    @Test void aPendingClearCanRestoreAMissingDependencyWithoutChangingValidOnes() {
+        withFixture(f -> {
+            f.advance("flow");
+            var request = modelFullRequest(f);
+            var artifacts = f.configuration.artifacts();
+            var view = artifacts.get("reusable_view").orElseThrow();
+            var target = artifacts.get("target").orElseThrow();
+            var editedTarget = new SourceResource("target", null, "mongodb", Map.of("uri", "mongodb://changed.invalid/db"),
+                    null, null, null, null);
+            var wrongKind = new DslParser().parse("""
+                    version: tapstate/v1
+                    kind: transform
+                    id: reusable_view
+                    type: map
+                    fields: { id: false }
+                    """);
+
+            var key = new Document("_id", view.id());
+            assertThat(SystemCollections.VIEW_DEFINITIONS.on(f.config).deleteOne(key).getDeletedCount()).isOne();
+            long before = f.version();
+            var mapping = f.mapping();
+            assertCode(() -> f.configuration.rebuilds().begin(request), IoError.PIPELINE_INTENT_FENCED);
+            assertCode(() -> artifacts.create(wrongKind), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertThatThrownBy(() -> artifacts.writeAll(List.of(ArtifactWrite.createOnly(view),
+                    ArtifactWrite.replaceOnly(editedTarget, CanonicalHash.of(target)))))
+                    .isInstanceOfSatisfying(TapstateException.class, e -> {
+                        assertThat(e.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+                        assertThat(e.args()).containsEntry("pipeline", "flow").containsEntry("id", "target");
+                    });
+            assertThat(f.version()).isEqualTo(before);
+            assertThat(f.mapping()).isEqualTo(mapping);
+            assertThat(artifacts.get(view.id())).isEmpty();
+            assertThat(artifacts.get(target.id())).contains(target);
+
+            assertThat(artifacts.create(view)).isEqualTo(ArtifactMutation.CREATED);
+            assertThat(f.configuration.intents().load("flow")).contains(request.intent());
+            var pending = f.configuration.rebuilds().begin(request);
+            assertThat(pending.request()).isEqualTo(request);
+        });
+    }
+
+    @Test void rebuildClaimsTheRevisionBeforeAlertWritesCanInvalidateInputValidation() {
+        withFixture(f -> {
+            var request = f.request(0);
+            var writes = new AtomicInteger();
+            var listener = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    var name = event.getCommandName();
+                    if (!name.equals("findAndModify") && !name.equals("update")) return;
+                    if (!event.getCommand().getString(name).getValue().equals("configuration_version")) return;
+                    if (writes.incrementAndGet() == 1) {
+                        // An independent writer commits just before the rebuild sends its first version write.
+                        f.config.getCollection("configuration_version").updateOne(new Document("_id", "configuration"),
+                                new Document("$inc", new Document("alertWriteFence", 1L)));
+                    }
+                }
+            };
+            try (var client = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(CONFIG.getReplicaSetUrl()))
+                    .addCommandListener(listener).build())) {
+                var store = observedRebuilds(f, client);
+                long before = f.version();
+                var first = store.begin(request);
+                assertThat(store.begin(request).preparationId()).isEqualTo(first.preparationId());
+                assertThat(writes).hasValue(1);
+                assertThat(f.version()).isEqualTo(before + 1);
+            }
+        });
+    }
+
+    @Test void aRacingBeginRollsBackItsProvisionalRevisionAndReturnsTheWinner() {
+        withFixture(f -> {
+            var request = f.request(0);
+            var winner = new java.util.concurrent.atomic.AtomicReference<PipelineRebuildPreparation>();
+            var listener = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    if (event.getCommandName().equals("findAndModify") && winner.get() == null) {
+                        // Commit through a separate client between replay detection and the reservation.
+                        winner.set(f.configuration.rebuilds().begin(request));
+                    }
+                }
+            };
+            try (var client = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(CONFIG.getReplicaSetUrl()))
+                    .addCommandListener(listener).build())) {
+                var before = f.version();
+                var replay = observedRebuilds(f, client).begin(request);
+                assertThat(winner.get()).isNotNull();
+                assertThat(replay.preparationId()).isEqualTo(winner.get().preparationId());
+                assertThat(f.version()).isEqualTo(before + 1);
+            }
+        });
+    }
+
+    private static MongoPipelineStateRebuilds observedRebuilds(Fixture f, MongoClient client) {
+        var db = client.getDatabase(f.config.getName());
+        var material = SystemCollections.CLUSTER_KEYS.on(f.config).find().first().getString("material");
+        var cipher = SourceConfigCipherProvider.fixed(new SourceConfigCipher(java.util.Base64.getUrlDecoder().decode(material)));
+        return new MongoPipelineStateRebuilds(client, db, "cluster-a", new MongoStorageBindingStore(client, db, cipher),
+                new MongoConfigurationArtifactStore(client, db, cipher), ACTIVE);
+    }
+
     @Test void saturationAtBeginReservesBothOriginalMappingWrites() {
         withFixture(f -> {
             SystemCollections.OPERATOR_GENERATIONS.on(f.config).updateOne(new Document("_id","flow"),new Document("$set",new Document("noteWriteFence",Long.MAX_VALUE-2)));
@@ -1889,11 +2133,15 @@ class MongoCachePipelineRebuildsIT {
 
     private static void withFixture(Scenario scenario) { withFixture(false, scenario); }
     private static void withFixture(boolean shared, Scenario scenario) {
+        withFixture(CONFIG::getReplicaSetUrl, CACHE::getReplicaSetUrl, shared, scenario);
+    }
+
+    static void withFixture(Function<String, String> configUri, Function<String, String> cacheUri, boolean shared, Scenario scenario) {
         String suffix=UUID.randomUUID().toString().replace("-","");String configName="rebuild_cfg_"+suffix,cacheName="rebuild_cache_"+suffix;
-        try(var configClient=MongoClients.create(CONFIG.getReplicaSetUrl());var cacheClient=MongoClients.create(CACHE.getReplicaSetUrl())) {
+        try(var configClient=MongoClients.create(configUri.apply(configName));var cacheClient=MongoClients.create(cacheUri.apply(cacheName))) {
             var cfg=configClient.getDatabase(configName);var cache=cacheClient.getDatabase(cacheName);
-            var settings=new MongoConnectionSettings(CONFIG.getReplicaSetUrl(configName),null,Duration.ofSeconds(5));
-            var connection=new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,CACHE.getReplicaSetUrl(cacheName),cacheName,null);
+            var settings=new MongoConnectionSettings(configUri.apply(configName),null,Duration.ofSeconds(5));
+            var connection=new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,cacheUri.apply(cacheName),cacheName,null);
             try(var configuration=MongoConfigurationBootstrap.prepare(settings,"cluster-a","installation-a","setup-a",1);
                 var domain=MongoCacheDomain.connect(connection,Duration.ofSeconds(5),"rebuild-test")) {
                 var master=new SourceResource(StorageBinding.defaultSourceId(StorageBinding.Mode.OP),null,"mongodb",Map.of("uri","mongodb://master.invalid/master"),null,null,null,null);
@@ -1914,7 +2162,7 @@ class MongoCachePipelineRebuildsIT {
             } finally {cfg.drop();cache.drop();}
         } catch(RuntimeException|Error failure){throw failure;}catch(Exception failure){throw new AssertionError(failure);}
     }
-    private record Fixture(MongoConfigurationDomain configuration,MongoDatabase config,MongoClient cacheClient,MongoDatabase cache,MongoCacheDomain domain,
+    record Fixture(MongoConfigurationDomain configuration,MongoDatabase config,MongoClient cacheClient,MongoDatabase cache,MongoCacheDomain domain,
             StorageBinding.Connection connection,CacheBusinessScope business,PipelineIntentScope scope,WorkloadClaimFence node) {
         void initialSharedSource() { initialSharedSource("flow"); }
         void initialSharedSource(String id) {
@@ -1968,5 +2216,5 @@ class MongoCachePipelineRebuildsIT {
         Map<String,List<Document>> snapshot(){var result=new java.util.TreeMap<String,List<Document>>();for(var table:SystemCollections.values())if(table.database()==SystemCollections.Database.CACHE&&table!=SystemCollections.CACHE_CONNECTOR_ARTIFACTS)
             result.put(table.name(),table.on(cache).find().sort(new Document("_id",1)).into(new ArrayList<>()));return result;}
     }
-    @FunctionalInterface private interface Scenario{void run(Fixture fixture)throws Exception;}
+    @FunctionalInterface interface Scenario{void run(Fixture fixture)throws Exception;}
 }

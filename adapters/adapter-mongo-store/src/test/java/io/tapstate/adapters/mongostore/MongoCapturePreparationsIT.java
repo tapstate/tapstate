@@ -181,7 +181,7 @@ class MongoCapturePreparationsIT {
             var owner = new RequiredNoteOwner(scope.bindingVersion(), "pdk.chain." + chain,
                     RequiredNoteOwner.Kind.CHAIN, chain, 0);
             var candidate = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE, "mysql", "2.0",
-                    hash, new RequiredNoteScope(owner, 1), captureId, chain);
+                    hash, new RequiredNoteScope(owner, 1), captureId, chain, original.canonicalChainId());
 
             var request = new CapturePreparationRequest(scope, f.request.originalPipeline(), f.request.originalNode(),
                     f.request.sourceId(), f.request.inputs(),
@@ -266,6 +266,26 @@ class MongoCapturePreparationsIT {
             assertCode(() -> captures.inspectSharedOrigin(f.scope, source.id(), sourceHash, null, pipelineHash),
                     IoError.PIPELINE_INTENT_FENCED);
             assertThat(f.controls().countDocuments()).isEqualTo(2);
+        });
+    }
+
+    @Test
+    void legacyRoutingRequiresTheNamedMembershipAndRejectsOrphanedProgress() {
+        withFixture(CapturePreparation.Mode.SHARED_SRS, f -> {
+            var created = f.preparations().createFirst(f.issue(f.request));
+            var original = f.request.pipeline();
+            var key = new SrsConsumerKey(created.preparation().chainId(), original.pipelineId(), f.request.sourceId());
+            var context = new SrsConsumerContext(key, original.stateGeneration());
+            var consumers = f.domain.runtimeSrs(f.scope, ACTIVE).consumers();
+
+            assertThat(consumers.findMembership(key)).isEmpty();
+            var member = consumers.attach(context, 0, Set.of("orders"), f.request.originalPipeline()).orElseThrow();
+            assertThat(consumers.findMembership(key)).contains(member);
+            assertThat(consumers.findMembership(new SrsConsumerKey(key.miningChainId(), "newcomer", key.sourceId()))).isEmpty();
+
+            var rows = SystemCollections.SRS_CONSUMERS.on(f.cache);
+            assertThat(rows.deleteOne(new Document("_id.consumer", key.consumerId())).getDeletedCount()).isOne();
+            assertCode(() -> consumers.findMembership(key), IoError.SRS_CONSUMER_UNAVAILABLE);
         });
     }
 
@@ -645,7 +665,7 @@ class MongoCapturePreparationsIT {
     @Test void knownCaptureInAnotherCacheIncarnationCannotRecreateLostNecessaryNotes() {
         withFixture(CapturePreparation.Mode.SHARED_SRS,f -> {
             var source=(SourceResource)f.configuration.artifacts().get("input").orElseThrow();
-            String chain=io.tapstate.core.model.canonical.SourceCaptureIdentity.resolve(source.connector(),source.config(),null);
+            String chain=io.tapstate.core.model.canonical.SourceCaptureIdentity.pipelineShared(source.connector(), source.config(), null, Map.of());
             String capture=io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain);
             var previous=new CapturePreparation(new CacheBusinessScope(f.scope.clusterId(),f.scope.bindingVersion(),UUID.randomUUID().toString()),CapturePreparation.Mode.SHARED_SRS,
                     chain,capture,io.tapstate.core.model.canonical.SourceCaptureIdentity.physical(source.connector(),source.config()),UUID.randomUUID().toString());

@@ -23,6 +23,7 @@ import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.spi.store.StorageSetupScope;
 import io.tapstate.testsupport.RequiresDocker;
+import org.bson.BsonDocument;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.MongoDBContainer;
@@ -345,7 +346,7 @@ class MongoPipelineIntentStoreIT {
                     new Document("$set", new Document("cachePreparation", MongoPipelinePreparationFacts.encode(preparation))));
             var desired = intent(PipelineState.RUNNING, false, false, null);
             assertThat(domain.intents().compareAndSet(scope, 0, desired)).isTrue();
-            var commands = new ArrayList<org.bson.BsonDocument>();
+            var commands = new ArrayList<BsonDocument>();
             var listener = new CommandListener() {
                 @Override public void commandStarted(CommandStartedEvent event) { commands.add(event.getCommand().clone()); }
             };
@@ -358,17 +359,16 @@ class MongoPipelineIntentStoreIT {
                 var store = new MongoPipelineIntentStore(client, db, scope.clusterId(), new MongoStorageBindingStore(client, db, ciphers));
                 commands.clear();
                 assertThat(store.loadForActuation(scope.pipelineId())).contains(new PipelineIntentSnapshot(scope, 1, desired));
-                System.out.println("ACTUATION_READ commands=" + commands.stream().map(command -> command.getFirstKey()).toList());
-                assertThat(commands).hasSize(1);
-                assertThat(commands.getFirst().getString("aggregate").getValue()).isEqualTo("pipeline_intents");
-                assertThat(commands.getFirst().getDocument("readConcern").getString("level").getValue()).isEqualTo("snapshot");
-                assertThat(commands.getFirst().containsKey("txnNumber")).isFalse();
-                assertThat(commands.stream().map(command -> command.getFirstKey()).toList()).containsExactly("aggregate");
+                assertThat(commands).extracting(BsonDocument::getFirstKey).containsExactly("listCollections", "aggregate");
+                var snapshot = commands.getLast();
+                assertThat(snapshot.getString("aggregate").getValue()).isEqualTo("pipeline_intents");
+                assertThat(snapshot.getDocument("readConcern").getString("level").getValue()).isEqualTo("snapshot");
+                assertThat(snapshot.containsKey("txnNumber")).isFalse();
                 var stopped = intent(PipelineState.STOPPED, false, false, null);
                 assertThat(domain.intents().compareAndSet(scope, 1, stopped)).isTrue();
                 commands.clear();
                 assertThat(store.loadForActuation(scope.pipelineId())).contains(new PipelineIntentSnapshot(scope, 2, stopped));
-                assertThat(commands).hasSize(1);
+                assertThat(commands).extracting(BsonDocument::getFirstKey).containsExactly("aggregate");
             }
         });
     }
@@ -603,11 +603,12 @@ class MongoPipelineIntentStoreIT {
     @Test
     void stopThenStartCoalescesIntoOneLatestValueWithTheOriginalOneTimeStamp() {
         withConfiguration((domain, database, scope) -> {
+            readyForActuation(domain, database, scope);
             var store = domain.intents();
-            assertThat(store.compareAndSet(scope, 0, intent(PipelineState.STOPPED, true, false, null))).isTrue();
-            assertThat(store.compareAndSet(scope, 1, intent(PipelineState.RUNNING, true, true, 12L))).isTrue();
+            assertThat(store.compareAndSet(scope, 1, intent(PipelineState.STOPPED, true, false, null))).isTrue();
+            assertThat(store.compareAndSet(scope, 2, intent(PipelineState.RUNNING, true, true, 12L))).isTrue();
             assertThat(store.load("flow")).get().satisfies(snapshot -> {
-                assertThat(snapshot.intentRevision()).isEqualTo(2);
+                assertThat(snapshot.intentRevision()).isEqualTo(3);
                 assertThat(snapshot.scope()).isEqualTo(scope);
                 assertThat(snapshot.desired().revision()).isEqualTo(HASH);
                 assertThat(snapshot.desired().purgeState()).isTrue();
@@ -701,9 +702,38 @@ class MongoPipelineIntentStoreIT {
             assertThat(store.compareAndSet(scope, 0, intent(PipelineState.STOPPED, true, false, null))).isFalse();
             var staleHash = new DesiredState("flow", PipelineState.STOPPED, "old-artifact-hash", true);
             assertThat(store.compareAndSet(scope, 1, staleHash)).isFalse();
+            assertThat(store.compareAndSetClearingStop(scope, 1, staleHash))
+                    .isEqualTo(io.tapstate.spi.store.PipelineIntentStore.ClearingStopWrite.VERSION_CONFLICT);
             assertThat(store.load("flow")).contains(new PipelineIntentSnapshot(scope, 1, desired));
             assertThat(revision(database)).isEqualTo(before);
             assertThat(mapping(database)).isEqualTo(mapping);
+        });
+    }
+
+    @Test
+    void retainedControlUsesTheExactRunAtTheExpectedIntentRevision() {
+        withConfiguration((domain, database, scope) -> {
+            var store = domain.intents();
+            String assembly = "a".repeat(64);
+            var running = new DesiredState("flow", PipelineState.RUNNING, HASH, false, assembly, false);
+            assertThat(store.compareAndSet(scope, 0, running)).isTrue();
+            var edited = new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: flow\nsource: []\n"
+                    + "settings: { read_mode: snapshot_only }\n");
+            assertThat(CanonicalHash.of(edited)).isNotEqualTo(HASH);
+            assertThat(domain.artifacts().replace("flow", HASH, edited)).isEqualTo(io.tapstate.spi.store.ArtifactMutation.REPLACED);
+
+            long before = revision(database);
+            var pause = new DesiredState("flow", PipelineState.PAUSED, HASH, false, assembly, false);
+            var wrongAssembly = new DesiredState("flow", PipelineState.PAUSED, HASH, false, null, false);
+            assertThat(store.compareAndSet(scope, 0, pause)).isFalse();
+            assertThat(store.compareAndSet(scope, 1, wrongAssembly)).isFalse();
+            assertThat(store.load("flow")).contains(new PipelineIntentSnapshot(scope, 1, running));
+            assertThat(revision(database)).isEqualTo(before);
+
+            assertThat(store.compareAndSet(scope, 1, pause)).isTrue();
+            assertThat(store.compareAndSet(scope, 2, pause)).isFalse();
+            assertThat(store.compareAndSet(scope, 2,
+                    new DesiredState("flow", PipelineState.STOPPED, HASH, false, assembly, false))).isTrue();
         });
     }
 

@@ -8,13 +8,20 @@ import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.adapters.pdk.PdkCapturePort;
 import io.tapstate.app.fixture.PreparedPinnedSnapshotSource;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.Op;
+import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.runtime.engine.ChainAxes;
+import io.tapstate.runtime.engine.FrontierOrders;
+import io.tapstate.runtime.engine.LevelBounds;
 import io.tapstate.runtime.srs.SnapshotPhase;
+import io.tapstate.runtime.srs.SrsRingReader;
+import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.runtime.srs.SrsSnapshotPreparation;
 import io.tapstate.spi.capture.CaptureConfig;
 import io.tapstate.spi.store.*;
@@ -179,13 +186,13 @@ class PreparedSrsSnapshotIT {
                 var writer = writer(f,member,1); var health = new io.tapstate.runtime.srs.CaptureHealth();
                 try (var source = writer.start(f.port().withStreamPreparation(writer::prepare),f.config(),io.tapstate.spi.capture.CaptureStart.present(),health)) {
                     streamEnded(f,health);
-                    var checkpoint = f.stores.chains().load("mck-chain").orElseThrow().checkpoint();
+                    var checkpoint = f.stores.chains().load(f.chain()).orElseThrow().checkpoint();
                     assertThat(checkpoint.position().token()).isNotBlank();
                     assertThat(checkpoint.tables().get("t1").sequence()).isZero();
                     assertThat(checkpoint.tables().get("t2").sequence()).isEqualTo(-1);
-                    var recorded = f.stores.log().load(io.tapstate.runtime.srs.SrsRingbuffer.ringName("mck-chain","t1"),0).orElseThrow();
+                    var recorded = f.stores.log().load(io.tapstate.runtime.srs.SrsRingbuffer.ringName(f.chain(),"t1"),0).orElseThrow();
                     var key = checkpoint.tables().get("t1").model();
-                    var actual = f.stores.models().requireEvent(key,io.tapstate.runtime.srs.SrsRingbuffer.ringName("mck-chain","t1"),0,recorded.captureFence());
+                    var actual = f.stores.models().requireEvent(key,io.tapstate.runtime.srs.SrsRingbuffer.ringName(f.chain(),"t1"),0,recorded.captureFence());
                     assertThat(actual.table().fields()).extracting(SourceField::name).containsExactly("session_id");
                     assertThat(recorded.epoch()).isEqualTo(1); assertThat(recorded.schemaVer()).isZero();
                 }
@@ -198,8 +205,8 @@ class PreparedSrsSnapshotIT {
             var member = member(f.stores.log());
             try {
                 var writer = writer(f,member,1);
-                var pin = new SrsSnapshotPreparation(f.domain,f.run,Map.of("t1",io.tapstate.runtime.srs.SrsRingbuffer.ringName("mck-chain","t1"),
-                        "t2",io.tapstate.runtime.srs.SrsRingbuffer.ringName("mck-chain","t2")),1,() -> {});
+                var pin = new SrsSnapshotPreparation(f.domain,f.run,Map.of("t1",io.tapstate.runtime.srs.SrsRingbuffer.ringName(f.chain(),"t1"),
+                        "t2",io.tapstate.runtime.srs.SrsRingbuffer.ringName(f.chain(),"t2")),1,() -> {});
                 var port = f.port().withSnapshotPreparation((request,seam,actual) -> {
                     writer.prepareSnapshotTables(actual); pin.prepare(request,seam,actual); f.flag("pinned").set(true);
                 }).withStreamPreparation(writer::prepare);
@@ -213,7 +220,7 @@ class PreparedSrsSnapshotIT {
                 try (var source = writer.start(port,f.config(),io.tapstate.spi.capture.CaptureStart.resume(new io.tapstate.spi.capture.SourcePosition(seam)),health)) {
                     streamEnded(f,health);
                     assertThat(((AtomicReference<?>)f.state.get("streamOffset")).get()).isEqualTo("actual-session-seam");
-                    assertThat(f.stores.chains().load("mck-chain").orElseThrow().checkpoint().tables().get("t1").sequence()).isZero();
+                    assertThat(f.stores.chains().load(f.chain()).orElseThrow().checkpoint().tables().get("t1").sequence()).isZero();
                 }
                 assertThat(f.count("reads")).isEqualTo(2); assertThat(f.count("earlyReads")).isZero();
                 assertThat(f.count("streams")).isOne(); assertThat(f.count("stops")).isEqualTo(2);
@@ -226,17 +233,17 @@ class PreparedSrsSnapshotIT {
             try {
                 var first = writer(f,member,1); var health = new io.tapstate.runtime.srs.CaptureHealth();
                 try (var source = first.start(f.port().withStreamPreparation(first::prepare),f.config(),io.tapstate.spi.capture.CaptureStart.present(),health)) { streamEnded(f,health); }
-                var before = f.stores.chains().load("mck-chain").orElseThrow().checkpoint();
-                assertThat(f.stores.chains().openEpoch("mck-chain",1,f.capture).orElseThrow()).isEqualTo(2);
+                var before = f.stores.chains().load(f.chain()).orElseThrow().checkpoint();
+                assertThat(f.stores.chains().openEpoch(f.chain(),1,f.capture).orElseThrow()).isEqualTo(2);
                 f.state.put("streamEnded",new java.util.concurrent.CountDownLatch(1));
                 var second = writer(f,member,2); var nextHealth = new io.tapstate.runtime.srs.CaptureHealth();
                 try (var source = second.start(f.port().withStreamPreparation(second::prepare),f.config(),io.tapstate.spi.capture.CaptureStart.resume(new io.tapstate.spi.capture.SourcePosition(before.position().token())),nextHealth)) {
                     streamEnded(f,nextHealth);
                     assertThat(((AtomicReference<?>) f.state.get("streamOffset")).get()).isEqualTo("stream-offset");
-                    var after = f.stores.chains().load("mck-chain").orElseThrow().checkpoint();
+                    var after = f.stores.chains().load(f.chain()).orElseThrow().checkpoint();
                     assertThat(after.tables().get("t1").sequence()).isEqualTo(1);
                     assertThat(after.tables().get("t2").sequence()).isEqualTo(-1);
-                    String ring = io.tapstate.runtime.srs.SrsRingbuffer.ringName("mck-chain","t1");
+                    String ring = io.tapstate.runtime.srs.SrsRingbuffer.ringName(f.chain(),"t1");
                     var oldEvent = f.stores.log().load(ring,0).orElseThrow(); var newEvent = f.stores.log().load(ring,1).orElseThrow();
                     assertThat(oldEvent.epoch()).isEqualTo(1); assertThat(newEvent.epoch()).isEqualTo(2);
                     assertThat(f.stores.models().requireEvent(before.tables().get("t1").model(),ring,0,oldEvent.captureFence()).key().captureEpoch()).isEqualTo(1);
@@ -247,7 +254,7 @@ class PreparedSrsSnapshotIT {
     }
     @Test void nativeTailReplaysFromTheLastSavedPositionThenFlushesTheNewPrefix() throws Exception {
         withFixture(f -> {
-            String chain = "mck-chain";
+            String chain = f.chain();
             String ring = io.tapstate.runtime.srs.SrsRingbuffer.ringName(chain, "t1");
             var scope = new CacheBusinessScope(f.run.scope().clusterId(), f.run.scope().bindingVersion(), f.run.scope().cacheIncarnation());
             var firstMember = member(f.stores.log());
@@ -300,31 +307,138 @@ class PreparedSrsSnapshotIT {
         });
     }
 
+    @Test void aNestWatermarkDoesNotPreventRecoveryOfAnEmptyTableLog() throws Exception {
+        withFixture(f -> {
+            String chain = f.chain();
+            String quietTable = "t2";
+            String ringName = SrsRingbuffer.ringName(chain, quietTable);
+            var consumers = f.stores.consumers();
+            var run = f.run;
+            var models = new LinkedHashMap<String, SrsModelKey>();
+            for (String table : List.of("t1", quietTable)) {
+                var key = new SrsModelKey(chain, table, run.cacheScope().cacheIncarnation(), 1, 0);
+                var shape = new SourceTable(table, List.of(new SourceField("id", "integer")), List.of("id"), List.of());
+                f.stores.models().publish(new SrsModel(key, SrsRingbuffer.ringName(chain, table), shape, 0), f.capture);
+                models.put(table, key);
+            }
+            var initial = consumers.progress(run.context()).orElseThrow();
+            assertThat(consumers.pinSnapshot(run.context(), run.membershipRevision(), initial.revision(),
+                    new SrsSnapshotPin(1, "snapshot-seam", models), run.originalClaim())).isTrue();
+            var roster = Map.of("t1", List.of("sink"), quietTable, List.of("sink"));
+            assertThat(consumers.beginWriterRun(run.context(), run.membershipRevision(), "before-restart", roster,
+                    run.originalClaim())).isTrue();
+            for (String table : roster.keySet()) {
+                assertThat(consumers.advanceWriter(run.context(), run.membershipRevision(), "before-restart", table,
+                        "sink", new WriterProgress(SourceOrder.snapshotRow(1), null), run.originalClaim())).isTrue();
+            }
+            var loaded = consumers.progress(run.context()).orElseThrow();
+            assertThat(loaded.cursor().snapshotCompletedTables()).containsExactlyInAnyOrder("t1", quietTable);
+            assertThat(loaded.ringDoneThrough()).containsEntry(quietTable, -1L);
+
+            assertThat(f.stores.chains().openEpoch(chain, 1, f.capture)).hasValue(2);
+            // NEST can hold a snapshot row while forwarding a bound at the end of the preceding epoch.
+            var held = SourceOrder.snapshotRow(2);
+            var axes = ChainAxes.assign(List.of(ringName));
+            var level = new LevelBounds(Map.of(0, List.of(ringName)), axes, ignored -> held);
+            var promise = level.observe(0, axes.axisOf(ringName), FrontierOrders.pack(ringName, held)).orElseThrow();
+            var boundary = FrontierOrders.unpack(promise);
+            assertThat(boundary).isEqualTo(new SourceOrder(1, 140737488355326L));
+            assertThat(consumers.advanceWriter(run.context(), run.membershipRevision(), "before-restart", quietTable,
+                    "sink", new WriterProgress(boundary, null), run.originalClaim())).isTrue();
+            assertThat(f.stores.log().bounds(ringName)).isEqualTo(new SrsLogBounds(-1, -1));
+
+            assertThat(nextSequenceAfterRestart(f, quietTable)).isZero();
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void recoveryStartsAfterThePhysicalCeilingInEitherWriterReportOrder(boolean ceilingFirst) throws Exception {
+        withFixture(f -> {
+            var run = f.run;
+            String table = "t1";
+            String ringName = SrsRingbuffer.ringName(run.miningChainId(), table);
+            var model = new SrsModelKey(run.miningChainId(), table, run.cacheScope().cacheIncarnation(), 1, 0);
+            var shape = new SourceTable(table, List.of(new SourceField("id", "integer")), List.of("id"), List.of());
+            f.stores.models().publish(new SrsModel(model, ringName, shape, 0), f.capture);
+
+            long ceiling = SourceOrder.MAX_FRONTIER_SEQUENCE;
+            var log = f.stores.log();
+            log.storeAll(ringName, 12, List.of(new SrsLogRecord(null, Op.INSERT, 1, null,
+                    Map.of("id", 12), 0, f.capture, 1), new SrsLogRecord(null, Op.INSERT, 1, null,
+                    Map.of("id", 13), 0, f.capture, 1)));
+            log.storeAll(ringName, ceiling, List.of(new SrsLogRecord(null, Op.INSERT, 1, null,
+                    Map.of("id", 14), 0, f.capture, 1)));
+
+            var consumers = f.stores.consumers();
+            String writerRun = "before-restart";
+            var writers = Map.of(table, List.of("ceiling", "epoch-end"), "t2", List.of("sink"));
+            assertThat(consumers.beginWriterRun(run.context(), run.membershipRevision(), writerRun, writers,
+                    run.originalClaim())).isTrue();
+            var settled = new WriterProgress(new SourceOrder(1, 12), null);
+            for (String writer : writers.get(table)) {
+                assertThat(consumers.advanceWriter(run.context(), run.membershipRevision(), writerRun, table,
+                        writer, settled, run.originalClaim())).isTrue();
+            }
+
+            var atCeiling = new WriterProgressUpdate(table, "ceiling", new WriterProgress(new SourceOrder(1, ceiling), null));
+            var atEpochEnd = new WriterProgressUpdate(table, "epoch-end", new WriterProgress(new SourceOrder(1, Long.MAX_VALUE), null));
+            var reports = ceilingFirst ? List.of(atCeiling, atEpochEnd) : List.of(atEpochEnd, atCeiling);
+            for (var report : reports) {
+                assertThat(consumers.advanceWriter(run.context(), run.membershipRevision(), writerRun, report.table(),
+                        report.writerId(), report.progress(), run.originalClaim())).isTrue();
+                if (report == reports.getFirst()) {
+                    assertThat(consumers.progress(run.context()).orElseThrow().ringDoneThrough()).containsEntry(table, 12L);
+                }
+            }
+            assertThat(nextSequenceAfterRestart(f, table)).isEqualTo(ceiling + 1);
+        });
+    }
+
+    private static long nextSequenceAfterRestart(Fixture f, String table) {
+        var run = f.run;
+        var log = f.stores.log();
+        String ringName = SrsRingbuffer.ringName(run.miningChainId(), table);
+        var restarted = member(log);
+        var claims = f.domain.workloadClaims(run.cacheScope());
+        try (var authorization = ExecutionAuthorization.scoped(run.cacheScope(), claims, Duration.ofSeconds(2),
+                System::nanoTime, () -> true)) {
+            restarted.getUserContext().put(ExecutionAuthorization.USER_CONTEXT_KEY, authorization);
+            restarted.getUserContext().put(SrsStoreViews.USER_CONTEXT_KEY, f.domain);
+            var recovery = new ScopedSrsReadCursorPublisherFactory(run, table).recoveryProgress(restarted);
+            var ring = new SrsRingbuffer(restarted.getRingbuffer(ringName));
+            return SrsRingReader.resumingAfter(ring, recovery.sequence().orElseThrow(),
+                    recovery.confirmed().orElse(null), ignored -> {}, ringName, log).nextReadSequence();
+        } finally {
+            restarted.shutdown();
+        }
+    }
+
     @Test void nativeProducerRejectsChangedDiscoveryBeforeReopeningTheSourceStream() throws Exception {
         withFixture(f -> {
             var member = member(f.stores.log());
             try {
                 var first = writer(f,member,1); var health = new io.tapstate.runtime.srs.CaptureHealth();
                 try (var source = first.start(f.port().withStreamPreparation(first::prepare),f.config(),io.tapstate.spi.capture.CaptureStart.present(),health)) { streamEnded(f,health); }
-                var before = f.stores.chains().load("mck-chain").orElseThrow().checkpoint();
-                f.stores.chains().openEpoch("mck-chain",1,f.capture).orElseThrow(); f.flag("changedModel").set(true);
+                var before = f.stores.chains().load(f.chain()).orElseThrow().checkpoint();
+                f.stores.chains().openEpoch(f.chain(),1,f.capture).orElseThrow(); f.flag("changedModel").set(true);
                 var second = writer(f,member,2);
                 assertThatThrownBy(() -> second.start(f.port().withStreamPreparation(second::prepare),f.config(),
                         io.tapstate.spi.capture.CaptureStart.resume(new io.tapstate.spi.capture.SourcePosition(before.position().token())),new io.tapstate.runtime.srs.CaptureHealth()))
                         .isInstanceOfSatisfying(TapstateException.class,error -> assertThat(error.code()).isEqualTo(IoError.SRS_MODEL_UNAVAILABLE));
                 assertThat(f.count("streams")).isOne();
-                assertThat(f.stores.chains().load("mck-chain").orElseThrow().checkpoint()).isEqualTo(before);
-                var retained = f.stores.models().publishedForNewSnapshot("mck-chain",Map.of("t1",io.tapstate.runtime.srs.SrsRingbuffer.ringName("mck-chain","t1"),
-                        "t2",io.tapstate.runtime.srs.SrsRingbuffer.ringName("mck-chain","t2"))).orElseThrow();
+                assertThat(f.stores.chains().load(f.chain()).orElseThrow().checkpoint()).isEqualTo(before);
+                var retained = f.stores.models().publishedForNewSnapshot(f.chain(),Map.of("t1",io.tapstate.runtime.srs.SrsRingbuffer.ringName(f.chain(),"t1"),
+                        "t2",io.tapstate.runtime.srs.SrsRingbuffer.ringName(f.chain(),"t2"))).orElseThrow();
                 assertThat(retained).hasSize(2).allSatisfy((table,model) -> assertThat(model.key().captureEpoch()).isEqualTo(1));
             } finally { member.shutdown(); }
         });
     }
     private static io.tapstate.runtime.srs.SrsCaptureWriter writer(Fixture f,com.hazelcast.core.HazelcastInstance member,long epoch) {
-        f.stores.chains().requestTables("mck-chain",Set.of("t1","t2"),f.capture);
-        assertThat(f.stores.chains().publishServingTables("mck-chain",epoch,Set.of("t1","t2"),f.capture)).isTrue();
+        f.stores.chains().requestTables(f.chain(),Set.of("t1","t2"),f.capture);
+        assertThat(f.stores.chains().publishServingTables(f.chain(),epoch,Set.of("t1","t2"),f.capture)).isTrue();
         var scope = new CacheBusinessScope(f.run.scope().clusterId(),f.run.scope().bindingVersion(),f.run.scope().cacheIncarnation());
-        return new io.tapstate.runtime.srs.SrsCaptureWriter(scope,f.stores.chains().load("mck-chain").orElseThrow(),f.capture,f.stores,member,() -> {});
+        return new io.tapstate.runtime.srs.SrsCaptureWriter(scope,f.stores.chains().load(f.chain()).orElseThrow(),f.capture,f.stores,member,() -> {});
     }
     private static void streamEnded(Fixture f,io.tapstate.runtime.srs.CaptureHealth health) throws InterruptedException {
         boolean ended = ((java.util.concurrent.CountDownLatch) f.state.get("streamEnded")).await(10,java.util.concurrent.TimeUnit.SECONDS);
@@ -378,8 +492,11 @@ class PreparedSrsSnapshotIT {
                         new CapturePreparationRequest(physical,pipelineFence,node,"source",inputs))).creation();
                 var firstCapture=domain.capturePreparations(scope,() -> {}).createFirst(captureGrant);
                 var capture=WorkloadClaimFence.from(claims.acquire(firstCapture.claim().key(),owner,1,Duration.ofMinutes(2)).claim());
-                var stores = domain.srs(scope,() -> {}); stores.chains().prepare("mck-chain","retention",capture); stores.chains().openEpoch("mck-chain",0,capture).orElseThrow();
-                var context = new SrsConsumerContext(new SrsConsumerKey("mck-chain","pipeline","source"),1);
+                String chain = firstCapture.preparation().chainId();
+                var stores = domain.srs(scope,() -> {});
+                stores.chains().prepare(chain,"retention",capture);
+                stores.chains().openEpoch(chain,0,capture).orElseThrow();
+                var context = new SrsConsumerContext(new SrsConsumerKey(chain,"pipeline","source"),1);
                 var member = stores.consumers().attach(context,0,Set.of("t1","t2"),pipelineFence).orElseThrow();
                 stores.consumers().startReadingAfter(context,member.revision(),0,"t1",-1,pipelineFence);
                 stores.consumers().startReadingAfter(context,member.revision(),1,"t2",-1,pipelineFence);
@@ -389,6 +506,7 @@ class PreparedSrsSnapshotIT {
         } finally { System.getProperties().remove(PreparedPinnedSnapshotSource.STATE); }
     }
     private record Fixture(MongoCacheDomain domain,SrsStores stores,SrsConsumerRun run,WorkloadClaimFence capture,Map<String,Object> state) {
+        String chain() { return run.miningChainId(); }
         SrsSnapshotPreparation owner() { return new SrsSnapshotPreparation(domain,run,Map.of("t1","ring-t1","t2","ring-t2"),7,() -> {}); }
         CaptureConfig config() { return new CaptureConfig("prepared-native",Map.of(),List.of("t1","t2")).at(new PipelineNode("pipeline","source")); }
         int count(String key) { return ((AtomicInteger)state.get(key)).get(); }
@@ -400,7 +518,7 @@ class PreparedSrsSnapshotIT {
         void publish(Map<String,SourceTable> actual,boolean wrong) {
             actual.forEach((table,model) -> {
                 var shape = wrong && table.equals("t1") ? new SourceTable(table,List.of(new SourceField("wrong","string")),List.of(),List.of()) : model;
-                stores.models().publish(new SrsModel(new SrsModelKey("mck-chain",table,run.scope().cacheIncarnation(),1,0),"ring-"+table,shape,0),capture);
+                stores.models().publish(new SrsModel(new SrsModelKey(chain(),table,run.scope().cacheIncarnation(),1,0),"ring-"+table,shape,0),capture);
             });
         }
     }

@@ -13,6 +13,7 @@ import com.mongodb.event.CommandFailedEvent;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CasOutcome;
 import io.tapstate.core.lifecycle.Observation;
+import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
@@ -399,6 +400,110 @@ class MongoCachePipelineStoresIT {
             assertThat(states.compareAndSwap("orders", 1, "PAUSED", AT)).isInstanceOf(CasOutcome.Applied.class);
             observations.save(observation(PipelineState.PAUSED), 2);
             assertThat(observations.read("orders").orElseThrow().state()).isEqualTo(PipelineState.PAUSED);
+        });
+    }
+
+    @Test void aFailedCheckpointSuppliesItsCauseEvenWhenTheFirstObservationWriteFails() {
+        withFixture(f -> {
+            var states = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE);
+            var observations = f.domain().pipelineObservations(SCOPE, f.fence(), ACTIVE);
+            var cause = new ObservationFailure("test.original", Map.of("pipeline", "orders"), Map.of("truncated", true));
+            var admin = f.admin().getDatabase("admin");
+            var command = new Document("failCommands", List.of("update")).append("errorCode", 2);
+            var fail = new Document("configureFailPoint", "failCommand").append("mode", "alwaysOn")
+                    .append("data", command);
+            var stop = new Document("configureFailPoint", "failCommand").append("mode", "off");
+
+            command.put("namespace", f.database().getName() + "." + SystemCollections.CACHE_PIPELINE_STATE.collectionName());
+            admin.runCommand(fail);
+            try {
+                assertThatThrownBy(() -> states.fail("orders", 0, AT, cause)).isInstanceOf(TapstateException.class);
+            } finally {
+                admin.runCommand(stop);
+            }
+            assertThat(states.read("orders").orElseThrow().stateJson()).isEqualTo("NEW");
+            assertThat(state(f.database())).doesNotContainKey(MongoTerminalFailure.FIELD);
+
+            assertThat(states.fail("orders", 0, AT, cause)).isInstanceOf(CasOutcome.Applied.class);
+            var codeFree = observation(PipelineState.FAILED);
+            command.put("namespace", f.database().getName() + "." + SystemCollections.CACHE_PIPELINE_OBSERVATION.collectionName());
+            admin.runCommand(fail);
+            try {
+                assertThatThrownBy(() -> observations.save(codeFree, 1)).isInstanceOf(TapstateException.class);
+                var pending = observations.read("orders").orElseThrow();
+                assertThat(pending.failure()).isEqualTo(cause);
+                assertThat(pending.observedAt()).isNull();
+            } finally {
+                admin.runCommand(stop);
+            }
+
+            observations.save(codeFree, 1);
+            var combined = observations.read("orders").orElseThrow();
+            assertThat(combined.failure()).isEqualTo(cause);
+            assertThat(combined.observedAt()).isEqualTo(codeFree.observedAt());
+            assertThat(combined.metrics()).isEqualTo(codeFree.metrics());
+            var batch = f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true);
+            assertThat(batch.get("orders").observation().orElseThrow().failure())
+                    .isEqualTo(new ObservationFailure(cause.code(), cause.params()));
+        });
+    }
+
+    @Test void aTerminalCauseSurvivesClaimTransferButNeverCrossesAnEpochOrExecution() {
+        withFixture(f -> {
+            var original = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE);
+            var cause = new ObservationFailure("test.original", Map.of("pipeline", "orders"));
+            var stale = new ObservationFailure("test.stale", Map.of());
+            assertThat(original.fail("orders", 0, AT, cause)).isInstanceOf(CasOutcome.Applied.class);
+            assertThat(original.fail("orders", 0, AT, stale)).isEqualTo(new CasOutcome.Fenced(1));
+            var observations = f.domain().pipelineObservations(SCOPE);
+            assertThat(observations.read("orders").orElseThrow().failure()).isEqualTo(cause);
+            var measured = new Observation("orders", PipelineState.FAILED, Map.of(), Map.of(), Map.of(),
+                    cause, AT, List.of());
+            f.domain().pipelineObservations(SCOPE, f.fence(), ACTIVE).save(measured, 1);
+            assertThat(observations.read("orders")).contains(measured);
+
+            var claims = f.domain().workloadClaims(BUSINESS);
+            assertThat(claims.release(claims.read(KEY).orElseThrow().claim())).isTrue();
+            var granted = claims.acquirePipeline(SCOPE, new WorkloadOwner("node-b", "boot-b"), 1, Duration.ofSeconds(30));
+            var next = WorkloadClaimFence.from(granted.claim());
+            assertThat(next.executionGeneration()).isEqualTo(f.fence().executionGeneration());
+            assertThat(observations.read("orders")).contains(measured);
+            assertCode(() -> original.fail("orders", 1, AT, stale), IoError.WORKLOAD_CLAIM_FENCED);
+
+            // An older writer advances the checkpoint without clearing the new optional field.
+            SystemCollections.CACHE_PIPELINE_STATE.on(f.database()).updateOne(new Document("_id", "orders"),
+                    new Document("$inc", new Document("epoch", 2L).append("runtimeWriteFence", 2L)));
+            assertThat(state(f.database())).containsKey(MongoTerminalFailure.FIELD);
+            assertThat(observations.read("orders").orElseThrow().failure()).isNull();
+
+            assertThat(f.domain().pipelineStates(SCOPE, next, ACTIVE).fail("orders", 3, AT, cause))
+                    .isInstanceOf(CasOutcome.Applied.class);
+            var advanced = WorkloadClaimFence.from(claims.advanceExecution(granted.claim(), 1, Set.of("node-b")).orElseThrow());
+            assertThat(observations.read("orders").orElseThrow().failure()).isNull();
+            assertThat(f.domain().pipelineStates(SCOPE, advanced, ACTIVE).compareAndSwap("orders", 4, "RUNNING", AT))
+                    .isInstanceOf(CasOutcome.Applied.class);
+            assertThat(state(f.database()).get(MongoTerminalFailure.FIELD)).isNull();
+        });
+    }
+
+    @Test void anUncertainCommitAcknowledgementDoesNotAdvanceTheFailureEpochTwice() {
+        withFixture(f -> {
+            var states = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE);
+            var cause = new ObservationFailure("test.original", Map.of("pipeline", "orders"));
+            var admin = f.admin().getDatabase("admin");
+            var enabled = admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", new Document("times", 1))
+                    .append("data", new Document("failCommands", List.of("commitTransaction"))
+                            .append("writeConcernError", new Document("code", 64).append("errmsg", "test acknowledgement"))
+                            .append("errorLabels", List.of("UnknownTransactionCommitResult"))));
+            Document disabled;
+            try {
+                assertThat(states.fail("orders", 0, AT, cause)).isInstanceOf(CasOutcome.Applied.class);
+            } finally {
+                disabled = admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+            }
+            assertThat(disabled.get("count", Number.class).longValue()).isEqualTo(enabled.get("count", Number.class).longValue() + 1);
+            assertThat(states.read("orders").orElseThrow().epoch()).isEqualTo(1L);
+            assertThat(f.domain().pipelineObservations(SCOPE).read("orders").orElseThrow().failure()).isEqualTo(cause);
         });
     }
 
@@ -1265,9 +1370,13 @@ class MongoCachePipelineStoresIT {
         assertThatThrownBy(action).isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(code));
     }
     private static void withFixture(Scenario scenario) {
+        withFixture(MONGO.getReplicaSetUrl(), scenario);
+    }
+
+    static void withFixture(String uri, Scenario scenario) {
         String name = "cache_pipeline_" + UUID.randomUUID().toString().replace("-", "");
-        var binding = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, MONGO.getReplicaSetUrl(name), name, null);
-        try (var admin = MongoClients.create(MONGO.getReplicaSetUrl()); var domain = MongoCacheDomain.connect(binding, Duration.ofSeconds(5), "pipeline-test")) {
+        var binding = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, uri, name, null);
+        try (var admin = MongoClients.create(uri); var domain = MongoCacheDomain.connect(binding, Duration.ofSeconds(5), "pipeline-test")) {
             var database = admin.getDatabase(name);
             try {
                 domain.prepareAuth(new CacheAuthScope(SCOPE.clusterId(), 1, StorageBinding.Mode.OP, SCOPE.cacheIncarnation(), 1), "auth-a", ACTIVE);
@@ -1292,8 +1401,8 @@ class MongoCachePipelineStoresIT {
         } catch (RuntimeException | Error failure) { throw failure; }
         catch (Exception failure) { throw new AssertionError(failure); }
     }
-    private record Fixture(MongoClient admin, MongoDatabase database, MongoCacheDomain domain, WorkloadClaimFence fence) {}
-    @FunctionalInterface private interface Scenario { void run(Fixture fixture) throws Exception; }
+    record Fixture(MongoClient admin, MongoDatabase database, MongoCacheDomain domain, WorkloadClaimFence fence) {}
+    @FunctionalInterface interface Scenario { void run(Fixture fixture) throws Exception; }
     @Test void exhaustedLeaseRecoveryProjectsTheCurrentEngineIdentityWithoutWritingAnObservation() {
         withFixture(f -> {
             var states = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE);

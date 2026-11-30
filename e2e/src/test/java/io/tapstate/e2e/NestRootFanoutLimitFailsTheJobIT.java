@@ -119,15 +119,15 @@ class NestRootFanoutLimitFailsTheJobIT {
                                 + "  documents: %s%n  metrics: %s", CHILDREN, ELEMENT_LIMIT,
                                 mongo.documents(EndpointAddress.uri(targetUri), PARENT_TABLE), control.metrics(pipelineId))
                         .contains(PipelineState.FAILED);
-                await(() -> control.failureCode(pipelineId).isPresent());
-                assertThat(control.errorCount(pipelineId))
-                        .as("the failure is counted, not only entered")
-                        .contains(1L);
+                // Terminal diagnostics and the error metric are published independently.
+                await(() -> control.failureCode(pipelineId).isPresent()
+                        && control.errorCount(pipelineId).orElse(0L) > 0);
 
                 assertThat(control.failureCode(pipelineId))
                         .as("what killed the run, read from the status face rather than from a log.%n"
                                 + "  logs: %s", control.logs(pipelineId))
                         .contains(EXPECTED_CODE);
+                assertThat(control.errorCount(pipelineId)).as("the failure is counted once").contains(1L);
             }
         }
     }
