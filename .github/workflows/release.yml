@@ -85,6 +85,7 @@ jobs:
       version: ${{ steps.next.outputs.version }}
       tag: ${{ steps.next.outputs.tag }}
       is_latest: ${{ steps.next.outputs.is_latest }}
+      release_sonar: ${{ steps.sonar-profile.outputs.enabled }}
       sha: ${{ steps.sha.outputs.sha }}
       web_sha: ${{ steps.web-pin.outputs.sha }}
       # The tag the version was counted up from. Two jobs downstream need the same range -- the
@@ -116,6 +117,14 @@ jobs:
 
       - id: next
         run: .github/scripts/next-version.sh "${{ inputs.bump }}" HEAD >> "$GITHUB_OUTPUT"
+
+      - name: Check whether the pinned CI supports release SonarQube
+        id: sonar-profile
+        run: |
+          # A release may select a commit with the old tag-triggered CI.
+          if grep -q '^      release-sonar:' .github/workflows/ci.yml; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Check required main CI on the pinned commit
         if: inputs.check-main-ci
@@ -918,6 +927,7 @@ jobs:
       !cancelled()
       && needs.publish.result == 'success'
       && needs.version.outputs.is_latest == 'true'
+      && needs.version.outputs.release_sonar == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     concurrency:

@@ -541,6 +541,8 @@ fi
 has "Sonar refresh follows publication and post-publication work" release-sonar 'needs:.*publish, satellites, cloud-ghcr, roadmap, write-back'
 has "Sonar refresh requires successful publication" release-sonar "needs[.]publish[.]result == 'success'"
 has "Sonar refresh only runs for the latest release line" release-sonar "needs[.]version[.]outputs[.]is_latest == 'true'"
+has "the pinned commit must support the Sonar release profile" version "grep -q .*release-sonar:.*[.]github/workflows/ci[.]yml"
+has "Sonar refresh leaves legacy CI definitions to the tag push" release-sonar "needs[.]version[.]outputs[.]release_sonar == 'true'"
 has "cleanup waits for the Sonar refresh" cleanup 'needs:.*release-sonar'
 if python3 "$here/release-sonar-test.py"; then
   ok "Sonar refresh dispatch, retry and version handling"
