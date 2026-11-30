@@ -42,6 +42,9 @@ class MainGateTimeoutTest(unittest.TestCase):
                             '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false',
                             '-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty',
                             '--quiet', '-m', 'Fixture main revision'], env=fixture_env, check=True)
+            scripts = checkout / ".github/scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "sonar-version.sh").write_text('printf "%s\\n" 1.2.3')
             head = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'],
                                            env=fixture_env, text=True).strip()
             api_trace = temp_path / 'github-api-trace'

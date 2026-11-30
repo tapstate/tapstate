@@ -70,9 +70,9 @@ has "Cloud dev reuses its existing workflow" cloud-dev 'uses: [.]\/[.]github/wor
 has "Cloud dev consumes the selected release version" cloud-dev 'version:.*needs[.]version[.]outputs[.]version'
 has "Cloud dev consumes the frozen Tapstate commit" cloud-dev 'source-sha:.*needs[.]version[.]outputs[.]sha'
 has "Cloud dev consumes the frozen Web commit" cloud-dev 'web-sha:.*needs[.]version[.]outputs[.]web_sha'
-for j in cloud-dev approve publish; do
-  hasnt "$j cannot bypass a failed prerequisite" "$j" '^    (if:|continue-on-error:)'
-done
+has "Cloud dev only runs when requested" cloud-dev '^    if: inputs[.]build-cloud-dev$'
+has "approval only treats Cloud dev as optional when disabled" approve "!inputs[.]build-cloud-dev.*needs[.]cloud-dev[.]result == 'skipped'"
+hasnt "publish cannot bypass a failed approval" publish '^    (if:|continue-on-error:)'
 has "cleanup waits until Cloud dev has stopped" cleanup 'needs:.*cloud-dev'
 has "cleanup waits until approval has concluded" cleanup 'needs:.*approve'
 
@@ -334,17 +334,18 @@ done
 has "and refuses a branch that exists"    version 'already exists'
 
 # The Nightly verdict precedes the production builds, which still verify their own assets.
-hasnt "the pin temporarily omits required main CI lookups" version 'checks-on-commit[.]sh|\-\-from-ruleset'
+has "the pin checks required CI against the exact source SHA" version 'checks-on-commit[.]sh'
+has "the main CI check can be turned off" version '^        if: inputs[.]check-main-ci$'
 hasnt "the release gates temporarily omit required main CI lookups" gates 'checks-on-commit[.]sh|\-\-from-ruleset|required CI green'
 has "the Nightly gate follows the short pin job" nightly '^    needs: version$'
 has "the Nightly gate receives the pinned source" nightly 'SOURCE_SHA:.*needs[.]version[.]outputs[.]sha'
 has "the Nightly gate runs the dispatch-and-reuse helper" nightly 'run: python3 [.]github/scripts/release-nightly[.]py'
 has "cleanup observes the Nightly gate" cleanup 'needs:.*nightly'
-hasnt "Nightly errors block downstream jobs" nightly '^    (if:|continue-on-error:)'
+has "Nightly only runs when requested" nightly '^    if: inputs[.]check-nightly$'
 for j in cli-native release-images; do
   has "$j waits for the Nightly gate" "$j" 'needs:.*nightly'
   has "$j skips repeated smoke in Release" "$j" '^      skip-smoke: true$'
-  hasnt "$j cannot bypass a failed Nightly" "$j" '^    (if:|continue-on-error:)'
+  has "$j only treats Nightly as optional when disabled" "$j" "!inputs[.]check-nightly.*needs[.]nightly[.]result == 'skipped'"
 done
 has "the native build uses the shared workflow" cli-native 'uses: [.]\/[.]github/workflows/cli-native\.yml'
 has "and uses the pinned source" cli-native 'source-sha: \$\{\{ needs\.version\.outputs\.sha \}\}'
@@ -395,7 +396,7 @@ has "release calls the shared image workflow" release-images 'uses: .*release-im
 hasnt "production release cannot run in OP candidate mode" release-images 'onprem-only:'
 has "the shared image workflow receives the frozen Web commit" release-images 'web-sha:.*needs[.]version[.]outputs[.]web_sha'
 has "the shared image workflow receives the release version" release-images 'release-version:.*needs[.]version[.]outputs[.]version'
-hasnt "the release gate cannot ignore failed prerequisites" gates '^    (if:|continue-on-error:)'
+hasnt "the release gate cannot tolerate failed prerequisites" gates '^    continue-on-error:'
 for j in server-image cloud-server-jar cloud-image; do
   has "$j checks out the caller's immutable source" "$j" 'ref:.*inputs[.]source-sha'
   hasnt "$j cannot ignore a failed build or smoke" "$j" '^    continue-on-error:'
@@ -535,6 +536,16 @@ if python3 "$here/release-nightly-test.py"; then
   ok "the Nightly gate distinguishes complete evidence from runs that cannot authorize a release"
 else
   bad "the Nightly gate distinguishes complete evidence from runs that cannot authorize a release" "the Actions API fixture checks failed"
+fi
+
+has "Sonar refresh follows publication and post-publication work" release-sonar 'needs:.*publish, satellites, cloud-ghcr, roadmap, write-back'
+has "Sonar refresh requires successful publication" release-sonar "needs[.]publish[.]result == 'success'"
+has "Sonar refresh only runs for the latest release line" release-sonar "needs[.]version[.]outputs[.]is_latest == 'true'"
+has "cleanup waits for the Sonar refresh" cleanup 'needs:.*release-sonar'
+if python3 "$here/release-sonar-test.py"; then
+  ok "Sonar refresh dispatch, retry and version handling"
+else
+  bad "Sonar refresh dispatch, retry and version handling" "the offline release SonarQube fixtures failed"
 fi
 
 printf '\n%s passed, %s failed\n' "$passed" "$failed"
