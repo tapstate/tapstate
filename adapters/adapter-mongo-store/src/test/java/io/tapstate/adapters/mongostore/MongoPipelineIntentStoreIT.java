@@ -702,9 +702,38 @@ class MongoPipelineIntentStoreIT {
             assertThat(store.compareAndSet(scope, 0, intent(PipelineState.STOPPED, true, false, null))).isFalse();
             var staleHash = new DesiredState("flow", PipelineState.STOPPED, "old-artifact-hash", true);
             assertThat(store.compareAndSet(scope, 1, staleHash)).isFalse();
+            assertThat(store.compareAndSetClearingStop(scope, 1, staleHash))
+                    .isEqualTo(io.tapstate.spi.store.PipelineIntentStore.ClearingStopWrite.VERSION_CONFLICT);
             assertThat(store.load("flow")).contains(new PipelineIntentSnapshot(scope, 1, desired));
             assertThat(revision(database)).isEqualTo(before);
             assertThat(mapping(database)).isEqualTo(mapping);
+        });
+    }
+
+    @Test
+    void retainedControlUsesTheExactRunAtTheExpectedIntentRevision() {
+        withConfiguration((domain, database, scope) -> {
+            var store = domain.intents();
+            String assembly = "a".repeat(64);
+            var running = new DesiredState("flow", PipelineState.RUNNING, HASH, false, assembly, false);
+            assertThat(store.compareAndSet(scope, 0, running)).isTrue();
+            var edited = new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: flow\nsource: []\n"
+                    + "settings: { read_mode: snapshot_only }\n");
+            assertThat(CanonicalHash.of(edited)).isNotEqualTo(HASH);
+            assertThat(domain.artifacts().replace("flow", HASH, edited)).isEqualTo(io.tapstate.spi.store.ArtifactMutation.REPLACED);
+
+            long before = revision(database);
+            var pause = new DesiredState("flow", PipelineState.PAUSED, HASH, false, assembly, false);
+            var wrongAssembly = new DesiredState("flow", PipelineState.PAUSED, HASH, false, null, false);
+            assertThat(store.compareAndSet(scope, 0, pause)).isFalse();
+            assertThat(store.compareAndSet(scope, 1, wrongAssembly)).isFalse();
+            assertThat(store.load("flow")).contains(new PipelineIntentSnapshot(scope, 1, running));
+            assertThat(revision(database)).isEqualTo(before);
+
+            assertThat(store.compareAndSet(scope, 1, pause)).isTrue();
+            assertThat(store.compareAndSet(scope, 2, pause)).isFalse();
+            assertThat(store.compareAndSet(scope, 2,
+                    new DesiredState("flow", PipelineState.STOPPED, HASH, false, assembly, false))).isTrue();
         });
     }
 

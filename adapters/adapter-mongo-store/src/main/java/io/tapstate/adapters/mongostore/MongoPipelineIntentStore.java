@@ -10,7 +10,10 @@ import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.ReplaceOptions;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.LifecycleMachine;
+import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.spi.store.CachePreparation;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.ConnectorBindingStore;
@@ -105,6 +108,12 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
 
     Optional<PipelineIntentSnapshot> loadRetainedInTransaction(ClientSession session, String pipelineId) {
         return Optional.ofNullable(intents.find(session, new Document("_id", pipelineId)).first()).map(this::decode);
+    }
+
+    List<PipelineIntentSnapshot> loadClearingForAuthoring(ClientSession session, CachePreparation checkedCache) {
+        if (!session.hasActiveTransaction()) throw new IllegalStateException("clearing inputs require the authoring transaction");
+        return intents.find(session, new Document("purgeState", true).append("deleted", false))
+                .map(row -> decodeCurrent(session, row, checkedCache)).into(new ArrayList<>());
     }
     void rebindStopped(ClientSession session, io.tapstate.spi.store.PipelineCacheRecovery recovery, String pipelineHash) {
         var target = recovery.targetScope();
@@ -293,12 +302,22 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     @Override public boolean compareAndSet(PipelineIntentScope scope, long expected, DesiredState desired) {
+        requireValidDesired(scope, desired);
+        return change(scope, expected, desired);
+    }
+    @Override public ClearingStopWrite compareAndSetClearingStop(PipelineIntentScope scope, long expected, DesiredState desired) {
+        requireValidDesired(scope, desired);
+        if (desired.targetState() != PipelineState.STOPPED || !desired.purgeState())
+            throw new IllegalArgumentException("expected a clearing Stop");
+        return changeOutcome(scope, expected, desired, null, null, false);
+    }
+
+    private static void requireValidDesired(PipelineIntentScope scope, DesiredState desired) {
         Objects.requireNonNull(desired, "desired");
         if (!scope.pipelineId().equals(desired.pipelineId()) || desired.revision().isBlank()
                 || (desired.rebuiltAtStateEpoch() != null && desired.rebuiltAtStateEpoch() < 0)) {
             throw new IllegalArgumentException("invalid Pipeline intent");
         }
-        return change(scope, expected, desired);
     }
     @Override public boolean compareAndSetStart(PipelineIntentScope scope, long expected, DesiredState desired,
             PipelinePreparationInputs inputs) {
@@ -828,16 +847,28 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
 
     private boolean change(PipelineIntentScope scope, long expected, DesiredState desired,
             MongoCacheRecoveryStore.Permission permission, PipelinePreparationInputs pending, boolean explicitStart) {
+        return changeOutcome(scope, expected, desired, permission, pending, explicitStart) == ClearingStopWrite.SAVED;
+    }
+
+    private ClearingStopWrite changeOutcome(PipelineIntentScope scope, long expected, DesiredState desired,
+            MongoCacheRecoveryStore.Permission permission, PipelinePreparationInputs pending, boolean explicitStart) {
         Objects.requireNonNull(scope, "scope");
         if (expected < 0 || expected >= Long.MAX_VALUE - 1) throw new IllegalArgumentException("invalid expected intent revision");
         return transaction(session -> {
             Document current = intents.find(session, new Document("_id", scope.pipelineId())).first();
             PipelineIntentSnapshot held = current == null ? null : pending == null ? decodeCurrent(session, current) : decode(current);
             long revision = held == null ? 0 : held.intentRevision();
-            if (revision != expected) return false;
+            if (revision != expected) return ClearingStopWrite.FENCED;
+            if (held != null && !held.scope().equals(scope)) throw fenced();
             // decodeCurrent already proved the exact cache coordinates in this callback.
-            Document generation = pending == null ? requireScope(session, scope, held != null && held.scope().equals(scope))
-                    : requireAdmittedScope(session, scope);
+            Document generation;
+            if (pending == null) {
+                var mapping = readScopedMapping(session, scope, held != null);
+                if (repeatsPendingClear(session, held, mapping, desired)) return ClearingStopWrite.SAVED;
+                generation = requireGeneration(scope, mapping);
+            } else {
+                generation = requireAdmittedScope(session, scope);
+            }
             MongoPipelineSharedRecoveryFacts.requireIntent(session,database,generation,scope,held,desired);
             var recovery=MongoCacheRecoveryFacts.read(generation);
             if(permission!=null) {
@@ -855,7 +886,6 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                         && plan.manifest().affectedPipelineIds().contains(scope.pipelineId())).isPresent())
                     throw new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED,Map.of("pipeline",scope.pipelineId()),null);
             }
-            if (held != null && !held.scope().equals(scope)) throw fenced();
             if (desired != null && (clearingStop(held) && desired.targetState() == PipelineState.RUNNING
                     || desired.targetState() == PipelineState.STOPPED && desired.purgeState())
                     && firstClearingCandidate(scope, generation)
@@ -865,16 +895,67 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                     throw clearUnproven(scope.pipelineId());
                 if (desired.targetState() == PipelineState.RUNNING) throw fenced();
             }
+            Document artifact = null;
             if (pending == null) {
-                Document artifact = pipelines.find(session, new Document("_id", scope.pipelineId())).first();
+                artifact = pipelines.find(session, new Document("_id", scope.pipelineId())).first();
                 if (artifact == null) throw fenced();
-                if (desired != null && !desired.revision().equals(artifact.get("contentHash"))) return false;
+                if (desired != null && !desired.revision().equals(artifact.get("contentHash"))
+                        && !retainsRun(held, desired)) return ClearingStopWrite.VERSION_CONFLICT;
             }
-            if (desired == null && current != null && Boolean.TRUE.equals(current.get("deleted"))) return true;
+            if (desired == null && current != null && Boolean.TRUE.equals(current.get("deleted"))) return ClearingStopWrite.SAVED;
             ConfigurationVersion.advance(session, versions, client);
+            if (artifact != null && desired != null && desired.targetState() == PipelineState.STOPPED && desired.purgeState()
+                    && preparationPhase(scope, generation) == PipelinePreparation.Phase.COMPLETE) {
+                bindings.configurationArtifacts().requireClearingDependencies(session, artifact);
+            }
             writeIntent(session, scope, revision, desired, pending, current, generation, explicitStart);
-            return true;
+            return ClearingStopWrite.SAVED;
         });
+    }
+
+    /** A registered clear can be acknowledged again, but only an unregistered clear can be carried into Start. */
+    private boolean repeatsPendingClear(ClientSession session, PipelineIntentSnapshot held, Document mapping,
+            DesiredState next) {
+        if (!pendingPreparedClear(held, mapping)) return false;
+        String pipeline = held.scope().pipelineId();
+        var phase = MongoPipelineStateMappings.decode(pipeline, mapping).phase();
+        if (clearingStop(held) && held.desired().equals(next)
+                && (phase == PipelineStateMapping.Phase.ACTIVE || phase == PipelineStateMapping.Phase.REBUILDING)) {
+            if (pipelines.find(session, new Document("_id", pipeline)).first() == null) throw fenced();
+            return true;
+        }
+        if (phase == PipelineStateMapping.Phase.ACTIVE && carriesClear(held, next)) return false;
+        throw new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT,
+                Map.of("pipeline", pipeline, "id", pipeline), null);
+    }
+
+    private boolean pendingPreparedClear(PipelineIntentSnapshot held, Document mapping) {
+        if (held == null || held.deleted() || !held.desired().purgeState()) return false;
+        var desired = held.desired();
+        if (desired.targetState() != PipelineState.STOPPED
+                && !(desired.targetState() == PipelineState.RUNNING && desired.reassemble())) return false;
+        var preparation = MongoPipelinePreparationFacts.decode(held.scope().pipelineId(), mapping, clusterId);
+        return preparation.phase() == PipelinePreparation.Phase.COMPLETE && held.scope().equals(preparation.scope());
+    }
+
+    private static boolean carriesClear(PipelineIntentSnapshot held, DesiredState next) {
+        return clearingStop(held) && next != null && next.targetState() == PipelineState.RUNNING
+                && next.purgeState() && next.reassemble() && held.desired().revision().equals(next.revision())
+                && Objects.equals(held.desired().assemblyRevision(), next.assemblyRevision());
+    }
+
+    private static boolean retainsRun(PipelineIntentSnapshot held, DesiredState next) {
+        if (held == null || held.deleted() || next.purgeState() || next.reassemble()
+                || next.rebuiltAtStateEpoch() != null) return false;
+        var verb = switch (next.targetState()) {
+            case PAUSED -> LifecycleVerb.PAUSE;
+            case STOPPED -> LifecycleVerb.STOP;
+            default -> null;
+        };
+        var prior = held.desired();
+        return verb != null && LifecycleMachine.isLegal(prior.targetState(), verb)
+                && prior.revision().equals(next.revision())
+                && Objects.equals(prior.assemblyRevision(), next.assemblyRevision());
     }
 
     private void writeIntent(ClientSession session, PipelineIntentScope scope, long revision, DesiredState desired,

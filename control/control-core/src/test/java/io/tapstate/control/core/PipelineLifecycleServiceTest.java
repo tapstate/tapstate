@@ -324,6 +324,24 @@ class PipelineLifecycleServiceTest {
     }
 
     @Test
+    void retryingAPreparedClearingStopKeepsTheAcceptedDefinition() {
+        artifacts.save(PIPELINE_V1);
+        service.start("alice", "pl1");
+        desired.prepared = true;
+        DesiredState accepted = service.stop("alice", "pl1", true);
+        assertThat(accepted).isEqualTo(new DesiredState("pl1", PipelineState.STOPPED,
+                revisionOf(PIPELINE_V1), true, assemblyOf(PIPELINE_V1), false));
+
+        artifacts.save(PIPELINE_V2);
+        var retrying = new PipelineLifecycleService(
+                new ArtifactQueryService(artifacts), desired, new AuditGate(audit, FIXED_CLOCK),
+                pipelineId -> { throw new AssertionError("the retired checkpoint must not be read on retry"); });
+
+        assertThat(retrying.stop("alice", "pl1", true)).isEqualTo(accepted);
+        assertThat(desired.read("pl1")).contains(accepted);
+    }
+
+    @Test
     void keepingStopAfterFailureRetainsTheOriginalRunRevision() {
         artifacts.save(PIPELINE_V1);
         service.start("alice", "pl1");
@@ -626,6 +644,12 @@ class PipelineLifecycleServiceTest {
     /** An in-memory desired store, last write wins per pipeline id. */
     private static final class FakeDesiredStore implements DesiredStore {
         private final Map<String, DesiredState> byId = new HashMap<>();
+        private boolean prepared;
+
+        @Override
+        public ClearingStopIntent readForClearingStop(String pipelineId) {
+            return new ClearingStopIntent(readForStart(pipelineId), prepared);
+        }
 
         @Override
         public void save(DesiredState desired) {

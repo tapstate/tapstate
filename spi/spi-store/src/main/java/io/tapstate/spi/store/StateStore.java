@@ -34,6 +34,11 @@ public interface StateStore {
     /** Returns the current checkpoint for a pipeline, or empty if none exists. */
     Optional<CheckpointDoc> read(String pipelineId);
 
+    /** Checks the current checkpoint for an authored artifact change affecting this pipeline. */
+    default Optional<CheckpointDoc> readForArtifactChange(String pipelineId, String artifactId) {
+        return read(pipelineId);
+    }
+
     /**
      * Seeds a pipeline's first checkpoint, at epoch 0, before any compare-and-swap has run.
      * Insert-only: it must not overwrite an existing checkpoint (which would reset the fencing

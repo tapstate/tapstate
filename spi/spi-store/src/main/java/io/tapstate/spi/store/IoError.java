@@ -95,6 +95,9 @@ public enum IoError implements TapstateErrorCode {
     /** Issued first-state authority has incomplete or inconsistent CACHE history; no counters may be recreated. */
     PIPELINE_STATE_REBUILD_REQUIRED(IoErrorDefinitions.PIPELINE_STATE_REBUILD_REQUIRED),
 
+    /** A new reader requires pre-images that the retained shared capture cannot supply. */
+    SHARED_CAPTURE_SETTINGS_CONFLICT(IoErrorDefinitions.SHARED_CAPTURE_SETTINGS_CONFLICT),
+
     /** Missing canonical capture history requires explicitly confirmed Cluster cache recovery. */
     CAPTURE_STATE_REBUILD_REQUIRED(IoErrorDefinitions.CAPTURE_STATE_REBUILD_REQUIRED),
 
@@ -183,7 +186,13 @@ public enum IoError implements TapstateErrorCode {
     KEY_MOVE_RECOVERY_UNCERTAIN(IoErrorDefinitions.KEY_MOVE_RECOVERY_UNCERTAIN),
     KEY_MOVE_NOT_INSTALLED(IoErrorDefinitions.KEY_MOVE_NOT_INSTALLED),
 
-    PIPELINE_CLEAR_UNPROVEN(IoErrorDefinitions.PIPELINE_CLEAR_UNPROVEN);
+    PIPELINE_CLEAR_UNPROVEN(IoErrorDefinitions.PIPELINE_CLEAR_UNPROVEN),
+
+    /** An accepted clearing Stop still needs this applied resource. */
+    CLEARING_PIPELINE_INPUT_CONFLICT(IoErrorDefinitions.CLEARING_PIPELINE_INPUT_CONFLICT),
+
+    /** A Start that carried a completed clear no longer matches the applied definition. */
+    CLEARED_PIPELINE_START_VERSION_CONFLICT(IoErrorDefinitions.CLEARED_PIPELINE_START_VERSION_CONFLICT);
 
     private final ProductErrorDefinition definition;
 

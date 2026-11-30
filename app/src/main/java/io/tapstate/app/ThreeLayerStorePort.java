@@ -85,6 +85,11 @@ final class ThreeLayerStorePort implements StorePort {
     }
     CacheBusinessScope business() { return bound.preparation().businessScope(); }
 
+    boolean isUnstartedClearSuccessor() {
+        if (pass == null) throw refused();
+        return configuration.rebuilds().guardedBy(this::active).isUnstartedClearSuccessor(pass.intent());
+    }
+
     void requirePublishedGeneration(String pipelineId, long generation) {
         bound.requireBusiness();
         if (control == null || !control.scope().pipelineId().equals(pipelineId)
@@ -266,6 +271,10 @@ final class ThreeLayerStorePort implements StorePort {
     }
     private PipelineIntentScope activeScope(String pipeline, PipelineStateMapping mapping) {
         if (!pipeline.equals(mapping.pipelineId()) || mapping.phase() != PipelineStateMapping.Phase.ACTIVE) throw refused();
+        return mappingScope(pipeline, mapping);
+    }
+    private PipelineIntentScope mappingScope(String pipeline, PipelineStateMapping mapping) {
+        if (!pipeline.equals(mapping.pipelineId())) throw refused();
         var cache = business();
         return new PipelineIntentScope(cache.clusterId(), cache.bindingVersion(), cache.cacheIncarnation(), pipeline, mapping.stateGeneration());
     }
@@ -363,8 +372,15 @@ final class ThreeLayerStorePort implements StorePort {
                 var snapshot = configuration.startSnapshot(pipeline);
                 active();
                 return snapshot.map(value -> {
-                    var original = activeScope(pipeline, value.mapping());
                     var current = value.intent();
+                    if (value.mapping().phase() == PipelineStateMapping.Phase.REBUILDING
+                            && current.filter(intent -> !intent.deleted()
+                                    && intent.desired().purgeState()
+                                    && intent.scope().equals(mappingScope(pipeline, value.mapping()))).isPresent()) {
+                        throw new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT,
+                                Map.of("pipeline", pipeline, "id", pipeline), null);
+                    }
+                    var original = activeScope(pipeline, value.mapping());
                     if (current.isPresent() && !current.orElseThrow().scope().equals(original)) throw refused();
                     var desired = current.filter(valueAtStart -> !valueAtStart.deleted()).map(PipelineIntentSnapshot::desired);
                     var intent = new StartIntent(desired, Optional.of(original), current.map(PipelineIntentSnapshot::intentRevision).orElse(0L));
@@ -383,6 +399,43 @@ final class ThreeLayerStorePort implements StorePort {
             }
             @Override public void saveStart(DesiredState desired, StartIntent original) {
                 saveStart(desired, original, Optional.empty());
+            }
+            @Override public boolean commitRetainedTransition(DesiredState desired, StartIntent original) {
+                active();
+                var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
+                if (!scope.pipelineId().equals(desired.pipelineId())) throw refused();
+                submit(desired, scope, original.desired(), original.revision(), Optional.empty(), false);
+                return true;
+            }
+            @Override public ClearingStopIntent readForClearingStop(String pipeline) {
+                active();
+                var snapshot = configuration.startSnapshot(pipeline).orElseThrow(ThreeLayerStorePort::refused);
+                active();
+                var scope = mappingScope(pipeline, snapshot.mapping());
+                var current = snapshot.intent();
+                if (current.isPresent() && !current.orElseThrow().scope().equals(scope)) throw refused();
+                var observed = current.filter(intent -> !intent.deleted()).map(PipelineIntentSnapshot::desired);
+                boolean prepared = snapshot.preparation().phase() == PipelinePreparation.Phase.COMPLETE
+                        && scope.equals(snapshot.preparation().scope());
+                if (snapshot.mapping().phase() != PipelineStateMapping.Phase.ACTIVE
+                        && !(snapshot.mapping().phase() == PipelineStateMapping.Phase.REBUILDING && prepared
+                                && observed.filter(intent -> intent.targetState() == PipelineState.STOPPED
+                                        && intent.purgeState()).isPresent())) throw refused();
+                return new ClearingStopIntent(new StartIntent(observed, Optional.of(scope),
+                        current.map(PipelineIntentSnapshot::intentRevision).orElse(0L)), prepared);
+            }
+            @Override public boolean commitClearingStop(DesiredState desired, ClearingStopIntent clearing) {
+                active();
+                var original = clearing.original();
+                var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
+                var result = configuration.intents().guardedBy(ThreeLayerStorePort.this::active)
+                        .compareAndSetClearingStop(scope, original.revision(), desired);
+                return switch (result) {
+                    case SAVED -> true;
+                    case VERSION_CONFLICT -> throw new TapstateException(io.tapstate.control.core.PipelineError.VERSION_CONFLICT,
+                            Map.of("id", desired.pipelineId()), null);
+                    case FENCED -> throw refused();
+                };
             }
             @Override public boolean commitRetainedStart(DesiredState desired, StartIntent original, StartPreparation captured) {
                 if (!deferFirstStart || original.revision() < 1 || desired.purgeState()) return false;
@@ -423,6 +476,10 @@ final class ThreeLayerStorePort implements StorePort {
                 boolean clearsFirst = desired.purgeState() && desired.reassemble()
                         && previous.filter(value -> value.targetState() == PipelineState.STOPPED
                                 && value.purgeState()).isPresent();
+                if (clearsFirst && !previous.orElseThrow().revision().equals(desired.revision())) {
+                    throw new TapstateException(io.tapstate.control.core.PipelineError.VERSION_CONFLICT,
+                            Map.of("id", desired.pipelineId()), null);
+                }
                 if (desired.targetState() == PipelineState.RUNNING && !clearsFirst) {
                     if (captured.isEmpty()) prepare.prepare(original, revision, null);
                     else {
@@ -449,7 +506,22 @@ final class ThreeLayerStorePort implements StorePort {
         if (pass != null) return pass.state();
         return new StateStore() {
             @Override public Optional<CheckpointDoc> read(String pipeline) {
-                var original = scope(pipeline);
+                return readCheckpoint(pipeline, scope(pipeline));
+            }
+            @Override public Optional<CheckpointDoc> readForArtifactChange(String pipeline, String artifact) {
+                if (control != null) return read(pipeline);
+                var mapping = currentMapping(pipeline);
+                if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING) {
+                    var original = mappingScope(pipeline, mapping);
+                    if (configuration.intents().load(pipeline).filter(intent -> !intent.deleted()
+                            && intent.scope().equals(original) && intent.desired().purgeState()).isPresent()) {
+                        throw new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT,
+                                Map.of("pipeline", pipeline, "id", artifact), null);
+                    }
+                }
+                return readCheckpoint(pipeline, activeScope(pipeline, mapping));
+            }
+            private Optional<CheckpointDoc> readCheckpoint(String pipeline, PipelineIntentScope original) {
                 var prepared = preparation(pipeline);
                 if (prepared.phase() == PipelinePreparation.Phase.UNASSIGNED) return Optional.empty();
                 if (deferFirstStart && prepared.phase() == PipelinePreparation.Phase.ISSUED) {
