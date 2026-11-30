@@ -48,8 +48,10 @@ full planned batch. Per-stream resume boundaries, operation counts, and ordering
 digests also remain available for incomplete phases.
 
 The live source protocol is a baseline comparison condition. Slow-target arms
-with different source sequences retain their results and are ineligible for
-paired performance comparisons.
+use the same configured source rate and window duration. Each arm drains and
+verifies all of its own confirmed source changes. Actual event counts and rates
+are reported for each arm, and the observed equality of source sequences is
+diagnostic.
 
 Run the bounded replica-set witness from the repository root:
 

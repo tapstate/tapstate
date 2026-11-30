@@ -199,6 +199,7 @@ COMPLETION_PROBES = {
 
 
 def eligible_metrics(arm):
+    # Older slow-target results carry an explicit exclusion from the original pairing rule.
     if arm.get("paired_source_comparable") is False:
         return
     probe = COMPLETION_PROBES.get(arm.get("mode"))
