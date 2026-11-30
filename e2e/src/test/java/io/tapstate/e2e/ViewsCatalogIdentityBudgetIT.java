@@ -27,6 +27,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.InstanceOfAssertFactories.MAP;
 
 @RequiresDocker
 class ViewsCatalogIdentityBudgetIT {
@@ -79,7 +80,7 @@ class ViewsCatalogIdentityBudgetIT {
         assertThat((List<?>) body.get("unresolved")).isEmpty();
         assertThat((List<?>) body.get("items")).singleElement().satisfies(item -> {
             var row = (Map<?, ?>) item;
-            assertThat(row.get("id")).isEqualTo("order-catalog:order-view");
+            assertThat(item).asInstanceOf(MAP).containsEntry("id", "order-catalog:order-view");
             ((Map<?, ?>) row.get("status")).remove("refreshedAt");
         });
         var receipt = READS.poll(5, TimeUnit.SECONDS);

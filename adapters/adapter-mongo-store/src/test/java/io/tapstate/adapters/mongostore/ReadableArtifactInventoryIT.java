@@ -125,8 +125,11 @@ class ReadableArtifactInventoryIT {
             var cipher=new SourceConfigCipher(new byte[32]);var codec=new EncryptedArtifactCodec(cipher);
             Resource view=parser.parse("version: tapstate/v1\nkind: view\nid: item02\nprimary_key: id\n");
             SystemCollections.VIEW_DEFINITIONS.on(db).insertOne(codec.encode(view));
-            SystemCollections.SERVE_DEFINITIONS.on(db).insertOne(codec.encode(serve("item2")));
             var store=new MongoConfigurationArtifactStore(client,db,cipher);
+            SystemCollections.SERVE_DEFINITIONS.on(db).insertOne(
+                    new Document("_id", "unreadable").append("kind", "serve").append("body", "corrupt"));
+            assertThat(store.readableInventory().resources()).containsExactly(view);
+            SystemCollections.SERVE_DEFINITIONS.on(db).insertOne(codec.encode(serve("item2")));
             var existing=baseline(store);
             assertThat(existing).containsExactly(view);
             assertThat(store.listReadable()).containsExactlyElementsOf(existing);

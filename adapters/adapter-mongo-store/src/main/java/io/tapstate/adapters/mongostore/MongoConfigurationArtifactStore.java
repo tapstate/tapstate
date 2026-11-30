@@ -8,6 +8,7 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.Aggregates;
 import com.mongodb.client.model.ReplaceOptions;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslError;
@@ -61,6 +62,9 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             .build();
     private static final int INVENTORY_ID_BATCH_SIZE = 64;
     private static final int INVENTORY_ID_BATCH_BYTES = 16 * 1024;
+
+    private static final String MATCHED_IDS = "matches";
+    private static final String CONDITIONAL = "$cond";
 
     private final MongoClient client;
     private final MongoDatabase database;
@@ -331,9 +335,9 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             var pipeline = new ArrayList<Document>();
             pipeline.add(new Document("$match", new Document("_id", new Document("$in", requested))));
             if (headersOnly) {
-                pipeline.add(new Document("$project", new Document("kind", new Document("$cond",
+                pipeline.add(new Document("$project", new Document("kind", new Document(CONDITIONAL,
                         List.of(new Document("$eq", List.of("$kind", entry.getKey())), entry.getKey(), "")))
-                        .append("hash", new Document("$cond", List.of(
+                        .append("hash", new Document(CONDITIONAL, List.of(
                                 new Document("$eq", List.of(new Document("$type", "$contentHash"), "string")),
                                 new Document("$substrCP", List.of("$contentHash", 0, 65)), "")))
                         .append("bytes", new Document("$bsonSize", "$$ROOT"))));
@@ -745,7 +749,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         if (MongoValidationClaimObservation.lacksSnapshotRead(client)) return fallback.get();
         return StoreIo.call(() -> {
             var stages = MongoStartConfigRead.root();
-            var bounded = new Document("$cond", List.of(
+            var bounded = new Document(CONDITIONAL, List.of(
                     new Document("$lte", List.of(new Document("$bsonSize", "$$ROOT"), 64 * 1024)), "$$ROOT", false));
             stages.add(new Document("$project", new Document("identity", bounded)));
             stages.add(MongoValidationClaimObservation.lookup(SystemCollections.SCHEMA_MIGRATIONS, "schema", "config",
@@ -1015,15 +1019,13 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             Document filter = new Document("_id", new Document("$in", requested));
             if (includeStore && "source".equals(entry.getKey())) filter = new Document("$or",
                     List.of(filter, new Document("body.metadata.labels.store", "true")));
-            var matching = new Document("$filter", new Document("input", new Document("$literal", requested))
-                    .append("as", "requestedId").append("cond", new Document("$eq", List.of("$$requestedId", "$_id"))));
             Object selectedRow = "$$ROOT";
             if (materializeId != null && !"serve".equals(entry.getKey())) {
-                selectedRow = new Document("$cond", List.of(
+                selectedRow = new Document(CONDITIONAL, List.of(
                         new Document("$eq", List.of("$_id", new Document("$literal", materializeId))),
                         "$$ROOT", new Document("_id", "$_id").append("kind", "$kind").append("contentHash", "$contentHash")));
             }
-            var projection = new Document("row", selectedRow).append("matches", matching);
+            var projection = new Document("row", selectedRow).append(MATCHED_IDS, matchingRequestedIds(requested));
             try (var cursor = entry.getValue().aggregate(session, List.of(new Document("$match", filter),
                     new Document("$project", projection))).batchSize(32).iterator()) {
                 while (cursor.hasNext()) {
@@ -1031,7 +1033,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                     Document row = selected.get("row", Document.class);
                     requireKind(row, entry.getKey());
                     String id = row.getString("_id");
-                    var keys = selected.getList("matches", String.class);
+                    var keys = selected.getList(MATCHED_IDS, String.class);
                     if (!keys.equals(ids.contains(id) ? List.of(id) : List.of())
                             || result.putIfAbsent(id, row) != null) return Optional.empty();
                 }
@@ -1048,37 +1050,51 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             Map<String, Resource> readable = new LinkedHashMap<>();
             for (Document document : stored) {
                 populated.add(document.getString("kind"));
-                try {
-                    readable.put(document.getString("_id"), decode(document));
-                } catch (TapstateException failure) {
-                    if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
-                }
+                decodeReadable(document).ifPresent(resource -> readable.put(resource.id(), resource));
             }
-            List<Resource> resources = new ArrayList<>();
-            Set<String> exactLookupIds = new HashSet<>();
+            var resources = new ArrayList<Resource>();
+            var exactLookupIds = new HashSet<String>();
             List<String> readableIds = List.copyOf(readable.keySet());
             for (int at = 0; at < readableIds.size(); at += INVENTORY_ID_BATCH_SIZE) {
                 var ids = readableIds.subList(at, Math.min(at + INVENTORY_ID_BATCH_SIZE, readableIds.size()));
-                boolean exact = exactInventoryBatch(session, ids, populated);
-                for (String id : ids) {
-                    try {
-                        Resource resource = readable.get(id);
-                        if (!exact) {
-                            Document found = find(session, id, populated);
-                            if (found == null) continue;
-                            resource = readable.get(found.getString("_id"));
-                        }
-                        if (resource != null) {
-                            resources.add(resource);
-                            if (id.equals(resource.id())) exactLookupIds.add(id);
-                        }
-                    } catch (TapstateException failure) {
-                        if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
-                    }
+                if (exactInventoryBatch(session, ids, populated)) {
+                    ids.forEach(id -> resources.add(readable.get(id)));
+                    exactLookupIds.addAll(ids);
+                } else {
+                    appendPointLookups(session, ids, populated, readable, resources, exactLookupIds);
                 }
             }
             return new ReadableInventory(resources, Optional.empty(), Optional.empty(), exactLookupIds);
         });
+    }
+
+    private Optional<Resource> decodeReadable(Document stored) {
+        try {
+            return Optional.of(decode(stored));
+        } catch (TapstateException failure) {
+            if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
+            return Optional.empty();
+        }
+    }
+
+    private void appendPointLookups(ClientSession session, List<String> ids, Set<String> populated,
+            Map<String, Resource> readable, List<Resource> resources, Set<String> exactLookupIds) {
+        for (String id : ids) {
+            try {
+                Document found = find(session, id, populated);
+                Resource resource = found == null ? null : readable.get(found.getString("_id"));
+                if (resource == null) continue;
+                resources.add(resource);
+                if (id.equals(resource.id())) exactLookupIds.add(id);
+            } catch (TapstateException failure) {
+                if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure;
+            }
+        }
+    }
+
+    private static Document matchingRequestedIds(List<String> ids) {
+        return new Document("$filter", new Document("input", new Document("$literal", ids))
+                .append("as", "requestedId").append("cond", new Document("$eq", List.of("$$requestedId", "$_id"))));
     }
 
     private boolean exactInventoryBatch(ClientSession session, List<String> ids, Set<String> populated) {
@@ -1087,13 +1103,11 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         var filter = new Document("_id", new Document("$in", ids));
         // The collection's default collation applies to both the indexed match and the comparison
         // against every requested ID. Java equality then distinguishes an exact ID from an alias.
-        var matching = new Document("$filter", new Document("input", new Document("$literal", ids))
-                .append("as", "requestedId").append("cond", new Document("$eq", List.of("$$requestedId", "$_id"))));
-        var boundedId = new Document("$cond", List.of(
+        var boundedId = new Document(CONDITIONAL, List.of(
                 new Document("$lte", List.of(new Document("$strLenBytes", "$_id"), INVENTORY_ID_BATCH_BYTES)),
                 "$_id", false));
-        var stages = List.of(new Document("$match", filter),
-                new Document("$project", new Document("_id", boundedId).append("matches", matching)));
+        var stages = List.of(Aggregates.match(filter),
+                Aggregates.project(new Document("_id", boundedId).append(MATCHED_IDS, matchingRequestedIds(ids))));
         var remaining = new HashSet<>(ids);
         for (var entry : collections.entrySet()) {
             if (!populated.contains(entry.getKey())) continue;
@@ -1101,7 +1115,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 while (cursor.hasNext()) {
                     var row = cursor.next();
                     if (!(row.get("_id") instanceof String id)
-                            || !row.getList("matches", String.class).equals(List.of(id))
+                            || !row.getList(MATCHED_IDS, String.class).equals(List.of(id))
                             || !remaining.remove(id)) return false;
                 }
             }

@@ -48,6 +48,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.InstanceOfAssertFactories.MAP;
 
 /** Measures the authenticated OP catalog with real stores and no active CDC. */
 @RequiresDocker
@@ -214,7 +215,7 @@ class ViewCatalogMongoCostIT {
         long elapsed = Duration.ofNanos(System.nanoTime() - started).toMillis();
         var diagnostics = RECORDINGS.poll(5, TimeUnit.SECONDS);
         assertThat(diagnostics).isNotNull();
-        assertThat(diagnostics.get("complete")).isEqualTo(true);
+        assertThat(diagnostics).containsEntry("complete", true);
         var mongo = (Map<?, ?>) diagnostics.get("mongo");
         var groups = (List<?>) diagnostics.get("mongo_groups");
         long inventoryFinds = groups.stream().map(Map.class::cast).filter(group ->
@@ -242,11 +243,11 @@ class ViewCatalogMongoCostIT {
         assertThat(items).hasSize(205);
         assertThat(items.stream().map(Map.class::cast).map(row -> (String) row.get("id")).toList()).isSorted();
         var first = (Map<?, ?>) items.getFirst();
-        assertThat(((Map<?, ?>) first.get("location")).get("collection")).isEqualTo(FIRST_COLLECTION);
+        assertThat(first.get("location")).asInstanceOf(MAP).containsEntry("collection", FIRST_COLLECTION);
         assertThat(((Number) first.get("documents")).longValue()).isOne();
-        assertThat(((Map<?, ?>) first.get("status")).get("reason")).isEqualTo("not-loaded");
+        assertThat(first.get("status")).asInstanceOf(MAP).containsEntry("reason", "not-loaded");
         assertThat((List<?>) body.get("unresolved")).singleElement().satisfies(value ->
-                assertThat(((Map<?, ?>) value).get("code")).isEqualTo("TS0360004"));
+                assertThat(value).asInstanceOf(MAP).containsEntry("code", "TS0360004"));
     }
 
     private record Sample(Map<?, ?> body, long commands, long inventoryFinds, double driverMillis) { }
