@@ -161,6 +161,8 @@ jobs:
       - name: stage the locked connector and license bytes
         env:
           GH_TOKEN: ${{ github.token }}
+          TAPSTATE_OP_DOWNLOAD_RETRY: "1"
+          TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS: "1"
         run: |
           set -euo pipefail
           if [[ -f deploy/cloud/stage-published-connectors.py ]]; then
