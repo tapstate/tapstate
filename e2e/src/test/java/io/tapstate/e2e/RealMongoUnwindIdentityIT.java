@@ -5,12 +5,14 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.Updates;
 import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.RequiresDocker;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import org.bson.Document;
 import org.bson.types.ObjectId;
@@ -102,14 +104,35 @@ class RealMongoUnwindIdentityIT {
                         () -> control.logs("unwind_orders"));
                 String snapshot = Await.answered("snapshot acknowledged", TIMEOUT,
                         () -> control.durablePosition("unwind_orders", TABLE));
+                // Direct CDC opens its stream after snapshot confirmation. Writes made before the
+                // connector enables collection pre-images cannot carry an earlier row.
+                Await.until("the connector enables change-stream pre-images", TIMEOUT, () -> {
+                    var collection = sourceDatabase.listCollections().filter(Filters.eq("name", TABLE)).first();
+                    return collection != null && Boolean.TRUE.equals(collection.getEmbedded(
+                            List.of("options", "changeStreamPreAndPostImages", "enabled"), Boolean.class));
+                }, () -> control.logs("unwind_orders"));
                 parents.updateOne(Filters.eq("_id", id(0, false)), Updates.set("TAGS", List.of("updated")));
                 parents.deleteOne(Filters.eq("_id", id(1, false)));
                 Await.until("the update and delete remove old children", TIMEOUT,
                         () -> actual(children, "_unwind_source_id").equals(expected(parents)),
                         () -> control.logs("unwind_orders"));
-                Await.answered("live changes acknowledged", TIMEOUT,
+                String confirmed = Await.answered("live changes acknowledged", TIMEOUT,
                         () -> control.durablePosition("unwind_orders", TABLE).filter(position -> !position.equals(snapshot)));
                 assertRows(parents, children, "_unwind_source_id");
+
+                control.stop("unwind_orders", false);
+                Await.until("Unwind stopped with state retained", TIMEOUT,
+                        () -> control.state("unwind_orders").filter(PipelineState.STOPPED::equals).isPresent(),
+                        () -> control.logs("unwind_orders"));
+                parents.updateOne(Filters.eq("_id", id(0, false)), Updates.set("TAGS", List.of("after-restart")));
+                control.lifecycle("unwind_orders", LifecycleVerb.START);
+                Await.until("the retained capture applies the change made while stopped", TIMEOUT,
+                        () -> actual(children, "_unwind_source_id").equals(expected(parents)),
+                        () -> control.logs("unwind_orders"));
+                Await.answered("the retained capture advances from its earlier acknowledgement", TIMEOUT,
+                        () -> control.durablePosition("unwind_orders", TABLE).filter(position -> !position.equals(confirmed)));
+                assertRows(parents, children, "_unwind_source_id");
+                assertThat(control.awaitSnapshotRowsRead("unwind_orders", Set.of(TABLE))).containsEntry(TABLE, 0L);
             } finally {
                 sourceDatabase.drop();
                 targetDatabase.drop();

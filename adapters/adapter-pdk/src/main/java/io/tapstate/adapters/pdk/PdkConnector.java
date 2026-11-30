@@ -513,6 +513,8 @@ final class PdkConnector implements AutoCloseable {
 
     record PipelineSettings(Map<String, Object> connection, Map<String, Object> node) {}
 
+    private static final String SOURCE_PRE_IMAGE = "preImage";
+
     static PipelineSettings pipelineSettings(String connectorId, String spec, Map<String, Object> settings,
             Map<String, Object> nodeSettings) {
         var forms = spec != null && JsonReader.parse(spec) instanceof Map<?, ?> root ? root : Map.of();
@@ -520,9 +522,15 @@ final class PdkConnector implements AutoCloseable {
         var declaredConnection = ConnectorForm.CONNECTION.itemsIn(forms);
         var connection = new LinkedHashMap<>(settings);
         var selected = new LinkedHashMap<String, Object>();
-        for (String name : declaredNodes.keySet()) {
+        for (var entry : declaredNodes.entrySet()) {
+            String name = entry.getKey();
             if (!declaredConnection.containsKey(name)) connection.remove(name);
-            if (nodeSettings.containsKey(name)) selected.put(name, nodeSettings.get(name));
+            if (nodeSettings.containsKey(name)) {
+                selected.put(name, nodeSettings.get(name));
+            } else if (SOURCE_PRE_IMAGE.equals(name) && "boolean".equals(entry.getValue().get("type"))
+                    && settings.get(name) instanceof Boolean savedPreImage) {
+                selected.put(name, savedPreImage);
+            }
         }
         var effectiveNode = pipelineValueTypes(connectorId, spec, selected);
         // Some PDK connectors load their node parameters from the connection bean as well.

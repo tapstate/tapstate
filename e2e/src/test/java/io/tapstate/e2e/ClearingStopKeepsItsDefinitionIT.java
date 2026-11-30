@@ -1,0 +1,480 @@
+package io.tapstate.e2e;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope;
+import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.dsl.DslError;
+import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
+import io.tapstate.spi.store.PipelineStateMapping;
+import io.tapstate.spi.store.SrsConsumerId;
+import io.tapstate.testsupport.DockerGate;
+import jakarta.servlet.Filter;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import org.bson.Document;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+class ClearingStopKeepsItsDefinitionIT {
+    private static final Duration BOUND = Duration.ofSeconds(45);
+    private static final String PIPELINE = "clearing_pipeline";
+    private static final String STOP_PATH = "/api/pipelines/" + PIPELINE + ":stop";
+    private static final String PIPELINE_FILE = PIPELINE + ".tap.yml";
+    private static final String SOURCE = "clearing_source";
+    private static final String SOURCE_FILE = SOURCE + ".tap.yml";
+    private static final String TARGET = "clearing_target";
+    private static final String REVISION_B = Workspaces.pipelineYaml(PIPELINE, SOURCE, TARGET, "orders");
+    private static final String REVISION_C = REVISION_B.replace("op != 'x'", "op != 'y'");
+    private static final String REVISION_D = REVISION_B.replace("op != 'x'", "op != 'z'");
+
+    @BeforeAll static void requireDocker() {
+        DockerGate.require();
+    }
+
+    @Test void pauseAndKeepingStopKeepTheRunningRevisionAndPosition(@TempDir Path directory) throws Exception {
+        var fixture = setup(directory);
+        try (var mongo = ClearStateCompletionInterleaving.startMongo();
+                var storage = PreparedNativeStore.createOn(mongo);
+                var server = InProcessServer.startPrepared(storage);
+                var config = inspection(storage);
+                var srs = StoreDocuments.nativeSrsAt(storage.cacheUri())) {
+            var control = startFixture(storage, server, fixture);
+            Await.until("the baseline position to be durable", BOUND,
+                    () -> ordersPosition(srs) >= 0, () -> String.valueOf(control.pipelineStatus(PIPELINE)));
+            long baseline = ordersPosition(srs);
+            var files = new FileEndpoints();
+            files.insert(EndpointAddress.uri(fixture.source().toString()), "orders", List.of(Map.of("id", 2L, "seq", 2L)));
+            Await.until("a CDC row to reach the target", BOUND,
+                    () -> files.fetch(EndpointAddress.uri(fixture.target().toString()), "orders", Map.of("id", 2L)).isPresent(),
+                    () -> String.valueOf(control.pipelineStatus(PIPELINE)));
+            Await.until("the delivered CDC position to be durable", BOUND,
+                    () -> ordersPosition(srs) > baseline, () -> String.valueOf(control.pipelineStatus(PIPELINE)));
+
+            var running = intent(config);
+            control.apply(fixture.withPipeline(REVISION_C));
+            assertThat(control.contentHash(PIPELINE)).isNotEqualTo(running.desired().revision());
+            control.lifecycle(PIPELINE, LifecycleVerb.PAUSE);
+            awaitState(server, control, PipelineState.PAUSED);
+            assertThat(intent(config).desired().revision()).isEqualTo(running.desired().revision());
+            assertThat(intent(config).desired().assemblyRevision()).isEqualTo(running.desired().assemblyRevision());
+            var pausedPosition = confirmedPosition(srs);
+            assertThat(pausedPosition).isNotEmpty();
+
+            control.stop(PIPELINE, false);
+            awaitState(server, control, PipelineState.STOPPED);
+            var stopped = intent(config);
+            assertThat(stopped.scope()).isEqualTo(running.scope());
+            assertThat(stopped.desired().revision()).isEqualTo(running.desired().revision());
+            assertThat(stopped.desired().assemblyRevision()).isEqualTo(running.desired().assemblyRevision());
+            assertThat(stopped.desired().purgeState()).isFalse();
+            assertThat(confirmedPosition(srs)).isEqualTo(pausedPosition);
+        }
+    }
+
+    @Test void acceptedClearProtectsItsDefinitionBeforeAndAfterRegistration(@TempDir Path directory) throws Exception {
+        var fixture = setup(directory);
+        try (var mongo = ClearStateCompletionInterleaving.startMongo("--setParameter", "enableTestCommands=1");
+                var storage = PreparedNativeStore.createOn(mongo);
+                var server = InProcessServer.startPrepared(storage);
+                var config = inspection(storage)) {
+            var control = startFixture(storage, server, fixture);
+            var clear = requestClear(control, config);
+            assertThat(mapping(config).phase()).isEqualTo(PipelineStateMapping.Phase.ACTIVE);
+            expectConflict(control, fixture.withPipeline(REVISION_C), PIPELINE);
+            expectConflict(control, fixture.withChangedSource(REVISION_B), SOURCE);
+            control.apply(fixture.workspace());
+            control.stop(PIPELINE, true);
+            assertThat(intent(config)).isEqualTo(clear);
+            assertThat(control.contentHash(PIPELINE)).isEqualTo(clear.desired().revision());
+            var beforeStart = control.contentHash(PIPELINE);
+            carryWhileRebuilding(control, server, config, storage, fixture, clear);
+            var completed = awaitSuccessor(server, config, clear);
+            awaitState(server, control, PipelineState.RUNNING);
+            assertThat(intent(config).desired().revision()).isEqualTo(beforeStart);
+            assertThat(mapping(config)).isEqualTo(completed);
+            control.apply(fixture.withChangedSource(REVISION_C));
+            assertThat(control.contentHash(PIPELINE)).isNotEqualTo(beforeStart);
+        }
+    }
+
+    @Test void aClearRefusesAWrongKindDependencyUntilItIsRestored(@TempDir Path directory) throws Exception {
+        var fixture = setup(directory);
+        String viewId = "clearing_view";
+        String viewFile = viewId + ".tap.yml";
+        String view = """
+                version: tapstate/v1
+                kind: view
+                id: clearing_view
+                primary_key: id
+                """;
+        var workspace = fixture.withPipeline(REVISION_B + "view: { use: clearing_view, from: clearing_pipeline_step }\n");
+        workspace.put(viewFile, view);
+        StopCommands.RECEIPTS.clear();
+        try (var mongo = ClearStateCompletionInterleaving.startMongo();
+                var storage = PreparedNativeStore.createOn(mongo);
+                var server = InProcessServer.startPrepared(storage, List.of("--spring.main.sources=" + StopCommands.class.getName()));
+                var config = inspection(storage);
+                var client = MongoClients.create(storage.configurationUri())) {
+            var database = client.getDatabase(storage.configurationDatabase());
+            var views = SystemCollections.VIEW_DEFINITIONS.on(database);
+            var transforms = SystemCollections.TRANSFORM_DEFINITIONS.on(database);
+            var key = new Document("_id", viewId);
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector("mongodb", ConnectorJars.managedMongoBytes());
+            startFixture(server, fixture, workspace, control);
+            var running = intent(config);
+            var active = mapping(config);
+            String viewHash = control.contentHash(viewId);
+            control.apply(Map.of(viewFile, """
+                    version: tapstate/v1
+                    kind: transform
+                    id: clearing_view
+                    type: map
+                    fields: { id: false }
+                    """));
+            var replacement = control.artifact(viewId).orElseThrow();
+            assertThat(replacement.kind()).isEqualTo("transform");
+            assertThat(replacement.contentHash()).isNotEqualTo(viewHash);
+            assertThat(control.contentHash(PIPELINE)).isEqualTo(running.desired().revision());
+            long revision = config.configurationRevision();
+
+            var response = control.sourceResponse("POST", STOP_PATH, Map.of("purgeState", true), null);
+            var refusal = ControlPlane.interpretRefusal(response.statusCode(), response.body(), "clearing " + PIPELINE);
+            assertThat(refusal.status()).isEqualTo(400);
+            assertThat(refusal.code()).isEqualTo(DslError.MISSING_REFERENCE.code());
+            assertThat(refusal.params()).containsEntry("ref", viewId).containsEntry("path", PIPELINE + ".view");
+            assertThat(intent(config)).isEqualTo(running);
+            assertThat(mapping(config)).isEqualTo(active);
+            assertThat(config.configurationRevision()).isEqualTo(revision);
+            StopCommands.requireBudget("abortTransaction", 2);
+
+            var wrongKind = transforms.find(key).first();
+            assertThat(wrongKind).isNotNull();
+            control.apply(Map.of(viewFile, view));
+            assertThat(control.contentHash(viewId)).isEqualTo(viewHash);
+            var clear = requestClear(control, config);
+            StopCommands.requireBudget("commitTransaction", 3);
+
+            // An older writer could leave an accepted clear with this wrong-kind dependency.
+            assertThat(views.deleteOne(key).getDeletedCount()).isOne();
+            transforms.insertOne(wrongKind);
+            assertThat(server.publishObservationsOnce()).isEqualTo(1);
+            assertThat(mapping(config)).isEqualTo(active);
+            assertThat(intent(config)).isEqualTo(clear);
+
+            control.apply(Map.of(viewFile, view));
+            assertThat(control.contentHash(viewId)).isEqualTo(viewHash);
+            assertThat(intent(config)).isEqualTo(clear);
+            awaitSuccessor(server, config, clear);
+            awaitState(server, control, PipelineState.STOPPED);
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    public static class StopCommands {
+        private static final LinkedBlockingQueue<Map<String, Object>> RECEIPTS = new LinkedBlockingQueue<>();
+
+        @Bean FilterRegistrationBean<Filter> observeStopCommands() {
+            var registration = new FilterRegistrationBean<Filter>((request, response, chain) -> {
+                try (var observation = MongoHttpDiagnosticsScope.open()) {
+                    try { chain.doFilter(request, response); }
+                    finally { RECEIPTS.add(observation.snapshot()); }
+                }
+            });
+            registration.addUrlPatterns(STOP_PATH);
+            registration.setOrder(Integer.MIN_VALUE);
+            return registration;
+        }
+
+        private static void requireBudget(String completion, long maxViewReads) throws InterruptedException {
+            var receipt = RECEIPTS.poll(5, TimeUnit.SECONDS);
+            assertThat(receipt).containsEntry("complete", true);
+            var groups = ((List<?>) receipt.get("mongo_groups")).stream().<Map<?, ?>>map(row -> (Map<?, ?>) row).toList();
+            assertThat(groups).anySatisfy(group -> assertThat(group.get("command")).isEqualTo(completion));
+            // The request also resolves the pipeline id and checks the active binding on success.
+            String views = SystemCollections.VIEW_DEFINITIONS.collectionName();
+            long reads = groups.stream().filter(group -> views.equals(group.get("collection"))
+                    && "find".equals(group.get("command")))
+                    .mapToLong(group -> ((Number) group.get("started")).longValue()).sum();
+            assertThat(reads).as("View lookups for %s in %s", completion, groups).isBetween(1L, maxViewReads);
+        }
+    }
+
+    private static void carryWhileRebuilding(ControlPlane control, InProcessServer server,
+            MongoConfigurationDomain config, PreparedNativeStore storage, Fixture fixture,
+            PipelineIntentSnapshot clear) throws Exception {
+        try (var client = MongoClients.create(storage.cacheUri())) {
+            var admin = client.getDatabase("admin");
+            String failPoint = "hangDuringBatchUpdate";
+            String cleanup = storage.cacheDatabase() + "." + SystemCollections.CACHE_OPERATOR_CLEANUP.collectionName();
+            long entered = admin.runCommand(new Document("configureFailPoint", failPoint)
+                            .append("mode", "alwaysOn").append("data", new Document("nss", cleanup)))
+                    .get("count", Number.class).longValue();
+            CompletableFuture<Void> convergence = null;
+            try {
+                control.startAnswering(PIPELINE, "target-not-empty", "keep");
+                convergence = CompletableFuture.runAsync(() -> assertThat(server.publishObservationsOnce()).isEqualTo(1));
+                admin.runCommand(new Document("waitForFailPoint", failPoint)
+                        .append("timesEntered", entered + 1).append("maxTimeMS", BOUND.toMillis()));
+                var pending = mapping(config);
+                var carried = intent(config);
+                assertThat(pending.phase()).isEqualTo(PipelineStateMapping.Phase.REBUILDING);
+                assertThat(pending.stateGeneration()).isEqualTo(clear.scope().stateGeneration());
+                assertThat(carried.desired().revision()).isEqualTo(clear.desired().revision());
+                assertThat(carried.desired().targetState()).isEqualTo(PipelineState.RUNNING);
+                assertThat(carried.desired().purgeState()).isTrue();
+                expectConflict(control, fixture.withPipeline(REVISION_C), PIPELINE);
+                expectConflict(control, fixture.withChangedSource(REVISION_B), SOURCE);
+                var lateStart = control.startExpectingRefusal(PIPELINE);
+                assertThat(lateStart.status()).isEqualTo(409);
+                assertThat(lateStart.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT.code());
+                assertThat(mapping(config)).isEqualTo(pending);
+                assertThat(intent(config)).isEqualTo(carried);
+            } finally {
+                admin.runCommand(new Document("configureFailPoint", failPoint).append("mode", "off"));
+                if (convergence != null) convergence.get(BOUND.toSeconds(), TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test void aLegacyDriftedClearCannotResumeWithoutProvenDependencies(@TempDir Path directory) throws Exception {
+        var fixture = setup(directory);
+        try (var mongo = ClearStateCompletionInterleaving.startMongo();
+                var storage = PreparedNativeStore.createOn(mongo).retainingConnectorDirectory();
+                var config = inspection(storage);
+                var client = MongoClients.create(storage.configurationUri())) {
+            var artifacts = SystemCollections.PIPELINES.on(client.getDatabase(storage.configurationDatabase()));
+            var key = new Document("_id", PIPELINE);
+            PipelineIntentSnapshot clear;
+            try (var server = InProcessServer.startPrepared(storage)) {
+                var control = startFixture(storage, server, fixture);
+                control.apply(fixture.withPipeline(REVISION_C));
+                Document publishedC = artifacts.find(key).first();
+                assertThat(publishedC).isNotNull();
+                control.apply(fixture.workspace());
+                clear = requestClear(control, config);
+                // Reproduce the stored rows left by a release that allowed this write after Stop.
+                assertThat(artifacts.replaceOne(new Document("_id", PIPELINE)
+                        .append("contentHash", clear.desired().revision()), publishedC).getModifiedCount()).isEqualTo(1);
+            }
+
+            try (var server = InProcessServer.startPrepared(storage)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                String driftedHash = control.contentHash(PIPELINE);
+                assertThat(driftedHash).isNotEqualTo(clear.desired().revision());
+                expectConflict(control, fixture.withPipeline(REVISION_D), PIPELINE);
+                control.apply(fixture.withChangedSource(REVISION_C));
+                var refusal = control.applyExpectingRefusal(fixture.withChangedSource(REVISION_B));
+                assertThat(refusal.status()).isEqualTo(409);
+                assertThat(refusal.code()).isEqualTo(IoError.PIPELINE_CLEAR_UNPROVEN.code());
+                assertThat(refusal.params()).containsEntry("pipeline", PIPELINE);
+                assertThat(intent(config)).isEqualTo(clear);
+                assertThat(control.contentHash(PIPELINE)).isEqualTo(driftedHash);
+                assertThat(mapping(config).stateGeneration()).isEqualTo(clear.scope().stateGeneration());
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void anApplyAfterCompletionConflictsOnlyWithTheCarriedStart(boolean sourceOnly, @TempDir Path directory)
+            throws Exception {
+        var fixture = setup(directory);
+        try (var mongo = ClearStateCompletionInterleaving.startMongo();
+                var storage = PreparedNativeStore.createOn(mongo);
+                var server = InProcessServer.startPrepared(storage);
+                var config = inspection(storage)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            String root = sourceOnly ? REVISION_B.replace("source: " + SOURCE,
+                    "source: [{ id: " + SOURCE + ", srs: false }]") : REVISION_B;
+            var original = fixture.withPipeline(root);
+            startFixture(server, fixture, original, control);
+            String resource = sourceOnly ? SOURCE : PIPELINE;
+            String revisionB = control.contentHash(resource);
+            var edited = sourceOnly
+                    ? Map.of(SOURCE_FILE, Workspaces.cdcSourceYaml(SOURCE, fixture.source().resolve(".")))
+                    : fixture.withPipeline(REVISION_C);
+            var clear = requestClear(control, config);
+            var clearAtBarrier = new AtomicReference<PipelineStateMapping>();
+            var intentAtBarrier = new AtomicReference<PipelineIntentSnapshot>();
+            var revisionC = new AtomicReference<String>();
+            try (var barrier = server.beforeStartingJob(PIPELINE, () -> {
+                assertThat(completed(config, clear)).as("the clear must commit before the carried Start").isTrue();
+                clearAtBarrier.set(mapping(config));
+                var successor = intent(config);
+                assertThat(successor.desired().targetState()).isEqualTo(PipelineState.RUNNING);
+                assertThat(successor.desired().revision()).isEqualTo(clear.desired().revision());
+                intentAtBarrier.set(successor);
+                control.apply(edited);
+                revisionC.set(control.contentHash(resource));
+                assertThat(revisionC.get()).isNotEqualTo(revisionB);
+                if (sourceOnly) assertThat(control.contentHash(PIPELINE)).isEqualTo(clear.desired().revision());
+            })) {
+                control.startAnswering(PIPELINE, "target-not-empty", "keep");
+                String conflict = IoError.CLEARED_PIPELINE_START_VERSION_CONFLICT.code();
+                driveUntil(server, control, "version conflict for the carried Start",
+                        () -> control.state(PIPELINE).filter(PipelineState.FAILED::equals).isPresent());
+                assertThat(control.failureCode(PIPELINE)).contains(conflict);
+                assertThat(control.failure(PIPELINE).orElseThrow().params())
+                        .containsEntry("pipeline", PIPELINE)
+                        .containsEntry("requested", revisionB)
+                        .containsEntry("latest", revisionC.get());
+                assertThat(control.state(PIPELINE)).contains(PipelineState.FAILED);
+                assertThat(mapping(config)).isEqualTo(clearAtBarrier.get());
+                assertThat(intent(config)).isEqualTo(intentAtBarrier.get());
+            }
+            if (sourceOnly) control.apply(original);
+            control.stop(PIPELINE, false);
+            awaitState(server, control, PipelineState.STOPPED);
+            control.startAnswering(PIPELINE, "target-not-empty", "keep");
+            awaitState(server, control, PipelineState.RUNNING);
+            assertThat(mapping(config)).isEqualTo(clearAtBarrier.get());
+            assertThat(intent(config).desired().revision()).isEqualTo(control.contentHash(PIPELINE));
+        }
+    }
+
+    private static MongoConfigurationDomain inspection(PreparedNativeStore storage) {
+        return MongoConfigurationDomain.openExisting(new MongoConnectionSettings(storage.configurationUri(), null, BOUND));
+    }
+
+    private static ControlPlane startFixture(PreparedNativeStore storage, InProcessServer server, Fixture fixture) {
+        var control = new ControlPlane(server.baseUrl());
+        storage.loginAndAwaitBusiness(control);
+        startFixture(server, fixture, fixture.workspace(), control);
+        return control;
+    }
+
+    private static void startFixture(InProcessServer server, Fixture fixture, Map<String, String> workspace,
+            ControlPlane control) {
+        control.registerConnector(E2eConnectorJar.CONNECTOR_ID, fixture.connector());
+        control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", fixture.source().toString()));
+        control.apply(workspace);
+        control.lifecycle(PIPELINE, LifecycleVerb.START);
+        Await.until("the original pipeline to run", BOUND,
+                () -> control.state(PIPELINE).filter(PipelineState.RUNNING::equals).isPresent(),
+                () -> String.valueOf(control.pipelineStatus(PIPELINE)));
+        assertThat(server.stopPublishingObservations()).isEqualTo(1);
+    }
+
+    private static PipelineIntentSnapshot requestClear(ControlPlane control, MongoConfigurationDomain config) {
+        String published = control.contentHash(PIPELINE);
+        control.stop(PIPELINE, true);
+        var clear = intent(config);
+        assertThat(clear.desired().revision()).isEqualTo(published);
+        assertThat(clear.desired().targetState()).isEqualTo(PipelineState.STOPPED);
+        assertThat(clear.desired().purgeState()).isTrue();
+        return clear;
+    }
+
+    private static void expectConflict(ControlPlane control, Map<String, String> draft, String resource) {
+        var refusal = control.applyExpectingRefusal(draft);
+        assertThat(refusal.status()).isEqualTo(409);
+        assertThat(refusal.code()).isEqualTo(IoError.CLEARING_PIPELINE_INPUT_CONFLICT.code());
+        assertThat(refusal.params()).containsEntry("pipeline", PIPELINE).containsEntry("id", resource);
+    }
+
+    private static PipelineStateMapping awaitSuccessor(InProcessServer server, MongoConfigurationDomain config,
+            PipelineIntentSnapshot clear) {
+        Await.until("publication of the successor generation", BOUND, () -> {
+            if (completed(config, clear)) return true;
+            assertThat(server.publishObservationsOnce()).isEqualTo(1);
+            return completed(config, clear);
+        }, () -> mapping(config) + " " + intent(config));
+        return mapping(config);
+    }
+
+    private static boolean completed(MongoConfigurationDomain config, PipelineIntentSnapshot clear) {
+        var mapping = mapping(config);
+        var successor = intent(config);
+        return mapping.phase() == PipelineStateMapping.Phase.ACTIVE && mapping.operationId() != null
+                && mapping.stateGeneration() == clear.scope().stateGeneration() + 1
+                && successor.scope().stateGeneration() == mapping.stateGeneration() && !successor.desired().purgeState();
+    }
+
+    private static PipelineStateMapping mapping(MongoConfigurationDomain config) {
+        return config.pipelineStates().read(PIPELINE).orElseThrow();
+    }
+
+    private static PipelineIntentSnapshot intent(MongoConfigurationDomain config) {
+        return config.intents().load(PIPELINE).orElseThrow();
+    }
+
+    private static long ordersPosition(StoreDocuments srs) {
+        return confirmedPosition(srs).stream().filter(entry -> "orders".equals(entry.getString("table")))
+                .mapToLong(entry -> entry.getLong("sequence")).findFirst().orElse(-1L);
+    }
+
+    private static List<Document> confirmedPosition(StoreDocuments srs) {
+        var consumer = SrsConsumerId.of(PIPELINE, SOURCE).value();
+        return srs.miningChainIds().stream().map(chain -> srs.consumerOffset(chain, consumer))
+                .filter(java.util.Objects::nonNull).findFirst()
+                .map(row -> row.getList("ringDoneThrough", Document.class, List.of())).orElseGet(List::of);
+    }
+
+    private static void awaitState(InProcessServer server, ControlPlane control, PipelineState expected) {
+        driveUntil(server, control, "state " + expected,
+                () -> control.state(PIPELINE).filter(expected::equals).isPresent());
+    }
+
+    private static void driveUntil(InProcessServer server, ControlPlane control, String description,
+            BooleanSupplier reached) {
+        Await.until(description, BOUND, () -> {
+            if (reached.getAsBoolean()) return true;
+            assertThat(server.publishObservationsOnce()).isEqualTo(1);
+            return reached.getAsBoolean();
+        }, () -> String.valueOf(control.pipelineStatus(PIPELINE)));
+    }
+
+    private static Fixture setup(Path directory) throws Exception {
+        Path source = Files.createDirectory(directory.resolve("source"));
+        Path target = Files.createDirectory(directory.resolve("target"));
+        new FileEndpoints().seed(EndpointAddress.uri(source.toString()), "orders", SeedRows.generated(1));
+        return new Fixture(source, target, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+    }
+
+    private record Fixture(Path source, Path target, byte[] connector) {
+        Map<String, String> workspace() {
+            return withPipeline(REVISION_B);
+        }
+
+        Map<String, String> withPipeline(String pipeline) {
+            var files = new LinkedHashMap<String, String>();
+            files.put(SOURCE_FILE, Workspaces.cdcSourceYaml(SOURCE, source));
+            files.put(TARGET + ".tap.yml", Workspaces.targetYaml(TARGET, target));
+            files.put(PIPELINE_FILE, pipeline);
+            return files;
+        }
+
+        Map<String, String> withChangedSource(String pipeline) {
+            var files = withPipeline(pipeline);
+            files.computeIfPresent(SOURCE_FILE, (file, authored) -> authored + "metadata: { description: changed }\n");
+            return files;
+        }
+    }
+
+}

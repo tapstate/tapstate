@@ -78,6 +78,7 @@ import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ConsumerProgressKind;
 import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineCachePreparations;
 import io.tapstate.spi.store.SourceIndex;
 import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SourceTable;
@@ -254,11 +255,32 @@ final class StoreBackedDagSource implements DagSource {
         pass.requirePipeline(pipelineId);
         ReadOnlyArtifactSnapshot snapshot = ReadOnlyArtifactSnapshot.captureForStart(artifacts(), pipelineId);
         PipelineResource original = StoredArtifacts.requirePipeline(snapshot, pipelineId);
-        if (!io.tapstate.core.model.canonical.CanonicalHash.of(original).equals(pass.intent().desired().revision()))
-            throw new TapstateException(io.tapstate.spi.store.IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
-        StartPreparation prepared = prepareCapturedStart(snapshot, pipelineId, defaultDatabase, pass.derivedSchemas(), pass, connectorInputs);
+        String latest = io.tapstate.core.model.canonical.CanonicalHash.of(original);
+        String requested = pass.intent().desired().revision();
+        if (!latest.equals(requested)) {
+            if (isUnstartedClearSuccessor(pass)) throw clearedStartConflict(pipelineId, requested, latest);
+            throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+        }
+        StartPreparation prepared;
+        try {
+            prepared = prepareCapturedStart(snapshot, pipelineId, defaultDatabase, pass.derivedSchemas(), pass, connectorInputs);
+        } catch (PipelineCachePreparations.BoundSourceRevisionChanged changed) {
+            if (isUnstartedClearSuccessor(pass)) {
+                throw clearedStartConflict(pipelineId, changed.requested(), changed.latest());
+            }
+            throw changed;
+        }
         pass.requirePipeline(pipelineId);
         return prepared;
+    }
+
+    private boolean isUnstartedClearSuccessor(PipelineConvergencePass pass) {
+        return storePort instanceof ThreeLayerStorePort nativeStore && nativeStore.forPass(pass).isUnstartedClearSuccessor();
+    }
+
+    private static TapstateException clearedStartConflict(String pipelineId, String requested, String latest) {
+        return new TapstateException(IoError.CLEARED_PIPELINE_START_VERSION_CONFLICT,
+                Map.of(PIPELINE_PARAMETER, pipelineId, "requested", requested, "latest", latest), null);
     }
 
     private StartPreparation prepareCapturedStart(ReadOnlyArtifactSnapshot snapshot, String pipelineId, String defaultDatabase,
@@ -303,11 +325,7 @@ final class StoreBackedDagSource implements DagSource {
             var source = StoredArtifacts.requireSource(artifacts(), reference.id());
             var selection = SourceCaptureResolution.forPipeline(pipeline, reference, source, models.modelForBinding(reference.binding(), source));
             if (selection.isEmpty()) continue;
-            boolean shared = !bounded && reference instanceof io.tapstate.core.model.SourceRef.Spec spec && spec.srs();
-            nodes.add(new PipelineConnectorExecutions.Node(reference.binding(), PipelineNode.Purpose.CAPTURE,
-                    source.connector(), PipelineSourceConfig.settings(reference, source),
-                    shared ? selection.orElseThrow().forNativeScope(pipeline).chainId().value() : null, reference.nodeConfig(),
-                    shared ? selection.orElseThrow().config().directCoordinate() : null));
+            nodes.add(captureConnectorNode(pipeline, reference, source, selection.orElseThrow(), bounded));
         }
         if (pipeline.view() instanceof ViewBlock.Inline view) {
             var source = StoredArtifacts.requireSource(artifacts(), ViewTargetResolver.resolve(view, viewStoreId()).sourceId());
@@ -321,6 +339,16 @@ final class StoreBackedDagSource implements DagSource {
             }
         }
         return List.copyOf(nodes);
+    }
+
+    private static PipelineConnectorExecutions.Node captureConnectorNode(PipelineResource pipeline,
+            io.tapstate.core.model.SourceRef reference, SourceResource source, SourceCaptureResolution selection, boolean bounded) {
+        boolean shared = !bounded && reference instanceof io.tapstate.core.model.SourceRef.Spec spec && spec.srs();
+        return new PipelineConnectorExecutions.Node(reference.binding(), PipelineNode.Purpose.CAPTURE,
+                source.connector(), PipelineSourceConfig.settings(reference, source),
+                shared ? selection.forNativeScope(pipeline).chainId().value() : null, reference.nodeConfig(),
+                shared ? selection.config().directCoordinate() : null,
+                shared ? PipelineSourceConfig.chain(io.tapstate.core.model.SourceRef.bare(source.id()), source) : null, source.id());
     }
 
     StoreBackedDagSource withRuntimeBindings(PipelineConnectorExecutions executions, String defaultSourceId) {

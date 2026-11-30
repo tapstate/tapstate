@@ -238,7 +238,17 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
 
     static void verifyTableSelection(PipelineIntentScope scope, PipelinePreparationInputs expected,
             PipelinePreparationInputs original) {
-        if (!original.sameRecovery(expected)) throw MongoPipelineSourcePreparations.identityUnproven(scope);
+        if (!original.sameRecovery(expected)) {
+            for (var channel : original.directChannels()) {
+                String binding = channel.context().sourceId();
+                String requested = original.sourceHashes().get(binding);
+                String latest = expected.sourceHashes().get(binding);
+                if (latest != null && !requested.equals(latest) && !expected.directChannels().contains(channel)) {
+                    throw new PipelineCachePreparations.BoundSourceRevisionChanged(scope.pipelineId(), requested, latest);
+                }
+            }
+            throw MongoPipelineSourcePreparations.identityUnproven(scope);
+        }
         var added = new java.util.TreeSet<String>();
         expected.selectedTables().forEach((source, tables) -> tables.forEach(table -> {
             if (!original.selectedTables().getOrDefault(source, java.util.Set.of()).contains(table))
