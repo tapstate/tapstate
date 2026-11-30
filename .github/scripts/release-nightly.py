@@ -121,17 +121,31 @@ class NightlyGate:
         )
         return {"id": response["workflow_run_id"], "html_url": response["html_url"]}
 
-    def wait(self, run, legacy, confirm_profile=False):
-        deadline = time.monotonic() + 345 * 60
+    def wait(self, run, legacy, confirm_profile=False, *, just_dispatched=False):
+        started = time.monotonic()
+        deadline = started + 345 * 60
         while time.monotonic() < deadline:
             current = self.first_attempt(read_json(f"{self.runs}/{run['id']}"))
             matches = (
                 current["head_sha"] == self.sha and current["event"] == run["event"]
                 if legacy else current["display_title"] == self.title
             )
-            if (not matches or current["head_branch"] != self.branch
-                    or current["path"].split("@", 1)[0] != f".github/workflows/{WORKFLOW}"):
-                raise RuntimeError("Nightly run identity does not match the pinned full suite.")
+            workflow_matches = (
+                current["head_branch"] == self.branch
+                and current["path"].split("@", 1)[0] == f".github/workflows/{WORKFLOW}"
+            )
+            if not (matches and workflow_matches):
+                # GitHub briefly returns the workflow name before evaluating run-name.
+                if (just_dispatched and workflow_matches and current["event"] == "workflow_dispatch"
+                        and current["display_title"] == "Nightly Test" and current["status"] != "completed"
+                        and time.monotonic() < started + 30):
+                    time.sleep(2)
+                    continue
+                raise RuntimeError(
+                    "Nightly run identity does not match the pinned full suite. "
+                    f"Expected {self.title!r} on {self.branch!r}; "
+                    f"got {current['display_title']!r} on {current['head_branch']!r} from {current['path']!r}."
+                )
             if confirm_profile:
                 full = self.legacy_manual_profile(current)
                 if full is False:
@@ -164,7 +178,7 @@ class NightlyGate:
                 raise RuntimeError("No completed full Nightly Test passed. Fix the failure before dispatching release again.")
         run = self.dispatch()
         self.report("Dispatched", run)
-        self.wait(run, False)
+        self.wait(run, False, just_dispatched=True)
 
 
 def main():
