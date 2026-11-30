@@ -267,16 +267,59 @@ def summary(result, repository):
     receipt = result["baseline"]
     timeline = result["workflow"].get("timing", {})
     nightly = timeline.get("nightly")
+    counts = result["case_counts"]
+    coverage = result["comparison_coverage"]
+    planned = len(result["selected_ids"])
+    failed = counts.get("failed", 0)
+    suspected = result["comparison_counts"].get("suspected-regression", 0)
+    missing = len({row["case_id"] for row in result["results"] if row["status"] == "missing"})
+    elapsed = "Elapsed time unavailable"
+    if timeline.get("started_at"):
+        started = datetime.fromisoformat(timeline["started_at"])
+        seconds = max(0, round((datetime.fromisoformat(result["generated_at"]) - started).total_seconds()))
+        hours, minutes = divmod(seconds // 60, 60)
+        elapsed = f"{hours}h {minutes:02d}m" if hours else f"{minutes}m" if minutes else f"{seconds}s"
+    scope = result["workflow"].get("scope")
+    scope = "Scheduled full suite" if nightly else {
+        "all": "Full suite", "ids": "Selected cases", "group": "Case group", "filter": "Filtered cases",
+    }.get(scope, scope)
     lines = [
-        "# Pipeline Performance",
+        "# Synchronization performance report",
         "",
-        f"- Candidate `{result['identity'].get('code_sha', 'unavailable')}`",
-        f"- Run [`{run_id}/{attempt['attempt']}`]({run_url})",
-        f"- Scope `{result['workflow'].get('scope', 'unavailable')}`",
-        f"- Environment `{result['environment'] or 'unavailable'}`",
-        f"- Baseline {cell(receipt.get('id'))}",
+        f"{cell(timeline.get('business_date'))} · {cell(scope)} · "
+        f"{cell(result['environment'])} · {elapsed}",
+        "",
+        f"Candidate `{result['identity'].get('code_sha', 'unavailable')}` · "
+        f"Baseline {cell(receipt.get('id'))} · Run [`{run_id}/{attempt['attempt']}`]({run_url})",
+        "",
+        "## Run overview",
+        "",
+        "| | Cases |",
+        "|---|---|",
+        f"| Coverage | **{planned} planned** · {sum(counts.values()) - missing} accounted for · "
+        f"{counts.get('timed-out', 0)} timed out · {counts.get('skipped', 0)} skipped · "
+        f"{counts.get('not-run', 0)} not run · {missing} with missing repeat evidence |",
+        f"| Execution | {counts.get('completed', 0)} completed · **{failed} failed** |",
+        f"| Comparison | {coverage.get('comparable', 0)} comparable · {coverage.get('incomparable', 0)} incomparable · "
+        f"{coverage.get('unavailable', 0)} unavailable · **{suspected} suspected regressions** |",
+        "",
+        f"[Execution failures ({failed})](#case-execution-failures) · "
+        f"[Suspected regressions ({suspected})](#suspected-performance-regressions)",
+        "",
+        f"[Full report and raw artifacts]({run_url}#artifacts)"
+        + (f" · [Source Nightly run]({nightly['url']})" if nightly else ""),
+        "",
+        "<details><summary>Machine-readable report · report.json</summary>",
+        "",
+        "```sh",
+        f"gh run download {run_id} --repo {repository} --name {result['report_artifact_name']}",
+        "```",
+        "",
+        "</details>",
+        "",
+        "<details><summary>Run timing and build evidence</summary>",
+        "",
         f"- Manifest digest {cell(result.get('manifest_sha256'))}",
-        f"- Cases selected {len(result['selected_ids'])}",
     ]
     for pause in result.get("paused_cases", []):
         lines.append(f"- Scheduled pause `{pause['id']}@{pause['version']}` · "
@@ -291,10 +334,7 @@ def summary(result, repository):
     if nightly:
         lines.append(f"- Upstream [Nightly Test #{nightly['run_id']}]({nightly['url']}) completed at {nightly['completed_at']}")
     if timeline:
-        started = datetime.fromisoformat(timeline["started_at"])
-        elapsed = (datetime.fromisoformat(result["generated_at"]) - started).total_seconds()
-        lines.append(f"- Business date {timeline['business_date']}, initial queue {timeline['queue_seconds']:.0f}s, "
-                     f"elapsed {elapsed:.0f}s")
+        lines.append(f"- Initial queue {timeline['queue_seconds']:.0f}s")
     for job in result.get("jobs", []):
         if job["elapsed_seconds"] is not None:
             lines.append(f"- {escape(job['name'])} elapsed {job['elapsed_seconds']:.0f}s ({job['conclusion']})")
@@ -309,15 +349,7 @@ def summary(result, repository):
     if result["repeat_counts"]:
         lines.append("- Repeat outcomes " + ", ".join(
             f"{status} {count}" for status, count in sorted(result["repeat_counts"].items())))
-    for key, label in (("case_counts", "Case outcomes"), ("comparison_counts", "Comparison outcomes")):
-        if result[key]:
-            lines.append(f"- {label} " + ", ".join(
-                f"{status} {count}" for status, count in sorted(result[key].items())))
-    lines.append("- Comparison coverage " + ", ".join(f"{name} {count}"
-                 for name, count in sorted(result["comparison_coverage"].items())))
-    lines.append("- [Case execution failures](#case-execution-failures) · "
-                 "[Suspected performance regressions](#suspected-performance-regressions) · "
-                 f"[Report and raw artifacts]({run_url}#artifacts)")
+    lines.extend(["", "</details>"])
     if result["batch_evidence"]:
         lines.extend(["", "<details><summary>Batch environments and raw evidence</summary>", "",
                       "| Batch | Evidence | Image | CPU | vCPUs | RAM MiB | Disk available | Java | MongoDB image |",
@@ -327,10 +359,7 @@ def summary(result, repository):
                                detail["cpu"], detail["cpu_count"], detail["memory_mib"], detail["available_disk"], detail["java"],
                                detail["mongo_images"]))
         lines.extend(["", "</details>"])
-    lines.extend(["", "## Workflow anomalies", ""])
-    lines.extend(f"- {escape(item.get('reason', 'Unknown outcome'))}"
-                 + (f" ({item['id']})" if "id" in item else
-                    f" (batch {item['batch']})" if "batch" in item else "") for item in result["errors"])
+    lines.extend(workflow_anomalies(result, repository, run_id))
     lines.extend(["", "<details><summary>Coverage by case</summary>", "",
                   "| Case | Profile | Repeats | Execution | Comparison | Evidence qualification | Covered measurements |",
                   "|---|---|---:|---|---|---|---|"])
@@ -355,12 +384,10 @@ def summary(result, repository):
         lines.extend(["", "<details><summary>Measurement conditions for affected cases</summary>"])
         for row in result["results"]:
             if row["case_id"] in affected:
+                lines.extend(["", f'<a name="{conditions_anchor(row["case_id"], row["repeat"])}"></a>'])
                 lines.extend(repeat_details(result, row))
         lines.extend(["", "</details>"])
-    lines.extend(["", f"Download the full Markdown and JSON from [Artifacts]({run_url}#artifacts).",
-                  "", "```sh",
-                  f"gh run download {run_id} --repo {repository} --name {result['report_artifact_name']}",
-                  "```", ""])
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -396,6 +423,45 @@ def evidence_location(result, row, repository, run_id):
     return artifact_link(artifact, repository, run_id)
 
 
+def conditions_anchor(case_id, repeat):
+    return f"conditions-{case_id.replace('.', '-')}-{repeat}"
+
+
+def workflow_anomalies(result, repository, run_id):
+    lines = ["", "## Workflow anomalies", ""]
+    if not result["errors"]:
+        return lines + ["No workflow anomalies recorded."]
+    contexts = result["case_context"]
+    batch_by_run = {row["run_id"]: contexts[row["case_id"]].get("batch")
+                    for row in result["results"] if row.get("run_id")}
+    groups = {}
+    for item in result["errors"]:
+        reason = item.get("reason", "Unknown outcome")
+        batch = item.get("batch", batch_by_run.get(item.get("run_id")))
+        group = groups.setdefault(reason, {"batches": set(), "cases": set(), "count": 0})
+        group["count"] += 1
+        if batch is not None:
+            group["batches"].add(batch)
+        if case_id := item.get("id", item.get("case_id")):
+            group["cases"].add(case_id)
+    lines.extend(["| Issue | Occurrences | Affected scope |", "|---|---:|---|"])
+    for reason, group in groups.items():
+        batches = sorted(group["batches"])
+        cases = group["cases"] | {case_id for case_id, context in contexts.items()
+                                 if context.get("batch") in group["batches"]}
+        scope = "" if not batches else "Batches " + ", ".join(map(str, batches))
+        if cases:
+            scope += (" · " if scope else "") + f"{len(cases)} cases"
+        lines.append(table(reason, group["count"], scope or "Workflow"))
+    lines.extend(["", "<details><summary>Workflow anomaly evidence</summary>", ""])
+    for item in result["errors"]:
+        batch = item.get("batch", batch_by_run.get(item.get("run_id")))
+        artifact = result["batch_evidence"].get(str(batch))
+        scope = artifact_link(artifact, repository, run_id) if artifact else item.get("id")
+        lines.append(f"- {cell(item.get('reason'))}" + (f" · {scope}" if scope else ""))
+    return lines + ["", "</details>"]
+
+
 def failure_summary(reason):
     lines = str(reason).strip().splitlines()
     first = lines[0] if lines else "unavailable"
@@ -420,14 +486,22 @@ def execution_failure_groups(result):
 
 def execution_failures(result, repository, run_id):
     lines = ["", "## Case execution failures", ""]
-    for (stage, reason), observations in execution_failure_groups(result):
+    groups = execution_failure_groups(result)
+    if not groups:
+        return lines + ["No execution failures recorded."]
+    lines.extend(["| Stage and reason | Cases |", "|---|---:|"])
+    for (stage, reason), observations in groups:
+        count = len({row["case_id"] for row, _, _ in observations})
+        lines.append(table(f"{stage} · {reason}", count))
+    for (stage, reason), observations in groups:
         count = len({row["case_id"] for row, _, _ in observations})
         lines.extend(["", f"<details><summary>{cell(stage)} · {cell(reason)} — {count} cases</summary>", "",
-                      "| Case | Repeat | Arm | Status | Stage | Reason | Evidence |",
-                      "|---|---:|---|---|---|---|---|"])
+                      "| Case | Repeat | Arm | Status | Stage | Reason | Conditions | Evidence |",
+                      "|---|---:|---|---|---|---|---|---|"])
         for row, name, status in observations:
             context = result["case_context"][row["case_id"]]
             lines.append(table(case_label(context), row["repeat"], name, status, stage, reason,
+                               f"[Conditions](#{conditions_anchor(row['case_id'], row['repeat'])})",
                                evidence_location(result, row, repository, run_id)))
         lines.extend(["", "</details>"])
     return lines
@@ -459,16 +533,26 @@ def regression_groups(result):
 def regressions(result, repository, run_id):
     lines = ["", "## Suspected performance regressions", ""]
     groups = regression_groups(result)
-    if groups:
-        lines.append("A case may appear in more than one metric group.")
+    if not groups:
+        return lines + ["No suspected regressions in comparable cases."
+                        if result["comparison_coverage"].get("comparable") else "No cases eligible for comparison."]
+    lines.extend(["A case may appear in more than one metric group.", "",
+                  "| Metric | Cases | Example change |", "|---|---:|---|"])
+    for metric, items in groups:
+        sample = items[0][1]
+        unit = baseline.metric_unit(metric)
+        scaled = f"{sample['baseline']:g} → {sample['observed_median']:g}" + (f" {unit}" if unit else "")
+        lines.append(table(metric, len({case_id for case_id, _ in items}),
+                           f"{scaled} ({verdict.format_change(sample)})"))
     for metric, items in groups:
         lines.extend(["", f"<details><summary>{cell(metric)} — {len({case_id for case_id, _ in items})} cases</summary>", "",
-                      "| Case | Arm | Baseline | Median | Change | Source | Samples | Supporting repeats | Rules version | Evidence |",
-                      "|---|---|---:|---:|---:|---|---|---:|---:|---|"])
+                      "| Case | Arm | Baseline | Median | Change | Source | Samples | Supporting repeats | Rules version | Conditions | Evidence |",
+                      "|---|---|---:|---:|---:|---|---|---:|---:|---|---|"])
         for case_id, item in items:
             lines.append(table(case_label(result["case_context"][case_id]), item["arm"], item["baseline"],
                                item["observed_median"], verdict.format_change(item), item["source"], item["samples"],
                                item["supporting_repeats"], result["case_verdicts"][case_id]["rules_version"],
+                               f"[Conditions](#{conditions_anchor(case_id, 1)})",
                                evidence_location(result, {"case_id": case_id}, repository, run_id)))
         lines.extend(["", "</details>"])
     return lines
@@ -540,6 +624,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--jobs", type=Path)
     parser.add_argument("--artifact-index", type=Path)
+    parser.add_argument("--defer-summary", action="store_true")
     args = parser.parse_args()
     args.output.mkdir(parents=True)
     attempt = runner.github_attempt()
@@ -551,8 +636,9 @@ def main():
     runner.write_json(args.output / "report.json", result)
     markdown = summary(result, os.environ["GITHUB_REPOSITORY"])
     (args.output / "report.md").write_text(markdown, encoding="utf-8")
-    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as step_summary:
-        step_summary.write(markdown)
+    if not args.defer_summary:
+        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as step_summary:
+            step_summary.write(markdown)
     return int(bool(result["errors"]) or any(row["status"] != "completed" for row in result["results"])
                or any(status != "success" for status in jobs.values()))
 
