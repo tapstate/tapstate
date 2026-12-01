@@ -269,6 +269,28 @@
       "seconds": 374,
       "workload_sha256": "52fdcd91aa93211a7e74509913e90fd8b0bd4893c4048508c2b5954936932171"
     },
+    "join.backlog.composite-key.standard@1": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/46446147991/attempts/1",
+      "projection": {
+        "basis": "Conservative allowance for three new Join repeats, pending a same-workload hosted measurement.",
+        "before_hosted_headroom_seconds": 1200,
+        "representative_case": "join.backlog.basic.standard@1",
+        "scheduled_window_seconds": 0
+      },
+      "seconds": 1560,
+      "workload_sha256": "edd0b6e352155aeb22b2a3175c698793ada0620b56e4892255112e01a3f585a3"
+    },
+    "join.backlog.rekey.standard@1": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/46446147991/attempts/1",
+      "projection": {
+        "basis": "Conservative allowance for three new Join repeats, pending a same-workload hosted measurement.",
+        "before_hosted_headroom_seconds": 1200,
+        "representative_case": "join.backlog.basic.standard@1",
+        "scheduled_window_seconds": 0
+      },
+      "seconds": 1560,
+      "workload_sha256": "ad08b6487d50393377180b8eae3fb4c51510a1b2133ac3a089dc1097cde313c1"
+    },
     "join.lifecycle.release.standard@2": {
       "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
       "observed_whole_case_seconds": 1233.695,
@@ -326,6 +348,17 @@
         "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879500135"
       },
       "workload_sha256": "48e619bedb0d72dd07d9ae72fecfc19d198fc15400864bb78f0f1a8c68d1f6c1"
+    },
+    "join.live.late-dimension.standard@1": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/46446147991/attempts/1",
+      "projection": {
+        "basis": "Conservative allowance for three new Join repeats, pending a same-workload hosted measurement.",
+        "before_hosted_headroom_seconds": 1400,
+        "representative_case": "join.live.hot-update.standard@1",
+        "scheduled_window_seconds": 120
+      },
+      "seconds": 1810,
+      "workload_sha256": "b29797a93c881dfed55b082989c38b9e65d0ba627bd35d7663061731615acd83"
     },
     "join.live.steady-state.standard@2": {
       "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",

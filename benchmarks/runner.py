@@ -28,6 +28,7 @@ OPERATOR_SPECS = {
     "map-basic", "filter-basic", "js-basic", "unwind-basic", "union-basic", "join-basic", "nest-basic",
     "aggregate-basic",
     "mixed-double-map", "join-hot-update", "nest-child-update",
+    "join-rekey", "join-composite-key", "join-late-dimension",
 }
 DIMENSIONS = {
     "group", "operators", "phase", "mode", "profile", "source", "target",
@@ -44,6 +45,7 @@ LOAD_DEFAULTS = {
     "mix": None,
 }
 MAX_FIXTURE_INTEGER = 2**31 - 1
+JOIN_LATE_DIMENSION = "join.live.late-dimension.standard"
 
 
 def select(cases, explicit, where, suite, *, allow_empty=False):
@@ -113,7 +115,19 @@ def identity(catalog):
 
 def make_entries(cases, args):
     load = {name: getattr(args, name, default) for name, default in LOAD_DEFAULTS.items()}
-    return [{"case": case, "scale": "qualification", **load} for case in cases]
+    entries = [{"case": case, "scale": "qualification", **load} for case in cases]
+    for entry in entries:
+        if entry["case"]["id"] == JOIN_LATE_DIMENSION and not hasattr(args, "rows"):
+            entry["rows"] = max(entry["rows"], late_dimension_minimum_rows(entry))
+    return entries
+
+
+def late_dimension_minimum_rows(entry):
+    parameters = entry["case"]["workload_spec"]["scenario"]["parameters"]
+    events = entry["rate"] * (entry["warmup_seconds"] + entry["measurement_seconds"])
+    unmatched = events * parameters["facts_per_late_dimension"]
+    unmatched_percent = 100 - parameters["match_percent"]
+    return max(unmatched + 1, (unmatched * 100 + unmatched_percent - 1) // unmatched_percent)
 
 
 def resolve_entries(cases, args):
@@ -167,6 +181,8 @@ def checked_entries(entries):
         for name in LOAD_DEFAULTS:
             if name != "mix" and (type(entry[name]) is not int or not 1 <= entry[name] <= MAX_FIXTURE_INTEGER):
                 raise ValueError(f"--{name.replace('_', '-')} must fit a positive signed 32-bit integer")
+        if case["id"] == JOIN_LATE_DIMENSION and entry["rows"] < late_dimension_minimum_rows(entry):
+            raise ValueError(f"{JOIN_LATE_DIMENSION} needs enough facts for the warm-up and measurement dimension inserts")
         if entry["mix"] is not None:
             source = case["workload_spec"].get("incremental", {})
             if not source.get("allow_manual_mix_override", False):
@@ -206,7 +222,13 @@ def run_entries(entries, binding, args, manifest=None):
     deadline = getattr(args, "stop_at_epoch_seconds", None)
     if deadline is not None and deadline <= time.time():
         raise ValueError("The batch measurement deadline has already expired")
-    if not args.boot_jar.is_file() or not args.connectors.is_dir():
+    boot_jar = args.boot_jar
+    if boot_jar is None:
+        packaged = [path for path in (ROOT / "app/target").glob("app-*-boot.jar") if path.is_file()]
+        if len(packaged) != 1:
+            raise ValueError("Expected one packaged application boot JAR; use --boot-jar to select it")
+        boot_jar = packaged[0]
+    if not boot_jar.is_file() or not args.connectors.is_dir():
         raise ValueError("Supply the candidate OP boot jar and pinned connector directory")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -219,12 +241,15 @@ def run_entries(entries, binding, args, manifest=None):
         "connector_dir": str(args.connectors.resolve()),
         "output": str(output),
         "endpoint_latency_probe": getattr(args, "endpoint_latency_probe", False),
+        "join_wide_latency_probe": getattr(args, "join_wide_latency_probe", False),
+        "backlog_completion_probe": getattr(args, "backlog_completion_probe", False),
+        "snapshot_completion_probe": getattr(args, "snapshot_completion_probe", False),
     }
     request_file = output / "request.json"
     write_json(request_file, request)
     command = [
         "mvn", "-B", "-pl", "e2e", "-am", "-Dtest=BenchmarkRunIT", "-Dsurefire.failIfNoSpecifiedTests=false",
-        f"-Dtapstate.e2e.boot-jar={args.boot_jar.resolve()}",
+        f"-Dtapstate.e2e.boot-jar={boot_jar.resolve()}",
         f"-Dtapstate.benchmarks.request={request_file}",
         f"-Dtapstate.e2e.resource-owner={run_id}",
         "-Dapi.version=1.44", "test",
@@ -464,11 +489,17 @@ def main():
     execute.add_argument("--manifest", type=Path)
     execute.add_argument("--batch", type=int, default=0)
     execute.add_argument("--connectors", type=Path, required=True)
-    execute.add_argument("--boot-jar", type=Path, default=ROOT / "app/target/app-0.8.0-boot.jar")
+    execute.add_argument("--boot-jar", type=Path, help="Select the candidate boot JAR when more than one is present.")
     execute.add_argument("--output", type=Path, required=True)
     execute.add_argument("--offline", action="store_true")
     execute.add_argument("--endpoint-latency-probe", action="store_true",
-                         help="Observe source events and target confirmations on supported Copy live cases.")
+                         help="Observe source events and target confirmations on supported MongoDB live cases.")
+    execute.add_argument("--join-wide-latency-probe", action="store_true",
+                         help="Explicitly enable the experimental endpoint latency probe for Join hot-update wide.")
+    execute.add_argument("--backlog-completion-probe", action="store_true",
+                         help="Observe source tails and final acknowledgements on supported fixed backlog cases.")
+    execute.add_argument("--snapshot-completion-probe", action="store_true",
+                         help="Observe the final target acknowledgement on supported MongoDB snapshots.")
     execute.add_argument("--stop-at-epoch-seconds", type=positive,
                          help="Stop the benchmark process at this absolute time, leaving time for evidence collection.")
     reporter = sub.add_parser("report")

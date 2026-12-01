@@ -40,10 +40,79 @@ public final class ObservedMongoConnector implements TapConnector {
     @Override
     public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecs) {
         delegate.registerCapabilities(functions, codecs);
-        Path latency = witnessPath("mongo-latency-witness-path.txt");
-        if (latency != null) {
-            functions.supportWriteRecord(LatencyWitness.target(latency, functions.getWriteRecordFunction()));
-            functions.supportStreamRead(LatencyWitness.source(latency, functions.getStreamReadFunction()));
+        Path nestSnapshot = witnessPath("mongo-nest-snapshot-witness-path.txt");
+        if (nestSnapshot != null) {
+            functions.supportBatchRead(LatencyWitness.snapshotSource(nestSnapshot, functions.getBatchReadFunction()));
+            functions.supportWriteRecord(LatencyWitness.nestSnapshotTarget(nestSnapshot, functions.getWriteRecordFunction()));
+            return;
+        }
+        Path aggregateSnapshot = witnessPath("mongo-aggregate-snapshot-witness-path.txt");
+        if (aggregateSnapshot != null) {
+            functions.supportBatchRead(LatencyWitness.aggregateSnapshotSource(aggregateSnapshot, functions.getBatchReadFunction()));
+            functions.supportWriteRecord(LatencyWitness.aggregateSnapshotTarget(aggregateSnapshot, functions.getWriteRecordFunction()));
+            return;
+        }
+        Path unwindSnapshot = witnessPath("mongo-unwind-snapshot-witness-path.txt");
+        if (unwindSnapshot != null) {
+            functions.supportBatchRead(LatencyWitness.snapshotSource(unwindSnapshot, functions.getBatchReadFunction()));
+            functions.supportWriteRecord(LatencyWitness.unwindSnapshotTarget(unwindSnapshot, functions.getWriteRecordFunction()));
+            return;
+        }
+        Path filteredSnapshot = witnessPath("mongo-filter-snapshot-witness-path.txt");
+        Path snapshot = filteredSnapshot == null ? witnessPath("mongo-snapshot-witness-path.txt") : filteredSnapshot;
+        if (snapshot != null) {
+            if (filteredSnapshot != null) {
+                functions.supportBatchRead(LatencyWitness.snapshotSource(snapshot, functions.getBatchReadFunction()));
+            }
+            functions.supportWriteRecord(LatencyWitness.snapshotTarget(snapshot, functions.getWriteRecordFunction()));
+            return;
+        }
+        Path nestLive = witnessPath("mongo-nest-live-witness-path.txt");
+        if (nestLive != null) {
+            functions.supportWriteRecord(LatencyWitness.nestBacklogTarget(nestLive, functions.getWriteRecordFunction()));
+            functions.supportStreamRead(LatencyWitness.nestLiveSource(nestLive, functions.getStreamReadFunction()));
+            return;
+        }
+        Path joinDimension = witnessPath("mongo-join-dimension-live-witness-path.txt");
+        if (joinDimension != null) {
+            functions.supportStreamRead(LatencyWitness.joinDimensionSource(joinDimension, functions.getStreamReadFunction()));
+            functions.supportWriteRecord(LatencyWitness.joinDimensionTarget(joinDimension, functions.getWriteRecordFunction()));
+            return;
+        }
+        Path aggregateLive = witnessPath("mongo-aggregate-live-witness-path.txt");
+        if (aggregateLive != null) {
+            functions.supportWriteRecord(LatencyWitness.aggregateLiveTarget(aggregateLive, functions.getWriteRecordFunction()));
+            functions.supportStreamRead(LatencyWitness.aggregateLiveSource(aggregateLive, functions.getStreamReadFunction()));
+            return;
+        }
+        Path unionLatency = witnessPath("mongo-union-latency-witness-path.txt");
+        Path latency = unionLatency == null ? witnessPath("mongo-latency-witness-path.txt") : unionLatency;
+        Path nestBacklog = witnessPath("mongo-nest-backlog-witness-path.txt");
+        if (nestBacklog != null) {
+            functions.supportWriteRecord(LatencyWitness.nestBacklogTarget(nestBacklog, functions.getWriteRecordFunction()));
+            functions.supportStreamRead(LatencyWitness.source(nestBacklog, functions.getStreamReadFunction(), true));
+            return;
+        }
+        Path aggregateBacklog = witnessPath("mongo-aggregate-backlog-witness-path.txt");
+        if (aggregateBacklog != null) {
+            functions.supportWriteRecord(LatencyWitness.aggregateBacklogTarget(aggregateBacklog, functions.getWriteRecordFunction()));
+            functions.supportStreamRead(LatencyWitness.source(aggregateBacklog, functions.getStreamReadFunction(), true));
+            return;
+        }
+        Path unwindBacklog = witnessPath("mongo-unwind-backlog-witness-path.txt");
+        Path unwindLatency = witnessPath("mongo-unwind-latency-witness-path.txt");
+        Path unwind = unwindBacklog == null ? unwindLatency : unwindBacklog;
+        if (unwind != null) {
+            functions.supportWriteRecord(LatencyWitness.unwindMemberTarget(unwind, functions.getWriteRecordFunction()));
+            functions.supportStreamRead(LatencyWitness.source(unwind, functions.getStreamReadFunction(), unwindBacklog != null));
+            return;
+        }
+        Path backlog = witnessPath("mongo-backlog-witness-path.txt");
+        Path measurement = latency == null ? backlog : latency;
+        if (measurement != null) {
+            functions.supportWriteRecord(LatencyWitness.target(measurement, functions.getWriteRecordFunction()));
+            functions.supportStreamRead(LatencyWitness.source(measurement, functions.getStreamReadFunction(),
+                    backlog != null || unionLatency != null));
             return;
         }
         Path witness = witnessPath("mongo-write-witness-path.txt");

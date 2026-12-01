@@ -55,6 +55,13 @@ class PerfRunnerTest(unittest.TestCase):
         self.assertEqual(set(ids), {case["id"] for case in selected})
         self.assertTrue(all(runner.implemented(case) for case in selected))
 
+    def test_late_dimension_fixture_reserves_fact_groups_for_both_windows(self):
+        cases = runner.select(self.cases, ["join.live.late-dimension.standard"], [], "all")
+        default, = runner.checked_entries(runner.make_entries(cases, Namespace()))
+        self.assertGreater(default["rows"], runner.LOAD_DEFAULTS["rows"])
+        with self.assertRaisesRegex(ValueError, "warm-up and measurement dimension inserts"):
+            runner.checked_entries(runner.make_entries(cases, Namespace(rows=32)))
+
     def test_batch_capacity_repeat_integrity_and_replay(self):
         cases = runner.select(self.cases, [], [], "basic")
         args = Namespace(repeats=3, rows=32, backlog_events=20, rate=10,
@@ -325,7 +332,7 @@ class PerfRunnerTest(unittest.TestCase):
     def test_operator_suite_lists_executable_definitions_and_preserves_scope(self):
         cases = runner.select(self.cases, [], [], "operators")
         ids = {case["id"] for case in cases}
-        self.assertEqual(55, len(ids))
+        self.assertEqual(58, len(ids))
         self.assertTrue({f"aggregate.snapshot.basic.{profile}" for profile in ("small", "standard", "wide", "large")}
                         | {"aggregate.live.basic.standard", "aggregate.backlog.basic.standard"} <= ids)
         self.assertNotIn("join.live.hot-update.wide", ids)

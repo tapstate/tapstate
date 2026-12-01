@@ -7,7 +7,8 @@ import catalog
 import verdict
 
 CASE_CONDITIONS = baseline_schema.CASE_CONDITIONS
-ARM_CONDITIONS = ("effective_input_rows", "mongo_topology", "target_delay_millis", "database_conditions")
+ARM_CONDITIONS = ("effective_input_rows", "mongo_topology", "target_delay_millis", "database_conditions",
+                  "source_window_protocol")
 OOM_ATTRIBUTIONS = {"observed-java-out-of-memory", "observed-op-oom-kill"}
 
 
@@ -175,8 +176,8 @@ def summarize_repeats(results):
                 continue
             conditions = {key: row[key] for key in (*CASE_CONDITIONS, "run_id")}
             conditions["op_boot_sha256"] = arm.get("op_boot_sha256")
-            conditions.update({key: arm.get(key) for key in ARM_CONDITIONS})
-            for metric, value, source in eligible_metrics(arm):
+            conditions.update({key: arm[key] for key in ARM_CONDITIONS if key in arm})
+            for metric, value, source in comparison_metrics(arm):
                 if valid_metric_value(metric, value):
                     binding = {**conditions, **metric_conditions(arm, metric), "metric_source": source}
                     key = row["case_id"], name, metric, catalog.digest(binding)
@@ -191,8 +192,30 @@ def summarize_repeats(results):
     return statistics
 
 
+COMPLETION_PROBES = {
+    "backlog-throughput": ("backlog_completion", "backlog_probe", "source tails and target writer acknowledgements"),
+    "snapshot": ("snapshot_completion", "snapshot_probe", "snapshot target writer acknowledgements"),
+}
+
+
+def comparison_metrics(arm):
+    # The original slow-target pairing rule excluded comparisons even when an arm's samples were valid.
+    if arm.get("paired_source_comparable") is not False:
+        yield from eligible_metrics(arm)
+
+
 def eligible_metrics(arm):
-    if arm.get("measurement_status") == "eligible":
+    probe = COMPLETION_PROBES.get(arm.get("mode"))
+    if probe and probe[0] in arm:
+        completion_key, identity_key, source = probe
+        completion = arm[completion_key]
+        duration = completion.get("completion_ms")
+        if (completion.get("status") == "eligible" and type(duration) is int and duration > 0
+                and identified_source(arm.get(identity_key, {}).get("protocol"))):
+            if "final_source_read_epoch_ms" in completion:
+                source = "snapshot source reads and target writer acknowledgements"
+            yield "completion_nanos", duration * 1_000_000, source
+    elif arm.get("measurement_status") == "eligible":
         yield "completion_nanos", arm.get("phase_nanos", {}).get("completion_observed"), "completion observation"
     latency = arm.get("live_latency", {})
     if latency.get("status") == "eligible" and identified_source(latency.get("source")):
@@ -261,6 +284,11 @@ def resource_conditions(arm):
 
 
 def metric_conditions(arm, metric):
+    probe = COMPLETION_PROBES.get(arm.get("mode"))
+    if metric == "completion_nanos" and probe and probe[0] in arm:
+        completion_key, identity_key, _ = probe
+        return {"protocol": arm.get(identity_key, {}).get("protocol"),
+                "clock_resolution_ms": arm[completion_key].get("clock_resolution_ms")}
     if metric == "endpoint_p95_nanos":
         return {"protocol": arm.get("latency_probe", {}).get("protocol"),
                 "source_clock_resolution_ms": arm.get("latency_source_clock_resolution_ms")}
@@ -300,9 +328,9 @@ def compare(row, baseline, environment):
     comparisons = {}
     for name, arm in arms.items():
         ref = refs[name]
-        reference_metrics = {(metric, source): value for metric, value, source in eligible_metrics(ref)}
+        reference_metrics = {(metric, source): value for metric, value, source in comparison_metrics(ref)}
         arm_result = {}
-        for metric, observed, source in eligible_metrics(arm):
+        for metric, observed, source in comparison_metrics(arm):
             conditions = metric_conditions(arm, metric)
             if conditions == metric_conditions(ref, metric):
                 binding = {
@@ -339,7 +367,7 @@ def compare_reference(row, reference, kind, policy):
     comparisons = {}
     unavailable = {}
     for name, arm in arms_for(row).items():
-        if arm.get("status") != "completed":
+        if arm.get("status") != "completed" or arm.get("paired_source_comparable") is False:
             continue
         groups_by_metric = reference["arms"][name]["metrics"]
         arm_results = {}
