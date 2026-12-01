@@ -122,6 +122,7 @@ PY
       sleep "$((attempt * 5))"
     elif [[ "$status" == 124 && "$offline" == false ]] &&
          grep -Fq '[INFO] Downloaded from ' "$work/maven.log"; then
+      "${helper[@]}" discard-untracked "$repo" || return
       echo "Maven downloaded dependencies before timing out. Retrying with the same repository."
     else
       return "$status"

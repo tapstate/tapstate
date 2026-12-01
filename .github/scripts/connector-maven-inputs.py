@@ -173,6 +173,28 @@ def read_manifest(path):
     return {"files": {}}
 
 
+def discard_untracked(repository):
+    # A timed-out resolver may leave a downloaded file before it records its origin.
+    # Maven can then use it as a local artifact even though split cannot share it.
+    sidecars = (".sha1", ".sha256", ".sha512", ".md5", ".lastUpdated", ".part", ".lock")
+    for directory, _, names in os.walk(repository):
+        parent = Path(directory)
+        parts = parent.relative_to(repository).parts
+        if len(parts) < 3:
+            continue
+        artifact, version = parts[-2:]
+        prefix = f"{artifact}-{version.removesuffix('-SNAPSHOT')}"
+        record = parent / "_remote.repositories"
+        tracked = set()
+        if record.is_file():
+            tracked = {line.partition(">")[0] for line in record.read_text().splitlines()
+                       if ">" in line and not line.startswith("#") and line.endswith("=")}
+        for name in names:
+            if (name.startswith((prefix + "-", prefix + ".")) and name not in tracked
+                    and not name.endswith(sidecars)):
+                (parent / name).unlink()
+
+
 def mirror_settings(source, target):
     url = "https://nexus.tapdata.net/repository/maven-central/"
     root = ET.parse(source).getroot() if source.is_file() else ET.Element("settings")
@@ -196,7 +218,9 @@ def mirror_settings(source, target):
 def main():
     command, *args = sys.argv[1:]
     paths = list(map(Path, args))
-    if command == "mirror-settings":
+    if command == "discard-untracked":
+        discard_untracked(*paths)
+    elif command == "mirror-settings":
         mirror_settings(*paths)
     elif command == "split":
         split(*paths)

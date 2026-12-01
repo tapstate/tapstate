@@ -7,6 +7,10 @@ on:
         description: Exact candidate SHA
         type: string
         required: true
+      candidate-op-web-sha:
+        description: Set to prep-only to prepare the sealed Nightly artifact without running tests
+        type: string
+        default: ''
       reactor-only:
         description: Run Maven prewarm without test shards
         type: boolean
@@ -28,13 +32,13 @@ jobs:
       - name: Require the reviewed candidate
         env:
           SOURCE_SHA: ${{ inputs.source-sha }}
-        run: test "$SOURCE_SHA" = 6d17a0885f7217ca919a864bf963ffc66af69bc4
+        run: test "$SOURCE_SHA" = 80cfd9bf9c790e6238d6270b34eecee10d227f73
   maven-inputs:
     needs: candidate
     uses: ./.github/workflows/nightly-maven.yml
     with:
       source-sha: ${{ inputs.source-sha }}
-      mode: ${{ inputs.reactor-only && (inputs.connector-inputs == 'release' && 'clean' || 'resume') || 'nightly' }}
+      mode: ${{ inputs.candidate-op-web-sha == 'prep-only' && 'nightly' || inputs.reactor-only && (inputs.connector-inputs == 'release' && 'clean' || 'resume') || 'nightly' }}
   reactor-regression:
     if: ${{ !inputs.reactor-only }}
     needs: maven-inputs
