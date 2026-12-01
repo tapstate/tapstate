@@ -10,6 +10,9 @@ import time
 from urllib.parse import urlencode
 
 
+RETRY_INPUTS = {"ci-snapshot-lock", "ci-shard-plan"}
+
+
 def gh_api(endpoint, *options):
     return subprocess.check_output(["gh", "api", *options, endpoint], text=True)
 
@@ -54,12 +57,24 @@ def refresh(repo, tag, sha, summary):
     candidates = [
         run for run in read_json(f"{workflow}/runs?{filters}")["workflow_runs"] if matches(run)
     ]
-    attempt = 1
+    existing = None
     if candidates:
         # A successful run is durable evidence. An active run is cheaper than another dispatch.
         existing = next((run for run in candidates if run["conclusion"] == "success"), None)
         existing = existing or next((run for run in candidates if run["status"] != "completed"), None)
         existing = existing or candidates[0]
+        if existing["status"] == "completed" and existing["conclusion"] != "success":
+            # Failed-only retries reuse the successful jobs' original inputs.
+            pages = read_json(f"{runs}/{existing['id']}/artifacts?per_page=100", "--paginate", "--slurp")
+            available = {
+                artifact["name"] for page in pages for artifact in page["artifacts"] if not artifact["expired"]
+            }
+            if not RETRY_INPUTS <= available:
+                report("CI input artifacts unavailable", existing["id"], existing["html_url"])
+                existing = None
+
+    attempt = 1
+    if existing:
         run_id, url = existing["id"], existing["html_url"]
         attempt = existing["run_attempt"]
         if existing["status"] == "completed" and existing["conclusion"] != "success":
