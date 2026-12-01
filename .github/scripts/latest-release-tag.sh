@@ -14,7 +14,7 @@
 # Pass a file holding the release list as JSON to resolve against that instead of asking GitHub;
 # that is how the cases build lists this repository does not currently produce.
 
-set -eu
+set -euo pipefail
 
 want=0
 range=0
@@ -31,7 +31,7 @@ if [ -n "$list_file" ]; then
     releases="$(cat "$list_file")"
 else
     releases="$(gh api --paginate --slurp 'repos/{owner}/{repo}/releases?per_page=100' \
-        --jq '[.[][] | select(.published_at and (.draft | not) and (.prerelease | not)) | {tagName: .tag_name}]')"
+        | jq -c '[.[][] | select(.published_at and (.draft | not) and (.prerelease | not)) | {tagName: .tag_name}]')"
 fi
 
 tags="$(printf '%s\n' "$releases" | jq -c '

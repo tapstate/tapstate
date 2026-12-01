@@ -73,6 +73,18 @@ check "the default upgrade selects the two highest versions" "v0.9.2 v0.10.0" \
 check "an explicit old-line upgrade uses the selected tags" "v0.9.1 v0.9.2" \
     "$(export UPGRADE_FROM_TAG=v0.9.1 UPGRADE_TO_TAG=v0.9.2; resolve "$patch_list" --upgrade-range)"
 
+# Exercise the live API invocation shape. GitHub CLI forbids combining --slurp with --jq.
+stub="$(mktemp -d)"
+cat > "$stub/gh" <<'STUB'
+#!/usr/bin/env bash
+[[ "$*" == *'--slurp'* && "$*" != *'--jq'* ]] || exit 1
+echo '[[{"tag_name":"v0.9.2","published_at":"2026-12-01","draft":false,"prerelease":false}], [{"tag_name":"v0.10.0","published_at":"2026-12-01","draft":false,"prerelease":false},{"tag_name":"v1.0.0","published_at":null,"draft":true,"prerelease":false}]]'
+STUB
+chmod +x "$stub/gh"
+check "GitHub CLI pagination reads and selects the latest published version" "v0.10.0" \
+    "$(PATH="$stub:$PATH" "$script")"
+rm -rf -- "$stub"
+
 # --previous: the release before the newest, which is what an upgrade lane starts from. Installing
 # the newest and then "upgrading" to the newest is a lane that passes without ever changing a version,
 # and it looks exactly like a working upgrade in the log.
