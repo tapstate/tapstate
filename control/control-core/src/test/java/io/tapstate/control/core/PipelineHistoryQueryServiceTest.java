@@ -143,6 +143,39 @@ class PipelineHistoryQueryServiceTest {
 
     @ParameterizedTest
     @EnumSource(value = HistoryResolution.class, names = {"RAW", "PT5M"})
+    void aVerifiedFirstDeliveryStartsAtItsOriginInTheResetSegment(HistoryResolution resolution) {
+        var history = new RecordingHistory();
+        Instant first = Instant.parse("2026-09-21T10:00:00Z");
+        Instant origin = first.plusSeconds(90);
+        Instant confirmed = first.plusSeconds(120);
+        var identity = new RateSample.StartupEvidence(1, 2, null);
+        var verified = new RateSample.StartupEvidence(1, 2, origin);
+        var totals = Map.of("records.out", 60L, "bytes.out", 600L);
+        history.add(new RateSample("orders", first,
+                Map.of("records.out", 100L, "bytes.out", 1_000L), Map.of(), COUNTING_SINCE));
+        history.add(new RateSample("orders", first.plusSeconds(60),
+                Map.of("recordCount", 0L), Map.of(), null, identity));
+        history.add(new RateSample("orders", confirmed, totals, Map.of(), confirmed, verified));
+        history.add(new RateSample("orders", first.plusSeconds(180), totals, Map.of(), confirmed, verified));
+
+        var answer = service(history, 2, 25_000).query(new PipelineHistoryQuery("orders", first,
+                first.plusSeconds(181), resolution, 20, List.of(), null));
+
+        assertThat(answer.gaps()).isEmpty();
+        assertThat(answer.segments()).extracting(PipelineMetricsHistory.Segment::startReason)
+                .containsExactly(PipelineMetricsHistory.StartReason.WINDOW_START,
+                        PipelineMetricsHistory.StartReason.COUNTER_RESET);
+        var reset = answer.segments().getLast();
+        var firstMeasured = reset.points().getFirst();
+        assertThat(firstMeasured.recordsOut()).isNotNull();
+        assertThat(firstMeasured.recordsOut().delta()).isEqualByComparingTo("60");
+        assertThat(firstMeasured.bytesOut().delta()).isEqualByComparingTo("600");
+        assertThat(reset.intervalStart()).isEqualTo(origin);
+        assertThat(firstMeasured.intervalStart()).isEqualTo(origin);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = HistoryResolution.class, names = {"RAW", "PT5M"})
     void aGapForgetsTheCounterStartEvenWhenTheNextSampleIsUnavailable(HistoryResolution resolution) {
         RecordingHistory history = new RecordingHistory();
         Instant first = Instant.parse("2026-09-21T10:00:00Z");

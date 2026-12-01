@@ -165,11 +165,14 @@ public final class HistoryAggregator {
         Instant startup = startupBaseline(a, b, from, boundary);
         if (boundary != null) {
             startSegment(left.key(), a.observedAt(), b.observedAt(), boundary);
-        } else if (startup == null && (a.countingSince() == null) != (b.countingSince() == null)) {
-            // Keep measured bucket bounds on their own side of the unavailable interval.
-            flushAtBoundary(left.key());
-        } else {
-            addCounterInterval(left.key(), a, b, startup);
+        }
+        if (boundary == null || startup != null) {
+            if (startup == null && (a.countingSince() == null) != (b.countingSince() == null)) {
+                // Keep measured bucket bounds on their own side of the unavailable interval.
+                flushAtBoundary(left.key());
+            } else {
+                addCounterInterval(left.key(), a, b, startup);
+            }
         }
         if (includeRightFrame && !full()) {
             addFrame(right, cdcForFrame(a, b, boundary));
@@ -276,7 +279,7 @@ public final class HistoryAggregator {
 
     /** A verified counter origin or a retained zero from the same counter series. */
     static Instant startupBaseline(RateSample left, RateSample right, Instant from, StartReason boundary) {
-        if (left == null || boundary != null || left.countingSince() != null
+        if (left == null || boundary == StartReason.GAP || left.countingSince() != null
                 || right.countingSince() == null || left.startupEvidence() == null
                 || !left.startupEvidence().sameExecution(right.startupEvidence())
                 || left.counters().getOrDefault(RECORDS_OUT, 0L) != 0
@@ -294,7 +297,9 @@ public final class HistoryAggregator {
         }
         Instant baseline = origin;
         if (origin.isBefore(left.observedAt())) {
-            if (previousOrigin == null || left.counters().getOrDefault(RECORDS_OUT, -1L) != 0
+            // A reset requires proof that the origin belongs entirely to the new series.
+            if (boundary == StartReason.COUNTER_RESET || previousOrigin == null
+                    || left.counters().getOrDefault(RECORDS_OUT, -1L) != 0
                     || left.counters().getOrDefault(BYTES_OUT, -1L) != 0) return null;
             baseline = left.observedAt();
         }

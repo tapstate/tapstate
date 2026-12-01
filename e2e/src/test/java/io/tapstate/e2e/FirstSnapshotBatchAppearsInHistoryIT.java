@@ -159,6 +159,24 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                 assertRates(points(response), resolution, "bytesOut", BigDecimal.valueOf(100));
             }
 
+            Instant restartOrigin = resumed.minusSeconds(30);
+            var restartIdentity = new Document("jobId", 1L).append("executionId", 2L);
+            assertThat(history.updateOne(new Document(filter).append("observedAt", Date.from(replay.plusSeconds(60))),
+                    new Document("$set", new Document("startupEvidence", restartIdentity))).getModifiedCount()).isOne();
+            var restartEvidence = new Document(restartIdentity).append("zeroAt", Date.from(restartOrigin));
+            assertThat(history.updateOne(new Document(filter).append("observedAt", Date.from(resumed)),
+                    new Document("$set", new Document("startupEvidence", restartEvidence))).getModifiedCount()).isOne();
+            for (String resolution : List.of("raw", "PT5M")) {
+                var response = history(client, server.baseUrl(), control.credential(), replay, resumed.plusSeconds(61), resolution);
+                assertThat((List<?>) response.get("gaps")).isEmpty();
+                var segments = ((List<?>) response.get("segments")).stream().map(Map.class::cast).toList();
+                assertThat(segments).extracting(segment -> segment.get("startReason"))
+                        .containsExactly("WINDOW_START", "COUNTER_RESET");
+                assertRates(points(response), resolution, "recordsOut", BigDecimal.valueOf(20));
+                assertRates(points(response), resolution, "bytesOut", BigDecimal.valueOf(200));
+                assertThat(Instant.parse(segments.getLast().get("intervalStart").toString())).isEqualTo(restartOrigin);
+            }
+
             Instant unmeasuredAt = replay.minusSeconds(600);
             Instant origin = unmeasuredAt.plusSeconds(60);
             Instant confirmedAt = origin.plusSeconds(60);

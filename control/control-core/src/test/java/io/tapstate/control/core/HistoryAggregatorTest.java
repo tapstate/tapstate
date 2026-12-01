@@ -77,6 +77,21 @@ class HistoryAggregatorTest {
     }
 
     @Test
+    void anEarlierStartupOriginCannotSupplyRatesAtAResetOrGap() {
+        Instant observedZero = FROM.plusSeconds(30);
+        Instant confirmed = FROM.plusSeconds(60);
+        var evidence = new RateSample.StartupEvidence(1, 2, FROM);
+        var left = new RateSample("orders", observedZero,
+                Map.of("records.out", 0L, "bytes.out", 0L), Map.of(), null, evidence);
+        var right = new RateSample("orders", confirmed,
+                Map.of("records.out", 60L, "bytes.out", 600L), Map.of(), confirmed, evidence);
+
+        assertThat(HistoryAggregator.startupBaseline(left, right, FROM, null)).isEqualTo(observedZero);
+        assertThat(HistoryAggregator.startupBaseline(left, right, FROM, StartReason.COUNTER_RESET)).isNull();
+        assertThat(HistoryAggregator.startupBaseline(left, right, FROM, StartReason.GAP)).isNull();
+    }
+
+    @Test
     void anUnavailableOutboundFrameSeparatesMeasuredBucketsWithinOneSegment() {
         Instant from = Instant.parse("2026-09-21T10:00:00Z");
         Instant to = from.plusSeconds(300);

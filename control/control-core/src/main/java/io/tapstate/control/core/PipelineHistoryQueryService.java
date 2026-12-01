@@ -442,7 +442,7 @@ public final class PipelineHistoryQueryService {
         var cdcReading = HistoryAggregator.cdcReading(cdc.count(), cdc.totalMillis());
         Instant end = right.observedAt();
         List<Lag> lag = lag(right, tables);
-        if (left == null || boundary != null) {
+        if (left == null || (boundary != null && startup == null)) {
             return new Point(end, end, null, null, lag, cdcReading);
         }
 
