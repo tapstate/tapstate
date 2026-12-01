@@ -460,15 +460,21 @@ DOCK
 }
 
 running_rerun_case() {
-  # START on RUNNING is the session's only refusal, and the real REPL exits 1.
-  FAKE_CLI_STATUS=1 FAKE_CLI_OUT="error: lifecycle.illegal-transition
-  Cannot start a pipeline in state RUNNING." run_phase_fakes
-  unset FAKE_CLI_OUT FAKE_CLI_STATUS
-  if [ "$RUN_RC" -eq 0 ] && printf '%s' "$RUN_OUT" | grep -Fq 'quickstart: pipeline started. The stack is running.'; then
-    ok "an already-running pipeline permits a quickstart re-run"
-  else
-    bad "an already-running pipeline rejected the re-run (rc=$RUN_RC): $RUN_OUT"
-  fi
+  # START on RUNNING is the session's only refusal, and the real REPL exits 1. Both renderings of
+  # that refusal are covered: the stable code the CLI prints now, written the way 0.9.0 prints it
+  # (code, message, solution), and the legacy identity it printed before the code migration. Faking
+  # only the legacy one is how this case stayed green while every real re-run failed.
+  for code in TS0280001 lifecycle.illegal-transition; do
+    FAKE_CLI_STATUS=1 FAKE_CLI_OUT="error: $code
+  Cannot start a pipeline in state RUNNING.
+  Only certain actions are valid from each state; check the pipeline's current state first." run_phase_fakes
+    unset FAKE_CLI_OUT FAKE_CLI_STATUS
+    if [ "$RUN_RC" -eq 0 ] && printf '%s' "$RUN_OUT" | grep -Fq 'quickstart: pipeline started. The stack is running.'; then
+      ok "an already-running pipeline permits a quickstart re-run ($code)"
+    else
+      bad "an already-running pipeline rejected the re-run ($code, rc=$RUN_RC): $RUN_OUT"
+    fi
+  done
 }
 
 business_readiness_cases() {
@@ -806,11 +812,11 @@ fi
 running_rerun_case
 business_readiness_cases
 for refusal in 'error: connector.not-registered' \
-               'error: lifecycle.illegal-transition
+               'error: TS0280001
   Cannot start a pipeline in state FAILED.' \
                'request failed: 127.0.0.1:8080 is unreachable'; do
   for cli_status in 0 1; do
-    FAKE_CLI_STATUS="$cli_status" FAKE_CLI_OUT="error: lifecycle.illegal-transition
+    FAKE_CLI_STATUS="$cli_status" FAKE_CLI_OUT="error: TS0280001
   Cannot start a pipeline in state RUNNING.
 $refusal" run_phase_fakes
     unset FAKE_CLI_OUT FAKE_CLI_STATUS
@@ -828,7 +834,7 @@ done
 for cli_status in 1 2 137; do
   cli_output=""
   if [ "$cli_status" -ne 1 ]; then
-    cli_output="error: lifecycle.illegal-transition
+    cli_output="error: TS0280001
   Cannot start a pipeline in state RUNNING."
   fi
   FAKE_CLI_STATUS="$cli_status" FAKE_CLI_OUT="$cli_output" run_phase_fakes
