@@ -257,14 +257,21 @@ final class MapNestStore<S> implements NestStore<S> {
         }
         states.keySet().forEach(ignored -> countWrite());
         if (resolverWriter != null) {
-            resolverWriter.storeResolverStates(states);
-            states.forEach(map::putTransient);
+            storeAndPublishResolverBatch(states);
             publishReading();
             return;
         }
         if (rootWriter != null) rootWriter.storeStates(states, encoded);
         map.setAll(states);
         publishReading();
+    }
+
+    private void storeAndPublishResolverBatch(Map<Object, S> states) {
+        resolverWriter.storeResolverStates(states);
+        // Publish only after the durable transaction, without invoking MapStore a second time.
+        for (var state : states.entrySet()) {
+            map.putTransient(state.getKey(), state.getValue());
+        }
     }
 
     /**
