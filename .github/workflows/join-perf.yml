@@ -10,7 +10,7 @@
 # holds almost none of it, and the two are orders of magnitude apart - so a number with no tier beside it
 # says nothing, and a lane that ran one tier would be reporting on a third of the product.
 #
-# Release and Nightly call this workflow on an explicit commit. Join changes also run it in PR CI.
+# Join changes run this workflow in PR CI. Reusable callers can pin an explicit commit.
 #
 # The measured rows are kept as an artifact and read back from the previous run, which is the whole of
 # what makes this a trend rather than a daily reading. The comparison prints; it does not fail. What

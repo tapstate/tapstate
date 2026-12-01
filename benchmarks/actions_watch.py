@@ -342,6 +342,46 @@ def observe_run(health, now):
     }
 
 
+def test_report(repository, run_id):
+    run = api(repository, f"runs/{run_id}/attempts/1")
+    identity = {"run_id": run_id, "attempt": 1}
+    if (run["id"], run["run_attempt"], run["path"], run["status"]) != (
+            run_id, 1, ".github/workflows/pipeline-performance.yml", "completed"):
+        raise ValueError("Select a completed Pipeline Performance first attempt")
+    report = artifact(repository, run, REPORT_NAME, "report.json")
+    if (not report or report.get("github_attempt") != identity
+            or report.get("identity", {}).get("code_sha") != run["head_sha"]):
+        raise ValueError("The selected attempt has no verified performance report")
+    return {
+        "status": "reported", "report": report, "performance": run, "nightly": None,
+        "due_at": run["created_at"], "manual_test": True,
+    }
+
+
+def prepare_test(output, repository, run_id, previous_id):
+    current = test_report(repository, run_id)
+    previous = {}
+    if previous_id is not None:
+        earlier = test_report(repository, previous_id)
+        if actions_health.timestamp(earlier["due_at"]) >= actions_health.timestamp(current["due_at"]):
+            raise ValueError("The comparison report must come from an earlier run")
+        previous, _ = notifications.signals(earlier)
+    active, healthy = notifications.signals(current)
+    notices, _ = notifications.changes(previous, active, healthy)
+    if not notices:
+        raise ValueError("The selected reports yield no notification for this test")
+    details = f"https://github.com/{repository}/actions/runs/{run_id}/attempts/1"
+    card = notifications.card(current, notices, details)
+    output.mkdir(parents=True, exist_ok=True)
+    runner.write_json(output / "card.json", card)
+    runner.write_json(output / "next-state.json", {
+        "report": current["report"]["github_attempt"],
+        "report_sha256": catalog.digest(current["report"]),
+        "previous_report_run_id": previous_id,
+        "card_sha256": catalog.digest(card),
+    })
+
+
 def send(output, webhook):
     card = output / "card.json"
     if not card.exists():
@@ -385,12 +425,18 @@ def send(output, webhook):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("prepare", "send"))
+    parser.add_argument("command", choices=("prepare", "prepare-test", "send"))
     parser.add_argument("output", type=Path)
+    parser.add_argument("--report-run-id", type=runner.positive)
+    parser.add_argument("--previous-report-run-id", type=runner.positive)
     args = parser.parse_args()
     try:
         if args.command == "prepare":
             prepare(args.output, os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF_NAME"])
+        elif args.command == "prepare-test":
+            if args.report_run_id is None:
+                parser.error("prepare-test requires --report-run-id")
+            prepare_test(args.output, os.environ["GITHUB_REPOSITORY"], args.report_run_id, args.previous_report_run_id)
         else:
             send(args.output, os.environ.get("PERFORMANCE_FEISHU_WEBHOOK", ""))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
