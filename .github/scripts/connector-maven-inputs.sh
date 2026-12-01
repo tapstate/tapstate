@@ -28,12 +28,14 @@ case "$1" in
     } | sha256sum | awk '{ print $1 }'
     exit
     ;;
-  restore)
+  restore|verify)
     cd "$run"
     test "$(cat identity)" = "$SOURCE_SHA:$GITHUB_RUN_ID"
     sha256sum -c connector-maven-inputs.tar.gz.sha256
-    mkdir "$RUNNER_TEMP/m2"
-    tar -xzf connector-maven-inputs.tar.gz -C "$RUNNER_TEMP/m2"
+    if [[ "$1" == restore ]]; then
+      mkdir "$RUNNER_TEMP/m2"
+      tar -xzf connector-maven-inputs.tar.gz -C "$RUNNER_TEMP/m2"
+    fi
     exit
     ;;
   prepare) ;;
@@ -111,6 +113,7 @@ if [[ "$warm" == true ]]; then
 fi
 
 if [[ "$warm" == false ]]; then
+  rm -rf "$cache/repository"
   prepare_goals -C "-Dmaven.repo.local=$repo"
   rm -rf "$stable" "$overlay"
   mkdir "$stable" "$overlay"
@@ -121,7 +124,8 @@ assembled="$work/assembled"
 mkdir "$assembled"
 "${helper[@]}" combine "$stable" "$assembled"
 "${helper[@]}" combine "$overlay" "$assembled"
-tar -czf "$run/connector-maven-inputs.tar.gz" -C "$assembled" .
+tar -cf - -C "$assembled" . | gzip -1 > "$run/connector-maven-inputs.tar.gz"
+rm -rf "$assembled" "$repo"
 printf '%s:%s\n' "$SOURCE_SHA" "$GITHUB_RUN_ID" > "$run/identity"
 (cd "$run" && sha256sum connector-maven-inputs.tar.gz > connector-maven-inputs.tar.gz.sha256)
 

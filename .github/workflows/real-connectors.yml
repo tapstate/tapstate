@@ -64,7 +64,7 @@ jobs:
         with:
           ref: ${{ inputs.source-sha }}
       - name: Load Maven preparation scripts for a historical source
-        if: hashFiles('.github/scripts/connector-maven-inputs.sh') == ''
+        if: inputs.source-sha != github.workflow_sha
         uses: actions/checkout@v4
         with:
           ref: ${{ github.workflow_sha }}
@@ -75,7 +75,7 @@ jobs:
             /.github/scripts/connector-maven-inputs.sh
             /.github/scripts/connector-maven-inputs.py
       - name: Use the preparation scripts for the selected source
-        if: hashFiles('.github/scripts/connector-maven-inputs.sh') == ''
+        if: inputs.source-sha != github.workflow_sha
         run: cp .connector-maven-tools/.github/scripts/connector-maven-inputs.{sh,py} .github/scripts/
       - uses: actions/setup-java@v4
         with:
@@ -85,17 +85,30 @@ jobs:
         run: bash .github/scripts/setup-ci-maven.sh
       - name: Restore the original run inputs on retry
         if: github.run_attempt != 1
+        id: retry-maven-inputs
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: connector-maven-inputs
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
           path: ${{ runner.temp }}/connector-maven/run
+      - name: Require the sealed dependency inputs on retry
+        if: github.run_attempt != 1
+        env:
+          DOWNLOAD_OUTCOME: ${{ steps.retry-maven-inputs.outcome }}
+        run: |
+          if [[ "$DOWNLOAD_OUTCOME" != success ]]; then
+            echo "::error::This run has no available sealed connector Maven inputs. Dispatch a new Nightly run to resolve fresh inputs."
+            exit 1
+          fi
+          bash .github/scripts/connector-maven-inputs.sh verify
       - name: Identify reactor build inputs
         if: github.run_attempt == 1
         id: maven-key
         run: |
           key="$(bash .github/scripts/connector-maven-inputs.sh key)"
+          [[ "$key" =~ ^[0-9a-f]{64}$ ]]
           echo "key=$key" >> "$GITHUB_OUTPUT"
       - name: Restore matching verified stable dependencies
         if: github.run_attempt == 1
@@ -123,6 +136,7 @@ jobs:
           retention-days: 30
           compression-level: 0
       - name: Save verified stable dependencies
+        continue-on-error: true
         if: steps.maven-inputs.outputs.refreshed == 'true'
         uses: actions/cache/save@v4
         with:
@@ -266,8 +280,8 @@ jobs:
       actions: read
     needs: [connector-plan, connector-jars, connector-maven]
     runs-on: ubuntu-latest
-    # Step budgets total 86 minutes, leaving four for runner and action overhead.
-    timeout-minutes: 90
+    # Keep time for downloading and extracting the shared Maven inputs.
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -282,7 +296,7 @@ jobs:
         with:
           ref: ${{ inputs.source-sha }}
       - name: Load Maven preparation scripts for a historical source
-        if: hashFiles('.github/scripts/connector-maven-inputs.sh') == ''
+        if: inputs.source-sha != github.workflow_sha
         uses: actions/checkout@v4
         with:
           ref: ${{ github.workflow_sha }}
@@ -293,7 +307,7 @@ jobs:
             /.github/scripts/connector-maven-inputs.sh
             /.github/scripts/connector-maven-inputs.py
       - name: Use the preparation scripts for the selected source
-        if: hashFiles('.github/scripts/connector-maven-inputs.sh') == ''
+        if: inputs.source-sha != github.workflow_sha
         run: cp .connector-maven-tools/.github/scripts/connector-maven-inputs.{sh,py} .github/scripts/
       - uses: actions/setup-java@v4
         timeout-minutes: 3
@@ -304,7 +318,7 @@ jobs:
         timeout-minutes: 3
         run: bash .github/scripts/setup-ci-maven.sh
       - uses: actions/download-artifact@v4
-        timeout-minutes: 2
+        timeout-minutes: 8
         with:
           name: connector-maven-inputs
           github-token: ${{ github.token }}
@@ -321,8 +335,10 @@ jobs:
           name: connector-jars
           path: ${{ runner.temp }}/connectors
       - name: Restore verified Maven dependencies
-        timeout-minutes: 2
-        run: bash .github/scripts/connector-maven-inputs.sh restore
+        timeout-minutes: 5
+        run: |
+          bash .github/scripts/connector-maven-inputs.sh restore
+          rm "$RUNNER_TEMP/connector-maven/run/connector-maven-inputs.tar.gz"
       - name: Prepare pinned public inputs for Cloud connector witnesses
         timeout-minutes: 3
         run: |

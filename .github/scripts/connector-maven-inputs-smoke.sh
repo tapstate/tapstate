@@ -29,6 +29,15 @@ with TemporaryDirectory() as directory:
     (source / dynamic).write_text("effective dependency model")
     (source / cloud / "_remote.repositories").write_text(
         f"{pinned.name}>nexus=\n{dynamic.name}>nexus=\n")
+    timestamp = cloud / "cloud-sdk-1-20261125.033402-1.pom"
+    (source / timestamp).write_text("effective dependency model")
+    with (source / cloud / "_remote.repositories").open("a") as tracking:
+        tracking.write(f"{timestamp.name}>nexus=\n")
+    (source / cloud / "maven-metadata-nexus.xml").write_text(
+        "<metadata><versioning><snapshotVersions><snapshotVersion>"
+        "<extension>pom</extension><value>1-20261125.033402-1</value>"
+        "</snapshotVersion></snapshotVersions></versioning></metadata>"
+    )
     (source / reactor / "app-1.pom").write_text("local reactor output")
     (source / reactor / "_remote.repositories").write_text("app-1.pom>=\n")
     (source / cloud / f"{dynamic.name}.lastUpdated").touch()
@@ -36,17 +45,21 @@ with TemporaryDirectory() as directory:
     call("split", source, stable, overlay)
     assert (stable / pinned).read_text() == "explicit"
     assert not (stable / dynamic).exists()
+    assert not (stable / timestamp).exists()
+    assert (overlay / timestamp).is_file()
     assert not (stable / reactor / "app-1.pom").exists()
     assert not list(overlay.rglob("*.lastUpdated"))
     assert (overlay / dynamic).read_text() == "effective dependency model"
     call("combine", stable, assembled)
     call("combine", overlay, assembled)
     assert set((assembled / cloud / "_remote.repositories").read_text().split()) == {
-        f"{pinned.name}>nexus=", f"{dynamic.name}>nexus=",
+        f"{pinned.name}>nexus=", f"{dynamic.name}>nexus=", f"{timestamp.name}>nexus=",
     }
     manifest = root / "manifest.json"
     call("seal", stable, overlay, manifest)
     assert call("inspect", stable, manifest) == "io.tapstate:cloud-sdk:1-SNAPSHOT:pom"
+    call("same-model", overlay, manifest)
+    (overlay / timestamp).rename(overlay / cloud / "cloud-sdk-1-20261126.033402-2.pom")
     call("same-model", overlay, manifest)
     (overlay / dynamic).write_text("new dependency model")
     call("same-model", overlay, manifest, expected=1)

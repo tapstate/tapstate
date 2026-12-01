@@ -4,8 +4,10 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
+import xml.etree.ElementTree as ET
 
 
 def digest(path):
@@ -38,7 +40,40 @@ def dynamic_artifact(path):
     return None
 
 
+def explicit_versions(repository):
+    pattern = rb"[A-Za-z0-9_.+-]+-\d{8}\.\d{6}-\d+"
+    versions = set()
+    tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "pom.xml", "**/pom.xml"])
+    poms = (Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name)
+    for path in [*poms, *repository.rglob("*.pom")]:
+        versions.update(part.decode("ascii") for part in re.findall(pattern, path.read_bytes()))
+    return versions
+
+
+def snapshot_downloads(directory, names, pinned):
+    if not directory.name.endswith("-SNAPSHOT"):
+        return set()
+    artifact = directory.parent.name
+    version = directory.name
+    downloads = set()
+    for metadata in directory.glob("maven-metadata-*.xml"):
+        if metadata.name == "maven-metadata-local.xml":
+            continue
+        for entry in ET.parse(metadata).findall("./versioning/snapshotVersions/snapshotVersion"):
+            resolved = entry.findtext("value")
+            extension = entry.findtext("extension")
+            classifier = entry.findtext("classifier")
+            if not resolved or not extension or resolved in pinned:
+                continue
+            suffix = (f"-{classifier}" if classifier else "") + f".{extension}"
+            if f"{artifact}-{version}{suffix}" in names:
+                downloads.add(f"{artifact}-{resolved}{suffix}")
+    return downloads
+
+
+
 def split(repository, stable, overlay):
+    pinned = explicit_versions(repository)
     for record in repository.rglob("_remote.repositories"):
         directory = record.parent.relative_to(repository)
         if len(directory.parts) < 3:
@@ -52,16 +87,17 @@ def split(repository, stable, overlay):
                     installed.add(name)
                 elif origin.endswith("="):
                     origins.setdefault(name, []).append(line)
+        downloads = snapshot_downloads(record.parent, origins, pinned)
         records = {}
         for name, entries in origins.items():
             source = record.parent / name
             if name in installed or not source.is_file():
                 continue
             path = directory / name
-            target = overlay if dynamic_artifact(path.as_posix()) else stable
+            target = overlay if name in downloads or dynamic_artifact(path.as_posix()) else stable
             destination = target / path
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, destination)
+            os.link(source, destination)
             records.setdefault(target, []).extend(entries)
         if stable in records and not directory.name.endswith("-SNAPSHOT"):
             for source in record.parent.glob("maven-metadata-*.xml"):
@@ -77,7 +113,7 @@ def split(repository, stable, overlay):
 
 def model(overlay):
     return {name: value for name, value in inventory(overlay).items()
-            if name.endswith(".pom")}
+            if name.endswith(".pom") and dynamic_artifact(name)}
 
 
 def read_manifest(path):
@@ -132,8 +168,10 @@ def main():
             if target.name == "_remote.repositories" and target.exists():
                 with target.open("a") as stream:
                     stream.write("\n" + item.read_text())
-            else:
+            elif target.name == "_remote.repositories":
                 shutil.copyfile(item, target)
+            else:
+                os.link(item, target)
     else:
         sys.exit(f"Unknown connector Maven input operation: {command}")
 
