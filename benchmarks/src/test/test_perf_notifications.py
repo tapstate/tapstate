@@ -172,23 +172,34 @@ class NotificationTest(unittest.TestCase):
             self.assertEqual({"suspected-regression": 4, "normal": 1, "observe": 1, "unavailable": 6},
                              report["comparison_counts"])
             self.assertEqual({"comparable": 6, "incomparable": 1, "unavailable": 5}, report["comparison_coverage"])
-            for expected in ("2026-11-22 (UTC+8)", "Elapsed 42m",
-                             "Planned 12 | Completed 7 | Failed 4 | Not run 1",
-                             "Comparable 6 | Suspected regressions 4 | Incomparable 1 | Unavailable 5",
-                             "batch summary missing or unreadable", f"{CASE_IDS[0]}@1 (basic)",
-                             "load: different target keys", f"{CASE_IDS[4]}@2 (operators, memory)",
+            for expected in ("2026-11-22", "42 \u5206\u949f",
+                             "\u8ba1\u5212 12 \u9879 · \u6210\u529f 7 \u9879 · \u8fd0\u884c\u5931\u8d25 4 \u9879 · \u672a\u8fd0\u884c 1 \u9879",
+                             "\u53ef\u6bd4 6 \u9879 · \u7591\u4f3c\u56de\u9000 4 \u9879 · \u4e0d\u53ef\u6bd4 1 \u9879 · \u4e0d\u53ef\u7528 5 \u9879",
+                             "batch summary missing or unreadable", "**\u8fd0\u884c\u5931\u8d25\u793a\u4f8b** `basic`",
+                             "load · different target keys", "**\u7591\u4f3c\u56de\u9000\u793a\u4f8b** `operators` `memory`",
                              "100 → 130 ns (+30.0%)"):
                 self.assertIn(expected, text)
             self.assertEqual("https://github.com/example/repo/actions/runs/211/attempts/1",
                              action["actions"][0]["url"])
-            self.assertEqual(1, text.count("**Execution failure**"))
-            self.assertEqual(1, text.count("**Suspected regression**"))
-            self.assertNotIn(CASE_IDS[1], text)
-            self.assertNotIn(CASE_IDS[5], text)
+            self.assertEqual("\u67e5\u770b Actions \u8be6\u60c5", action["actions"][0]["text"]["content"])
+            self.assertEqual(1, text.count("**\u8fd0\u884c\u5931\u8d25\u793a\u4f8b**"))
+            self.assertEqual(1, text.count("**\u7591\u4f3c\u56de\u9000\u793a\u4f8b**"))
+            for case_id in (CASE_IDS[0], CASE_IDS[4]):
+                self.assertIn(notifications.short(report["case_context"][case_id]["scenario"], 72), text)
             self.assertLess(len(text), 650)
             self.assertIn("observed-java-out-of-memory", summary)
             self.assertIn("observed-op-oom-kill", summary)
             self.assertIn("memory-budget-exceeded", summary)
+            self.assertTrue(summary.startswith("# Synchronization performance report\n"))
+            self.assertLess(summary.index("## Run overview"), summary.index("Run timing and build evidence"))
+            self.assertIn("**12 planned**", summary)
+            self.assertIn("6 comparable · 1 incomparable · 5 unavailable · **4 suspected regressions**", summary)
+            self.assertIn("[Execution failures (4)](#case-execution-failures)", summary)
+            self.assertIn("[Suspected regressions (4)](#suspected-performance-regressions)", summary)
+            self.assertIn("batch summary missing or unreadable", summary)
+            anchor = actions_report.conditions_anchor(CASE_IDS[0], 1)
+            self.assertIn(f"[Conditions](#{anchor})", summary)
+            self.assertIn(f'<a name="{anchor}"></a>', summary)
             failures = [key for key, item in report["case_verdicts"].items() if item["execution"] == "failed"]
             regressions = [key for key, item in report["case_verdicts"].items()
                            if item["comparison"] == "suspected-regression"]
@@ -200,8 +211,40 @@ class NotificationTest(unittest.TestCase):
             self.prepare(base / "no-comparison", unavailable, nightly, performance, now,
                          {"active": {}, "updated_at": now.isoformat()})
             content = catalog.read_json(base / "no-comparison" / "card.json")["card"]["elements"][0]["content"]
-            self.assertIn("Comparison unavailable", content)
-            self.assertNotIn("**Suspected regression**", content)
+            self.assertIn("\u6bd4\u8f83\u4e0d\u53ef\u7528", content)
+            self.assertNotIn("**\u7591\u4f3c\u56de\u9000\u793a\u4f8b**", content)
+            self.assertIn("No cases eligible for comparison.", actions_report.summary(unavailable, REPOSITORY))
+
+    def test_manual_delivery_binds_the_selected_report_and_ignores_scheduled_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            nightly, performance, _ = scheduled(21)
+            report = raw_results(base / "inputs", nightly, performance, {CASE_IDS[4]: (130, 132)}, self.cases)
+            performance.update(path=".github/workflows/pipeline-performance.yml", head_sha=report["identity"]["code_sha"])
+            output = base / "test-delivery"
+            with patch.object(actions_watch, "api", return_value=performance) as lookup, \
+                    patch.object(actions_watch, "artifact", return_value=report), \
+                    patch.object(actions_watch, "latest_state", side_effect=AssertionError("Scheduled state read")):
+                actions_watch.prepare_test(output, REPOSITORY, performance["id"], None)
+            lookup.assert_called_once_with(REPOSITORY, f"runs/{performance['id']}/attempts/1")
+
+            body = catalog.read_json(output / "card.json")["card"]["elements"]
+            self.assertIn("\u624b\u52a8\u9a8c\u6536", body[0]["content"])
+            self.assertIn("\u7591\u4f3c\u56de\u9000\u793a\u4f8b", body[0]["content"])
+            self.assertEqual(f"https://github.com/{REPOSITORY}/actions/runs/{performance['id']}/attempts/1",
+                             body[1]["actions"][0]["url"])
+            intent = catalog.read_json(output / "next-state.json")
+            self.assertEqual(report["github_attempt"], intent["report"])
+            self.assertEqual(catalog.digest(report), intent["report_sha256"])
+            self.assertEqual(catalog.digest(catalog.read_json(output / "card.json")), intent["card_sha256"])
+            with patch.object(actions_watch, "urlopen", return_value=BytesIO(b'{"code":0}')):
+                actions_watch.send(output, "https://example.invalid/test")
+            self.assertEqual({"status": "accepted", "intent_sha256": catalog.digest(intent)},
+                             catalog.read_json(output / "delivery.json"))
+            with patch.object(actions_watch, "api", return_value={**performance, "head_sha": "different"}), \
+                    patch.object(actions_watch, "artifact", return_value=report):
+                with self.assertRaisesRegex(ValueError, "no verified performance report"):
+                    actions_watch.prepare_test(output, REPOSITORY, performance["id"], None)
 
     def test_sequence_uses_receipts_for_retry_dedup_escalation_and_one_recovery(self):
         sequence = [
@@ -227,7 +270,7 @@ class NotificationTest(unittest.TestCase):
                         continue
                     content = catalog.read_json(output / "card.json")["card"]["elements"][0]["content"]
                     if label == "recovered":
-                        self.assertIn("**Recovered** performance cases 1", content)
+                        self.assertIn("**\u6062\u590d** \u7528\u4f8b\u6027\u80fd 1 \u9879", content)
                     self.assertNotIn("<at", content)
                     proposed = catalog.read_json(output / "next-state.json")
                     self.assertEqual({"pending": {}, **state}, proposed["previous"])
@@ -371,7 +414,7 @@ class NotificationTest(unittest.TestCase):
                 self.assertEqual(send, (output / "card.json").exists())
                 if send:
                     content = catalog.read_json(output / "card.json")["card"]["elements"][0]["content"]
-                    self.assertIn("exceeded its deadline" if index == 0 else "**Recovered** Workflow", content)
+                    self.assertIn("exceeded its deadline" if index == 0 else "**\u6062\u590d** \u6d41\u7a0b", content)
                     with patch.object(actions_watch, "urlopen", return_value=BytesIO(b'{"code":0}')):
                         actions_watch.send(output, "https://example.invalid")
                     state = catalog.read_json(output / "state.json")
@@ -584,7 +627,7 @@ class NotificationTest(unittest.TestCase):
             late_report = raw_results(root / "prior-report", older_nightly, complete, {CASE_IDS[4]: (130, 132)}, self.cases)
             state = {"active": {}, "updated_at": now.isoformat()}
             for index, (run, expected) in enumerate((
-                (queued, "Performance handoff missing"), (complete, "Suspected regression"), (complete, None),
+                (queued, "Performance handoff missing"), (complete, "\u7591\u4f3c\u56de\u9000\u793a\u4f8b"), (complete, None),
             )):
                 output = root / f"poll-{index}"
                 with patch.object(actions_watch, "api", side_effect=[
@@ -596,7 +639,7 @@ class NotificationTest(unittest.TestCase):
                 if expected:
                     card = catalog.read_json(output / "card.json")["card"]["elements"][0]["content"]
                     self.assertIn(expected, card)
-                    self.assertNotIn("**Recovered** Workflow", card)
+                    self.assertNotIn("**\u6062\u590d** \u6d41\u7a0b", card)
                     with patch.object(actions_watch, "urlopen", return_value=BytesIO(b'{"code":0}')):
                         actions_watch.send(output, "https://example.invalid")
                     state = catalog.read_json(output / "state.json")
