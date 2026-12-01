@@ -371,7 +371,11 @@ jobs:
     # The version job already checked that the selected product commit belongs to main's history.
     # The draft waits for the applicable release gates and checks distribution completeness.
     needs: [version, draft]
-    if: inputs.build-cloud-dev
+    if: >-
+      !cancelled()
+      && inputs.build-cloud-dev
+      && needs.version.result == 'success'
+      && needs.draft.result == 'success'
     permissions:
       contents: read
       packages: write
@@ -384,6 +388,13 @@ jobs:
 
   draft:
     needs: [version, cli-native, release-images, gates]
+    # The default success() also considers Nightly through these dependencies.
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && needs.cli-native.result == 'success'
+      && needs.release-images.result == 'success'
+      && needs.gates.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write   # create the draft release
@@ -550,6 +561,12 @@ jobs:
 
   publish:
     needs: [version, draft, approve]
+    # Nightly and Cloud dev may have been skipped before the required approval.
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && needs.draft.result == 'success'
+      && needs.approve.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read    # the draft is published with the app token below, never with this one
@@ -656,6 +673,10 @@ jobs:
     # and for the documentation repository the tag is not bookkeeping but the thing that makes the
     # documentation public, which must not happen ahead of the release it documents.
     needs: [version, publish]
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && needs.publish.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write   # deleting tapstate's own release branch at the end
@@ -708,6 +729,11 @@ jobs:
     # Only release publishes this public package. Approval precedes every registry write; the
     # authenticated archive is the exact one checked before approval, never rebuilt here.
     needs: [version, release-images, satellites]
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && needs.release-images.result == 'success'
+      && needs.satellites.result == 'success'
     runs-on: ubuntu-latest
     environment: cloud-ghcr-release
     concurrency:
@@ -801,6 +827,10 @@ jobs:
     # by the time this runs; holding it back over a roadmap that can be corrected by hand would trade
     # something that cannot be undone for something that can.
     needs: [version, publish]
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && needs.publish.result == 'success'
     continue-on-error: true
     runs-on: ubuntu-latest
     permissions:
@@ -854,7 +884,11 @@ jobs:
     # and installs. That is why an app token is enough and no admin credential is wanted here -- this
     # pull request goes through the same checks as any other, and is allowed to wait.
     needs: [version, publish]
-    if: needs.version.outputs.is_latest == 'true'
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && needs.publish.result == 'success'
+      && needs.version.outputs.is_latest == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read   # everything this job writes, it writes with the app token below

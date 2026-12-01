@@ -109,7 +109,8 @@ rm -rf "$dir"
 # over 0.6.0 walks the branch backwards, all six pins agree with each other so every existing check is
 # green, and the next release counts up from the wrong number.
 wf="$repo/.github/workflows/release.yml"
-if sed -n '/^  write-back:/,/^  [a-z]/p' "$wf" | grep -q "if: needs.version.outputs.is_latest == 'true'"; then
+if sed -n '/^  write-back:/,/^  [a-z]/p' "$wf" |
+    grep -Eq "^(    if:|      &&) needs[.]version[.]outputs[.]is_latest == 'true'$"; then
     echo "ok   - the write-back pull request is opened only when this release is the newest line"
 else
     echo "FAIL - the write-back pull request is not gated on is_latest"
