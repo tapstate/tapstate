@@ -992,8 +992,8 @@ class BenchmarkRunIT {
         if (mode.equals("backlog-throughput")) {
             operatorBacklog(entry, prepared, control, source, target, operators, evidence, anchor, mix, backlogProbe);
         } else {
-            if (text(entry.getDocument("case"), "id").equals("join.live.hot-update.wide")) {
-                // The original session can expire during drain after the long initial load.
+            if (operators.scenario.equals("join-hot-update")) {
+                // Both profiles can exhaust the login session across initial load and the live window.
                 long loginStarted = System.nanoTime();
                 storage.loginAndAwaitBusiness(control);
                 evidence.phase("live_fixture_login", loginStarted);
