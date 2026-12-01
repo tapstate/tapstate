@@ -7,6 +7,7 @@ import com.mongodb.client.model.changestream.ChangeStreamDocument;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -47,8 +48,7 @@ final class RelationalNestWindow {
             until(entry, "initial CDC markers and persisted acknowledgements", () ->
                     watch.hasMarker(1) && frontiers(cache).caughtUp(2));
             evidence.phase("cdc_readiness", priming);
-            int warm = number(entry, "warmup_seconds");
-            if (warm > 0) Thread.sleep(warm * 1000L);
+            pauseUntil(System.nanoTime() + number(entry, "warmup_seconds") * SECOND);
 
             int seconds = number(entry, "measurement_seconds");
             int rate = number(entry, "rate");
@@ -142,7 +142,12 @@ final class RelationalNestWindow {
     }
 
     private static void pauseUntil(long due) throws InterruptedException {
-        while (due - System.nanoTime() > 0) TimeUnit.NANOSECONDS.sleep(due - System.nanoTime());
+        // Every warm-up and load deadline belongs to the declared workload clock.
+        long remaining;
+        while ((remaining = due - System.nanoTime()) > 0) {
+            long millis = Math.ceilDiv(remaining, TimeUnit.MILLISECONDS.toNanos(1));
+            Await.pauseBeforeNextPoll(Duration.ofMillis(millis));
+        }
     }
 
     private static void marker(Statement pg, Statement mysql, int marker) throws SQLException {
