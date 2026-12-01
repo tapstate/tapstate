@@ -44,7 +44,16 @@ def check(text):
     assert maven.index('connector-maven-inputs.sh prepare') < maven.index('actions/cache/save@v4')
     assert "if: steps.maven-inputs.outputs.refreshed == 'true'" in maven
     assert witness.index('connector-maven-inputs.sh restore') < witness.index('-DskipTests install')
-    assert 'MAVEN_ARGS: -o\n' in witness and 'MAVEN_ARGS: -o -Dapi.version=1.44' in witness
+    steps = re.split(r'^      - ', witness, flags=re.M)[1:]
+    install, = (step for step in steps if '-DskipTests install' in step)
+    run, = (step for step in steps if 'connector-witnesses.sh run --input-mode' in step)
+    for step, expected_args in (
+        (install, '-o'),
+        (run, '-o -Dapi.version=1.44 -Dtapstate.e2e.connectors-dir=${{ runner.temp }}/connectors '
+              '-Dtapstate.dummy.jar=${{ runner.temp }}/cloud-test-release/connectors/dummy-connector.jar'),
+    ):
+        env, = re.findall(r'^        env:\n((?:^          [^\n]*\n)+)', step, re.M)
+        assert re.findall(r'^          MAVEN_ARGS: (.+)$', env, re.M) == [expected_args]
     assert '-DskipTests install' in witness and '-Dmaven.repo.local="$RUNNER_TEMP/m2"' in witness
     assert 'connector-witnesses.sh run --input-mode' in witness and 'connector-witnesses.sh pack --input-mode' in witness
     assert '-Dapi.version=1.44 -Dtapstate.e2e.connectors-dir=' in witness
@@ -136,6 +145,19 @@ for before,after in mutations:
     try: check(mutated)
     except (AssertionError,KeyError,ValueError): pass
     else: raise AssertionError('workflow mutation survived: '+before)
-print(f'connector-workflow smoke: fixed check name, verified inputs, complete active admission and {len(mutations)} mutations passed')
+moved_offline = workflow.replace(
+    '        env:\n          MAVEN_ARGS: -o\n        run: mvn', '        run: mvn', 1
+).replace(
+    '      - name: Restore verified Maven dependencies\n',
+    '      - name: Restore verified Maven dependencies\n        env:\n          MAVEN_ARGS: -o\n', 1
+)
+assert 'MAVEN_ARGS: -o\n' in moved_offline and moved_offline != workflow
+try:
+    check(moved_offline)
+except (AssertionError, ValueError):
+    pass
+else:
+    raise AssertionError('moving offline mode away from the install survived')
+print(f'connector-workflow smoke: fixed check name, verified inputs, complete active admission and {len(mutations) + 1} mutations passed')
 PY
 bash "$here/connector-maven-inputs-smoke.sh"

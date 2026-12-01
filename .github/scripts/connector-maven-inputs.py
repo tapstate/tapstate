@@ -41,7 +41,7 @@ def dynamic_artifact(path):
     return None
 
 
-def explicit_pins(repository):
+def snapshot_references(repository):
     timestamp = re.compile(r"[^/\s]+-\d{8}\.\d{6}-\d+")
     property_reference = re.compile(r"\$\{([^{}]+)\}")
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "pom.xml", "**/pom.xml"])
@@ -82,34 +82,42 @@ def explicit_pins(repository):
 
     return {(group, artifact, version)
             for group_value, artifact_value, version_value in references
-            for version in values(version_value) if timestamp.fullmatch(version)
+            for version in values(version_value) if version.endswith("-SNAPSHOT") or timestamp.fullmatch(version)
             for group in values(group_value) for artifact in values(artifact_value)}
 
 
-def snapshot_downloads(repository, directory, names, pinned):
-    if not directory.name.endswith("-SNAPSHOT"):
-        return set()
-    group_path, artifact, version = directory.relative_to(repository).as_posix().rsplit("/", 2)
-    group = group_path.replace("/", ".")
+def split_snapshots(directory, origins, reference_versions):
+    version = directory.name
+    if not version.endswith("-SNAPSHOT"):
+        return set(), set()
+    artifact = directory.parent.name
+    prefix = f"{artifact}-{version.removesuffix('-SNAPSHOT')}-"
+    timestamp = re.compile(re.escape(prefix) + r"(\d{8}\.\d{6}-\d+)([-.].+)")
+    aliases = set()
     downloads = set()
-    for metadata in directory.glob("maven-metadata-*.xml"):
-        if metadata.name == "maven-metadata-local.xml":
+    for name in origins:
+        match = timestamp.fullmatch(name)
+        if not match:
             continue
-        for entry in ET.parse(metadata).findall("./versioning/snapshotVersions/snapshotVersion"):
-            resolved = entry.findtext("value")
-            extension = entry.findtext("extension")
-            classifier = entry.findtext("classifier")
-            if not resolved or not extension or (group, artifact, resolved) in pinned:
-                continue
-            suffix = (f"-{classifier}" if classifier else "") + f".{extension}"
-            if f"{artifact}-{version}{suffix}" in names:
-                downloads.add(f"{artifact}-{resolved}{suffix}")
-    return downloads
-
+        resolved = f"{version.removesuffix('-SNAPSHOT')}-{match[1]}"
+        if resolved not in reference_versions:
+            # The filename identifies an unpinned snapshot even when metadata is
+            # legacy, absent, or has rotated since this download.
+            downloads.add(name)
+            continue
+        alias = f"{artifact}-{version}{match[2]}"
+        if version in reference_versions or alias not in origins:
+            continue
+        pinned_file, alias_file = directory / name, directory / alias
+        if pinned_file.is_file() and alias_file.is_file() and digest(pinned_file) == digest(alias_file):
+            aliases.add(alias)
+    return downloads, aliases
 
 
 def split(repository, stable, overlay):
-    pinned = explicit_pins(repository)
+    references = defaultdict(set)
+    for group, artifact, version in snapshot_references(repository):
+        references[group, artifact].add(version)
     for record in repository.rglob("_remote.repositories"):
         directory = record.parent.relative_to(repository)
         if len(directory.parts) < 3:
@@ -123,11 +131,14 @@ def split(repository, stable, overlay):
                     installed.add(name)
                 elif origin.endswith("="):
                     origins.setdefault(name, []).append(line)
-        downloads = snapshot_downloads(repository, record.parent, origins, pinned)
+        group, artifact, _ = directory.as_posix().rsplit("/", 2)
+        downloads, pinned_aliases = split_snapshots(
+            record.parent, origins.keys() - installed, references[group.replace("/", "."), artifact]
+        )
         records = {}
         for name, entries in origins.items():
             source = record.parent / name
-            if name in installed or not source.is_file():
+            if name in installed or name in pinned_aliases or not source.is_file():
                 continue
             path = directory / name
             target = overlay if name in downloads or dynamic_artifact(path.as_posix()) else stable

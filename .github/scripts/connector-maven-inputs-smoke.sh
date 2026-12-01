@@ -44,7 +44,9 @@ with TemporaryDirectory() as directory:
         "<project xmlns='http://maven.apache.org/POM/4.0.0'><properties>"
         "<pin>1-20261125.033402-1</pin></properties><dependencies><dependency>"
         "<groupId>io.tapstate</groupId><artifactId>sibling</artifactId>"
-        "<version>${pin}</version></dependency></dependencies></project>"
+        "<version>${pin}</version></dependency><dependency>"
+        "<groupId>io.tapstate</groupId><artifactId>cloud-sdk</artifactId>"
+        "<version>1-20261125.033410-1</version></dependency></dependencies></project>"
     )
     sibling = group / "sibling" / "1-SNAPSHOT"
     (source / sibling).mkdir(parents=True)
@@ -58,6 +60,19 @@ with TemporaryDirectory() as directory:
     (source / sibling / "maven-metadata-nexus.xml").write_bytes(
         (source / cloud / "maven-metadata-nexus.xml").read_bytes()
     )
+    legacy = group / "legacy" / "1-SNAPSHOT"
+    (source / legacy).mkdir(parents=True)
+    legacy_files = ["legacy-1-SNAPSHOT.pom", "legacy-1-20261125.033402-1.pom",
+                    "legacy-1-20261124.033402-1.pom"]
+    for name in legacy_files:
+        (source / legacy / name).write_text(name)
+    (source / legacy / "_remote.repositories").write_text(
+        "".join(f"{name}>nexus=\n" for name in legacy_files)
+    )
+    (source / legacy / "maven-metadata-nexus.xml").write_text(
+        "<metadata><versioning><snapshot><timestamp>20261125.033402</timestamp>"
+        "<buildNumber>1</buildNumber></snapshot></versioning></metadata>"
+    )
     (source / reactor / "app-1.pom").write_text("local reactor output")
     (source / reactor / "_remote.repositories").write_text("app-1.pom>=\n")
     (source / cloud / f"{dynamic.name}.lastUpdated").touch()
@@ -68,7 +83,10 @@ with TemporaryDirectory() as directory:
     assert not (stable / timestamp).exists()
     assert (overlay / timestamp).is_file()
     assert (stable / pinned_timestamp).is_file()
-    assert (overlay / alias).is_file()
+    assert not (overlay / alias).exists()
+    assert not (stable / alias).exists()
+    assert all((overlay / legacy / name).is_file() for name in legacy_files)
+    assert not (stable / legacy).exists()
     assert not (stable / reactor / "app-1.pom").exists()
     assert not list(overlay.rglob("*.lastUpdated"))
     assert (overlay / dynamic).read_text() == "effective dependency model"
@@ -80,7 +98,7 @@ with TemporaryDirectory() as directory:
     manifest = root / "manifest.json"
     call("seal", stable, overlay, manifest)
     assert call("inspect", stable, manifest).splitlines() == [
-        "io.tapstate:cloud-sdk:1-SNAPSHOT:pom", "io.tapstate:sibling:1-SNAPSHOT:pom",
+        "io.tapstate:cloud-sdk:1-SNAPSHOT:pom", "io.tapstate:legacy:1-SNAPSHOT:pom",
     ]
     call("same-model", overlay, manifest)
     (overlay / timestamp).rename(overlay / cloud / "cloud-sdk-1-20261126.033402-2.pom")
@@ -91,6 +109,15 @@ with TemporaryDirectory() as directory:
     (stable / pinned).unlink()
     call("inspect", stable, manifest, expected=1)
     assert json.loads(manifest.read_text()) == manifest_before
+
+    pom = pins / "pins-1.pom"
+    pom.write_text(pom.read_text().replace("</dependencies>",
+        "<dependency><groupId>io.tapstate</groupId><artifactId>sibling</artifactId>"
+        "<version>1-SNAPSHOT</version></dependency></dependencies>"))
+    both_stable, both_overlay = root / "both-stable", root / "both-overlay"
+    call("split", source, both_stable, both_overlay)
+    assert (both_stable / pinned_timestamp).is_file()
+    assert (both_overlay / alias).is_file()
 
 print("connector Maven input smoke: timestamp coexistence, repository provenance, model drift and missing dependency passed")
 PY
@@ -147,6 +174,15 @@ echo 'example-1.pom>central=' > "$path/_remote.repositories"
     shutil.copyfile(Path(sys.argv[1]).with_suffix(".py"), scripts / "connector-maven-inputs.py")
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
 
+    (checkout / "pom.xml").write_text(
+        "<project><properties><plugin.dependency.version>3.8.1</plugin.dependency.version>"
+        "<plugin.failsafe.version>3.5.2</plugin.failsafe.version></properties></project>"
+    )
+    tests = checkout / "e2e/src/test/java/io/tapstate/e2e"
+    tests.mkdir(parents=True)
+    current_test = tests / "CliOfflineHelpIT.java"
+    current_test.touch()
+
     # Model the runner's cached stable repository and per-run archive as separate paths.
     def prepare(name, mode, cache=None):
         run = root / name
@@ -183,6 +219,22 @@ echo 'example-1.pom>central=' > "$path/_remote.repositories"
     assert (cold / "m2/org/example/example/1/example-1.pom").read_text() == "artifact\n"
     wrong_run = subprocess.run(restore, env=dict(env, GITHUB_RUN_ID="warm"), capture_output=True)
     assert wrong_run.returncode != 0
+
+    current_test.unlink()
+    historical_test = tests / "CliArtifactApplyDeadlineIT.java"
+    historical_test.touch()
+    historical, _, result = prepare("historical", "normal")
+    assert result.returncode == 0, result.stdout + result.stderr
+    historical_calls = (historical / "calls").read_text().splitlines()
+    assert len(historical_calls) == 4
+    assert all("-Dit.test=CliArtifactApplyDeadlineIT" in call for call in historical_calls[1::2])
+    historical_test.unlink()
+    earlier, _, result = prepare("earlier", "normal")
+    assert result.returncode == 0, result.stdout + result.stderr
+    earlier_calls = (earlier / "calls").read_text().splitlines()
+    assert len(earlier_calls) == 6
+    assert all("surefire-junit-platform:3.5.2" in call for call in earlier_calls[1::3])
+    assert all("-DskipITs verify" in call for call in earlier_calls[2::3])
 
 print("connector Maven control smoke: bounded retry, failure isolation and warm reuse passed")
 PY
