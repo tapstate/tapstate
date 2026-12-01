@@ -2,10 +2,12 @@ package io.tapstate.e2e;
 
 import com.hazelcast.core.Hazelcast;
 import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.MongoRateHistoryStore;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.runtime.engine.Engine;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.testsupport.DockerGate;
@@ -132,6 +134,28 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                         assertThat(point.get("bytesOut")).as("%s bytes rate without matching proof", resolution).isNull();
                     });
                 }
+            }
+
+            // Replay retained samples in the same pipeline scope, before the live startup observations.
+            Instant replay = Instant.ofEpochSecond(Math.floorDiv(from.getEpochSecond(), 300) * 300 - 600);
+            Instant resumed = replay.plusSeconds(120);
+            var scope = stopped.get("scope", Document.class);
+            history.insertMany(List.of(
+                    new RateSample(PIPELINE, replay, Map.of("records.out", 100L, "bytes.out", 1_000L), Map.of(), replay),
+                    new RateSample(PIPELINE, replay.plusSeconds(60), Map.of("recordCount", 0L), Map.of(), null),
+                    new RateSample(PIPELINE, resumed, Map.of("records.out", 10L, "bytes.out", 100L), Map.of(), resumed),
+                    new RateSample(PIPELINE, resumed.plusSeconds(60),
+                            Map.of("records.out", 20L, "bytes.out", 200L), Map.of(), resumed))
+                    .stream().map(sample -> MongoRateHistoryStore.toDocument(sample).append("scope", scope)).toList());
+            for (String resolution : List.of("raw", "PT5M")) {
+                var response = history(client, server.baseUrl(), control.credential(), replay, resumed.plusSeconds(61), resolution);
+                assertThat((List<?>) response.get("gaps")).isEmpty();
+                assertThat(((List<?>) response.get("segments")).stream().map(Map.class::cast)
+                        .map(segment -> segment.get("startReason")))
+                        .as("%s segment reasons after the counter restarts", resolution)
+                        .containsExactly("WINDOW_START", "COUNTER_RESET");
+                assertRates(points(response), resolution, "recordsOut", BigDecimal.TEN);
+                assertRates(points(response), resolution, "bytesOut", BigDecimal.valueOf(100));
             }
         }
     }
