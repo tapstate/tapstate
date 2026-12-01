@@ -173,10 +173,56 @@ def read_manifest(path):
     return {"files": {}}
 
 
+def discard_untracked(repository):
+    # A timed-out resolver may leave a downloaded file before it records its origin.
+    # Maven can then use it as a local artifact even though split cannot share it.
+    sidecars = (".sha1", ".sha256", ".sha512", ".md5", ".lastUpdated", ".part", ".lock")
+    for directory, _, names in os.walk(repository):
+        parent = Path(directory)
+        parts = parent.relative_to(repository).parts
+        if len(parts) < 3:
+            continue
+        artifact, version = parts[-2:]
+        prefix = f"{artifact}-{version.removesuffix('-SNAPSHOT')}"
+        record = parent / "_remote.repositories"
+        tracked = set()
+        if record.is_file():
+            tracked = {line.partition(">")[0] for line in record.read_text().splitlines()
+                       if ">" in line and not line.startswith("#") and line.endswith("=")}
+        for name in names:
+            if (name.startswith((prefix + "-", prefix + ".")) and name not in tracked
+                    and not name.endswith(sidecars)):
+                (parent / name).unlink()
+
+
+def mirror_settings(source, target):
+    url = "https://nexus.tapdata.net/repository/maven-central/"
+    root = ET.parse(source).getroot() if source.is_file() else ET.Element("settings")
+    namespace = root.tag.removesuffix("settings")
+    if namespace:
+        ET.register_namespace("", namespace[1:-1])
+    mirrors = root.find(f"{namespace}mirrors")
+    if mirrors is None:
+        mirrors = ET.SubElement(root, f"{namespace}mirrors")
+    for mirror in list(mirrors):
+        if mirror.findtext(f"{namespace}id") == "central" or mirror.findtext(f"{namespace}mirrorOf") == "central":
+            mirrors.remove(mirror)
+    mirror = ET.Element(f"{namespace}mirror")
+    # Maven Resolver tracks both the repository ID and the mirror URL.
+    for name, value in (("id", "central"), ("mirrorOf", "central"), ("url", url)):
+        ET.SubElement(mirror, f"{namespace}{name}").text = value
+    mirrors.insert(0, mirror)
+    ET.ElementTree(root).write(target, encoding="utf-8", xml_declaration=True)
+
+
 def main():
     command, *args = sys.argv[1:]
     paths = list(map(Path, args))
-    if command == "split":
+    if command == "discard-untracked":
+        discard_untracked(*paths)
+    elif command == "mirror-settings":
+        mirror_settings(*paths)
+    elif command == "split":
         split(*paths)
     elif command == "seal":
         stable, overlay, manifest = paths
