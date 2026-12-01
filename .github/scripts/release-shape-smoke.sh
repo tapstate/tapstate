@@ -366,7 +366,7 @@ has "the release gate requires the CLI distribution build" gates 'needs:.*cli-na
 has "the draft waits on the gate" draft 'needs:.*gates'
 has "the release gate requires the Nightly result" gates 'needs:.*nightly'
 for j in reactor-regression connectors join-perf; do
-  hasnt "Release delegates $j to Nightly" "$j" '.'
+  hasnt "Release has no standalone $j job" "$j" '.'
 done
 has  "the draft uses the release notes it assembles" draft 'body_path: release-notes[.]md'
 has  "and GitHub appends its own list"        draft  'generate_release_notes: true'
@@ -478,18 +478,21 @@ has "Nightly validates the explicit source against default branch history" sourc
 has "Nightly verifies the resolved commit" reactor-regression 'source-sha:.*needs[.]source[.]outputs[.]sha'
 has "Nightly selects the OP mode from an explicit Web commit" release-images 'onprem-only:.*inputs[.]candidate-op-web-sha'
 has "the candidate Web commit must be a full SHA" prepare 'web_sha.*\[0-9a-f\].*40'
-for job_id in reactor-regression real-connectors join-perf cli-native gate-selftests distribution; do
+for job_id in reactor-regression real-connectors cli-native gate-selftests distribution; do
   has "$job_id is omitted from the OP candidate run" "$job_id" '^    if:.*!inputs[.]candidate-op-web-sha'
 done
 has "Nightly reactor depends only on the resolved source" reactor-regression '^    needs: source$'
 has "the failure alert observes reactor regression" notify-feishu 'needs:.*reactor-regression'
 has "the failure alert names reactor regression" notify-feishu 'failed[+]=[(]reactor-regression[)]'
-for j in real-connectors join-perf cli-native release-images; do
+for j in real-connectors cli-native release-images; do
   has "Nightly calls the shared $j workflow" "$j" "uses: .*${j}[.]yml"
   has "Nightly pins $j to the resolved commit" "$j" 'source-sha:.*needs[.]prepare[.]outputs[.]source-sha'
   has "Nightly requires $j in the complete suite" verify-full-nightly "needs:.*$j"
   has "the failure alert observes $j" notify-feishu "needs:.*$j"
 done
+hasnt "Nightly omits the standalone Join performance matrix" join-perf '.'
+hasnt "Nightly completion excludes the Join performance matrix" verify-full-nightly 'join-perf'
+hasnt "Nightly alerts exclude the Join performance matrix" notify-feishu 'join-perf|JOIN_PERF'
 for j in prepare gate-selftests distribution; do
   has "the failure alert observes $j" notify-feishu "needs:.*$j"
 done
