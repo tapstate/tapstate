@@ -394,18 +394,10 @@ public final class PipelineHistoryQueryService {
                 && elapsed.compareTo(sampleInterval.multipliedBy(2)) >= 0) {
             return StartReason.GAP;
         }
-        if (!Objects.equals(left.countingSince(), right.countingSince())
-                || decreased(left, right, HistoryAggregator.RECORDS_OUT)
-                || decreased(left, right, HistoryAggregator.BYTES_OUT)) {
+        if (HistoryAggregator.counterReset(left, right)) {
             return StartReason.COUNTER_RESET;
         }
         return null;
-    }
-
-    private static boolean decreased(RateSample left, RateSample right, String counter) {
-        Long before = left.counters().get(counter);
-        Long after = right.counters().get(counter);
-        return before != null && after != null && after < before;
     }
 
     private static Rate rawRate(Long growth, Duration elapsed) {

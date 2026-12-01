@@ -120,6 +120,10 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                 for (String resolution : List.of("raw", "PT5M")) {
                     var response = history(client, server.baseUrl(), control.credential(), from, end.plusMillis(1), resolution);
                     assertThat((List<?>) response.get("gaps")).isEmpty();
+                    assertThat(((List<?>) response.get("segments")).stream().map(Map.class::cast)
+                            .map(segment -> segment.get("startReason")))
+                            .as("%s segment reasons without matching startup evidence", resolution)
+                            .containsExactly("WINDOW_START");
                     // RAW can also return the measured idle interval that ends at the selected baseline.
                     var startupPoints = points(response).stream()
                             .filter(point -> Instant.parse(point.get("intervalEnd").toString()).isAfter(from)).toList();

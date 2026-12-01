@@ -160,10 +160,13 @@ public final class HistoryAggregator {
 
         StartReason boundary = boundary(a, b, elapsed);
         Instant startup = startupBaseline(a, b, from, boundary);
-        if (boundary == null || startup != null) {
-            addCounterInterval(left.key(), a, b, startup);
-        } else {
+        if (boundary != null && startup == null) {
             startSegment(left.key(), a.observedAt(), b.observedAt(), boundary);
+        } else if (startup == null && (a.countingSince() == null) != (b.countingSince() == null)) {
+            // Keep measured bucket bounds on their own side of the unavailable interval.
+            flushAtBoundary(left.key());
+        } else {
+            addCounterInterval(left.key(), a, b, startup);
         }
         if (includeRightFrame && !full()) {
             addFrame(right, cdcForFrame(a, b, boundary));
@@ -175,9 +178,7 @@ public final class HistoryAggregator {
     }
 
     private void startSegment(Key left, Instant leftAt, Instant rightAt, StartReason reason) {
-        if (active != null) {
-            flush(left, min(to, max(resumeFrom, active.end)));
-        }
+        flushAtBoundary(left);
         segment++;
         segmentReason = reason;
         if (reason == StartReason.GAP) {
@@ -189,6 +190,12 @@ public final class HistoryAggregator {
         }
     }
 
+    private void flushAtBoundary(Key left) {
+        if (active != null) {
+            flush(left, min(to, max(resumeFrom, active.end)));
+        }
+    }
+
     private void addCounterInterval(Key leftKey, RateSample left, RateSample right, Instant startup) {
         Instant baseline = startup == null ? left.observedAt() : startup;
         Instant intervalStart = max(resumeFrom, max(from, baseline));
@@ -197,7 +204,14 @@ public final class HistoryAggregator {
             Duration elapsed = Duration.between(baseline, right.observedAt());
             CounterInterval records = counter(outboundGrowth(left, right, RECORDS_OUT, startup), elapsed);
             CounterInterval bytes = counter(outboundGrowth(left, right, BYTES_OUT, startup), elapsed);
-            if (records != null || bytes != null) {
+            boolean measured = records != null || bytes != null;
+            if (active != null && left.countingSince() == null && right.countingSince() == null) {
+                boolean measuredBucket = active.hasOutboundRates();
+                if (measuredBucket != measured && (measuredBucket || active.start.isBefore(intervalStart))) {
+                    flushAtBoundary(leftKey);
+                }
+            }
+            if (measured) {
                 addInterval(leftKey, intervalStart, intervalEnd, records, bytes);
             }
         }
@@ -207,12 +221,18 @@ public final class HistoryAggregator {
         if (!elapsed.isZero() && elapsed.compareTo(gapThreshold) >= 0) {
             return StartReason.GAP;
         }
-        if (!Objects.equals(left.countingSince(), right.countingSince())
-                || decreased(left, right, RECORDS_OUT)
-                || decreased(left, right, BYTES_OUT)) {
+        if (counterReset(left, right)) {
             return StartReason.COUNTER_RESET;
         }
         return null;
+    }
+
+    static boolean counterReset(RateSample left, RateSample right) {
+        Instant before = left.countingSince();
+        Instant after = right.countingSince();
+        return (before != null && after != null && !before.equals(after))
+                || decreased(left, right, RECORDS_OUT)
+                || decreased(left, right, BYTES_OUT);
     }
 
     private static boolean decreased(RateSample left, RateSample right, String name) {
@@ -256,15 +276,15 @@ public final class HistoryAggregator {
      * How much {@code name} grew from {@code left} to {@code right}, or {@code null} when the pair gives no
      * rate: a total missing on one side, totals counted from different starts, or a total that fell.
      *
-     * <p>Before the run has a counting start, both the legacy absent total and an explicitly observed
-     * zero describe no confirmed output. Once counting has started, a missing total leaves the
-     * interval unmeasured.
+     * <p>Before a counting start is available, a verified startup zero can support an interval
+     * with an adjacent legacy sample. Missing startup evidence leaves the interval unmeasured.
      */
     static Long growth(RateSample left, RateSample right, String name) {
         Long before = left.counters().get(name);
         Long after = right.counters().get(name);
         if (left.countingSince() == null && right.countingSince() == null
-                && (before == null || before == 0) && (after == null || after == 0)) {
+                && (before == null || before == 0) && (after == null || after == 0)
+                && (observedStartupZero(left, before, right) || observedStartupZero(right, after, left))) {
             return 0L;
         }
         if (before == null || after == null
@@ -273,6 +293,13 @@ public final class HistoryAggregator {
             return null;
         }
         return after - before;
+    }
+
+    private static boolean observedStartupZero(RateSample sample, Long value, RateSample neighbor) {
+        var evidence = sample.startupEvidence();
+        return value != null && value == 0 && evidence != null && evidence.zeroAt() != null
+                && !evidence.zeroAt().isAfter(sample.observedAt()) && !evidence.zeroAt().isAfter(neighbor.observedAt())
+                && (neighbor.startupEvidence() == null || evidence.sameExecution(neighbor.startupEvidence()));
     }
 
     /**
@@ -506,7 +533,11 @@ public final class HistoryAggregator {
         }
 
         boolean hasData() {
-            return frame || records.nanos != 0 || bytes.nanos != 0 || !lag.isEmpty();
+            return frame || hasOutboundRates() || !lag.isEmpty();
+        }
+
+        boolean hasOutboundRates() {
+            return records.nanos != 0 || bytes.nanos != 0;
         }
 
         Point point() {

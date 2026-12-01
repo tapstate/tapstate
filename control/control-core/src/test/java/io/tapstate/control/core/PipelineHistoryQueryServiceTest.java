@@ -91,8 +91,9 @@ class PipelineHistoryQueryServiceTest {
         assertThat(auto(service, Duration.ofDays(15))).isEqualTo(EffectiveHistoryResolution.PT6H);
     }
 
-    @Test
-    void aRunThatHasDeliveredNothingYetReadsAsZeroRatherThanUnmeasured() {
+    @ParameterizedTest
+    @EnumSource(value = HistoryResolution.class, names = {"RAW", "PT5M"})
+    void legacyStartupWithoutOutboundEvidenceIsUnmeasured(HistoryResolution resolution) {
         RecordingHistory history = new RecordingHistory();
         Instant first = Instant.parse("2026-09-21T09:59:00Z");
         for (int minute = 0; minute <= 11; minute++) {
@@ -101,21 +102,18 @@ class PipelineHistoryQueryServiceTest {
         }
         PipelineHistoryQueryService service = service(history, 1024, 25_000);
 
-        for (HistoryResolution resolution : List.of(HistoryResolution.RAW, HistoryResolution.PT5M)) {
-            PipelineMetricsHistory idle = service.query(query("2026-09-21T10:00:00Z", "2026-09-21T10:10:00Z",
-                    resolution, 100, List.of("orders"), null));
+        PipelineMetricsHistory idle = service.query(query("2026-09-21T10:00:00Z", "2026-09-21T10:10:00Z",
+                resolution, 100, List.of("orders"), null));
 
-            List<PipelineMetricsHistory.Point> measured = points(idle).stream()
-                    .filter(point -> point.intervalStart().isBefore(point.intervalEnd())).toList();
-            assertThat(measured).as("%s points", resolution).isNotEmpty().allSatisfy(point -> {
-                assertThat(point.recordsOut().delta()).isEqualByComparingTo("0");
-                assertThat(point.recordsOut().averageRate()).isEqualByComparingTo("0");
-                assertThat(point.bytesOut().delta()).isEqualByComparingTo("0");
-            });
-            assertThat(idle.unavailable()).as("%s unavailable", resolution)
-                    .extracting(PipelineMetricsHistory.Unavailable::metric)
-                    .doesNotContain(HistoryAggregator.RECORDS_OUT, HistoryAggregator.BYTES_OUT);
-        }
+        assertThat(idle.segments()).extracting(PipelineMetricsHistory.Segment::startReason)
+                .containsExactly(PipelineMetricsHistory.StartReason.WINDOW_START);
+        assertThat(idle.gaps()).isEmpty();
+        assertThat(points(idle)).isNotEmpty().allSatisfy(point -> {
+            assertThat(point.recordsOut()).isNull();
+            assertThat(point.bytesOut()).isNull();
+        });
+        assertThat(idle.unavailable()).extracting(PipelineMetricsHistory.Unavailable::metric)
+                .contains(HistoryAggregator.RECORDS_OUT, HistoryAggregator.BYTES_OUT);
     }
 
     @ParameterizedTest
@@ -158,6 +156,32 @@ class PipelineHistoryQueryServiceTest {
         });
         assertThat(answer.unavailable()).extracting(PipelineMetricsHistory.Unavailable::metric)
                 .containsExactly("records.out", "bytes.out");
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = HistoryResolution.class, names = {"RAW", "PT5M"})
+    void evidencedStartupZerosDoNotCoverAdjacentUnmeasuredIntervals(HistoryResolution resolution) {
+        Instant first = Instant.parse("2026-09-21T10:00:00Z");
+        var history = new RecordingHistory();
+        var identityOnly = new RateSample.StartupEvidence(1, 2, null);
+        var verified = new RateSample.StartupEvidence(1, 2, first);
+        for (int minute = 0; minute < 5; minute++) {
+            Instant at = first.plusSeconds(minute * 60L);
+            history.add(minute == 2
+                    ? new RateSample("orders", at, Map.of("records.out", 0L, "bytes.out", 0L), Map.of(), null, verified)
+                    : new RateSample("orders", at, Map.of("recordCount", 0L), Map.of(), null, identityOnly));
+        }
+        var answer = service(history, 2, 25_000).query(new PipelineHistoryQuery("orders", first,
+                first.plusSeconds(241), resolution, 20, List.of(), null));
+
+        var measured = points(answer).stream()
+                .filter(point -> point.recordsOut() != null || point.bytesOut() != null).toList();
+        assertThat(measured).isNotEmpty().allSatisfy(point -> {
+            assertThat(point.recordsOut().averageRate()).isZero();
+            assertThat(point.bytesOut().averageRate()).isZero();
+        });
+        assertThat(measured.getFirst().intervalStart()).isEqualTo(first.plusSeconds(60));
+        assertThat(measured.getLast().intervalEnd()).isEqualTo(first.plusSeconds(180));
     }
 
     @Test

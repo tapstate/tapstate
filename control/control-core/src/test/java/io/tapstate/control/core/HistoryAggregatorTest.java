@@ -76,6 +76,33 @@ class HistoryAggregatorTest {
         assertThat(oneBatch.points().get(2).point().recordsOut()).isNull();
     }
 
+    @Test
+    void anUnavailableOutboundFrameSeparatesMeasuredBucketsWithinOneSegment() {
+        Instant from = Instant.parse("2026-09-21T10:00:00Z");
+        Instant to = from.plusSeconds(300);
+        Instant unavailableAt = from.plusSeconds(120);
+        var unavailable = new Entry(new Key(unavailableAt, "003"),
+                new RateSample("orders", unavailableAt, Map.of("recordCount", 0L), Map.of(), null));
+        List<Entry> samples = List.of(
+                entry(1, "2026-09-21T10:00:00Z", 60, 1),
+                entry(2, "2026-09-21T10:01:00Z", 120, 2),
+                unavailable,
+                entry(4, "2026-09-21T10:03:00Z", 120, 3),
+                entry(5, "2026-09-21T10:04:00Z", 240, 4));
+
+        var projection = project(from, to, samples, List.of(2, 1, 2));
+
+        assertThat(projection).isEqualTo(project(from, to, samples, List.of(5)));
+        assertThat(projection.gaps()).isEmpty();
+        assertThat(projection.points()).extracting(Emitted::segment).containsExactly(0, 0, 0);
+        assertThat(projection.points()).extracting(Emitted::startReason).containsOnly(StartReason.WINDOW_START);
+        assertThat(projection.points().getFirst().point().intervalEnd()).isEqualTo(from.plusSeconds(60));
+        assertThat(projection.points().get(1).point().recordsOut()).isNull();
+        assertThat(projection.points().get(1).point().bytesOut()).isNull();
+        assertThat(projection.points().getLast().point().intervalStart()).isEqualTo(from.plusSeconds(180));
+        assertThat(projection.points().getLast().point().recordsOut().averageRate()).isEqualByComparingTo("2");
+    }
+
     private static HistoryAggregator.Projection project(Instant from, Instant to, List<Entry> samples,
             List<Integer> batchSizes) {
         HistoryAggregator aggregator = new HistoryAggregator(from, to, from, Duration.ofMinutes(5),
