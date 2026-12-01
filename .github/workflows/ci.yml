@@ -446,7 +446,7 @@ jobs:
             echo '::notice::Release SonarQube analysis is started by the release workflow.'
             exit 0
           fi
-          if [[ "$GITHUB_REF" == refs/heads/maintenance/* ]]; then
+          if [[ "${GITHUB_REF:-}" == refs/heads/maintenance/* ]]; then
             echo 'run=false' >> "$GITHUB_OUTPUT"
             echo '::notice::The main SonarQube project does not receive maintenance branch analysis.'
             exit 0
@@ -858,7 +858,7 @@ jobs:
             echo 'SonarQube: not evaluated for documentation-only changes.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          if [[ "$GITHUB_REF" == refs/heads/maintenance/* ]]; then
+          if [[ "${GITHUB_REF:-}" == refs/heads/maintenance/* ]]; then
             echo 'SonarQube: not evaluated for maintenance branch pushes.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
