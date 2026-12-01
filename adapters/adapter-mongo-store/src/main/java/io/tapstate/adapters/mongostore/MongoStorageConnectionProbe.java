@@ -41,8 +41,10 @@ public final class MongoStorageConnectionProbe implements StorageConnectionProbe
             try {
                 occupied = hasCollections(connection.database());
             } catch (MongoException unavailable) {
-                if (unavailable.getCode() == 13) throw new TapstateException(StoreError.CACHE_LIST_COLLECTIONS_DENIED, Map.of("database", database), null);
-                throw StoreIo.coded(unavailable);
+                var classified = unavailable.getCode() == 13
+                        ? new TapstateException(StoreError.CACHE_LIST_COLLECTIONS_DENIED, Map.of("database", database), null)
+                        : StoreIo.coded(unavailable);
+                throw MongoProbeDiagnostics.capture(classified, io.tapstate.spi.store.StorageProbeFailure.Step.LIST_COLLECTIONS, unavailable);
             }
             if (occupied) {
                 Optional<String> suggestion = CacheDatabaseSuggestions.find(database,

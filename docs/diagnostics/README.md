@@ -337,6 +337,21 @@ validate and export it, then mark it deprecated and export again. Verify missing
 translations, duplicate serials, omitted catalog wiring and changed historical
 parameters fail. Never publish the exercise definition or its golden changes.
 
+### Storage test diagnosis
+
+A `TS0210026` response retains its storage `layer` and canonical `causeCode`. Authentication
+failure and insufficient database permissions require different recovery guidance. Public
+responses must not carry connection URIs, credentials, raw driver messages or driver causes.
+The storage test owner logs the validated setup operation ID, generation, layer and cause
+code together with the failed probe step and bounded driver type/numeric evidence. Copies
+of driver objects and arbitrary text are excluded from this internal evidence as well.
+
+Exercise the real HTTP storage test with rejected credentials and an authenticated account
+without `listCollections`, followed by a permitted account. The refusal must retain the
+respective cause, the operator must find numeric authentication/permission evidence in the
+same operation's log, and successful retesting must leave no probe namespace or configuration
+binding. Preserve quota, unknown outcome and original-operation recovery behavior.
+
 ### Evidence in everyday changes
 
 Each feature or repair identifies affected producers, storage and consumers, the
@@ -347,3 +362,8 @@ baseline and a passing repair. Compilation failures and skipped checks are not
 behavior evidence. Static gates cover deterministic violations; reviewers own
 meaning, safety of parameter values, cause attribution and completeness of the
 scenario evidence.
+
+For storage-test changes, retain the authentication-versus-permission HTTP/log comparison
+from `ManagedMongoStoreIsolationIT#storageTestExplainsAuthenticationAndPermissionsAndLogsTheOriginalOperation`.
+An outer code assertion alone cannot establish root-cause visibility. Record the executed
+case, original-operation log correlation and redacted response in the PR verification evidence.

@@ -807,6 +807,56 @@ class ManagedMongoStoreIsolationIT {
         throw new AssertionError("the authenticated replica set did not elect a primary");
     }
 
+    @Test void storageTestExplainsAuthenticationAndPermissionsAndLogsTheOriginalOperation() throws Exception {
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String database = ownedDatabase("diagnostic_" + suffix);
+        String user = "diagnostic_" + suffix;
+        String denied = "denied_" + suffix;
+        var files = InstallationFiles.initialize(work.resolve("diagnostic-installation"));
+        var setup = InstallationCommand.authorize(files, new MongoProperties(), java.time.Clock.systemUTC());
+        Path seeds = Files.createDirectory(work.resolve("diagnostic-seeds"));
+        try (MongoClient admin = MongoClients.create(uri("root", "admin"))) {
+            createUser(admin, user, List.of(database));
+            admin.getDatabase("admin").runCommand(new Document("createUser", denied).append("pwd", PASSWORD)
+                    .append("roles", List.of()));
+            try (var process = installationProcess(files, seeds, "diagnostic")) {
+                var management = process.management(files, setup.token());
+                for (String failure : List.of("authentication", "permissions")) {
+                    String candidateUri = failure.equals("authentication") ? uri(user, database, "rejected-password-sentinel") : uri(denied, database);
+                    var connection = Map.of("kind", "MONGODB", "uri", candidateUri, "database", database);
+                    var candidate = Map.of("configuration", Map.of("kind", "MONGODB", "uri", uri(user, database + "_config"), "database", database + "_config"),
+                            "cache", connection, "master", Map.of("kind", "MONGODB", "uri", uri(user, database + "_master"), "database", database + "_master"));
+                    var response = management.post().uri("/api/storage/test").body(Map.of("operationId", setup.scope().operationId(),
+                            "generation", setup.scope().generation(), "candidate", candidate, "layer", "CACHE"))
+                            .exchange((request, answer) -> {
+                                var body = answer.bodyTo(Map.class);
+                                assertThat(answer.getStatusCode().value()).as(String.valueOf(body)).isEqualTo(400);
+                                return body;
+                            });
+                    assertThat(response).containsEntry("code", "TS0210026");
+                    assertThat((Map<String, Object>) response.get("params")).containsEntry("layer", "CACHE");
+                    String expectedCause = failure.equals("authentication") ? "TS0480003" : "TS0470003";
+                    assertThat((Map<String, Object>) response.get("params")).containsEntry("causeCode", expectedCause);
+                    String logs = Files.readString(process.output);
+                    assertThat(logs).contains("operationId=" + setup.scope().operationId(), "layer=CACHE", "causeCode=" + expectedCause,
+                            failure.equals("authentication") ? "cause_code=18" : "driver_code=13",
+                            failure.equals("authentication") ? "step=CONNECT" : "step=LIST_COLLECTIONS",
+                            failure.equals("authentication") ? "driver_type=SECURITY" : "driver_type=COMMAND");
+                    assertThat(logs + response).doesNotContain(PASSWORD, "rejected-password-sentinel", "mongodb://", denied, user);
+                    assertThat(admin.getDatabase(database).listCollectionNames().into(new ArrayList<>())).isEmpty();
+                }
+                var connection = Map.of("kind", "MONGODB", "uri", uri(user, database), "database", database);
+                var passed = management.post().uri("/api/storage/test").body(Map.of("operationId", setup.scope().operationId(),
+                        "generation", setup.scope().generation(), "candidate", Map.of("configuration", Map.of("kind", "MONGODB", "uri", uri(user, database + "_config"), "database", database + "_config"),
+                                "cache", connection, "master", Map.of("kind", "MONGODB", "uri", uri(user, database + "_master"), "database", database + "_master")), "layer", "CACHE"))
+                        .retrieve().body(Map.class);
+                assertThat(passed).containsKeys("testStamp");
+                assertThat(admin.getDatabase(database).listCollectionNames().into(new ArrayList<>())).isEmpty();
+                assertThat(files.configurationUri()).isEmpty();
+            }
+        }
+    }
+
     @Test
     void storageProbeRequiresTransactionalCrudAndIndexPrivilegesWithoutKeepingProbeNamespaces() {
         String database = "setup_probe_" + UUID.randomUUID().toString().replace("-", "");

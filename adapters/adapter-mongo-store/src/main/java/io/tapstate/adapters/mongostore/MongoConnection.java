@@ -238,7 +238,8 @@ public final class MongoConnection implements AutoCloseable {
         } catch (MongoException refused) {
             var classified = StoreIo.coded(refused);
             if (classified.code() == IoError.STORE_QUOTA_EXCEEDED) throw classified;
-            throw new TapstateException(StoreError.DATABASE_ACCESS_FAILED, Map.of("database", databaseName), null);
+            throw MongoProbeDiagnostics.capture(new TapstateException(StoreError.DATABASE_ACCESS_FAILED, Map.of("database", databaseName), null),
+                    io.tapstate.spi.store.StorageProbeFailure.Step.TRANSACTIONAL_PERMISSIONS, refused);
         }
     }
 
@@ -302,7 +303,7 @@ public final class MongoConnection implements AutoCloseable {
                     failure.code().code(), e.getClass().getSimpleName(), e.getCode(),
                     cause == null ? "none" : cause.getClass().getSimpleName(),
                     cause instanceof MongoException mongo ? mongo.getCode() : -1);
-            throw failure;
+            throw MongoProbeDiagnostics.capture(failure, io.tapstate.spi.store.StorageProbeFailure.Step.CONNECT, e);
         }
         // A replica-set member reports setName; a sharded router reports msg=isdbgrid.
         // A standalone server reports neither and cannot host checkpoint transactions.
