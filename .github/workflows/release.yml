@@ -1126,7 +1126,7 @@ jobs:
       # afterwards would redden those on a release that is fine. So the window is closed from this
       # end instead.
       - name: retire the image this attempt pushed
-        if: needs.publish.result != 'success'
+        if: needs.publish.result == 'failure' || needs.publish.result == 'cancelled'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1187,6 +1187,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           branch="ws/release-${{ needs.version.outputs.version }}"
+          sha="$(gh api "repos/${{ github.repository }}/git/ref/heads/$branch" --jq .object.sha 2>/dev/null || true)"
+          if [ "$sha" != "${{ needs.version.outputs.sha }}" ]; then
+            echo "$branch no longer points to this attempt's SHA" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
           # On the published path the tag is the anchor from here on, and unlike a branch it cannot be
           # moved: a later patch for this line starts from the tag, so deleting this loses nothing.
           if gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/$branch" >/dev/null 2>&1; then

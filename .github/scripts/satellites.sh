@@ -180,6 +180,9 @@ for repo in $repos; do
                  --notes "This repository is released alongside tapstate $tag. What changed, and everything else worth reading, is in the tapstate release: $notes_url" \
                  >/dev/null 2>&1; then
                 echo "$repo  released $tag"
+            elif [ "$(api "repos/$repo/releases/tags/$tag" --jq '.draft')" = false ] &&
+                    [ "$(api "repos/$repo/commits/refs%2Ftags%2F$tag" --jq '.sha')" = "$sha" ]; then
+                echo "$repo  $tag was already released at the selected SHA"
             else
                 echo "$repo  could not release $tag" >&2
                 rc=1

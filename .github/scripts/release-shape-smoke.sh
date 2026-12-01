@@ -300,15 +300,18 @@ has "and retires the request it made of the documentation site" cleanup 'docs-re
 # ordering stands, and the attempt is made atomic from the other end instead.
 has "and retires the image it pushed"         cleanup 'packages/container/.*versions'
 has "and holds the permission to do that"     cleanup 'packages: write'
-# Every one of the three is guarded on nothing having been published, and the image is the one where
-# getting that wrong deletes the image out from under a release that DID go out. A step-level `if:`
-# is invisible to a grep over the whole job, so what is pinned is that there are three of them: drop
-# the guard from the new step and this is 2.
-if [ "$(job cleanup | grep -cE "publish[.]result != 'success'")" = 3 ]; then
-  ok "each of the three is guarded on nothing having been published"
+# Draft and documentation cleanup stay behind the publication guard. Image cleanup also requires
+# publication to have started so an attempt that never reached it cannot delete a versioned image.
+if [ "$(job cleanup | grep -cE "publish[.]result != 'success'")" = 2 ]; then
+  ok "draft and documentation cleanup require an unpublished release"
 else
-  bad "each of the three is guarded on nothing having been published" \
-      "wanted 3 (draft, documentation request, image), got $(job cleanup | grep -cE "publish[.]result != 'success'")"
+  bad "draft and documentation cleanup require an unpublished release" "expected two step-level guards"
+fi
+if grep -A1 -F 'name: retire the image this attempt pushed' <<<"$(job cleanup)" |
+   grep -Fxq "        if: needs.publish.result == 'failure' || needs.publish.result == 'cancelled'"; then
+  ok "image cleanup requires a failed or cancelled publication job"
+else
+  bad "image cleanup requires a failed or cancelled publication job" "missing the attempt guard"
 fi
 
 # --- one dispatch: the pin is this workflow's own first job ----------------------------------------

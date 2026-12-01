@@ -190,7 +190,11 @@ contains "release says the branch it would tag is not there" "has no ws/release-
 cat > "$stub/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$GH_STUB_LOG"
+if [ "$1" = release ] && [ "${GH_STUB_EXISTING:-}" = true ]; then exit 1; fi
 case "$2" in
+    repos/*/releases/tags/v0.9.2) echo false ;;
+    repos/tapstate/tapstate-web/commits/refs%2Ftags%2Fv0.9.2) echo "${GH_STUB_WEB_TAG_SHA:-$PINNED_WEB_SHA}" ;;
+    repos/tapstate/tapstate-skills/commits/refs%2Ftags%2Fv0.9.2) echo "$PINNED_SKILLS_SHA" ;;
     repos/tapstate/tapstate-web/git/ref/heads/ws/release-0.9.2) echo "$PINNED_WEB_SHA" ;;
     repos/tapstate/tapstate-skills/git/ref/heads/ws/release-0.9.2) echo "$PINNED_SKILLS_SHA" ;;
 esac
@@ -211,6 +215,12 @@ excludes "maintenance pins do not ask for default branches" ".default_branch" "$
 PATH="$stub:$PATH" bash "$script" release 0.9.2 --list "$paired" --notes-url https://example.invalid/notes >/dev/null
 contains "Web old release preserves Latest" "--target $PINNED_WEB_SHA --title v0.9.2 --latest=false" "$(cat "$GH_STUB_LOG")"
 contains "Skills old release preserves Latest" "--target $PINNED_SKILLS_SHA --title v0.9.2 --latest=false" "$(cat "$GH_STUB_LOG")"
+out="$(GH_STUB_EXISTING=true PATH="$stub:$PATH" bash "$script" release 0.9.2 --list "$paired" --notes-url https://example.invalid/notes)"
+contains "a retry accepts the published tag for the same SHA" "tapstate/tapstate-web  v0.9.2 was already released at the selected SHA" "$out"
+refuses "a retry refuses an existing release with a different SHA" \
+    env GH_STUB_EXISTING=true GH_STUB_WEB_TAG_SHA="$PINNED_SKILLS_SHA" PATH="$stub:$PATH" \
+    bash "$script" release 0.9.2 --list "$paired" --notes-url https://example.invalid/notes
+
 
 : > "$GH_STUB_LOG"
 PINNED_SKILLS_SHA='' PATH="$stub:$PATH" bash "$script" unbranch 0.9.2 --list "$paired" --owned >/dev/null
