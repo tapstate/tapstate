@@ -1,5 +1,6 @@
 package io.tapstate.control.core;
 
+import io.tapstate.control.core.HistoryCursorCodec.RawCounterStart;
 import io.tapstate.control.core.PipelineMetricsHistory.CdcDelivery;
 import io.tapstate.control.core.PipelineMetricsHistory.Gap;
 import io.tapstate.control.core.PipelineMetricsHistory.GapReason;
@@ -37,7 +38,11 @@ public final class HistoryAggregator {
 
     /** One completed point and the stateless position from which a later page recomputes. */
     public record Emitted(Point point, int segment, StartReason startReason, Key resumeAfter,
-            Instant resumeAt) {
+            Instant resumeAt, RawCounterStart counterStart) {
+        public Emitted(Point point, int segment, StartReason startReason, Key resumeAfter, Instant resumeAt) {
+            this(point, segment, startReason, resumeAfter, resumeAt, null);
+        }
+
         public Emitted {
             Objects.requireNonNull(point, "point");
             Objects.requireNonNull(startReason, "startReason");
@@ -71,6 +76,7 @@ public final class HistoryAggregator {
     private final List<EmittedGap> gaps = new ArrayList<>();
 
     private Entry previous;
+    private RawCounterStart previousCounterStart;
     private boolean skipFirstCdc;
     private Bucket active;
     private int segment;
@@ -103,16 +109,20 @@ public final class HistoryAggregator {
 
     /** Supplies the predecessor without outputting it. */
     public void begin(Entry predecessor) {
-        begin(predecessor, false, null);
+        begin(predecessor, false, null, null);
     }
 
-    void begin(Entry predecessor, boolean skipFirstCdc, Supplier<Instant> earlierStart) {
+    void begin(Entry predecessor, boolean skipFirstCdc, RawCounterStart cursorStart, Supplier<Instant> earlierStart) {
         if (previous != null) {
             throw new IllegalStateException("a history aggregation predecessor is supplied once");
         }
         previous = predecessor;
         this.skipFirstCdc = skipFirstCdc;
         counterBoundary.begin(predecessor, earlierStart);
+        if (cursorStart != null) {
+            counterBoundary.resume(cursorStart);
+        }
+        previousCounterStart = counterBoundary.cursorStart();
     }
 
     /** Adds one in-window sample. Calls may span any number of store pages. */
@@ -128,6 +138,7 @@ public final class HistoryAggregator {
             processPair(previous, current, true);
         }
         previous = current;
+        previousCounterStart = counterBoundary.cursorStart();
         skipFirstCdc = false;
     }
 
@@ -242,14 +253,14 @@ public final class HistoryAggregator {
             this.earlierStart = earlierStart;
         }
 
-        void resume(HistoryCursorCodec.RawCounterStart context) {
+        void resume(RawCounterStart context) {
             lastKnownStart = context.value();
             earlierStart = null;
         }
 
-        HistoryCursorCodec.RawCounterStart rawCursorStart() {
+        RawCounterStart cursorStart() {
             // A legacy cursor can still have a pending lookback until a known start or boundary arrives.
-            return earlierStart == null ? new HistoryCursorCodec.RawCounterStart(lastKnownStart) : null;
+            return earlierStart == null ? new RawCounterStart(lastKnownStart) : null;
         }
 
         StartReason advance(RateSample left, RateSample right) {
@@ -461,7 +472,9 @@ public final class HistoryAggregator {
             return;
         }
         if (emitted.size() < outputCeiling) {
-            emitted.add(new Emitted(active.point(), active.segment, active.reason, resumeAfter, resumeAt));
+            // The right-hand sample may have changed the counter start, but the cursor will replay it.
+            emitted.add(new Emitted(active.point(), active.segment, active.reason, resumeAfter, resumeAt,
+                    previousCounterStart));
         }
         active = null;
     }

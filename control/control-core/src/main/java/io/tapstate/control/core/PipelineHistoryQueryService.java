@@ -147,7 +147,7 @@ public final class PipelineHistoryQueryService {
         if (page.hasMore() && !page.entries().isEmpty()) {
             Entry last = page.entries().getLast();
             next = cursors.issue(binding, frozen.from(), frozen.to(), frozen.cutoff(),
-                    last.key(), last.sample().observedAt(), counterBoundary.rawCursorStart());
+                    last.key(), last.sample().observedAt(), counterBoundary.cursorStart());
         }
         List<Segment> segments = segments(projection.points());
         List<Gap> gaps = relatedGaps(projection.points(), projection.gaps());
@@ -164,8 +164,10 @@ public final class PipelineHistoryQueryService {
                 effective.duration(), sampleInterval, normalized.tables(),
                 frozen.afterKey() == null ? StartReason.WINDOW_START : StartReason.CONTINUATION,
                 binding.limit() + 1);
-        aggregator.begin(predecessor, missingCdcBaseline(frozen, predecessor),
-                earlierCounterStart(frozen, binding.pipelineId(), predecessor, cost));
+        boolean missingBaseline = missingCdcBaseline(frozen, predecessor);
+        RawCounterStart cursorStart = missingBaseline ? null : frozen.rawCounterStart();
+        aggregator.begin(predecessor, missingBaseline, cursorStart,
+                cursorStart == null ? earlierCounterStart(frozen, binding.pipelineId(), predecessor, cost) : null);
 
         Key after = frozen.afterKey();
         boolean storeHasMore = true;
@@ -214,7 +216,7 @@ public final class PipelineHistoryQueryService {
         if (hasMore && !emitted.isEmpty()) {
             Emitted last = emitted.getLast();
             next = cursors.issue(binding, frozen.from(), frozen.to(), frozen.cutoff(),
-                    last.resumeAfter(), last.resumeAt());
+                    last.resumeAfter(), last.resumeAt(), last.counterStart());
         }
         List<Segment> segments = segments(emitted);
         List<Gap> gaps = relatedGaps(emitted, all.gaps());

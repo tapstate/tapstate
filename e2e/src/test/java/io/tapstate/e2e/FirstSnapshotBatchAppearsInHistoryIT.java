@@ -186,6 +186,7 @@ class FirstSnapshotBatchAppearsInHistoryIT {
             var pagedPoints = new ArrayList<Map<?, ?>>();
             var pageReasons = new ArrayList<Object>();
             String aggregateCursor = null;
+            String cursorBeforeReset = null;
             for (int page = 0; page < expectedPoints.size(); page++) {
                 var response = get(client, server.baseUrl(), control.credential(), aggregatePath + "&limit=1"
                         + (aggregateCursor == null ? "" : "&cursor=" + aggregateCursor));
@@ -193,6 +194,7 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                 ((List<?>) response.get("segments")).forEach(segment ->
                         pageReasons.add(((Map<?, ?>) segment).get("startReason")));
                 aggregateCursor = (String) response.get("nextCursor");
+                if (page == 1) cursorBeforeReset = aggregateCursor;
             }
             assertThat(aggregateCursor).isNull();
             assertThat(pagedPoints).containsExactlyElementsOf(expectedPoints);
@@ -208,6 +210,14 @@ class FirstSnapshotBatchAppearsInHistoryIT {
             var continued = get(client, server.baseUrl(), control.credential(), rawPath + "&cursor=" + cursor);
             assertThat(((List<?>) continued.get("segments")).stream().map(Map.class::cast)
                     .map(segment -> segment.get("startReason")))
+                    .containsExactly("COUNTER_RESET");
+            assertThat(cursorBeforeReset).isNotBlank();
+            var aggregateContinued = get(client, server.baseUrl(), control.credential(), aggregatePath
+                    + "&limit=1&cursor=" + cursorBeforeReset);
+            assertThat(points(aggregateContinued)).isEqualTo(List.of(expectedPoints.get(2)));
+            assertThat(((List<?>) aggregateContinued.get("segments")).stream().map(Map.class::cast)
+                    .map(segment -> segment.get("startReason")))
+                    .as("aggregate segment after the earlier known sample has aged out")
                     .containsExactly("COUNTER_RESET");
 
             Instant unmeasuredAt = replayBucket.minusSeconds(600);

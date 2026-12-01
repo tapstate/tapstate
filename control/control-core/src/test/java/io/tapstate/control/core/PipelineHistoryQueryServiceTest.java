@@ -240,6 +240,43 @@ class PipelineHistoryQueryServiceTest {
     }
 
     @Test
+    void aggregatePagesCarryTheCounterStartAcrossMoreUnavailableSamplesThanTheScanBudget() {
+        RecordingHistory history = new RecordingHistory();
+        Instant first = NOW.minus(Duration.ofHours(3));
+        Instant resumed = first.plus(Duration.ofMinutes(121));
+        history.add(new RateSample("orders", first,
+                Map.of("records.out", 100L, "bytes.out", 1_000L), Map.of(), COUNTING_SINCE));
+        for (int minute = 1; minute <= 120; minute++) {
+            history.add(new RateSample("orders", first.plus(Duration.ofMinutes(minute)),
+                    Map.of("recordCount", 0L), Map.of(), null));
+        }
+        history.add(new RateSample("orders", resumed,
+                Map.of("records.out", 10L, "bytes.out", 100L), Map.of(), resumed));
+        Instant to = resumed.plusSeconds(1);
+        var unpaged = service(history, 7, 1000).query(new PipelineHistoryQuery("orders", first, to,
+                HistoryResolution.PT5M, 100, List.of(), null));
+        var service = service(history, 7, 100);
+
+        List<PipelineMetricsHistory.Point> paged = new ArrayList<>();
+        List<PipelineMetricsHistory.StartReason> reasons = new ArrayList<>();
+        String cursor = null;
+        for (int page = 0; page < points(unpaged).size(); page++) {
+            var run = service.execute(new PipelineHistoryQuery("orders", first, to, HistoryResolution.PT5M,
+                    1, List.of(), cursor));
+            assertThat(run.cost().storeReads()).isLessThanOrEqualTo(4);
+            paged.addAll(points(run.history()));
+            run.history().segments().forEach(segment -> reasons.add(segment.startReason()));
+            cursor = run.history().nextCursor();
+            if (cursor == null) break;
+        }
+        assertThat(cursor).isNull();
+        assertThat(paged).containsExactlyElementsOf(points(unpaged));
+        assertThat(reasons).filteredOn(reason -> reason != PipelineMetricsHistory.StartReason.CONTINUATION)
+                .containsExactly(PipelineMetricsHistory.StartReason.WINDOW_START,
+                        PipelineMetricsHistory.StartReason.COUNTER_RESET);
+    }
+
+    @Test
     void aRawCursorIssuedWithoutCounterContextCanStillRecoverTheStart() {
         RecordingHistory history = new RecordingHistory();
         Instant first = Instant.parse("2026-09-21T10:00:00Z");

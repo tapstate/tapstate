@@ -60,7 +60,7 @@ public final class HistoryCursorCodec {
         }
     }
 
-    /** A null value means the RAW walk has no surviving counter start at this key. */
+    /** A null value means the history walk has no surviving counter start at this key. */
     public record RawCounterStart(Instant value) { }
 
     /** Frozen bounds and the exact key/boundary at which projection resumes. */
