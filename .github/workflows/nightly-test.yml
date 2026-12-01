@@ -2,7 +2,9 @@ name: Nightly Test
 run-name: >-
   ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
       && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release'
-      && format('Full Nightly Test @ {0}', inputs.source-sha || github.sha) || 'Nightly Test' }}
+      && (inputs.maintenance-tag
+        && format('Full Nightly Test @ {0} / {1} / {2}', inputs.source-sha, inputs.maintenance-web-sha, inputs.maintenance-version)
+        || format('Full Nightly Test @ {0}', inputs.source-sha || github.sha)) || 'Nightly Test' }}
 
 on:
   schedule:
@@ -11,7 +13,19 @@ on:
   workflow_dispatch:
     inputs:
       source-sha:
-        description: Run the full suite against this exact default-branch commit
+        description: Exact source commit for the full suite
+        type: string
+        default: ''
+      maintenance-tag:
+        description: Published base tag for the maintenance candidate
+        type: string
+        default: ''
+      maintenance-web-sha:
+        description: Web commit pinned for that candidate
+        type: string
+        default: ''
+      maintenance-version:
+        description: Patch version pinned for that candidate
         type: string
         default: ''
       reactor-only:
@@ -34,6 +48,9 @@ permissions:
 jobs:
   source:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
     outputs:
       sha: ${{ steps.pin.outputs.sha }}
     steps:
@@ -46,10 +63,24 @@ jobs:
         id: pin
         env:
           PINNED_SHA: ${{ inputs.source-sha }}
+          MAINTENANCE_TAG: ${{ inputs.maintenance-tag }}
+          WEB_SHA: ${{ inputs.maintenance-web-sha }}
+          VERSION: ${{ inputs.maintenance-version }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SATELLITE_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
           FULL_MODE: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release' }}
         run: |
           set -euo pipefail
-          if [[ -n "$PINNED_SHA" ]]; then
+          if [[ -n "$MAINTENANCE_TAG" ]]; then
+            if [[ "$FULL_MODE" != true || ! "$PINNED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::A maintenance release needs the full suite on the default branch and a pinned source SHA."
+              exit 1
+            fi
+            python3 .github/scripts/release-maintenance.py "$MAINTENANCE_TAG" "$PINNED_SHA" "$WEB_SHA" "$VERSION"
+          elif [[ -n "$WEB_SHA" || -n "$VERSION" ]]; then
+            echo "::error::Maintenance build inputs require a maintenance tag."
+            exit 1
+          elif [[ -n "$PINNED_SHA" ]]; then
             if [[ "$FULL_MODE" != true || ! "$PINNED_SHA" =~ ^[0-9a-f]{40}$ ]] ||
                ! git merge-base --is-ancestor "$PINNED_SHA" "$GITHUB_SHA"; then
               echo "::error::source-sha requires the full upstream suite on the default branch and an exact commit on its history."
@@ -88,15 +119,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
           CANDIDATE_OP_WEB_SHA: ${{ inputs.candidate-op-web-sha }}
+          MAINTENANCE_WEB_SHA: ${{ inputs.maintenance-web-sha }}
+          MAINTENANCE_VERSION: ${{ inputs.maintenance-version }}
         run: |
           set -euo pipefail
-          web_sha="$CANDIDATE_OP_WEB_SHA"
+          web_sha="${MAINTENANCE_WEB_SHA:-$CANDIDATE_OP_WEB_SHA}"
           if [[ -z "$web_sha" ]]; then
             web_branch="$(gh api repos/tapstate/tapstate-web --jq .default_branch)"
             web_sha="$(gh api "repos/tapstate/tapstate-web/git/ref/heads/$web_branch" --jq .object.sha)"
           fi
           [[ "$web_sha" =~ ^[0-9a-f]{40}$ ]]
-          version="$(python3 -c 'import xml.etree.ElementTree as e; print(e.parse("pom.xml").findtext("./{*}properties/{*}revision"))')"
+          version="$MAINTENANCE_VERSION"
+          if [ -z "$version" ]; then
+            version="$(python3 -c 'import xml.etree.ElementTree as e; print(e.parse("pom.xml").findtext("./{*}properties/{*}revision"))')"
+          fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           {
             echo "web-sha=$web_sha"
@@ -176,6 +212,13 @@ jobs:
           pattern: cli-minimum-*
           path: minimums
           merge-multiple: true
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tooling
+          sparse-checkout: .github/scripts/prepare-release-distribution.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Verify the same distribution that release assembles
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -184,7 +227,7 @@ jobs:
           BOOT_SHA256: ${{ needs.release-images.outputs.server_boot_jar_sha256 }}
         run: |
           sort minimums/*.minimum > platform-minimums.txt
-          bash .github/scripts/prepare-release-distribution.sh "$VERSION" "$SOURCE_SHA" "$WEB_SHA" "$BOOT_SHA256"
+          bash release-tooling/.github/scripts/prepare-release-distribution.sh "$VERSION" "$SOURCE_SHA" "$WEB_SHA" "$BOOT_SHA256"
 
   verify-full-nightly:
     if: >-
@@ -198,10 +241,13 @@ jobs:
         env:
           JOBS: ${{ toJSON(needs) }}
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
+          WEB_SHA: ${{ needs.prepare.outputs.web-sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           jq -e 'all(.[]; .result == "success")' <<< "$JOBS" ||
             { echo "::error::The full Nightly suite did not pass."; exit 1; }
-          printf 'Full Nightly Test passed for `%s`.\n' "$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Full Nightly Test passed for `%s` with Web `%s` and version `%s`.\n' \
+            "$SOURCE_SHA" "$WEB_SHA" "$VERSION" >> "$GITHUB_STEP_SUMMARY"
 
   notify-feishu:
     if: ${{ !cancelled() && github.event_name == 'schedule' && contains(needs.*.result, 'failure') }}

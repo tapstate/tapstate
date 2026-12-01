@@ -1,8 +1,8 @@
 # Making a release from a pinned commit with optional pre-publication checks.
 #
-# The person says how big the change is (`bump`) and, if it is not the tip of the default branch,
-# which commit ships (`commit`). Everything else is worked out: the version number, every file that
-# pins it, the assets, the checksums, the platform minimums, whether this release is the newest line.
+# For the latest line, the dispatch supplies the bump and the main commit. For an older patch, a
+# published tag selects the corresponding maintenance branch and the patch bump. The workflow
+# derives the version and freezes every source before building.
 #
 # One dispatch, two halves, with a person in the middle:
 #
@@ -38,12 +38,12 @@ on:
   workflow_dispatch:
     inputs:
       bump:
-        description: "How big is this release? The version number follows from this and the commit's history."
+        description: "Version bump on the latest line. A maintenance tag always selects a patch."
         type: choice
         options: [minor, patch, major]
-        required: true
-      commit:
-        description: "Which commit ships. Leave empty for the tip of the default branch."
+        required: false
+      maintenance-tag:
+        description: "Published base tag for an older patch (for example v0.9.1). Leave blank for the latest line."
         type: string
         required: false
       check-main-ci:
@@ -61,6 +61,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: versioned-release
+  queue: max
 
 jobs:
   version:
@@ -81,6 +85,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write   # this repository's own release branch
+      checks: read
     outputs:
       version: ${{ steps.next.outputs.version }}
       tag: ${{ steps.next.outputs.tag }}
@@ -88,38 +93,85 @@ jobs:
       release_sonar: ${{ steps.sonar-profile.outputs.enabled }}
       sha: ${{ steps.sha.outputs.sha }}
       web_sha: ${{ steps.web-pin.outputs.sha }}
+      skills_sha: ${{ steps.satellite-pins.outputs.skills_sha }}
+      own_pin: ${{ steps.own-pin.outputs.created }}
+      web_pin: ${{ steps.satellite-pins.outputs.web_sha }}
+      docs_requested: ${{ steps.docs-open.outcome == 'success' }}
+      bump: ${{ steps.sha.outputs.bump }}
       # The tag the version was counted up from. Two jobs downstream need the same range -- the
       # documentation gate and the notes -- and working it out a second time is a second chance to
       # take the newest tag in the repository rather than the newest one on this commit's ancestry.
       base: ${{ steps.next.outputs.base }}
     steps:
-      # Full history and every tag: the version is counted up from the newest version tag on this
-      # commit's own ancestry, and a shallow checkout can see neither the ancestry nor the tags.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.commit || github.ref }}
-          fetch-depth: 0
+          ref: ${{ github.workflow_sha }}
+          path: release-tooling
+          persist-credentials: false
       - id: sha
+        name: Resolve the release source from the dispatch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MAINTENANCE_TAG: ${{ inputs.maintenance-tag }}
+          BUMP: ${{ inputs.bump }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SATELLITE_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
         run: |
           set -euo pipefail
-          default='${{ github.event.repository.default_branch }}'
-          # Asked for by name rather than assumed to be present: checking out an explicit commit does
-          # not guarantee a remote-tracking ref for the default branch, and the ancestry test below
-          # would then fail for the wrong reason.
-          git fetch --no-tags origin "+refs/heads/$default:refs/remotes/origin/$default"
-          sha="$(git rev-parse HEAD)"
-          # Release sources must belong to the default branch's history.
-          if ! git merge-base --is-ancestor "$sha" "origin/$default"; then
-            echo "$sha is not on the default branch's history." >&2
+          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Run Release from $DEFAULT_BRANCH."
             exit 1
           fi
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-
+          if [ -n "$MAINTENANCE_TAG" ]; then
+            python3 release-tooling/.github/scripts/release-maintenance.py "$MAINTENANCE_TAG" \
+              >> "$GITHUB_OUTPUT" 2> >(tee -a "$GITHUB_STEP_SUMMARY" >&2)
+            echo "bump=patch" >> "$GITHUB_OUTPUT"
+          else
+            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "bump=$BUMP" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.sha.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: release-source
       - id: next
-        run: .github/scripts/next-version.sh "${{ inputs.bump }}" HEAD >> "$GITHUB_OUTPUT"
+        working-directory: release-source
+        env:
+          BUMP: ${{ steps.sha.outputs.bump }}
+          MAINTENANCE_TAG: ${{ inputs.maintenance-tag }}
+          EXPECTED_VERSION: ${{ steps.sha.outputs.version }}
+        run: |
+          set -euo pipefail
+          result="$(../release-tooling/.github/scripts/next-version.sh "$BUMP" HEAD)"
+          if [ -n "$MAINTENANCE_TAG" ] && {
+            ! grep -Fxq "base=$MAINTENANCE_TAG" <<< "$result" ||
+            ! grep -Fxq "version=$EXPECTED_VERSION" <<< "$result" ||
+            ! grep -Fxq "is_latest=false" <<< "$result"
+          }; then
+            echo "::error::The maintained candidate does not resolve to the requested patch and base."
+            exit 1
+          fi
+          printf '%s\n' "$result" >> "$GITHUB_OUTPUT"
+
+      - name: Check the maintenance tag workflows before publication
+        if: inputs.maintenance-tag != ''
+        working-directory: release-source
+        run: |
+          set -euo pipefail
+          if grep -q '^    tags:' .github/workflows/ci.yml; then
+            echo "::error::Backport the CI workflow change that removes tag-triggered SonarQube analysis."
+            exit 1
+          fi
+          if ! grep -Fq 'tag="${INPUT_TAG:-}"' .github/workflows/publish-install-site.yml; then
+            echo "::error::Backport the install-site workflow change that resolves the highest published version."
+            exit 1
+          fi
 
       - name: Check whether the pinned CI supports release SonarQube
         id: sonar-profile
+        working-directory: release-source
         run: |
           # A release may select a commit with the old tag-triggered CI.
           if grep -q '^      release-sonar:' .github/workflows/ci.yml; then
@@ -127,7 +179,8 @@ jobs:
           fi
 
       - name: Check required main CI on the pinned commit
-        if: inputs.check-main-ci
+        if: inputs.check-main-ci && inputs.maintenance-tag == ''
+        working-directory: release-tooling
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -144,8 +197,9 @@ jobs:
       # in any tree yet. It is here now because the path that would carry one onto an old line is
       # being built now, and a check added after the first patch release was not there for it.
       - name: a patch ships the same changesets as the release it patches
-        if: inputs.bump == 'patch'
-        run: .github/scripts/changeset-parity.sh "${{ steps.next.outputs.base }}" HEAD
+        if: steps.sha.outputs.bump == 'patch'
+        working-directory: release-source
+        run: ../release-tooling/.github/scripts/changeset-parity.sh "${{ steps.next.outputs.base }}" HEAD
 
       # Asked here because here it is cheap to act on: nothing has been created yet, so answering it
       # and dispatching again costs nothing, where the same refusal later is a release sitting at its
@@ -163,16 +217,18 @@ jobs:
       # This is about the pages for what is shipping. Publishing the site is a separate thing, asked
       # for below in an issue, and it deliberately does not gate anything.
       - name: the documentation for this range has landed
+        working-directory: release-source
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          .github/scripts/docs-gate.sh \
+          ../release-tooling/.github/scripts/docs-gate.sh \
             --base "${{ steps.next.outputs.base }}" \
             --sha "${{ steps.sha.outputs.sha }}" \
-            --bump "${{ inputs.bump }}" \
+            --bump "${{ steps.sha.outputs.bump }}" \
             --list-open "$RUNNER_TEMP/docs-open.tsv"
 
       - name: the satellite token reaches every satellite
+        working-directory: release-tooling
         env:
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
         run: |
@@ -182,6 +238,7 @@ jobs:
           bash .github/scripts/satellites.sh reach | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: pin this repository
+        id: own-pin
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -198,11 +255,17 @@ jobs:
           fi
           gh api "repos/${{ github.repository }}/git/refs" \
             -f "ref=refs/heads/$branch" -f "sha=${{ steps.sha.outputs.sha }}" >/dev/null
+          echo "created=true" >> "$GITHUB_OUTPUT"
           echo "${{ github.repository }}  $branch created at ${{ steps.sha.outputs.sha }}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: pin every satellite
+        id: satellite-pins
+        working-directory: release-tooling
         env:
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
+          PINNED_WEB_SHA: ${{ steps.sha.outputs.web_sha }}
+          PINNED_SKILLS_SHA: ${{ steps.sha.outputs.skills_sha }}
+          OLDER_RELEASE: ${{ inputs.maintenance-tag != '' }}
         run: |
           set -euo pipefail
           bash .github/scripts/satellites.sh branch "${{ steps.next.outputs.version }}" \
@@ -211,11 +274,13 @@ jobs:
       - name: record the frozen Web commit shared by both image profiles
         id: web-pin
         env:
+          WEB_PIN: ${{ steps.satellite-pins.outputs.web_sha }}
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
         run: |
           set -euo pipefail
           sha="$(gh api 'repos/tapstate/tapstate-web/git/ref/heads/ws/release-${{ steps.next.outputs.version }}' --jq .object.sha)"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          test "$sha" = "$WEB_PIN"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       # The documentation site is not pinned and gets no branch: Netlify builds it from `next` as the
@@ -228,6 +293,8 @@ jobs:
       # It also carries what the gate above let past: the page follow-ups this release is not waiting
       # for are listed in this issue, which is the one already in front of the person who owes them.
       - name: ask for the documentation site to be published
+        id: docs-open
+        working-directory: release-tooling
         env:
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
         run: |
@@ -252,7 +319,7 @@ jobs:
 
   nightly:
     needs: version
-    if: inputs.check-nightly
+    if: inputs.check-nightly || inputs.maintenance-tag != ''
     name: Require full Nightly Test for the pinned commit
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -274,6 +341,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.version.outputs.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MAINTENANCE_TAG: ${{ inputs.maintenance-tag }}
+          WEB_SHA: ${{ needs.version.outputs.web_sha }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
         run: python3 .github/scripts/release-nightly.py "$SOURCE_SHA" "$DEFAULT_BRANCH"
 
   cli-native:
@@ -281,7 +351,7 @@ jobs:
     if: >-
       !cancelled()
       && needs.version.result == 'success'
-      && (needs.nightly.result == 'success' || (!inputs.check-nightly && needs.nightly.result == 'skipped'))
+      && (needs.nightly.result == 'success' || (!inputs.check-nightly && inputs.maintenance-tag == '' && needs.nightly.result == 'skipped'))
     uses: ./.github/workflows/cli-native.yml
     with:
       source-sha: ${{ needs.version.outputs.sha }}
@@ -293,7 +363,7 @@ jobs:
     if: >-
       !cancelled()
       && needs.version.result == 'success'
-      && (needs.nightly.result == 'success' || (!inputs.check-nightly && needs.nightly.result == 'skipped'))
+      && (needs.nightly.result == 'success' || (!inputs.check-nightly && inputs.maintenance-tag == '' && needs.nightly.result == 'skipped'))
     uses: ./.github/workflows/release-images.yml
     with:
       source-sha: ${{ needs.version.outputs.sha }}
@@ -309,7 +379,7 @@ jobs:
     if: >-
       !cancelled()
       && needs.version.result == 'success'
-      && (needs.nightly.result == 'success' || (!inputs.check-nightly && needs.nightly.result == 'skipped'))
+      && (needs.nightly.result == 'success' || (!inputs.check-nightly && inputs.maintenance-tag == '' && needs.nightly.result == 'skipped'))
       && needs.cli-native.result == 'success'
       && needs.release-images.result == 'success'
     runs-on: ubuntu-latest
@@ -331,7 +401,7 @@ jobs:
           .github/scripts/docs-gate.sh \
             --base "${{ needs.version.outputs.base }}" \
             --sha "${{ needs.version.outputs.sha }}" \
-            --bump "${{ inputs.bump }}"
+            --bump "${{ needs.version.outputs.bump }}"
 
       # Before the tag exists, deliberately. Publishing is irreversible, and a token that turns out not
       # to reach one of the satellites afterwards leaves a released tapstate whose documentation
@@ -350,12 +420,12 @@ jobs:
             echo
             echo "| | gate | where it was decided |"
             echo "|---|---|---|"
-            if [ "${{ inputs.check-main-ci }}" = true ]; then
+            if [ "${{ inputs.check-main-ci }}" = true ] || [ "${{ inputs.maintenance-tag != '' }}" = true ]; then
               echo "| 1 | required main CI green on the pinned source | \`version\` |"
             else
               echo "| 1 | required main CI | skipped by dispatch input |"
             fi
-            if [ "${{ inputs.check-nightly }}" = true ]; then
+            if [ "${{ inputs.check-nightly }}" = true ] || [ "${{ inputs.maintenance-tag != '' }}" = true ]; then
               echo "| 2 | full Nightly Test green on the pinned source | \`nightly\` |"
             else
               echo "| 2 | full Nightly Test | skipped by dispatch input |"
@@ -686,9 +756,18 @@ jobs:
           ref: ${{ needs.version.outputs.sha }}
           # The post-publication docs scan reads the frozen base..sha range.
           fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tooling
+          persist-credentials: false
       - name: tag and release every satellite
+        working-directory: release-tooling
         env:
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
+          PINNED_WEB_SHA: ${{ needs.version.outputs.web_sha }}
+          PINNED_SKILLS_SHA: ${{ needs.version.outputs.skills_sha }}
+          OLDER_RELEASE: ${{ inputs.maintenance-tag != '' }}
         run: |
           .github/scripts/satellites.sh release "${{ needs.version.outputs.version }}" \
             --notes-url "${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.version.outputs.tag }}" \
@@ -1084,7 +1163,7 @@ jobs:
       # issues asking for it, side by side, and the person they are assigned to had no way to tell
       # either of them from a real one.
       - name: tell the documentation site this version is not coming
-        if: needs.publish.result != 'success'
+        if: needs.publish.result != 'success' && needs.version.outputs.docs_requested == 'true'
         env:
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
         run: |
@@ -1094,14 +1173,16 @@ jobs:
       # Unconditional within this job, which is what the `if` above is for. Both of these are
       # idempotent: a branch that is already gone is reported and passes.
       - name: retire the satellite release branches
-        if: always()
+        if: always() && (needs.version.outputs.web_pin != '' || needs.version.outputs.skills_sha != '')
         env:
           GH_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
+          PINNED_WEB_SHA: ${{ needs.version.outputs.web_pin }}
+          PINNED_SKILLS_SHA: ${{ needs.version.outputs.skills_sha }}
         run: |
-          .github/scripts/satellites.sh unbranch "${{ needs.version.outputs.version }}" \
+          .github/scripts/satellites.sh unbranch "${{ needs.version.outputs.version }}" --owned \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: retire this repository's own release branch
-        if: always()
+        if: always() && needs.version.outputs.own_pin == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

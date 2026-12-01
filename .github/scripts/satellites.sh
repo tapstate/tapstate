@@ -42,6 +42,7 @@ version=""
 list=".github/release-satellites.txt"
 plan=0
 notes_url=""
+owned=0
 
 case "$verb" in
     branch|release|unbranch)
@@ -56,6 +57,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --list) list="${2:-}"; shift 2 ;;
         --plan) plan=1; shift ;;
+        --owned) owned=1; shift ;;
         --notes-url) notes_url="${2:-}"; shift 2 ;;
         *) echo "satellites.sh: unknown argument '$1'" >&2; exit 2 ;;
     esac
@@ -108,6 +110,20 @@ for repo in $repos; do
         *) die "'$repo' in $list is not owner/repo" ;;
     esac
 
+    pinned=""
+    key=""
+    case "$repo" in
+        tapstate/tapstate-web) pinned="${PINNED_WEB_SHA:-}"; key=web_sha ;;
+        tapstate/tapstate-skills) pinned="${PINNED_SKILLS_SHA:-}"; key=skills_sha ;;
+    esac
+    if [ -n "$pinned" ] && ! [[ "$pinned" =~ ^[0-9a-f]{40}$ ]]; then
+        die "$repo has an invalid pinned SHA"
+    fi
+    if [ "$plan" = 0 ] && [ "${OLDER_RELEASE:-false}" = true ] && [ -z "$pinned" ] &&
+        { [ "$verb" = branch ] || [ "$verb" = release ]; }; then
+        die "$repo is missing a selected maintenance SHA"
+    fi
+
     case "$verb" in
         reach)
             if [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
@@ -126,11 +142,18 @@ for repo in $repos; do
                 echo "$repo  create refs/heads/$branch at its default branch tip"
                 continue
             fi
-            head="$(api "repos/$repo" --jq '.default_branch')"
-            [ -n "$head" ] || { echo "$repo  cannot read the default branch" >&2; rc=1; continue; }
-            sha="$(api "repos/$repo/git/ref/heads/$head" --jq '.object.sha')"
-            [ -n "$sha" ] || { echo "$repo  cannot read $head" >&2; rc=1; continue; }
+            sha="$pinned"
+            if [ -z "$sha" ]; then
+                head="$(api "repos/$repo" --jq '.default_branch')"
+                [ -n "$head" ] || { echo "$repo  cannot read the default branch" >&2; rc=1; continue; }
+                sha="$(api "repos/$repo/git/ref/heads/$head" --jq '.object.sha')"
+                [ -n "$sha" ] || { echo "$repo  cannot read $head" >&2; rc=1; continue; }
+            fi
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "$repo  cannot read a valid source SHA" >&2; rc=1; continue; }
             if gh api "repos/$repo/git/refs" -f "ref=refs/heads/$branch" -f "sha=$sha" >/dev/null 2>&1; then
+                if [ -n "$key" ] && [ -n "${GITHUB_OUTPUT:-}" ]; then
+                    printf '%s=%s\n' "$key" "$sha" >> "$GITHUB_OUTPUT"
+                fi
                 echo "$repo  $branch created at ${sha%"${sha#???????}"}"
             else
                 echo "$repo  could not create $branch" >&2
@@ -144,7 +167,16 @@ for repo in $repos; do
             fi
             sha="$(api "repos/$repo/git/ref/heads/$branch" --jq '.object.sha')"
             [ -n "$sha" ] || { echo "$repo  has no $branch to tag" >&2; rc=1; continue; }
-            if gh release create "$tag" --repo "$repo" --target "$sha" --title "$tag" \
+            if [ -n "$pinned" ] && [ "$sha" != "$pinned" ]; then
+                echo "$repo  $branch no longer points to the pinned SHA" >&2
+                rc=1
+                continue
+            fi
+            latest=()
+            if [ "${OLDER_RELEASE:-false}" = true ]; then
+                latest+=(--latest=false)
+            fi
+            if gh release create "$tag" --repo "$repo" --target "$sha" --title "$tag" "${latest[@]}" \
                  --notes "This repository is released alongside tapstate $tag. What changed, and everything else worth reading, is in the tapstate release: $notes_url" \
                  >/dev/null 2>&1; then
                 echo "$repo  released $tag"
@@ -157,6 +189,14 @@ for repo in $repos; do
             if [ "$plan" = 1 ]; then
                 echo "$repo  delete refs/heads/$branch"
                 continue
+            fi
+            if [ "$owned" = 1 ]; then
+                [ -n "$pinned" ] || continue
+                sha="$(api "repos/$repo/git/ref/heads/$branch" --jq '.object.sha')"
+                if [ "$sha" != "$pinned" ]; then
+                    echo "$repo  $branch no longer points to this attempt's SHA"
+                    continue
+                fi
             fi
             if gh api -X DELETE "repos/$repo/git/refs/heads/$branch" >/dev/null 2>&1; then
                 echo "$repo  $branch deleted"

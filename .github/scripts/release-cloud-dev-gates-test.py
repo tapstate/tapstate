@@ -60,7 +60,7 @@ def simulate_release(workflow, inputs, forced_results=None):
         expression = condition.replace("always()", "True").replace("cancelled()", str(cancelled))
         expression = re.sub(r"needs\.([\w-]+)\.result", lambda match: repr(results[match[1]]), expression)
         expression = re.sub(r"needs\.version\.outputs\.([\w-]+)", lambda match: repr(outputs[match[1]]), expression)
-        expression = re.sub(r"inputs\.([\w-]+)", lambda match: str(inputs[match[1]]), expression)
+        expression = re.sub(r"inputs\.([\w-]+)", lambda match: repr(inputs.get(match[1], "")), expression)
         expression = re.sub(r"!(?!=)", " not ", expression.replace("&&", " and ").replace("||", " or "))
         parsed = ast.parse(expression.strip() or "True", mode="eval")
         allowed = (ast.Expression, ast.BoolOp, ast.UnaryOp, ast.Compare, ast.Eq, ast.NotEq,
@@ -93,11 +93,11 @@ def require_completeness_before_dev(workflow, distribution):
     assert holder in ancestors(jobs, "cloud-dev"), (
         f"distribution-completeness gate ({holder}) must succeed before Cloud dev publication"
     )
-    night = "needs.nightly.result == 'success' || (!inputs.check-nightly && needs.nightly.result == 'skipped')"
+    night = "needs.nightly.result == 'success' || (!inputs.check-nightly && inputs.maintenance-tag == '' && needs.nightly.result == 'skipped')"
     pinned = "!cancelled() && needs.version.result == 'success'"
     published = f"{pinned} && needs.publish.result == 'success'"
     allowed = {
-        "nightly": "inputs.check-nightly",
+        "nightly": "inputs.check-nightly || inputs.maintenance-tag != ''",
         "cloud-dev": "!cancelled() && inputs.build-cloud-dev && needs.version.result == 'success' && needs.draft.result == 'success'",
         "cli-native": f"{pinned} && ({night})",
         "release-images": f"{pinned} && ({night})",
@@ -146,6 +146,12 @@ class CloudDevReleaseGatesTest(unittest.TestCase):
                     for name in ("publish", "satellites", "cloud-ghcr", "roadmap", "write-back", "release-sonar"):
                         self.assertEqual("skipped", results[name], name)
                     self.assertEqual("success", results["cleanup"])
+
+    def test_maintenance_cannot_skip_full_nightly(self):
+        inputs = {"maintenance-tag": "v0.9.0", "check-nightly": False, "build-cloud-dev": False}
+        results = simulate_release(self.workflow, inputs, {"nightly": "failure"})
+        self.assertEqual("failure", results["nightly"])
+        self.assertEqual("skipped", results["publish"])
 
     def test_failed_required_jobs_block_approval(self):
         inputs = {"check-main-ci": True, "check-nightly": True, "build-cloud-dev": True}

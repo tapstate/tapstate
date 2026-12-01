@@ -36,6 +36,13 @@ name: Quickstart live
 
 on:
   workflow_dispatch:
+    inputs:
+      upgrade-from:
+        description: "Published starting tag for the upgrade (optional)."
+        type: string
+      upgrade-to:
+        description: "Published target tag for the upgrade (optional)."
+        type: string
   schedule:
     # Off the hour, and clear of the real-connector lane, so the two do not queue against each other.
     - cron: "40 20 * * *"
@@ -103,13 +110,12 @@ jobs:
         id: leg
         env:
           GH_TOKEN: ${{ github.token }}
-          LEG: ${{ matrix.server }}
-          REPO: ${{ github.repository }}
+          UPGRADE_FROM_TAG: ${{ inputs.upgrade-from }}
+          UPGRADE_TO_TAG: ${{ inputs.upgrade-to }}
         run: |
           set -eu
-          # Not in $RUNNER_TEMP itself, which is where the script is run from: a quickstart.sh sitting
-          # beside it means "a saved copy, work here", and the script would then never make the
-          # tapstate-demo directory this lane asserts it makes.
+          range="$(.github/scripts/latest-release-tag.sh --upgrade-range)"
+          read -r from to <<< "$range"
           mkdir -p "$RUNNER_TEMP/script"
           script="$RUNNER_TEMP/script/quickstart.sh"
           if [ "$LEG" = published ]; then
@@ -598,7 +604,8 @@ jobs:
           }
           mkdir -p "$RUNNER_TEMP/script"
           script="$RUNNER_TEMP/script/quickstart.sh"
-          curl -fsSL "https://raw.githubusercontent.com/$REPO/$from/deploy/quickstart/quickstart.sh" -o "$script"
+          git fetch --quiet origin "refs/tags/$from:refs/tags/$from"
+          .github/scripts/site-from-tag.sh "$from" "$RUNNER_TEMP/script"
           db="$(sed -n 's|.*mongodb://mongo:27017/\([A-Za-z0-9_]*\)?directConnection.*|\1|p' "$script" | head -1)"
           [ -n "$db" ] || { echo "no target database found in the $from quickstart" >&2; exit 1; }
           pipeline="$(sed -n 's|.*start \([A-Za-z0-9_]*\)\\nexit.*|\1|p' "$script" | head -1)"

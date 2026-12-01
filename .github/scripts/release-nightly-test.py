@@ -62,6 +62,23 @@ class NightlyGateTest(unittest.TestCase):
         self.gate.require()
         self.assertIn("Reused Nightly Test", self.summary.read_text())
 
+    def test_maintenance_requires_the_same_web_revision_and_version(self):
+        self.gate = NightlyGate("tapstate/tapstate", "main", SHA, self.summary, maintenance={
+            "maintenance-tag": "v0.9.1",
+            "maintenance-web-sha": OTHER_SHA,
+            "maintenance-version": "0.9.2",
+        })
+        self.runs = [
+            self.run_record(1, display_title=f"Full Nightly Test @ {SHA}"),
+            self.run_record(2, display_title=f"Full Nightly Test @ {SHA} / {OTHER_SHA} / 0.9.1"),
+            self.run_record(3, display_title=f"Full Nightly Test @ {SHA} / {SHA} / 0.9.2"),
+            self.run_record(4, display_title=f"Full Nightly Test @ {SHA} / {OTHER_SHA} / 0.9.2"),
+        ]
+        self.assertEqual([4], [run["id"] for run, _, _ in self.gate.matching_runs()])
+        self.set_jobs(4, ["verify-full-nightly"])
+        self.gate.require()
+        self.assertIn("/actions/runs/4", self.summary.read_text())
+
     def test_waits_for_an_active_full_run_without_dispatch(self):
         self.runs = [self.run_record(status="queued", conclusion=None)]
         self.api[(f"{self.gate.runs}/1", ())] = self.run_record()

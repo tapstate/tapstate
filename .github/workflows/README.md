@@ -269,6 +269,31 @@ digest reference to update the selected Cluster. It uses the same
 `cloud-ghcr-dev` environment and Public `tapstate-cloud` package, so the branch
 policy of that environment must allow the selected Tapstate ref.
 
+## Maintenance releases
+
+Dispatch **Release** from `main`. Leave **Maintenance tag** empty for the latest
+release line and select the bump. To patch an older minor line of the current
+major, enter its latest published tag, starting at `v0.9.0`. For example, after
+`v0.10.0` ships, selecting `v0.9.1` releases `v0.9.2` from `maintenance/0.9`.
+
+- The release maintainer creates the Tapstate maintenance branch from the
+  selected tag. Create the same branch in Web or Skills only when that
+  repository has a reviewed backport. Use each repository's own matching tag
+  as its base. Release pins the branch head or the base tag in an unchanged
+  companion.
+- Before creating the maintenance branch, apply the lifecycle ruleset and the
+  separate PR approval, code owner, required CI, and force-push ruleset. Use a
+  required check that also runs on the exact maintenance-branch commit. If a
+  historical tag has no code owners, add the repository's designated reviewers
+  in the initial reviewed maintenance PR and ensure ownership is enforced
+  before shipping. The first maintenance PR also supplies any missing
+  maintenance CI triggers. In Tapstate that PR carries the installer selection
+  guard and removes the legacy CI tag trigger.
+- Read the resolved references and SHAs in the Release summary before
+  approving. After all release tags and artifacts are verified, the release
+  maintainer can delete the maintenance branches. The next patch starts from
+  the newly published tags.
+
 ## Test placement
 
 Add new tests to the existing Maven reactor. Choose their placement by the

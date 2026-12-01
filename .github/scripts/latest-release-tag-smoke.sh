@@ -65,6 +65,14 @@ check "a non-version tag anywhere else is skipped too" "v0.2.1" \
 refuses "a list with no version tag refuses" '[{"tagName":"connectors-preview"}]'
 refuses "an empty list refuses" '[]'
 
+patch_list='[{"tagName":"v0.9.2"},{"tagName":"v0.10.0"},{"tagName":"v0.9.1"},{"tagName":"v0.9.0"}]'
+check "a later-published patch does not replace the highest version" "v0.10.0" \
+    "$(resolve "$patch_list")"
+check "the default upgrade selects the two highest versions" "v0.9.2 v0.10.0" \
+    "$(resolve "$patch_list" --upgrade-range)"
+check "an explicit old-line upgrade uses the selected tags" "v0.9.1 v0.9.2" \
+    "$(export UPGRADE_FROM_TAG=v0.9.1 UPGRADE_TO_TAG=v0.9.2; resolve "$patch_list" --upgrade-range)"
+
 # --previous: the release before the newest, which is what an upgrade lane starts from. Installing
 # the newest and then "upgrading" to the newest is a lane that passes without ever changing a version,
 # and it looks exactly like a working upgrade in the log.

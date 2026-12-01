@@ -21,9 +21,11 @@ on:
   push:
     branches:
       - main
+      - "maintenance/*"
   pull_request:
     branches:
       - main
+      - "maintenance/*"
 
   workflow_dispatch:
     inputs:
@@ -95,7 +97,8 @@ jobs:
         id: plan
         run: |
           selection=()
-          if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ) ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push &&
+                  ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/maintenance/* ) ) ]]; then
             selection+=(--fast)
           fi
           .github/scripts/ci-shard.sh plan --root . --durations .github/ci-test-durations.json "${selection[@]}" --output "$RUNNER_TEMP/shards.json"
@@ -441,6 +444,11 @@ jobs:
           if [ "${GITHUB_REF_TYPE:-}" = tag ] && [ "${RELEASE_SONAR:-}" != true ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo '::notice::Release SonarQube analysis is started by the release workflow.'
+            exit 0
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/maintenance/* ]]; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::The main SonarQube project does not receive maintenance branch analysis.'
             exit 0
           fi
           if [ -n "${SONAR_TOKEN:-}" ] && [ -n "${SONAR_HOST_URL:-}" ]; then
@@ -848,6 +856,10 @@ jobs:
           test "$BUILD_RESULT" = success
           if [ "$DOCS_ONLY" = true ]; then
             echo 'SonarQube: not evaluated for documentation-only changes.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/maintenance/* ]]; then
+            echo 'SonarQube: not evaluated for maintenance branch pushes.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           if [ "$SONAR_ENABLED" = false ]; then

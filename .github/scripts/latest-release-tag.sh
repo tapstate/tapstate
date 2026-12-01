@@ -7,29 +7,9 @@
 # dispatches a run without naming a tag. All three used to work it out themselves, and two of the
 # three got it wrong the same way.
 #
-# The wrong way is to take the first entry of the release list. Releases arrive newest-first by
-# publication date, and not every release is a version: `connectors-preview` is a release and a
-# floating git tag, so re-pushing it puts it at the front. What the callers then do with that answer
-# is worse than an error would be -- the install lane compares the live edge against a months-old
-# script and reports a difference that is not one, and the publisher deploys that months-old script
-# to the install site and reports success, because its check compares the site against the very
-# thing it just uploaded.
-#
-# So: keep only the tags that name a version, then take the newest of those.
-#
-# Newest here means newest by publication date, which is the order the list already arrives in. That
-# is not the same question as which release line is current -- a fix shipped onto an older line is
-# published later than the newer line it does not belong to. The floating pointer that answers that
-# question is set where the release is made, not here.
-#
-# Refuses rather than answering with nothing. An empty tag flows on into `git show "$tag:path"` and
-# into a deploy, and fails somewhere far enough away that the cause is not obvious.
-#
-# With --previous, answer with the release published before that one instead. That is what an upgrade
-# lane starts from: it installs the previous release, puts data in it, and upgrades to the newest. The
-# skipping above happens first and the counting second -- indexing the raw list hands back the newest
-# version under the name of the previous one, and the lane then "upgrades" a version to itself, which
-# reads in the log exactly like a working upgrade.
+# Sort published version tags by their numeric components. An older patch may be published after
+# a higher minor release, and a non-version release such as connectors-preview does not participate.
+# --previous returns the version immediately before the highest published version.
 #
 # Pass a file holding the release list as JSON to resolve against that instead of asking GitHub;
 # that is how the cases build lists this repository does not currently produce.
@@ -37,8 +17,12 @@
 set -eu
 
 want=0
+range=0
 if [ "${1:-}" = "--previous" ]; then
     want=1
+    shift
+elif [ "${1:-}" = "--upgrade-range" ]; then
+    range=1
     shift
 fi
 list_file="${1:-}"
@@ -46,11 +30,27 @@ list_file="${1:-}"
 if [ -n "$list_file" ]; then
     releases="$(cat "$list_file")"
 else
-    releases="$(gh release list --limit 30 --exclude-drafts --json tagName)"
+    releases="$(gh api --paginate --slurp 'repos/{owner}/{repo}/releases?per_page=100' \
+        --jq '[.[][] | select(.published_at and (.draft | not) and (.prerelease | not)) | {tagName: .tag_name}]')"
 fi
 
-tag="$(printf '%s' "$releases" \
-    | jq -r --argjson want "$want" 'map(select(.tagName | startswith("v"))) | .[$want].tagName // empty')"
+tags="$(printf '%s\n' "$releases" | jq -c '
+    map(.tagName | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$")))
+    | sort_by(.[1:] | split(".") | map(tonumber))')"
+
+if [ "$range" -eq 1 ]; then
+    printf '%s\n' "$tags" | jq -er \
+        --arg from "${UPGRADE_FROM_TAG:-}" --arg to "${UPGRADE_TO_TAG:-}" '
+        if $from == "" and $to == "" and length >= 2 then
+            .[-2:]
+        elif index($from) != null and index($to) != null and index($from) < index($to) then
+            [$from, $to]
+        else error("supply two published versions in ascending order for the upgrade")
+        end | join(" ")'
+    exit
+fi
+
+tag="$(printf '%s\n' "$tags" | jq -r --argjson want "$want" 'reverse | .[$want] // empty')"
 
 if [ -z "$tag" ]; then
     if [ "$want" -eq 0 ]; then

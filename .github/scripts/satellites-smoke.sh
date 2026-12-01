@@ -186,6 +186,37 @@ contains "branch says which ref it could not read" "cannot read main" "$out"
 out="$(stubbed "" release 0.4.0 --notes-url https://example.invalid/notes)"
 contains "release says the branch it would tag is not there" "has no ws/release-0.4.0 to tag" "$out"
 
+# Exercise the actual pin, tag and cleanup argument paths against a logging API fixture.
+cat > "$stub/gh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$GH_STUB_LOG"
+case "$2" in
+    repos/tapstate/tapstate-web/git/ref/heads/ws/release-0.9.2) echo "$PINNED_WEB_SHA" ;;
+    repos/tapstate/tapstate-skills/git/ref/heads/ws/release-0.9.2) echo "$PINNED_SKILLS_SHA" ;;
+esac
+STUB
+paired="$tmp/paired.txt"
+printf '%s\n' tapstate/tapstate-skills tapstate/tapstate-web > "$paired"
+export PINNED_WEB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+export PINNED_SKILLS_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+export GH_STUB_LOG="$tmp/requests"
+export GITHUB_OUTPUT="$tmp/outputs"
+export OLDER_RELEASE=true
+PATH="$stub:$PATH" bash "$script" branch 0.9.2 --list "$paired" >/dev/null
+contains "Web pin records the chosen head" "web_sha=$PINNED_WEB_SHA" "$(cat "$GITHUB_OUTPUT")"
+contains "Skills pin records its chosen tag commit" "skills_sha=$PINNED_SKILLS_SHA" "$(cat "$GITHUB_OUTPUT")"
+excludes "maintenance pins do not ask for default branches" ".default_branch" "$(cat "$GH_STUB_LOG")"
+
+: > "$GH_STUB_LOG"
+PATH="$stub:$PATH" bash "$script" release 0.9.2 --list "$paired" --notes-url https://example.invalid/notes >/dev/null
+contains "Web old release preserves Latest" "--target $PINNED_WEB_SHA --title v0.9.2 --latest=false" "$(cat "$GH_STUB_LOG")"
+contains "Skills old release preserves Latest" "--target $PINNED_SKILLS_SHA --title v0.9.2 --latest=false" "$(cat "$GH_STUB_LOG")"
+
+: > "$GH_STUB_LOG"
+PINNED_SKILLS_SHA='' PATH="$stub:$PATH" bash "$script" unbranch 0.9.2 --list "$paired" --owned >/dev/null
+contains "cleanup deletes a pin created by this attempt" "-X DELETE repos/tapstate/tapstate-web/" "$(cat "$GH_STUB_LOG")"
+excludes "cleanup preserves a Skills pin it did not create" "-X DELETE repos/tapstate/tapstate-skills/" "$(cat "$GH_STUB_LOG")"
+
 echo
 if [ "$failures" -eq 0 ]; then
     echo "satellites-smoke: all cases passed"
