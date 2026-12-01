@@ -69,19 +69,36 @@ case "$1" in
   *) exit 2 ;;
 esac
 
+# Leave time for cache publication and for saving manual progress on failure.
+preparation_deadline=$((SECONDS + 65 * 60))
+
 run_maven() {
-  local attempt=1 status
+  local attempt=1 status remaining limit=480
+  if [[ "$1" != -o ]]; then
+    limit=720
+  fi
   if [[ -n "$settings" ]]; then
     set -- --settings "$settings" "$@"
   fi
   while true; do
-    if timeout --kill-after=10s 8m mvn -B -Dstyle.color=never "$@" > "$work/maven.log" 2>&1; then
+    remaining=$((preparation_deadline - SECONDS))
+    if (( remaining <= 0 )); then
+      echo "Maven preparation exceeded its time budget." >&2
+      return 124
+    fi
+    if (( remaining > limit )); then
+      remaining=$limit
+    fi
+    if timeout --kill-after=10s "${remaining}s" mvn -B -Dstyle.color=never "$@" > "$work/maven.log" 2>&1; then
       cat "$work/maven.log"
       return
     else
       status=$?
     fi
     cat "$work/maven.log" >&2
+    if [[ "$status" == 124 ]]; then
+      echo "Maven command reached its time limit after ${remaining}s." >&2
+    fi
     if [[ "$attempt" == 3 ]] ||
        ! grep -Eq '^\[ERROR\].*from/to central \([^)]*\).*429' "$work/maven.log"; then
       return "$status"
