@@ -208,7 +208,8 @@ public final class HistoryAggregator {
             CounterInterval records = counter(outboundGrowth(left, right, RECORDS_OUT, startup), elapsed);
             CounterInterval bytes = counter(outboundGrowth(left, right, BYTES_OUT, startup), elapsed);
             boolean measured = records != null || bytes != null;
-            if (active != null && left.countingSince() == null && right.countingSince() == null) {
+            boolean bothStartsUnavailable = left.countingSince() == null && right.countingSince() == null;
+            if (active != null && (bothStartsUnavailable || startup != null)) {
                 boolean measuredBucket = active.hasOutboundRates();
                 if (measuredBucket != measured && (measuredBucket || active.start.isBefore(intervalStart))) {
                     flushAtBoundary(leftKey);

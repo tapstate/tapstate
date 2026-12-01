@@ -27,6 +27,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -156,6 +157,39 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                         .containsExactly("WINDOW_START", "COUNTER_RESET");
                 assertRates(points(response), resolution, "recordsOut", BigDecimal.TEN);
                 assertRates(points(response), resolution, "bytesOut", BigDecimal.valueOf(100));
+            }
+
+            Instant unmeasuredAt = replay.minusSeconds(600);
+            Instant origin = unmeasuredAt.plusSeconds(60);
+            Instant confirmedAt = origin.plusSeconds(60);
+            var pendingEvidence = new Document(stopped.get("startupEvidence", Document.class));
+            pendingEvidence.remove("zeroAt");
+            var confirmedEvidence = new Document(pendingEvidence).append("zeroAt", Date.from(origin));
+            history.insertMany(List.of(
+                    MongoRateHistoryStore.toDocument(
+                            new RateSample(PIPELINE, unmeasuredAt, Map.of("recordCount", 0L), Map.of(), null))
+                            .append("scope", scope),
+                    MongoRateHistoryStore.toDocument(
+                            new RateSample(PIPELINE, origin, Map.of("recordCount", 0L), Map.of(), null))
+                            .append("scope", scope).append("startupEvidence", pendingEvidence),
+                    MongoRateHistoryStore.toDocument(
+                            new RateSample(PIPELINE, confirmedAt, Map.of("records.out", 60L, "bytes.out", 600L),
+                                    Map.of(), origin))
+                            .append("scope", scope).append("startupEvidence", confirmedEvidence)));
+            for (String resolution : List.of("raw", "PT5M")) {
+                var response = history(client, server.baseUrl(), control.credential(), unmeasuredAt,
+                        confirmedAt.plusSeconds(1), resolution);
+                var startupPoints = points(response);
+                assertThat(startupPoints.stream().filter(point -> point.containsKey("recordsOut")).toList())
+                        .as("%s measured startup interval", resolution)
+                        .singleElement().satisfies(point -> {
+                            assertThat(Instant.parse(point.get("intervalStart").toString())).isEqualTo(origin);
+                            assertThat(Instant.parse(point.get("intervalEnd").toString())).isEqualTo(confirmedAt);
+                            assertThat(number(((Map<?, ?>) point.get("recordsOut")).get("averageRate")))
+                                    .isEqualByComparingTo("1");
+                        });
+                assertThat(startupPoints.getFirst().get("recordsOut")).isNull();
+                assertThat(startupPoints.getFirst().get("bytesOut")).isNull();
             }
         }
     }

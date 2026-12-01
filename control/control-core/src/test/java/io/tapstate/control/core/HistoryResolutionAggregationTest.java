@@ -272,6 +272,47 @@ class HistoryResolutionAggregationTest {
     }
 
     @Test
+    void verifiedStartupIntervalKeepsEarlierUnmeasuredFramesOutsideItsBounds() {
+        Instant first = Instant.parse("2026-09-21T10:00:00Z");
+        Instant origin = first.plusSeconds(60);
+        Instant confirmed = origin.plusSeconds(60);
+        Instant to = confirmed.plusSeconds(1);
+        var store = new HistoryTestSupport.MutableHistory();
+        store.add(new RateSample("orders", first, Map.of("recordCount", 0L), Map.of(), null));
+        store.add(new RateSample("orders", origin, Map.of("recordCount", 0L), Map.of(), null,
+                new RateSample.StartupEvidence(1, 2, null)));
+        store.add(new RateSample("orders", confirmed, Map.of("records.out", 60L, "bytes.out", 600L),
+                Map.of(), origin, new RateSample.StartupEvidence(1, 2, origin)));
+        var history = service(store, 2, 25_000);
+
+        var raw = points(history.query(new PipelineHistoryQuery("orders", first, to, HistoryResolution.RAW,
+                20, List.of(), null)));
+        assertThat(raw.getLast().intervalStart()).isEqualTo(origin);
+        assertThat(raw.getLast().intervalEnd()).isEqualTo(confirmed);
+
+        var whole = points(history.query(new PipelineHistoryQuery("orders", first, to, HistoryResolution.PT5M,
+                20, List.of(), null)));
+        assertThat(whole.getLast().intervalStart()).isEqualTo(origin);
+        assertThat(whole.getLast().intervalEnd()).isEqualTo(confirmed);
+        assertThat(whole.getLast().recordsOut().averageRate()).isEqualByComparingTo("1");
+        assertThat(whole.getLast().bytesOut().averageRate()).isEqualByComparingTo("10");
+        assertThat(whole).hasSize(2);
+        assertThat(whole.getFirst().intervalStart()).isEqualTo(first);
+        assertThat(whole.getFirst().intervalEnd()).isEqualTo(origin);
+        assertThat(whole.getFirst().recordsOut()).isNull();
+        assertThat(whole.getFirst().bytesOut()).isNull();
+
+        var firstPage = history.query(new PipelineHistoryQuery("orders", first, to, HistoryResolution.PT5M,
+                1, List.of(), null));
+        assertThat(firstPage.nextCursor()).isNotBlank();
+        assertThat(points(firstPage)).containsExactly(whole.getFirst());
+        var lastPage = history.query(new PipelineHistoryQuery("orders", first, to, HistoryResolution.PT5M,
+                1, List.of(), firstPage.nextCursor()));
+        assertThat(points(lastPage)).containsExactly(whole.getLast());
+        assertThat(lastPage.nextCursor()).isNull();
+    }
+
+    @Test
     void aggregatePaginationKeepsMissingIntervalsAndMeasuredBounds() {
         Instant first = Instant.parse("2026-09-21T10:00:00Z");
         var store = new HistoryTestSupport.MutableHistory();
