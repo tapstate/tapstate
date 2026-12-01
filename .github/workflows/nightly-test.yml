@@ -28,7 +28,7 @@ jobs:
       - name: Require the reviewed candidate
         env:
           SOURCE_SHA: ${{ inputs.source-sha }}
-        run: test "$SOURCE_SHA" = 4dd82641ae2f3adc45d06e3db55e4c20a6f3b11d
+        run: test "$SOURCE_SHA" = cfb9eca80eb756cee25debcbfd5f29506df69a9f
   maven-inputs:
     needs: candidate
     uses: ./.github/workflows/nightly-maven.yml
