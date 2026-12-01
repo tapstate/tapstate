@@ -23,18 +23,28 @@ python3 -u - "$case_dir/port" "$shared" "$plugin" > "$case_dir/http.log" 2>&1 <<
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
+import threading
 
 port_file, repository, plugin = sys.argv[1:]
 plugin = "/" + plugin
 
 class Handler(SimpleHTTPRequestHandler):
+    remaining = 4
+    lock = threading.Lock()
+    transient = Path(port_file).with_name("transient")
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=repository, **kwargs)
 
     def send_head(self):
         if self.path == plugin:
-            self.send_error(429, "Too Many Requests")
-            return None
+            with self.lock:
+                limited = not self.transient.exists() or Handler.remaining > 0
+                if self.transient.exists() and limited:
+                    Handler.remaining -= 1
+            if limited:
+                self.send_error(429, "Too Many Requests")
+                return None
         return super().send_head()
 
 with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -65,8 +75,60 @@ set -e
 if [[ "$status" -ne 0 && ! -e "$case_dir/witness-step-ready" ]] &&
    grep -E 'ERROR.*maven-clean-plugin:pom:3\.4\.0.*429' "$case_dir/install.log" &&
    grep -F "GET /$plugin HTTP/" "$case_dir/http.log" | grep -F ' 429 '; then
-    exit "$status"
+    echo "Baseline stopped before witness startup"
+else
+    tail -50 "$case_dir/install.log" >&2
+    echo "Probe did not reproduce the expected failure (install exit: $status)." >&2
+    exit 2
 fi
-tail -50 "$case_dir/install.log" >&2
-echo "Probe did not reproduce the expected failure (install exit: $status)." >&2
-exit 2
+
+# The original case stays red on the baseline. A candidate must also recover
+# through the workflow's preparation and offline shard install.
+workflow=.github/workflows/real-connectors.yml
+prepare="$(awk '/name: Resolve and verify Maven inputs/{found=1; next} found && /run: /{sub(/^.*run: /,""); print; exit}' "$workflow")"
+[[ "$prepare" == 'bash .github/scripts/connector-maven-inputs.sh prepare' ]] || exit "$status"
+
+if ! command -v timeout >/dev/null; then
+    mkdir "$case_dir/bin"
+    cat > "$case_dir/bin/timeout" <<'PYTHON'
+#!/usr/bin/env python3
+import subprocess
+import sys
+
+duration = sys.argv[2]
+assert duration.endswith("m")
+try:
+    sys.exit(subprocess.run(sys.argv[3:], timeout=int(duration[:-1]) * 60).returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+PYTHON
+    chmod +x "$case_dir/bin/timeout"
+    export PATH="$case_dir/bin:$PATH"
+fi
+
+mkdir "$case_dir/connector-maven"
+mv "$case_dir/m2" "$case_dir/connector-maven/resolve"
+# Give the candidate its own transfer failure, independent of baseline metadata.
+marker="$case_dir/connector-maven/resolve/$plugin.lastUpdated"
+if [[ -f "$marker" ]]; then
+    mv "$marker" "$case_dir/baseline.lastUpdated"
+fi
+touch "$case_dir/transient"
+export SOURCE_SHA="$(git rev-parse HEAD)" GITHUB_RUN_ID=probe GITHUB_OUTPUT="$case_dir/outputs"
+if ! bash -ec "$prepare" > "$case_dir/prepare.log" 2>&1; then
+    tail -50 "$case_dir/prepare.log" >&2
+    exit 1
+fi
+grep -E 'ERROR.*maven-clean-plugin:pom:3\.4\.0.*429' "$case_dir/prepare.log"
+grep -F "GET /$plugin HTTP/" "$case_dir/http.log" | grep -F ' 200 '
+grep -Fx 'refreshed=true' "$GITHUB_OUTPUT"
+
+mv "$case_dir/m2" "$case_dir/verified-m2"
+bash .github/scripts/connector-maven-inputs.sh restore
+MAVEN_ARGS="$MAVEN_ARGS -o" bash -ec "$install"$'\ntouch "$RUNNER_TEMP/witness-step-ready"' \
+    > "$case_dir/candidate-install.log" 2>&1 || {
+    tail -50 "$case_dir/candidate-install.log" >&2
+    exit 1
+}
+test -f "$case_dir/witness-step-ready"
+echo "Candidate recovered from HTTP 429 and completed the offline install before witness startup"
