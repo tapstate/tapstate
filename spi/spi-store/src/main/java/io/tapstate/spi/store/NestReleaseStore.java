@@ -35,6 +35,15 @@ public interface NestReleaseStore extends KeyedStateStore {
         }
         @Override public byte[] state() { return state.clone(); }
         @Override public byte[] routingKey() { return routingKey == null ? null : routingKey.clone(); }
+        @Override public boolean equals(Object value) {
+            return value instanceof ReleaseWrite other && Arrays.equals(state, other.state)
+                    && Arrays.equals(routingKey, other.routingKey);
+        }
+        @Override public int hashCode() { return 31 * Arrays.hashCode(state) + Arrays.hashCode(routingKey); }
+        @Override public String toString() {
+            return "ReleaseWrite[state=" + state.length + " bytes, routingKey="
+                    + (routingKey == null ? "none" : routingKey.length + " bytes") + "]";
+        }
     }
 
     default boolean supportsReleaseBatches() { return false; }

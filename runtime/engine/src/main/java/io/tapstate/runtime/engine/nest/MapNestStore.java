@@ -51,8 +51,9 @@ final class MapNestStore<S> implements NestStore<S> {
     private final ProtectedMap<Object, S> map;
     private final NestStateStats stats;
     private final NestStateGauge gauge;
-    private final NestStateMapStore rootWriter;
-    private final NestStateMapStore resolverWriter;
+    // The member rebuilds these writers with the live map when a processor is created.
+    private final transient NestStateMapStore rootWriter;
+    private final transient NestStateMapStore resolverWriter;
     private boolean keyPublisherBound;
     private long publishedGroups;
     private long publishedWeight;

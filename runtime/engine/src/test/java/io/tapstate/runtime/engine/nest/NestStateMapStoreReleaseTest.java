@@ -1,6 +1,7 @@
 package io.tapstate.runtime.engine.nest;
 
 import com.hazelcast.core.HazelcastInstance;
+import com.hazelcast.map.IMap;
 import io.tapstate.spi.store.NestReleaseStore;
 import java.lang.reflect.Proxy;
 import java.time.Instant;
@@ -12,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -19,8 +21,44 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import static io.tapstate.runtime.engine.nest.NestFixtures.at;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class NestStateMapStoreReleaseTest {
+    @Test
+    @SuppressWarnings("unchecked")
+    void aResolverBatchPublishesOnlyAfterItsStateAndReleaseMarkersCommit() {
+        var cold = new ReleaseStore();
+        var writer = open(cold);
+        var published = new LinkedHashMap<Object, Object>();
+        var hot = (IMap<Object, ResolverState>) Proxy.newProxyInstance(IMap.class.getClassLoader(),
+                new Class<?>[]{IMap.class}, (proxy, method, args) -> {
+                    assertThat(method.getName()).isEqualTo("putTransient");
+                    assertThat(cold.releaseBatches).isEqualTo(1);
+                    assertThat(cold.pendingReleases("nest.release", null)).hasSize(1);
+                    published.put(args[0], args[1]);
+                    return null;
+                });
+        var store = new MapNestStore<>(hot, null, NestStateGauge.NONE, null, writer);
+        var key = List.of("pending");
+        var waiting = new ResolverState();
+        waiting.retainRelease(at(1), Map.of(), List.of(), 1);
+        var states = Map.<Object, ResolverState>of(key, waiting, List.of("ordinary"), new ResolverState());
+        Set<Object> firstFilings = Set.of();
+
+        cold.refuseBatch = true;
+        assertThatThrownBy(() -> store.saveAll(states, firstFilings))
+                .isInstanceOf(IllegalStateException.class).hasMessage("resolver batch refused");
+        assertThat(published).isEmpty();
+        assertThat(cold.pendingReleases("nest.release", null)).isEmpty();
+
+        cold.refuseBatch = false;
+        store.saveAll(states, firstFilings);
+        assertThat(published).containsExactlyInAnyOrderEntriesOf(states);
+        assertThat(cold.releaseBatches).isEqualTo(1);
+        assertThat(NestStateMapStore.releaseKey(cold.pendingReleases("nest.release", null).getFirst()))
+                .isEqualTo(key);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void resolverReplacementKeepsItsRecoveryMarkerUntilTheHandoffIsEmpty(boolean batch) {
@@ -85,6 +123,15 @@ class NestStateMapStoreReleaseTest {
         private final Map<String, byte[]> rows = new LinkedHashMap<>();
         private final Map<String, byte[]> markers = new LinkedHashMap<>();
         private int releaseWrites;
+        private int releaseBatches;
+        private boolean refuseBatch;
+
+        @Override public void saveAllWithRelease(String namespace, Map<String, ReleaseWrite> batch) {
+            if (refuseBatch) throw new IllegalStateException("resolver batch refused");
+            batch.forEach((key, write) -> saveWithRelease(namespace, key, write.state(), write.routingKey()));
+            releaseBatches++;
+        }
+
         @Override public void saveWithRelease(String namespace, String key, byte[] state, byte[] routingKey) {
             releaseWrites++;
             rows.put(key, state);
