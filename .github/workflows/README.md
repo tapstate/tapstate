@@ -287,8 +287,9 @@ major, enter its latest published tag, starting at `v0.9.0`. For example, after
   historical tag has no code owners, add the repository's designated reviewers
   in the initial reviewed maintenance PR and ensure ownership is enforced
   before shipping. The first maintenance PR also supplies any missing
-  maintenance CI triggers. In Tapstate that PR carries the installer selection
-  guard and removes the legacy CI tag trigger.
+  maintenance CI triggers. In Tapstate that PR carries the protected maintenance
+  trigger exception in the CI budget check, the installer selection guard, and
+  removal of the legacy CI tag trigger.
 - Read the resolved references and SHAs in the Release summary before
   approving. After all release tags and artifacts are verified, the release
   maintainer can delete the maintenance branches. The next patch starts from
