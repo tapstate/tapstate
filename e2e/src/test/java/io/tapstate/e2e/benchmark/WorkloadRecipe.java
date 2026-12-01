@@ -22,6 +22,8 @@ public final class WorkloadRecipe {
 
     enum Changes { NONE, BASIC, SPECIAL, STEADY }
 
+    enum JoinVariant { NONE, REKEY, COMPOUND, LATE_DIMENSION }
+
     record Input(String name, int rows, int share, long firstKey, boolean receivesChanges,
                  Map<String, Kind> required, Set<String> protectedFields,
                  String array, int elements, String elementKey, String elementOrder, String elementValue,
@@ -56,9 +58,12 @@ public final class WorkloadRecipe {
     final int updatePercent;
     final boolean preImages;
     final boolean allowMixOverride;
+    final JoinVariant joinVariant;
+    final int factsPerLateDimension;
 
     private WorkloadRecipe(Identity identity, Scalar scalar, List<Input> inputs, Changes changeMode,
-                           Mix mix, int updatePercent, boolean preImages, boolean allowMixOverride) {
+                           Mix mix, int updatePercent, boolean preImages, boolean allowMixOverride,
+                           JoinVariant joinVariant, int factsPerLateDimension) {
         this.identity = identity;
         this.scalar = scalar;
         this.inputs = List.copyOf(inputs);
@@ -67,6 +72,8 @@ public final class WorkloadRecipe {
         this.updatePercent = updatePercent;
         this.preImages = preImages;
         this.allowMixOverride = allowMixOverride;
+        this.joinVariant = joinVariant;
+        this.factsPerLateDimension = factsPerLateDimension;
     }
 
     /**
@@ -108,6 +115,15 @@ public final class WorkloadRecipe {
                 Instant.parse(text(dates, "end_exclusive")).toEpochMilli());
 
         var parameters = spec.getDocument("parameters");
+        var joinVariant = switch (parameters.getString("join_variant", new org.bson.BsonString("none")).getValue()) {
+            case "none" -> JoinVariant.NONE;
+            case "rekey" -> JoinVariant.REKEY;
+            case "compound" -> JoinVariant.COMPOUND;
+            case "late-dimension" -> JoinVariant.LATE_DIMENSION;
+            default -> throw new IllegalArgumentException("Unknown Join workload variant");
+        };
+        int factsPerLateDimension = joinVariant == JoinVariant.LATE_DIMENSION
+                ? number(parameters, "facts_per_late_dimension") : 0;
         var tables = spec.getDocument("inputs");
         if (!rows.keySet().equals(tables.keySet()) || rows.values().stream().anyMatch(value -> value < 1)) {
             throw new IllegalArgumentException("Provide positive row counts for exactly " + tables.keySet());
@@ -150,7 +166,8 @@ public final class WorkloadRecipe {
 
         var incremental = definition.getDocument("incremental", null);
         if (incremental == null) {
-            return new WorkloadRecipe(identity, scalar, inputs, Changes.NONE, null, 0, false, false);
+            return new WorkloadRecipe(identity, scalar, inputs, Changes.NONE, null, 0, false, false,
+                    joinVariant, factsPerLateDimension);
         }
         var source = incremental.getDocument("mongo_source");
         if (!source.getBoolean("pre_images").getValue() || !"majority".equals(text(source, "write_concern"))) {
@@ -164,15 +181,26 @@ public final class WorkloadRecipe {
         if (percentages != null) {
             return new WorkloadRecipe(identity, scalar, inputs, Changes.BASIC,
                     new Mix(number(percentages, "insert"), number(percentages, "update"), number(percentages, "delete")),
-                    updatePercent, true, incremental.getBoolean("allow_manual_mix_override").getValue());
+                    updatePercent, true, incremental.getBoolean("allow_manual_mix_override").getValue(),
+                    joinVariant, factsPerLateDimension);
         }
         List<String> operations = incremental.getArray("operations").stream().map(BsonValue::asString)
                 .map(org.bson.BsonString::getValue).toList();
         if (operations.equals(List.of("update existing keys only"))) {
-            return new WorkloadRecipe(identity, scalar, inputs, Changes.STEADY, new Mix(0, 100, 0), updatePercent, true, false);
+            return new WorkloadRecipe(identity, scalar, inputs, Changes.STEADY, new Mix(0, 100, 0), updatePercent, true, false,
+                    joinVariant, factsPerLateDimension);
         }
         if (operations.equals(List.of("update", "delete"))) {
-            return new WorkloadRecipe(identity, scalar, inputs, Changes.SPECIAL, null, updatePercent, true, false);
+            return new WorkloadRecipe(identity, scalar, inputs, Changes.SPECIAL, null, updatePercent, true, false,
+                    joinVariant, factsPerLateDimension);
+        }
+        if (operations.equals(List.of("update join keys")) && joinVariant == JoinVariant.REKEY) {
+            return new WorkloadRecipe(identity, scalar, inputs, Changes.BASIC, new Mix(0, 100, 0), updatePercent, true, false,
+                    joinVariant, factsPerLateDimension);
+        }
+        if (operations.equals(List.of("insert")) && (joinVariant == JoinVariant.COMPOUND || joinVariant == JoinVariant.LATE_DIMENSION)) {
+            return new WorkloadRecipe(identity, scalar, inputs, Changes.BASIC, new Mix(100, 0, 0), updatePercent, true, false,
+                    joinVariant, factsPerLateDimension);
         }
         throw new IllegalArgumentException("Unknown incremental operations " + operations);
     }

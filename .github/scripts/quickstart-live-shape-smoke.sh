@@ -108,6 +108,15 @@ cli_step="$(step "The CLI the quickstart installed is the release's own")"
 has "the installed CLI is held to the image tag this leg started" "$cli_step" \
   'PREPARED##\*:'
 
+# --- a re-run, against the real CLI --------------------------------------------------------------
+# The installer tolerates START on a RUNNING pipeline by the refusal's text, and only the real CLI
+# speaks the current text. Lose this step and that tolerance is checked against a fake alone again.
+rerun_step="$(step 'A second run in the same directory finishes on the running demo')"
+# shellcheck disable=SC2016  # the workflow's own text is `$SCRIPT`; expanding it here would search for ours
+has "the installer is run a second time, piped like the first" "$rerun_step" 'cat "\$SCRIPT" \| sh'
+has "and its exit status is the step's" "$rerun_step" 'pipefail'
+has "and it is held to reaching the end of setup" "$rerun_step" 'pipeline started\. The stack is running\.'
+
 # --- the connector inputs ------------------------------------------------------------------------
 jars_step="$(step "Verify the demo's connector inputs")"
 has "the candidate checks image JAR hashes" "$jars_step" 'sha256sum -c'

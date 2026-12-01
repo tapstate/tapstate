@@ -124,12 +124,12 @@ def escalated(previous, current):
 def elapsed_label(health):
     performance = health.get("performance") or {}
     if not performance.get("run_started_at"):
-        return "Elapsed unavailable"
+        return "\u8017\u65f6\u4e0d\u53ef\u7528"
     start = datetime.fromisoformat(performance["run_started_at"])
     end = datetime.fromisoformat(performance["updated_at"] if performance["status"] == "completed"
                                  else health["observed_at"])
     hours, minutes = divmod(max(0, int((end - start).total_seconds()) // 60), 60)
-    return f"Elapsed {hours}h {minutes:02d}m" if hours else f"Elapsed {minutes}m"
+    return f"{hours} \u5c0f\u65f6 {minutes:02d} \u5206" if hours else f"{minutes} \u5206\u949f"
 
 
 def card(health, updates, details_url):
@@ -140,51 +140,52 @@ def card(health, updates, details_url):
     case_counts = report.get("case_counts", {})
     comparison_counts = report.get("comparison_counts", {})
     coverage = report.get("comparison_coverage", {})
-    lines = [f"**{date} (UTC+8)** | Scheduled synchronization suite | {elapsed_label(health)}"]
+    scope = "\u624b\u52a8\u9a8c\u6536" if health.get("manual_test") else "\u5b9a\u65f6\u5168\u5957"
+    lines = [f"**{date}** · {scope} · {elapsed_label(health)}"]
     if report:
-        outcomes = [f"Planned {len(report['selected_ids'])}", f"Completed {case_counts.get('completed', 0)}",
-                    f"Failed {case_counts.get('failed', 0)}"]
-        for key, label in (("timed-out", "Timed out"), ("skipped", "Skipped"), ("not-run", "Not run")):
+        outcomes = [f"\u8ba1\u5212 {len(report['selected_ids'])} \u9879", f"\u6210\u529f {case_counts.get('completed', 0)} \u9879",
+                    f"\u8fd0\u884c\u5931\u8d25 {case_counts.get('failed', 0)} \u9879"]
+        for key, label in (("timed-out", "\u8d85\u65f6"), ("skipped", "\u8df3\u8fc7"), ("not-run", "\u672a\u8fd0\u884c")):
             if case_counts.get(key):
-                outcomes.append(f"{label} {case_counts[key]}")
-        lines.append(" | ".join(outcomes))
-        comparable = sum(count for status, count in comparison_counts.items() if status != "unavailable")
+                outcomes.append(f"{label} {case_counts[key]} \u9879")
+        lines.append("**\u6267\u884c** " + " · ".join(outcomes))
+        comparable = coverage.get("comparable", 0)
         if comparable:
-            comparison = [f"Comparable {comparable}",
-                          f"Suspected regressions {comparison_counts.get('suspected-regression', 0)}"]
-            for key, label in (("incomparable", "Incomparable"), ("unavailable", "Unavailable")):
-                if coverage.get(key):
-                    comparison.append(f"{label} {coverage[key]}")
-            lines.append(" | ".join(comparison))
+            comparison = [f"\u53ef\u6bd4 {comparable} \u9879",
+                          f"\u7591\u4f3c\u56de\u9000 {comparison_counts.get('suspected-regression', 0)} \u9879"]
         else:
-            lines.append("Comparison unavailable")
+            comparison = ["\u6bd4\u8f83\u4e0d\u53ef\u7528"]
+        for key, label in (("incomparable", "\u4e0d\u53ef\u6bd4"), ("unavailable", "\u4e0d\u53ef\u7528")):
+            if coverage.get(key):
+                comparison.append(f"{label} {coverage[key]} \u9879")
+        lines.append("**\u6bd4\u8f83** " + " · ".join(comparison))
 
     problem = workflow_problem(health)
     if problem:
-        lines.append(f"**Workflow** {short(WORKFLOW_ANOMALIES.get(problem, problem))}")
+        lines.append(f"**\u6d41\u7a0b\u5f02\u5e38** {short(WORKFLOW_ANOMALIES.get(problem, problem))}")
 
     for kind in ("execution", "comparison"):
         item = next((item for item in updates if item["kind"] == kind and not item.get("recovered")), None)
         if not item:
             continue
         context = item["context"]
-        suites = f" ({', '.join(context['suites'])})" if context["suites"] else ""
-        name = f"{short(item['case_id'])}@{context['version']}{suites} · {short(context['scenario'], 72)}"
+        suites = " ".join(f"`{short(suite)}`" for suite in context["suites"])
+        name = f"{suites} {short(context['scenario'], 72)}".strip()
         if kind == "execution":
-            lines.append(f"**Execution failure** {name} | {short(item['stage'])}: {short(item['reason'])}")
+            lines.append(f"**\u8fd0\u884c\u5931\u8d25\u793a\u4f8b** {name} · {short(item['stage'])} · {short(item['reason'])}")
         else:
             metric = item["metric"]
             unit = metric_unit(metric["metric"])
-            lines.append(f"**Suspected regression** {name} | {short(metric['metric'])}: "
+            lines.append(f"**\u7591\u4f3c\u56de\u9000\u793a\u4f8b** {name} · {short(metric['metric'])} "
                          f"{metric['baseline']:g} → {metric['observed_median']:g}{unit} ({verdict.format_change(metric)})")
     recovered = [item for item in updates if item.get("recovered")]
     if recovered:
-        summary = ["Workflow"] if any(item["kind"] == "workflow" for item in recovered) else []
-        for kind, label in (("execution", "execution"), ("comparison", "performance")):
+        summary = ["\u6d41\u7a0b"] if any(item["kind"] == "workflow" for item in recovered) else []
+        for kind, label in (("execution", "\u7528\u4f8b\u8fd0\u884c"), ("comparison", "\u7528\u4f8b\u6027\u80fd")):
             cases = {item["case_id"] for item in recovered if item["kind"] == kind}
             if cases:
-                summary.append(f"{label} cases {len(cases)}")
-        lines.append("**Recovered** " + " | ".join(summary))
+                summary.append(f"{label} {len(cases)} \u9879")
+        lines.append("**\u6062\u590d** " + " · ".join(summary))
     return {
         "msg_type": "interactive",
         "card": {
@@ -192,7 +193,7 @@ def card(health, updates, details_url):
             "elements": [
                 {"tag": "markdown", "content": "\n".join(lines)},
                 {"tag": "action", "actions": [{"tag": "button", "type": "primary", "url": details_url,
-                 "text": {"tag": "plain_text", "content": "View Actions details"}}]},
+                 "text": {"tag": "plain_text", "content": "\u67e5\u770b Actions \u8be6\u60c5"}}]},
             ],
         },
     }

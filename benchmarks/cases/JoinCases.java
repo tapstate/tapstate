@@ -187,6 +187,60 @@ import io.tapstate.benchmarks.PerfCase;
         execution = "repeated-lifecycle",
         spec = "specs/join-lifecycle-release.json"
 )
+@PerfCase(
+        id = "join.backlog.rekey.standard",
+        version = 1,
+        description = "Measure fixed-backlog catch-up when fact join keys move between matched dimensions.",
+        group = "join",
+        operators = {"join"},
+        phase = "cdc",
+        mode = "backlog-throughput",
+        profile = "standard",
+        profileVersion = 1,
+        source = "mongodb",
+        target = "mongodb",
+        environments = {"single-node-op"},
+        purposes = {"throughput"},
+        workload = "finite-batch",
+        dataFeatures = {"multi-input", "stateful", "join-key-updates"},
+        spec = "specs/join-rekey.json"
+)
+@PerfCase(
+        id = "join.backlog.composite-key.standard",
+        version = 1,
+        description = "Measure insert backlog catch-up for a tenant-scoped two-column Join key.",
+        group = "join",
+        operators = {"join"},
+        phase = "cdc",
+        mode = "backlog-throughput",
+        profile = "standard",
+        profileVersion = 1,
+        source = "mongodb",
+        target = "mongodb",
+        environments = {"single-node-op"},
+        purposes = {"throughput"},
+        workload = "finite-batch",
+        dataFeatures = {"multi-input", "stateful", "composite-keys"},
+        spec = "specs/join-composite-key.json"
+)
+@PerfCase(
+        id = "join.live.late-dimension.standard",
+        version = 1,
+        description = "Measure completion of fact groups when their missing dimensions arrive.",
+        group = "join",
+        operators = {"join"},
+        phase = "cdc",
+        mode = "live-latency",
+        profile = "standard",
+        profileVersion = 1,
+        source = "mongodb",
+        target = "mongodb",
+        environments = {"single-node-op"},
+        purposes = {"latency"},
+        workload = "fixed-arrival-rate",
+        dataFeatures = {"multi-input", "stateful", "late-dimensions"},
+        spec = "specs/join-late-dimension.json"
+)
 final class JoinCases {
     private JoinCases() {
     }

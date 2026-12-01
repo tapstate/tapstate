@@ -3,11 +3,21 @@ name: Pipeline Performance Health
 on:
   schedule:
     - cron: "7,17,27,37,47,57 * * * *"
+  workflow_dispatch:
+    inputs:
+      report_run_id:
+        description: Completed Pipeline Performance run for the test card
+        type: string
+        required: true
+      previous_report_run_id:
+        description: Optional earlier performance run for recovery or escalation
+        type: string
+        required: false
 
 permissions: {}
 
 concurrency:
-  group: pipeline-performance-health
+  group: ${{ github.event_name == 'workflow_dispatch' && 'pipeline-performance-health-test' || 'pipeline-performance-health' }}
   cancel-in-progress: false
 
 jobs:
@@ -59,5 +69,53 @@ jobs:
         with:
           name: performance-health-observation
           path: ${{ runner.temp }}/performance-health/health.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  test-delivery:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.run_attempt == '1' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prepare the test card from the selected report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_RUN_ID: ${{ inputs.report_run_id }}
+          PREVIOUS_RUN_ID: ${{ inputs.previous_report_run_id }}
+        run: |
+          set -euo pipefail
+          previous=()
+          if [[ -n "$PREVIOUS_RUN_ID" ]]; then
+            previous=(--previous-report-run-id "$PREVIOUS_RUN_ID")
+          fi
+          python3 -B benchmarks/actions_watch.py prepare-test "$RUNNER_TEMP/performance-notification-test" \
+            --report-run-id "$REPORT_RUN_ID" "${previous[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: performance-test-notification
+          path: |
+            ${{ runner.temp }}/performance-notification-test/card.json
+            ${{ runner.temp }}/performance-notification-test/next-state.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Deliver to the designated Feishu test group
+        env:
+          PERFORMANCE_FEISHU_WEBHOOK: ${{ secrets.PERFORMANCE_FEISHU_TEST_WEBHOOK }}
+        run: python3 -B benchmarks/actions_watch.py send "$RUNNER_TEMP/performance-notification-test"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: performance-test-delivery-receipt
+          path: ${{ runner.temp }}/performance-notification-test/delivery.json
           if-no-files-found: ignore
           retention-days: 30

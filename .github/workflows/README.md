@@ -70,7 +70,7 @@ admission.
 
 `nightly-test.yml` is scheduled for 18:00 Asia/Shanghai and can be run manually from
 `main`. The full reactor regression runs in parallel with real connectors,
-the full Join performance matrix, native CLI and MCP bundles for four
+native CLI and MCP bundles for four
 platforms, the paired Cloud and OP image smoke, release-script self-tests,
 and distribution completeness. A manual run with `reactor-only` validates
 only the full reactor on the selected branch. A full dispatch from the default
