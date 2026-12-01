@@ -308,6 +308,34 @@
       },
       "version": 1
     },
+    "join.backlog.composite-key.standard@1": {
+      "definition_sha256": "a33b91113375182241e7067f9a15fddfcff2185ba3382e71c61f987338aa6e48",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 10000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 1
+    },
+    "join.backlog.rekey.standard@1": {
+      "definition_sha256": "691bd1a58c4d9183e8729077e25df4da4805d767abd4c97ed0c7dd4e3f575d5e",
+      "load": {
+        "backlog_events": 10000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 10000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 30
+      },
+      "version": 1
+    },
     "join.lifecycle.release.standard@2": {
       "definition_sha256": "8367e8938813d6fee25b732ef07071fd04432a5f28e064b6a226dede79437752",
       "load": {
@@ -361,6 +389,20 @@
         "rows": 5000,
         "timeout_seconds": 600,
         "warmup_seconds": 30
+      },
+      "version": 1
+    },
+    "join.live.late-dimension.standard@1": {
+      "definition_sha256": "fce02afa116a28e76c7b69b9c9c16704c58beab85c74f367a29e39d60a901767",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 30,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 20000,
+        "timeout_seconds": 600,
+        "warmup_seconds": 10
       },
       "version": 1
     },

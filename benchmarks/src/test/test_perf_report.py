@@ -49,6 +49,39 @@ class PerfReportTest(unittest.TestCase):
         self.assertEqual({"snapshot.rss_peak_kib"}, set(comparisons["arms"]["single"]))
         self.assertAlmostEqual(0.20, comparisons["arms"]["single"]["snapshot.rss_peak_kib"]["change_ratio"])
 
+    def test_backlog_comparison_uses_verified_callbacks_and_binds_the_protocol(self):
+        self.row.update(mode="backlog-throughput", measurement_status="eligible",
+                        backlog_probe={"protocol": "mongo-backlog-pdk-ack-v1"},
+                        backlog_completion={"status": "eligible", "completion_ms": 23, "clock_resolution_ms": 1})
+        completion = [(value, binding) for metric, value, binding in report.source_metrics(self.row)
+                      if metric == "completion_ms"]
+        self.assertEqual(1, len(completion))
+        self.assertEqual(23, completion[0][0])
+        self.assertEqual("mongo-backlog-pdk-ack-v1", completion[0][1]["conditions"]["protocol"])
+        self.assertEqual(1, completion[0][1]["conditions"]["clock_resolution_ms"])
+        self.row["backlog_completion"] = {"status": "insufficient"}
+        self.assertNotIn("completion_ms", {metric for metric, _, _ in report.source_metrics(self.row)})
+
+    def test_snapshot_callback_comparison_keeps_the_polling_bound_separate(self):
+        self.row.update(measurement_status="eligible",
+                        snapshot_probe={"protocol": "mongo-copy-snapshot-pdk-ack-v1"},
+                        snapshot_completion={"status": "eligible", "completion_ms": 23, "clock_resolution_ms": 1})
+        self.row["phase_nanos"]["completion_observed"] = 100_000_000
+        completion = [(value, binding) for metric, value, binding in report.source_metrics(self.row)
+                      if metric == "completion_ms"]
+        self.assertEqual(1, len(completion))
+        self.assertEqual(23, completion[0][0])
+        self.assertEqual("mongo-copy-snapshot-pdk-ack-v1", completion[0][1]["conditions"]["protocol"])
+        self.row.update(snapshot_probe={"protocol": "mongo-filter-snapshot-pdk-read-ack-v1"},
+                        snapshot_completion={"status": "eligible", "completion_ms": 47, "clock_resolution_ms": 1,
+                                             "final_source_read_epoch_ms": 5047, "final_target_ack_epoch_ms": 5023})
+        [(filtered, binding)] = [(value, binding) for metric, value, binding in report.source_metrics(self.row)
+                                 if metric == "completion_ms"]
+        self.assertEqual(47, filtered)
+        self.assertEqual("snapshot source reads and target writer acknowledgements", binding["source"])
+        self.row["snapshot_completion"] = {"status": "insufficient"}
+        self.assertNotIn("completion_ms", {metric for metric, _, _ in report.source_metrics(self.row)})
+
     def test_duplicate_repeat_invalidates_observation(self):
         result = report.reconcile(self.manifest, [self.summary, self.summary], self.baseline)
         self.assertEqual("invalid", result["results"][0]["status"])
@@ -318,6 +351,50 @@ class PerfReportTest(unittest.TestCase):
         self.baseline["cases"][self.row["case_id"]]["effective_load"] = {"rows": 64}
         result = report.reconcile(self.manifest, [self.summary], self.baseline)
         self.assertEqual("incompatible", result["results"][0]["comparisons"]["status"])
+
+    def test_timed_source_window_requires_a_matching_baseline_protocol(self):
+        case = self.row["case_id"]
+        protocol = "deadline-actual-events-v1"
+        self.row["source_window_protocol"] = protocol
+        self.row["resources"]["scope"] = self.baseline["cases"][case]["resources"]["scope"] = "op"
+        result = report.reconcile(self.manifest, [self.summary], self.baseline)
+        row = result["results"][0]
+        self.assertEqual("completed", row["status"])
+        self.assertEqual("incompatible", row["comparisons"]["status"])
+        [metric] = list(report.source_metrics(row))
+        self.assertEqual(protocol, metric[2]["conditions"]["source_window_protocol"])
+
+        self.baseline["cases"][case]["source_window_protocol"] = protocol
+        result = report.reconcile(self.manifest, [self.summary], self.baseline)
+        self.assertEqual("fixture-comparison", result["results"][0]["comparisons"]["status"])
+
+    def test_different_paired_source_sequences_keep_execution_but_exclude_metrics(self):
+        case = self.row["case_id"]
+        reference = self.baseline["cases"][case]
+        self.row["paired_arms"] = {name: dict(self.row, paired_source_comparable=False)
+                                  for name in ("unlimited", "limited")}
+        reference["paired_arms"] = {name: dict(reference) for name in ("unlimited", "limited")}
+
+        result = report.reconcile(self.manifest, [self.summary], self.baseline)
+        row = result["results"][0]
+        self.assertEqual("completed", row["status"])
+        self.assertEqual("no-eligible-observation", row["comparisons"]["status"])
+        self.assertEqual({}, result["statistics"])
+
+    def test_legacy_excluded_paired_arms_still_enforce_memory_budgets(self):
+        case = self.row["case_id"]
+        reference = self.baseline["cases"][case]
+        self.row["paired_arms"] = {name: dict(self.row, paired_source_comparable=False)
+                                  for name in ("unlimited", "limited")}
+        reference["paired_arms"] = {name: dict(reference) for name in ("unlimited", "limited")}
+        self.baseline["memory_limits"] = {case: {"snapshot.rss_peak_kib": {"source": "fixture", "limit_kib": 115}}}
+
+        result = report.reconcile(self.manifest, [self.summary], self.baseline)
+        row = result["results"][0]
+        self.assertEqual("failed", row["status"])
+        self.assertEqual({("unlimited", "memory-budget-exceeded"), ("limited", "memory-budget-exceeded")},
+                         {(failure["arm"], failure["reason"]) for failure in row["memory_failures"]})
+        self.assertEqual({}, result["statistics"])
 
     def test_completed_arms_do_not_qualify_an_incomplete_baseline_repeat(self):
         self.row["paired_arms"] = {"limited": copy.deepcopy(self.row)}

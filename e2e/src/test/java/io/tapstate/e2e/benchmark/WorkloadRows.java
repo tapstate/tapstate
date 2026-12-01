@@ -77,13 +77,23 @@ final class WorkloadRows {
     BsonDocument row(long key, int stringLength) {
         var random = new SplittableRandom(recipe.identity.seed() ^ key);
         var row = new BsonDocument("_id", new BsonInt64(key));
+        long compoundKey = 0;
         for (var field : fields.entrySet()) {
             String name = field.getKey();
             if (name.equals("_id")) {
                 continue;
             }
             if (name.equals(input.relationField())) {
-                row.put(name, new BsonInt64(referenceKey(key, random)));
+                long dimension = referenceKey(key, random);
+                if (recipe.joinVariant == WorkloadRecipe.JoinVariant.COMPOUND) {
+                    compoundKey = dimension - reference.firstKey();
+                    dimension = compoundKey / 2;
+                }
+                row.put(name, new BsonInt64(dimension));
+            } else if (recipe.joinVariant == WorkloadRecipe.JoinVariant.COMPOUND
+                    && (name.equals("tenant_id") || name.equals("customer_id"))) {
+                long index = reference == null ? key - input.firstKey() : compoundKey;
+                row.put(name, new BsonInt64(name.equals("tenant_id") ? index % 2 : index / 2));
             } else if (field.getValue() != ARRAY && !input.required().containsKey(name)
                     && random.nextInt(100) < recipe.scalar.nullPercent()) {
                 row.put(name, BsonNull.VALUE);
@@ -96,6 +106,11 @@ final class WorkloadRows {
 
     private long referenceKey(long key, SplittableRandom random) {
         long index = key - input.firstKey();
+        if (recipe.joinVariant == WorkloadRecipe.JoinVariant.LATE_DIMENSION) {
+            long matched = Math.max(1, (long) input.rows() * input.matchPercent() / 100);
+            return index < matched ? reference.firstKey() + index % reference.rows()
+                    : reference.firstKey() + reference.rows() + (index - matched) / recipe.factsPerLateDimension;
+        }
         if (input.nested()) {
             return reference.firstKey() + index / input.fanout() % reference.rows();
         }
@@ -127,6 +142,11 @@ final class WorkloadRows {
     }
 
     List<BsonDocument> mutation(long key, long ordinal, int stringLength) {
+        if (recipe.joinVariant == WorkloadRecipe.JoinVariant.REKEY) {
+            long original = referenceKey(key, new SplittableRandom(recipe.identity.seed() ^ key));
+            long replacement = reference.firstKey() + (original - reference.firstKey() + 1) % reference.rows();
+            return List.of(new BsonDocument("$set", new BsonDocument(input.relationField(), new BsonInt64(replacement))));
+        }
         var random = new SplittableRandom(recipe.identity.seed() ^ key ^ Long.rotateLeft(ordinal + 1, 29));
         int count = Math.max(1, Math.toIntExact(((long) mutable.size() * recipe.updatePercent + 50) / 100));
         var available = new ArrayList<>(mutable);
