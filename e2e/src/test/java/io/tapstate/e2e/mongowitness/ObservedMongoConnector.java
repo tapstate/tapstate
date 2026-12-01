@@ -13,11 +13,12 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
 import java.nio.file.StandardWatchEventKinds;
-import java.util.concurrent.TimeUnit;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
@@ -120,10 +121,7 @@ public final class ObservedMongoConnector implements TapConnector {
             var write = functions.getWriteRecordFunction();
             functions.supportWriteRecord((context, events, table, consumer) -> {
                 if (table.getId().equals(permit.getFileName().toString())) {
-                    // Consume one permit per write until the test removes the gate directory.
-                    while (Files.isDirectory(permit.getParent()) && !Files.deleteIfExists(permit)) {
-                        Thread.sleep(25);
-                    }
+                    awaitWritePermit(permit);
                 }
                 write.writeRecord(context, events, table, consumer);
             });
@@ -156,6 +154,29 @@ public final class ObservedMongoConnector implements TapConnector {
             return in == null ? null : Path.of(new String(in.readAllBytes(), StandardCharsets.UTF_8));
         } catch (IOException failure) {
             throw new AssertionError("cannot read witness path", failure);
+        }
+    }
+
+    private static void awaitWritePermit(Path permit) throws IOException, InterruptedException {
+        Path directory = permit.getParent();
+        if (!Files.isDirectory(directory) || Files.deleteIfExists(permit)) return;
+        try (var changes = directory.getFileSystem().newWatchService()) {
+            try {
+                directory.register(changes, StandardWatchEventKinds.ENTRY_CREATE);
+            } catch (NoSuchFileException released) {
+                return;
+            }
+            // Recheck after registration so a permit issued during setup is also consumed.
+            long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
+            while (Files.isDirectory(directory) && !Files.deleteIfExists(permit)) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) throw new AssertionError("snapshot fixture write permit was not released");
+                var changed = changes.poll(remaining, TimeUnit.NANOSECONDS);
+                if (changed != null) {
+                    changed.pollEvents();
+                    changed.reset();
+                }
+            }
         }
     }
 
