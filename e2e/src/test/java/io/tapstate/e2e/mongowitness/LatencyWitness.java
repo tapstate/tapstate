@@ -28,7 +28,11 @@ public final class LatencyWitness {
 
     static StreamReadFunction joinDimensionSource(Path file, StreamReadFunction delegate) {
         return source(file, delegate, true, event -> {
-            var row = event instanceof TapUpdateRecordEvent update ? update.getAfter() : null;
+            var row = switch (event) {
+                case TapInsertRecordEvent insert -> insert.getAfter();
+                case TapUpdateRecordEvent update -> update.getAfter();
+                default -> null;
+            };
             var score = row == null ? null : row.get("score");
             return identity(event) + "\t" + optionalNumber(score);
         });

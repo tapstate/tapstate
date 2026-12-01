@@ -327,6 +327,13 @@ The Join hot-update and Nest child-update cases compare hotspot selections with
 separately seeded uniform arms. The Nest fanout snapshot holds the root count
 fixed and compares ordinary and high children-per-root counts.
 
+The Join rekey backlog updates distinct fact keys to different existing
+dimensions. The composite-key backlog inserts facts sharing a customer ID
+across tenants. The late-dimension live case seeds four unmatched facts per
+future dimension and times each insertion through its last fact acknowledgement.
+Size a custom live window with enough unmatched facts for both warm-up and
+measurement.
+
 The operator suite covers supported pipeline shapes. The JS and double-map cases
 check that MongoDB preserves untouched Decimal128 values alongside script output.
 

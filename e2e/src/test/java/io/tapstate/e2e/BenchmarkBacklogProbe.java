@@ -24,6 +24,7 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
     enum Mode {
         DIRECT("mongo-backlog-pdk-ack-v1"),
         JOIN("mongo-join-backlog-pdk-upsert-ack-v1"),
+        JOIN_REKEY("mongo-join-backlog-pdk-rekey-ack-v1"),
         UNWIND("mongo-unwind-backlog-pdk-member-ack-v1"),
         AGGREGATE("mongo-aggregate-backlog-pdk-group-ack-v1"),
         NEST("mongo-nest-backlog-pdk-root-ack-v1");
@@ -103,6 +104,11 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
             }
             return reading;
         }
+        if (mode == Mode.JOIN_REKEY) {
+            var confirmations = rekeyConfirmations(BenchmarkLatencyProbe.read(sibling(".ack"), true));
+            return verifyOutputs(batch, records, confirmations, startEpochMillis, observedEpochMillis,
+                    expectsWrite, BenchmarkBacklogProbe::joinOutputIdentity, 2);
+        }
         if (mode != Mode.UNWIND) {
             return verify(batch, records, BenchmarkLatencyProbe.read(sibling(".ack"), true),
                     startEpochMillis, observedEpochMillis, expectsWrite, outputIdentity);
@@ -116,6 +122,20 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
 
     record OutputIdentity(Event event, int element) {}
     record OutputConfirmation(OutputIdentity identity, long ackMillis) {}
+
+    static List<OutputConfirmation> rekeyConfirmations(List<Confirmation> acknowledgements) {
+        // The fact primary key is unchanged. Projection refreshes both the old-bucket withdrawal
+        // and the new-bucket publication to the current row, so each source update confirms two upserts.
+        var occurrence = new HashMap<Event, Integer>();
+        var confirmations = new ArrayList<OutputConfirmation>();
+        for (var acknowledgement : acknowledgements) {
+            Event event = acknowledgement.event();
+            int delivery = occurrence.merge(event, 1, Integer::sum) - 1;
+            confirmations.add(new OutputConfirmation(new OutputIdentity(event, delivery), acknowledgement.ackMillis()));
+        }
+        return confirmations;
+    }
+
     record SourceRecord(String stream, Event event, BsonDocument token, long readEpochMillis) {}
     record SourceTail(int events, BsonDocument token, long readEpochMillis) {}
     record Reading(long durationMillis, long startEpochMillis, long targetAckEpochMillis,

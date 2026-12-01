@@ -15,10 +15,15 @@ import org.bson.BsonDocument;
 /** A dimension change completes when every joined fact that it affects is acknowledged. */
 final class BenchmarkJoinDimensionLatency {
     static final String PROTOCOL = "mongo-join-live-pdk-dimension-member-ack-v1";
+    static final String LATE_PROTOCOL = "mongo-join-live-pdk-late-dimension-member-ack-v1";
 
     record JoinedFact(long dimension, long score) {}
 
-    record Input(Map<Long, JoinedFact> initial, Map<Long, JoinedFact> verifiedFinal) {
+    record Input(Map<Long, JoinedFact> initial, Map<Long, JoinedFact> verifiedFinal, Map<Long, Long> unmatched) {
+        Input(Map<Long, JoinedFact> initial, Map<Long, JoinedFact> verifiedFinal) {
+            this(initial, verifiedFinal, Map.of());
+        }
+
         static Map<Long, JoinedFact> facts(Map<String, BsonDocument> joined) {
             var facts = new HashMap<Long, JoinedFact>();
             joined.values().forEach(row -> facts.put(row.getNumber("_id").longValue(),
@@ -47,7 +52,7 @@ final class BenchmarkJoinDimensionLatency {
             var score = number(fields[3]);
             var token = BsonDocument.parse(fields[5]);
             long readMillis = Long.parseLong(fields[6]);
-            if (event.operation() < 1 || (event.operation() == 2) != (score == null)
+            if (event.operation() < 0 || event.operation() > 2 || (event.operation() == 2) != (score == null)
                     || readMillis < event.epochMillis() || !tokenSet.add(token) || !changedDimensions.add(event.key())) {
                 throw new IllegalArgumentException("Join dimension changes must have distinct keys and source positions");
             }
@@ -74,6 +79,19 @@ final class BenchmarkJoinDimensionLatency {
                 expected.put(key, new JoinedFact(joined.dimension(), change.score()));
             }
         });
+        input.unmatched().forEach((key, dimension) -> {
+            var change = changesByDimension.get(dimension);
+            if (change == null) return;
+            if (change.event().operation() != 0 || input.initial().containsKey(key)) {
+                throw new IllegalArgumentException("A pending fact must be matched by a new dimension");
+            }
+            required.put(key, change);
+            producingGroups.add(change.event());
+            expected.put(key, new JoinedFact(dimension, change.score()));
+        });
+        if (!input.unmatched().isEmpty() && producingGroups.size() != changes.size()) {
+            throw new IllegalArgumentException("Every inserted late dimension must match preloaded facts");
+        }
         if (!expected.equals(input.verifiedFinal())) {
             throw new IllegalArgumentException("Join dimension replay did not match independently verified joined rows");
         }

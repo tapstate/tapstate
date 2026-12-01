@@ -90,6 +90,21 @@ class BenchmarkBacklogProbeTest {
     }
 
     @Test
+    void joinRekeyRequiresBothUpsertDeliveriesForEachFact() {
+        var records = List.of(LEFT, RIGHT);
+        var secondLeft = new Confirmation(LEFT.event(), 2_023);
+        var secondRight = new Confirmation(RIGHT.event(), 2_025);
+        var confirmed = BenchmarkBacklogProbe.rekeyConfirmations(List.of(LEFT_ACK, RIGHT_ACK, secondLeft, secondRight));
+        var result = BenchmarkBacklogProbe.verifyOutputs(batch(), records, confirmed, 2_000, 2_100,
+                event -> true, BenchmarkBacklogProbe::joinOutputIdentity, 2);
+        assertEquals(25, result.durationMillis());
+        assertEquals(4, result.confirmedWrites());
+        var wrong = BenchmarkBacklogProbe.rekeyConfirmations(List.of(LEFT_ACK, RIGHT_ACK, secondLeft, secondLeft));
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkBacklogProbe.verifyOutputs(batch(), records,
+                wrong, 2_000, 2_100, event -> true, BenchmarkBacklogProbe::joinOutputIdentity, 2));
+    }
+
+    @Test
     void unwindRequiresEachExpandedMemberEvenWhenTheConfirmationCountMatches() {
         var acknowledgements = new ArrayList<OutputConfirmation>();
         for (SourceRecord record : List.of(LEFT, RIGHT)) {

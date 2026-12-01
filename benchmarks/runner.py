@@ -28,6 +28,7 @@ OPERATOR_SPECS = {
     "map-basic", "filter-basic", "js-basic", "unwind-basic", "union-basic", "join-basic", "nest-basic",
     "aggregate-basic",
     "mixed-double-map", "join-hot-update", "nest-child-update",
+    "join-rekey", "join-composite-key", "join-late-dimension",
 }
 DIMENSIONS = {
     "group", "operators", "phase", "mode", "profile", "source", "target",
@@ -44,6 +45,7 @@ LOAD_DEFAULTS = {
     "mix": None,
 }
 MAX_FIXTURE_INTEGER = 2**31 - 1
+JOIN_LATE_DIMENSION = "join.live.late-dimension.standard"
 
 
 def select(cases, explicit, where, suite, *, allow_empty=False):
@@ -111,7 +113,19 @@ def identity(catalog):
 
 def make_entries(cases, args):
     load = {name: getattr(args, name, default) for name, default in LOAD_DEFAULTS.items()}
-    return [{"case": case, "scale": "qualification", **load} for case in cases]
+    entries = [{"case": case, "scale": "qualification", **load} for case in cases]
+    for entry in entries:
+        if entry["case"]["id"] == JOIN_LATE_DIMENSION and not hasattr(args, "rows"):
+            entry["rows"] = max(entry["rows"], late_dimension_minimum_rows(entry))
+    return entries
+
+
+def late_dimension_minimum_rows(entry):
+    parameters = entry["case"]["workload_spec"]["scenario"]["parameters"]
+    events = entry["rate"] * (entry["warmup_seconds"] + entry["measurement_seconds"])
+    unmatched = events * parameters["facts_per_late_dimension"]
+    unmatched_percent = 100 - parameters["match_percent"]
+    return max(unmatched + 1, (unmatched * 100 + unmatched_percent - 1) // unmatched_percent)
 
 
 def resolve_entries(cases, args):
@@ -165,6 +179,8 @@ def checked_entries(entries):
         for name in LOAD_DEFAULTS:
             if name != "mix" and (type(entry[name]) is not int or not 1 <= entry[name] <= MAX_FIXTURE_INTEGER):
                 raise ValueError(f"--{name.replace('_', '-')} must fit a positive signed 32-bit integer")
+        if case["id"] == JOIN_LATE_DIMENSION and entry["rows"] < late_dimension_minimum_rows(entry):
+            raise ValueError(f"{JOIN_LATE_DIMENSION} needs enough facts for the warm-up and measurement dimension inserts")
         if entry["mix"] is not None:
             source = case["workload_spec"].get("incremental", {})
             if not source.get("allow_manual_mix_override", False):

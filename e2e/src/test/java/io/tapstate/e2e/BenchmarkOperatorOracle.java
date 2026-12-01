@@ -49,18 +49,9 @@ final class BenchmarkOperatorOracle {
             });
             case "union-basic" -> source.forEach((table, rows) ->
                     rows.forEach(row -> put(result, table + "/" + key(row, "_id"), row)));
-            case "join-basic", "join-hot-update", "join-steady-state", "join-lifecycle-release" -> {
-                var byKey = new HashMap<Long, BsonDocument>();
-                source.get("dimensions").forEach(row -> byKey.put(number(row, "_id"), row));
-                for (var fact : source.get("facts")) {
-                    var dimension = byKey.get(number(fact, "dimension_id"));
-                    if (dimension != null) {
-                        put(result, key(fact, "_id"), new BsonDocument("_id", fact.get("_id"))
-                                .append("dimension_id", fact.get("dimension_id"))
-                                .append("fact_value", fact.get("payload")).append("dimension_value", dimension.get("score")));
-                    }
-                }
-            }
+            case "join-basic", "join-hot-update", "join-steady-state", "join-lifecycle-release",
+                    "join-rekey", "join-composite-key", "join-late-dimension" ->
+                    join(source, result, scenario.equals("join-composite-key"));
             case "nest-basic", "nest-child-update", "nest-fanout" -> {
                 var children = new HashMap<Long, List<BsonValue>>();
                 for (var row : source.get("children")) {
@@ -75,6 +66,32 @@ final class BenchmarkOperatorOracle {
             default -> throw new AssertionError(scenario);
         }
         return result;
+    }
+
+    private record JoinKey(long customer, long tenant) {}
+
+    private static void join(Map<String, List<BsonDocument>> source, Map<String, BsonDocument> result, boolean compound) {
+        var byKey = new HashMap<JoinKey, BsonDocument>();
+        source.get("dimensions").forEach(row -> {
+            var dimensionKey = new JoinKey(number(row, compound ? "customer_id" : "_id"),
+                    compound ? number(row, "tenant_id") : 0);
+            if (byKey.putIfAbsent(dimensionKey, row) != null) {
+                throw new IllegalArgumentException("Join benchmark dimensions have duplicate keys: " + dimensionKey);
+            }
+        });
+        for (var fact : source.get("facts")) {
+            var factKey = new JoinKey(number(fact, "dimension_id"), compound ? number(fact, "tenant_id") : 0);
+            var dimension = byKey.get(factKey);
+            if (dimension == null) {
+                continue;
+            }
+            var output = new BsonDocument("_id", fact.get("_id")).append("dimension_id", fact.get("dimension_id"))
+                    .append("fact_value", fact.get("payload")).append("dimension_value", dimension.get("score"));
+            if (compound) {
+                output.put("tenant_id", fact.get("tenant_id"));
+            }
+            put(result, key(fact, "_id"), output);
+        }
     }
 
     static String difference(BenchmarkOperators operators, MongoDatabase database, Map<String, BsonDocument> expected) {

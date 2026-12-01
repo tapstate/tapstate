@@ -287,7 +287,8 @@ class BenchmarkRunIT {
         boolean unwindLatency = caseId.equals("unwind.live.basic.standard");
         boolean joinWideLatency = caseId.equals("join.live.hot-update.wide")
                 && evidence.request.getBoolean("join_wide_latency_probe", org.bson.BsonBoolean.FALSE).getValue();
-        boolean joinDimensionLatency = caseId.equals("join.live.hot-update.standard") || joinWideLatency;
+        boolean joinLateDimension = caseId.equals("join.live.late-dimension.standard");
+        boolean joinDimensionLatency = caseId.equals("join.live.hot-update.standard") || joinWideLatency || joinLateDimension;
         boolean aggregateLatency = caseId.equals("aggregate.live.basic.standard");
         boolean nestLatency = caseId.equals("nest.live.basic.standard") || caseId.equals("nest.live.child-update.standard");
         boolean copyLatency = operators == null
@@ -298,7 +299,8 @@ class BenchmarkRunIT {
                 && (mapLatency || jsLatency || filteredLatency || copyLatency || unionLatency || unwindLatency
                         || aggregateLatency || nestLatency || joinDimensionLatency);
         BenchmarkBacklogProbe.Mode backlogProof = switch (caseId) {
-            case "join.backlog.basic.standard" -> BenchmarkBacklogProbe.Mode.JOIN;
+            case "join.backlog.basic.standard", "join.backlog.composite-key.standard" -> BenchmarkBacklogProbe.Mode.JOIN;
+            case "join.backlog.rekey.standard" -> BenchmarkBacklogProbe.Mode.JOIN_REKEY;
             case "unwind.backlog.basic.standard" -> BenchmarkBacklogProbe.Mode.UNWIND;
             case "aggregate.backlog.basic.standard" -> BenchmarkBacklogProbe.Mode.AGGREGATE;
             case "nest.backlog.basic.standard" -> BenchmarkBacklogProbe.Mode.NEST;
@@ -307,7 +309,8 @@ class BenchmarkRunIT {
         boolean backlogProbe = evidence.request.getBoolean("backlog_completion_probe", org.bson.BsonBoolean.FALSE).getValue()
                 && List.of("copy.backlog.fixed-iud.standard", "filter.backlog.basic.standard",
                         "union.backlog.basic.standard", "map.backlog.basic.standard", "js.backlog.basic.standard",
-                        "join.backlog.basic.standard", "unwind.backlog.basic.standard",
+                        "join.backlog.basic.standard", "join.backlog.rekey.standard", "join.backlog.composite-key.standard",
+                        "unwind.backlog.basic.standard",
                         "aggregate.backlog.basic.standard", "nest.backlog.basic.standard").contains(caseId);
         boolean snapshotMode = text(definition, "mode").equals("snapshot");
         String spec = text(definition, "spec");
@@ -370,6 +373,7 @@ class BenchmarkRunIT {
                 case "union.live.basic.standard" -> BenchmarkLatencyProbe.UNION_PROTOCOL;
                 case "unwind.live.basic.standard" -> BenchmarkLatencyProbe.UNWIND_PROTOCOL;
                 case "join.live.hot-update.standard", "join.live.hot-update.wide" -> BenchmarkJoinDimensionLatency.PROTOCOL;
+                case "join.live.late-dimension.standard" -> BenchmarkJoinDimensionLatency.LATE_PROTOCOL;
                 case "aggregate.live.basic.standard" -> BenchmarkAggregateLiveLatency.PROTOCOL;
                 case "nest.live.basic.standard", "nest.live.child-update.standard" -> BenchmarkNestLiveLatency.PROTOCOL;
                 default -> BenchmarkLatencyProbe.PROTOCOL;
@@ -1221,9 +1225,21 @@ class BenchmarkRunIT {
         evidence.window("warmup");
         boolean aggregateLatency = latencyProbe != null && operators.scenario.equals("aggregate-basic");
         boolean nestLatency = latencyProbe != null && List.of("nest-basic", "nest-child-update").contains(operators.scenario);
-        boolean joinDimensionLatency = latencyProbe != null && operators.scenario.equals("join-hot-update");
+        boolean joinLateDimension = operators.scenario.equals("join-late-dimension");
+        boolean joinDimensionLatency = latencyProbe != null
+                && (operators.scenario.equals("join-hot-update") || joinLateDimension);
         Map<Long, BenchmarkJoinDimensionLatency.JoinedFact> joinInitial = joinDimensionLatency
                 ? BenchmarkJoinDimensionLatency.Input.facts(readyState) : Map.of();
+        var unmatchedJoinFacts = new LinkedHashMap<Long, Long>();
+        if (joinDimensionLatency && joinLateDimension) {
+            source.getCollection("facts", BsonDocument.class).find()
+                    .projection(new BsonDocument("dimension_id", new BsonInt32(1))).forEach(row -> {
+                        long key = row.getNumber("_id").longValue();
+                        if (!joinInitial.containsKey(key)) {
+                            unmatchedJoinFacts.put(key, row.getNumber("dimension_id").longValue());
+                        }
+                    });
+        }
         Map<String, BsonDocument> nestInitial = nestLatency ? operators.expected(source) : Map.of();
         var nestCounterStart = nestLatency ? BenchmarkNestLiveLatency.counter(control, PIPELINE) : null;
         var nestWarmBoundary = new BenchmarkNestLiveLatency.CountBoundary[1];
@@ -1306,7 +1322,10 @@ class BenchmarkRunIT {
             var verifiedFinal = BenchmarkJoinDimensionLatency.Input.facts(expected);
             evidence.result.put("join_live_initial_facts", joinInitial);
             evidence.result.put("join_live_verified_final_facts", verifiedFinal);
-            var input = new BenchmarkJoinDimensionLatency.Input(joinInitial, verifiedFinal);
+            if (joinLateDimension) {
+                evidence.result.put("join_live_initial_unmatched_facts", unmatchedJoinFacts);
+            }
+            var input = new BenchmarkJoinDimensionLatency.Input(joinInitial, verifiedFinal, unmatchedJoinFacts);
             recordLiveLatency(entry, run, evidence, latencyProbe, null, null, input);
         } else if (latencyProbe != null) {
             recordLiveLatency(entry, run, evidence, latencyProbe);
