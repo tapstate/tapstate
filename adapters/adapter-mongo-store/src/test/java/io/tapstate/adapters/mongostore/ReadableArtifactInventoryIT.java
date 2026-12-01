@@ -21,10 +21,12 @@ class ReadableArtifactInventoryIT {
     static MongoClient client;
     static final DslParser parser=new DslParser();
     @BeforeAll static void start() {
-        mongo=new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
+        mongo=new MongoDBContainer(DockerImageName.parse(System.getProperty("tapstate.test.inventory.mongo-image", "mongo:7.0"))
+                    .asCompatibleSubstituteFor("mongo"))
             .withTmpFs(Map.of("/data/db","rw","/data/configdb","rw"))
             .withCreateContainerCmdModifier(cmd->cmd.getHostConfig().withMemory(768L*1024*1024).withNanoCPUs(1_000_000_000L))
             .withCommand("--replSet","docker-rs","--bind_ip_all","--wiredTigerCacheSizeGB","0.25");
+        io.tapstate.testsupport.ContainerLabels.configure(mongo);
         mongo.start();client=MongoClients.create(mongo.getReplicaSetUrl());
     }
     @AfterAll static void stop() {if(client!=null)client.close();if(mongo!=null)mongo.close();}
@@ -123,13 +125,63 @@ class ReadableArtifactInventoryIT {
             var cipher=new SourceConfigCipher(new byte[32]);var codec=new EncryptedArtifactCodec(cipher);
             Resource view=parser.parse("version: tapstate/v1\nkind: view\nid: item02\nprimary_key: id\n");
             SystemCollections.VIEW_DEFINITIONS.on(db).insertOne(codec.encode(view));
-            SystemCollections.SERVE_DEFINITIONS.on(db).insertOne(codec.encode(serve("item2")));
             var store=new MongoConfigurationArtifactStore(client,db,cipher);
+            SystemCollections.SERVE_DEFINITIONS.on(db).insertOne(
+                    new Document("_id", "unreadable").append("kind", "serve").append("body", "corrupt"));
+            assertThat(store.readableInventory().resources()).containsExactly(view);
+            SystemCollections.SERVE_DEFINITIONS.on(db).insertOne(codec.encode(serve("item2")));
             var existing=baseline(store);
             assertThat(existing).containsExactly(view);
             assertThat(store.listReadable()).containsExactlyElementsOf(existing);
             assertThat(store.readableInventory().exactLookupIds()).containsExactly("item02");
         } finally {db.drop();}
+    }
+
+    @Test void fullInventoryUsesBoundedBatchesAndKeepsScanOrder() {
+        withStore((unused, db, codec) -> {
+            Resource source = new SourceResource("src", null, "mongodb", Map.of(), null, null, null, null);
+            SystemCollections.SOURCES.on(db).insertOne(codec.encode(source));
+            var serves = java.util.stream.IntStream.range(0, 70).mapToObj(i -> serve("sink-" + i)).toList();
+            SystemCollections.SERVE_DEFINITIONS.on(db).insertMany(serves.stream().map(codec::encode).toList());
+            var settings = com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(mongo.getReplicaSetUrl()))
+                    .addCommandListener(MongoCommandObservation.LISTENER).build();
+            try (var reader = MongoClients.create(settings); var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                var store = new MongoConfigurationArtifactStore(reader, reader.getDatabase(db.getName()), new SourceConfigCipher(new byte[32]));
+                var inventory = store.readableInventory();
+                var expected = new ArrayList<Resource>();
+                expected.add(source);
+                expected.addAll(serves);
+                assertThat(inventory.resources()).containsExactlyElementsOf(expected);
+                assertThat(inventory.exactLookupIds()).containsExactlyInAnyOrderElementsOf(
+                        expected.stream().map(Resource::id).toList());
+                assertThat(diagnostics.snapshot()).containsEntry("complete", true);
+                var groups = (List<?>) diagnostics.snapshot().get("mongo_groups");
+                assertThat(commands(groups, "find")).as("one scan per resource collection").isEqualTo(5);
+                assertThat(commands(groups, "aggregate")).as("two bounded batches in each nonempty collection").isEqualTo(4);
+            }
+        });
+    }
+
+    @Test void aliasAcrossBatchesFallsBackToCollectionLocalPointLookups() throws Exception {
+        withStore((store, db, codec) -> {
+            db.createCollection(SystemCollections.VIEW_DEFINITIONS.collectionName(), new com.mongodb.client.model.CreateCollectionOptions()
+                    .collation(com.mongodb.client.model.Collation.builder().locale("en")
+                            .collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
+            Resource view = parser.parse("version: tapstate/v1\nkind: view\nid: Alias\nprimary_key: id\n");
+            SystemCollections.VIEW_DEFINITIONS.on(db).insertOne(codec.encode(view));
+            var serves = java.util.stream.IntStream.range(0, 64).mapToObj(i -> serve("sink-" + i)).toList();
+            SystemCollections.SERVE_DEFINITIONS.on(db).insertMany(serves.stream().map(codec::encode).toList());
+            SystemCollections.SERVE_DEFINITIONS.on(db).insertOne(codec.encode(serve("alias")));
+            var inventory = store.readableInventory();
+            assertThat(inventory.resources()).containsExactlyElementsOf(baseline(store));
+            assertThat(inventory.exactLookupIds()).hasSize(65).contains("Alias").doesNotContain("alias");
+        });
+    }
+
+    private static long commands(List<?> groups, String command) {
+        return groups.stream().map(Map.class::cast).filter(group -> command.equals(group.get("command")))
+                .mapToLong(group -> ((Number) group.get("started")).longValue()).sum();
     }
 
     @Test void draftSliceReadsOnlyItsDependenciesAndFallsBackForCollatedAliases() {

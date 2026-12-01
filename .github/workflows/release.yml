@@ -1,4 +1,4 @@
-# Making a release, end to end, from two answers a person gives and nothing else.
+# Making a release from a pinned commit with optional pre-publication checks.
 #
 # The person says how big the change is (`bump`) and, if it is not the tip of the default branch,
 # which commit ships (`commit`). Everything else is worked out: the version number, every file that
@@ -6,9 +6,9 @@
 #
 # One dispatch, two halves, with a person in the middle:
 #
-#   1. machine   pin the source and version -> require full Nightly Test for that source -> package
+#   1. machine   pin the source and version -> check main CI and Nightly when enabled -> package
 #                four native CLI binaries and both image architectures -> verify the distribution
-#                -> create a DRAFT release -> build and push the pinned Cloud dev candidate
+#                -> create a DRAFT release -> optionally build and push the pinned Cloud dev candidate
 #   2. person    validate the Cloud dev image by digest, then read the draft on the Releases page,
 #                edit the body if it needs it, and Approve or Reject in Actions
 #   3. machine   publish the draft, which creates the tag -> push the image archive -> point the
@@ -46,6 +46,18 @@ on:
         description: "Which commit ships. Leave empty for the tip of the default branch."
         type: string
         required: false
+      check-main-ci:
+        description: "Require the default branch's CI checks on the pinned commit."
+        type: boolean
+        default: true
+      check-nightly:
+        description: "Require a full Nightly Test run on the pinned commit."
+        type: boolean
+        default: true
+      build-cloud-dev:
+        description: "Build, publish and register the Cloud dev candidate for approval."
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -73,6 +85,7 @@ jobs:
       version: ${{ steps.next.outputs.version }}
       tag: ${{ steps.next.outputs.tag }}
       is_latest: ${{ steps.next.outputs.is_latest }}
+      release_sonar: ${{ steps.sonar-profile.outputs.enabled }}
       sha: ${{ steps.sha.outputs.sha }}
       web_sha: ${{ steps.web-pin.outputs.sha }}
       # The tag the version was counted up from. Two jobs downstream need the same range -- the
@@ -104,6 +117,23 @@ jobs:
 
       - id: next
         run: .github/scripts/next-version.sh "${{ inputs.bump }}" HEAD >> "$GITHUB_OUTPUT"
+
+      - name: Check whether the pinned CI supports release SonarQube
+        id: sonar-profile
+        run: |
+          # A release may select a commit with the old tag-triggered CI.
+          if grep -q '^      release-sonar:' .github/workflows/ci.yml; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check required main CI on the pinned commit
+        if: inputs.check-main-ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          .github/scripts/checks-on-commit.sh \
+            --sha "${{ steps.sha.outputs.sha }}" \
+            --from-ruleset "${{ github.event.repository.default_branch }}"
 
       # A patch is cherry-picked onto a line that has been overtaken, and a changeset riding along on
       # one is the failure nothing downstream can see: 0.5.1 takes a database to changeset 8, and
@@ -222,6 +252,7 @@ jobs:
 
   nightly:
     needs: version
+    if: inputs.check-nightly
     name: Require full Nightly Test for the pinned commit
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -247,6 +278,10 @@ jobs:
 
   cli-native:
     needs: [version, nightly]
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && (needs.nightly.result == 'success' || (!inputs.check-nightly && needs.nightly.result == 'skipped'))
     uses: ./.github/workflows/cli-native.yml
     with:
       source-sha: ${{ needs.version.outputs.sha }}
@@ -255,6 +290,10 @@ jobs:
 
   release-images:
     needs: [version, nightly]
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && (needs.nightly.result == 'success' || (!inputs.check-nightly && needs.nightly.result == 'skipped'))
     uses: ./.github/workflows/release-images.yml
     with:
       source-sha: ${{ needs.version.outputs.sha }}
@@ -267,6 +306,12 @@ jobs:
 
   gates:
     needs: [version, nightly, cli-native, release-images]
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && (needs.nightly.result == 'success' || (!inputs.check-nightly && needs.nightly.result == 'skipped'))
+      && needs.cli-native.result == 'success'
+      && needs.release-images.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -305,7 +350,16 @@ jobs:
             echo
             echo "| | gate | where it was decided |"
             echo "|---|---|---|"
-            echo "| 2 | full Nightly Test green on the pinned source | \`nightly\` |"
+            if [ "${{ inputs.check-main-ci }}" = true ]; then
+              echo "| 1 | required main CI green on the pinned source | \`version\` |"
+            else
+              echo "| 1 | required main CI | skipped by dispatch input |"
+            fi
+            if [ "${{ inputs.check-nightly }}" = true ]; then
+              echo "| 2 | full Nightly Test green on the pinned source | \`nightly\` |"
+            else
+              echo "| 2 | full Nightly Test | skipped by dispatch input |"
+            fi
             echo "| 3 | distribution complete | \`draft\`, before the release is assembled |"
             echo "| 4 | documentation for the range has landed | this job |"
             echo "| 5 | release notes assemble | draft, before the release is assembled |"
@@ -317,6 +371,11 @@ jobs:
     # The version job already checked that the selected product commit belongs to main's history.
     # The draft waits for the applicable release gates and checks distribution completeness.
     needs: [version, draft]
+    if: >-
+      !cancelled()
+      && inputs.build-cloud-dev
+      && needs.version.result == 'success'
+      && needs.draft.result == 'success'
     permissions:
       contents: read
       packages: write
@@ -329,6 +388,13 @@ jobs:
 
   draft:
     needs: [version, cli-native, release-images, gates]
+    # The default success() also considers Nightly through these dependencies.
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && needs.cli-native.result == 'success'
+      && needs.release-images.result == 'success'
+      && needs.gates.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write   # create the draft release
@@ -445,8 +511,13 @@ jobs:
             echo "### Draft ${{ needs.version.outputs.tag }} is ready for review"
             echo
             echo "[Read it here](${{ steps.create.outputs.url }}), edit the body if it needs editing,"
-            echo "Validate the Cloud dev candidate by the digest in the cloud-dev job summary,"
-            echo "then come back to this run and Approve or Reject. Approval waits for Cloud dev publication and registration."
+            if [ "${{ inputs.build-cloud-dev }}" = true ]; then
+              echo "Validate the Cloud dev candidate by the digest in the cloud-dev job summary."
+              echo "Approval waits for Cloud dev publication and registration."
+            else
+              echo "Cloud dev candidate validation was skipped by dispatch input."
+            fi
+            echo "Come back to this run and Approve or Reject."
             echo
             echo "Reject deletes the draft and release pins; no release tag or production image is published."
             echo "Dev validation artifacts remain; the next dispatch works out ${{ needs.version.outputs.tag }} again."
@@ -462,6 +533,11 @@ jobs:
     # deployment branch policy limiting it to the default branch: a release can legitimately be built
     # from an older line's branch, and the policy would refuse exactly those.
     needs: [version, draft, cloud-dev]
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && needs.draft.result == 'success'
+      && (needs.cloud-dev.result == 'success' || (!inputs.build-cloud-dev && needs.cloud-dev.result == 'skipped'))
     runs-on: ubuntu-latest
     environment: release
     steps:
@@ -485,6 +561,12 @@ jobs:
 
   publish:
     needs: [version, draft, approve]
+    # Nightly and Cloud dev may have been skipped before the required approval.
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && needs.draft.result == 'success'
+      && needs.approve.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: read    # the draft is published with the app token below, never with this one
@@ -591,6 +673,10 @@ jobs:
     # and for the documentation repository the tag is not bookkeeping but the thing that makes the
     # documentation public, which must not happen ahead of the release it documents.
     needs: [version, publish]
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && needs.publish.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write   # deleting tapstate's own release branch at the end
@@ -643,6 +729,11 @@ jobs:
     # Only release publishes this public package. Approval precedes every registry write; the
     # authenticated archive is the exact one checked before approval, never rebuilt here.
     needs: [version, release-images, satellites]
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && needs.release-images.result == 'success'
+      && needs.satellites.result == 'success'
     runs-on: ubuntu-latest
     environment: cloud-ghcr-release
     concurrency:
@@ -736,6 +827,10 @@ jobs:
     # by the time this runs; holding it back over a roadmap that can be corrected by hand would trade
     # something that cannot be undone for something that can.
     needs: [version, publish]
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && needs.publish.result == 'success'
     continue-on-error: true
     runs-on: ubuntu-latest
     permissions:
@@ -789,7 +884,11 @@ jobs:
     # and installs. That is why an app token is enough and no admin credential is wanted here -- this
     # pull request goes through the same checks as any other, and is allowed to wait.
     needs: [version, publish]
-    if: needs.version.outputs.is_latest == 'true'
+    if: >-
+      !cancelled()
+      && needs.version.result == 'success'
+      && needs.publish.result == 'success'
+      && needs.version.outputs.is_latest == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read   # everything this job writes, it writes with the app token below
@@ -855,6 +954,36 @@ jobs:
 
             none -- version pins only, no user-visible change.
 
+  release-sonar:
+    name: Refresh SonarQube main
+    needs: [version, publish, satellites, cloud-ghcr, roadmap, write-back]
+    if: >-
+      !cancelled()
+      && needs.publish.result == 'success'
+      && needs.version.outputs.is_latest == 'true'
+      && needs.version.outputs.release_sonar == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    concurrency:
+      group: release-sonar-${{ needs.version.outputs.tag }}
+      queue: max
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release-sonar.py
+          sparse-checkout-cone-mode: false
+      - name: Refresh or retry analysis for the published tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          SOURCE_SHA: ${{ needs.version.outputs.sha }}
+        run: python3 .github/scripts/release-sonar.py "$TAG" "$SOURCE_SHA"
+
   cleanup:
     # However the attempt ended. An attempt is atomic: what it pinned is either released or thrown
     # away, and no branch outlives it -- a leftover one is not a pin anybody still needs, it is the
@@ -870,7 +999,7 @@ jobs:
     # Guarded on the version output rather than on the pin job's result: a pin that failed part way
     # through creating four refs is exactly the case with orphans to clear, and its job result is
     # `failure`. The output exists as soon as the version was computed, which is before any ref.
-    needs: [version, nightly, cloud-dev, draft, approve, publish, satellites, cloud-ghcr, roadmap, write-back]
+    needs: [version, nightly, cloud-dev, draft, approve, publish, satellites, cloud-ghcr, roadmap, write-back, release-sonar]
     if: >-
       always()
       && needs.version.outputs.version != ''
