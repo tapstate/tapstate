@@ -7,6 +7,7 @@ import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.spi.store.*;
@@ -434,6 +435,7 @@ class PipelineLaunchLatencyIT {
         final Object original;
         ExecutorService proofWorker;
         Future<?> proof;
+        private boolean heldProofReadExpired;
 
         PositionReadBarrier(ProcessObservationWriter writer) throws Exception {
             publisher = writer;
@@ -468,7 +470,10 @@ class PipelineLaunchLatencyIT {
                     new Class<?>[]{DeadlineWorkloadClaimStore.class}, (ignored, method, arguments) -> {
                         if (method.getName().equals("withDeadline") && Thread.currentThread() == selected.get()) {
                             blocked.set(true); entered.countDown();
-                            try { release.await(); }
+                            try {
+                                release.await();
+                                heldProofReadExpired = System.nanoTime() - (long) arguments[0] >= 0;
+                            }
                             finally { if (release.getCount() != 0) prematureExit.set(true); blocked.set(false); }
                         }
                         try { return method.invoke(original, arguments); }
@@ -546,6 +551,12 @@ class PipelineLaunchLatencyIT {
             if (proofWorker != null) {
                 proofWorker.shutdown();
                 try { proof.get(10, TimeUnit.SECONDS); }
+                catch (ExecutionException failure) {
+                    // The test may hold this read past its own deadline while the other pipeline delivers.
+                    if (!(heldProofReadExpired && failure.getCause() instanceof TapstateException fenced
+                            && fenced.code() == IoError.WORKLOAD_CLAIM_FENCED
+                            && fenced.getCause() instanceof TimeoutException)) throw failure;
+                }
                 finally { assertThat(proofWorker.awaitTermination(10, TimeUnit.SECONDS)).isTrue(); }
             }
         }
