@@ -1,8 +1,10 @@
 package io.tapstate.e2e;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.tapstate.e2e.BenchmarkAggregateLiveLatency.Input;
 import io.tapstate.e2e.BenchmarkLatencyProbe.Confirmation;
 import io.tapstate.e2e.BenchmarkLatencyProbe.Event;
@@ -32,6 +34,26 @@ class BenchmarkAggregateLiveLatencyTest {
         var result = replay(List.of("0/1/3\t1000\t1100", "0/2/10\t3000\t3500"), 4_000);
         assertEquals(List.of(new LiveLatencyEligibility.Sample("0/1", 1_500_000_000)), result.latencies());
         assertEquals(new BenchmarkAggregateLiveLatency.Evidence(2, 2, 1, 1, 1, 0, 0), result.evidence());
+    }
+
+    @Test
+    void matchingGroupStateReportsReplayCoverageWithoutClaimingIndividualConfirmations() {
+        // Three changes have the same final count and sum as the middle change alone.
+        var source = List.of(
+                "1\t2\t2000\t10\t11\trecords\t{\"_data\":\"a\"}\t2010",
+                "1\t4\t2000\t20\t22\trecords\t{\"_data\":\"b\"}\t2510",
+                "1\t6\t3000\t30\t29\trecords\t{\"_data\":\"c\"}\t3010");
+        var scored = history(new Operations(0, 3, 0), position("a", 2), position("c", 3),
+                new Event(1, 2, 2000), new Event(1, 4, 2000), new Event(1, 6, 3000));
+        var result = BenchmarkAggregateLiveLatency.replay(
+                new Input(Map.of(2L, 10L, 4L, 20L, 6L, 30L), Map.of("0", List.of(3L, 62L)), 2, 1),
+                source, List.of("0/3/62\t3000\t3500"), history(new Operations(0, 0, 0), null, null),
+                scored, 2_000, 4_000, 4_000);
+        assertEquals(List.of(new LiveLatencyEligibility.Sample("0/0", 1_500_000_000)), result.latencies());
+        var evidence = new ObjectMapper().valueToTree(result.evidence());
+        assertEquals(1, evidence.path("confirmedGroups").asInt());
+        assertFalse(evidence.has("confirmedSourceEvents"));
+        assertEquals(3, evidence.path("sourceEventsInSampledGroups").asInt());
     }
 
     @Test

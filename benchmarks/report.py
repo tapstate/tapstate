@@ -177,7 +177,7 @@ def summarize_repeats(results):
             conditions = {key: row[key] for key in (*CASE_CONDITIONS, "run_id")}
             conditions["op_boot_sha256"] = arm.get("op_boot_sha256")
             conditions.update({key: arm[key] for key in ARM_CONDITIONS if key in arm})
-            for metric, value, source in eligible_metrics(arm):
+            for metric, value, source in comparison_metrics(arm):
                 if valid_metric_value(metric, value):
                     binding = {**conditions, **metric_conditions(arm, metric), "metric_source": source}
                     key = row["case_id"], name, metric, catalog.digest(binding)
@@ -198,10 +198,13 @@ COMPLETION_PROBES = {
 }
 
 
+def comparison_metrics(arm):
+    # The original slow-target pairing rule excluded comparisons even when an arm's samples were valid.
+    if arm.get("paired_source_comparable") is not False:
+        yield from eligible_metrics(arm)
+
+
 def eligible_metrics(arm):
-    # Older slow-target results carry an explicit exclusion from the original pairing rule.
-    if arm.get("paired_source_comparable") is False:
-        return
     probe = COMPLETION_PROBES.get(arm.get("mode"))
     if probe and probe[0] in arm:
         completion_key, identity_key, source = probe
@@ -325,9 +328,9 @@ def compare(row, baseline, environment):
     comparisons = {}
     for name, arm in arms.items():
         ref = refs[name]
-        reference_metrics = {(metric, source): value for metric, value, source in eligible_metrics(ref)}
+        reference_metrics = {(metric, source): value for metric, value, source in comparison_metrics(ref)}
         arm_result = {}
-        for metric, observed, source in eligible_metrics(arm):
+        for metric, observed, source in comparison_metrics(arm):
             conditions = metric_conditions(arm, metric)
             if conditions == metric_conditions(ref, metric):
                 binding = {
@@ -364,7 +367,7 @@ def compare_reference(row, reference, kind, policy):
     comparisons = {}
     unavailable = {}
     for name, arm in arms_for(row).items():
-        if arm.get("status") != "completed":
+        if arm.get("status") != "completed" or arm.get("paired_source_comparable") is False:
             continue
         groups_by_metric = reference["arms"][name]["metrics"]
         arm_results = {}

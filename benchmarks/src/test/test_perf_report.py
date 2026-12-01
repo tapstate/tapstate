@@ -381,6 +381,21 @@ class PerfReportTest(unittest.TestCase):
         self.assertEqual("no-eligible-observation", row["comparisons"]["status"])
         self.assertEqual({}, result["statistics"])
 
+    def test_legacy_excluded_paired_arms_still_enforce_memory_budgets(self):
+        case = self.row["case_id"]
+        reference = self.baseline["cases"][case]
+        self.row["paired_arms"] = {name: dict(self.row, paired_source_comparable=False)
+                                  for name in ("unlimited", "limited")}
+        reference["paired_arms"] = {name: dict(reference) for name in ("unlimited", "limited")}
+        self.baseline["memory_limits"] = {case: {"snapshot.rss_peak_kib": {"source": "fixture", "limit_kib": 115}}}
+
+        result = report.reconcile(self.manifest, [self.summary], self.baseline)
+        row = result["results"][0]
+        self.assertEqual("failed", row["status"])
+        self.assertEqual({("unlimited", "memory-budget-exceeded"), ("limited", "memory-budget-exceeded")},
+                         {(failure["arm"], failure["reason"]) for failure in row["memory_failures"]})
+        self.assertEqual({}, result["statistics"])
+
     def test_completed_arms_do_not_qualify_an_incomplete_baseline_repeat(self):
         self.row["paired_arms"] = {"limited": copy.deepcopy(self.row)}
         baseline = self.baseline["cases"][self.row["case_id"]]

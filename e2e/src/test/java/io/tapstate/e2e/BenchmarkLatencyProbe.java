@@ -133,9 +133,9 @@ final class BenchmarkLatencyProbe implements AutoCloseable {
             var proof = samples.evidence();
             var reading = LiveLatencyEligibility.assess(proof.scoringGroups(), samples.latencies(),
                     true, minimumP95, minimumP99, requiredCoverage);
-            if ((double) proof.confirmedSourceEvents() / expectedEvents < requiredCoverage) {
+            if ((double) proof.sourceEventsInSampledGroups() / expectedEvents < requiredCoverage) {
                 reading = new LiveLatencyEligibility.Reading("insufficient-evidence", reading.expected(), reading.valid(),
-                        reading.coverage(), null, null, null, null, "Aggregate source coverage below threshold");
+                        reading.coverage(), null, null, null, null, "Aggregate sampled groups cover too few source events");
             } else if (reading.status().equals("eligible")) {
                 reading = new LiveLatencyEligibility.Reading(reading.status(), reading.expected(), reading.valid(),
                         reading.coverage(), "correlated-aggregate-group-to-target-v1",

@@ -588,8 +588,8 @@ class BenchmarkRunIT {
         evidence.window("snapshot");
         int rows = number(entry, "rows");
         if (probe != null) probe.start();
-        long start = System.nanoTime();
-        long startEpochMillis = System.currentTimeMillis();
+        var clockStart = BenchmarkClock.sample();
+        long start = clockStart.beforeNanos();
         control.lifecycle(PIPELINE, LifecycleVerb.START);
         waitFor(entry, "the MongoDB snapshot and settled writes",
                 () -> snapshotLanded(control, RECORDS, rows));
@@ -597,17 +597,17 @@ class BenchmarkRunIT {
         evidence.result.put("snapshot_landed", control.initialLoad(PIPELINE).orElseThrow());
         evidence.window("readback");
         if (probe != null) {
-            recordSnapshotCompletion(probe, List.of(source), Map.of(), 0, startEpochMillis, start, evidence);
+            recordSnapshotCompletion(probe, List.of(source), Map.of(), 0, clockStart, evidence);
         }
     }
 
     private static void recordSnapshotCompletion(BenchmarkSnapshotProbe probe, List<MongoCollection<BsonDocument>> sources,
             Map<String, BsonDocument> expectedTarget, int aggregateGroupCount,
-            long startEpochMillis, long startNanos, Evidence evidence) {
+            BenchmarkClock.Sample start, Evidence evidence) {
         try {
-            var reading = probe.finish(sources, expectedTarget, aggregateGroupCount, startEpochMillis, startNanos);
+            var reading = probe.finish(sources, expectedTarget, aggregateGroupCount, start);
             var completion = new LinkedHashMap<String, Object>(Map.of(
-                    "status", "eligible", "started_epoch_ms", startEpochMillis,
+                    "status", "eligible", "started_epoch_ms", start.epochMillis(),
                     "final_target_ack_epoch_ms", reading.finalAckEpochMillis(), "confirmed_target_writes", reading.confirmed(),
                     "completion_ms", reading.durationMillis(), "clock_resolution_ms", 1));
             if (reading.finalReadEpochMillis() != null) {
@@ -711,8 +711,8 @@ class BenchmarkRunIT {
             evidence.result.put("resumed_from_retained_position", resume.equals(retainedPosition));
             evidence.stage = "catch-up";
             if (backlogProbe != null) backlogProbe.start();
-            long catchup = System.nanoTime();
-            long catchupEpochMillis = System.currentTimeMillis();
+            var clockStart = BenchmarkClock.sample();
+            long catchup = clockStart.beforeNanos();
             control.lifecycle(PIPELINE, LifecycleVerb.START);
             settleExpected(entry, control, events);
             waitFor(entry, "zero snapshot rows in the catch-up run",
@@ -721,7 +721,7 @@ class BenchmarkRunIT {
             evidence.result.put("source_tail_token_directly_comparable", false);
             evidence.result.put("measurement_status", "insufficient-source-end-evidence");
             evidence.result.put("retained_initial_state", true);
-            evidence.backlogCompletion(backlogProbe, backlog.batch(), catchupEpochMillis, catchup, ignored -> true, Map.of(), Map.of());
+            evidence.backlogCompletion(backlogProbe, backlog.batch(), clockStart, ignored -> true, Map.of(), Map.of());
         } else {
             evidence.stage = "live";
             long baseline = settled(control);
@@ -936,8 +936,8 @@ class BenchmarkRunIT {
         evidence.window(mode.equals("snapshot") ? "snapshot" : "load");
         var initial = operators.expected(source);
         if (snapshotProbe != null) snapshotProbe.start();
-        long initialStart = System.nanoTime();
-        long initialStartEpochMillis = System.currentTimeMillis();
+        var initialClockStart = BenchmarkClock.sample();
+        long initialStart = initialClockStart.beforeNanos();
         control.lifecycle(PIPELINE, LifecycleVerb.START);
         waitFor(entry, "operator snapshot input and landing", () -> operatorInitialLanded(control, operators, mode));
         if (mode.equals("snapshot")) {
@@ -948,7 +948,7 @@ class BenchmarkRunIT {
                 var inputs = operators.sources().stream().map(table -> source.getCollection(table, BsonDocument.class)).toList();
                 int aggregateGroupCount = operators.scenario.equals("aggregate-basic") ? operators.aggregateGroupCount() : 0;
                 recordSnapshotCompletion(snapshotProbe, inputs, initial, aggregateGroupCount,
-                        initialStartEpochMillis, initialStart, evidence);
+                        initialClockStart, evidence);
             }
             verifyOperator(operators, target, initial, evidence);
             return;
@@ -1176,8 +1176,8 @@ class BenchmarkRunIT {
 
         evidence.stage = "catch-up";
         if (backlogProbe != null) backlogProbe.start();
-        long start = System.nanoTime();
-        long startEpochMillis = System.currentTimeMillis();
+        var clockStart = BenchmarkClock.sample();
+        long start = clockStart.beforeNanos();
         control.lifecycle(PIPELINE, LifecycleVerb.START);
         awaitOperatorPhase(entry, control, target, operators, expected, Map.of(), backlog.batch(),
                 initial.equals(expected) ? -1 : 0);
@@ -1207,7 +1207,7 @@ class BenchmarkRunIT {
                     row.getNumber("total_value").longValue())));
             evidence.result.put("expected_final_groups", groups);
         }
-        evidence.backlogCompletion(backlogProbe, backlog.batch(), startEpochMillis, start, expectsWrite, initial, expected);
+        evidence.backlogCompletion(backlogProbe, backlog.batch(), clockStart, expectsWrite, initial, expected);
     }
 
     private static void operatorLive(BsonDocument entry, MongoWorkloadGenerator.Prepared prepared, ControlPlane control,
@@ -1748,12 +1748,12 @@ class BenchmarkRunIT {
         }
 
         void backlogCompletion(BenchmarkBacklogProbe probe, MongoWorkloadGenerator.PhaseReport batch,
-                long startEpochMillis, long startNanos,
+                BenchmarkClock.Sample start,
                 Predicate<BenchmarkLatencyProbe.Event> expectsWrite, Map<String, BsonDocument> initialTarget,
                 Map<String, BsonDocument> expectedTarget) {
             if (probe == null) return;
             try {
-                var reading = probe.finish(batch, startEpochMillis, startNanos, expectsWrite, initialTarget, expectedTarget);
+                var reading = probe.finish(batch, start, expectsWrite, initialTarget, expectedTarget);
                 var tails = new LinkedHashMap<String, Object>();
                 reading.sourceTails().forEach((stream, tail) -> tails.put(stream, Map.of(
                         "events", tail.events(), "resume_token", tail.token().toJson(),

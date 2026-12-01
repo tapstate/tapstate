@@ -12,7 +12,6 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import org.bson.BsonDocument;
@@ -71,13 +70,13 @@ final class BenchmarkBacklogProbe implements AutoCloseable {
         }
     }
 
-    Reading finish(PhaseReport batch, long startEpochMillis, long startNanos, Predicate<Event> expectsWrite,
+    Reading finish(PhaseReport batch, BenchmarkClock.Sample start, Predicate<Event> expectsWrite,
             Map<String, BsonDocument> initialTarget, Map<String, BsonDocument> expectedTarget) throws IOException {
         close();
-        long observedEpochMillis = System.currentTimeMillis();
-        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-        // Both JVMs use this host's wall clock. The fixture also checks it against its monotonic clock.
-        if (!started || Math.abs(observedEpochMillis - startEpochMillis - elapsedMillis) > 10) {
+        var observed = BenchmarkClock.sample();
+        long startEpochMillis = start.epochMillis();
+        long observedEpochMillis = observed.epochMillis();
+        if (!started || !observed.consistentWith(start)) {
             throw new IllegalArgumentException("The witness did not start or the fixture clock changed during catch-up");
         }
         var records = new ArrayList<SourceRecord>();

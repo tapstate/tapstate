@@ -9,7 +9,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import org.bson.BsonDocument;
 import org.bson.BsonInt32;
@@ -62,11 +61,12 @@ final class BenchmarkSnapshotProbe implements AutoCloseable {
     }
 
     Reading finish(List<MongoCollection<BsonDocument>> sources, Map<String, BsonDocument> expectedTarget,
-            int aggregateGroupCount, long startEpochMillis, long startNanos) throws IOException {
+            int aggregateGroupCount, BenchmarkClock.Sample start) throws IOException {
         close();
-        long limit = System.currentTimeMillis();
-        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-        if (!started || Math.abs(limit - startEpochMillis - elapsedMillis) > 10) {
+        var observed = BenchmarkClock.sample();
+        long startEpochMillis = start.epochMillis();
+        long limit = observed.epochMillis();
+        if (!started || !observed.consistentWith(start)) {
             throw new IllegalArgumentException("The witness did not start or the fixture clock changed during the snapshot");
         }
         var expected = new HashSet<Long>();

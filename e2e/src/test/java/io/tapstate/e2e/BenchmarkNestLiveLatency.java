@@ -18,6 +18,7 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import org.bson.BsonArray;
 import org.bson.BsonDocument;
+import org.bson.BsonValue;
 
 /** Replays complete root versions from the observed child stream and checks the published count separately. */
 final class BenchmarkNestLiveLatency {
@@ -49,15 +50,16 @@ final class BenchmarkNestLiveLatency {
 
     private record Version(int sourceIndex, long sourceMillis, long readMillis, BsonDocument document) {}
 
-    private static final class RootTimeline {
+    static final class RootTimeline {
         private final BsonDocument initial;
         private final BsonDocument fields = new BsonDocument();
         private final Map<Long, BsonDocument> children = new TreeMap<>();
         private final List<Version> versions = new ArrayList<>();
+        private final Map<Integer, List<Integer>> versionsByValue = new HashMap<>();
         private int confirmed = -1;
         private long acknowledgement;
 
-        private RootTimeline(BsonDocument initial) {
+        RootTimeline(BsonDocument initial) {
             this.initial = initial;
             initial.forEach((key, value) -> {
                 if (!key.equals("children")) fields.put(key, value);
@@ -68,18 +70,23 @@ final class BenchmarkNestLiveLatency {
             });
         }
 
+        void addVersion(int sourceIndex, long sourceMillis, long readMillis, BsonDocument document) {
+            versionsByValue.computeIfAbsent(valueHash(document), ignored -> new ArrayList<>()).add(versions.size());
+            versions.add(new Version(sourceIndex, sourceMillis, readMillis, document));
+        }
+
         private BsonDocument document() {
             var row = new BsonDocument();
             row.putAll(fields);
             return row.append("children", new BsonArray(new ArrayList<>(children.values())));
         }
 
-        private int acknowledge(BsonDocument row, long ack) {
+        int acknowledge(BsonDocument row, long ack) {
             if (ack < acknowledgement || BenchmarkOperatorOracle.equivalent(initial, row)) {
                 throw new IllegalArgumentException("A Nest root acknowledgement was out of order or also matched the initial state");
             }
             int matched = -1;
-            for (int i = 0; i < versions.size(); i++) {
+            for (int i : versionsByValue.getOrDefault(valueHash(row), List.of())) {
                 var version = versions.get(i);
                 if (version.readMillis() > ack) break;
                 if (BenchmarkOperatorOracle.equivalent(version.document(), row)) {
@@ -95,6 +102,28 @@ final class BenchmarkNestLiveLatency {
             acknowledgement = ack;
             return matched;
         }
+    }
+
+    private static int valueHash(BsonValue value) {
+        if (value.isNumber()) {
+            int normalized = value.asNumber().decimal128Value().bigDecimalValue().stripTrailingZeros().hashCode();
+            return 31 * normalized + (value.isDecimal128() ? 1 : 0);
+        }
+        if (value.isDocument()) {
+            int hash = 0;
+            for (var field : value.asDocument().entrySet()) {
+                hash += field.getKey().hashCode() ^ valueHash(field.getValue());
+            }
+            return hash;
+        }
+        if (value.isArray()) {
+            int hash = 1;
+            for (var item : value.asArray()) {
+                hash = 31 * hash + valueHash(item);
+            }
+            return hash;
+        }
+        return value.hashCode();
     }
 
     static Counter counter(ControlPlane control, String pipeline) {
@@ -195,7 +224,7 @@ final class BenchmarkNestLiveLatency {
             } else {
                 root.children.put(child, row.after());
             }
-            root.versions.add(new Version(index, row.event().epochMillis(), row.readMillis(), root.document()));
+            root.addVersion(index, row.event().epochMillis(), row.readMillis(), root.document());
         }
         if (roots.size() != input.finalRoots().size() || roots.entrySet().stream().anyMatch(entry ->
                 !BenchmarkOperatorOracle.equivalent(input.finalRoots().get(entry.getKey().toString()), entry.getValue().document()))) {

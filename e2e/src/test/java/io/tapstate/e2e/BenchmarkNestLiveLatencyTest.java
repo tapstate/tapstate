@@ -22,7 +22,10 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import org.bson.BsonArray;
 import org.bson.BsonDocument;
+import org.bson.BsonInt32;
 import org.bson.BsonTimestamp;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -55,6 +58,66 @@ class BenchmarkNestLiveLatencyTest {
         var samples = replay(INPUT, FINAL, 4_000);
         assertEquals(List.of(new LiveLatencyEligibility.Sample("1/1", 1_500_000_000)), samples.latencies());
         assertEquals(new BenchmarkNestLiveLatency.Evidence(2, 2, 1, 1, 1, 0, 0), samples.evidence());
+    }
+
+    @Test
+    void indexesDistinctRootVersionsBeforeMatchingAcknowledgements() {
+        var root = new BenchmarkNestLiveLatency.RootTimeline(INITIAL);
+        int versions = 1_000;
+        for (int index = 0; index < versions; index++) {
+            root.addVersion(index, index, index, new CountedDocument(index));
+        }
+        CountedDocument.comparisons = 0;
+        for (int index = 0; index < versions; index++) {
+            var row = BsonDocument.parse("{_id:1,value:" + index + ",children:[]}");
+            assertEquals(index, root.acknowledge(row, 2_000L + index));
+        }
+        assertEquals(versions, CountedDocument.comparisons);
+    }
+
+    @Test
+    void matchesEquivalentBsonWidthsAndFieldOrderButPreservesArrayOrderAndDecimalType() {
+        var root = new BenchmarkNestLiveLatency.RootTimeline(INITIAL);
+        root.addVersion(0, 1_000, 1_010, BsonDocument.parse(
+                "{_id:NumberLong(1),children:[{_id:10,root_id:1,value:NumberLong(2)}],label:'root'}"));
+        var reordered = BsonDocument.parse("{label:'root',children:[{value:2.0,root_id:1,_id:10}],_id:1}");
+        assertEquals(0, root.acknowledge(reordered, 1_020));
+        var decimal = BsonDocument.parse("{label:'root',children:[{value:NumberDecimal('2'),root_id:1,_id:10}],_id:1}");
+        assertThrows(IllegalArgumentException.class, () -> root.acknowledge(decimal, 1_030));
+        root.addVersion(1, 2_000, 2_010, BsonDocument.parse("{_id:1,children:[1,2],label:'root'}"));
+        assertThrows(IllegalArgumentException.class, () ->
+                root.acknowledge(BsonDocument.parse("{_id:1,children:[2,1],label:'root'}"), 2_020));
+    }
+
+    @Test
+    void keepsHistoricalCandidatesAndChecksReadTimeAndHashCollisions() {
+        var root = new BenchmarkNestLiveLatency.RootTimeline(INITIAL);
+        var first = BsonDocument.parse("{_id:1,children:[],label:'Aa'}");
+        var collision = BsonDocument.parse("{_id:1,children:[],label:'BB'}");
+        assertEquals(first.get("label").hashCode(), collision.get("label").hashCode());
+        root.addVersion(0, 1_000, 1_010, first);
+        root.addVersion(1, 2_000, 2_010, collision);
+        root.addVersion(2, 3_000, 3_010, first);
+        assertEquals(0, root.acknowledge(first, 1_020));
+        assertThrows(IllegalArgumentException.class, () -> root.acknowledge(collision, 2_000));
+        assertEquals(1, root.acknowledge(collision, 2_020));
+        assertThrows(IllegalArgumentException.class, () -> root.acknowledge(first, 3_020));
+    }
+
+    private static final class CountedDocument extends BsonDocument {
+        private static int comparisons;
+
+        private CountedDocument(int version) {
+            super("_id", new BsonInt32(1));
+            put("value", new BsonInt32(version));
+            put("children", new BsonArray());
+        }
+
+        @Override
+        public Set<String> keySet() {
+            comparisons++;
+            return super.keySet();
+        }
     }
 
     @Test

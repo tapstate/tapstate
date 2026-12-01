@@ -21,7 +21,7 @@ final class BenchmarkAggregateLiveLatency {
 
     record Input(Map<Long, Long> initialValues, Map<String, List<Long>> finalGroups, int groups, long settledWrites) {}
 
-    record Evidence(int scoringSourceEvents, int confirmedSourceEvents, int scoringGroups,
+    record Evidence(int scoringSourceEvents, int sourceEventsInSampledGroups, int scoringGroups,
                     int confirmedGroups, int groupedSourceChanges, int crossWindowGroups, int lateGroups) {}
 
     record Samples(List<LiveLatencyEligibility.Sample> latencies, Evidence evidence) {}
@@ -95,7 +95,7 @@ final class BenchmarkAggregateLiveLatency {
         var lastAcknowledgements = new HashMap<Integer, Long>();
         var samples = new ArrayList<LiveLatencyEligibility.Sample>();
         int scoredGroups = 0;
-        int confirmedEvents = 0;
+        int eventsInSampledGroups = 0;
         int multiInputGroups = 0;
         int crossed = 0;
         int late = 0;
@@ -142,7 +142,8 @@ final class BenchmarkAggregateLiveLatency {
                 continue;
             }
             int members = position - previous;
-            confirmedEvents += members;
+            // The count and sum identify a replayed group state. The source range describes its latency sample.
+            eventsInSampledGroups += members;
             if (members > 1) multiInputGroups++;
             samples.add(new LiveLatencyEligibility.Sample(group + "/" + first.index(),
                     TimeUnit.MILLISECONDS.toNanos(ack - first.sourceMillis())));
@@ -151,7 +152,7 @@ final class BenchmarkAggregateLiveLatency {
                 lastPositions.getOrDefault(entry.getKey(), -1) != entry.getValue().size() - 1)) {
             throw new IllegalArgumentException("The Aggregate trace did not reconcile settled writes and final source groups");
         }
-        return new Samples(samples, new Evidence(scoringEvents, confirmedEvents, scoredGroups, samples.size(),
+        return new Samples(samples, new Evidence(scoringEvents, eventsInSampledGroups, scoredGroups, samples.size(),
                 multiInputGroups, crossed, late));
     }
 
