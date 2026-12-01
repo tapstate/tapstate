@@ -4,6 +4,7 @@ import io.tapstate.control.core.HistoryAggregator.CounterBoundary;
 import io.tapstate.control.core.HistoryAggregator.Emitted;
 import io.tapstate.control.core.HistoryAggregator.EmittedGap;
 import io.tapstate.control.core.HistoryCursorCodec.QueryBinding;
+import io.tapstate.control.core.HistoryCursorCodec.RawCounterStart;
 import io.tapstate.control.core.HistoryCursorCodec.State;
 import io.tapstate.control.core.PipelineMetricsHistory.Consistency;
 import io.tapstate.control.core.PipelineMetricsHistory.Gap;
@@ -132,15 +133,21 @@ public final class PipelineHistoryQueryService {
             return measured(empty, cost);
         }
 
+        CounterBoundary counterBoundary = new CounterBoundary(sampleInterval);
+        if (frozen.rawCounterStart() != null && predecessor != null) {
+            counterBoundary.resume(frozen.rawCounterStart());
+        } else {
+            counterBoundary.begin(predecessor, earlierCounterStart(frozen, binding.pipelineId(), predecessor, cost));
+        }
         Projection projection = rawProjection(page.entries(), predecessor,
                 frozen.afterKey() == null ? StartReason.WINDOW_START : StartReason.CONTINUATION,
                 frozen.from(), frozen.to(), normalized.tables(), missingCdcBaseline(frozen, predecessor),
-                earlierCounterStart(frozen, binding.pipelineId(), predecessor, cost));
+                counterBoundary);
         String next = null;
         if (page.hasMore() && !page.entries().isEmpty()) {
             Entry last = page.entries().getLast();
             next = cursors.issue(binding, frozen.from(), frozen.to(), frozen.cutoff(),
-                    last.key(), last.sample().observedAt());
+                    last.key(), last.sample().observedAt(), counterBoundary.rawCursorStart());
         }
         List<Segment> segments = segments(projection.points());
         List<Gap> gaps = relatedGaps(projection.points(), projection.gaps());
@@ -351,7 +358,7 @@ public final class PipelineHistoryQueryService {
         if (normalized.cursor() != null) {
             State state = cursors.read(normalized.cursor(), normalized.binding());
             return new Frozen(state.effectiveFrom(), state.effectiveTo(), state.retentionCutoff(),
-                    state.afterKey(), state.resumeAt());
+                    state.afterKey(), state.resumeAt(), state.rawCounterStart());
         }
         Instant now = clock.instant();
         Instant cutoff = now.minus(history.retention());
@@ -360,7 +367,7 @@ public final class PipelineHistoryQueryService {
         if (effectiveFrom.isAfter(effectiveTo)) {
             effectiveFrom = effectiveTo;
         }
-        return new Frozen(effectiveFrom, effectiveTo, cutoff, null, effectiveFrom);
+        return new Frozen(effectiveFrom, effectiveTo, cutoff, null, effectiveFrom, null);
     }
 
     private void requirePipeline(String pipelineId) {
@@ -403,12 +410,10 @@ public final class PipelineHistoryQueryService {
         return EffectiveHistoryResolution.PT6H;
     }
 
-    private Projection rawProjection(List<Entry> entries, Entry predecessor, StartReason initialReason,
-            Instant from, Instant to, List<String> tables, boolean skipFirstCdc, Supplier<Instant> earlierStart) {
+    private static Projection rawProjection(List<Entry> entries, Entry predecessor, StartReason initialReason,
+            Instant from, Instant to, List<String> tables, boolean skipFirstCdc, CounterBoundary counterBoundary) {
         List<Emitted> points = new ArrayList<>();
         List<EmittedGap> gaps = new ArrayList<>();
-        CounterBoundary counterBoundary = new CounterBoundary(sampleInterval);
-        counterBoundary.begin(predecessor, earlierStart);
         Entry previous = predecessor;
         int segment = 0;
         StartReason reason = initialReason;
@@ -562,7 +567,8 @@ public final class PipelineHistoryQueryService {
     private record Normalized(QueryBinding binding, List<String> tables, String cursor) {
     }
 
-    private record Frozen(Instant from, Instant to, Instant cutoff, Key afterKey, Instant resumeAt) {
+    private record Frozen(Instant from, Instant to, Instant cutoff, Key afterKey, Instant resumeAt,
+            RawCounterStart rawCounterStart) {
     }
 
     private record Projection(List<Emitted> points, List<EmittedGap> gaps) {

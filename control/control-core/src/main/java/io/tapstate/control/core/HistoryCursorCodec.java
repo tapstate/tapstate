@@ -60,9 +60,18 @@ public final class HistoryCursorCodec {
         }
     }
 
+    /** A null value means the RAW walk has no surviving counter start at this key. */
+    public record RawCounterStart(Instant value) { }
+
     /** Frozen bounds and the exact key/boundary at which projection resumes. */
     public record State(QueryBinding binding, Instant effectiveFrom, Instant effectiveTo,
-            Instant retentionCutoff, Key afterKey, Instant resumeAt, Instant issuedAt, Instant expiresAt) {
+            Instant retentionCutoff, Key afterKey, Instant resumeAt, Instant issuedAt, Instant expiresAt,
+            RawCounterStart rawCounterStart) {
+        public State(QueryBinding binding, Instant effectiveFrom, Instant effectiveTo, Instant retentionCutoff,
+                Key afterKey, Instant resumeAt, Instant issuedAt, Instant expiresAt) {
+            this(binding, effectiveFrom, effectiveTo, retentionCutoff, afterKey, resumeAt, issuedAt, expiresAt, null);
+        }
+
         public State {
             Objects.requireNonNull(binding, "binding");
             Objects.requireNonNull(effectiveFrom, "effectiveFrom");
@@ -78,9 +87,14 @@ public final class HistoryCursorCodec {
     /** Issues a cursor without retaining any server-side state. */
     public String issue(QueryBinding binding, Instant effectiveFrom, Instant effectiveTo,
             Instant retentionCutoff, Key afterKey, Instant resumeAt) {
+        return issue(binding, effectiveFrom, effectiveTo, retentionCutoff, afterKey, resumeAt, null);
+    }
+
+    String issue(QueryBinding binding, Instant effectiveFrom, Instant effectiveTo,
+            Instant retentionCutoff, Key afterKey, Instant resumeAt, RawCounterStart rawCounterStart) {
         Instant issuedAt = clock.instant();
         State state = new State(binding, effectiveFrom, effectiveTo, retentionCutoff, afterKey, resumeAt,
-                issuedAt, issuedAt.plus(ttl));
+                issuedAt, issuedAt.plus(ttl), rawCounterStart);
         byte[] claims = claims(state).getBytes(StandardCharsets.UTF_8);
         return ENCODER.encodeToString(claims) + "." + ENCODER.encodeToString(sign(claims));
     }
@@ -149,6 +163,10 @@ public final class HistoryCursorCodec {
         line(out, "resumeAt", instant(state.resumeAt()));
         line(out, "issuedAt", instant(state.issuedAt()));
         line(out, "expiresAt", instant(state.expiresAt()));
+        if (state.rawCounterStart() != null) {
+            Instant start = state.rawCounterStart().value();
+            line(out, "rawCounterStart", start == null ? "" : instant(start));
+        }
         return out.toString();
     }
 
@@ -184,6 +202,11 @@ public final class HistoryCursorCodec {
                 Integer.parseInt(one(values, "limit")),
                 tables);
         Key key = new Key(parsedInstant(one(values, "afterAt")), plain(one(values, "afterKey")));
+        RawCounterStart rawCounterStart = null;
+        if (values.containsKey("rawCounterStart")) {
+            String start = one(values, "rawCounterStart");
+            rawCounterStart = new RawCounterStart(start.isEmpty() ? null : parsedInstant(start));
+        }
         State state = new State(binding,
                 parsedInstant(one(values, "effectiveFrom")),
                 parsedInstant(one(values, "effectiveTo")),
@@ -191,10 +214,10 @@ public final class HistoryCursorCodec {
                 key,
                 parsedInstant(one(values, "resumeAt")),
                 parsedInstant(one(values, "issuedAt")),
-                parsedInstant(one(values, "expiresAt")));
+                parsedInstant(one(values, "expiresAt")), rawCounterStart);
         List<String> expectedNames = List.of("v", "op", "pipeline", "from", "to", "resolution", "limit",
                 "tables", "table", "effectiveFrom", "effectiveTo", "retentionCutoff", "afterAt", "afterKey",
-                "resumeAt", "issuedAt", "expiresAt");
+                "resumeAt", "issuedAt", "expiresAt", "rawCounterStart");
         if (values.keySet().stream().anyMatch(name -> !expectedNames.contains(name))) {
             throw new IllegalArgumentException("unknown cursor claim");
         }

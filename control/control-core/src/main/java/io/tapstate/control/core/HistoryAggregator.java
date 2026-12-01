@@ -239,6 +239,16 @@ public final class HistoryAggregator {
             this.earlierStart = earlierStart;
         }
 
+        void resume(HistoryCursorCodec.RawCounterStart context) {
+            lastKnownStart = context.value();
+            earlierStart = null;
+        }
+
+        HistoryCursorCodec.RawCounterStart rawCursorStart() {
+            // A legacy cursor can still have a pending lookback until a known start or boundary arrives.
+            return earlierStart == null ? new HistoryCursorCodec.RawCounterStart(lastKnownStart) : null;
+        }
+
         StartReason advance(RateSample left, RateSample right) {
             Instant start = right.countingSince();
             if (left != null && isGap(left.observedAt(), right.observedAt())) {

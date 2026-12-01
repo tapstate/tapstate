@@ -177,6 +177,18 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                 assertThat(Instant.parse(segments.getLast().get("intervalStart").toString())).isEqualTo(restartOrigin);
             }
 
+            String rawPath = historyPath(replay, resumed.plusSeconds(61), "raw") + "&limit=2";
+            var firstPage = get(client, server.baseUrl(), control.credential(), rawPath);
+            String cursor = (String) firstPage.get("nextCursor");
+            assertThat(cursor).isNotBlank();
+            // Age out the previous known start while retaining the exact page boundary.
+            assertThat(history.deleteOne(new Document(filter).append("observedAt", Date.from(replay)))
+                    .getDeletedCount()).isOne();
+            var continued = get(client, server.baseUrl(), control.credential(), rawPath + "&cursor=" + cursor);
+            assertThat(((List<?>) continued.get("segments")).stream().map(Map.class::cast)
+                    .map(segment -> segment.get("startReason")))
+                    .containsExactly("COUNTER_RESET");
+
             Instant unmeasuredAt = replay.minusSeconds(600);
             Instant origin = unmeasuredAt.plusSeconds(60);
             Instant confirmedAt = origin.plusSeconds(60);

@@ -10,6 +10,7 @@ import io.tapstate.spi.store.RateHistoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
@@ -196,8 +197,50 @@ class PipelineHistoryQueryServiceTest {
                 .containsExactly(PipelineMetricsHistory.StartReason.WINDOW_START, PipelineMetricsHistory.StartReason.GAP);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rawPagesCarryTheCounterStartAcrossMoreUnavailableSamplesThanTheScanBudget(boolean gap) {
+        RecordingHistory history = new RecordingHistory();
+        Instant first = NOW.minus(Duration.ofHours(3));
+        Instant resumed = first.plus(Duration.ofMinutes(gap ? 121 : 120));
+        history.add(new RateSample("orders", first,
+                Map.of("records.out", 100L, "bytes.out", 1_000L), Map.of(), COUNTING_SINCE));
+        for (int minute = 0; minute < 120; minute++) {
+            int elapsedMinutes = gap && minute >= 60 ? minute + 1 : minute;
+            history.add(new RateSample("orders", first.plus(Duration.ofMinutes(elapsedMinutes)),
+                    Map.of("recordCount", 0L), Map.of(), null));
+        }
+        history.add(new RateSample("orders", resumed,
+                Map.of("records.out", 10L, "bytes.out", 100L), Map.of(), resumed));
+        var service = service(history, 7, 100);
+        Instant to = resumed.plusSeconds(1);
+        String cursor = null;
+        for (int page = 0; page <= 120; page++) {
+            var result = service.query(new PipelineHistoryQuery("orders", first, to, HistoryResolution.RAW,
+                    1, List.of(), cursor));
+            cursor = result.nextCursor();
+            assertThat(cursor).as("cursor after page %s", page).isNotNull();
+        }
+
+        var run = service.execute(new PipelineHistoryQuery("orders", first, to, HistoryResolution.RAW,
+                1, List.of(), cursor));
+        assertThat(run.cost().storeReads()).isEqualTo(2);
+        assertThat(run.cost().rawDocumentsScanned()).isEqualTo(2);
+        var continuation = run.history();
+        assertThat(continuation.nextCursor()).isNull();
+        assertThat(continuation.gaps()).isEmpty();
+        assertThat(continuation.segments()).extracting(PipelineMetricsHistory.Segment::startReason)
+                .containsExactly(gap ? PipelineMetricsHistory.StartReason.CONTINUATION
+                        : PipelineMetricsHistory.StartReason.COUNTER_RESET);
+        assertThat(points(continuation)).singleElement().satisfies(point -> {
+            assertThat(point.intervalEnd()).isEqualTo(resumed);
+            assertThat(point.recordsOut()).isNull();
+            assertThat(point.bytesOut()).isNull();
+        });
+    }
+
     @Test
-    void aRawContinuationLooksBackAcrossAWholeUnavailableRun() {
+    void aRawCursorIssuedWithoutCounterContextCanStillRecoverTheStart() {
         RecordingHistory history = new RecordingHistory();
         Instant first = Instant.parse("2026-09-21T10:00:00Z");
         Instant resumed = first.plus(Duration.ofMinutes(35));
@@ -215,8 +258,13 @@ class PipelineHistoryQueryServiceTest {
                 36, List.of(), null));
         assertThat(initial.nextCursor()).isNotNull();
 
+        var binding = new HistoryCursorCodec.QueryBinding("orders", first, to, HistoryResolution.RAW, 36, List.of());
+        var codec = cursorCodec();
+        var state = codec.read(initial.nextCursor(), binding);
+        String legacyCursor = codec.issue(binding, state.effectiveFrom(), state.effectiveTo(),
+                state.retentionCutoff(), state.afterKey(), state.resumeAt());
         var continuation = service.query(new PipelineHistoryQuery("orders", first, to, HistoryResolution.RAW,
-                36, List.of(), initial.nextCursor()));
+                36, List.of(), legacyCursor));
 
         assertThat(continuation.gaps()).isEmpty();
         assertThat(continuation.segments()).extracting(PipelineMetricsHistory.Segment::startReason)
