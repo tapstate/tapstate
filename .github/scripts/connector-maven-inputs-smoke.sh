@@ -38,6 +38,26 @@ with TemporaryDirectory() as directory:
         "<extension>pom</extension><value>1-20261125.033402-1</value>"
         "</snapshotVersion></snapshotVersions></versioning></metadata>"
     )
+    pins = source / "example" / "pins" / "1"
+    pins.mkdir(parents=True)
+    (pins / "pins-1.pom").write_text(
+        "<project xmlns='http://maven.apache.org/POM/4.0.0'><properties>"
+        "<pin>1-20261125.033402-1</pin></properties><dependencies><dependency>"
+        "<groupId>io.tapstate</groupId><artifactId>sibling</artifactId>"
+        "<version>${pin}</version></dependency></dependencies></project>"
+    )
+    sibling = group / "sibling" / "1-SNAPSHOT"
+    (source / sibling).mkdir(parents=True)
+    pinned_timestamp = sibling / "sibling-1-20261125.033402-1.pom"
+    alias = sibling / "sibling-1-SNAPSHOT.pom"
+    for path in (pinned_timestamp, alias):
+        (source / path).write_text("same published model")
+    (source / sibling / "_remote.repositories").write_text(
+        f"{pinned_timestamp.name}>nexus=\n{alias.name}>nexus=\n"
+    )
+    (source / sibling / "maven-metadata-nexus.xml").write_bytes(
+        (source / cloud / "maven-metadata-nexus.xml").read_bytes()
+    )
     (source / reactor / "app-1.pom").write_text("local reactor output")
     (source / reactor / "_remote.repositories").write_text("app-1.pom>=\n")
     (source / cloud / f"{dynamic.name}.lastUpdated").touch()
@@ -47,6 +67,8 @@ with TemporaryDirectory() as directory:
     assert not (stable / dynamic).exists()
     assert not (stable / timestamp).exists()
     assert (overlay / timestamp).is_file()
+    assert (stable / pinned_timestamp).is_file()
+    assert (overlay / alias).is_file()
     assert not (stable / reactor / "app-1.pom").exists()
     assert not list(overlay.rglob("*.lastUpdated"))
     assert (overlay / dynamic).read_text() == "effective dependency model"
@@ -57,7 +79,9 @@ with TemporaryDirectory() as directory:
     }
     manifest = root / "manifest.json"
     call("seal", stable, overlay, manifest)
-    assert call("inspect", stable, manifest) == "io.tapstate:cloud-sdk:1-SNAPSHOT:pom"
+    assert call("inspect", stable, manifest).splitlines() == [
+        "io.tapstate:cloud-sdk:1-SNAPSHOT:pom", "io.tapstate:sibling:1-SNAPSHOT:pom",
+    ]
     call("same-model", overlay, manifest)
     (overlay / timestamp).rename(overlay / cloud / "cloud-sdk-1-20261126.033402-2.pom")
     call("same-model", overlay, manifest)

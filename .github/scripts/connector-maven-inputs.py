@@ -1,4 +1,5 @@
 """Separate verified reactor dependencies from local build outputs."""
+from collections import defaultdict
 import hashlib
 import json
 import os
@@ -40,21 +41,56 @@ def dynamic_artifact(path):
     return None
 
 
-def explicit_versions(repository):
-    pattern = rb"[A-Za-z0-9_.+-]+-\d{8}\.\d{6}-\d+"
-    versions = set()
+def explicit_pins(repository):
+    timestamp = re.compile(r"[^/\s]+-\d{8}\.\d{6}-\d+")
+    property_reference = re.compile(r"\$\{([^{}]+)\}")
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "pom.xml", "**/pom.xml"])
-    poms = (Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name)
-    for path in [*poms, *repository.rglob("*.pom")]:
-        versions.update(part.decode("ascii") for part in re.findall(pattern, path.read_bytes()))
-    return versions
+    project_poms = [Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name]
+    properties = defaultdict(set)
+    references = set()
+    for path in [*project_poms, *repository.rglob("*.pom")]:
+        try:
+            project = ET.parse(path).getroot()
+        except ET.ParseError:
+            if path in project_poms:
+                raise
+            continue
+        for element in project.iter():
+            element.tag = element.tag.rsplit("}", 1)[-1]
+        for section in project.iter("properties"):
+            for entry in section:
+                if entry.text:
+                    properties[entry.tag].add(entry.text.strip())
+        for element in project.iter():
+            if element.tag in {"parent", "dependency", "plugin", "extension"}:
+                group = element.findtext("groupId")
+                if element.tag == "plugin" and not group:
+                    group = "org.apache.maven.plugins"
+                artifact = element.findtext("artifactId")
+                version = element.findtext("version")
+                if group and artifact and version:
+                    references.add((group.strip(), artifact.strip(), version.strip()))
+
+    def values(expression, seen=frozenset()):
+        match = property_reference.search(expression)
+        if not match:
+            yield expression
+        elif match[1] not in seen:
+            for value in properties[match[1]]:
+                combined = expression.replace(match[0], value)
+                yield from values(combined, seen | {match[1]})
+
+    return {(group, artifact, version)
+            for group_value, artifact_value, version_value in references
+            for version in values(version_value) if timestamp.fullmatch(version)
+            for group in values(group_value) for artifact in values(artifact_value)}
 
 
-def snapshot_downloads(directory, names, pinned):
+def snapshot_downloads(repository, directory, names, pinned):
     if not directory.name.endswith("-SNAPSHOT"):
         return set()
-    artifact = directory.parent.name
-    version = directory.name
+    group_path, artifact, version = directory.relative_to(repository).as_posix().rsplit("/", 2)
+    group = group_path.replace("/", ".")
     downloads = set()
     for metadata in directory.glob("maven-metadata-*.xml"):
         if metadata.name == "maven-metadata-local.xml":
@@ -63,7 +99,7 @@ def snapshot_downloads(directory, names, pinned):
             resolved = entry.findtext("value")
             extension = entry.findtext("extension")
             classifier = entry.findtext("classifier")
-            if not resolved or not extension or resolved in pinned:
+            if not resolved or not extension or (group, artifact, resolved) in pinned:
                 continue
             suffix = (f"-{classifier}" if classifier else "") + f".{extension}"
             if f"{artifact}-{version}{suffix}" in names:
@@ -73,7 +109,7 @@ def snapshot_downloads(directory, names, pinned):
 
 
 def split(repository, stable, overlay):
-    pinned = explicit_versions(repository)
+    pinned = explicit_pins(repository)
     for record in repository.rglob("_remote.repositories"):
         directory = record.parent.relative_to(repository)
         if len(directory.parts) < 3:
@@ -87,7 +123,7 @@ def split(repository, stable, overlay):
                     installed.add(name)
                 elif origin.endswith("="):
                     origins.setdefault(name, []).append(line)
-        downloads = snapshot_downloads(record.parent, origins, pinned)
+        downloads = snapshot_downloads(repository, record.parent, origins, pinned)
         records = {}
         for name, entries in origins.items():
             source = record.parent / name
