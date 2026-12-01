@@ -106,6 +106,9 @@ jobs:
   real-connectors:
     if: ${{ !inputs.candidate-op-web-sha }}
     needs: prepare
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/real-connectors.yml
     with:
       source-sha: ${{ needs.prepare.outputs.source-sha }}

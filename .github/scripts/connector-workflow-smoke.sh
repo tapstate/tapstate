@@ -34,17 +34,17 @@ def check(text):
     assert 'run: test "$SHARD_RESULT" = success' in aggregate
     assert 'run: .github/scripts/witness-gate.sh' in aggregate
     assert 'shard: [shard-1, shard-2, shard-3, shard-4, shard-5, shard-6, shard-7, shard-8, shard-9, shard-10]' in witness and 'fail-fast: false' in witness
-    assert 'needs: [connector-plan, connector-jars]' in witness
-    for job in (plan, witness):
-        assert 'run: bash .github/scripts/setup-ci-maven.sh' in job, 'Connector jobs must use the shared Maven Wrapper'
-    assert plan.index('setup-ci-maven.sh') < plan.index('mvn -N -B -C -U')
-    assert 'mvn -N -B -C -U -Dmaven.repo.local="$RUNNER_TEMP/connector-preflight-m2" -DskipTests install' in plan
-    assert plan.index('ci-maven-cache.sh collect') < plan.index('sha256sum connector-maven-inputs.tar.gz')
-    assert 'name: connector-maven-inputs' in plan and 'name: connector-maven-inputs' in witness
-    assert witness.index('setup-ci-maven.sh') < witness.index('ci-maven-cache.sh seed')
-    assert witness.index('ci-maven-cache.sh seed') < witness.index('sha256sum --check --strict')
-    assert witness.index('sha256sum --check --strict') < witness.index('tar -xzf connector-maven-inputs.tar.gz')
-    assert witness.index('tar -xzf connector-maven-inputs.tar.gz') < witness.index('-DskipTests install')
+    assert 'needs: [connector-plan, connector-jars, connector-maven]' in witness
+    maven=jobs['connector-maven']
+    for job in (maven, witness):
+        assert 'run: bash .github/scripts/setup-ci-maven.sh' in job
+    assert 'name: connector-maven-inputs' in maven and 'name: connector-maven-inputs' in witness
+    assert 'github.run_attempt != 1' in maven and 'github.run_attempt == 1' in maven
+    assert maven.index('actions/cache/restore@v4') < maven.index('connector-maven-inputs.sh prepare')
+    assert maven.index('connector-maven-inputs.sh prepare') < maven.index('actions/cache/save@v4')
+    assert "if: steps.maven-inputs.outputs.refreshed == 'true'" in maven
+    assert witness.index('connector-maven-inputs.sh restore') < witness.index('-DskipTests install')
+    assert 'MAVEN_ARGS: -o\n' in witness and 'MAVEN_ARGS: -o -Dapi.version=1.44' in witness
     assert '-DskipTests install' in witness and '-Dmaven.repo.local="$RUNNER_TEMP/m2"' in witness
     assert 'connector-witnesses.sh run --input-mode' in witness and 'connector-witnesses.sh pack --input-mode' in witness
     assert '-Dapi.version=1.44 -Dtapstate.e2e.connectors-dir=' in witness
@@ -79,7 +79,7 @@ def check(text):
             assert '--checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source"' in line
     assert "workflow_call:" in text and "workflow_dispatch:" not in text and "schedule:" not in text
     assert 'SOURCE_SHA: ${{ inputs.source-sha }}' in text
-    assert text.count('ref: ${{ inputs.source-sha }}') == 4
+    assert text.count('ref: ${{ inputs.source-sha }}') == 5
     assert jars.count('--source-sha "$SOURCE_SHA"') == 3
     assert "name: ${{ inputs.connector-inputs == 'release' && 'real-connectors-release' || 'real-connectors' }}" in aggregate
     assert 'name: connector-input-identity' in jars and 'name: connector-input-identity' in aggregate
@@ -105,10 +105,10 @@ mutations = [
     ('real-connectors-release', 'unbound-release-verdict'),
     ('_connector-inputs.py verify', '_connector-inputs.py record'),
     ('run: bash .github/scripts/setup-ci-maven.sh', 'run: mvn --version'),
-    ('mvn -N -B -C -U', 'mvn -N -B -U'),
     ('name: connector-maven-inputs', 'name: unbound-maven-inputs'),
-    ('sha256sum --check --strict', 'true'),
-    ('tar -xzf connector-maven-inputs.tar.gz', 'true'),
+    ('connector-maven-inputs.sh restore', 'true'),
+    ('MAVEN_ARGS: -o', 'MAVEN_ARGS:'),
+    ("if: steps.maven-inputs.outputs.refreshed == 'true'", 'if: always()'),
     ('--inputs "$RUNNER_TEMP/connectors/connector-inputs.json"', ''),
     ('--inputs "$RUNNER_TEMP/connector-input-identity/connector-inputs.json"', ''),
     ("if: env.CONNECTOR_INPUT_MODE == 'upstream'", "if: true"),
@@ -138,3 +138,4 @@ for before,after in mutations:
     else: raise AssertionError('workflow mutation survived: '+before)
 print(f'connector-workflow smoke: fixed check name, verified inputs, complete active admission and {len(mutations)} mutations passed')
 PY
+bash "$here/connector-maven-inputs-smoke.sh"
