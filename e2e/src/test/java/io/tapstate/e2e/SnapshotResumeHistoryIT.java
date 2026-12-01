@@ -9,9 +9,11 @@ import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.DockerGate;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -82,7 +84,7 @@ class SnapshotResumeHistoryIT {
             awaitCdc(fast, "before");
             var from = Instant.now();
             control.lifecycle(SNAPSHOT, LifecycleVerb.START);
-            var before = awaitIncreasingSamples(history, from);
+            var before = awaitIncreasingSamples(history, from).getLast();
             var original = control.executionGenerationOf(SNAPSHOT).orElseThrow();
             var beforeFacts = deliveryFacts(control);
 
@@ -102,7 +104,8 @@ class SnapshotResumeHistoryIT {
             long replacement = Await.answered("replacement execution", WAIT,
                     () -> control.executionGenerationOf(SNAPSHOT).filter(generation -> generation > original));
             assertThat(replacement).isEqualTo(original + 1);
-            var resumed = awaitIncreasingSamples(history, resuming);
+            var resumedSamples = awaitIncreasingSamples(history, resuming);
+            var resumed = resumedSamples.getLast();
             assertThat(resumed.getDate("countingSince")).isEqualTo(before.getDate("countingSince"));
             assertThat(resumed.get("scope")).isEqualTo(before.get("scope"));
             assertThat(counter(resumed, "records.out")).isGreaterThan(counter(before, "records.out"));
@@ -122,20 +125,32 @@ class SnapshotResumeHistoryIT {
                     () -> "target rows=" + bulk.countDocuments());
 
             Instant to = Instant.now();
-            var raw = history(http, server.baseUrl(), control.credential(), from, to, "raw");
-            var aggregate = history(http, server.baseUrl(), control.credential(), from, to, "PT5M");
+            var token = control.credential();
+            var raw = history(http, server.baseUrl(), token, historyPath(from, to, "raw"));
+            var aggregate = history(http, server.baseUrl(), token, historyPath(from, to, "PT5M"));
             var retained = samples(history, from);
             var trace = retained.stream().map(Document::toJson).toList();
             System.out.println("snapshot-resume-history=" + JsonWriter.write(Map.of(
                     "pausedTargetRows", pausedRows, "executionFrom", original, "executionTo", replacement,
                     "rawSamples", trace, "rawResponse", raw, "aggregateResponse", aggregate)));
-            assertHistory(raw);
-            assertHistory(aggregate);
+            assertNoCounterReset(raw);
+            assertNoCounterReset(aggregate);
+
+            Instant resumedFrom = resumedSamples.getFirst().getDate("observedAt").toInstant();
+            Instant resumedTo = resumed.getDate("observedAt").toInstant().plusMillis(1);
+            var resumedPoints = Map.of(
+                    "RAW", pagedPoints(http, server.baseUrl(), token, historyPath(resumedFrom, resumedTo, "raw")),
+                    "PT5M", pagedPoints(http, server.baseUrl(), token, historyPath(resumedFrom, resumedTo, "PT5M")));
+            assertThat(resumedPoints).allSatisfy((resolution, points) -> assertThat(points)
+                    .as("%s history from %s to %s with positive recordsOut and bytesOut deltas",
+                            resolution, resumedFrom, resumedTo)
+                    .anyMatch(point -> !Instant.parse((String) point.get("intervalStart")).isBefore(resumedFrom)
+                            && hasPositiveDelta(point, "recordsOut") && hasPositiveDelta(point, "bytesOut")));
 
             Instant missingFrom = missing.getFirst().getDate("observedAt").toInstant().plusMillis(1);
             Instant missingTo = missing.getLast().getDate("observedAt").toInstant().plusMillis(1);
-            var missingRaw = history(http, server.baseUrl(), control.credential(), missingFrom, missingTo, "raw");
-            var missingAggregate = history(http, server.baseUrl(), control.credential(), missingFrom, missingTo, "PT5M");
+            var missingRaw = history(http, server.baseUrl(), token, historyPath(missingFrom, missingTo, "raw"));
+            var missingAggregate = history(http, server.baseUrl(), token, historyPath(missingFrom, missingTo, "PT5M"));
             System.out.println("snapshot-resume-missing-history=" + JsonWriter.write(Map.of(
                     "rawResponse", missingRaw, "aggregateResponse", missingAggregate)));
             for (var response : List.of(missingRaw, missingAggregate)) {
@@ -172,18 +187,24 @@ class SnapshotResumeHistoryIT {
                 .limit(128).into(new ArrayList<>());
     }
 
-    private static Document awaitIncreasingSamples(MongoCollection<Document> history, Instant from) {
+    private static List<Document> awaitIncreasingSamples(MongoCollection<Document> history, Instant from) {
         return Await.answered("two increasing real outbound history samples", WAIT, () -> {
-            var positive = samples(history, from).stream().filter(row -> row.getDate("countingSince") != null
-                    && counter(row, "records.out") > 0 && counter(row, "bytes.out") > 0).toList();
-            if (positive.size() < 2) return Optional.empty();
-            var first = positive.getFirst();
-            var later = positive.getLast();
-            return first.getDate("countingSince").equals(later.getDate("countingSince"))
-                    && first.getDate("observedAt").before(later.getDate("observedAt"))
-                    && counter(later, "records.out") > counter(first, "records.out")
-                    && counter(later, "bytes.out") > counter(first, "bytes.out")
-                    ? Optional.of(later) : Optional.empty();
+            var retained = samples(history, from);
+            for (int i = 1; i < retained.size(); i++) {
+                var left = retained.get(i - 1);
+                var right = retained.get(i);
+                var start = left.getDate("countingSince");
+                var leftAt = left.getDate("observedAt").toInstant();
+                var rightAt = right.getDate("observedAt").toInstant();
+                if (start != null && start.equals(right.getDate("countingSince")) && leftAt.isBefore(rightAt)
+                        && Duration.between(leftAt, rightAt).compareTo(SAMPLE_INTERVAL.multipliedBy(2)) < 0
+                        && counter(left, "records.out") > 0 && counter(left, "bytes.out") > 0
+                        && counter(right, "records.out") > counter(left, "records.out")
+                        && counter(right, "bytes.out") > counter(left, "bytes.out")) {
+                    return Optional.of(List.of(left, right));
+                }
+            }
+            return Optional.empty();
         });
     }
 
@@ -213,20 +234,41 @@ class SnapshotResumeHistoryIT {
                 && !counters.containsKey("bytes.out") && (evidence == null || !evidence.containsKey("zeroAt"));
     }
 
-    private static Map<?, ?> history(HttpClient http, URI base, String token, Instant from, Instant to,
-            String resolution) throws Exception {
-        var path = "/api/pipelines/" + SNAPSHOT + "/metrics/history?from=" + from + "&to=" + to
+    private static String historyPath(Instant from, Instant to, String resolution) {
+        return "/api/pipelines/" + SNAPSHOT + "/metrics/history?from=" + from + "&to=" + to
                 + "&resolution=" + resolution;
+    }
+
+    private static Map<?, ?> history(HttpClient http, URI base, String token, String path) throws Exception {
         var response = http.send(HttpRequest.newBuilder(base.resolve(path)).timeout(Duration.ofSeconds(20))
                 .header("Authorization", "Bearer " + token).build(), HttpResponse.BodyHandlers.ofString());
         assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
         return (Map<?, ?>) JsonReader.parse(response.body());
     }
 
-    private static void assertHistory(Map<?, ?> response) {
+    private static List<Map<?, ?>> pagedPoints(HttpClient http, URI base, String token, String path) throws Exception {
+        var points = new ArrayList<Map<?, ?>>();
+        String cursor = null;
+        do {
+            var pagePath = path + "&limit=1";
+            if (cursor != null) {
+                pagePath += "&cursor=" + URLEncoder.encode(cursor, StandardCharsets.UTF_8);
+            }
+            var page = history(http, base, token, pagePath);
+            points.addAll(points(page));
+            cursor = (String) page.get("nextCursor");
+        } while (cursor != null);
+        return points;
+    }
+
+    private static boolean hasPositiveDelta(Map<?, ?> point, String metric) {
+        return point.get(metric) instanceof Map<?, ?> rate
+                && rate.get("delta") instanceof Number delta && delta.doubleValue() > 0;
+    }
+
+    private static void assertNoCounterReset(Map<?, ?> response) {
         var segments = ((List<?>) response.get("segments")).stream().map(Map.class::cast).toList();
         assertThat(segments).isNotEmpty().noneMatch(segment -> "COUNTER_RESET".equals(segment.get("startReason")));
-        assertThat(points(response)).anyMatch(point -> point.containsKey("recordsOut") && point.containsKey("bytesOut"));
     }
 
     private static List<? extends Map<?, ?>> points(Map<?, ?> response) {
