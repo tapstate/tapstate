@@ -63,19 +63,27 @@ class BenchmarkRunIT {
         var failures = new ArrayList<String>();
         for (var value : request.getArray("entries")) {
             var entry = value.asDocument();
-            String connector = text(entry.getDocument("case"), "source");
-            if (!artifacts.containsKey(connector)) {
-                artifacts.put(connector, stageConnector(lock, connectors, stagedConnectors, connector));
+            var definition = entry.getDocument("case");
+            var required = new java.util.LinkedHashSet<>(List.of(text(definition, "source")));
+            if (RelationalNestBenchmark.applies(definition)) {
+                required.add("mongodb");
+                var scenario = definition.getDocument("workload_spec").getDocument("scenario");
+                scenario.getArray("additional_source_connectors").forEach(
+                        id -> required.add(id.asString().getValue()));
+            }
+            for (String connector : required) {
+                if (!artifacts.containsKey(connector)) {
+                    artifacts.put(connector, stageConnector(lock, connectors, stagedConnectors, connector));
+                }
             }
         }
         for (var value : request.getArray("entries")) {
             var entry = value.asDocument();
             var definition = entry.getDocument("case");
             String id = text(definition, "id");
-            Path artifact = artifacts.get(text(definition, "source"));
             for (int repeat = 1; repeat <= number(entry, "repeats"); repeat++) {
                 Path folder = Files.createDirectories(output.resolve(id).resolve(Integer.toString(repeat)));
-                var result = run(request, entry, artifact, repeat, folder);
+                var result = run(request, entry, artifacts, repeat, folder);
                 Path pending = folder.resolve("result.pending.json");
                 JSON.writerWithDefaultPrettyPrinter().writeValue(pending.toFile(), result);
                 Files.move(pending, folder.resolve("result.json"), StandardCopyOption.ATOMIC_MOVE);
@@ -89,20 +97,25 @@ class BenchmarkRunIT {
         }
     }
 
-    private static Map<String, Object> run(BsonDocument request, BsonDocument entry, Path artifact, int repeat, Path folder)
+    private static Map<String, Object> run(BsonDocument request, BsonDocument entry, Map<String, Path> artifacts,
+            int repeat, Path folder)
             throws Exception {
         var definition = entry.getDocument("case");
         String mode = text(definition, "mode");
         String connector = text(definition, "source");
+        Path artifact = artifacts.get(connector);
         var evidence = new Evidence(request, definition, repeat, mode, artifact, entry);
         long start = System.nanoTime();
         evidence.result.put("started_epoch_ms", System.currentTimeMillis());
         try {
             String scenario = definition.getString("spec").getValue();
             boolean slowTarget = scenario.equals("specs/copy-slow-target.json");
-            BenchmarkOperators operators = text(definition, "group").equals("copy")
+            boolean relational = RelationalNestBenchmark.applies(definition);
+            BenchmarkOperators operators = relational || text(definition, "group").equals("copy")
                     ? null : new BenchmarkOperators(definition, number(entry, "rows"), false);
-            if (connector.equals("dummy")) {
+            if (relational) {
+                RelationalNestBenchmark.run(entry, artifacts, folder, evidence);
+            } else if (connector.equals("dummy")) {
                 evidence.stage = "snapshot";
                 runDummy(entry, artifact, folder, evidence, false);
                 evidence.stage = "content-witness";
@@ -146,7 +159,7 @@ class BenchmarkRunIT {
                 runMongo(entry, definition, artifact, folder, evidence, operators, null, new LinkedHashMap<>(), false, false);
             }
             evidence.result.put("status", "completed");
-        } catch (RuntimeException | AssertionError | IOException | URISyntaxException failure) {
+        } catch (RuntimeException | AssertionError | IOException | URISyntaxException | java.sql.SQLException failure) {
             recordFailure(evidence, failure);
         }
         evidence.result.put("last_stage", evidence.stage);
@@ -1351,7 +1364,7 @@ class BenchmarkRunIT {
         return artifact;
     }
 
-    private static String digest(Path file) throws Exception {
+    static String digest(Path file) throws Exception {
         var digest = MessageDigest.getInstance("SHA-256");
         try (var stream = Files.newInputStream(file)) {
             var bytes = new byte[65536];
@@ -1362,11 +1375,11 @@ class BenchmarkRunIT {
         return HexFormat.of().formatHex(digest.digest());
     }
 
-    private static String text(BsonDocument doc, String name) {
+    static String text(BsonDocument doc, String name) {
         return doc.getString(name).getValue();
     }
 
-    private static int number(BsonDocument doc, String name) {
+    static int number(BsonDocument doc, String name) {
         var value = doc.get(name);
         if (value == null || !(value.isInt32() || value.isInt64())) {
             throw new IllegalArgumentException(name + " must be a BSON integer");
@@ -1378,11 +1391,11 @@ class BenchmarkRunIT {
         Limit(String message) { super(message); }
     }
 
-    private static final class Unverified extends RuntimeException {
+    static final class Unverified extends RuntimeException {
         Unverified(String message) { super(message); }
     }
 
-    private static final class Evidence {
+    static final class Evidence {
         final BsonDocument request;
         final Map<String, Object> result = new LinkedHashMap<>();
         final Map<String, Long> phases = new LinkedHashMap<>();

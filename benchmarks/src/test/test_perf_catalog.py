@@ -22,6 +22,8 @@ SPECIAL_CASES = {
     "mixed.snapshot.double-map.standard",
     "join.live.hot-update.standard",
     "nest.live.child-update.standard",
+    "nest.live.customer360.sustained",
+    "nest.snapshot.banking.deep",
     "nest.snapshot.fanout.wide",
     "join.live.hot-update.wide",
     "copy.live.slow-target.large",
@@ -127,7 +129,7 @@ class PerfCatalogTest(unittest.TestCase):
         self.assertIn("Group children independently", description)
         self.assertIn("Both all inputs are consumed", description)
         self.assertIn(self.cases[case_id]["definition_sha256"], description)
-        self.assertIn("64 registered cases", catalog_tool.render_markdown(self.catalog))
+        self.assertIn("66 registered cases", catalog_tool.render_markdown(self.catalog))
         invalid = subprocess.run(
             [sys.executable, str(CATALOG), "--case", "missing-case"],
             text=True, capture_output=True, check=False,

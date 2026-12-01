@@ -602,6 +602,24 @@
       },
       "workload_sha256": "2fca59d5acad9ea8d8647330671c3ae54519d1cbee921635e2ef21881572b4c9"
     },
+    "nest.live.customer360.sustained@1": {
+      "evidence": "https://github.com/tapstate/tapstate/issues/1206",
+      "projection": {
+        "note": "Conservative budget for three repeats, based on the issue reproducer. Hosted qualification is pending.",
+        "qualification_case": "nest.live.customer360.sustained@1"
+      },
+      "seconds": 6600,
+      "workload_sha256": "1a99f28544a1c2c6aca519b75b077c692bbeaeb304a7a6152381df3ebbec1d70"
+    },
+    "nest.snapshot.banking.deep@1": {
+      "evidence": "https://github.com/tapstate/tapstate/issues/1279",
+      "projection": {
+        "note": "Conservative budget for three repeats, based on the issue reproducer. Hosted qualification is pending.",
+        "qualification_case": "nest.snapshot.banking.deep@1"
+      },
+      "seconds": 4000,
+      "workload_sha256": "945c8961f64835cb9553271c9dfc1553cb4172dde7983e5de317b3696239aeb7"
+    },
     "nest.snapshot.basic.large@1": {
       "evidence": "https://github.com/tapstate/tapstate/actions/runs/44876206343",
       "projection": {

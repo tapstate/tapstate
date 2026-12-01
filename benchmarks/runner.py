@@ -70,6 +70,7 @@ def select(cases, explicit, where, suite, *, allow_empty=False):
     result = [
         case for case in cases
         if (not requested or case["id"] in requested)
+        and (requested or "manual-only" not in case["tags"])
         and (suite != "basic" or case["id"] in BASE_CASES)
         and (suite != "operators" or operator_scope(case))
         and (suite != "memory" or "memory-regression" in case["tags"])
@@ -97,7 +98,8 @@ def operator_scope(case):
 
 
 def implemented(case):
-    return case["id"] in BASE_CASES or operator_scope(case) or "memory-regression" in case["tags"]
+    return (case["id"] in BASE_CASES or operator_scope(case) or "memory-regression" in case["tags"]
+            or specification(case) in {"nest-relational-snapshot", "nest-relational-cdc"})
 
 
 def case_listing(case):

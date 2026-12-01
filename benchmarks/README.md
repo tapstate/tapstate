@@ -102,7 +102,13 @@ estimate or case that does not fit is recorded in the allocation and blocks repl
 Pipeline Performance provides a separate manual dispatch. Select a branch or tag
 and choose all cases, one primary group, dimension filters, or exact case IDs.
 Scheduled runs select all cases after the first scheduled Nightly Test attempt
-on the default branch completes.
+on the default branch completes. Cases tagged `manual-only` require explicit
+IDs and are excluded from the scheduled selection. To run the relational NEST
+fixtures, choose `mode=ids` and supply `nest.snapshot.banking.deep` and
+`nest.live.customer360.sustained`. Their versioned recipes preserve the table
+counts and join topology with deterministic synthetic rows. CDC measures 400
+business mutations per second over 600 seconds, with source markers counted
+separately. Both cases verify the majority-visible target against source rows.
 
 Formal recipes live in `cases/formal-workloads.json`. Each `ID@version` entry
 contains a recipe version, the case definition SHA-256 and every effective load
