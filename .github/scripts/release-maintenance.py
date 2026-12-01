@@ -78,6 +78,12 @@ def verify_protection(repo, branch, sha, token):
         for rule in rules
     ):
         raise ValueError(f"{repo}: {branch} requires protected code-owner review")
+    for path in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"):
+        codeowners = api(repo, f"contents/{path}?ref={sha}", token, optional=True)
+        if codeowners and codeowners["size"] > 0:
+            break
+    else:
+        raise ValueError(f"{repo}: {branch} has no CODEOWNERS file on the selected commit")
     subprocess.run(
         ["bash", str(ROOT / "checks-on-commit.sh"), "--exact-sha", "--sha", sha, "--from-ruleset", branch],
         env={**os.environ, "GITHUB_REPOSITORY": repo, "GH_TOKEN": token},

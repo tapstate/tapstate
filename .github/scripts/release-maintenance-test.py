@@ -32,6 +32,7 @@ class MaintenanceSelectionTest(unittest.TestCase):
                 (repo, f"commits/refs%2Ftags%2F{BASE}"): {"sha": base},
                 (repo, f"branches/{BRANCH}"): {"protected": True, "commit": {"sha": head}},
                 (repo, f"compare/{base}...{head}"): {"status": "ahead"},
+                (repo, f"contents/.github/CODEOWNERS?ref={head}"): {"size": 19},
                 (repo, f"rules/branches/{BRANCH}"): [
                     {"type": kind} for kind in ("creation", "deletion", "non_fast_forward", "required_status_checks")
                 ] + [{"type": "pull_request", "parameters": {
@@ -84,6 +85,13 @@ class MaintenanceSelectionTest(unittest.TestCase):
     def test_unprotected_web_branch_is_refused_instead_of_falling_back(self):
         self.responses[(WEB, f"branches/{BRANCH}")]["protected"] = False
         with self.assertRaisesRegex(ValueError, "tapstate-web: maintenance/0.9 is unprotected"):
+            RESOLVE(BASE)
+
+    def test_required_owner_review_needs_a_codeowners_file_on_the_candidate(self):
+        head = COMMITS[WEB][1]
+        for directory in (".github/", "", "docs/"):
+            self.responses[(WEB, f"contents/{directory}CODEOWNERS?ref={head}")] = None
+        with self.assertRaisesRegex(ValueError, "tapstate-web: maintenance/0.9 has no CODEOWNERS"):
             RESOLVE(BASE)
 
     def test_missing_companion_published_baseline_is_refused(self):
