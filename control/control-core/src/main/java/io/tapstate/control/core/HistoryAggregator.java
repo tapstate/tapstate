@@ -310,9 +310,8 @@ public final class HistoryAggregator {
         }
         Instant baseline = origin;
         if (origin.isBefore(left.observedAt())) {
-            // A reset requires proof that the origin belongs entirely to the new series.
-            if (boundary == StartReason.COUNTER_RESET || previousOrigin == null
-                    || left.counters().getOrDefault(RECORDS_OUT, -1L) != 0
+            // Use the later observation only when it verifies both counters were still zero.
+            if (previousOrigin == null || left.counters().getOrDefault(RECORDS_OUT, -1L) != 0
                     || left.counters().getOrDefault(BYTES_OUT, -1L) != 0) return null;
             baseline = left.observedAt();
         }

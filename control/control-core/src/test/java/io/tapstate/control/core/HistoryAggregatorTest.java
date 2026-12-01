@@ -77,7 +77,7 @@ class HistoryAggregatorTest {
     }
 
     @Test
-    void anEarlierStartupOriginCannotSupplyRatesAtAResetOrGap() {
+    void aRetainedStartupZeroSuppliesTheBaselineAtAResetButNotAcrossAGap() {
         Instant observedZero = FROM.plusSeconds(30);
         Instant confirmed = FROM.plusSeconds(60);
         var evidence = new RateSample.StartupEvidence(1, 2, FROM);
@@ -87,7 +87,8 @@ class HistoryAggregatorTest {
                 Map.of("records.out", 60L, "bytes.out", 600L), Map.of(), confirmed, evidence);
 
         assertThat(HistoryAggregator.startupBaseline(left, right, FROM, null)).isEqualTo(observedZero);
-        assertThat(HistoryAggregator.startupBaseline(left, right, FROM, StartReason.COUNTER_RESET)).isNull();
+        assertThat(HistoryAggregator.startupBaseline(left, right, FROM, StartReason.COUNTER_RESET))
+                .isEqualTo(observedZero);
         assertThat(HistoryAggregator.startupBaseline(left, right, FROM, StartReason.GAP)).isNull();
     }
 

@@ -2,6 +2,7 @@ package io.tapstate.e2e;
 
 import com.hazelcast.core.Hazelcast;
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoCollection;
 import io.tapstate.adapters.mongostore.MongoRateHistoryStore;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.common.JsonReader;
@@ -241,6 +242,41 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                 assertThat(startupPoints.getFirst().get("recordsOut")).isNull();
                 assertThat(startupPoints.getFirst().get("bytesOut")).isNull();
             }
+            assertFirstBatchAfterRetainedZero(client, server.baseUrl(), control.credential(), history, scope,
+                    replayBucket.minusSeconds(1_200));
+        }
+    }
+
+    private static void assertFirstBatchAfterRetainedZero(HttpClient client, URI base, String token,
+            MongoCollection<Document> history, Document scope, Instant first) throws Exception {
+        Instant observedZero = first.plusSeconds(120);
+        Instant confirmed = first.plusSeconds(180);
+        Instant flat = first.plusSeconds(240);
+        var pending = new Document("jobId", 1L).append("executionId", 2L);
+        var verified = new Document(pending).append("zeroAt", Date.from(first.plusSeconds(90)));
+        var totals = Map.of("records.out", 60L, "bytes.out", 600L);
+        history.insertMany(List.of(
+                MongoRateHistoryStore.toDocument(new RateSample(PIPELINE, first,
+                        Map.of("records.out", 100L, "bytes.out", 1_000L), Map.of(), first)),
+                MongoRateHistoryStore.toDocument(new RateSample(PIPELINE, first.plusSeconds(60),
+                        Map.of("recordCount", 0L), Map.of(), null)).append("startupEvidence", pending),
+                MongoRateHistoryStore.toDocument(new RateSample(PIPELINE, observedZero,
+                        Map.of("records.out", 0L, "bytes.out", 0L), Map.of(), null)).append("startupEvidence", verified),
+                MongoRateHistoryStore.toDocument(new RateSample(PIPELINE, confirmed, totals, Map.of(), confirmed))
+                        .append("startupEvidence", verified),
+                MongoRateHistoryStore.toDocument(new RateSample(PIPELINE, flat, totals, Map.of(), confirmed))
+                        .append("startupEvidence", verified))
+                .stream().map(document -> document.append("scope", scope)).toList());
+
+        for (String resolution : List.of("raw", "PT5M")) {
+            var response = history(client, base, token, first, flat.plusSeconds(1), resolution);
+            assertThat((List<?>) response.get("gaps")).isEmpty();
+            var segments = ((List<?>) response.get("segments")).stream().map(Map.class::cast).toList();
+            assertThat(segments).extracting(segment -> segment.get("startReason"))
+                    .containsExactly("WINDOW_START", "COUNTER_RESET");
+            assertRates(points(response), resolution, "recordsOut", BigDecimal.valueOf(60));
+            assertRates(points(response), resolution, "bytesOut", BigDecimal.valueOf(600));
+            assertThat(Instant.parse(segments.getLast().get("intervalStart").toString())).isEqualTo(observedZero);
         }
     }
 
