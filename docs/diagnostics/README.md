@@ -364,6 +364,6 @@ meaning, safety of parameter values, cause attribution and completeness of the
 scenario evidence.
 
 For storage-test changes, retain the authentication-versus-permission HTTP/log comparison
-from `ManagedMongoStoreIsolationIT#storageTestExplainsAuthenticationAndPermissionsAndLogsTheOriginalOperation`.
+from `AStorageTestExplainsItsOriginalFailureIT#authenticationAndPermissionsHaveDifferentEvidenceForTheSameSetup`.
 An outer code assertion alone cannot establish root-cause visibility. Record the executed
 case, original-operation log correlation and redacted response in the PR verification evidence.
