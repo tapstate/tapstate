@@ -134,7 +134,20 @@ with TemporaryDirectory() as directory:
     bin_dir = root / "bin"
     bin_dir.mkdir()
     for name, body in {
-        "timeout": 'shift 2; exec "$@"',
+        "timeout": '''
+verbose=false
+if [ "$1" = --verbose ]; then
+  verbose=true
+  shift
+fi
+shift 2
+"$@"
+status=$?
+if [ "$verbose" = true ] && [ "$status" = 137 ] && [ "$MODE" = forced-timeout ]; then
+  echo "timeout: sending signal KILL to command 'mvn'" >&2
+fi
+exit "$status"
+''',
         "sleep": 'exit 0',
         "mvn": '''
 printf '%s\n' "$*" >> "$TEST_LOG"
@@ -150,6 +163,9 @@ case "$MODE" in
     exit 1 ;;
   stalled)
     exit 124 ;;
+  killed)
+    echo '[INFO] Downloaded from central: example-1.jar'
+    exit 137 ;;
 esac
 if [ "$MODE" = transient ] && [ "$(wc -l < "$TEST_LOG" | tr -d ' ')" = 1 ]; then
   echo '[ERROR] Could not transfer artifact from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429'
@@ -164,11 +180,12 @@ path="$repo/org/example/example/1"
 mkdir -p "$path"
 echo artifact > "$path/example-1.pom"
 echo 'example-1.pom>central=' > "$path/_remote.repositories"
-if [ "$MODE" = slow ]; then
+if [ "$MODE" = slow ] || [ "$MODE" = forced-timeout ]; then
   case "$(wc -l < "$TEST_LOG" | tr -d ' ')" in
     1)
       touch "$path/example-1.jar"
       echo '[INFO] Downloaded from central: example-1.jar'
+      if [ "$MODE" = forced-timeout ]; then exit 137; fi
       exit 124 ;;
     2)
       test -f "$path/example-1.pom" && test ! -e "$path/example-1.jar" || exit 1 ;;
@@ -210,17 +227,20 @@ fi
                                 text=True, capture_output=True)
         return run, env, result
 
-    for mode, expected_calls, expected_status in [("persistent", 3, 1), ("unrelated", 1, 1), ("stalled", 1, 124)]:
+    for mode, expected_calls, expected_status in [
+        ("persistent", 3, 1), ("unrelated", 1, 1), ("stalled", 1, 124), ("killed", 1, 137),
+    ]:
         run, _, result = prepare(mode, mode)
         assert result.returncode == expected_status, result.stdout + result.stderr
         assert len((run / "calls").read_text().splitlines()) == expected_calls
         assert not (run / "outputs").exists()
         assert not list(run.rglob("*.tar.gz"))
 
-    slow, _, result = prepare("slow", "slow")
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "Retrying with the same repository." in result.stdout
-    assert len((slow / "calls").read_text().splitlines()) == 7
+    for mode in ("slow", "forced-timeout"):
+        run, _, result = prepare(mode, mode)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Retrying with the same repository." in result.stdout
+        assert len((run / "calls").read_text().splitlines()) == 7
 
     cold, env, result = prepare("cold", "transient")
     assert result.returncode == 0, result.stdout + result.stderr

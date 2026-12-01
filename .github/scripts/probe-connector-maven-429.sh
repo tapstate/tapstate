@@ -95,6 +95,8 @@ if ! command -v timeout >/dev/null; then
 import subprocess
 import sys
 
+if sys.argv[1] == "--verbose":
+    del sys.argv[1]
 duration = sys.argv[2]
 seconds = int(duration[:-1]) * {"m": 60, "s": 1}[duration[-1]]
 try:
