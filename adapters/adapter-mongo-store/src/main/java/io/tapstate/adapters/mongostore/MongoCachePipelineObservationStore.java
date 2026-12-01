@@ -7,11 +7,14 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.BulkWriteOptions;
 import com.mongodb.client.model.UpdateOneModel;
 import com.mongodb.client.model.UpdateOptions;
+import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.MetricFact;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.spi.store.ObservationStore;
+import io.tapstate.spi.store.ResumeMetrics;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -29,6 +32,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /** An observation is isolated by the checkpoint and execution that measured it. */
 final class MongoCachePipelineObservationStore implements ObservationStore {
+    private static final String EPOCH = "epoch";
+    private static final String SCOPE = "scope";
+    private static final String CLAIM_GENERATION = "claimGeneration";
+    private static final String EXECUTION_GENERATION = "executionGeneration";
+    private static final String TOPOLOGY_REVISION = "topologyRevision";
+    private static final String STATE = "state";
+
     private static final AtomicInteger WRITES = new AtomicInteger();
     private static final AtomicBoolean REAPING = new AtomicBoolean();
     private final MongoCachePipelineAccess access;
@@ -37,10 +47,13 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
 
     record Reading(MongoCachePipelineAccess access, Document state, Document claim, boolean live) {
         String pipeline() { return access.scope.pipelineId(); }
-        long epoch() { return state.getLong("epoch"); }
+        long epoch() { return state.getLong(EPOCH); }
         PipelineState actual() { return StateJson.parse(state.getString("stateJson")); }
         Document key() {
             return keyOfClaim(access, epoch(), claim);
+        }
+        io.tapstate.core.lifecycle.ObservationFailure terminalFailure() {
+            return actual() == PipelineState.FAILED ? MongoTerminalFailure.read(state, claim, epoch()) : null;
         }
     }
 
@@ -106,7 +119,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         var captured = document(refreshed, id);
         return access.observationTransaction(session -> {
             var state = access.stateRow(session);
-            if (!Long.valueOf(checkpointEpoch).equals(state.get("epoch"))
+            if (!Long.valueOf(checkpointEpoch).equals(state.get(EPOCH))
                     || StateJson.parse(state.getString("stateJson")) != expected.state()) return Optional.empty();
             var claimId = claimKey(access);
             var reading = reading(session, access, state, claims(session, access, List.of(claimId)).get(claimId));
@@ -122,10 +135,59 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         });
     }
 
+    @Override public Optional<Observation> republishStopped(CheckpointDoc checkpoint) {
+        access.requirePipeline(checkpoint.pipelineId());
+        var original = access.originalClaim();
+        if (original == null || StateJson.parse(checkpoint.stateJson()) != PipelineState.STOPPED) return Optional.empty();
+        return access.observationTransaction(session -> {
+            var state = access.stateRow(session);
+            if (!checkpoint.equals(MongoStateStore.toCheckpoint(state))) return Optional.empty();
+            var claimId = claimKey(access);
+            var reading = reading(session, access, state, claims(session, access, List.of(claimId)).get(claimId));
+            var id = keyOfFence(access, checkpoint.epoch(), original);
+            if (!reading.live() || !id.equals(reading.key())) return Optional.empty();
+
+            var collection = collection();
+            var exact = collection.find(session, new Document("_id", id)).first();
+            if (exact != null) return decode(access, exact, id).filter(value -> value.state() == PipelineState.STOPPED);
+            var prefix = new Document(SCOPE, id.get(SCOPE)).append(EPOCH, checkpoint.epoch());
+            var lower = new Document(prefix).append(CLAIM_GENERATION, new org.bson.types.MinKey());
+            // The same claim can survive a topology advance. Its current topology is the exclusive upper bound.
+            var upper = new Document(prefix).append(CLAIM_GENERATION, original.claimGeneration())
+                    .append(EXECUTION_GENERATION, original.executionGeneration())
+                    .append(TOPOLOGY_REVISION, original.topologyRevision());
+            var filter = new Document("_id", new Document("$gte", lower).append("$lt", upper))
+                    .append(STATE, PipelineState.STOPPED.name()).append("_id.executionGeneration", original.executionGeneration());
+            var retained = collection.find(session, filter).sort(new Document("_id", -1)).first();
+            if (retained == null) return Optional.empty();
+            var stopped = decode(access, retained, retained.get("_id", Document.class)).orElseThrow();
+            // Serialize the publication with execution changes and takeover of the claim.
+            access.proveClaim(session, true);
+            // Keep the original measurement and timestamp. A simultaneous fresh sample wins.
+            var insert = document(stopped, id);
+            insert.remove("_id");
+            collection.updateOne(session, new Document("_id", id), new Document("$setOnInsert", insert),
+                    new UpdateOptions().upsert(true));
+            return Optional.of(stopped);
+        });
+    }
+
     static Optional<Observation> select(Reading reading, Document row, Document terminal) {
         var actual = reading.actual();
         if (actual == PipelineState.RUNNING && !reading.live()) return Optional.empty();
         var current = decode(reading.access(), row, reading.key()).filter(value -> value.state() == actual);
+        var failure = reading.terminalFailure();
+        if (failure != null) {
+            var prior = terminal == null ? null : terminal.get("_id", Document.class);
+            var measured = current.or(() -> prior != null && prior.getLong(EXECUTION_GENERATION)
+                    .equals(reading.claim().getLong(EXECUTION_GENERATION))
+                    ? decode(reading.access(), terminal, prior) : Optional.empty());
+            return measured.map(value -> value.failure() == null ? new Observation(value.pipelineId(), value.state(),
+                            value.metrics(), value.snapshot(), value.positions(), failure, value.observedAt(), value.facts(),
+                            value.initialLoad()) : value)
+                    .or(() -> Optional.of(new Observation(reading.pipeline(), actual, Map.of(), Map.of(), Map.of(),
+                            failure, null, List.of())));
+        }
         if (terminal != null) return decode(reading.access(), terminal, terminal.get("_id", Document.class));
         if (current.isPresent()) return current;
         return switch (actual) {
@@ -153,19 +215,19 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         for (var reading : readings) {
             if (reading.actual() != PipelineState.RUNNING) continue;
             var exact = current.get(reading.key());
-            if (exact != null && PipelineState.RUNNING.name().equals(exact.get("state"))) {
+            if (exact != null && PipelineState.RUNNING.name().equals(exact.get(STATE))) {
                 if (!reading.live()) unavailable.add(reading.pipeline());
             } else {
-                var prefix = new Document("scope", MongoPipelinePreparationFacts.scope(reading.access().scope))
-                        .append("epoch", reading.epoch());
+                var prefix = new Document(SCOPE, MongoPipelinePreparationFacts.scope(reading.access().scope))
+                        .append(EPOCH, reading.epoch());
                 previousRuns.add(new Document("_id", new Document("$gte",
-                        new Document(prefix).append("claimGeneration", new org.bson.types.MinKey()))
-                        .append("$lt", new Document(prefix).append("claimGeneration", new org.bson.types.MaxKey()))));
+                        new Document(prefix).append(CLAIM_GENERATION, new org.bson.types.MinKey()))
+                        .append("$lt", new Document(prefix).append(CLAIM_GENERATION, new org.bson.types.MaxKey()))));
             }
         }
         if (!previousRuns.isEmpty()) {
             for (var row : SystemCollections.CACHE_PIPELINE_OBSERVATION.on(access.database).aggregate(session, List.of(
-                    new Document("$match", new Document("$or", previousRuns).append("state", PipelineState.RUNNING.name())),
+                    new Document("$match", new Document("$or", previousRuns).append(STATE, PipelineState.RUNNING.name())),
                     new Document("$group", new Document("_id", "$pipelineId"))))) {
                 unavailable.add(row.getString("_id"));
             }
@@ -178,12 +240,9 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         var filters = new java.util.ArrayList<Document>();
         for (var reading : readings) {
             var state = reading.actual();
-            if (state != PipelineState.FAILED && state != PipelineState.COMPLETED) continue;
-            var exact = current.get(reading.key());
-            if (exact != null && state.name().equals(exact.get("state")) && (state == PipelineState.FAILED
-                    ? exact.containsKey("failure") : exact.containsKey("initialLoad")
-                            || exact.get("snapshot") instanceof Document snapshot && !snapshot.isEmpty())) continue;
-            var filter = scopeEpoch(reading.access(), reading.epoch()).append("state", state.name());
+            if ((state != PipelineState.FAILED && state != PipelineState.COMPLETED)
+                    || hasTerminalDetails(reading, state, current.get(reading.key()))) continue;
+            var filter = scopeEpoch(reading.access(), reading.epoch()).append(STATE, state.name());
             if (state == PipelineState.FAILED) filter.append("failure", new Document("$type", "object"));
             else filter.append("$or", List.of(new Document("initialLoad", new Document("$type", "object")),
                     new Document("snapshot", new Document("$exists", true).append("$ne", new Document()))));
@@ -199,13 +258,19 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         return result;
     }
 
+    private static boolean hasTerminalDetails(Reading reading, PipelineState state, Document exact) {
+        if (exact == null || !state.name().equals(exact.get(STATE))) return false;
+        if (state == PipelineState.FAILED) return exact.containsKey("failure") || reading.terminalFailure() != null;
+        return exact.containsKey("initialLoad") || exact.get("snapshot") instanceof Document snapshot && !snapshot.isEmpty();
+    }
+
     @Override public Optional<Observation> beforeCompletion(String pipeline, long checkpointEpoch) {
         access.requirePipeline(pipeline);
         if (checkpointEpoch < 1 || access.originalClaim() == null) return Optional.empty();
         var key = keyOfFence(access, checkpointEpoch - 1, access.originalClaim());
         return access.observationTransaction(session -> {
             var state = access.state(session, true);
-            if (!Long.valueOf(checkpointEpoch).equals(state.get("epoch"))
+            if (!Long.valueOf(checkpointEpoch).equals(state.get(EPOCH))
                     || StateJson.parse(state.getString("stateJson")) != PipelineState.COMPLETED) return Optional.empty();
             var row = collection().find(session, new Document("_id", key)).first();
             return decode(access, row, key).filter(value -> value.state() == PipelineState.RUNNING);
@@ -216,7 +281,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         if (row == null) return Optional.empty();
         try {
             if (!expected.equals(row.get("_id"))
-                    || !MongoPipelinePreparationFacts.scope(access.scope).equals(expected.get("scope"))
+                    || !MongoPipelinePreparationFacts.scope(access.scope).equals(expected.get(SCOPE))
                     || !access.scope.pipelineId().equals(row.get("pipelineId"))) throw access.unreadable("observation");
             var decoded = MongoObservationStore.toObservation(new Document(row).append("_id", access.scope.pipelineId()));
             if (decoded.failure() != null && row.get("failure", Document.class).containsKey("diagnostic")) {
@@ -226,7 +291,10 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
                         decoded.positions(), new io.tapstate.core.lifecycle.ObservationFailure(original.code(), original.params(), diagnostic),
                         decoded.observedAt(), decoded.facts(), decoded.initialLoad());
             }
-            if (!document(decoded, expected).equals(row)) throw access.unreadable("observation");
+            var canonical = document(decoded, expected);
+            var window = MongoResumeWindow.decode(row, access.scope.pipelineId());
+            if (window != null) canonical.append(MongoResumeWindow.FIELD, MongoResumeWindow.encode(window));
+            if (!canonical.equals(row)) throw access.unreadable("observation");
             return Optional.of(decoded);
         } catch (TapstateException | NullPointerException | ClassCastException | IllegalArgumentException invalid) {
             throw access.unreadable("observation");
@@ -238,25 +306,37 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
     }
 
     @Override public void save(Observation observation, long checkpointEpoch) {
-        write(observation, checkpointEpoch, true);
+        write(observation, checkpointEpoch, true, null);
+    }
+
+    @Override public boolean saveResumed(Observation observation, long checkpointEpoch, ResumeMetrics.Publication publication) {
+        java.util.Objects.requireNonNull(publication);
+        if (superseded(observation, publication)) return false;
+        return write(observation, checkpointEpoch, !publication.expected().exists(), publication);
     }
 
     boolean updateExisting(Observation observation, long checkpointEpoch) {
-        return write(observation, checkpointEpoch, false);
+        return write(observation, checkpointEpoch, false, null);
     }
 
-    private boolean write(Observation observation, long checkpointEpoch, boolean create) {
-        var update = prepare(observation, checkpointEpoch, create);
+    private boolean write(Observation observation, long checkpointEpoch, boolean create, ResumeMetrics.Publication publication) {
+        var update = prepare(observation, checkpointEpoch, create, publication);
         var result = access.inspectObservationFailure( () -> StoreIo.call(() -> {
             requireWriteActive(create);
-            return collection().updateOne(update.getFilter(), update.getUpdatePipeline(), update.getOptions());
+            try {
+                return collection().updateOne(update.getFilter(), update.getUpdatePipeline(), update.getOptions());
+            } catch (MongoWriteException conflict) {
+                if (publication != null && conflict.getCode() == 11000) return null;
+                throw conflict;
+            }
         }));
-        if (!create && result.getMatchedCount() != 1) return false;
+        if (result == null || !create && result.getMatchedCount() != 1) return false;
         written(checkpointEpoch);
         return true;
     }
 
-    record BatchWrite(MongoCachePipelineObservationStore store, Observation observation, long checkpointEpoch) {}
+    record BatchWrite(MongoCachePipelineObservationStore store, Observation observation, long checkpointEpoch,
+            ResumeMetrics.Publication publication) {}
     private record PreparedWrite(int index, BatchWrite write, UpdateOneModel<Document> update) {}
 
     static List<RuntimeException> writeBatch(List<BatchWrite> batch) {
@@ -267,7 +347,8 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
             var write = batch.get(i);
             var store = write.store();
             try {
-                var update = store.prepare(write.observation(), write.checkpointEpoch(), true);
+                if (superseded(write.observation(), write.publication())) throw observationChanged();
+                var update = store.prepare(write.observation(), write.checkpointEpoch(), true, write.publication());
                 boolean verifyStructure = !verified;
                 StoreIo.run(() -> store.requireWriteActive(verifyStructure));
                 verified = true;
@@ -288,7 +369,9 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
                     if (failure.getWriteConcernError() != null) throw failure;
                     for (var error : failure.getWriteErrors()) {
                         int index = prepared.get(error.getIndex()).index();
-                        failures.set(index, StoreIo.coded(new MongoWriteException(error, failure.getServerAddress())));
+                        failures.set(index, (error.getCode() == 11000 || error.getCode() == 40066)
+                                && batch.get(index).publication() != null ? observationChanged()
+                                : StoreIo.coded(new MongoWriteException(error, failure.getServerAddress())));
                     }
                 }
                 return null;
@@ -309,17 +392,48 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
 
     }
 
-    private UpdateOneModel<Document> prepare(Observation observation, long checkpointEpoch, boolean create) {
+    private UpdateOneModel<Document> prepare(Observation observation, long checkpointEpoch, boolean create, ResumeMetrics.Publication publication) {
         access.requirePipeline(observation.pipelineId());
         if (access.originalClaim() == null) throw MongoCachePipelineAccess.fenced();
         if (checkpointEpoch < 0 || observation.observedAt() == null) throw new IllegalArgumentException("invalid observation checkpoint");
         var id = keyOfFence(access, checkpointEpoch, access.originalClaim());
         var captured = document(observation, id);
+        var filter = new Document("_id", id);
+        if (publication != null) {
+            if (!publication.key().equals(new ResumeMetrics.ObservationKey(access.scope, checkpointEpoch, access.originalClaim())))
+                throw MongoCachePipelineAccess.claimFenced();
+            var prior = publication.expected();
+            filter.append("pipelineId", new Document("$exists", prior.exists()));
+            filter.append("observedAt", prior.observedAt() == null ? new Document("$exists", false)
+                    : java.util.Date.from(prior.observedAt()));
+            filter.append(MongoResumeWindow.FIELD, prior.window() == null ? new Document("$exists", false)
+                    : MongoResumeWindow.encode(prior.window()));
+            if (publication.window() != null)
+                captured.append(MongoResumeWindow.FIELD, MongoResumeWindow.bounded(publication.window(), observation.pipelineId()));
+        }
         // A delayed sample may populate only its original key and cannot replace a later measurement.
         var keepExisting = new Document("$gte", List.of("$observedAt", captured.get("observedAt")));
+        var replacement = new Document("$literal", captured);
+        if (publication != null && create && publication.expected().exists()) {
+            // A batch uses upsert to receive a per-entry duplicate-key error on a competing write.
+            // A reaped predecessor must also fail its entry. An insert seed has no pipelineId.
+            var exists = new Document("$eq", List.of("$pipelineId", new Document("$literal", observation.pipelineId())));
+            replacement = new Document("$switch", new Document("branches",
+                    List.of(new Document("case", exists).append("then", replacement))));
+        }
         var changes = List.of(new Document("$replaceWith", new Document("$cond",
-                List.of(keepExisting, "$$ROOT", new Document("$literal", captured)))));
-        return new UpdateOneModel<>(new Document("_id", id), changes, new UpdateOptions().upsert(create));
+                List.of(keepExisting, "$$ROOT", replacement))));
+        return new UpdateOneModel<>(filter, changes, new UpdateOptions().upsert(create));
+    }
+
+    private static boolean superseded(Observation value, ResumeMetrics.Publication publication) {
+        return publication != null && publication.expected().observedAt() != null
+                && !value.observedAt().isAfter(publication.expected().observedAt());
+    }
+
+    private static TapstateException observationChanged() {
+        return new TapstateException(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE,
+                Map.of("detail", "the original observation changed before publication"), null);
     }
 
     private void written(long checkpointEpoch) {
@@ -346,20 +460,40 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         return document;
     }
 
-    private static Document keyOfFence(MongoCachePipelineAccess access, long epoch, WorkloadClaimFence fence) {
+    record PauseObservation(List<MetricFact> facts, ResumeMetrics.Window window) {
+        static final PauseObservation EMPTY = new PauseObservation(List.of(), null);
+    }
+
+    static PauseObservation pauseObservation(MongoCachePipelineAccess access,
+            ClientSession session, long epoch) {
+        var key = keyOfFence(access, epoch, access.originalClaim());
+        var row = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(access.database).find(session, new Document("_id", key))
+                .projection(new Document("pipelineId", 1).append("state", 1).append("facts", 1)
+                        .append(MongoResumeWindow.FIELD, 1)).first();
+        if (row == null) return PauseObservation.EMPTY;
+        if (!key.equals(row.get("_id")) || !access.scope.pipelineId().equals(row.get("pipelineId")))
+            throw access.unreadable("observation");
+        if (!PipelineState.RUNNING.name().equals(row.get("state"))) return PauseObservation.EMPTY;
+        var facts = MongoObservationStore.readFacts(row, access.scope.pipelineId());
+        if (row.containsKey("facts") && !facts.stream().map(MongoObservationStore::toDocument).toList().equals(row.get("facts")))
+            throw access.unreadable("facts");
+        return new PauseObservation(facts, MongoResumeWindow.decode(row, access.scope.pipelineId()));
+    }
+
+    static Document keyOfFence(MongoCachePipelineAccess access, long epoch, WorkloadClaimFence fence) {
         return key(access, epoch, fence.claimGeneration(), fence.executionGeneration(), fence.topologyRevision(),
                 fence.owner().nodeId(), fence.owner().bootId());
     }
 
     private static Document keyOfClaim(MongoCachePipelineAccess access, long epoch, Document claim) {
-        return key(access, epoch, claim.getLong("claimGeneration"), claim.getLong("executionGeneration"),
-                claim.getLong("topologyRevision"), claim.getString("ownerNodeId"), claim.getString("ownerBootId"));
+        return key(access, epoch, claim.getLong(CLAIM_GENERATION), claim.getLong(EXECUTION_GENERATION),
+                claim.getLong(TOPOLOGY_REVISION), claim.getString("ownerNodeId"), claim.getString("ownerBootId"));
     }
 
     private static Document key(MongoCachePipelineAccess access, long epoch, long claim, long execution, long topology,
             String node, String boot) {
-        return new Document("scope", MongoPipelinePreparationFacts.scope(access.scope)).append("epoch", epoch)
-                .append("claimGeneration", claim).append("executionGeneration", execution).append("topologyRevision", topology)
+        return new Document(SCOPE, MongoPipelinePreparationFacts.scope(access.scope)).append(EPOCH, epoch)
+                .append(CLAIM_GENERATION, claim).append(EXECUTION_GENERATION, execution).append(TOPOLOGY_REVISION, topology)
                 .append("node", node).append("boot", boot);
     }
 

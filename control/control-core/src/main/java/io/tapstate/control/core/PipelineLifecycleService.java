@@ -194,43 +194,57 @@ public final class PipelineLifecycleService {
         Objects.requireNonNull(principal, "principal");
         Objects.requireNonNull(pipelineId, "pipelineId");
 
-        StoredResource latestArtifact = checked != null ? checked.artifact() : verb == LifecycleVerb.START || verb == LifecycleVerb.RESUME
-                ? requireRunnable(pipelineId)
-                : requireApplied(pipelineId);
+        StoredResource latestArtifact;
+        if (checked != null) {
+            latestArtifact = checked.artifact();
+        } else {
+            latestArtifact = isRunVerb(verb) ? requireRunnable(pipelineId) : requireApplied(pipelineId);
+        }
         String latest = latestArtifact.contentHash();
         if (expectedContentHash != null && !expectedContentHash.equals(latest)) {
             throw new TapstateException(PipelineError.VERSION_CONFLICT, Map.of("id", pipelineId), null);
         }
 
-        Optional<DesiredState> prior = checked == null ? desired.read(pipelineId) : checked.prior();
-        Optional<CheckpointDoc> checkpoint = checked == null ? actualCheckpoint.apply(pipelineId) : checked.checkpoint();
-        PipelineState current = currentState(prior, checkpoint);
+        var observed = readIntent(pipelineId, verb, purgeState, checked);
+        DesiredState next = nextIntent(pipelineId, verb, purgeState, latestArtifact, observed);
+        return auditGate.dispatch(OPERATIONS.get(verb),
+                new AuditContext(principal, pipelineId, expectedContentHash, detail),
+                () -> saveIntent(next, expectedContentHash, checked, plan, observed));
+    }
+
+    private record ObservedIntent(Optional<DesiredState> prior, Optional<CheckpointDoc> checkpoint,
+            DesiredStore.StartIntent retained, DesiredStore.ClearingStopIntent clearing, boolean retryingClear) { }
+
+    private ObservedIntent readIntent(String pipelineId, LifecycleVerb verb, boolean purgeState, Startable checked) {
+        if (checked != null) {
+            return new ObservedIntent(checked.prior(), checked.checkpoint(), null, null, false);
+        }
+        if (verb == LifecycleVerb.STOP && purgeState) {
+            var clearing = desired.readForClearingStop(pipelineId);
+            var prior = clearing.original().desired();
+            boolean retryingClear = clearing.prepared()
+                    && prior.filter(value -> value.targetState() == PipelineState.STOPPED && value.purgeState()).isPresent();
+            var checkpoint = retryingClear ? Optional.<CheckpointDoc>empty() : actualCheckpoint.apply(pipelineId);
+            return new ObservedIntent(prior, checkpoint, null, clearing, retryingClear);
+        }
+        if (verb == LifecycleVerb.PAUSE || verb == LifecycleVerb.STOP) {
+            var retained = desired.readForRetainedTransition(pipelineId);
+            return new ObservedIntent(retained.desired(), actualCheckpoint.apply(pipelineId), retained, null, false);
+        }
+        return new ObservedIntent(desired.read(pipelineId), actualCheckpoint.apply(pipelineId), null, null, false);
+    }
+
+    private DesiredState nextIntent(String pipelineId, LifecycleVerb verb, boolean purgeState,
+            StoredResource latestArtifact, ObservedIntent observed) {
+        var prior = observed.prior();
+        PipelineState current = currentState(prior, observed.checkpoint());
         // Clearing retained state is meaningful after a keeping stop. A repeated keeping stop remains
         // illegal, including while a clearing operation is pending, so it cannot withdraw that decision.
-        boolean clearStopped = verb == LifecycleVerb.STOP && purgeState && current == PipelineState.STOPPED;
+        boolean clearingStop = verb == LifecycleVerb.STOP && purgeState;
+        boolean clearStopped = clearingStop && current == PipelineState.STOPPED;
         PipelineState target = clearStopped ? PipelineState.STOPPED : LifecycleMachine.transition(current, verb);
 
-        // What the latest artifact would be assembled from, alongside what it hashes to. Both are taken off
-        // the same canonical structure, so a field that moves one moves the other and the two cannot drift
-        // into disagreeing about what changed.
-        boolean adoptsLatest = verb == LifecycleVerb.START || clearStopped;
-        String latestAssembly = adoptsLatest
-                ? io.tapstate.core.model.canonical.AssemblyIdentity.of(latestArtifact.resource())
-                : artifacts.assemblyIdentityOf(pipelineId).orElse(null);
-
-        // A clearing stop on an already stopped Pipeline prepares the latest published inputs.
-        // Other non-start verbs keep the revision of the run they are acting on.
-        String runRevision = adoptsLatest ? latest : prior.map(DesiredState::revision).orElse(latest);
-
-        // A resume over an edit made while the pipeline was paused. The refusal is right whenever carrying
-        // on would run the pipeline as it was against a definition that has moved; it is wrong only when
-        // everything that moved is re-read by building the run again, and then the answer is to build it
-        // again rather than to refuse -- the author asked to carry on from the position, and re-reading the
-        // whole source is not that.
-        boolean reassemble = verb == LifecycleVerb.RESUME
-                && !runRevision.equals(latest)
-                && latestAssembly != null
-                && latestAssembly.equals(prior.map(DesiredState::assemblyRevision).orElse(null));
+        RunRevision run = resolveRunRevision(pipelineId, verb, latestArtifact, observed, clearStopped);
 
         // A start written while a stop is still the pipeline's intent is not two things happening in
         // turn. There is one slot for the intent and the converge side samples it rather than
@@ -250,17 +264,51 @@ public final class PipelineLifecycleService {
         boolean clears =
                 purgeState || (rebuildAfterStop && prior.map(DesiredState::purgeState).orElse(false));
         boolean startAfterCompletion = verb == LifecycleVerb.START && current == PipelineState.COMPLETED;
-        Long stampedAt = rebuildAfterStop || startAfterCompletion ? checkpoint.map(CheckpointDoc::epoch).orElse(null) : null;
+        Long stampedAt = rebuildAfterStop || startAfterCompletion
+                ? observed.checkpoint().map(CheckpointDoc::epoch).orElse(null) : null;
+        String assemblyRevision = rebuildAfterStop && clears
+                ? prior.map(DesiredState::assemblyRevision).orElse(null) : run.assemblyRevision();
 
-        if ((verb == LifecycleVerb.START || verb == LifecycleVerb.RESUME)
-                && !runRevision.equals(latest) && !reassemble) {
+        return new DesiredState(pipelineId, target, run.revision(), clears, assemblyRevision,
+                run.reassemble() || rebuildAfterStop || startAfterCompletion, stampedAt);
+    }
+
+    private RunRevision resolveRunRevision(String pipelineId, LifecycleVerb verb, StoredResource latestArtifact,
+            ObservedIntent observed, boolean clearStopped) {
+        var prior = observed.prior();
+        String latest = latestArtifact.contentHash();
+        String priorRevision = prior.map(DesiredState::revision).orElse(latest);
+        // A new clearing stop uses the published definition to replace a prepared generation or to
+        // handle an edit since the run began. A retry keeps the already accepted definition.
+        var clearing = observed.clearing();
+        boolean adoptsLatest = verb == LifecycleVerb.START || (clearing != null && !observed.retryingClear()
+                && (clearStopped || clearing.prepared() || !priorRevision.equals(latest)));
+
+        // What the latest artifact would be assembled from, alongside what it hashes to. Both are taken off
+        // the same canonical structure, so a field that moves one moves the other and the two cannot drift
+        // into disagreeing about what changed.
+        String latestAssembly = adoptsLatest
+                ? io.tapstate.core.model.canonical.AssemblyIdentity.of(latestArtifact.resource())
+                : artifacts.assemblyIdentityOf(pipelineId).orElse(null);
+
+        String runRevision = adoptsLatest ? latest : priorRevision;
+
+        // A resume over an edit made while the pipeline was paused. The refusal is right whenever carrying
+        // on would run the pipeline as it was against a definition that has moved; it is wrong only when
+        // everything that moved is re-read by building the run again, and then the answer is to build it
+        // again rather than to refuse -- the author asked to carry on from the position, and re-reading the
+        // whole source is not that.
+        boolean reassemble = verb == LifecycleVerb.RESUME
+                && !runRevision.equals(latest)
+                && latestAssembly != null
+                && latestAssembly.equals(prior.map(DesiredState::assemblyRevision).orElse(null));
+
+        if (isRunVerb(verb) && !runRevision.equals(latest) && !reassemble) {
             throw new TapstateException(
                     LifecycleError.INCOMPATIBLE_REVISION, Map.of("requested", runRevision, "latest", latest), null);
         }
         // Having decided to re-assemble, the intent runs at the definition it will be built from.
-        if (reassemble) {
-            runRevision = latest;
-        }
+        String revision = reassemble ? latest : runRevision;
 
         // The assembly this intent describes follows the revision it runs at: a run verb adopts what it is
         // about to be built from, and the others carry forward what the pipeline is already running, so a
@@ -276,26 +324,42 @@ public final class PipelineLifecycleService {
         String runAssembly = adoptsLatest || reassemble
                 ? latestAssembly
                 : prior.map(DesiredState::assemblyRevision).orElse(null);
+        return new RunRevision(revision, runAssembly, reassemble);
+    }
 
-        DesiredState next = new DesiredState(pipelineId, target, runRevision, clears, runAssembly,
-                reassemble || rebuildAfterStop || startAfterCompletion, stampedAt);
-        return auditGate.dispatch(OPERATIONS.get(verb),
-                new AuditContext(principal, pipelineId, expectedContentHash, detail), () -> {
-                    // Asked again at the last moment for a start held to a definition: the definition could
-                    // have been replaced while the intent was being worked out, and a start that went ahead
-                    // over that would run a definition nobody checked.
-                    var preparation = checked == null || plan == null
-                            ? Optional.<DesiredStore.StartPreparation>empty() : plan.preparation().get();
-                    if (checked != null && preparation.isPresent()
-                            && desired.commitRetainedStart(next, checked.intent(), preparation.orElseThrow())) return next;
-                    if (expectedContentHash != null && (checked == null || !desired.defersStart(next, checked.intent(), preparation))
-                            && !artifacts.getResource(pipelineId)
-                            .map(StoredResource::contentHash).filter(expectedContentHash::equals).isPresent()) {
-                        throw new TapstateException(PipelineError.VERSION_CONFLICT, Map.of("id", pipelineId), null);
-                    }
-                    if (checked == null) desired.save(next);
-                    else desired.saveStart(next, checked.intent(), preparation);
-                    return next;
-                });
+    private static boolean isRunVerb(LifecycleVerb verb) {
+        return verb == LifecycleVerb.START || verb == LifecycleVerb.RESUME;
+    }
+
+    private record RunRevision(String revision, String assemblyRevision, boolean reassemble) { }
+
+    private DesiredState saveIntent(DesiredState next, String expectedContentHash, Startable checked, StartPlan plan,
+            ObservedIntent observed) {
+        var preparation = checked == null || plan == null
+                ? Optional.<DesiredStore.StartPreparation>empty() : plan.preparation().get();
+        if (checked != null && preparation.isPresent()
+                && desired.commitRetainedStart(next, checked.intent(), preparation.orElseThrow())) {
+            return next;
+        }
+        // Asked again at the last moment for a start held to a definition: the definition could
+        // have been replaced while the intent was being worked out, and a start that went ahead
+        // over that would run a definition nobody checked.
+        if (expectedContentHash != null && (checked == null || !desired.defersStart(next, checked.intent(), preparation))
+                && artifacts.getResource(next.pipelineId())
+                .map(StoredResource::contentHash).filter(expectedContentHash::equals).isEmpty()) {
+            throw new TapstateException(PipelineError.VERSION_CONFLICT, Map.of("id", next.pipelineId()), null);
+        }
+        if (observed.clearing() != null && desired.commitClearingStop(next, observed.clearing())) {
+            return next;
+        }
+        if (observed.retained() != null && desired.commitRetainedTransition(next, observed.retained())) {
+            return next;
+        }
+        if (checked == null) {
+            desired.save(next);
+        } else {
+            desired.saveStart(next, checked.intent(), preparation);
+        }
+        return next;
     }
 }

@@ -17,12 +17,6 @@ import io.tapstate.core.model.canonical.CanonicalHash;
 import com.mongodb.client.MongoClients;
 import org.bson.Document;
 import io.tapstate.testsupport.RequiresDocker;
-import java.io.BufferedReader;
-import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.UncheckedIOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.LinkedHashMap;
@@ -65,12 +59,12 @@ class ThreeLayerRestartContinuationIT {
             mongo.seed(source, TABLE, SeedRows.generated(8));
             String acknowledged;
             Map<Long, Long> beforeShutdown;
-            var first = start(configUri, cluster);
+            var first = start(configUri, cluster, work.resolve("plugins"));
             try (first) {
                 var control = login(first);
                 control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
                 var defaultTarget = control.artifact("views").orElseThrow();
-                var workspace = resources(sourceUri);
+                var workspace = resources(sourceUri, false, "views", true);
                 workspace.put("views.tap.yml", defaultTarget.canonicalForm());
                 control.apply(workspace);
                 assertThat(control.artifact("views").orElseThrow().contentHash()).isEqualTo(defaultTarget.contentHash());
@@ -93,7 +87,7 @@ class ThreeLayerRestartContinuationIT {
             mongo.delete(source, TABLE, Map.of("id", 3L));
             mongo.insert(source, TABLE, List.of(Map.of("id", 9L, "seq", 90L)));
             assertThat(rows(mongo, target)).as("the old process has exited before downtime changes").isEqualTo(beforeShutdown);
-            try (var replacement = start(configUri, cluster)) {
+            try (var replacement = start(configUri, cluster, work.resolve("plugins"))) {
                 var control = login(replacement);
                 Await.until("the retained running intent to resume", BOUND,
                         () -> control.state(PIPELINE).filter(PipelineState.RUNNING::equals).isPresent(),
@@ -137,7 +131,7 @@ class ThreeLayerRestartContinuationIT {
             var first=start(configUri,cluster);
             try(first) {
                 var control=login(first); control.registerConnector("mongodb",ConnectorJars.bytesFor("mongodb"));
-                var resources=resources(sourceUri,true);
+                var resources=resources(sourceUri, true, "views", false);
                 resources.put("views.tap.yml",control.artifact("views").orElseThrow().canonicalForm());
                 control.apply(resources);control.discoverSchema(SOURCE,"mongodb",Map.of("isUri",true,"uri",sourceUri));
                 control.lifecycle(PIPELINE,LifecycleVerb.START);
@@ -220,10 +214,10 @@ class ThreeLayerRestartContinuationIT {
             Map<Long,Long> stoppedRows;long stoppedExecution;
             boolean paused=false,configurationPaused=false;
             try {
-                var first=RealProcessServer.startCloudFixture(configUri,cluster,seeds);
+                var first=RealProcessServer.startCloudFixture(configUri,cluster,seeds,work.resolve("cloud-plugins"));
                 try(first) {
                     var control=cloudLogin(first);
-                    var resources=resources(sourceUri,false,targetId);
+                    var resources=resources(sourceUri, false, targetId, true);
                     resources.put(targetId+".tap.yml",control.artifact(targetId).orElseThrow().canonicalForm());
                     resources.put(stoppedTargetId+".tap.yml","""
                             version: tapstate/v1
@@ -232,7 +226,7 @@ class ThreeLayerRestartContinuationIT {
                             connector: mongodb
                             config: { isUri: true, uri: "%s" }
                             """.formatted(stoppedTargetUri));
-                    resources.put(stoppedPipeline+".tap.yml",resources(sourceUri,false,stoppedTargetId).get("pipeline.tap.yml")
+                    resources.put(stoppedPipeline+".tap.yml",resources(sourceUri, false, stoppedTargetId, true).get("pipeline.tap.yml")
                             .replace("id: native_resume","id: "+stoppedPipeline));
                     control.apply(resources);control.discoverSchema(SOURCE,"mongodb",Map.of("isUri",true,"uri",sourceUri));
                     control.lifecycle(PIPELINE,LifecycleVerb.START);awaitRows(mongo,source,target,"the Cloud snapshot before its customer instance outage");
@@ -258,7 +252,7 @@ class ThreeLayerRestartContinuationIT {
                 }
                 assertThat(first.isAlive()).isFalse();
                 var replacementBoundary=java.time.Instant.now();
-                try(var blocked=RealProcessServer.startCloudFixture(configUri,cluster,seeds)) {
+                try(var blocked=RealProcessServer.startCloudFixture(configUri,cluster,seeds,work.resolve("cloud-plugins"))) {
                     var entry=http.send(java.net.http.HttpRequest.newBuilder(blocked.baseUrl().resolve("/auth/storage-entry"))
                             .timeout(Duration.ofSeconds(30)).GET().build(),java.net.http.HttpResponse.BodyHandlers.ofString());
                     assertThat(entry.statusCode()).isEqualTo(200);assertThat(Document.parse(entry.body())).containsEntry("entry","UNAVAILABLE");
@@ -347,6 +341,7 @@ class ThreeLayerRestartContinuationIT {
     }
 
     private void storageOutage(boolean together) throws Exception {
+        Path connectorDirectory = work.resolve(together ? "plugins" : "connectors");
         String suffix = UUID.randomUUID().toString().replace("-", "");
         String cluster = "outage-" + suffix, configDb = "outage_cfg_" + suffix, cacheDb = "outage_cache_" + suffix;
         String configUri = (together ? CACHE : CONFIG).getReplicaSetUrl(configDb);
@@ -368,11 +363,11 @@ class ThreeLayerRestartContinuationIT {
             Document originalChain;
             boolean paused = false;
             try {
-                var first = start(configUri, cluster);
+                var first = start(configUri, cluster, connectorDirectory);
                 try (first) {
                     var control = login(first);
                     control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
-                    var resources = resources(sourceUri);
+                    var resources = resources(sourceUri, false, "views", true);
                     resources.put("views.tap.yml", control.artifact("views").orElseThrow().canonicalForm());
                     control.apply(resources); control.discoverSchema(SOURCE, "mongodb", Map.of("isUri", true, "uri", sourceUri));
                     control.lifecycle(PIPELINE, LifecycleVerb.START);
@@ -388,12 +383,22 @@ class ThreeLayerRestartContinuationIT {
                     originalConfiguration = installationFacts(configuration);
                     assertThat(chains.countDocuments()).isOne(); originalChain = chains.find().first();
                     assertThat(originalChain.get("checkpoint", Document.class)).isNotEmpty();
-                    long outageLogOffset = Files.size(first.output());
                     CACHE.getDockerClient().pauseContainerCmd(CACHE.getContainerId()).exec(); paused = true;
                     mongo.update(source, TABLE, Map.of("id", 2L), Map.of("seq", 222L));
                     mongo.delete(source, TABLE, Map.of("id", 3L));
-                    Await.until("the original process to revoke its unavailable node session", Duration.ofSeconds(45),
-                            () -> recordedNodeSessionLoss(first.output(), outageLogOffset), first::tail);
+                    if (together) {
+                        var entry = http.send(java.net.http.HttpRequest.newBuilder(first.baseUrl().resolve("/auth/storage-entry"))
+                                .timeout(Duration.ofSeconds(30)).GET().build(), java.net.http.HttpResponse.BodyHandlers.ofString());
+                        assertThat(entry.statusCode()).isEqualTo(200);
+                        assertThat(Document.parse(entry.body()))
+                                .containsEntry("entry", "UNAVAILABLE").containsEntry("businessReady", false);
+                    } else {
+                        // The single-node OP session belongs to the process even while CACHE is unavailable.
+                        Await.until("the original process to refuse a CACHE-backed cluster read", Duration.ofSeconds(45),
+                                () -> control.clusterReadRefusal().filter(
+                                        io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code()::equals).isPresent(),
+                                first::tail);
+                    }
                     assertThat(first.isAlive()).isTrue();
                     if (!together) {
                         assertThat(rows(mongo, target)).isEqualTo(beforeOutage);
@@ -403,7 +408,8 @@ class ThreeLayerRestartContinuationIT {
                 assertThat(first.isAlive()).isFalse();
                 java.util.function.Consumer<RealProcessServer> verifyResume = resumed -> {
                     var control = login(resumed);
-                    awaitRows(mongo, source, target, "all outage changes to resume after normal login");
+                    awaitRows(mongo, source, target, "all outage changes to resume after normal login",
+                            together ? BOUND : Duration.ofSeconds(120));
                     Await.answered("the original target position to advance after restoration", BOUND,
                             () -> control.durablePosition(PIPELINE, TABLE).filter(value -> !value.equals(acknowledged)));
                     mongo.insert(source, TABLE, List.of(Map.of("id", 9L, "seq", 999L)));
@@ -414,7 +420,7 @@ class ThreeLayerRestartContinuationIT {
                     assertThat(configuration.getCollection("operator_generations").find(new Document("_id", PIPELINE)).first())
                             .containsEntry("stateGeneration", 1L);
                 };
-                try (var blocked = start(configUri, cluster)) {
+                try (var blocked = start(configUri, cluster, connectorDirectory)) {
                     var entry = http.send(java.net.http.HttpRequest.newBuilder(blocked.baseUrl().resolve("/auth/storage-entry"))
                             .timeout(Duration.ofSeconds(30)).GET().build(), java.net.http.HttpResponse.BodyHandlers.ofString());
                     assertThat(entry.statusCode()).isEqualTo(200);
@@ -438,7 +444,7 @@ class ThreeLayerRestartContinuationIT {
                     if (!together) verifyResume.accept(blocked);
                 }
                 // A process that could not load CONFIG has no authenticated local context to retry.
-                if (together) try (var restored = start(configUri, cluster)) { verifyResume.accept(restored); }
+                if (together) try (var restored = start(configUri, cluster, connectorDirectory)) { verifyResume.accept(restored); }
             } finally {
                 if (paused) CACHE.getDockerClient().unpauseContainerCmd(CACHE.getContainerId()).exec();
             }
@@ -481,7 +487,9 @@ class ThreeLayerRestartContinuationIT {
             var pipeline = (PipelineResource) new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: retired\nsource: []\n");
             configuration.artifacts().create(pipeline);
             var old = new PipelineIntentScope(cluster, business.bindingVersion(), business.cacheIncarnation(), "retired", 1);
-            configuration.intents().compareAndSet(old, 0, new DesiredState("retired", PipelineState.STOPPED, CanonicalHash.of(pipeline), true));
+            String revision = CanonicalHash.of(pipeline);
+            assertThat(configuration.intents().compareAndSet(old, 0,
+                    new DesiredState("retired", PipelineState.STOPPED, revision, false))).isTrue();
             var grant = ((FirstPipelineCreationResult.Issued) configuration.preparations().issueFirstCreate(old, nodeFence)).creation();
             var preparer = cache.pipelinePreparations(business, active);
             configuration.preparations().complete(preparer.seed(preparer.reserveFirst(grant, ttl), configuration.preparations(), java.time.Instant.now()));
@@ -490,6 +498,10 @@ class ThreeLayerRestartContinuationIT {
             var cold = cache.operatorState(location, WorkloadClaimFence.from(claim), active);
             for (int index = 0; index < 270; index++) cold.save(location.mapName(), "key-" + index, new byte[]{1, 2});
             var successor = new PipelineIntentScope(cluster, business.bindingVersion(), business.cacheIncarnation(), "retired", 2);
+            // Request the clearing rebuild after the first generation has been prepared and populated.
+            var initialIntent = configuration.intents().load("retired").orElseThrow();
+            assertThat(configuration.intents().compareAndSet(old, initialIntent.intentRevision(),
+                    new DesiredState("retired", PipelineState.STOPPED, revision, true))).isTrue();
             var request = new PipelineRebuildRequest("fixture-full", configuration.intents().load("retired").orElseThrow(),
                     WorkloadClaimFence.from(claim), 0, PipelinePreparationInputs.of(successor, pipeline, Map.of(), Map.of()));
             var pending = configuration.rebuilds().begin(request);
@@ -529,20 +541,14 @@ class ThreeLayerRestartContinuationIT {
     }
 
     private RealProcessServer start(String configUri, String cluster) {
-        return RealProcessServer.startPrepared(configUri, "127.0.0.1", port -> List.of(
+        return start(configUri, cluster, null);
+    }
+
+    private RealProcessServer start(String configUri, String cluster, Path connectorDirectory) {
+        return RealProcessServer.startPrepared(configUri, "127.0.0.1", connectorDirectory, port -> List.of(
                 "--tapstate.cluster.id=" + cluster, "--tapstate.cluster.node-id=restart-node",
                 "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2",
                 "--SDK_STATUS_SENDER_ENABLED=false", "--tapstate.connectors.seed-dir=" + work.resolve("no-seeds")));
-    }
-
-    private static boolean recordedNodeSessionLoss(Path output, long outageLogOffset) {
-        try (var input = Files.newInputStream(output);
-             var reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
-            input.skipNBytes(outageLogOffset);
-            return reader.lines().anyMatch(line -> line.contains("Node session lost:"));
-        } catch (IOException e) {
-            throw new UncheckedIOException("could not read server output at " + output, e);
-        }
     }
 
     private static ControlPlane login(RealProcessServer server) {
@@ -562,7 +568,12 @@ class ThreeLayerRestartContinuationIT {
     }
 
     private static void awaitRows(MongoEndpoints mongo, EndpointAddress source, EndpointAddress target, String phase) {
-        Await.until(phase, BOUND, () -> rows(mongo, target).equals(rows(mongo, source)), () -> "target=" + rows(mongo, target));
+        awaitRows(mongo, source, target, phase, BOUND);
+    }
+
+    private static void awaitRows(MongoEndpoints mongo, EndpointAddress source, EndpointAddress target, String phase,
+                                  Duration timeout) {
+        Await.until(phase, timeout, () -> rows(mongo, target).equals(rows(mongo, source)), () -> "target=" + rows(mongo, target));
     }
 
     private static Map<Long, Long> rows(MongoEndpoints mongo, EndpointAddress endpoint) {
@@ -574,36 +585,30 @@ class ThreeLayerRestartContinuationIT {
         return rows;
     }
 
-    private static Map<String, String> resources(String sourceUri) {
-        return resources(sourceUri,false);
-    }
-
-    private static Map<String, String> resources(String sourceUri,boolean bounded) {
-        return resources(sourceUri,bounded,"views");
-    }
-    private static Map<String,String> resources(String sourceUri,boolean bounded,String targetId) {
+    private static Map<String, String> resources(String sourceUri, boolean bounded, String targetId, boolean preImage) {
         var resources = new LinkedHashMap<String, String>();
         resources.put("input.tap.yml", """
                 version: tapstate/v1
                 kind: source
                 id: input
                 connector: mongodb
-                config: { isUri: true, uri: "%s" }
+                config: { isUri: true, uri: "%s"%s }
                 mode: %s
                 tables: [ orders ]
-                """.formatted(sourceUri,bounded?"snapshot":"cdc"));
+                """.formatted(sourceUri, preImage ? ", preImage: true" : "", bounded ? "snapshot" : "cdc"));
         resources.put("pipeline.tap.yml", """
                 version: tapstate/v1
                 kind: pipeline
                 id: native_resume
-                source: [ { id: input, srs: %s } ]
+                source: [ { id: input, srs: %s%s } ]
                 settings: { read_mode: %s }
                 serve:
                   from: orders
                   sync:
                     - source: %s
                       on_full_load: clear
-                """.formatted(!bounded,bounded?"snapshot_only":"snapshot_and_cdc",targetId));
+                """.formatted(!bounded,preImage ? ", nodeConfig: { preImage: true }" : "",
+                        bounded?"snapshot_only":"snapshot_and_cdc",targetId));
         return resources;
     }
 

@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -55,6 +56,41 @@ class PipelineConvergerTest {
     private final RecordingActuator actuator = new RecordingActuator();
     private final PipelineConverger converger =
             new PipelineConverger(desired, state, actuator, Clock.fixed(T0, ZoneOffset.UTC));
+
+    @Test void aJobThatFailsDuringThePresenceReadKeepsItsOriginalFailureWithoutRestarting() {
+        var original = new TapstateException(new StubCode("test.original-failure"), Map.of("pipeline", "p1"), null);
+        ConvergeResult result = convergeWhenJobEndsDuringPresenceRead(() -> actuator.failWith(original));
+
+        assertThat(result.failure()).containsSame(original);
+        assertThat(state.read("p1").orElseThrow().stateJson()).isEqualTo(StateJson.of(FAILED));
+        assertThat(actuator.calls()).containsExactly("stop:p1:keep");
+    }
+
+    @Test void aBoundedJobThatCompletesDuringThePresenceReadIsNeverRestarted() {
+        ConvergeResult result = convergeWhenJobEndsDuringPresenceRead(actuator::finishBoundedRun);
+
+        assertThat(result.checkpoint().orElseThrow().stateJson()).isEqualTo(StateJson.of(COMPLETED));
+        assertThat(actuator.calls()).containsExactly("stop:p1:keep");
+    }
+
+    private ConvergeResult convergeWhenJobEndsDuringPresenceRead(Runnable finishJob) {
+        desired.save(new DesiredState("p1", RUNNING, REV));
+        state.create("p1", StateJson.of(RUNNING), T0);
+        var interleaving = new LifecycleActuator() {
+            @Override public void start(String id) { actuator.start(id); }
+            @Override public void pause(String id) { actuator.pause(id); }
+            @Override public void resume(String id) { actuator.resume(id); }
+            @Override public void stop(String id, boolean purge) { actuator.stop(id, purge); }
+            @Override public Optional<Throwable> failure(String id) { return actuator.failure(id); }
+            @Override public Optional<Throwable> lost(String id) { return actuator.lost(id); }
+            @Override public boolean completed(String id) { return actuator.completed(id); }
+            @Override public boolean isCarryingAJob(String id) {
+                finishJob.run();
+                return false;
+            }
+        };
+        return new PipelineConverger(desired, state, interleaving, Clock.fixed(T0, ZoneOffset.UTC)).converge("p1");
+    }
 
     @Test void sinkVerifiedBoundedCompletionStopsTheRunAndNeverRestartsIt() {
         desired.save(new DesiredState("p1",RUNNING,REV));converger.converge("p1");actuator.reset();

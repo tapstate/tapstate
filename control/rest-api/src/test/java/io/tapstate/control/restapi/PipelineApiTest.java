@@ -800,6 +800,47 @@ class PipelineApiTest {
     }
 
     @Test
+    void pipelineIdAvailabilityIsWriteScopedAndCoversDraftsAndPublishedArtifacts() {
+        String write = machineToken(Scope.WRITE);
+        assertAvailability("new-id", write, true);
+        assertAvailability("pl1", write, false);
+        assertAvailability("src_x", write, false);
+
+        var draft = """
+                {"pipelineId":"draft-only","mode":"dag","name":"Orders",
+                 "graph":{"nodes":[],"edges":[],"viewport":{"x":0,"y":0,"zoom":1}}}
+                """;
+        assertThat(client().post().uri("/api/pipelines/draft-only/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + write)
+                .contentType(MediaType.APPLICATION_JSON).body(draft).retrieve().toBodilessEntity().getStatusCode())
+                .isEqualTo(HttpStatus.CREATED);
+        assertAvailability("draft-only", write, false);
+
+        for (String query : List.of("", "?id=", "?id=invalid.dot")) {
+            assertThat(client().get().uri("/api/pipelines:id-availability" + query)
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + write)
+                    .<HttpStatus>exchange((request, response) -> (HttpStatus) response.getStatusCode()))
+                    .isEqualTo(HttpStatus.BAD_REQUEST);
+        }
+        assertThat(client().get().uri("/api/pipelines:id-availability?id=new-id")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + machineToken(Scope.READ))
+                .<HttpStatus>exchange((request, response) -> (HttpStatus) response.getStatusCode()))
+                .isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(client().get().uri("/api/pipelines:id-availability?id=new-id")
+                .<HttpStatus>exchange((request, response) -> (HttpStatus) response.getStatusCode()))
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
+
+    private void assertAvailability(String id, String token, boolean available) {
+        ResponseEntity<Map> result = client().get()
+                .uri(uriBuilder -> uriBuilder.path("/api/pipelines:id-availability").queryParam("id", id).build())
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).retrieve().toEntity(Map.class);
+        assertThat(result.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(result.getHeaders().getCacheControl()).isEqualTo("no-store");
+        assertThat(result.getBody()).isEqualTo(Map.of("available", available));
+    }
+
+    @Test
     void draftCreationEncodesPipelineIdInLocationHeader() {
         String id = "pipeline with spaces";
         String draft = """
@@ -1425,8 +1466,9 @@ class PipelineApiTest {
     // ---- the endpoint table is a derivation of the registry: the pipeline verbs project onto /api ----
 
     @Test
-    void everyPipelineVerbProjectsARegisteredCliExposedVerb() {
-        Set<String> cliExposed = ControlOperations.registry()
+    void everyPipelineRouteProjectsARegisteredOperation() {
+        var registry = ControlOperations.registry();
+        Set<String> cliExposed = registry
                 .exposedOn(io.tapstate.control.core.Frontend.CLI).stream()
                 .map(io.tapstate.control.core.Operation::id).collect(Collectors.toSet());
 
@@ -1438,11 +1480,10 @@ class PipelineApiTest {
             Verb verb = handler.getMethodAnnotation(Verb.class);
             if (verb != null && verb.value().startsWith("pipeline.")) {
                 projectedPipelineVerbs.add(verb.value());
-                assertThat(ControlOperations.registry().ids())
-                        .as("a projected pipeline verb must be registered")
-                        .contains(verb.value());
-                if (!"pipeline.delete".equals(verb.value())) {
-                    assertThat(cliExposed).contains(verb.value());
+                var operation = registry.resolve(verb.value());
+                if (!cliExposed.contains(verb.value())) {
+                    assertThat(operation.exposure()).as(verb.value())
+                            .containsOnlyKeys(io.tapstate.control.core.Frontend.REST);
                 }
             }
         });
@@ -1452,11 +1493,12 @@ class PipelineApiTest {
                         + "operations, and derived schemas — projects onto the authenticated /api surface")
                 .containsExactlyInAnyOrder(
                         "pipeline.list", "pipeline.catalog", "pipeline.get", "pipeline.layout.get", "pipeline.layout.update", "pipeline.create",
-                        "pipeline.update", "pipeline.delete",
+                        "pipeline.update", "pipeline.delete", "pipeline.id-availability",
                         "pipeline.preview",
                         "pipeline.start", "pipeline.start-checks", "pipeline.stop", "pipeline.pause",
                         "pipeline.resume",
-                        "pipeline.status", "pipeline.metrics", "pipeline.snapshot", "pipeline.logs", "pipeline.log-level", "pipeline.logs",
+                        "pipeline.status", "pipeline.run-progress",
+                        "pipeline.metrics", "pipeline.snapshot", "pipeline.logs", "pipeline.log-level", "pipeline.logs",
 
                         "pipeline.metrics.history", "pipeline.explain",
                         "pipeline.position", "pipeline.set-position",

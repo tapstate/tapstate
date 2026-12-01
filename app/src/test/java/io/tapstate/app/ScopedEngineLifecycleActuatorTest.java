@@ -1,8 +1,11 @@
 package io.tapstate.app;
 
 import com.hazelcast.jet.core.DAG;
+import com.hazelcast.jet.core.JobStatus;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.PipelineRunProgress;
+import io.tapstate.core.lifecycle.PipelineRunStage;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.runtime.engine.Engine;
@@ -15,6 +18,8 @@ import io.tapstate.spi.store.*;
 import org.junit.jupiter.api.Test;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -320,6 +325,7 @@ class ScopedEngineLifecycleActuatorTest {
         var stopPass = new PipelineConvergencePass(stopIntent, held.get(), views, () -> {});
         new ScopedEngineLifecycleActuator(stopPass, engine, dags, captures, ownership, "cache",
                 ConnectorReadiness.NONE, Clock.systemUTC(), recording, submissions).stop("p", false);
+        verify(dags).retireCoveredKeyMoves(stopPass);
         assertThat(registry.originals(SCOPE)).isEmpty();
         assertThat(releasedHot).containsAll(installed);
         assertThat(installed).hasSize(2);
@@ -435,6 +441,29 @@ class ScopedEngineLifecycleActuatorTest {
         when(fixedCapture.isCapturing("p")).thenReturn(true);
 
         assertThat(actuator().isCarryingAJob("p")).isFalse();
+    }
+
+    @Test void aFastBoundedJobProvesItRanBeforeItsTargetAcknowledgementArrives() {
+        boundedCapture();
+        when(previous.completed()).thenReturn(true);
+        when(previous.isCarryingAJob()).thenReturn(false);
+        when(previous.status()).thenReturn(com.hazelcast.jet.core.JobStatus.COMPLETED);
+        when(fixedCapture.loadDelivered("p")).thenReturn(false);
+        var progress = new ArrayList<PipelineRunProgressEvents.Event>();
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(), submissions, progress::add);
+
+        assertThat(actor.completion("p")).isEmpty();
+        assertThat(progress).singleElement().satisfies(event -> {
+            assertThat(event.claim()).isEqualTo(claim(1));
+            assertThat(event.stage()).isEqualTo(PipelineRunStage.ENGINE_RUNNING);
+            assertThat(event.edge()).isEqualTo(PipelineRunProgressEvents.Edge.REACHED);
+            assertThat(event.at()).isNull();
+        });
+
+        when(fixedCapture.loadDelivered("p")).thenReturn(true);
+        assertThat(actor.completion("p")).contains(new LifecycleActuator.Completion("71", claim(1)));
+        assertThat(progress.getLast().stage()).isEqualTo(PipelineRunStage.INITIAL_LOAD_COMPLETED);
     }
 
     private void boundedCapture() {
@@ -790,6 +819,69 @@ class ScopedEngineLifecycleActuatorTest {
                 .startCapture(eq("p"),any(ArtifactStore.class),any(SourceModelSnapshot.class));
         var actor = actuator(); actor.start("p"); assertThat(actor.isCarryingAJob("p")).isFalse(); assertThat(actor.failure("p")).isEmpty();
         verify(previous,never()).failure(); verify(engine,never()).submitRun(anyString(),any(),anyMap(),any(),any(OperatorRunManifest.class));
+    }
+    @Test void waitingForAnOriginDefersTheStartBeforePreparingAnyRuntimeResources() {
+        var bindings = mock(PipelineConnectorExecutions.class);
+        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture")))
+                .when(bindings).prepare(eq(pass.intent()), anyList(), any(), any());
+        var original = ports();
+        var local = new ScopedEngineLifecycleActuator.Ports(original.operators(), original.releaseHot(),
+                original.rebuild(), original.plans(), original.capturePreparationLease(), bindings);
+        var state = new AtomicReference<>(PipelineRunProgress.empty("waiting-origin"));
+        var waitingAt = Instant.parse("2026-11-28T00:00:00Z");
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.fixed(waitingAt, ZoneOffset.UTC), local, submissions,
+                event -> state.updateAndGet(event::applyTo));
+
+        actor.start("p");
+
+        assertThat(state.get().active()).containsExactly(
+                new PipelineRunProgress.Activity(PipelineRunStage.WAITING_FOR_CAPTURE, waitingAt));
+        assertThat(prepared).isEmpty();
+        verify(fixedCapture, never()).prepareCaptureStart(anyString(), any(), any());
+        verify(bindings, never()).abandon(any(), any(), any());
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+    @Test void aStartupErrorReleasesTheAttemptedResourcesBeforeRethrowingTheSameError() {
+        var failure = new AssertionError("partially prepared operator resources");
+        onPrepare = () -> { throw failure; };
+        var actor = actuator();
+
+        assertThatThrownBy(() -> actor.start("p")).isSameAs(failure);
+
+        assertThat(prepared).containsExactly(manifest(2));
+        assertThat(released).contains(manifest(2));
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+    @Test void openingCaptureOnTheNextPassEndsItsWaitBeforeTheEngineStarts() {
+        var startingProgress = new AtomicReference<>(PipelineRunProgress.empty("same-start"));
+        // Reduce the actual events without a binding reset, which can also clear the old activity.
+        PipelineRunProgressEvents progress = event -> startingProgress.updateAndGet(event::applyTo);
+        var waitingAt = Instant.parse("2026-11-28T00:00:00Z");
+        var openedAt = waitingAt.plusSeconds(5);
+        doThrow(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("capture"))).doNothing()
+                .when(fixedCapture).startCapture(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+
+        new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache", ConnectorReadiness.NONE,
+                Clock.fixed(waitingAt, ZoneOffset.UTC), ports(), submissions, progress).start("p");
+
+        assertThat(startingProgress.get().active()).containsExactly(
+                new PipelineRunProgress.Activity(PipelineRunStage.WAITING_FOR_CAPTURE, waitingAt));
+        verify(engine, never()).submitRun(anyString(), any(), anyMap(), any(), any(OperatorRunManifest.class));
+
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        when(submitted.status()).thenReturn(JobStatus.STARTING);
+        var nextPass = new PipelineConvergencePass(pass.intent(), held.get(), views, () -> {});
+        when(dags.prepareStart(eq(nextPass), eq("cache"))).thenReturn(preparation);
+        var next = new ScopedEngineLifecycleActuator(nextPass, engine, dags, captures, ownership, "cache", ConnectorReadiness.NONE,
+                Clock.fixed(openedAt, ZoneOffset.UTC), ports(), submissions, progress);
+        next.start("p");
+
+        assertThat(next.isCarryingAJob("p")).isTrue();
+        assertThat(startingProgress.get().active()).containsExactly(
+                new PipelineRunProgress.Activity(PipelineRunStage.WAITING_FOR_ENGINE, openedAt));
+        assertThat(startingProgress.get().milestones()).extracting(PipelineRunProgress.Milestone::stage)
+                .doesNotContain(PipelineRunStage.ENGINE_RUNNING);
     }
     @Test void aSubmissionThatLosesAuthorityIsCancelledThroughOnlyItsReturnedConcreteHandle() {
         when(engine.submitRun(eq("p"),any(),anyMap(),any(),any(OperatorRunManifest.class))).thenAnswer(call -> { held.set(claim(3)); return submitted; });

@@ -573,7 +573,8 @@ class RealDummyPipelineIT {
                 control.apply(Map.of("mongo.tap.yml", source, "target.tap.yml", target));
                 control.discoverSchema("src_mongo", "mongodb", Map.of("uri", uri, "preImage", true));
                 discoverDummyTarget(control);
-                var pipeline = pipeline(id, "cdc_only").replace("source: src_dummy", "source: src_mongo")
+                var pipeline = pipeline(id, "cdc_only").replace("source: src_dummy",
+                        "source: { id: src_mongo, nodeConfig: { preImage: true } }")
                         .replace("read_mode: cdc_only}", "read_mode: cdc_only, start_from: '" + cutoff + "'}");
                 control.apply(Map.of("mongo.tap.yml", source, "target.tap.yml", target, "pipeline.tap.yml", pipeline));
                 long startMillis = System.currentTimeMillis();
@@ -780,10 +781,13 @@ class RealDummyPipelineIT {
         String failureCode = Await.answered("the Dummy capture failure code to be published",
                 Duration.ofSeconds(10), () -> control.failureCode(pipelineId));
         assertThat(failureCode).isEqualTo(ConnectorError.CAPTURE_FAILED.code());
-        var response = control.sourceRequest("GET", "/api/pipelines/" + pipelineId + "/logs", null, null, 200);
-        assertThat(response.body()).contains("bad-interval");
-        var log = (Map<?, ?>) JsonReader.parse(response.body());
         String terminalPrefix = "Pipeline " + pipelineId + " entered FAILED [";
+        String logs = Await.answered("the Dummy terminal capture failure to be logged", Duration.ofSeconds(10), () -> {
+            String body = control.sourceRequest("GET", "/api/pipelines/" + pipelineId + "/logs", null, null, 200).body();
+            return body.contains(terminalPrefix) ? Optional.of(body) : Optional.empty();
+        });
+        assertThat(logs).contains("bad-interval");
+        var log = (Map<?, ?>) JsonReader.parse(logs);
         var terminal = ((List<?>) log.get("lines")).stream()
                 .map(row -> (Map<String, Object>) row)
                 .filter(row -> String.valueOf(row.get("message")).startsWith(terminalPrefix))

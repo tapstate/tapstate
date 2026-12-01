@@ -3,17 +3,25 @@ package io.tapstate.e2e;
 import io.tapstate.app.Bootstrap;
 import io.tapstate.app.IsolatedConnectionDiagnostics;
 import io.tapstate.app.ObservationWorkerFixture;
+import io.tapstate.runtime.scheduler.LifecycleActuator;
+import io.tapstate.testsupport.MongoRenewedTopology;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
+import org.springframework.boot.web.server.context.WebServerInitializedEvent;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.ApplicationListener;
 import org.springframework.context.event.ContextRefreshedEvent;
+import org.springframework.core.env.MapPropertySource;
 import org.springframework.scheduling.config.ScheduledTask;
 import org.springframework.scheduling.config.ScheduledTaskHolder;
+import org.springframework.web.util.UriComponentsBuilder;
 
 import java.net.URI;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * The product booted inside the test JVM, from its real assembly root.
@@ -34,14 +42,33 @@ final class InProcessServer implements ServerHandle {
     private final ConfigurableApplicationContext context;
     private final URI baseUrl;
     private final Path stagingDirectory;
+    private final boolean ownsStagingDirectory;
     private final List<ConfigurableApplicationContext> refreshedContexts;
 
-    private InProcessServer(ConfigurableApplicationContext context, URI baseUrl, Path stagingDirectory,
+    private InProcessServer(ConfigurableApplicationContext context, URI baseUrl, Path stagingDirectory, boolean ownsStagingDirectory,
             List<ConfigurableApplicationContext> refreshedContexts) {
         this.context = context;
         this.refreshedContexts = refreshedContexts;
         this.baseUrl = baseUrl;
         this.stagingDirectory = stagingDirectory;
+        this.ownsStagingDirectory = ownsStagingDirectory;
+    }
+
+    void inspectStorageNow() throws ReflectiveOperationException {
+        Class<?> rootType = Class.forName("io.tapstate.app.StorageRoot");
+        var root = context.getBean(rootType);
+        var runtimeMethod = rootType.getDeclaredMethod("runtime");
+        runtimeMethod.setAccessible(true);
+        var runtime = runtimeMethod.invoke(root);
+        var businessMethod = runtime.getClass().getDeclaredMethod("business");
+        businessMethod.setAccessible(true);
+        var business = ((java.util.Optional<?>) businessMethod.invoke(runtime)).orElseThrow();
+        var field = business.getClass().getDeclaredField("storageInspection");
+        field.setAccessible(true);
+        var inspection = field.get(business);
+        var run = inspection.getClass().getDeclaredMethod("runOnce");
+        run.setAccessible(true);
+        run.invoke(inspection);
     }
 
     /** Boots the assembly against the given store and returns once its surface is listening. */
@@ -74,7 +101,7 @@ final class InProcessServer implements ServerHandle {
             if (additionalArguments.stream().noneMatch(argument -> argument.startsWith(key))) arguments.add(value);
         }
         arguments.addAll(additionalArguments);
-        return start(storage.configurationUri(), null, arguments, provider, diagnostics);
+        return start(storage.configurationUri(), null, arguments, provider, diagnostics, storage.connectorDirectory());
     }
 
     /** Boots the assembly with an explicit operator-state database. */
@@ -89,12 +116,13 @@ final class InProcessServer implements ServerHandle {
 
     static InProcessServer start(String storeUri, String operatorStateDatabase, List<String> additionalArguments,
             io.tapstate.control.core.AiProviderClient provider) {
-        return start(storeUri, operatorStateDatabase, additionalArguments, provider, null);
+        return start(storeUri, operatorStateDatabase, additionalArguments, provider, null, null);
     }
 
     private static InProcessServer start(String storeUri, String operatorStateDatabase, List<String> additionalArguments,
-            io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics) {
-        Path stagingDirectory = ServerHandle.privateStagingDirectory();
+            io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics, Path retainedDirectory) {
+        boolean ownsStagingDirectory = retainedDirectory == null;
+        Path stagingDirectory = ownsStagingDirectory ? ServerHandle.privateStagingDirectory() : retainedDirectory;
         ConfigurableApplicationContext context;
         var refreshed = new java.util.concurrent.CopyOnWriteArrayList<ConfigurableApplicationContext>();
         try {
@@ -103,25 +131,29 @@ final class InProcessServer implements ServerHandle {
             // Nothing is handed back to close, so nothing else will ever clear this up. Attached rather
             // than thrown: why the assembly did not boot is the thing a reader needs.
             try {
-                ServerHandle.discardStagingDirectory(stagingDirectory);
+                if (ownsStagingDirectory) ServerHandle.discardStagingDirectory(stagingDirectory);
             } catch (RuntimeException cleanup) {
                 e.addSuppressed(cleanup);
             }
             throw e;
         }
         int port = ((WebServerApplicationContext) context).getWebServer().getPort();
-        // The literal address, not the name: "localhost" resolves to both 127.0.0.1 and ::1, and only
-        // one of those is the address bound below.
-        return new InProcessServer(context, URI.create("http://127.0.0.1:" + port), stagingDirectory, refreshed);
+        String address = context.getEnvironment().getProperty("server.address", "127.0.0.1");
+        URI endpoint = UriComponentsBuilder.newInstance().scheme("http").host(address).port(port).build().toUri();
+        return new InProcessServer(context, endpoint, stagingDirectory, ownsStagingDirectory, refreshed);
     }
 
     private static ConfigurableApplicationContext boot(String storeUri, String operatorStateDatabase,
             Path stagingDirectory, List<String> additionalArguments,
             java.util.concurrent.CopyOnWriteArrayList<ConfigurableApplicationContext> refreshedContexts,
             io.tapstate.control.core.AiProviderClient provider, IsolatedConnectionDiagnostics diagnostics) {
-        java.util.ArrayList<String> arguments = new java.util.ArrayList<>(List.of(
-                "--server.address=127.0.0.1", "--server.port=0"));
-        arguments.addAll(additionalArguments);
+        var arguments = new java.util.ArrayList<>(additionalArguments);
+        if (arguments.stream().noneMatch(value -> value.startsWith("--server.address="))) {
+            arguments.add("--server.address=127.0.0.1");
+        }
+        if (arguments.stream().noneMatch(value -> value.startsWith("--server.port="))) {
+            arguments.add("--server.port=0");
+        }
         var defaults = new java.util.ArrayList<>(List.of(
                         "tapstate.store.mongo.enabled=true",
                         "tapstate.store.mongo.uri=" + storeUri,
@@ -133,6 +165,16 @@ final class InProcessServer implements ServerHandle {
                         ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + E2eConnectorJar.CONNECTOR_ID));
         if (operatorStateDatabase != null) defaults.add(ServerHandle.OPERATOR_STATE_DATABASE_SETTING + "=" + operatorStateDatabase);
         var builder = new SpringApplicationBuilder(Bootstrap.class);
+        String advertiseSetting = "--" + MongoRenewedTopology.CONTROL_ADVERTISE_URL + "=";
+        if (arguments.stream().anyMatch(argument -> argument.startsWith(advertiseSetting) && argument.endsWith(":0"))) {
+            builder.listeners((ApplicationListener<WebServerInitializedEvent>) event -> {
+                var environment = ((ConfigurableApplicationContext) event.getApplicationContext()).getEnvironment();
+                var url = MongoRenewedTopology.controlUrl(environment.getRequiredProperty("server.address"),
+                        event.getWebServer().getPort());
+                environment.getPropertySources().addFirst(new MapPropertySource("fixtureControlEndpoint",
+                        Map.of(MongoRenewedTopology.CONTROL_ADVERTISE_URL, url.toString())));
+            });
+        }
         if (diagnostics != null) {
             builder.initializers(context -> context.getBeanFactory().registerSingleton("isolatedConnectionDiagnostics", diagnostics));
         }
@@ -171,6 +213,13 @@ final class InProcessServer implements ServerHandle {
     @Override
     public URI baseUrl() {
         return baseUrl;
+    }
+
+    Object nativeLifecycleActuator() {
+        return refreshedContexts.stream()
+                .filter(owner -> owner.isActive() && belongsToThisServer(owner)
+                        && owner.getBeanFactory().containsLocalBean("lifecycleActuator"))
+                .findFirst().orElseThrow().getBean("lifecycleActuator");
     }
 
     /**
@@ -227,8 +276,17 @@ final class InProcessServer implements ServerHandle {
         return cancelled;
     }
 
+    void awaitObservationWorkersIdle() {
+        ObservationWorkerFixture.awaitIdle(refreshedContexts.stream()
+                .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList());
+    }
+
     /** The real scheduled pass, for a case that controls its storage interleaving. */
     Runnable publishingObservations() {
+        return synchronousPublishingPass(convergenceDriver());
+    }
+
+    private Object convergenceDriver() {
         var passes = new java.util.ArrayList<Object>();
         for (var owner : refreshedContexts) {
             if (!owner.isActive() || !belongsToThisServer(owner)) continue;
@@ -240,7 +298,65 @@ final class InProcessServer implements ServerHandle {
             }
         }
         if (passes.size() != 1) throw new AssertionError("expected one native convergence pass: " + passes.size());
-        return synchronousPublishingPass(passes.getFirst());
+        return passes.getFirst();
+    }
+
+    /** Interleave the selected Pipeline's real work with a manually driven pass after scheduling stops. */
+    AutoCloseable beforeCheckingJobPresence(String pipeline, Consumer<LifecycleActuator> before)
+            throws ReflectiveOperationException {
+        return beforeActuation(pipeline, "isCarryingAJob", before);
+    }
+
+    /** Interleave a definition write before the selected Pipeline's next start checks its revision. */
+    AutoCloseable beforeStartingJob(String pipeline, Runnable before) throws ReflectiveOperationException {
+        var armed = new java.util.concurrent.atomic.AtomicBoolean(true);
+        return beforeActuation(pipeline, "start", ignored -> {
+            if (armed.compareAndSet(true, false)) before.run();
+        });
+    }
+
+    @SuppressWarnings("unchecked")
+    private AutoCloseable beforeActuation(String pipeline, String operation, Consumer<LifecycleActuator> before)
+            throws ReflectiveOperationException {
+        Object driver = convergenceDriver();
+        awaitPublishingIdle(driver);
+        var portsField = driver.getClass().getDeclaredField("scoped");
+        portsField.setAccessible(true);
+        Object original = portsField.get(driver);
+        var components = original.getClass().getRecordComponents();
+        var types = new Class<?>[components.length];
+        var arguments = new Object[components.length];
+        for (int index = 0; index < components.length; index++) {
+            var component = components[index];
+            types[index] = component.getType();
+            var accessor = component.getAccessor();
+            accessor.setAccessible(true);
+            Object value = accessor.invoke(original);
+            arguments[index] = "actuators".equals(component.getName())
+                    ? observedActuators((Function<Object, LifecycleActuator>) value, pipeline, operation, before)
+                    : value;
+        }
+        var constructor = original.getClass().getDeclaredConstructor(types);
+        constructor.setAccessible(true);
+        portsField.set(driver, constructor.newInstance(arguments));
+        return () -> { awaitPublishingIdle(driver); portsField.set(driver, original); };
+    }
+
+    private static Function<Object, LifecycleActuator> observedActuators(
+            Function<Object, LifecycleActuator> original, String pipeline, String operation,
+            Consumer<LifecycleActuator> before) {
+        return pass -> {
+            LifecycleActuator actuator = original.apply(pass);
+            return (LifecycleActuator) java.lang.reflect.Proxy.newProxyInstance(LifecycleActuator.class.getClassLoader(),
+                    new Class<?>[]{LifecycleActuator.class}, (proxy, method, args) -> {
+                        if (operation.equals(method.getName()) && pipeline.equals(args[0])) before.accept(actuator);
+                        try {
+                            return method.invoke(actuator, args);
+                        } catch (java.lang.reflect.InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    });
+        };
     }
 
     /** The real publisher in this server's scheduled business context, for a scoped read barrier. */
@@ -255,6 +371,24 @@ final class InProcessServer implements ServerHandle {
         }
         if (publishers.size() != 1) throw new AssertionError("expected one native publisher: " + publishers.size());
         return publishers.getFirst();
+    }
+
+    /** Hold one real start between committing capture preparation and opening the shared origin. */
+    @SuppressWarnings("unchecked")
+    AutoCloseable beforeResolvingSharedCaptureSource(String sourceId, Consumer<Object> before) throws ReflectiveOperationException {
+        var owners = refreshedContexts.stream().filter(owner -> owner.isActive() && belongsToThisServer(owner)
+                && owner.containsLocalBean("pipelineCaptureCoordinator")).toList();
+        if (owners.size() != 1) throw new AssertionError("expected one native capture coordinator: " + owners.size());
+        var coordinator = owners.getFirst().getBean("pipelineCaptureCoordinator");
+        var identities = coordinator.getClass().getDeclaredField("sharedStartupSourceIdentities");
+        identities.setAccessible(true);
+        var original = (Function<String, ?>) identities.get(coordinator);
+        Function<String, ?> held = id -> {
+            if (sourceId.equals(id)) before.accept(coordinator);
+            return original.apply(id);
+        };
+        identities.set(coordinator, held);
+        return () -> identities.set(coordinator, original);
     }
 
     /** Test-only mutation access; no production setting admits a serial worker pool. */
@@ -299,6 +433,32 @@ final class InProcessServer implements ServerHandle {
         return false;
     }
 
+    /** Injects an owned fault after HTTP admission and before the real atomic authoring write. */
+    AutoCloseable aroundAuthoringWrite(Runnable before, Runnable after) throws ReflectiveOperationException {
+        var services = new java.util.HashSet<io.tapstate.control.core.ApplyService>();
+        for (var owner : refreshedContexts) {
+            if (owner.isActive() && belongsToThisServer(owner))
+                services.addAll(owner.getBeansOfType(io.tapstate.control.core.ApplyService.class).values());
+        }
+        if (services.size() != 1) throw new AssertionError("expected one native apply service: " + services.size());
+        var service = services.iterator().next();
+        var selected = service.getClass().getDeclaredField("store");
+        selected.setAccessible(true);
+        var original = selected.get(service);
+        var armed = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var observed = java.lang.reflect.Proxy.newProxyInstance(io.tapstate.spi.store.ArtifactStore.class.getClassLoader(),
+                new Class<?>[]{io.tapstate.spi.store.ArtifactStore.class}, (proxy, method, args) -> {
+                    boolean write = (method.getName().equals("saveAll") || method.getName().equals("writeAll"))
+                            && armed.compareAndSet(true, false);
+                    if (write) before.run();
+                    try { return method.invoke(original, args); }
+                    catch (java.lang.reflect.InvocationTargetException failed) { throw failed.getCause(); }
+                    finally { if (write) after.run(); }
+                });
+        selected.set(service, observed);
+        return () -> selected.set(service, original);
+    }
+
     /** Observe the real selected guard on its executing thread; the original check always runs. */
     AutoCloseable observeManagedAuthorization(java.util.function.Consumer<String> before,
             java.util.function.BiConsumer<String, java.util.Map<String, Object>> after) {
@@ -331,7 +491,7 @@ final class InProcessServer implements ServerHandle {
         try { context.close(); }
         finally {
             refreshedContexts.clear();
-            ServerHandle.discardStagingDirectory(stagingDirectory);
+            if (ownsStagingDirectory) ServerHandle.discardStagingDirectory(stagingDirectory);
         }
     }
 }

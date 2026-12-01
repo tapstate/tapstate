@@ -1,7 +1,9 @@
 package io.tapstate.spi.store;
 
+import io.tapstate.core.common.TapstateException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Map;
 import java.util.Objects;
 
 /** Controlled initial-checkpoint preparation, separate from ordinary actuation and StateStore.create. */
@@ -19,6 +21,21 @@ public interface PipelineCachePreparations {
     default boolean verifySourcesAndCheckSinkModels(PipelineIntentScope scope, PipelinePreparationInputs expected,
             WorkloadClaimFence original, Runnable requireSinkActive) {
         throw new UnsupportedOperationException("combined startup preparation read is not supported");
+    }
+
+    /** A capture identity refusal that also proves which two Source revisions differed. */
+    final class BoundSourceRevisionChanged extends TapstateException {
+        private final String requested;
+        private final String latest;
+
+        public BoundSourceRevisionChanged(String pipeline, String requested, String latest) {
+            super(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN, Map.of("pipeline", pipeline), null);
+            this.requested = requested;
+            this.latest = latest;
+        }
+
+        public String requested() { return requested; }
+        public String latest() { return latest; }
     }
 
     /** Rechecks CONFIG outside the CACHE transaction, then verifies or publishes the original initial receipt. */

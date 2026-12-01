@@ -41,6 +41,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
@@ -405,7 +406,7 @@ class ProcessObservationWriterTest {
                                 Map.of("records.out", 1L), Map.of(), Map.of(), null, sampleTime), true)));
             }
             var converger = mock(PipelineConverger.class);
-            when(converger.convergeScoped(any(), any(), isNull(), isNull(), any(), any())).thenReturn(
+            when(converger.convergeScoped(any(), any(), isNull(), isNull(), any(), any(), anyBoolean(), any())).thenReturn(
                     new ConvergeResult(ConvergeStatus.NOTHING_TO_DO, Optional.empty(), Optional.empty()));
             var sampler = new RateSampler(mock(RateHistoryStore.class), Duration.ofSeconds(1));
             var ports = new ConvergenceDriver.ScopedPorts(intents, views, () -> {}, pass -> null, pass -> null,

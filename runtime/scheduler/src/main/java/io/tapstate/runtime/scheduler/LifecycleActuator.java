@@ -1,5 +1,6 @@
 package io.tapstate.runtime.scheduler;
 
+import io.tapstate.core.lifecycle.DeliveryReading;
 import java.util.Optional;
 import io.tapstate.spi.store.WorkloadClaimFence;
 
@@ -16,6 +17,11 @@ import io.tapstate.spi.store.WorkloadClaimFence;
  * is the only verb that can also be asked to throw away what the pipeline has.
  */
 public interface LifecycleActuator {
+    default io.tapstate.spi.store.ResumeMetrics.Transition resumeMetricTransition(
+            io.tapstate.core.lifecycle.PipelineState from, io.tapstate.core.lifecycle.PipelineState to) {
+        return null;
+    }
+
     record SourceRecovery(io.tapstate.core.common.FailureFact failure) {}
 
     /** Handles a recoverable source exit while the original running intent remains current. */
@@ -44,6 +50,9 @@ public interface LifecycleActuator {
      * on a pipeline whose owner asked for it to be left alone.
      */
     void stop(String pipelineId, boolean purgeState);
+
+    /** Confirmed delivery read from the original live execution before this pass stopped it. */
+    default Optional<DeliveryReading> stoppedDelivery() { return Optional.empty(); }
 
     /** Clears an original execution whose physical stop has already been confirmed. */
     default void clearStopped(String pipelineId) { stop(pipelineId, true); }

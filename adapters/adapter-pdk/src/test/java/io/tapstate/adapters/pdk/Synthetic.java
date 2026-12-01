@@ -259,7 +259,8 @@ final class Synthetic {
                 + "      String startedAt = (offset instanceof Offset) ? ((Offset) offset).mark : \"none\";"
                 + "      List<TapEvent> batch = new ArrayList<>();"
                 + "      Map<String,Object> a = new LinkedHashMap<>(); a.put(\"id\", startedAt);"
-                + "      batch.add(TapInsertRecordEvent.create().table(\"t1\").referenceTime(1L).after(a));"
+                + "      long eventTime = startedAt.startsWith(\"at:\") ? Long.parseLong(startedAt.substring(3)) : 1L;"
+                + "      batch.add(TapInsertRecordEvent.create().table(\"t1\").referenceTime(eventTime).after(a));"
                 + "      consumer.accept(batch, new Offset(\"batch-9\"));"
                 + "      consumer.streamReadEnded();"
                 + "    });"
@@ -1239,6 +1240,20 @@ final class Synthetic {
                 + "});";
         return SyntheticJar.compileToJar(
                 dir, "synthetic.IdentifierRejecting", source("IdentifierRejecting", "", register));
+    }
+
+    /** Reports a rejected row through the callback, then successfully flushes the remaining rows. */
+    static Path partiallyRejectedSink(Path dir) {
+        String register = """
+                functions.supportWriteRecord((context, events, table, consumer) -> {
+                    var failed = new io.tapdata.pdk.apis.entity.WriteListResult<io.tapdata.entity.event.dml.TapRecordEvent>();
+                    failed.addError(events.get(0), new IllegalArgumentException("target rejected the row"));
+                    consumer.accept(failed);
+                    consumer.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(events.size() - 1, 0, 0));
+                });
+                """;
+        return SyntheticJar.compileToJar(dir, "synthetic.PartiallyRejected",
+                source("PartiallyRejected", "", register));
     }
 
     /** A sink connector whose writeRecord reports each batch in two flushes — proves count accumulation. */

@@ -56,15 +56,27 @@ class MongoCacheOperatorStateStoreIT {
     }
 
     private static boolean readingPipelineState(CommandStartedEvent event) {
-        return event.getCommandName().equals("find")
-                && event.getCommand().getString("find").getValue().equals(SystemCollections.CACHE_PIPELINE_STATE.collectionName());
+        var command = event.getCommand();
+        String checkpoint = SystemCollections.CACHE_PIPELINE_STATE.collectionName();
+        if (event.getCommandName().equals("find")) {
+            return command.getString("find").getValue().equals(checkpoint);
+        }
+        if (!event.getCommandName().equals("aggregate")
+                || !command.getString("aggregate").getValue().equals(SystemCollections.CACHE_IDENTITY.collectionName())) {
+            return false;
+        }
+        return command.getArray("pipeline").stream()
+                .map(stage -> stage.asDocument().getDocument("$lookup", null))
+                .filter(Objects::nonNull)
+                .anyMatch(lookup -> lookup.getString("from").getValue().equals(checkpoint));
     }
 
     @Test void leaseRenewalDoesNotWaitForALocalNestWriterBlockedBeforeItsFence() {
         withFixture(f -> {
             var paused = new CountDownLatch(1); var resume = new CountDownLatch(1); var once = new AtomicBoolean();
             var listener = new CommandListener() { @Override public void commandStarted(CommandStartedEvent event) {
-                if (readingPipelineState(event) && once.compareAndSet(false, true)) {
+                if (f.database.getName().equals(event.getDatabaseName())
+                        && readingPipelineState(event) && once.compareAndSet(false, true)) {
                     paused.countDown(); await(resume);
                 }
             }};
@@ -78,6 +90,7 @@ class MongoCacheOperatorStateStoreIT {
                     assertThat(paused.await(5, TimeUnit.SECONDS)).isTrue();
                     var renewed = workers.submit(() -> f.domain.workloadClaims(BUSINESS).renew(f.claim, Duration.ofMinutes(6)));
                     assertThat(renewed.get(5, TimeUnit.SECONDS)).isPresent();
+                    assertThat(write.isDone()).isFalse();
                 } finally { resume.countDown(); }
                 write.get(15, TimeUnit.SECONDS);
                 assertThat(writer.load(at.mapName(), "key")).hasValue(new byte[]{4});
@@ -90,7 +103,11 @@ class MongoCacheOperatorStateStoreIT {
             var paused = new CountDownLatch(2); var resume = new CountDownLatch(1);
             Set<Thread> observedWorkers = ConcurrentHashMap.newKeySet();
             var listener = new CommandListener() { @Override public void commandStarted(CommandStartedEvent event) {
-                if (readingPipelineState(event) && observedWorkers.add(Thread.currentThread())) {
+                if (f.database.getName().equals(event.getDatabaseName())
+                        && "aggregate".equals(event.getCommandName())
+                        && event.getCommand().getString("aggregate").getValue()
+                                .equals(SystemCollections.CACHE_IDENTITY.collectionName())
+                        && observedWorkers.add(Thread.currentThread())) {
                     paused.countDown(); await(resume);
                 }
             }};

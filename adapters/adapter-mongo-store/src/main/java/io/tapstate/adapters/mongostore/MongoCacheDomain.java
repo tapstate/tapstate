@@ -6,6 +6,7 @@ import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
+import io.tapstate.spi.store.CachePreparation;
 import io.tapstate.spi.store.WorkloadClaimStore;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -131,6 +132,11 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         current.transaction(session -> { pending.run(); current.fence(session); pending.run(); return null; });
         loadAuthScope(original.authScope()); pending.run();
     }
+    void verifyPublishedAuthenticationRecovery(CacheAuthScope expected) {
+        loadAuthScope(expected);
+        verifyAuthPresence(expected.mode());
+    }
+
     void verifyRecoveryPermissions() { businessActive(); connection.verifyStoragePermissions(); }
     /** Initial OP preflight has no formal session and must observe a genuinely empty target. */
     public void verifyEmptyInitialRecovery() {
@@ -454,6 +460,10 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         facts(original.authScope()).verifyValidationMaintenance(original.businessScope(), operation, configurationComplete);
     }
 
+    void verifyStoppedBusiness(CachePreparation original) {
+        facts(original.authScope()).verifyStoppedBusiness(original.businessScope());
+    }
+
     void verifyStoppedValidationMaintenance(io.tapstate.spi.store.CachePreparation original, String originalOperation) {
         businessActive(); new MongoCacheMetadataStructure(database, rateRetention).verifyBusiness();
         facts(original.authScope()).verifyStoppedValidationMaintenance(original.businessScope(), originalOperation);
@@ -668,6 +678,15 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         Objects.requireNonNull(requireActive);return new MongoCachePipelineRetirements(client,database,expected,() -> {businessActive();requireActive.run();});
     }
 
+    @Override
+    public void requireUnpreparedPipelineAbsent(PipelineIntentScope scope, Runnable requireActive) {
+        var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
+        new MongoCachePipelineRetirements(client, database, business, () -> {
+            businessActive();
+            requireActive.run();
+        }).requireUnpreparedAbsent(scope, rateRetention);
+    }
+
     /** Controlled successor preparation retains the original history, client and caller lifecycle. */
     public io.tapstate.spi.store.RetiredPipelinePayloads retiredPipelinePayloads(CacheBusinessScope expected,Runnable requireActive) {
         Objects.requireNonNull(requireActive);loadBusinessScope(expected);return new MongoRetiredPipelinePayloads(client,database,expected,() -> {businessActive();requireActive.run();},operatorDatabases);
@@ -796,6 +815,16 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             Runnable requireActive) {
         return pipelineAccess(scope, null, requireActive).startCheckpoint();
     }
+    /** Verifies the retained selection without loading cursor or batch data. */
+    public void verifyRetainedTableSelection(io.tapstate.spi.store.PipelineIntentScope scope,
+            io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive) {
+        pipelineAccess(scope, null, requireActive).transaction(session -> {
+            var retained = MongoPipelineSourcePreparations.retained(session, database, scope);
+            MongoCachePipelinePreparations.verifyTableSelection(scope, expected, retained);
+            return null;
+        });
+    }
+
     /** Only the original prepared control header, without positions or operator state materialization. */
     public io.tapstate.core.lifecycle.CheckpointDoc validationPipelineState(io.tapstate.spi.store.PipelineIntentScope scope,Runnable local){
         return pipelineAccess(scope,null,Objects.requireNonNull(local)).validationControlTransaction(
@@ -858,7 +887,8 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         var ids = scopes.stream().map(io.tapstate.spi.store.PipelineIntentScope::pipelineId).toList();
         var keys = accesses.stream().map(MongoCachePipelineObservationStore::claimKey).toList();
         return accesses.getFirst().transaction(session -> {
-            var states = observationRows(session, SystemCollections.CACHE_PIPELINE_STATE, ids);
+            var states = observationRows(session, SystemCollections.CACHE_PIPELINE_STATE, ids,
+                    new Document(MongoTerminalFailure.FIELD + ".diagnostic", 0));
             var claims = MongoCachePipelineObservationStore.claims(session, accesses.getFirst(), keys);
             var readings = new java.util.ArrayList<MongoCachePipelineObservationStore.Reading>();
             var result = new java.util.HashMap<String, PipelineObservationReading>();
@@ -874,7 +904,8 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             }
             if (!readings.isEmpty()) {
                 var observationKeys = readings.stream().map(MongoCachePipelineObservationStore.Reading::key).toList();
-                var observations = observationRows(session, SystemCollections.CACHE_PIPELINE_OBSERVATION, observationKeys);
+                var observations = observationRows(session, SystemCollections.CACHE_PIPELINE_OBSERVATION, observationKeys,
+                        new Document());
                 var terminal = MongoCachePipelineObservationStore.terminalDetails(session, accesses.getFirst(), readings, observations);
                 var unavailable = includeDisplayState
                         ? MongoCachePipelineObservationStore.unavailableRunning(session, accesses.getFirst(), readings, observations)
@@ -895,9 +926,11 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     }
 
     private java.util.Map<Object, Document> observationRows(com.mongodb.client.ClientSession session,
-            SystemCollections table, java.util.List<?> ids) {
+            SystemCollections table, java.util.List<?> ids, Document projection) {
         var result = new java.util.HashMap<Object, Document>();
-        for (var row : table.on(database).find(session, new Document("_id", new Document("$in", ids))))
+        var rows = table.on(database).find(session, new Document("_id", new Document("$in", ids)));
+        if (!projection.isEmpty()) rows.projection(projection);
+        for (var row : rows)
             result.put(row.get("_id"), row);
         return result;
     }
@@ -967,14 +1000,19 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     }
 
     public record ObservationWrite(PipelineIntentScope scope, WorkloadClaimFence original, Runnable active,
-            Observation observation, long checkpointEpoch) {}
+            Observation observation, long checkpointEpoch, io.tapstate.spi.store.ResumeMetrics.Publication publication) {
+        public ObservationWrite(PipelineIntentScope scope, WorkloadClaimFence original, Runnable active,
+                Observation observation, long checkpointEpoch) {
+            this(scope, original, active, observation, checkpointEpoch, null);
+        }
+    }
 
     /** Writes independent latest observations and returns each original entry's failure, or null on success. */
     public List<RuntimeException> writeObservations(List<ObservationWrite> batch) {
         return MongoCachePipelineObservationStore.writeBatch(batch.stream().map(write ->
                 new MongoCachePipelineObservationStore.BatchWrite(
                         new MongoCachePipelineObservationStore(pipelineAccess(write.scope(), write.original(), write.active())),
-                        write.observation(), write.checkpointEpoch())).toList());
+                        write.observation(), write.checkpointEpoch(), write.publication())).toList());
     }
 
     /** Missing projections are unknown; they do not permit creation of a missing checkpoint. */
@@ -993,6 +1031,33 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         Objects.requireNonNull(requireActive, "requireActive");
         return new MongoCachePipelineAccess(client, database, scope, original,
                 () -> { businessActive(); requireActive.run(); }, rateRetention, operatorDatabases);
+    }
+
+    public MongoCachePipelineRunProgressStore pipelineRunProgress(PipelineIntentScope scope,
+            WorkloadClaimFence claim, Runnable requireActive) {
+        return new MongoCachePipelineRunProgressStore(pipelineAccess(scope, claim, requireActive), claim);
+    }
+
+    /** Prepares the optional display resource without placing schema work on the Start path. */
+    public void preparePipelineRunProgress(CacheBusinessScope expected, Runnable requireActive) {
+        Runnable active = () -> { businessActive(); requireActive.run(); };
+        var structure = new MongoCacheMetadataStructure(database, rateRetention);
+        StoreIo.run(() -> {
+            active.run();
+            if (structure.hasPipelineRunProgress()) {
+                structure.verifyFacet(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS);
+                return;
+            }
+            try (var session = client.startSession()) {
+                session.withTransaction(() -> {
+                    active.run();
+                    new MongoCacheBusinessIdentity(database, expected).admitMetadataWrite(session);
+                    structure.preparePipelineRunProgressInTransaction(session, active);
+                    return null;
+                }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.LOCAL)
+                        .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());
+            }
+        });
     }
 
     /**

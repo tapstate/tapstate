@@ -69,7 +69,25 @@ final class NativePipelineRecovery {
                 .map(io.tapstate.core.lifecycle.ObservationFailure::code).orElse(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code());
     }
     StoreBackedDagSource.CapturedStartGuard capturedStartGuard() {
-        return this::inspectCaptured;
+        return new StoreBackedDagSource.CapturedStartGuard() {
+            @Override public Inspection inspect(PipelineConvergencePass pass,ReadOnlyArtifactSnapshot snapshot,SourceModelSnapshot models) {
+                return inspectCaptured(pass,snapshot,models);
+            }
+            @Override public void retireCoveredKeyMoves(PipelineConvergencePass pass) {
+                requireAvailable();
+                retireCovered(pass);
+            }
+        };
+    }
+
+    private boolean retireCovered(PipelineConvergencePass pass) {
+        var id = pass.scope().pipelineId();
+        var windows = configuration.keyMoveWindows();
+        var retained = windows.read(id);
+        if (retained.isEmpty()) return true;
+        var window = retained.get();
+        return window.scope().equals(pass.scope()) && views instanceof SrsStoreViews sources
+                && KeyMoveRecovery.retire(windows, window, sources, () -> pass.requirePipeline(id));
     }
 
     StoreBackedDagSource.CapturedStartGuard.Inspection inspectCaptured(
@@ -96,13 +114,19 @@ final class NativePipelineRecovery {
             var retained = captures.retainedPlanningModels(pass, snapshot, models,
                     guard -> preparer.verifyRetainedSourcesAndCheckSinkModels(scope, inputs, original, guard));
             requireAvailable();
+            if (!retireCovered(pass)) throw PipelineKeyMoveWindows.unresolved(id);
             return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained);
         }
         preparer.verifyRetainedSources(scope, inputs);
+        if (!retireCovered(pass)) throw PipelineKeyMoveWindows.unresolved(id);
         if(!summary.orElseThrow().targetScope().equals(scope))throw fenced();
         var contexts=new LinkedHashMap<String,SourceResource>();
-        for(var ref:pipeline.sources())contexts.put(RequiredNoteOwner.namespace(new PipelineNode(id,ref.binding()),PipelineNode.Purpose.CAPTURE),
-                io.tapstate.core.model.PipelineSourceConfig.effective(ref,sources.get(ref.id())));
+        var nodeConfigs=new LinkedHashMap<String,Map<String,Object>>();
+        for(var ref:pipeline.sources()) {
+            var namespace = RequiredNoteOwner.namespace(new PipelineNode(id,ref.binding()),PipelineNode.Purpose.CAPTURE);
+            contexts.put(namespace, io.tapstate.core.model.PipelineSourceConfig.effective(ref,sources.get(ref.id())));
+            nodeConfigs.put(namespace, ref.nodeConfig());
+        }
         if(pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync()!=null)for(var sync:serve.sync())
             contexts.put(RequiredNoteOwner.namespace(new PipelineNode(id,PipelineConnectorNodes.syncNodeId(sync)),PipelineNode.Purpose.SYNC),StoredArtifacts.requireSource(snapshot,sync.source()));
         if(pipeline.view() instanceof ViewBlock.Inline view) {
@@ -113,7 +137,7 @@ final class NativePipelineRecovery {
         for(var entry:contexts.entrySet()) {
             var token=notes.open(new RequiredNoteOwner(auth.bindingVersion(),entry.getKey(),RequiredNoteOwner.Kind.PIPELINE,id,pass.scope().stateGeneration()));
             var origin=notes.origin(token);var source=entry.getValue();
-            if(!origin.equals(ConnectorNoteOrigin.capture(source.connector(),origin.artifactHash(),source.config())))throw fenced();
+            if(!ConnectorNoteOrigin.matches(origin,source.connector(),origin.artifactHash(),source.config(),nodeConfigs.get(entry.getKey())))throw fenced();
             connectors.resolveRetained(notes, token, origin);
             String prior=hashes.putIfAbsent(source.connector(),origin.artifactHash());if(prior!=null && !prior.equals(origin.artifactHash()))throw fenced();
         }
@@ -168,7 +192,7 @@ final class NativePipelineRecovery {
         preparer.prepareRecovered(permission,inspected.inputs(),() -> {
             requireAvailable();
             if(engine.captureRun(id).filter(Engine.Run::isCarryingAJob).isPresent())throw fenced();
-            notes.reconcileRecovered(permission,inspected.privateContexts(),predecessor,this::requireAvailable);
+            notes.reconcileRecovered(permission,inspected.privateContexts(),inspected.nodeConfigs(),predecessor,this::requireAvailable);
         });
         requireAvailable();permission.requireActive();
         if(!inspected.operatorDatabases().isEmpty()) {
@@ -183,9 +207,19 @@ final class NativePipelineRecovery {
                 var token=configuredNotes.open(new RequiredNoteOwner(target.bindingVersion(),entry.getKey(),RequiredNoteOwner.Kind.PIPELINE,id,target.stateGeneration()));
                 var source=entry.getValue();
                 var ref = fixed.resolve(source.connector());
-                var expected=ConnectorNoteOrigin.capture(source.connector(),ref.contentHash(),source.config());
+                var nodeConfig = inspected.nodeConfigs().get(entry.getKey());
+                var retained = configuredNotes.originIfPresent(token);
+                RequiredNoteOrigin expected;
+                if (retained.isPresent()) {
+                    expected = retained.orElseThrow();
+                    if (!ConnectorNoteOrigin.matches(expected, source.connector(), ref.contentHash(), source.config(), nodeConfig)) throw fenced();
+                } else {
+                    expected = nodeConfig == null
+                            ? ConnectorNoteOrigin.capture(source.connector(),ref.contentHash(),source.config())
+                            : ConnectorNoteOrigin.capturePipeline(source.connector(),ref,source.config(),nodeConfig);
+                }
                 connectors.retain(ref);
-                configuredNotes.prepareOrigin(token,expected);
+                if (!expected.equals(configuredNotes.prepareOrigin(token,expected))) throw fenced();
                 connectors.markBound(configuredNotes, token, expected);
             }
             return null;

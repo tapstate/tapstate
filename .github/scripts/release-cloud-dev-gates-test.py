@@ -55,9 +55,22 @@ def require_completeness_before_dev(workflow, distribution):
     assert holder in ancestors(jobs, "cloud-dev"), (
         f"distribution-completeness gate ({holder}) must succeed before Cloud dev publication"
     )
+    night = "needs.nightly.result == 'success' || (!inputs.check-nightly && needs.nightly.result == 'skipped')"
+    pinned = "!cancelled() && needs.version.result == 'success'"
+    allowed = {
+        "nightly": "inputs.check-nightly",
+        "cloud-dev": "inputs.build-cloud-dev",
+        "cli-native": f"{pinned} && ({night})",
+        "release-images": f"{pinned} && ({night})",
+        "gates": f"{pinned} && ({night}) && needs.cli-native.result == 'success' && needs.release-images.result == 'success'",
+        "approve": (f"{pinned} && needs.draft.result == 'success' && "
+                    "(needs.cloud-dev.result == 'success' || (!inputs.build-cloud-dev && needs.cloud-dev.result == 'skipped'))"),
+    }
     for name in ancestors(jobs, "cloud-ghcr") | {"cloud-ghcr"}:
-        assert not re.search(r"^    (?:if|continue-on-error):", jobs[name], re.MULTILINE), (
-            f"{name} must not override failed-prerequisite blocking"
+        found = re.search(r"^    if: (.*(?:\n {6}[^\n]+)*)", jobs[name], re.MULTILINE)
+        condition = " ".join(found[1].removeprefix(">-").split()) if found else None
+        assert condition == allowed.get(name) and not re.search(r"^    continue-on-error:", jobs[name], re.M), (
+            f"{name} must block all failed prerequisites and only allow its disabled optional job to skip"
         )
     assert {"release-images", "gates"} <= ancestors(jobs, "draft")
     assert "cloud-dev" in ancestors(jobs, "approve")
@@ -97,7 +110,7 @@ class CloudDevReleaseGatesTest(unittest.TestCase):
             require_completeness_before_dev(self.workflow, mutated)
 
     def test_bypassing_failed_prerequisites_is_detected(self):
-        mutated = self.workflow.replace("  cloud-dev:\n", "  cloud-dev:\n    if: always()\n", 1)
+        mutated = self.workflow.replace("    if: inputs.build-cloud-dev", "    if: always()", 1)
         with self.assertRaises(AssertionError):
             require_completeness_before_dev(mutated, self.distribution)
 

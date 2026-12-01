@@ -145,7 +145,13 @@ public enum EngineError implements TapstateErrorCode {
      * verdicts converge, and this is the one that never cleared. {@code state} names the state, {@code seconds}
      * how long the run waited.
      */
-    CLUSTER_REFUSED_THE_STATE(EngineErrorDefinitions.CLUSTER_REFUSED_THE_STATE);
+    CLUSTER_REFUSED_THE_STATE(EngineErrorDefinitions.CLUSTER_REFUSED_THE_STATE),
+
+    KEY_MOVE_WRITE_UNCONFIRMED(EngineErrorDefinitions.KEY_MOVE_WRITE_UNCONFIRMED),
+
+    TARGET_KEY_ORDER_UNKNOWN(EngineErrorDefinitions.TARGET_KEY_ORDER_UNKNOWN),
+
+    SINK_WRITE_UNCONFIRMED(EngineErrorDefinitions.SINK_WRITE_UNCONFIRMED);
 
     private final ProductErrorDefinition definition;
 

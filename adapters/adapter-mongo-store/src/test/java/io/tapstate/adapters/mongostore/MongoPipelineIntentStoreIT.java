@@ -23,6 +23,7 @@ import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.spi.store.StorageSetupScope;
 import io.tapstate.testsupport.RequiresDocker;
+import org.bson.BsonDocument;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.MongoDBContainer;
@@ -48,6 +49,140 @@ class MongoPipelineIntentStoreIT {
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
             .withCommand("--replSet", "docker-rs", "--setParameter", "enableTestCommands=1");
     private static final String HASH = CanonicalHash.of(pipeline());
+
+    private static io.tapstate.spi.store.PipelineKeyMoveWindows.Range point(io.tapstate.core.event.SourceOrder order) {
+        return new io.tapstate.spi.store.PipelineKeyMoveWindows.Range(order.epoch(), order.seq(), order.seq());
+    }
+
+    @Test
+    void replayStopsBeforeReuseAndBothDurableFloorsMustCoverTheExactInterval() {
+        withConfiguration((domain, database, scope) -> {
+            var windows = domain.keyMoveWindows();
+            var first = new io.tapstate.core.event.SourceOrder(3, 7);
+            var last = new io.tapstate.core.event.SourceOrder(3, 12);
+            var other = new io.tapstate.core.event.SourceOrder(1, 2);
+            var orders = new io.tapstate.spi.store.PipelineKeyMoveWindows.Stream("chain", "source", "orders", null);
+            var items = new io.tapstate.spi.store.PipelineKeyMoveWindows.Stream("channel", "source2", "items", "capture");
+            windows.requireClear("flow");
+            assertThatThrownBy(() -> windows.arm(scope, 40, "expired", orders, point(first), null,
+                    () -> { throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null); }))
+                    .isInstanceOf(TapstateException.class);
+            windows.requireClear("flow");
+            var initial = windows.arm(scope, 41, "activation", orders, point(first), null, () -> {});
+            windows.arm(scope, 41, "activation", orders, point(last), initial, () -> {});
+            var current = windows.arm(scope, 41, "activation", items, point(other), initial, () -> {});
+            assertThat(current.ranges().get(orders)).isEqualTo(new io.tapstate.spi.store.PipelineKeyMoveWindows.Range(3, 7, 12));
+            var covered = Map.of(orders, last, items, other);
+            try (var reopened = MongoConfigurationDomain.open(settings(database), "cluster-a")) {
+                var takeover = reopened.keyMoveWindows();
+                assertThatThrownBy(() -> takeover.requireClear("flow")).isInstanceOfSatisfying(
+                        TapstateException.class, e -> assertThat(e.code()).isEqualTo(IoError.KEY_MOVE_RECOVERY_UNCERTAIN));
+                assertThatThrownBy(() -> takeover.arm(scope, 42, "replacement", orders, point(last), null, () -> {})).isInstanceOf(TapstateException.class);
+                assertThat(takeover.read("flow")).contains(current);
+            }
+            assertThat(windows.retire(initial, covered, covered)).isFalse();
+            assertThat(windows.retire(current, Map.of(orders, last), covered)).isFalse();
+            assertThat(windows.retire(current, covered, Map.of(orders, first, items, other))).isFalse();
+            assertThat(windows.retire(current, covered, covered)).isTrue();
+            var next = windows.arm(scope, 42, "replacement", orders, point(first), null, () -> {});
+            assertThat(windows.retire(current, covered, covered)).isFalse();
+            assertThat(windows.read("flow")).contains(next);
+        });
+    }
+
+    @Test
+    void aLegacyConfigurationCanStartWithoutEnrollingInKeyMoves() {
+        withConfiguration((domain, database, scope) -> {
+            var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database);
+            var config = new Document("_id", "config");
+            schema.updateOne(config, new Document("$unset", new Document("pipelineKeyMoveWindowVersion", "")));
+            SystemCollections.PIPELINE_KEY_MOVE_WINDOWS.on(database).drop();
+            var original = schema.find(config).first();
+            try (var reopened = MongoConfigurationDomain.openExisting(settings(database))) {
+                var windows = reopened.keyMoveWindows();
+                windows.requireClear(scope.pipelineId());
+                var stream = new io.tapstate.spi.store.PipelineKeyMoveWindows.Stream("chain", "source", "orders", null);
+                assertThatThrownBy(() -> windows.arm(scope, 42, "activation", stream,
+                        point(new io.tapstate.core.event.SourceOrder(1, 2)), null, () -> {}))
+                        .isInstanceOfSatisfying(TapstateException.class, e -> assertThat(e.code().code()).isEqualTo("TS0480044"));
+                assertThat(windows.read(scope.pipelineId())).isEmpty();
+            }
+            assertThat(schema.find(config).first()).isEqualTo(original);
+            assertThat(database.listCollectionNames().into(new java.util.ArrayList<>()))
+                    .doesNotContain(SystemCollections.PIPELINE_KEY_MOVE_WINDOWS.collectionName());
+        });
+    }
+
+    @Test
+    void disappearanceOfTheWindowCollectionRefusesTheNextAdmission() {
+        withConfiguration((domain, database, scope) -> {
+            var windows = domain.keyMoveWindows();
+            var stream = new io.tapstate.spi.store.PipelineKeyMoveWindows.Stream("chain", "input", "orders", null);
+            var changes = point(new io.tapstate.core.event.SourceOrder(1, 2));
+            var last = windows.arm(scope, 42, "activation", stream, changes, null, () -> {});
+            SystemCollections.PIPELINE_KEY_MOVE_WINDOWS.on(database).drop();
+            assertThatThrownBy(() -> windows.requireClear(scope.pipelineId())).isInstanceOfSatisfying(
+                    TapstateException.class, e -> assertThat(e.code()).isEqualTo(IoError.KEY_MOVE_RECOVERY_UNCERTAIN));
+            assertThatThrownBy(() -> windows.arm(scope, 42, "activation", stream, changes, last, () -> {}))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(database.listCollectionNames()).doesNotContain(SystemCollections.PIPELINE_KEY_MOVE_WINDOWS.collectionName());
+        });
+    }
+
+    @Test
+    void droppingTheCollectionDuringFirstAdmissionCannotRecreateIt() {
+        withConfiguration((domain, database, scope) -> {
+            var table = SystemCollections.PIPELINE_KEY_MOVE_WINDOWS;
+            var removed = new java.util.concurrent.atomic.AtomicBoolean();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    if (event.getCommandName().equals("insert")
+                            && table.collectionName().equals(event.getCommand().getString("insert").getValue())
+                            && removed.compareAndSet(false, true)) {
+                        table.on(database).drop();
+                    }
+                }
+            };
+            var settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl()))
+                    .addCommandListener(listener).build();
+            var orders = new io.tapstate.spi.store.PipelineKeyMoveWindows.Stream("chain", "source", "orders", null);
+            var change = point(new io.tapstate.core.event.SourceOrder(1, 9));
+            try (var client = MongoClients.create(settings)) {
+                var windows = new MongoKeyMoveWindowStore(client.getDatabase(database.getName()), () -> {});
+                assertThatThrownBy(() -> windows.arm(scope, 42, "activation", orders, change, null, () -> {}))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                e -> assertThat(e.code()).isEqualTo(IoError.KEY_MOVE_RECOVERY_UNCERTAIN));
+                assertThat(removed).isTrue();
+            }
+            try (var retained = MongoConfigurationDomain.openExisting(settings(database))) {
+                assertThatThrownBy(() -> retained.keyMoveWindows().requireClear(scope.pipelineId()))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                e -> assertThat(e.code()).isEqualTo(IoError.KEY_MOVE_RECOVERY_UNCERTAIN));
+            }
+            assertThat(database.listCollectionNames()).doesNotContain(table.collectionName());
+        });
+    }
+
+    @Test
+    void aRefusedExtensionRestoresOnlyTheRangeItActuallyExtended() {
+        withConfiguration((domain, database, scope) -> {
+            var windows = domain.keyMoveWindows();
+            var stream = new io.tapstate.spi.store.PipelineKeyMoveWindows.Stream("chain", "input", "orders", null);
+            var first = point(new io.tapstate.core.event.SourceOrder(1, 2));
+            var last = point(new io.tapstate.core.event.SourceOrder(1, 6));
+            var admitted = windows.arm(scope, 42, "activation", stream, first, null, () -> {});
+            Runnable lost = () -> { throw new IllegalStateException("execution stopped"); };
+            assertThatThrownBy(() -> windows.arm(scope, 42, "activation", stream, last, admitted, lost))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(windows.read(scope.pipelineId())).contains(admitted);
+            var later = point(new io.tapstate.core.event.SourceOrder(1, 9));
+            assertThatThrownBy(() -> windows.arm(scope, 42, "activation", stream, last, admitted, () -> {
+                windows.arm(scope, 42, "activation", stream, later, null, () -> {});
+                lost.run();
+            })).isInstanceOf(IllegalStateException.class);
+            assertThat(windows.read(scope.pipelineId()).orElseThrow().ranges().get(stream).last()).isEqualTo(9);
+        });
+    }
 
     @Test
     void displayReadsIntentsInOnlyOneConfigurationSnapshot() {
@@ -211,7 +346,7 @@ class MongoPipelineIntentStoreIT {
                     new Document("$set", new Document("cachePreparation", MongoPipelinePreparationFacts.encode(preparation))));
             var desired = intent(PipelineState.RUNNING, false, false, null);
             assertThat(domain.intents().compareAndSet(scope, 0, desired)).isTrue();
-            var commands = new ArrayList<org.bson.BsonDocument>();
+            var commands = new ArrayList<BsonDocument>();
             var listener = new CommandListener() {
                 @Override public void commandStarted(CommandStartedEvent event) { commands.add(event.getCommand().clone()); }
             };
@@ -224,17 +359,16 @@ class MongoPipelineIntentStoreIT {
                 var store = new MongoPipelineIntentStore(client, db, scope.clusterId(), new MongoStorageBindingStore(client, db, ciphers));
                 commands.clear();
                 assertThat(store.loadForActuation(scope.pipelineId())).contains(new PipelineIntentSnapshot(scope, 1, desired));
-                System.out.println("ACTUATION_READ commands=" + commands.stream().map(command -> command.getFirstKey()).toList());
-                assertThat(commands).hasSize(1);
-                assertThat(commands.getFirst().getString("aggregate").getValue()).isEqualTo("pipeline_intents");
-                assertThat(commands.getFirst().getDocument("readConcern").getString("level").getValue()).isEqualTo("snapshot");
-                assertThat(commands.getFirst().containsKey("txnNumber")).isFalse();
-                assertThat(commands.stream().map(command -> command.getFirstKey()).toList()).containsExactly("aggregate");
+                assertThat(commands).extracting(BsonDocument::getFirstKey).containsExactly("listCollections", "aggregate");
+                var snapshot = commands.getLast();
+                assertThat(snapshot.getString("aggregate").getValue()).isEqualTo("pipeline_intents");
+                assertThat(snapshot.getDocument("readConcern").getString("level").getValue()).isEqualTo("snapshot");
+                assertThat(snapshot.containsKey("txnNumber")).isFalse();
                 var stopped = intent(PipelineState.STOPPED, false, false, null);
                 assertThat(domain.intents().compareAndSet(scope, 1, stopped)).isTrue();
                 commands.clear();
                 assertThat(store.loadForActuation(scope.pipelineId())).contains(new PipelineIntentSnapshot(scope, 2, stopped));
-                assertThat(commands).hasSize(1);
+                assertThat(commands).extracting(BsonDocument::getFirstKey).containsExactly("aggregate");
             }
         });
     }
@@ -469,11 +603,12 @@ class MongoPipelineIntentStoreIT {
     @Test
     void stopThenStartCoalescesIntoOneLatestValueWithTheOriginalOneTimeStamp() {
         withConfiguration((domain, database, scope) -> {
+            readyForActuation(domain, database, scope);
             var store = domain.intents();
-            assertThat(store.compareAndSet(scope, 0, intent(PipelineState.STOPPED, true, false, null))).isTrue();
-            assertThat(store.compareAndSet(scope, 1, intent(PipelineState.RUNNING, true, true, 12L))).isTrue();
+            assertThat(store.compareAndSet(scope, 1, intent(PipelineState.STOPPED, true, false, null))).isTrue();
+            assertThat(store.compareAndSet(scope, 2, intent(PipelineState.RUNNING, true, true, 12L))).isTrue();
             assertThat(store.load("flow")).get().satisfies(snapshot -> {
-                assertThat(snapshot.intentRevision()).isEqualTo(2);
+                assertThat(snapshot.intentRevision()).isEqualTo(3);
                 assertThat(snapshot.scope()).isEqualTo(scope);
                 assertThat(snapshot.desired().revision()).isEqualTo(HASH);
                 assertThat(snapshot.desired().purgeState()).isTrue();
@@ -528,11 +663,19 @@ class MongoPipelineIntentStoreIT {
                 var bindings = new MongoStorageBindingStore(client, db, ciphers);
                 var store = new MongoPipelineIntentStore(client, db, scope.clusterId(), bindings);
                 var artifacts = new MongoConfigurationArtifactStore(client, db, ciphers);
-                assertThat(store.commitRetainedStart(scope, 1, next, inputs, artifacts))
+                long before = revision(database);
+                var refused = new TapstateException(IoError.PIPELINE_TABLE_SELECTION_REBUILD_REQUIRED,
+                        Map.of("pipeline", scope.pipelineId(), "tables", "input.customers"), null);
+                assertThatThrownBy(() -> store.commitRetainedStart(scope, 1, next, inputs, artifacts,
+                        () -> { throw refused; })).isSameAs(refused);
+                assertThat(commands).containsExactly("aggregate", "abortTransaction");
+                assertThat(revision(database)).isEqualTo(before);
+                commands.clear();
+                assertThat(store.commitRetainedStart(scope, 1, next, inputs, artifacts, () -> {}))
                         .isEqualTo(MongoConfigurationDomain.RetainedStart.SAVED);
                 assertThat(commands).containsExactly("aggregate", "update", "update", "update", "commitTransaction");
                 long written = revision(database);
-                assertThatThrownBy(() -> store.commitRetainedStart(scope, 1, next, inputs, artifacts))
+                assertThatThrownBy(() -> store.commitRetainedStart(scope, 1, next, inputs, artifacts, () -> {}))
                         .satisfies(MongoPipelineIntentStoreIT::fenced);
                 assertThat(revision(database)).isEqualTo(written);
                 assertThat(domain.intents().load(scope.pipelineId())).contains(new PipelineIntentSnapshot(scope, 2, next));
@@ -559,9 +702,38 @@ class MongoPipelineIntentStoreIT {
             assertThat(store.compareAndSet(scope, 0, intent(PipelineState.STOPPED, true, false, null))).isFalse();
             var staleHash = new DesiredState("flow", PipelineState.STOPPED, "old-artifact-hash", true);
             assertThat(store.compareAndSet(scope, 1, staleHash)).isFalse();
+            assertThat(store.compareAndSetClearingStop(scope, 1, staleHash))
+                    .isEqualTo(io.tapstate.spi.store.PipelineIntentStore.ClearingStopWrite.VERSION_CONFLICT);
             assertThat(store.load("flow")).contains(new PipelineIntentSnapshot(scope, 1, desired));
             assertThat(revision(database)).isEqualTo(before);
             assertThat(mapping(database)).isEqualTo(mapping);
+        });
+    }
+
+    @Test
+    void retainedControlUsesTheExactRunAtTheExpectedIntentRevision() {
+        withConfiguration((domain, database, scope) -> {
+            var store = domain.intents();
+            String assembly = "a".repeat(64);
+            var running = new DesiredState("flow", PipelineState.RUNNING, HASH, false, assembly, false);
+            assertThat(store.compareAndSet(scope, 0, running)).isTrue();
+            var edited = new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: flow\nsource: []\n"
+                    + "settings: { read_mode: snapshot_only }\n");
+            assertThat(CanonicalHash.of(edited)).isNotEqualTo(HASH);
+            assertThat(domain.artifacts().replace("flow", HASH, edited)).isEqualTo(io.tapstate.spi.store.ArtifactMutation.REPLACED);
+
+            long before = revision(database);
+            var pause = new DesiredState("flow", PipelineState.PAUSED, HASH, false, assembly, false);
+            var wrongAssembly = new DesiredState("flow", PipelineState.PAUSED, HASH, false, null, false);
+            assertThat(store.compareAndSet(scope, 0, pause)).isFalse();
+            assertThat(store.compareAndSet(scope, 1, wrongAssembly)).isFalse();
+            assertThat(store.load("flow")).contains(new PipelineIntentSnapshot(scope, 1, running));
+            assertThat(revision(database)).isEqualTo(before);
+
+            assertThat(store.compareAndSet(scope, 1, pause)).isTrue();
+            assertThat(store.compareAndSet(scope, 2, pause)).isFalse();
+            assertThat(store.compareAndSet(scope, 2,
+                    new DesiredState("flow", PipelineState.STOPPED, HASH, false, assembly, false))).isTrue();
         });
     }
 

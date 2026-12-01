@@ -1,5 +1,6 @@
 package io.tapstate.spi.store;
 
+import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
 import java.util.Optional;
 
@@ -26,6 +27,11 @@ public interface ObservationStore {
     /** Publishes a sample measured against the given checkpoint, without adopting a newer epoch. */
     default void save(Observation observation, long checkpointEpoch) { save(observation); }
 
+    /** Conditionally saves a resumed result and its native windows. A refused sample must not be exported. */
+    default boolean saveResumed(Observation observation, long epoch, ResumeMetrics.Publication publication) {
+        throw new UnsupportedOperationException("scoped resume windows require a conditional observation store");
+    }
+
     /** Runs side effects after the save that precedes them has committed. */
     default void afterSave(Runnable committed) { committed.run(); }
 
@@ -43,6 +49,11 @@ public interface ObservationStore {
      * unsupported or no longer matching; the caller must take an ordinary fresh measurement.
      */
     default Optional<Observation> refreshTerminal(Observation expected, long checkpointEpoch, java.time.Instant at) {
+        return Optional.empty();
+    }
+
+    /** Reissues a settled stop for the same scoped checkpoint and execution under the current claim. */
+    default Optional<Observation> republishStopped(CheckpointDoc checkpoint) {
         return Optional.empty();
     }
 

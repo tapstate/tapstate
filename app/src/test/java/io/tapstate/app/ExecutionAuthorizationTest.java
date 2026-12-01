@@ -3,6 +3,7 @@ package io.tapstate.app;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.function.SupplierEx;
 import io.tapstate.adapters.pdk.ConnectorError;
+import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
@@ -50,6 +51,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -161,6 +163,74 @@ class ExecutionAuthorizationTest {
                     assertThat(reads).hasValue(2);
                 }
             }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aNewCaptureRefreshesAnInFlightPredecessorOrMissingProof(boolean missing) throws Exception {
+        var scope = new CacheBusinessScope("cluster-a", 1, "cache");
+        var key = new WorkloadClaimKey("cluster-a", WorkloadClaimType.CAPTURE, "orders");
+        var predecessor = new WorkloadClaim(key, NODE_A, 1, 0, 1, java.time.Instant.EPOCH);
+        var current = new WorkloadClaim(key, NODE_A, 2, 0, 1, java.time.Instant.EPOCH);
+        var expected = WorkloadClaimFence.from(current);
+        var acquired = new AtomicReference<WorkloadClaimReading>();
+        var readStarted = new CountDownLatch(1);
+        var returnOldProof = new CountDownLatch(1);
+        var store = mock(WorkloadClaimStore.class);
+        when(store.read(key)).thenAnswer(call -> {
+            var snapshot = acquired.get();
+            if (snapshot != null) return Optional.of(snapshot);
+            readStarted.countDown();
+            if (!returnOldProof.await(5, TimeUnit.SECONDS)) throw new AssertionError("proof read not released");
+            return missing ? Optional.empty() : Optional.of(new WorkloadClaimReading(predecessor, Duration.ZERO));
+        });
+
+        try (var guard = ExecutionAuthorization.scoped(scope, store, WINDOW, nanos::get, () -> true);
+             var callers = Executors.newVirtualThreadPerTaskExecutor()) {
+            try {
+                var old = callers.submit(() -> guard.requireCapture(scope, WorkloadClaimFence.from(predecessor)));
+                assertThat(readStarted.await(3, TimeUnit.SECONDS)).isTrue();
+                acquired.set(new WorkloadClaimReading(current, TTL));
+                var next = new java.util.concurrent.FutureTask<>(() -> guard.requireCapture(scope, expected));
+                var waiter = Thread.ofPlatform().daemon().start(next);
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3))
+                        .until(() -> waiter.getState() == Thread.State.TIMED_WAITING);
+                returnOldProof.countDown();
+
+                assertThatThrownBy(() -> old.get(3, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(TapstateException.class);
+                assertThat(next.get(3, TimeUnit.SECONDS)).isEqualTo(expected);
+                assertThat(guard.requireCaptureLocal(scope, expected)).isEqualTo(expected);
+            } finally {
+                returnOldProof.countDown();
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"expired", "replaced", "scope", "missing"})
+    void aFreshCaptureProofStillRejectsAnExpiredReplacedOrInvalidClaim(String loss) {
+        var scope = new CacheBusinessScope("cluster-a", 1, "cache");
+        var key = new WorkloadClaimKey("cluster-a", WorkloadClaimType.CAPTURE, "orders");
+        var current = new WorkloadClaim(key, NODE_A, 2, 0, 1, java.time.Instant.EPOCH);
+        var replacement = new WorkloadClaim(key, NODE_B, 3, 0, 1, java.time.Instant.EPOCH);
+        var store = mock(WorkloadClaimStore.class);
+        switch (loss) {
+            case "expired" -> when(store.read(key)).thenReturn(
+                    Optional.of(new WorkloadClaimReading(current, Duration.ZERO)));
+            case "replaced" -> when(store.read(key)).thenReturn(
+                    Optional.of(new WorkloadClaimReading(replacement, TTL)));
+            case "scope" -> when(store.read(key)).thenThrow(new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null));
+            case "missing" -> when(store.read(key)).thenReturn(Optional.empty());
+            default -> throw new AssertionError(loss);
+        }
+
+        try (var guard = ExecutionAuthorization.scoped(scope, store, WINDOW, nanos::get, () -> true)) {
+            assertThatThrownBy(() -> guard.requireCapture(scope, WorkloadClaimFence.from(current)))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+            verify(store).read(key);
         }
     }
 
@@ -341,6 +411,72 @@ class ExecutionAuthorizationTest {
                 "cluster-a", WorkloadClaimType.PIPELINE_ACTUATION, "orders")).orElseThrow().claim();
         assertThat(marked.failureClaimGeneration()).isEqualTo(fence.claimGeneration());
         assertThat(marked.failureAfterMemberLoss()).isFalse();
+    }
+
+    @Test
+    void anUnconfirmedReceiptMarksItsRunEvenWhenTheWriteStageSucceeded() {
+        ExecutionFence fence = submittedRun();
+        var key = new WorkloadClaimKey("cluster-a", WorkloadClaimType.PIPELINE_ACTUATION, "orders");
+        var batch = List.of(Envelope.insert(1L, "orders", Map.of("id", 1), null));
+        var receipt = new WriteResult(1, 0);
+        var failure = unconfirmedReceipt();
+        var fact = new FailureFact(failure);
+        var sink = mock(SinkWriter.class);
+        when(sink.write(batch)).thenReturn(CompletableFuture.completedFuture(receipt));
+        when(sink.failureFact(failure)).thenReturn(fact);
+
+        try (var authorization = guard(claims);
+                var writer = FencedSinkWriterFactory.guarded(sink, fence, authorization)) {
+            assertThat(writer.write(batch).toCompletableFuture().join()).isEqualTo(receipt);
+            assertThat(claims.read(key).orElseThrow().claim().failureClaimGeneration()).isZero();
+
+            assertThat(writer.failureFact(failure)).isSameAs(fact);
+
+            var marked = claims.read(key).orElseThrow().claim();
+            assertThat(marked.failureClaimGeneration()).isEqualTo(fence.claimGeneration());
+            assertThat(marked.failureAfterMemberLoss()).isFalse();
+        }
+    }
+
+    @Test
+    void otherWriterDiagnosticsAreForwardedWithoutMarkingTheRun() {
+        ExecutionFence fence = submittedRun();
+        var key = new WorkloadClaimKey("cluster-a", WorkloadClaimType.PIPELINE_ACTUATION, "orders");
+        var sink = mock(SinkWriter.class);
+        var coordinated = new TapstateException(EngineError.KEY_MOVE_WRITE_UNCONFIRMED,
+                Map.of("expected", 1, "accepted", 0L), null);
+
+        try (var authorization = guard(claims);
+                var writer = FencedSinkWriterFactory.guarded(sink, fence, authorization)) {
+            for (var failure : List.of(coordinated, new IllegalStateException("writer failed"))) {
+                var fact = new FailureFact(failure);
+                when(sink.failureFact(failure)).thenReturn(fact);
+                assertThat(writer.failureFact(failure)).isSameAs(fact);
+                assertThat(claims.read(key).orElseThrow().claim().failureClaimGeneration()).isZero();
+            }
+        }
+    }
+
+    @Test
+    void aReceiptFailureReportedAfterClosingDoesNotMarkTheRun() {
+        ExecutionFence fence = submittedRun();
+        var key = new WorkloadClaimKey("cluster-a", WorkloadClaimType.PIPELINE_ACTUATION, "orders");
+        var failure = unconfirmedReceipt();
+        var sink = mock(SinkWriter.class);
+
+        try (var authorization = guard(claims)) {
+            var writer = FencedSinkWriterFactory.guarded(sink, fence, authorization);
+            writer.close();
+
+            assertThat(writer.failureFact(failure)).isEqualTo(FailureFact.unavailable(failure));
+            assertThat(claims.read(key).orElseThrow().claim().failureClaimGeneration()).isZero();
+            verify(sink, never()).failureFact(failure);
+        }
+    }
+
+    private static TapstateException unconfirmedReceipt() {
+        return new TapstateException(EngineError.SINK_WRITE_UNCONFIRMED,
+                Map.of("expected", 1, "accepted", 0L), null);
     }
 
     @Test

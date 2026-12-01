@@ -3,23 +3,45 @@ package io.tapstate.app;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore.Execution;
 import io.tapstate.adapters.mongostore.MongoConfigurationBootstrap;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.control.core.ArtifactQueryService;
+import io.tapstate.control.core.AuditGate;
+import io.tapstate.control.core.PipelineCatalogItem;
+import io.tapstate.control.core.PipelineCatalogService;
+import io.tapstate.control.core.PipelineDraftService;
+import io.tapstate.control.core.PipelineError;
+import io.tapstate.control.core.PipelineLifecycleService;
+import io.tapstate.control.core.PipelineObservationQueryService;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.PipelineRunProgress;
+import io.tapstate.core.lifecycle.PipelineRunStage;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.Metadata;
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.runtime.scheduler.ObservationPublisher;
+import io.tapstate.spi.store.ArtifactMutation;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
+import io.tapstate.spi.store.DesiredStore;
 import io.tapstate.spi.store.FirstPipelineCreationResult;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineDraftStore;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
+import io.tapstate.spi.store.PipelineIntentStore;
 import io.tapstate.spi.store.PipelinePreparation;
 import io.tapstate.spi.store.PipelinePreparationInputs;
+import io.tapstate.spi.store.PipelineRebuildRequest;
+import io.tapstate.spi.store.PipelineRetirementRequest;
+import io.tapstate.spi.store.PipelineStateMapping;
 import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.spi.store.StorageSetupScope;
 import io.tapstate.spi.store.WorkloadClaimFence;
@@ -45,6 +67,8 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /** Concrete app orchestration over isolated CONFIG/CACHE replica sets. */
 @RequiresDocker
@@ -55,6 +79,99 @@ class PipelineFirstStatePreparerIT {
     private static final Duration TTL = Duration.ofSeconds(30);
     private static final Clock CLOCK = Clock.fixed(Instant.parse("2026-10-18T08:00:00Z"), ZoneOffset.UTC);
     private static final WorkloadOwner OWNER = new WorkloadOwner("node-a", "boot-a");
+
+    @Test void runProgressTracksTheStoredStartBeforeAnyCheckpointOrMetrics() {
+        withFixture(false, f -> {
+            var id = f.scope.pipelineId();
+            var intents = f.configuration.intents();
+            var preparations = f.configuration.preparations();
+            var query = new NativePipelineRunProgressQuery(f.business(), intents, preparations, () -> true);
+            String hash = CanonicalHash.of(f.configuration.artifacts().get(id).orElseThrow());
+            var start = new DesiredState(id, PipelineState.RUNNING, hash);
+            var inputs = new PipelinePreparationInputs(hash, Map.of(), Map.of(), List.of());
+            assertThat(intents.compareAndSetStart(f.scope, 0, start, inputs)).isTrue();
+
+            var queued = query.find(id).orElseThrow().progress();
+            assertThat(queued.active()).containsExactly(
+                    new PipelineRunProgress.Activity(PipelineRunStage.WAITING_FOR_SCHEDULER, null));
+            assertThat(f.state()).isNull();
+
+            var pending = intents.pendingStart(id).orElseThrow();
+            var issued = (FirstPipelineCreationResult.Issued) preparations.issueDeferred(pending, f.node);
+            var preparing = query.find(id).orElseThrow().progress();
+            assertThat(preparing.runId()).isEqualTo(queued.runId());
+            assertThat(preparing.version()).isGreaterThan(queued.version());
+            assertThat(preparing.active()).containsExactly(
+                    new PipelineRunProgress.Activity(PipelineRunStage.RUN_RESOURCES_PREPARING, null));
+            assertThat(f.state()).isNull();
+
+            var cache = f.cache.admittedPipelinePreparations(f.business(), ACTIVE);
+            var reservation = cache.reserveFirst(issued.creation(), TTL);
+            var receipt = cache.seedDeferred(reservation, preparations, pending, CLOCK.instant());
+            preparations.completeDeferred(pending, receipt);
+
+            var prepared = query.find(id).orElseThrow().progress();
+            assertThat(prepared.runId()).isEqualTo(queued.runId());
+            assertThat(prepared.version()).isGreaterThan(preparing.version());
+            assertThat(prepared.active()).isEmpty();
+            assertThat(prepared.milestones()).containsExactly(
+                    new PipelineRunProgress.Milestone(PipelineRunStage.START_ACCEPTED, null));
+        });
+    }
+
+    @Test void runProgressRecoveryReadsTheSharedRowAndRejectsDelayedExecutionWrites() {
+        withFixture(f -> {
+            f.preparer(f.configuration, f.cache).prepare(f.scope);
+            var claims = f.cache.workloadClaims(f.business());
+            var owned = claims.acquirePipeline(f.scope, OWNER, 1, TTL).claim();
+            var firstClaim = claims.advanceExecution(owned, 1, java.util.Set.of(OWNER.nodeId())).orElseThrow();
+            var firstFence = WorkloadClaimFence.from(firstClaim);
+            var first = f.cache.pipelineRunProgress(f.scope, firstFence, ACTIVE);
+            var seed = PipelineRunProgress.empty("first");
+            var bind = Execution.BIND;
+            var requireBound = Execution.REQUIRE_BOUND;
+            assertThat(first.update(1, seed, bind, p -> p.reach(PipelineRunStage.ENGINE_RUNNING, CLOCK.instant()))).isTrue();
+            try (var secondMember = MongoCacheDomain.connect(f.cacheConnection, Duration.ofSeconds(5), "run-progress-member-b")) {
+                var reader = secondMember.pipelineRunProgress(f.scope, null, ACTIVE);
+                assertThat(reader.latest().orElseThrow().progress().runId()).isEqualTo("first");
+                assertThat(first.update(1, seed, requireBound, PipelineRunProgress::markRunFailed)).isTrue();
+                var failed = reader.latest().orElseThrow().progress();
+                assertThat(failed.awaitingMilestones()).isFalse();
+                assertThat(failed.milestones()).extracting(PipelineRunProgress.Milestone::stage)
+                        .containsExactly(PipelineRunStage.ENGINE_RUNNING);
+                var secondClaim = claims.advanceExecution(firstClaim, 1, java.util.Set.of(OWNER.nodeId())).orElseThrow();
+                var secondFence = WorkloadClaimFence.from(secondClaim);
+                var second = secondMember.pipelineRunProgress(f.scope, secondFence, ACTIVE);
+                assertCode(() -> first.update(1, seed, requireBound,
+                        p -> p.reach(PipelineRunStage.CDC_READY, CLOCK.instant())), IoError.WORKLOAD_CLAIM_FENCED);
+                var secondSeed = PipelineRunProgress.empty("second");
+                var waiting = PipelineRunStage.WAITING_FOR_CAPTURE;
+                assertThat(second.update(2, secondSeed, bind, p -> p.enter(waiting, CLOCK.instant()))).isTrue();
+                assertThat(first.update(1, seed, requireBound,
+                        p -> p.reach(PipelineRunStage.INITIAL_LOAD_COMPLETED, CLOCK.instant()))).isFalse();
+                var openAt = CLOCK.instant().plusSeconds(5);
+                var desired = new DesiredState(f.scope.pipelineId(), PipelineState.RUNNING, "a".repeat(64));
+                var lateOpen = new PipelineRunProgressEvents.Event(new PipelineIntentSnapshot(f.scope, 1, desired),
+                        firstFence, waiting, PipelineRunProgressEvents.Edge.LEFT, openAt, 1);
+                assertThat(first.update(1, seed, Execution.KEEP, lateOpen::applyTo)).isFalse();
+                var latest = reader.latest().orElseThrow();
+                assertThat(latest.startRevision()).isEqualTo(2);
+                assertThat(latest.progress().runId()).isEqualTo("second");
+                assertThat(latest.progress().milestones()).isEmpty();
+                assertThat(latest.progress().active()).containsExactly(
+                        new PipelineRunProgress.Activity(waiting, CLOCK.instant()));
+
+                var open = new PipelineRunProgressEvents.Event(new PipelineIntentSnapshot(f.scope, 2, desired),
+                        secondFence, waiting, PipelineRunProgressEvents.Edge.LEFT, openAt, 2);
+                assertThat(second.update(2, secondSeed, Execution.KEEP, open::applyTo)).isTrue();
+                var opened = reader.latest().orElseThrow().progress();
+                assertThat(opened.active()).isEmpty();
+                assertThat(opened.version()).isEqualTo(latest.progress().version() + 1);
+                assertThat(second.update(2, secondSeed, Execution.KEEP, open::applyTo)).isTrue();
+                assertThat(reader.latest().orElseThrow().progress()).isEqualTo(opened);
+            }
+        });
+    }
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"issued-live", "issued-expired", "unassigned", "complete-missing"})
@@ -378,6 +495,290 @@ class PipelineFirstStatePreparerIT {
                 assertThat(historical.code()).isEqualTo(failure.code());
                 assertThat(historical.params()).isEmpty();
             }
+        });
+    }
+
+    @Test void aCarriedStartReportsVersionConflictAfterItsClearCommits() {
+        withFixture(f -> {
+            var scope = f.scope;
+            String id = scope.pipelineId();
+            f.preparer(f.configuration, f.cache).prepare(scope);
+            var claims = f.cache.workloadClaims(f.business());
+            var originalClaim = claims.readPipeline(scope).orElseThrow().claim();
+            var execution = claims.advanceExecution(originalClaim, 1, java.util.Set.of(OWNER.nodeId())).orElseThrow();
+            var bound = mock(StorageRuntime.Bound.class);
+            when(bound.cache()).thenReturn(f.cache);
+            when(bound.preparation()).thenReturn(f.configuration.bindings().cachePreparation().orElseThrow());
+            var port = new ThreeLayerStorePort(f.configuration, bound, (fixed, revision, inputs) -> {
+                throw new AssertionError("The carried Start must finish the clear before preparing");
+            });
+            var desired = port.desired();
+            var artifacts = port.artifacts();
+            var intents = f.configuration.intents();
+            var rebuilds = f.configuration.rebuilds();
+            var original = intents.load(id).orElseThrow();
+            long epoch = port.state().readForArtifactChange(id, id).orElseThrow().epoch();
+            var replacement = new PipelineResource(id, new Metadata(Map.of(), "Edited after the clear"), List.of(),
+                    null, null, null, null, null);
+            String originalHash = original.desired().revision();
+            String replacementHash = CanonicalHash.of(replacement);
+            var pipeline = (PipelineResource) artifacts.get(id).orElseThrow();
+
+            var beforeClear = desired.readForClearingStop(id);
+            assertThat(beforeClear.prepared()).isTrue();
+            assertThat(rebuilds.isUnstartedClearSuccessor(original)).isFalse();
+            assertThatThrownBy(() -> desired.commitClearingStop(
+                    new DesiredState(id, PipelineState.STOPPED, replacementHash, true), beforeClear))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(PipelineError.VERSION_CONFLICT));
+            var clear = new DesiredState(id, PipelineState.STOPPED, originalHash, true);
+            assertThat(desired.commitClearingStop(clear, beforeClear)).isTrue();
+            assertCode(() -> desired.commitClearingStop(clear, beforeClear), IoError.WORKLOAD_CLAIM_FENCED);
+            var stopped = desired.readForStart(id);
+            var driftedStart = new DesiredState(id, PipelineState.RUNNING, replacementHash, true, null, true, epoch);
+            assertThatThrownBy(() -> desired.saveStart(driftedStart, stopped)).isInstanceOfSatisfying(
+                    TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(PipelineError.VERSION_CONFLICT));
+            var start = new DesiredState(id, PipelineState.RUNNING, originalHash, true, null, true, epoch);
+            desired.saveStart(start, stopped);
+            var carried = intents.load(id).orElseThrow();
+            assertThat(carried.desired()).isEqualTo(start);
+            var target = new PipelineIntentScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation(),
+                    id, scope.stateGeneration() + 1);
+            var pending = rebuilds.begin(new PipelineRebuildRequest("clear-before-start", carried,
+                    WorkloadClaimFence.from(execution), epoch, PipelinePreparationInputs.of(target, pipeline, Map.of(), Map.of())));
+            assertCode(() -> desired.startEntry(id), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertCode(() -> port.state().readForArtifactChange(id, "source"), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+            assertCode(() -> desired.readForClearingStop(id), IoError.WORKLOAD_CLAIM_FENCED);
+            assertCode(() -> artifacts.replace(id, originalHash, replacement), IoError.CLEARING_PIPELINE_INPUT_CONFLICT);
+
+            var receipt = f.cache.pipelineRebuilds(f.business(), ACTIVE).prepare(pending, f.node, TTL, CLOCK.instant());
+            var completion = rebuilds.complete(receipt);
+            assertThat(completion.scope()).isEqualTo(target);
+            var successor = intents.load(id).orElseThrow();
+            assertThat(successor.scope()).isEqualTo(target);
+            assertThat(successor.desired().purgeState()).isFalse();
+            assertThat(rebuilds.isUnstartedClearSuccessor(original)).isFalse();
+            assertThat(artifacts.replace(id, originalHash, replacement)).isEqualTo(ArtifactMutation.REPLACED);
+            var pass = new PipelineConvergencePass(successor, receipt.claim(), f.cache, ACTIVE);
+            var dag = new StoreBackedDagSource(port);
+            assertThatThrownBy(() -> dag.prepareStart(pass, "default")).isInstanceOfSatisfying(
+                    TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.CLEARED_PIPELINE_START_VERSION_CONFLICT);
+                        assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(
+                                Map.of("pipeline", id, "requested", originalHash, "latest", replacementHash));
+                    });
+            assertThat(intents.load(id)).contains(successor);
+            assertThat(rebuilds.completed(pending.request())).contains(completion);
+        });
+    }
+
+    @Test void clearingStopSettlesAfterFailedUnassignedFirstStart() {
+        withFixture(false, f -> {
+            var id = f.scope.pipelineId();
+            var intents = f.configuration.intents();
+            var bound = mock(StorageRuntime.Bound.class);
+            when(bound.cache()).thenReturn(f.cache);
+            when(bound.preparation()).thenReturn(f.configuration.bindings().cachePreparation().orElseThrow());
+            var port = new ThreeLayerStorePort(f.configuration, bound,
+                    ignored -> { throw new AssertionError("Unexpected synchronous preparation"); },
+                    (scope, inputs) -> { throw new AssertionError("Unexpected synchronous preparation"); }, true);
+            var artifacts = new ArtifactQueryService(port.artifacts());
+            var observations = new PipelineObservationQueryService(artifacts, port.observations());
+            var catalog = new PipelineCatalogService(artifacts, new PipelineDraftService(mock(PipelineDraftStore.class)),
+                    observations, port);
+            var lifecycle = new PipelineLifecycleService(artifacts, port.desired(),
+                    new AuditGate(f.configuration.audit(), CLOCK), port.state()::read);
+
+            var rebuildStore = f.configuration.rebuilds();
+            var noteRetirement = new PipelinePrivateNoteRetirement(f.configuration.requiredNotes(), rebuildStore,
+                    (notes, config, purpose, cluster, guard) -> { throw new AssertionError("Unexpected connector release"); });
+            var rebuilds = new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(
+                    f.configuration.artifacts(), f.cache.schemas(f.business(), ACTIVE), f.cache,
+                    f.cache.srs(f.business(), ACTIVE).consumers(), rebuildStore, f.cache.pipelineRebuilds(f.business(), ACTIVE)),
+                    noteRetirement, () -> f.node, ACTIVE, (request, manifest) -> {}, TTL, CLOCK);
+            var resumeResults = new ArrayList<Boolean>();
+            var membership = mock(ClusterMembershipGate.class);
+            when(membership.businessEligible()).thenReturn(true);
+            var ownership = PipelineActuationOwnership.nodeBacked(f.business(), f.node, membership,
+                    new ClusterWorkloadClaims(f.cache.workloadClaims(f.business()), membership),
+                    TTL, Duration.ofSeconds(10), System::nanoTime);
+            var ports = new ConvergenceDriver.ScopedPorts(intents, f.cache, ACTIVE,
+                    pass -> { throw new AssertionError("Unexpected runtime actuation"); }, pass -> null,
+                    ignored -> {}, PipelineAlertFeed.none(), pending -> {
+                        throw new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", id, "field", "revision"), null);
+                    }, pipelineId -> intents.load(pipelineId)
+                            .filter(intent -> !intent.deleted() && PipelineRebuildCoordinator.clearsPrivateCapture(intent.desired()))
+                            .ifPresent(intent -> {
+                                try (var ignored = ownership.enterPass(intent.scope())) {
+                                    resumeResults.add(rebuilds.resume(intent.scope(), Optional.empty()).isPresent());
+                                }
+                            }));
+            try (var driver = ConvergenceDriver.scoped(null, mock(ObservationPublisher.class), null, null,
+                    () -> true, ownership, ports)) {
+                var entry = port.desired().startEntry(id).orElseThrow();
+                String hash = CanonicalHash.of(entry.pipeline());
+                var captured = new DesiredStore.StartPreparation(f.scope,
+                        new PipelinePreparationInputs(hash, Map.of(), Map.of(), List.of()));
+                port.desired().saveStart(new DesiredState(id, PipelineState.RUNNING, hash), entry.intent(), Optional.of(captured));
+                driver.reconcile();
+                assertThat(port.observations().read(id).orElseThrow().failure().code())
+                        .isEqualTo(IoError.DOCUMENT_UNREADABLE.code());
+                assertThat(f.configuration.preparations().read(id).orElseThrow().phase())
+                        .isEqualTo(PipelinePreparation.Phase.UNASSIGNED);
+                assertThat(f.state()).isNull();
+
+                var prior = intents.load(id).orElseThrow();
+                assertThat(lifecycle.stop("operator", id, true).targetState()).isEqualTo(PipelineState.STOPPED);
+                var clearing = intents.load(id).orElseThrow();
+                assertCode(() -> f.configuration.preparations().issueFirstCreate(f.scope, f.node, captured.inputs(),
+                        prior.intentRevision()), IoError.PIPELINE_INTENT_FENCED);
+                assertCode(() -> f.configuration.preparations().issueFirstCreate(f.scope, f.node, captured.inputs(),
+                        clearing.intentRevision()), IoError.PIPELINE_INTENT_FENCED);
+                driver.reconcile();
+                driver.reconcile();
+
+                var detail = catalog.find(id).orElseThrow();
+                assertThat(catalog.list()).containsExactly(detail);
+                var intent = intents.load(id).orElseThrow();
+                var preparation = f.configuration.preparations().read(id).orElseThrow();
+                var mapping = f.configuration.pipelineStates().read(id).orElseThrow();
+                assertThat(detail.status())
+                        .as("Clearing Stop after two reconciliation passes: purgeState=%s, preparation=%s, mapping=%s, "
+                                        + "checkpointExists=%s, actuationAdmitted=%s, pendingStart=%s, resumedRebuilds=%s",
+                                intent.desired().purgeState(), preparation.phase(), mapping.phase(), f.state() != null,
+                                intents.loadForActuation(id).isPresent(), intents.pendingStart(id).isPresent(), resumeResults)
+                        .matches(status -> status.displayState() != PipelineCatalogItem.UiState.STOPPING
+                                        && status.stopState() != PipelineCatalogItem.StopState.CLEARING,
+                                "the clearing Stop has settled");
+                assertThat(detail.status().displayState()).isEqualTo(PipelineCatalogItem.UiState.STOPPED);
+                assertThat(detail.status().stopState()).isEqualTo(PipelineCatalogItem.StopState.CLEARED);
+                assertThat(detail.status().state()).isEqualTo(PipelineCatalogItem.DisplayState.NEW);
+                assertThat(detail.status().failure()).isNull();
+                assertThat(intent.intentRevision()).isEqualTo(clearing.intentRevision() + 1);
+                assertThat(intent.desired().purgeState()).isFalse();
+                assertThat(mapping.stateGeneration()).isEqualTo(clearing.scope().stateGeneration());
+                assertThat(preparation.phase()).isEqualTo(PipelinePreparation.Phase.UNASSIGNED);
+                assertThat(f.state()).isNull();
+                assertThat(f.claim()).isNull();
+                try (var reopened = MongoConfigurationDomain.open(f.settings, f.scope.clusterId())) {
+                    assertThat(reopened.intents().firstClearResult(clearing, Duration.ofSeconds(5)))
+                            .contains(io.tapstate.spi.store.PipelineIntentStore.FirstClearResult.CLEARED);
+                    assertThat(reopened.preparations().issueFirstCreate(f.scope, f.node, captured.inputs(), intent.intentRevision()))
+                            .isInstanceOf(FirstPipelineCreationResult.Issued.class);
+                }
+            }
+        });
+    }
+
+    @Test void anIssuedFirstStartCannotBeClearedAsNeverPrepared() {
+        withFixture(false, f -> {
+            var id = f.scope.pipelineId();
+            var intents = f.configuration.intents();
+            String hash = CanonicalHash.of(f.configuration.artifacts().get(id).orElseThrow());
+            var start = new DesiredState(id, PipelineState.RUNNING, hash);
+            var inputs = new PipelinePreparationInputs(hash, Map.of(), Map.of(), List.of());
+            assertThat(intents.compareAndSetStart(f.scope, 0, start, inputs)).isTrue();
+            var pending = intents.pendingStart(id).orElseThrow();
+            var preparation = f.configuration.preparations();
+            assertThat(preparation.issueDeferred(pending, f.node)).isInstanceOf(FirstPipelineCreationResult.Issued.class);
+            var retained = preparation.read(id).orElseThrow();
+            var stop = new DesiredState(id, PipelineState.STOPPED, hash, true);
+            assertCode(() -> intents.compareAndSet(f.scope, pending.intent().intentRevision(), stop),
+                    IoError.PIPELINE_CLEAR_UNPROVEN);
+            assertThat(preparation.read(id)).contains(retained);
+            assertThat(intents.load(id)).contains(pending.intent());
+            assertThat(f.state()).isNull();
+
+            // Model an accepted Stop left by a writer from before the feature was enabled.
+            var schemas = f.configDatabase.getCollection("schema_migrations");
+            var schema = schemas.find(new Document("_id", "config")).first();
+            schemas.updateOne(new Document("_id", "config"), new Document("$set", new Document("installedVersion", 2))
+                    .append("$unset", new Document("firstClearingStop", "").append("componentVersion", "")));
+            assertThat(intents.compareAndSet(f.scope, pending.intent().intentRevision(), stop)).isTrue();
+            var historical = intents.load(id).orElseThrow();
+            assertThat(intents.pendingFirstClear(id)).isEmpty();
+            schemas.replaceOne(new Document("_id", "config"), schema);
+            assertThat(intents.pendingFirstClear(id).orElseThrow().issued()).isTrue();
+            intents.completeFirstClear(historical, true);
+            assertThat(intents.firstClearResult(historical, Duration.ofSeconds(5)))
+                    .contains(io.tapstate.spi.store.PipelineIntentStore.FirstClearResult.UNPROVEN);
+            assertThat(preparation.read(id)).contains(retained);
+            assertThat(intents.load(id)).contains(historical);
+        });
+    }
+
+    @Test void contradictoryCacheStateLeavesTheFirstClearUnproven() {
+        withFixture(f -> {
+            var id = f.scope.pipelineId();
+            var intents = f.configuration.intents();
+            var initial = intents.load(id).orElseThrow();
+            var stop = new DesiredState(id, PipelineState.STOPPED, initial.desired().revision(), true);
+            assertThat(intents.compareAndSet(f.scope, initial.intentRevision(), stop)).isTrue();
+            var clearing = intents.load(id).orElseThrow();
+            var states = SystemCollections.CACHE_PIPELINE_STATE.on(f.cacheDatabase);
+            var contradictory = new Document("_id", id);
+            states.insertOne(contradictory);
+            var ports = new ConvergenceDriver.ScopedPorts(intents, f.cache, ACTIVE,
+                    pass -> { throw new AssertionError("Unexpected runtime actuation"); }, pass -> null, ignored -> {});
+            var membership = mock(ClusterMembershipGate.class);
+            when(membership.businessEligible()).thenReturn(true);
+            var ownership = PipelineActuationOwnership.nodeBacked(f.business(), f.node, membership,
+                    new ClusterWorkloadClaims(f.cache.workloadClaims(f.business()), membership),
+                    TTL, Duration.ofSeconds(10), System::nanoTime);
+            try (var driver = ConvergenceDriver.scoped(null, mock(ObservationPublisher.class), null, null,
+                    () -> true, ownership, ports)) {
+                driver.reconcile();
+                driver.reconcile();
+            }
+
+            assertThat(intents.firstClearResult(clearing, Duration.ofSeconds(5)))
+                    .contains(PipelineIntentStore.FirstClearResult.UNPROVEN);
+            assertThat(intents.load(id)).contains(clearing);
+            assertThat(states.find(contradictory).first()).isEqualTo(contradictory);
+            assertThat(f.configuration.preparations().read(id).orElseThrow().phase())
+                    .isEqualTo(PipelinePreparation.Phase.UNASSIGNED);
+            assertCode(() -> intents.compareAndSet(f.scope, clearing.intentRevision(), initial.desired()),
+                    IoError.PIPELINE_CLEAR_UNPROVEN);
+            var bound = mock(StorageRuntime.Bound.class);
+            when(bound.cache()).thenReturn(f.cache);
+            when(bound.preparation()).thenReturn(f.configuration.bindings().cachePreparation().orElseThrow());
+            var port = new ThreeLayerStorePort(f.configuration, bound, (scope, revision, inputs) -> {
+                throw new AssertionError("Unexpected synchronous preparation");
+            });
+            var artifacts = new ArtifactQueryService(port.artifacts());
+            var observations = new PipelineObservationQueryService(artifacts, port.observations());
+            var catalog = new PipelineCatalogService(artifacts, new PipelineDraftService(mock(PipelineDraftStore.class)),
+                    observations, port);
+            var status = catalog.find(id).orElseThrow().status();
+            assertThat(status.displayState()).isEqualTo(PipelineCatalogItem.UiState.FAILED);
+            assertThat(status.failure().code()).isEqualTo(IoError.PIPELINE_CLEAR_UNPROVEN.code());
+        });
+    }
+
+    @Test void aFirstClearReceiptOnlyAdmitsDeletionForItsOriginalStop() {
+        withFixture(f -> {
+            var id = f.scope.pipelineId();
+            var intents = f.configuration.intents();
+            var initial = intents.load(id).orElseThrow();
+            var stop = new DesiredState(id, PipelineState.STOPPED, initial.desired().revision(), true);
+            assertThat(intents.compareAndSet(f.scope, initial.intentRevision(), stop)).isTrue();
+            var clearing = intents.load(id).orElseThrow();
+            var request = new PipelineRetirementRequest("delete-after-clear", f.scope, stop.revision(), Optional.empty());
+            f.cache.requireUnpreparedPipelineAbsent(f.scope, ACTIVE);
+            intents.completeFirstClear(clearing, true);
+            var settled = intents.load(id).orElseThrow();
+            assertThat(intents.firstClearResult(clearing, Duration.ofSeconds(5)))
+                    .contains(PipelineIntentStore.FirstClearResult.CLEARED);
+
+            var anotherStop = new PipelineIntentSnapshot(f.scope, initial.intentRevision(), stop);
+            assertCode(() -> f.configuration.retirements().beginAfterFirstClear(request, settled, anotherStop),
+                    IoError.PIPELINE_INTENT_FENCED);
+            assertThat(f.configuration.pipelineStates().read(id).orElseThrow().phase())
+                    .isEqualTo(PipelineStateMapping.Phase.ACTIVE);
+            assertThat(f.configuration.retirements().beginAfterFirstClear(request, settled, clearing).request())
+                    .isEqualTo(request);
+            assertThat(f.configuration.pipelineStates().read(id).orElseThrow().phase())
+                    .isEqualTo(PipelineStateMapping.Phase.RETIRING);
         });
     }
 
