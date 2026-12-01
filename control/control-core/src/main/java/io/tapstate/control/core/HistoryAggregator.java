@@ -164,7 +164,10 @@ public final class HistoryAggregator {
         StartReason boundary = counterBoundary.advance(a, b);
         Instant startup = startupBaseline(a, b, from, boundary);
         if (boundary != null) {
-            startSegment(left.key(), a.observedAt(), b.observedAt(), boundary);
+            // A cursor past the verified interval start has already emitted the reset on an earlier slice.
+            StartReason reason = boundary == StartReason.COUNTER_RESET && startup != null && resumeFrom.isAfter(startup)
+                    ? StartReason.CONTINUATION : boundary;
+            startSegment(left.key(), a.observedAt(), b.observedAt(), reason);
         }
         if (boundary == null || startup != null) {
             if (startup == null && (a.countingSince() == null) != (b.countingSince() == null)) {

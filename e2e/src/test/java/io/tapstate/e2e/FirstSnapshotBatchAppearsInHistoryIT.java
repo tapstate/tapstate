@@ -138,7 +138,9 @@ class FirstSnapshotBatchAppearsInHistoryIT {
             }
 
             // Replay retained samples in the same pipeline scope, before the live startup observations.
-            Instant replay = Instant.ofEpochSecond(Math.floorDiv(from.getEpochSecond(), 300) * 300 - 600);
+            Instant replayBucket = Instant.ofEpochSecond(Math.floorDiv(from.getEpochSecond(), 300) * 300 - 600);
+            // The verified reset interval straddles the next five-minute bucket boundary.
+            Instant replay = replayBucket.plusSeconds(195);
             Instant resumed = replay.plusSeconds(120);
             var scope = stopped.get("scope", Document.class);
             history.insertMany(List.of(
@@ -177,6 +179,24 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                 assertThat(Instant.parse(segments.getLast().get("intervalStart").toString())).isEqualTo(restartOrigin);
             }
 
+            String aggregatePath = historyPath(replay, resumed.plusSeconds(61), "PT5M");
+            var expectedPoints = points(get(client, server.baseUrl(), control.credential(), aggregatePath));
+            assertThat(expectedPoints).hasSize(4);
+            var pagedPoints = new ArrayList<Map<?, ?>>();
+            var pageReasons = new ArrayList<Object>();
+            String aggregateCursor = null;
+            for (int page = 0; page < expectedPoints.size(); page++) {
+                var response = get(client, server.baseUrl(), control.credential(), aggregatePath + "&limit=1"
+                        + (aggregateCursor == null ? "" : "&cursor=" + aggregateCursor));
+                pagedPoints.addAll(points(response));
+                ((List<?>) response.get("segments")).forEach(segment ->
+                        pageReasons.add(((Map<?, ?>) segment).get("startReason")));
+                aggregateCursor = (String) response.get("nextCursor");
+            }
+            assertThat(aggregateCursor).isNull();
+            assertThat(pagedPoints).containsExactlyElementsOf(expectedPoints);
+            assertThat(pageReasons).containsExactly("WINDOW_START", "CONTINUATION", "COUNTER_RESET", "CONTINUATION");
+
             String rawPath = historyPath(replay, resumed.plusSeconds(61), "raw") + "&limit=2";
             var firstPage = get(client, server.baseUrl(), control.credential(), rawPath);
             String cursor = (String) firstPage.get("nextCursor");
@@ -189,7 +209,7 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                     .map(segment -> segment.get("startReason")))
                     .containsExactly("COUNTER_RESET");
 
-            Instant unmeasuredAt = replay.minusSeconds(600);
+            Instant unmeasuredAt = replayBucket.minusSeconds(600);
             Instant origin = unmeasuredAt.plusSeconds(60);
             Instant confirmedAt = origin.plusSeconds(60);
             var pendingEvidence = new Document(stopped.get("startupEvidence", Document.class));
