@@ -70,9 +70,10 @@ has "Cloud dev reuses its existing workflow" cloud-dev 'uses: [.]\/[.]github/wor
 has "Cloud dev consumes the selected release version" cloud-dev 'version:.*needs[.]version[.]outputs[.]version'
 has "Cloud dev consumes the frozen Tapstate commit" cloud-dev 'source-sha:.*needs[.]version[.]outputs[.]sha'
 has "Cloud dev consumes the frozen Web commit" cloud-dev 'web-sha:.*needs[.]version[.]outputs[.]web_sha'
-has "Cloud dev only runs when requested" cloud-dev '^    if: inputs[.]build-cloud-dev$'
+has "Cloud dev only runs when requested" cloud-dev '^      && inputs[.]build-cloud-dev$'
 has "approval only treats Cloud dev as optional when disabled" approve "!inputs[.]build-cloud-dev.*needs[.]cloud-dev[.]result == 'skipped'"
-hasnt "publish cannot bypass a failed approval" publish '^    (if:|continue-on-error:)'
+has "publish requires successful approval" publish "needs[.]approve[.]result == 'success'"
+hasnt "publish cannot tolerate a failure" publish '^    continue-on-error:'
 has "cleanup waits until Cloud dev has stopped" cleanup 'needs:.*cloud-dev'
 has "cleanup waits until approval has concluded" cleanup 'needs:.*approve'
 
@@ -389,7 +390,7 @@ has "and it writes the board only once the release is out" roadmap 'needs: \[ver
 # look twice. Whether a release is the newest line is decided elsewhere and has its own cases; what is
 # unheld without this one is that the job asks. Deleting the `if` leaves the workflow valid, every
 # other case here passing, and the failure arriving as a version number nobody can explain.
-has "the write-back only opens for the newest line" write-back "if: needs.version.outputs.is_latest == 'true'"
+has "the write-back only opens for the newest line" write-back "needs[.]version[.]outputs[.]is_latest == 'true'"
 
 has "the image build receives the exact release commit" release-images 'source-sha:.*needs[.]version[.]outputs[.]sha'
 has "release calls the shared image workflow" release-images 'uses: .*release-images[.]yml'
