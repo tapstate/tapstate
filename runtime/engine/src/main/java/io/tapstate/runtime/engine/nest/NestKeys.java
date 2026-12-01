@@ -32,7 +32,15 @@ final class NestKeys {
 
     /** Only request-private preview maps may equate integral decimals with INT64 keys. */
     static List<Object> valuesOf(Map<String, Object> row, List<String> fields, String namespace) {
+        return valuesOf(row, fields, namespace, namespace == null ? "NEST" : namespace, "match");
+    }
+
+    static List<Object> valuesOf(Map<String, Object> row, List<String> fields, String namespace,
+            String source, String purpose) {
         boolean preview = namespace != null && namespace.startsWith(NestMaps.NAMESPACE_PREFIX + ".preview_");
+        // Live state keys must have a durable name. Pure comparisons and request-private preview
+        // maps continue to use the normalized tuple without requiring a cold-store encoding.
+        boolean durable = namespace != null && !preview;
         List<Object> values = new ArrayList<>(fields.size());
         for (String field : fields) {
             // Unwrapped: a value a connector converted travels in a carrier, and the other side of the
@@ -40,7 +48,15 @@ final class NestKeys {
             // it, so a key built from one matches nothing and nothing reports it: the join runs, the rows
             // arrive, and the document simply never fills in. Two carriers do compare by their parts, so
             // it is the mixed pairing this is here for, not the matched one.
-            values.add(normalized(ConvertedValue.unwrap(row.get(field)), preview));
+            Object value = normalized(ConvertedValue.unwrap(row.get(field)), preview);
+            if (durable && !NestStateKeys.supportsValue(value)) {
+                throw new TapstateException(NestError.UNSUPPORTED_KEY_TYPE,
+                        Map.of("source", source, "field", field, "purpose", purpose,
+                                "actual", value.getClass().getName(),
+                                "supported", "string, boolean, byte, short, int, long, float, double, BigInteger, BigDecimal, "
+                                        + "LocalDate, LocalTime, LocalDateTime, Instant, null"), null);
+            }
+            values.add(value);
         }
         return Collections.unmodifiableList(values);
     }

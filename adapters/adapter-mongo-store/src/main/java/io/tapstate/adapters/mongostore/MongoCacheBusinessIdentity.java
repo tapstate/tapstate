@@ -191,6 +191,8 @@ final class MongoCacheBusinessIdentity {
         }
         new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)).inStrictSession(session)
                 .revokeCacheLeases(scope.clusterId());
+        MongoSrsAppendFences.revokeScope(session, database, scope.clusterId());
+        MongoLocalNestWrites.revoke(session, database, scope);
     }
 
     private Document identityFilter() {

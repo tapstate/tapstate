@@ -15,6 +15,7 @@ import io.tapstate.runtime.engine.ChainAxes;
 import io.tapstate.runtime.engine.LevelBounds;
 import io.tapstate.runtime.engine.ReplayFloor;
 import io.tapstate.runtime.engine.SettledPositions;
+import io.tapstate.spi.store.NestReleaseStore;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -77,6 +78,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
     private final Deque<Object> outgoing = new ArrayDeque<>();
     // Only visited keys are tracked; cold state is never enumerated at startup.
     private final Map<Object, Set<SourceOrder>> offeredReleases = new LinkedHashMap<>();
+    private final ReleaseSweep releaseSweep = new ReleaseSweep();
     private Long releasesWeighedAt;
     private final LevelBounds bounds;
     private final ReplayFloor floor;
@@ -87,6 +89,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
      * or a trip rather than a value. Emptied by that write, so it never holds more than one drain's keys.
      */
     private final Set<Object> heldNothing = new LinkedHashSet<>();
+    private boolean preparingBatch;
 
     /**
      * Keys whose mapping is a tombstone and whose record is still kept, against what that deletion
@@ -305,43 +308,56 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
         return Map.copyOf(barrier);
     }
 
-    private boolean covered(Map<String, SourceOrder> positions) {
+    private boolean covered(Map<String, SourceOrder> positions, ReplayFloor observed, ReleaseSweep.Check check) {
         if (positions.isEmpty()) return false;
         for (var entry : positions.entrySet()) {
-            var resumed = floor.of(entry.getKey());
-            if (entry.getValue() == null || resumed.isEmpty()
-                    || entry.getValue().compareTo(resumed.get()) >= 0) return false;
+            var boundary = entry.getValue();
+            var resumed = observed.of(entry.getKey());
+            if (boundary == null) return false;
+            if (resumed.isEmpty() || boundary.compareTo(resumed.get()) >= 0) {
+                if (check != null) check.block(entry.getKey(), boundary);
+                return false;
+            }
         }
         return true;
     }
 
-    private boolean restoreReleases(Object key, ResolverState state, boolean sweeping) {
+    private boolean restoreReleases(Object key, ResolverState state, ReplayFloor observed, ReleaseSweep.Check check) {
         boolean changed = false;
         for (var release : state.releases()) {
             var already = offeredReleases.get(key);
-            if (!sweeping && already != null && already.contains(release.order())) continue;
-            if (outgoing.isEmpty() && covered(release.covered())) {
+            if (check == null && already != null && already.contains(release.order())) continue;
+            boolean canClean = outgoing.isEmpty();
+            if (!canClean && check != null) check.defer();
+            if (canClean && covered(release.covered(), observed, check)) {
                 state.forgetRelease(release);
                 changed = true;
                 var offered = offeredReleases.get(key);
                 if (offered != null) offered.remove(release.order());
             } else if (offeredReleases.computeIfAbsent(key, ignored -> new LinkedHashSet<>()).add(release.order())) {
                 release.deliveries().forEach(this::emit);
+                if (check == null) releaseSweep.register(key);
             }
         }
-        if (state.releases().isEmpty()) offeredReleases.remove(key);
+        if (state.releases().isEmpty()) {
+            offeredReleases.remove(key);
+            releaseSweep.remove(key);
+        }
         return changed;
     }
 
     private void weighReleases() {
-        if (offeredReleases.isEmpty()) return;
+        if (!releaseSweep.pending() || !outgoing.isEmpty()) return;
         long now = clock.millis();
         if (releasesWeighedAt != null && now - releasesWeighedAt < SWEEP_INTERVAL_MILLIS) return;
         releasesWeighedAt = now;
-        for (Object key : List.copyOf(offeredReleases.keySet())) {
+        var observed = floor.forReleaseSweep();
+        for (Object key : releaseSweep.takeReady(observed)) {
             var state = store.load(key);
             if (state == null) { offeredReleases.remove(key); continue; }
-            if (restoreReleases(key, state, true)) store.save(key, state);
+            var check = new ReleaseSweep.Check();
+            if (restoreReleases(key, state, observed, check)) store.save(key, state);
+            if (!state.releases().isEmpty()) releaseSweep.await(key, check);
         }
     }
 
@@ -434,6 +450,10 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
             return;
         }
         NestInbound edge = ordinal == vertex.inbound().size() ? null : vertex.inbound().get(ordinal);
+        if (store.batchesResolverState()) {
+            processBatches(edge, inbox);
+            return;
+        }
         Map<Object, ResolverState> touched = new LinkedHashMap<>();
         try {
             for (Object item; (item = inbox.peek()) != null; ) {
@@ -451,6 +471,72 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
             settle(touched);
             collectWhatWasTakenOver();
         }
+    }
+
+    private void processBatches(NestInbound edge, Inbox inbox) {
+        Map<Object, ResolverState> touched = new LinkedHashMap<>();
+        int rows = 0;
+        for (Object item; (item = inbox.peek()) != null; ) {
+            if (!canBatch(edge, item)) {
+                if (!commitBatch(touched)) return;
+                try {
+                    handle(edge, item, touched);
+                    inbox.remove();
+                } finally {
+                    settle(touched);
+                    touched.clear();
+                }
+                if (!flush()) return;
+                rows = 0;
+                continue;
+            }
+
+            preparingBatch = true;
+            try {
+                handle(edge, item, touched);
+            } finally {
+                preparingBatch = false;
+            }
+            inbox.remove();
+            if (++rows == DrainFolding.MAX_KEYS_HELD || touched.size() == NestReleaseStore.MAX_WRITE_KEYS) {
+                if (!commitBatch(touched)) return;
+                rows = 0;
+            }
+        }
+        if (commitBatch(touched)) collectWhatWasTakenOver();
+    }
+
+    private boolean commitBatch(Map<Object, ResolverState> touched) {
+        if (!touched.isEmpty()) {
+            touched.forEach((key, state) -> refuseToLetOneKeyHoldMoreThanItMay(key, state.pending()));
+            // A failure leaves the outputs private and fails the processor. The outbox and bounds
+            // are only reached after both the durable write and publication to the hot map.
+            store.saveAll(touched, heldNothing);
+            touched.clear();
+            heldNothing.clear();
+        }
+        return flush();
+    }
+
+    private boolean canBatch(NestInbound edge, Object item) {
+        if (edge == null || edge.carriesDepartures()) return false;
+        if (edge.isCascade()) return item instanceof KeyedElement arrived && !arrived.element().departed();
+        if (!(item instanceof Envelope event)) return false;
+
+        var row = NestKeys.rowOf(event);
+        var before = NestKeys.replacedRow(edge, event);
+        if (!edge.pathId().equals(vertex.pathId())) {
+            return before == null || NestKeys.valuesOf(row, edge.keyFields(), vertex.mapName(), event.src(), "parent link")
+                    .equals(NestKeys.valuesOf(before, edge.keyFields(), vertex.mapName(), event.src(), "parent link"));
+        }
+        var key = NestKeys.valuesOf(row, vertex.partitionKey(), vertex.mapName(), event.src(), "resolver identity");
+        if (before != null && (!key.equals(NestKeys.valuesOf(before, vertex.partitionKey(), vertex.mapName(), event.src(), "resolver identity"))
+                || !NestKeys.valuesOf(row, vertex.parentKeyFields(), vertex.mapName(), event.src(), "parent link")
+                        .equals(NestKeys.valuesOf(before, vertex.parentKeyFields(), vertex.mapName(), event.src(), "parent link")))) return false;
+
+        // Taking in a parked subtree writes and deletes across two namespaces. It keeps its own
+        // synchronous handoff path, starting only after all preceding states have committed.
+        return parking == null || parking.load(new ParkedSubtree.At(vertex.pathId(), key)) == null;
     }
 
     /**
@@ -517,7 +603,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
                 Object loaded = store.load(wake.key());
                 if (!(loaded instanceof ResolverState kept)) throw new TapstateException(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE,
                         Map.of("id",vertex.mapName(),"field","operator-release-state"),null);
-                restoreReleases(wake.key(), kept, false);
+                restoreReleases(wake.key(), kept, floor, null);
                 touched.put(wake.key(), kept);
             }
             return;
@@ -553,9 +639,9 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
             }
             own(edge, event, row, touched);
         } else {
-            List<Object> parent = NestKeys.valuesOf(row, edge.keyFields(), vertex.mapName());
+            List<Object> parent = NestKeys.valuesOf(row, edge.keyFields(), vertex.mapName(), event.src(), "parent link");
             Map<String, Object> was = NestKeys.replacedRow(edge, event);
-            List<Object> parentBefore = was == null ? null : NestKeys.valuesOf(was, edge.keyFields(), vertex.mapName());
+            List<Object> parentBefore = was == null ? null : NestKeys.valuesOf(was, edge.keyFields(), vertex.mapName(), event.src(), "parent link");
             Object parentWas = was == null ? null : parentIdentity(edge, parentBefore);
             NestElement arriving = departing(
                     element(edge, event, row, parentIdentity(edge, parent), null, was, parentWas),
@@ -603,8 +689,8 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
     private void own(NestInbound edge, Envelope event, Map<String, Object> row,
             Map<Object, ResolverState> touched) {
         SourceOrder order = NestKeys.orderOf(event);
-        List<Object> key = NestKeys.valuesOf(row, vertex.partitionKey(), vertex.mapName());
-        List<Object> parent = NestKeys.valuesOf(row, vertex.parentKeyFields(), vertex.mapName());
+        List<Object> key = NestKeys.valuesOf(row, vertex.partitionKey(), vertex.mapName(), event.src(), "resolver identity");
+        List<Object> parent = NestKeys.valuesOf(row, vertex.parentKeyFields(), vertex.mapName(), event.src(), "parent link");
         ResolverState state = stateFor(key, touched);
         // Asked before anything goes out, because what this level sends on has to agree with what it kept.
         // The entry rejects a row it has already moved past - a replay resuming below a reparent is the
@@ -612,11 +698,11 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
         // that reparent took it out of, with the entry here still right and nothing counting the document.
         boolean accepted = state.accepts(order);
         if (!accepted && !state.repeats(parent, order, NestKeys.isDeletion(event))) {
-            collectVacated(key, state, event.ts());
+            if (!preparingBatch) collectVacated(key, state, event.ts());
             return;
         }
         Map<String, Object> was = NestKeys.replacedRow(edge, event);
-        List<Object> parentBefore = was == null ? null : NestKeys.valuesOf(was, vertex.parentKeyFields(), vertex.mapName());
+        List<Object> parentBefore = was == null ? null : NestKeys.valuesOf(was, vertex.parentKeyFields(), vertex.mapName(), event.src(), "parent link");
         Object parentWas = was == null ? null : parentIdentity(edge, parentBefore);
         NestElement arriving = departing(
                 element(edge, event, row, parentIdentity(edge, parent), key, was, parentWas),
@@ -634,7 +720,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
         // a declaration here and its output becoming durable at a later level.
         if (!accepted) {
             delivery.forEach(this::emit);
-            collectVacated(key, state, event.ts());
+            if (!preparingBatch) collectVacated(key, state, event.ts());
             return;
         }
         if (NestKeys.isDeletion(event)) {
@@ -651,9 +737,10 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
             if (!children.isEmpty()) {
                 state.retainRelease(order, barrier, delivery, children.size());
                 offeredReleases.computeIfAbsent(key, ignored -> new LinkedHashSet<>()).add(order);
+                releaseSweep.register(key);
             }
             delivery.forEach(this::emit);
-            if (!collectVacated(key, state, event.ts()) && tookOverFrom(edge, event, row)) {
+            if (!preparingBatch && !collectVacated(key, state, event.ts()) && tookOverFrom(edge, event, row)) {
                 tookOver.put(key, new Awaited(event.ts(), clock.millis()));
             }
         }
@@ -831,6 +918,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
         if (!deliveries.isEmpty()) {
             state.retainRelease(state.mappingOrder(), releaseBarrier(state.declaredAt()), deliveries, deliveries.size());
             offeredReleases.computeIfAbsent(key, ignored -> new LinkedHashSet<>()).add(state.mappingOrder());
+            releaseSweep.register(key);
             deliveries.forEach(this::emit);
         }
         // Transfer responsibility durably before deleting the last parked copy. A retry may see both;
@@ -950,7 +1038,8 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
                 heldNothing.add(k);
                 return new ResolverState();
             }
-            restoreReleases(k, kept, false);
+            if (preparingBatch) kept = kept.copy();
+            restoreReleases(k, kept, floor, null);
             return kept;
         });
     }

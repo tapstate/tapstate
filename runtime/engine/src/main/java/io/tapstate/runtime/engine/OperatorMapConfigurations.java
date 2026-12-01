@@ -45,7 +45,7 @@ public final class OperatorMapConfigurations {
     private static List<MapConfig> verify(HazelcastInstance member,OperatorMapBindings registry,OperatorRunManifest original,
             List<OperatorMapCapacity> capacities,String protection,boolean requireInstalled) {
         // Regenerate rather than compare against objects handed to the mutable substrate configuration.
-        var configs = capacities.stream().map(capacity -> capacity.configuration(protection)).toList();
+        var configs = capacities.stream().map(capacity -> capacity.configuration(protection, registry.batchesRootState())).toList();
         var context = member.getUserContext(); var configuration = member.getConfig();
         Set<String> live = new HashSet<>();
         for (DistributedObject object : member.getDistributedObjects()) if (object instanceof IMap<?,?>) live.add(object.getName());

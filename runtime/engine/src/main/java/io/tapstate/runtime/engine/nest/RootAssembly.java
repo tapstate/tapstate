@@ -1243,15 +1243,23 @@ public final class RootAssembly implements Serializable {
             Map<String, Map<List<Object>, ElementNode>> held, List<EmbedSlot> slots,
             Map<String, Map<Object, Map<String, Object>>> resolved, boolean rememberTopLevelFlatFields,
             String root, RollupLevel level) {
-        Map<String, String> occupied = new LinkedHashMap<>();
-        for (String field : document.keySet()) {
-            occupied.put(field, "the parent row");
+        if (slots.isEmpty()) return;
+        boolean needsCollisionTracking = false;
+        for (EmbedSlot slot : slots) {
+            if (slot.as() == EmbedAs.FLAT || slot.as() == EmbedAs.ROLLUP || !slot.rollups().isEmpty()) {
+                needsCollisionTracking = true;
+                break;
+            }
+        }
+        Map<String, String> occupied = needsCollisionTracking ? new LinkedHashMap<>() : null;
+        if (occupied != null) {
+            for (String field : document.keySet()) occupied.put(field, "the parent row");
         }
         for (EmbedSlot slot : slots) {
             if (slot.as() == EmbedAs.FLAT) {
                 continue;
             }
-            if (slot.path() != null) {
+            if (occupied != null && slot.path() != null) {
                 occupied.putIfAbsent(slot.path(), slot.diagnosticPath());
             }
             if (slot.isReference()) {
@@ -1349,15 +1357,20 @@ public final class RootAssembly implements Serializable {
 
     private Map<String, Object> renderOne(ElementNode element, EmbedSlot slot,
             Map<String, Map<Object, Map<String, Object>>> resolved, String root) {
-        Map<String, Object> rendered = new LinkedHashMap<>(element.fields());
-        renderInto(rendered, element.children(), slot.children(), resolved, false, root,
+        var childSlots = slot.children();
+        if (childSlots.isEmpty()) return new LinkedHashMap<>(element.fields());
+        var rendered = LinkedHashMap.<String, Object>newLinkedHashMap(element.fields().size() + childSlots.size());
+        rendered.putAll(element.fields());
+        renderInto(rendered, element.children(), childSlots, resolved, false, root,
                 new RollupLevel(slot.diagnosticPath()));
         return rendered;
     }
 
     private List<Map<String, Object>> liveOf(Map<List<Object>, ElementNode> elements, EmbedSlot slot,
             Map<String, Map<Object, Map<String, Object>>> resolved, String root) {
-        List<Map<String, Object>> live = new ArrayList<>();
+        // The state may include tombstones, so limit how much space we reserve speculatively.
+        List<Map<String, Object>> live = elements == null ? new ArrayList<>()
+                : new ArrayList<>(Math.min(elements.size(), 64));
         if (elements != null) {
             for (ElementNode element : elements.values()) {
                 if (!element.deleted()) {

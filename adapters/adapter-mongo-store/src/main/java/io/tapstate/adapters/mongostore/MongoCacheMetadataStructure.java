@@ -32,7 +32,10 @@ final class MongoCacheMetadataStructure {
             SystemCollections.CACHE_CLUSTER_MEMBERSHIP, SystemCollections.CACHE_NEST_STATE, SystemCollections.CACHE_JOIN_FACTS,
             SystemCollections.CACHE_JOIN_DIMENSIONS, SystemCollections.CACHE_JOIN_INDEXES, SystemCollections.CACHE_JOIN_WRITERS,
             SystemCollections.CACHE_AGGREGATE_STATE, SystemCollections.CACHE_NEST_SHAPES, SystemCollections.CACHE_OPERATOR_CLEANUP,SystemCollections.CACHE_SINK_PREPARATIONS,
-            SystemCollections.CACHE_SNAPSHOT_ORDERS,SystemCollections.CACHE_SNAPSHOT_COUNTS)).toList();
+            SystemCollections.CACHE_SNAPSHOT_ORDERS,SystemCollections.CACHE_SNAPSHOT_COUNTS,
+            SystemCollections.CACHE_NEST_WRITE_FENCES)).toList();
+    private static final List<SystemCollections> RETAINED_OPERATOR_TABLES = List.of(
+            SystemCollections.CACHE_AGGREGATE_STATE, SystemCollections.CACHE_NEST_WRITE_FENCES);
     private static final SystemCollections.IndexSpec FILE_NAMES = new SystemCollections.IndexSpec(
             List.of("filename", "uploadDate"), false, "filename_1_uploadDate_1");
     private static final SystemCollections.IndexSpec CHUNK_ORDER = new SystemCollections.IndexSpec(
@@ -92,20 +95,26 @@ final class MongoCacheMetadataStructure {
         requireActive.run();
     }
 
-    boolean hasAggregateState() {
-        return !collections(Set.of(SystemCollections.CACHE_AGGREGATE_STATE.collectionName())).isEmpty();
+    boolean hasRetainedOperatorStructures() {
+        var names = names(RETAINED_OPERATOR_TABLES);
+        return collections(names).keySet().equals(names);
     }
 
-    void prepareRetainedAggregateStateInTransaction(ClientSession session,
+    void prepareRetainedOperatorStructuresInTransaction(ClientSession session,
             io.tapstate.spi.store.CacheBusinessScope scope, Runnable requireActive) {
-        if (hasAggregateState()) return;
-        verify(BUSINESS_TABLES.stream().filter(table -> table != SystemCollections.CACHE_AGGREGATE_STATE).toList());
-        var referenced = new Document("_id.clusterId", scope.clusterId()).append("_id.bindingVersion", scope.bindingVersion())
-                .append("_id.cacheIncarnation", scope.cacheIncarnation())
-                .append("placements.resource", io.tapstate.spi.store.OperatorPlacement.Resource.AGGREGATE_STATE.name());
-        if (SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).find(session, referenced)
-                .projection(new Document("_id", 1)).first() != null) throw unreadable("collections");
-        prepareInTransaction(session, requireActive, List.of(SystemCollections.CACHE_AGGREGATE_STATE));
+        var existing = collections(names(RETAINED_OPERATOR_TABLES));
+        var missing = RETAINED_OPERATOR_TABLES.stream()
+                .filter(table -> !existing.containsKey(table.collectionName())).toList();
+        if (missing.isEmpty()) return;
+        verify(BUSINESS_TABLES.stream().filter(table -> !missing.contains(table)).toList());
+        if (missing.contains(SystemCollections.CACHE_AGGREGATE_STATE)) {
+            var referenced = new Document("_id.clusterId", scope.clusterId()).append("_id.bindingVersion", scope.bindingVersion())
+                    .append("_id.cacheIncarnation", scope.cacheIncarnation())
+                    .append("placements.resource", io.tapstate.spi.store.OperatorPlacement.Resource.AGGREGATE_STATE.name());
+            if (SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).find(session, referenced)
+                    .projection(new Document("_id", 1)).first() != null) throw unreadable("collections");
+        }
+        prepareInTransaction(session, requireActive, missing);
     }
 
     void prepareLegacyConnectorArtifactsInTransaction(ClientSession session, Runnable requireActive) {

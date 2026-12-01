@@ -277,7 +277,8 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         long bytes = 0;
         for (Object item : inbox) {
             if (!(item instanceof Envelope event) || rows.size() >= ROW_BATCH_LIMIT) return rows;
-            List<Object> key = NestKeys.valuesOf(NestKeys.rowOf(event), lookup.partitionKey(), lookup.mapName());
+            List<Object> key = NestKeys.valuesOf(NestKeys.rowOf(event), lookup.partitionKey(), lookup.mapName(),
+                    event.src(), "lookup identity");
             if (keys.contains(key)) return rows;
             // This bounds logical row payload as well as count; it is not a measurement of heap use.
             long eventBytes = PayloadBytes.of(event);
@@ -355,7 +356,9 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
         Collection<Object> named = new LinkedHashSet<>();
         for (Object item : inbox) {
             if (!(item instanceof SettledPositions)) {
-                named.add(NestKeys.valuesOf(NestKeys.rowOf((Envelope) item), fields, lookup.mapName()));
+                Envelope event = (Envelope) item;
+                named.add(NestKeys.valuesOf(NestKeys.rowOf(event), fields, lookup.mapName(),
+                        event.src(), fields.equals(lookup.referenceFields()) ? "reference link" : "lookup identity"));
             }
         }
         return named.isEmpty() ? new LinkedHashSet<>() : new LinkedHashSet<>(store.loadAll(named).keySet());
@@ -371,7 +374,7 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
             unregister(event, row);
             return;
         }
-        List<Object> key = NestKeys.valuesOf(row, lookup.partitionKey(), lookup.mapName());
+        List<Object> key = NestKeys.valuesOf(row, lookup.partitionKey(), lookup.mapName(), event.src(), "lookup identity");
         if (matchesNothing(key)) {
             SettledPositions.fold(owingNothing, event.positions());
             return;
@@ -477,13 +480,13 @@ final class LookupProcessor extends AbstractProcessor implements Staged {
      * hand over in either order, so which one won would be a coin toss nothing reports.
      */
     private void register(Envelope event, Map<String, Object> row, Set<Object> filed) {
-        List<Object> referenced = NestKeys.valuesOf(row, lookup.referenceFields(), lookup.mapName());
+        List<Object> referenced = NestKeys.valuesOf(row, lookup.referenceFields(), lookup.mapName(), event.src(), "reference link");
         if (matchesNothing(referenced)) {
             // Points at nothing under this alternative, so nothing is recorded: a record under a key of nulls
             // would be woken by every row lacking that column, and could only fail the job on its fanout.
             return;
         }
-        List<Object> referrer = NestKeys.valuesOf(row, lookup.referrerIdentity(), lookup.mapName());
+        List<Object> referrer = NestKeys.valuesOf(row, lookup.referrerIdentity(), lookup.mapName(), event.src(), "referrer identity");
         Object bucket = NestLookup.bucketKey(referenced, NestLookup.bucketOf(referrer));
         if (NestKeys.isDeletion(event)) {
             references.remove(bucket, referrer);

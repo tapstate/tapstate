@@ -511,8 +511,11 @@ public final class NestDag {
 
     /** Reads a row's key, or routes a settlement with no row to the shared settlement lane. */
     private static FunctionEx<Object, Object> fieldKey(List<String> fields, String namespace) {
-        return item -> item instanceof SettledPositions ? SETTLED_POSITIONS_LANE
-                : NestKeys.valuesOf(NestKeys.rowOf((Envelope) item), fields, namespace);
+        return item -> {
+            if (item instanceof SettledPositions) return SETTLED_POSITIONS_LANE;
+            Envelope event = (Envelope) item;
+            return NestKeys.valuesOf(NestKeys.rowOf(event), fields, namespace, event.src(), "partition routing");
+        };
     }
 
     /**
@@ -528,7 +531,8 @@ public final class NestDag {
             }
             Envelope event = (Envelope) item;
             Map<String, Object> was = event.before();
-            return NestKeys.valuesOf(was == null ? NestKeys.rowOf(event) : was, fields, namespace);
+            return NestKeys.valuesOf(was == null ? NestKeys.rowOf(event) : was, fields, namespace,
+                    event.src(), "departure routing");
         };
     }
 

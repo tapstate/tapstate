@@ -3,12 +3,17 @@ package io.tapstate.runtime.engine.nest;
 import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.spi.store.NestReleaseStore;
 import java.lang.reflect.Proxy;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -20,15 +25,7 @@ class NestStateMapStoreReleaseTest {
     @ValueSource(booleans = {false, true})
     void resolverReplacementKeepsItsRecoveryMarkerUntilTheHandoffIsEmpty(boolean batch) {
         var cold = new ReleaseStore();
-        var context = new ConcurrentHashMap<String, Object>();
-        var member = (HazelcastInstance) Proxy.newProxyInstance(HazelcastInstance.class.getClassLoader(),
-                new Class<?>[]{HazelcastInstance.class}, (proxy, method, args) -> {
-                    if (method.getName().equals("getUserContext")) return context;
-                    throw new AssertionError("unexpected operation: " + method.getName());
-                });
-        NestStateMapStoreFactory.bindTo(member, cold);
-        var map = new NestStateMapStore("nest.release");
-        map.init(member, new Properties(), "nest.release");
+        var map = open(cold);
         var key = List.of("pending");
         var state = new ResolverState();
         state.retainRelease(at(1), Map.of(), List.of(), 1);
@@ -41,6 +38,42 @@ class NestStateMapStoreReleaseTest {
         assertThat(((ResolverState) map.load(key)).releases()).isEmpty();
         assertThat(cold.pendingReleases("nest.release", null)).isEmpty();
         assertThat(cold.releaseWrites).isEqualTo(2);
+    }
+
+    @Test
+    void temporalKeysFindTheirStateAndPendingHandoffAfterReopeningTheColdMap() {
+        var cold = new ReleaseStore();
+        var first = open(cold);
+        var date = LocalDate.parse("2026-11-30");
+        var time = LocalTime.parse("12:34:56.123456789");
+        var local = LocalDateTime.of(date, time);
+        var instant = Instant.parse("2026-11-30T12:34:56.123456789Z");
+        var key = List.of(7L, date, time, local, instant);
+        var anotherKey = List.of(7L, date, time, local, instant.plusNanos(1));
+        var state = new ResolverState();
+        state.retainRelease(at(1), Map.of(), List.of(), 1);
+        first.store(key, state);
+        first.store(anotherKey, "other state");
+
+        var reopened = open(cold);
+        assertThat(((ResolverState) reopened.load(key)).releases()).hasSize(1);
+        assertThat(reopened.loadAll(List.of(key, anotherKey))).containsOnlyKeys(key, anotherKey)
+                .containsEntry(anotherKey, "other state");
+        assertThat(cold.pendingReleases("nest.release", null)).singleElement().satisfies(
+                pending -> assertThat(NestStateMapStore.releaseKey(pending)).isEqualTo(key));
+    }
+
+    private static NestStateMapStore open(ReleaseStore cold) {
+        var context = new ConcurrentHashMap<String, Object>();
+        var member = (HazelcastInstance) Proxy.newProxyInstance(HazelcastInstance.class.getClassLoader(),
+                new Class<?>[]{HazelcastInstance.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("getUserContext")) return context;
+                    throw new AssertionError("unexpected operation: " + method.getName());
+                });
+        NestStateMapStoreFactory.bindTo(member, cold);
+        var map = new NestStateMapStore("nest.release");
+        map.init(member, new Properties(), "nest.release");
+        return map;
     }
 
     private static void replace(NestStateMapStore map, Object key, ResolverState state, boolean batch) {

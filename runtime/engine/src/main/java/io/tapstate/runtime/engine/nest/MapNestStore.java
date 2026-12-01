@@ -51,6 +51,8 @@ final class MapNestStore<S> implements NestStore<S> {
     private final ProtectedMap<Object, S> map;
     private final NestStateStats stats;
     private final NestStateGauge gauge;
+    private final NestStateMapStore rootWriter;
+    private final NestStateMapStore resolverWriter;
     private boolean keyPublisherBound;
     private long publishedGroups;
     private long publishedWeight;
@@ -61,10 +63,25 @@ final class MapNestStore<S> implements NestStore<S> {
     }
 
     MapNestStore(IMap<Object, S> map, NestStateStats stats, NestStateGauge gauge) {
+        this(map, stats, gauge, null);
+    }
+
+    MapNestStore(IMap<Object, S> map, NestStateStats stats, NestStateGauge gauge, NestStateMapStore rootWriter) {
+        this(map, stats, gauge, rootWriter, null);
+    }
+
+    MapNestStore(IMap<Object, S> map, NestStateStats stats, NestStateGauge gauge, NestStateMapStore rootWriter,
+            NestStateMapStore resolverWriter) {
+        this.rootWriter = rootWriter;
+        this.resolverWriter = resolverWriter;
         this.map = ProtectedMap.of(Objects.requireNonNull(map, "map"));
         this.stats = stats;
         this.gauge = Objects.requireNonNull(gauge, "gauge");
     }
+
+    boolean batchesRoots() { return rootWriter != null; }
+
+    @Override public boolean batchesResolverState() { return resolverWriter != null; }
 
     @Override
     public S load(Object key) {
@@ -178,7 +195,12 @@ final class MapNestStore<S> implements NestStore<S> {
     @Override
     public void save(Object key, S state) {
         countWrite();
-        map.executeOnKey(key, new Carried<>(state));
+        if (rootWriter == null) {
+            map.executeOnKey(key, new Carried<>(state));
+        } else {
+            rootWriter.store(key, state);
+            map.set(key, state);
+        }
         publishReading();
     }
 
@@ -203,7 +225,7 @@ final class MapNestStore<S> implements NestStore<S> {
      */
     @Override
     public void save(Object key, S state, boolean nothingHeldThere) {
-        if (!nothingHeldThere) {
+        if (!nothingHeldThere || rootWriter != null) {
             save(key, state);
             return;
         }
@@ -215,13 +237,32 @@ final class MapNestStore<S> implements NestStore<S> {
     /** Callers bound independent replacement waves; owned subtree handovers keep their carried writes. */
     @Override
     public void saveAll(Map<Object, S> states, Set<Object> firstFilings) {
+        saveAllEncoded(states, firstFilings, Map.of());
+    }
+
+    @Override
+    public void saveAllEncoded(Map<Object, S> states, Set<Object> firstFilings, Map<Object, byte[]> encoded) {
         if (states.isEmpty()) return;
         if (states.size() == 1) {
             Map.Entry<Object, S> only = states.entrySet().iterator().next();
-            save(only.getKey(), only.getValue(), firstFilings.contains(only.getKey()));
+            if (rootWriter != null && encoded.containsKey(only.getKey())) {
+                countWrite();
+                rootWriter.storeStates(states, encoded);
+                map.set(only.getKey(), only.getValue());
+                publishReading();
+            } else {
+                save(only.getKey(), only.getValue(), firstFilings.contains(only.getKey()));
+            }
             return;
         }
         states.keySet().forEach(ignored -> countWrite());
+        if (resolverWriter != null) {
+            resolverWriter.storeResolverStates(states);
+            states.forEach(map::putTransient);
+            publishReading();
+            return;
+        }
+        if (rootWriter != null) rootWriter.storeStates(states, encoded);
         map.setAll(states);
         publishReading();
     }
@@ -268,6 +309,7 @@ final class MapNestStore<S> implements NestStore<S> {
     @Override
     public void remove(Object key) {
         countWrite();
+        if (rootWriter != null) rootWriter.delete(key);
         map.delete(key);
         publishReading();
     }
