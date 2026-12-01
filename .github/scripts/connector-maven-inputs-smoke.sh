@@ -164,9 +164,15 @@ path="$repo/org/example/example/1"
 mkdir -p "$path"
 echo artifact > "$path/example-1.pom"
 echo 'example-1.pom>central=' > "$path/_remote.repositories"
-if [ "$MODE" = slow ] && [ "$(wc -l < "$TEST_LOG" | tr -d ' ')" = 1 ]; then
-  echo '[INFO] Downloaded from central: example-1.pom'
-  exit 124
+if [ "$MODE" = slow ]; then
+  case "$(wc -l < "$TEST_LOG" | tr -d ' ')" in
+    1)
+      touch "$path/example-1.jar"
+      echo '[INFO] Downloaded from central: example-1.jar'
+      exit 124 ;;
+    2)
+      test -f "$path/example-1.pom" && test ! -e "$path/example-1.jar" || exit 1 ;;
+  esac
 fi
 ''',
     }.items():
