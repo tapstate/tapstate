@@ -482,7 +482,11 @@ has "the candidate Web commit must be a full SHA" prepare 'web_sha.*\[0-9a-f\].*
 for job_id in reactor-regression real-connectors cli-native gate-selftests distribution; do
   has "$job_id is omitted from the OP candidate run" "$job_id" '^    if:.*!inputs[.]candidate-op-web-sha'
 done
-has "Nightly reactor depends only on the resolved source" reactor-regression '^    needs: source$'
+has "Nightly Maven resolves against the pinned source" maven-inputs 'source-sha:.*needs[.]source[.]outputs[.]sha'
+has "Nightly reactor waits for the shared Maven inputs" reactor-regression '^    needs:.*maven-inputs'
+has "Nightly connectors wait for the shared Maven inputs" real-connectors '^    needs:.*maven-inputs'
+has "Nightly requires Maven input preparation" verify-full-nightly 'needs:.*maven-inputs'
+has "the failure alert names Maven input preparation" notify-feishu 'failed[+]=[(]maven-inputs[)]'
 has "the failure alert observes reactor regression" notify-feishu 'needs:.*reactor-regression'
 has "the failure alert names reactor regression" notify-feishu 'failed[+]=[(]reactor-regression[)]'
 for j in real-connectors cli-native release-images; do
