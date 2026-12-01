@@ -122,7 +122,7 @@ gh workflow run nightly-maven-prewarm.yml --ref main -f mode=clean
 - `clean` starts with an empty local repository. The previous verified cache
   remains usable until the replacement passes offline verification.
 - Maven commands that encounter a Central HTTP 429 get up to three attempts in the same
-  job. If they run out, the run remains failed and saves the stable downloads
+  job. If they run out or preparation fails, the run stays failed and saves stable downloads
   for a new `resume` dispatch. Only a verified cache is available to Nightly.
 
 ## Real connector fixture inputs
