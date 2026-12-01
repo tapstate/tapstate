@@ -95,6 +95,14 @@ class MongoStorageBindingStoreIT {
                 assertThat(((Number)((Map<?,?>)diagnostics.snapshot().get("mongo")).get("started")).intValue()).isEqualTo(1);
                 assertThat(diagnostics.snapshot().get("complete")).isEqualTo(true);
             }
+            SystemCollections.STORAGE_SETUP.on(f.database).updateOne(new Document("_id", "cluster"),
+                    new Document("$inc", new Document("generation", 1L)));
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(f.domain.requestAuthenticationSetup(initial.preparation(), new MongoReadBudget(Duration.ofSeconds(5))))
+                        .contains(new StorageSetupScope(SCOPE.clusterId(), SCOPE.installationId(), SCOPE.operationId(), 2));
+                assertThat(((Number)((Map<?,?>)diagnostics.snapshot().get("mongo")).get("started")).intValue()).isEqualTo(1);
+                assertThat(diagnostics.snapshot().get("complete")).isEqualTo(true);
+            }
             SystemCollections.SOURCES.on(f.database).updateOne(new Document("_id", "atlas-store"),
                     new Document("$set", new Document("body", "broken-business-definition")));
             f.domain.requireRequestAuthenticationPublished(initial.preparation(), new MongoReadBudget(Duration.ofSeconds(5)));

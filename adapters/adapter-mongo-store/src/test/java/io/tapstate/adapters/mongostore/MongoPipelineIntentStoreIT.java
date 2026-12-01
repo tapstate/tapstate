@@ -185,6 +185,72 @@ class MongoPipelineIntentStoreIT {
     }
 
     @Test
+    void displayIntentValidationRetainsGlobalOwnershipAndSourceIdentityRefusals() {
+        withConfiguration((domain, database, scope) -> {
+            var desired = intent(PipelineState.STOPPED, false, false, null);
+            assertThat(domain.intents().compareAndSet(scope, 0, desired)).isTrue();
+            var ids = List.of(scope.pipelineId());
+            var business = domain.bindings().cachePreparation().orElseThrow().businessScope();
+            var globalId = new Document("bindingVersion", scope.bindingVersion()).append("namespace", "pdk.global-state");
+            var globalFilter = new Document("_id", globalId);
+            var globals = SystemCollections.PDK_NOTE_SCOPES.on(database);
+            var original = globals.find(globalFilter).first();
+            assertThat(original).isNotNull();
+            globals.updateOne(globalFilter, new Document("$set", new Document("ownerKind", "PIPELINE")));
+            var badOwner = domain.pipelineDisplayHeadersBeforeCache(ids, business).get(scope.pipelineId());
+            assertThat(badOwner.desired()).isEmpty();
+            assertThat(badOwner.intentFailure()).hasValueSatisfying(failure ->
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            globals.replaceOne(globalFilter, original);
+            assertThat(domain.pipelineDisplayHeadersBeforeCache(ids, business).get(scope.pipelineId()).desired())
+                    .contains(desired);
+            SystemCollections.PIPELINES.on(database).insertOne(new Document("_id", StorageBinding.defaultSourceId(StorageBinding.Mode.OP))
+                    .append("kind", "pipeline").append("body", "unreadable"));
+            var conflictingSource = domain.pipelineDisplayHeadersBeforeCache(ids, business).get(scope.pipelineId());
+            assertThat(conflictingSource.desired()).isEmpty();
+            assertThat(conflictingSource.intentFailure()).hasValueSatisfying(failure ->
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        });
+    }
+
+    @Test
+    void displaySnapshotsBatchTheBindingAuditWithoutReadOnlyCommits() {
+        withConfiguration((domain, database, scope) -> {
+            var ids = List.of(scope.pipelineId());
+            var desired = intent(PipelineState.STOPPED, false, false, null);
+            assertThat(domain.intents().compareAndSet(scope, 0, desired)).isTrue();
+            var business = domain.bindings().cachePreparation().orElseThrow().businessScope();
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(domain.pipelineDisplayHeadersBeforeCache(ids, business).get(scope.pipelineId()).desired())
+                        .contains(desired);
+                var receipt = diagnostics.snapshot();
+                assertThat(receipt).containsEntry("complete", true);
+                assertThat(((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).intValue())
+                        .as("definitions, mappings, intents, full audit, and the populated Pipeline collision check")
+                        .isEqualTo(5);
+            }
+            var running = readyForActuation(domain, database, scope, 1);
+            Map<String, MongoConfigurationDomain.PipelineDisplayHeader> before;
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                before = domain.pipelineDisplayHeadersBeforeCache(ids, business);
+                assertThat(before.get(scope.pipelineId()).desired()).isEmpty();
+                assertThat(((Number) ((Map<?, ?>) diagnostics.snapshot().get("mongo")).get("started")).intValue())
+                        .as("prepared mappings defer intents and their full binding audit until after CACHE")
+                        .isEqualTo(2);
+            }
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(domain.pipelineDisplayHeadersAfterCache(ids, ids, before).get(scope.pipelineId()).desired())
+                        .contains(running);
+                var receipt = diagnostics.snapshot();
+                assertThat(receipt).containsEntry("complete", true);
+                assertThat(((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).intValue())
+                        .as("after CACHE, the current generation and full binding audit share one CONFIG snapshot")
+                        .isEqualTo(5);
+            }
+        });
+    }
+
+    @Test
     void displayReadsIntentsInOnlyOneConfigurationSnapshot() {
         withConfiguration((domain, database, scope) -> {
             var ids = List.of(scope.pipelineId());
@@ -972,6 +1038,10 @@ class MongoPipelineIntentStoreIT {
     }
     private static io.tapstate.core.model.Resource pipeline() { return new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: flow\nsource: []\n"); }
     private static DesiredState readyForActuation(MongoConfigurationDomain domain, MongoDatabase database, PipelineIntentScope scope) {
+        return readyForActuation(domain, database, scope, 0);
+    }
+    private static DesiredState readyForActuation(MongoConfigurationDomain domain, MongoDatabase database, PipelineIntentScope scope,
+            long expectedRevision) {
         var node = new io.tapstate.spi.store.WorkloadClaimFence(
                 new io.tapstate.spi.store.WorkloadClaimKey(scope.clusterId(), io.tapstate.spi.store.WorkloadClaimType.NODE_SESSION, "node-a"),
                 new io.tapstate.spi.store.WorkloadOwner("node-a", "boot-a"), 1, 0, 1);
@@ -980,7 +1050,7 @@ class MongoPipelineIntentStoreIT {
         SystemCollections.OPERATOR_GENERATIONS.on(database).updateOne(new Document("_id", scope.pipelineId()),
                 new Document("$set", new Document("cachePreparation", MongoPipelinePreparationFacts.encode(preparation))));
         var desired = intent(PipelineState.RUNNING, false, false, null);
-        assertThat(domain.intents().compareAndSet(scope, 0, desired)).isTrue();
+        assertThat(domain.intents().compareAndSet(scope, expectedRevision, desired)).isTrue();
         return desired;
     }
 

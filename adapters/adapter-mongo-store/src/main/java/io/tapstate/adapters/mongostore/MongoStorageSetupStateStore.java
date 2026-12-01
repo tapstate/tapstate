@@ -79,7 +79,7 @@ final class MongoStorageSetupStateStore implements StorageSetupStateStore {
     private View view(ClientSession session) {
         return view(bindings.readForStorageLifecycle(session));
     }
-    private View view(MongoStorageBindingStore.TransactionFacts facts) {
+    View view(MongoStorageBindingStore.TransactionFacts facts) {
         var binding = facts.loaded().map(MongoStorageBindingStore.Loaded::binding);
         Document row = facts.setup();
         try {

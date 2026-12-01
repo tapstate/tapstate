@@ -48,12 +48,16 @@ class StorageRootConfigurationTest {
         when(bindings.cachePreparation()).thenReturn(Optional.of(new io.tapstate.spi.store.CachePreparation("setup", scope)));
         when(configuration.recoveryCommands()).thenReturn(recovery);
         when(recovery.current(scope)).thenReturn(Optional.empty());
+        when(configuration.storageStatusRead(anyBoolean())).thenAnswer(ignored ->
+                new io.tapstate.adapters.mongostore.MongoConfigurationDomain.StorageStatusRead(
+                        new io.tapstate.spi.store.StorageSetupStateStore.View(states.load(), Optional.empty(), bindings.cachePreparation()),
+                        Optional.empty(), 0, Optional.empty()));
         var business = mock(NativeBusinessContext.class);
         when(root.runtime().business()).thenReturn(Optional.of(business));
         var verified = new io.tapstate.control.core.DefaultSourceVerification.Verification(
                 io.tapstate.control.core.DefaultSourceVerification.Status.PASSED,
                 java.time.Instant.parse("2026-10-26T01:00:00Z"), java.time.Instant.parse("2026-10-26T01:10:00Z"));
-        when(business.applicationDataVerification()).thenReturn(verified);
+        when(business.applicationDataVerification(any())).thenReturn(verified);
         var caller = io.tapstate.control.core.StorageControlAccess.ordinary(io.tapstate.spi.store.StorageBinding.Mode.OP,
                 setup, scope, io.tapstate.control.core.TapstatePrincipal.humanJwt(new io.tapstate.control.core.VerifiedToken(
                         "admin", io.tapstate.control.core.Scope.ADMIN)), null, () -> {});

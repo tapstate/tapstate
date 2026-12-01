@@ -961,6 +961,11 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         var client = connection.client();
         var database = connection.database();
         return StoreIo.call(() -> {
+            if (MongoReadBudget.supportsSnapshotReads(client)) {
+                try (var session = client.startSession(com.mongodb.ClientSessionOptions.builder().snapshot(true).build())) {
+                    return read.apply(session, database);
+                }
+            }
             try (var session = client.startSession()) {
                 return session.withTransaction(() -> read.apply(session, database),
                         TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
@@ -1027,7 +1032,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
 
     private DisplayIntentScope readDisplayIntentScope(ClientSession session) {
         try {
-            return new DisplayIntentScope(bindings.cachePreparationForTransaction(session), null);
+            return new DisplayIntentScope(bindings.cachePreparationForDisplay(session), null);
         } catch (TapstateException malformed) {
             if (malformed.code() != IoError.DOCUMENT_UNREADABLE) throw malformed;
             return new DisplayIntentScope(Optional.empty(), malformed);
@@ -1161,6 +1166,37 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                         .writeConcern(WriteConcern.MAJORITY.withJournal(true)).readPreference(ReadPreference.primary()).build());
             }
         });
+    }
+
+    /** Display facts share the full binding audit and its original CONFIG snapshot. */
+    public record StorageStatusRead(io.tapstate.spi.store.StorageSetupStateStore.View setup,
+            Optional<io.tapstate.spi.store.StorageRecoveryCommands.Plan> recovery,
+            long configurationRevision, Optional<io.tapstate.core.model.SourceResource> defaultSource) {
+        @Override public String toString() { return "StorageStatusRead[redacted]"; }
+    }
+
+    public StorageStatusRead storageStatusRead(boolean businessAdmitted) {
+        requireOpen();
+        return MongoStructureFailureScope.call(connection.client(), null, () -> StoreIo.call(() -> {
+            try (var session = connection.client().startSession()) {
+                return session.withTransaction(() -> {
+                    requireOpen();
+                    var facts = bindings.readForStorageLifecycle(session);
+                    var setup = storageSetupStateStore().view(facts);
+                    var preparation = setup.cachePreparation();
+                    boolean recoveryAvailable = businessAdmitted
+                            || preparation.map(value -> value.authScope().authGeneration() > 1).orElse(false);
+                    var commands = new MongoStorageRecoveryCommands(connection.client(), connection.database(), bindings, artifacts, this::requireOpen);
+                    var recovery = recoveryAvailable
+                            ? commands.current(session, preparation.orElseThrow().authScope(), facts)
+                            : Optional.<io.tapstate.spi.store.StorageRecoveryCommands.Plan>empty();
+                    long revision = ConfigurationVersion.read(session, SystemCollections.CONFIGURATION_VERSION.on(connection.database()));
+                    requireOpen();
+                    return new StorageStatusRead(setup, recovery, revision, facts.loaded().map(MongoStorageBindingStore.Loaded::defaultSource));
+                }, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
+                        .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build());
+            }
+        }));
     }
 
     public long configurationRevision() {
@@ -1483,6 +1519,13 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     /** HTTP admission reads authentication authority without auditing business configuration. */
     public void requireRequestAuthenticationPublished(io.tapstate.spi.store.CachePreparation original, MongoReadBudget budget) {
         requireOpen(); bindings.requireRequestAuthenticationPublished(Objects.requireNonNull(original), Objects.requireNonNull(budget));
+    }
+
+    /** Retains the current setup generation from the request's existing authority snapshot. */
+    public Optional<io.tapstate.spi.store.StorageSetupScope> requestAuthenticationSetup(
+            io.tapstate.spi.store.CachePreparation original, MongoReadBudget budget) {
+        requireOpen();
+        return bindings.requestAuthenticationSetup(Objects.requireNonNull(original), Objects.requireNonNull(budget));
     }
 
     public io.tapstate.spi.store.StorageSetupStateStore setupStates() {

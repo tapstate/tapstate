@@ -726,7 +726,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     @Override
     public Optional<Resource> get(String id) {
         Objects.requireNonNull(id, "id");
-        return readSnapshot(session -> Optional.ofNullable(find(session, id)).map(this::decode));
+        return readSnapshot(session -> Optional.ofNullable(findForRead(session, id)).map(this::decode));
     }
 
     @Override public Optional<io.tapstate.spi.store.SourceBindingSnapshot> sourceBinding(String id) {
@@ -1195,6 +1195,44 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 return session.withTransaction(() -> body.apply(session), TRANSACTION);
             }
         });
+    }
+
+    /** Empty namespaces can be excluded in one snapshot without borrowing another collection's collation. */
+    private Document findForRead(ClientSession session, String id) {
+        if (!MongoBindingReadFacts.supported(client)) return find(session, id);
+        var source = collection("source");
+        var stages = new ArrayList<Document>();
+        stages.add(new Document("$match", new Document("_id", id)));
+        stages.add(new Document("$limit", 1));
+        // Wrapping a near-limit BSON document would exceed the aggregate result limit.
+        stages.add(new Document("$project", new Document("_id", 0)
+                .append("value", MongoStartConfigRead.boundedValue())));
+        // A facet returns one envelope even when no Source matches the requested ID.
+        stages.add(new Document("$facet", new Document("source", List.of(new Document("$limit", 1)))));
+        for (var entry : collections.entrySet()) {
+            if (entry.getKey().equals("source")) continue;
+            stages.add(MongoBindingReadFacts.occupancy(entry.getValue()));
+        }
+        var envelope = source.aggregate(session, stages).first();
+        if (envelope == null) return find(session, id);
+        var sources = envelope.getList("source", Document.class);
+        Document found = null;
+        if (!sources.isEmpty()) {
+            found = sources.getFirst().get("value") instanceof Document captured
+                    ? captured : source.find(session, new Document("_id", id)).first();
+            if (found != null) requireKind(found, "source");
+        }
+        for (var entry : collections.entrySet()) {
+            if (entry.getKey().equals("source")
+                    || envelope.getList(entry.getValue().getNamespace().getCollectionName(), Document.class).isEmpty()) continue;
+            // Populated kinds still evaluate their own ID predicate, including historical collations.
+            var candidate = entry.getValue().find(session, new Document("_id", id)).first();
+            if (candidate == null) continue;
+            requireKind(candidate, entry.getKey());
+            if (found != null) throw unreadable(id, "identity");
+            found = candidate;
+        }
+        return found;
     }
 
     private Document find(ClientSession session, String id) {

@@ -1116,9 +1116,11 @@ final class StorageRoot implements AutoCloseable {
     StorageControlDispatcher.Snapshot snapshotProjection(StorageControlAccess caller) {
         requireOpen();
         // No intermediate value leaves the enclosing credential boundary.
-        var configuration = runtime.requireConfiguration(); var status = configuration.setupStates().load();
-        var preparation = configuration.bindings().cachePreparation();
+        var configuration = runtime.requireConfiguration();
         boolean admitted = phase == Phase.BUSINESS_READY && runtime.businessStarted();
+        var storage = configuration.storageStatusRead(admitted);
+        var status = storage.setup().status();
+        var preparation = storage.setup().cachePreparation();
         var health = new EnumMap<StorageSetupService.Layer,StorageControlDispatcher.Health>(StorageSetupService.Layer.class);
         health.put(StorageSetupService.Layer.CONFIG, StorageControlDispatcher.Health.AVAILABLE);
         health.put(StorageSetupService.Layer.CACHE, switch (phase) {
@@ -1128,7 +1130,7 @@ final class StorageRoot implements AutoCloseable {
             default -> StorageControlDispatcher.Health.UNKNOWN;
         });
         var masterVerification = admitted && runtime.business().orElse(null) instanceof NativeBusinessContext businessOwner
-                ? businessOwner.applicationDataVerification() : DefaultSourceVerification.Verification.unknown();
+                ? businessOwner.applicationDataVerification(storage) : DefaultSourceVerification.Verification.unknown();
         health.put(StorageSetupService.Layer.MASTER, switch (masterVerification.status()) {
             case PASSED -> StorageControlDispatcher.Health.AVAILABLE;
             case FAILED -> StorageControlDispatcher.Health.UNAVAILABLE;
@@ -1158,11 +1160,10 @@ final class StorageRoot implements AutoCloseable {
         if (runtime.cleanupRequired()) business = StorageControlDispatcher.BusinessPhase.CLEANUP_REQUIRED;
         boolean formalRecovery = preparation.map(value -> value.authScope().authGeneration() > 1).orElse(false);
         boolean recoveryAvailable=formalRecovery || admitted;
-        var pending = recoveryAvailable ? configuration.recoveryCommands().current(preparation.orElseThrow().authScope())
-                : Optional.<StorageRecoveryCommands.Plan>empty();
+        var pending = storage.recovery();
         var actions = new ArrayList<>(List.of("storage.status", "storage.setup.status"));
         if (admitted && caller.canTestConnections() && masterVerification.status() != DefaultSourceVerification.Status.CHECKING
-                && (!(runtime.businessForLiveness().orElse(null) instanceof NativeBusinessContext nativeOwner) || nativeOwner.canTestDefaultSource()))
+                && (!(runtime.businessForLiveness().orElse(null) instanceof NativeBusinessContext nativeOwner) || nativeOwner.canTestDefaultSource(masterVerification)))
             actions.add("connection.test");
         if (caller.cacheScope().isPresent()) {
             actions.addAll(List.of("configuration.export", "configuration.import.status"));
@@ -1182,7 +1183,7 @@ final class StorageRoot implements AutoCloseable {
                 actions.add("storage.test"); actions.add("storage.setup.commit");
             }
         }
-        long revision = configuration.configurationRevision();
+        long revision = storage.configurationRevision();
         requireOpen();
         return new StorageControlDispatcher.Snapshot(mode(), status.scope().clusterId(), pending.map(StorageRecoveryCommands.Plan::operationId)
                 .orElseGet(() -> awaitingRebuild ? preparation.orElseThrow().operationId() : status.scope().operationId()),

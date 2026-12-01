@@ -115,9 +115,10 @@ final class StorageAuthentication implements AutoCloseable {
             Optional<VerifiedToken> verified;
             Optional<CredentialEvidence> evidence;
             Optional<String> organization = Optional.empty();
+            Optional<io.tapstate.spi.store.StorageSetupScope> setup = Optional.empty();
             if (cloud.cloud()) {
                 // Admission reads current publication once; the CACHE transaction is the session boundary.
-                original.requirePublished(budget, true);
+                setup = original.requestSetup(budget);
                 var authenticated = authenticateCloud(original, presented, budget);
                 verified = authenticated.map(AuthenticatedCloudSession::identity);
                 organization = authenticated.map(value -> value.clusterContext().organizationId());
@@ -153,7 +154,7 @@ final class StorageAuthentication implements AutoCloseable {
                                             request == Request.PIPELINE_STOP ? request : Request.ORDINARY).map(AuthenticatedIdentity::identity);
                             if (checked.filter(identity::equals).isEmpty()) throw unauthenticated();
                         }
-                    }, evidence));
+                    }, evidence, setup));
         }
     }
 
@@ -312,6 +313,17 @@ final class StorageAuthentication implements AutoCloseable {
                 throw authenticationStoreFailure(unavailable);
             }
             requireLocallyActive();
+        }
+        Optional<io.tapstate.spi.store.StorageSetupScope> requestSetup(MongoReadBudget budget) {
+            requireLocallyActive();
+            try {
+                var setup = configuration.requestAuthenticationSetup(bound.preparation(), budget);
+                requireLocallyActive();
+                return setup;
+            } catch (TapstateException unavailable) {
+                LOG.warn("Storage authentication check failed [stage=configuration-publication, error_code={}]", unavailable.code().code());
+                throw authenticationStoreFailure(unavailable);
+            }
         }
         void requirePublished(MongoReadBudget budget) {
             requirePublished(budget, false);

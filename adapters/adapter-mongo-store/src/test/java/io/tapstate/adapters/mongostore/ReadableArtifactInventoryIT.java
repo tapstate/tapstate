@@ -99,6 +99,74 @@ class ReadableArtifactInventoryIT {
         });
     }
 
+    @Test void pointReadsSkipEmptyKindsWithoutScanningPopulatedBodies() {
+        withStore((unused, db, codec) -> {
+            Resource source = new SourceResource("src", null, "mongodb", Map.of("uri", "mongodb://localhost/db"),
+                    null, null, null, null);
+            SystemCollections.SOURCES.on(db).insertOne(codec.encode(source));
+            SystemCollections.SERVE_DEFINITIONS.on(db).insertOne(codec.encode(serve("unrelated")));
+            var settings = com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(mongo.getReplicaSetUrl()))
+                    .addCommandListener(MongoCommandObservation.LISTENER).build();
+            try (var reader = MongoClients.create(settings)) {
+                reader.getDatabase(db.getName()).runCommand(new Document("ping", 1));
+                var store = new MongoConfigurationArtifactStore(reader, reader.getDatabase(db.getName()),
+                        new SourceConfigCipher(new byte[32]));
+                for (String id : List.of("src", "missing")) {
+                    try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                        assertThat(store.get(id)).isEqualTo("src".equals(id) ? Optional.of(source) : Optional.empty());
+                        var receipt = diagnostics.snapshot();
+                        assertThat(receipt).containsEntry("complete", true);
+                        assertThat(((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).intValue())
+                                .as("one bounded read, one populated foreign kind, and transaction completion")
+                                .isEqualTo(3);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test void pointReadsRetainLargeSourceBodiesAndTheFullyPopulatedBudget() {
+        withStore((unused, db, codec) -> {
+            Resource source = new SourceResource("src", null, "mongodb", Map.of("uri", "mongodb://localhost/db"),
+                    null, null, null, null);
+            SystemCollections.SOURCES.on(db).insertOne(codec.encode(source));
+            SystemCollections.PIPELINES.on(db).insertOne(codec.encode(parser.parse(
+                    "version: tapstate/v1\nkind: pipeline\nid: flow\nsource: src\n")));
+            SystemCollections.TRANSFORM_DEFINITIONS.on(db).insertOne(codec.encode(parser.parse(
+                    "version: tapstate/v1\nkind: transform\nid: filter_def\ntype: filter\nexpr: \"true\"\n")));
+            SystemCollections.VIEW_DEFINITIONS.on(db).insertOne(codec.encode(parser.parse(
+                    "version: tapstate/v1\nkind: view\nid: view_def\nprimary_key: id\n")));
+            SystemCollections.SERVE_DEFINITIONS.on(db).insertOne(codec.encode(serve("serve_def")));
+            var settings = com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(mongo.getReplicaSetUrl()))
+                    .addCommandListener(MongoCommandObservation.LISTENER).build();
+            try (var reader = MongoClients.create(settings)) {
+                reader.getDatabase(db.getName()).runCommand(new Document("ping", 1));
+                var store = new MongoConfigurationArtifactStore(reader, reader.getDatabase(db.getName()),
+                        new SourceConfigCipher(new byte[32]));
+                try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                    assertThat(store.get("src")).contains(source);
+                    assertThat(((Number) ((Map<?, ?>) diagnostics.snapshot().get("mongo")).get("started")).intValue())
+                            .as("fully populated kinds retain the original five reads and transaction completion")
+                            .isEqualTo(6);
+                }
+                Resource large = new SourceResource("src", null, "mongodb",
+                        Map.of("uri", "mongodb://localhost/db", "padding", "x".repeat(80 * 1024)),
+                        null, null, null, null);
+                SystemCollections.SOURCES.on(db).replaceOne(new Document("_id", "src"), codec.encode(large));
+                try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                    assertThat(store.get("src")).contains(large);
+                    var receipt = diagnostics.snapshot();
+                    assertThat(receipt).containsEntry("complete", true);
+                    assertThat(((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).intValue())
+                            .as("an oversized Source uses one same-snapshot fallback read")
+                            .isEqualTo(7);
+                }
+            }
+        });
+    }
+
     @Test void mongoRetainsExistingCollectionLocalCollationResults() throws Exception {
         MongoDatabase db=client.getDatabase("readable_collation_"+UUID.randomUUID().toString().replace("-",""));
         try {
