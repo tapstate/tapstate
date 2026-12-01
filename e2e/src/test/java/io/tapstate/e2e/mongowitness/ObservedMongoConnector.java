@@ -115,6 +115,20 @@ public final class ObservedMongoConnector implements TapConnector {
                     backlog != null || unionLatency != null));
             return;
         }
+        Path permit = witnessPath("mongo-write-permit-path.txt");
+        if (permit != null) {
+            var write = functions.getWriteRecordFunction();
+            functions.supportWriteRecord((context, events, table, consumer) -> {
+                if (table.getId().equals(permit.getFileName().toString())) {
+                    // Consume one permit per write until the test removes the gate directory.
+                    while (Files.isDirectory(permit.getParent()) && !Files.deleteIfExists(permit)) {
+                        Thread.sleep(25);
+                    }
+                }
+                write.writeRecord(context, events, table, consumer);
+            });
+            return;
+        }
         Path witness = witnessPath("mongo-write-witness-path.txt");
         if (witness == null) throw new AssertionError("missing write witness path");
         var original = functions.getWriteRecordFunction();

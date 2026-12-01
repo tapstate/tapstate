@@ -14,6 +14,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -24,13 +26,15 @@ import java.util.Optional;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 class SnapshotResumeHistoryIT {
     private static final String SNAPSHOT = "snapshot_history";
     private static final String CDC = "parallel_cdc";
-    private static final int ROWS = 524_288;
+    private static final String BULK_TABLE = "bulk_orders";
+    private static final int ROWS = 128;
     private static final Duration SAMPLE_INTERVAL = Duration.ofSeconds(2);
     private static final Duration WAIT = Duration.ofMinutes(3);
 
@@ -41,9 +45,10 @@ class SnapshotResumeHistoryIT {
     }
 
     @Test
-    void rebuildingAPartialSnapshotKeepsItsOutboundCounterStart() throws Exception {
+    void rebuildingAPartialSnapshotKeepsItsOutboundCounterStart(@TempDir Path directory) throws Exception {
         var mysql = SharedMySql.settings("snapshot_resume_history");
         seed(mysql);
+        var permit = Files.createDirectory(directory.resolve("snapshot-write-gate")).resolve(BULK_TABLE);
         try (var storage = PreparedNativeStore.create();
                 var server = RealProcessServer.startPrepared(storage.configurationUri(), "127.0.0.1", port -> List.of(
                         "--tapstate.cluster.id=" + storage.clusterId(), "--tapstate.hz.member-port=0",
@@ -54,7 +59,8 @@ class SnapshotResumeHistoryIT {
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
             control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
-            control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+            control.registerConnector("mongodb", ObservedMongoConnectorJar.buildWriteGate(
+                    ConnectorJars.bytesFor("mongodb"), permit));
             control.apply(Map.of("source.tap.yml", """
                     version: tapstate/v1
                     kind: source
@@ -72,19 +78,19 @@ class SnapshotResumeHistoryIT {
                     connector: mongodb
                     config: { uri: "%s" }
                     """.formatted(storage.masterUri()),
-                    "bulk.tap.yml", pipeline(SNAPSHOT, "bulk_orders"),
+                    "bulk.tap.yml", pipeline(SNAPSHOT, BULK_TABLE),
                     "cdc.tap.yml", pipeline(CDC, "fast_orders")));
             control.discoverSchema("input", "mysql", mysql);
 
             var target = mongo.getDatabase(storage.masterDatabase());
-            var bulk = target.getCollection("bulk_orders");
+            var bulk = target.getCollection(BULK_TABLE);
             var fast = target.getCollection("fast_orders");
             var history = SystemCollections.CACHE_PIPELINE_RATE_HISTORY.on(mongo.getDatabase(storage.cacheDatabase()));
             control.lifecycle(CDC, LifecycleVerb.START);
             awaitCdc(fast, "before");
             var from = Instant.now();
             control.lifecycle(SNAPSHOT, LifecycleVerb.START);
-            var before = awaitIncreasingSamples(history, from).getLast();
+            var before = observeTwoBatches(history, from, permit, 0).getLast();
             var original = control.executionGenerationOf(SNAPSHOT).orElseThrow();
             var beforeFacts = deliveryFacts(control);
 
@@ -104,7 +110,7 @@ class SnapshotResumeHistoryIT {
             long replacement = Await.answered("replacement execution", WAIT,
                     () -> control.executionGenerationOf(SNAPSHOT).filter(generation -> generation > original));
             assertThat(replacement).isEqualTo(original + 1);
-            var resumedSamples = awaitIncreasingSamples(history, resuming);
+            var resumedSamples = observeTwoBatches(history, resuming, permit, counter(before, "records.out"));
             var resumed = resumedSamples.getLast();
             assertThat(resumed.getDate("countingSince")).isEqualTo(before.getDate("countingSince"));
             assertThat(resumed.get("scope")).isEqualTo(before.get("scope"));
@@ -121,6 +127,7 @@ class SnapshotResumeHistoryIT {
 
             updateFast(mysql, "after_resume");
             awaitCdc(fast, "after_resume");
+            Files.delete(permit.getParent());
             Await.until("all snapshot rows at the real target", WAIT, () -> bulk.countDocuments() == ROWS,
                     () -> "target rows=" + bulk.countDocuments());
 
@@ -185,6 +192,17 @@ class SnapshotResumeHistoryIT {
         var filter = new Document("pipelineId", SNAPSHOT).append("observedAt", new Document("$gte", Date.from(from)));
         return history.find(filter).sort(new Document("observedAt", 1).append("_id", 1))
                 .limit(128).into(new ArrayList<>());
+    }
+
+    private static List<Document> observeTwoBatches(MongoCollection<Document> history, Instant from,
+            Path permit, long previousRows) throws Exception {
+        Files.createFile(permit);
+        var first = Await.answered("history to retain the first permitted snapshot row", WAIT,
+                () -> samples(history, from).stream().filter(sample -> sample.getDate("countingSince") != null
+                        && counter(sample, "records.out") == previousRows + 1
+                        && counter(sample, "bytes.out") > 0).findFirst());
+        Files.createFile(permit);
+        return awaitIncreasingSamples(history, first.getDate("observedAt").toInstant());
     }
 
     private static List<Document> awaitIncreasingSamples(MongoCollection<Document> history, Instant from) {
@@ -312,7 +330,8 @@ class SnapshotResumeHistoryIT {
                 serve:
                   from: %s
                   sync:
-                    - source: output
-                """.formatted(id, table);
+                    - { source: output%s }
+                """.formatted(id, table, SNAPSHOT.equals(id)
+                        ? ", execution: { parallelism: 1, batch: { max_records: 1 } }" : "");
     }
 }
