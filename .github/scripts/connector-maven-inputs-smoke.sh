@@ -148,6 +148,8 @@ case "$MODE" in
   unrelated)
     echo '[ERROR] Compilation failed'
     exit 1 ;;
+  stalled)
+    exit 124 ;;
 esac
 if [ "$MODE" = transient ] && [ "$(wc -l < "$TEST_LOG" | tr -d ' ')" = 1 ]; then
   echo '[ERROR] Could not transfer artifact from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429'
@@ -162,6 +164,10 @@ path="$repo/org/example/example/1"
 mkdir -p "$path"
 echo artifact > "$path/example-1.pom"
 echo 'example-1.pom>central=' > "$path/_remote.repositories"
+if [ "$MODE" = slow ] && [ "$(wc -l < "$TEST_LOG" | tr -d ' ')" = 1 ]; then
+  echo '[INFO] Downloaded from central: example-1.pom'
+  exit 124
+fi
 ''',
     }.items():
         script = bin_dir / name
@@ -198,12 +204,17 @@ echo 'example-1.pom>central=' > "$path/_remote.repositories"
                                 text=True, capture_output=True)
         return run, env, result
 
-    for mode, expected_calls in [("persistent", 3), ("unrelated", 1)]:
+    for mode, expected_calls, expected_status in [("persistent", 3, 1), ("unrelated", 1, 1), ("stalled", 1, 124)]:
         run, _, result = prepare(mode, mode)
-        assert result.returncode == 1, result.stdout + result.stderr
+        assert result.returncode == expected_status, result.stdout + result.stderr
         assert len((run / "calls").read_text().splitlines()) == expected_calls
         assert not (run / "outputs").exists()
         assert not list(run.rglob("*.tar.gz"))
+
+    slow, _, result = prepare("slow", "slow")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Retrying with the same repository." in result.stdout
+    assert len((slow / "calls").read_text().splitlines()) == 7
 
     cold, env, result = prepare("cold", "transient")
     assert result.returncode == 0, result.stdout + result.stderr

@@ -73,9 +73,10 @@ esac
 preparation_deadline=$((SECONDS + 65 * 60))
 
 run_maven() {
-  local attempt=1 status remaining limit=480
-  if [[ "$1" != -o ]]; then
-    limit=720
+  local attempt=1 status remaining limit=720 offline=false
+  if [[ "$1" == -o ]]; then
+    limit=480
+    offline=true
   fi
   if [[ -n "$settings" ]]; then
     set -- --settings "$settings" "$@"
@@ -99,12 +100,12 @@ run_maven() {
     if [[ "$status" == 124 ]]; then
       echo "Maven command reached its time limit after ${remaining}s." >&2
     fi
-    if [[ "$attempt" == 3 ]] ||
-       ! grep -Eq '^\[ERROR\].*from/to central \([^)]*\).*429' "$work/maven.log"; then
+    if [[ "$attempt" == 3 ]]; then
       return "$status"
     fi
-    # Preserve resolved artifacts, including SNAPSHOT selections; expire only failed Central transfers.
-    python3 - "$repo" "$work/maven.log" <<'PY'
+    if grep -Eq '^\[ERROR\].*from/to central \([^)]*\).*429' "$work/maven.log"; then
+      # Preserve resolved artifacts, including SNAPSHOT selections; expire only failed Central transfers.
+      python3 - "$repo" "$work/maven.log" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -118,7 +119,13 @@ for marker in repository.rglob("*.lastUpdated"):
         marker.write_text("".join(line for line in lines
                                   if not any(url in line for url in central)))
 PY
-    sleep "$((attempt * 5))"
+      sleep "$((attempt * 5))"
+    elif [[ "$status" == 124 && "$offline" == false ]] &&
+         grep -Fq '[INFO] Downloaded from ' "$work/maven.log"; then
+      echo "Maven downloaded dependencies before timing out. Retrying with the same repository."
+    else
+      return "$status"
+    fi
     attempt=$((attempt + 1))
   done
 }
