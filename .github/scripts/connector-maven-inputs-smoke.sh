@@ -184,11 +184,13 @@ echo 'example-1.pom>central=' > "$path/_remote.repositories"
     current_test.touch()
 
     # Model the runner's cached stable repository and per-run archive as separate paths.
-    def prepare(name, mode, cache=None):
+    def prepare(name, mode, cache=None, progress=None):
         run = root / name
         run.mkdir()
         if cache:
             shutil.copytree(cache, run / "connector-maven/cache")
+        if progress:
+            shutil.copytree(progress, run / "connector-maven/progress")
         env = dict(os.environ, RUNNER_TEMP=str(run), GITHUB_OUTPUT=str(run / "outputs"),
                    GITHUB_RUN_ID=name, SOURCE_SHA="candidate", TEST_LOG=str(run / "calls"),
                    PATH=f"{bin_dir}:{os.environ['PATH']}", MODE=mode)
@@ -206,7 +208,7 @@ echo 'example-1.pom>central=' > "$path/_remote.repositories"
     cold, env, result = prepare("cold", "transient")
     assert result.returncode == 0, result.stdout + result.stderr
     calls = (cold / "calls").read_text().splitlines()
-    assert len(calls) == 5 and all(" -o " in command for command in calls[-2:])
+    assert len(calls) == 7 and all(" -o " in command for command in calls[-3:])
     assert "refreshed=true" in (cold / "outputs").read_text()
     cache = cold / "connector-maven/cache"
     warm, _, result = prepare("warm", "unrelated", cache)
@@ -220,21 +222,40 @@ echo 'example-1.pom>central=' > "$path/_remote.repositories"
     wrong_run = subprocess.run(restore, env=dict(env, GITHUB_RUN_ID="warm"), capture_output=True)
     assert wrong_run.returncode != 0
 
+    failed, failed_env, failure = prepare("first-prewarm", "persistent")
+    assert failure.returncode == 1
+    partial = failed / "connector-maven/resolve/org/example/partial/1"
+    partial.mkdir(parents=True)
+    (partial / "partial-1.pom").write_text("already downloaded")
+    (partial / "_remote.repositories").write_text("partial-1.pom>central=\n")
+    subprocess.run(["bash", sys.argv[1], "retain-progress"], cwd=checkout, env=failed_env, check=True)
+    staged = failed / "connector-maven/progress"
+    assert (staged / "repository/org/example/partial/1/partial-1.pom").is_file()
+    assert not (failed / "connector-maven/cache").exists()
+    resumed, _, result = prepare("resumed", "normal", progress=staged)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Resuming retained stable Maven downloads." in result.stdout
+    assert (resumed / "m2/org/example/partial/1/partial-1.pom").read_text() == "already downloaded"
+    os.utime(staged / "retained", (1, 1))
+    newer, _, result = prepare("newer", "unrelated", cache, staged)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (newer / "calls").exists()
+
     current_test.unlink()
     historical_test = tests / "CliArtifactApplyDeadlineIT.java"
     historical_test.touch()
     historical, _, result = prepare("historical", "normal")
     assert result.returncode == 0, result.stdout + result.stderr
     historical_calls = (historical / "calls").read_text().splitlines()
-    assert len(historical_calls) == 4
-    assert all("-Dit.test=CliArtifactApplyDeadlineIT" in call for call in historical_calls[1::2])
+    assert len(historical_calls) == 6
+    assert all("-Dit.test=CliArtifactApplyDeadlineIT" in call for call in historical_calls[2::3])
     historical_test.unlink()
     earlier, _, result = prepare("earlier", "normal")
     assert result.returncode == 0, result.stdout + result.stderr
     earlier_calls = (earlier / "calls").read_text().splitlines()
-    assert len(earlier_calls) == 6
-    assert all("surefire-junit-platform:3.5.2" in call for call in earlier_calls[1::3])
-    assert all("-DskipITs verify" in call for call in earlier_calls[2::3])
+    assert len(earlier_calls) == 8
+    assert all("surefire-junit-platform:3.5.2" in call for call in earlier_calls[1::4])
+    assert all("-DskipITs verify" in call for call in earlier_calls[3::4])
 
 print("connector Maven control smoke: bounded retry, failure isolation and warm reuse passed")
 PY

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-helper=(python3 .github/scripts/connector-maven-inputs.py)
+helper=(python3 "$(dirname "$0")/connector-maven-inputs.py")
 sha256=(sha256sum)
 if ! command -v sha256sum >/dev/null; then
   sha256=(shasum -a 256)
@@ -12,8 +12,15 @@ run="$work/run"
 repo="$work/resolve"
 stable="$work/stable"
 overlay="$work/overlay"
+progress="$work/progress"
 mkdir -p "$work"
 export MAVEN_OPTS="${MAVEN_OPTS:-} -Djava.io.tmpdir=$RUNNER_TEMP"
+
+settings=
+if [[ "${NIGHTLY_MAVEN_USE_PROXY:-}" == true && ( "$1" == prepare || "$1" == restore ) ]]; then
+  settings="$work/mirror-settings.xml"
+  "${helper[@]}" mirror-settings "$HOME/.m2/settings.xml" "$settings"
+fi
 
 case "$1" in
   key)
@@ -21,11 +28,13 @@ case "$1" in
       git ls-files -z -- '**/pom.xml' pom.xml '.mvn/**' '.github/maven-settings*' \
         '.github/scripts/setup-ci-maven.sh' \
         '.github/scripts/_ci-shards.py' '.github/scripts/_connector-witnesses.py' \
+        '.github/workflows/nightly-maven.yml' '.github/workflows/reactor-regression.yml' \
         '.github/workflows/real-connectors.yml' | xargs -0 "${sha256[@]}"
       "${sha256[@]}" .github/scripts/connector-maven-inputs.{sh,py}
       for file in "${MAVEN_HOME:?}/conf/settings.xml" "$HOME/.m2/settings.xml" "$HOME/.m2/toolchains.xml"; do
         if [[ -f "$file" ]]; then "${sha256[@]}" < "$file"; fi
       done
+      printf '%s\n' "${NIGHTLY_MAVEN_USE_PROXY:-}"
       java -version 2>&1
       mvn -v | sed -n '/Apache Maven /p'
       uname -sm
@@ -42,12 +51,29 @@ case "$1" in
     fi
     exit
     ;;
+  retain-progress)
+    # After an offline verification failure the downloaded repository has already been split.
+    rm -rf "$progress"
+    mkdir -p "$progress/repository"
+    if [[ -d "$repo" ]]; then
+      "${helper[@]}" split "$repo" "$progress/repository" "$work/progress-overlay"
+    else
+      cp -a "$stable/." "$progress/repository/"
+    fi
+    "${helper[@]}" seal "$progress/repository" "$work/no-overlay" "$progress/manifest.json"
+    touch "$progress/retained"
+    echo 'saved=true' >> "$GITHUB_OUTPUT"
+    exit
+    ;;
   prepare) ;;
   *) exit 2 ;;
 esac
 
 run_maven() {
   local attempt=1 status
+  if [[ -n "$settings" ]]; then
+    set -- --settings "$settings" "$@"
+  fi
   while true; do
     if timeout --kill-after=10s 8m mvn -B -Dstyle.color=never "$@" > "$work/maven.log" 2>&1; then
       cat "$work/maven.log"
@@ -83,7 +109,7 @@ PY
 prepare_goals() {
   local tests=e2e/src/test/java/io/tapstate/e2e
   local it_args=()
-  run_maven "$@" -DskipTests install || return
+  run_maven "$@" -DskipTests clean install || return
   if [[ -f "$tests/CliOfflineHelpIT.java" ]]; then
     it_args=('-Dit.test=CliOfflineHelpIT#nonHelpArgumentsStillResolveTheServer')
   elif [[ -f "$tests/CliArtifactApplyDeadlineIT.java" ]]; then
@@ -95,6 +121,8 @@ prepare_goals() {
       "-Dartifact=org.apache.maven.surefire:surefire-junit-platform:$failsafe_plugin" || return
     it_args=(-DskipITs)
   fi
+  # The reactor uses the same JUnit platform provider and each module's verify hooks.
+  run_maven "$@" -DskipTests verify || return
   run_maven "$@" -pl e2e -Dtest=__connector_maven_no_unit_tests__ \
     -Dsurefire.failIfNoSpecifiedTests=false \
     "-Dtapstate.it.jvmArgs=-Djava.io.tmpdir=$RUNNER_TEMP" "${it_args[@]}" verify
@@ -105,7 +133,12 @@ failsafe_plugin=$(sed -n 's/.*<plugin.failsafe.version>\(.*\)<\/plugin.failsafe.
 
 mkdir -p "$repo" "$stable" "$overlay" "$run"
 warm=false
-if [[ -f "$cache/manifest.json" ]]; then
+# Clean rebuilds establish a new baseline once verified. Ignore a progress
+# checkpoint when a newer verified cache has already superseded it.
+if [[ -f "$progress/manifest.json" && "$progress/retained" -nt "$cache/verified" ]]; then
+  "${helper[@]}" seed "$progress/repository" "$progress/manifest.json" "$repo"
+  echo 'Resuming retained stable Maven downloads.'
+elif [[ -f "$cache/manifest.json" ]]; then
   if coordinates=$("${helper[@]}" inspect "$cache/repository" "$cache/manifest.json"); then
     warm=true
   fi
@@ -161,6 +194,7 @@ if [[ "$warm" == false ]]; then
   mkdir "$cache"
   mv "$stable" "$cache/repository"
   mv "$work/manifest.json" "$cache/manifest.json"
+  touch "$cache/verified"
 fi
 
 echo "digest=$("${sha256[@]}" "$cache/manifest.json" | awk '{print $1}')" >> "$GITHUB_OUTPUT"

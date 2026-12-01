@@ -101,6 +101,30 @@ target Feishu group's bot URL. Scheduled failures send one message with the
 failed jobs and the Actions run link. Manual runs and scheduled successes
 are silent.
 
+## Nightly Maven prewarm
+
+The full reactor and connector witness shards use one Maven preparation job.
+It resolves through the TapData Nexus Central proxy, publishes a verified
+repository for offline shard builds, and retains stable downloads across runs.
+Each new Nightly resolves moving SNAPSHOTs again. A retry of an existing Nightly
+uses that run's original sealed repository.
+
+Run the preparation alone from a terminal or the Actions tab on the default
+branch. The workflow skips test shards, images, and distribution builds.
+
+```sh
+gh workflow run nightly-maven-prewarm.yml --ref main -f mode=resume
+gh workflow run nightly-maven-prewarm.yml --ref main -f mode=clean
+```
+
+- `resume` continues compatible stable downloads retained by a failed prewarm.
+  Without newer unfinished progress, it starts from the latest verified cache.
+- `clean` starts with an empty local repository. The previous verified cache
+  remains usable until the replacement passes offline verification.
+- Maven commands that encounter a Central HTTP 429 get up to three attempts in the same
+  job. If they run out, the run remains failed and saves the stable downloads
+  for a new `resume` dispatch. Only a verified cache is available to Nightly.
+
 ## Real connector fixture inputs
 
 The real-connectors workflow is called by Nightly Test. Its default

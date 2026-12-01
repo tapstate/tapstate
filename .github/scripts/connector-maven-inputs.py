@@ -173,10 +173,32 @@ def read_manifest(path):
     return {"files": {}}
 
 
+def mirror_settings(source, target):
+    url = "https://nexus.tapdata.net/repository/maven-central/"
+    root = ET.parse(source).getroot() if source.is_file() else ET.Element("settings")
+    namespace = root.tag.removesuffix("settings")
+    if namespace:
+        ET.register_namespace("", namespace[1:-1])
+    mirrors = root.find(f"{namespace}mirrors")
+    if mirrors is None:
+        mirrors = ET.SubElement(root, f"{namespace}mirrors")
+    for mirror in list(mirrors):
+        if mirror.findtext(f"{namespace}id") == "central" or mirror.findtext(f"{namespace}mirrorOf") == "central":
+            mirrors.remove(mirror)
+    mirror = ET.Element(f"{namespace}mirror")
+    # Maven Resolver tracks both the repository ID and the mirror URL.
+    for name, value in (("id", "central"), ("mirrorOf", "central"), ("url", url)):
+        ET.SubElement(mirror, f"{namespace}{name}").text = value
+    mirrors.insert(0, mirror)
+    ET.ElementTree(root).write(target, encoding="utf-8", xml_declaration=True)
+
+
 def main():
     command, *args = sys.argv[1:]
     paths = list(map(Path, args))
-    if command == "split":
+    if command == "mirror-settings":
+        mirror_settings(*paths)
+    elif command == "split":
         split(*paths)
     elif command == "seal":
         stable, overlay, manifest = paths
