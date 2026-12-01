@@ -84,7 +84,7 @@ fi
 
 # The original case stays red on the baseline. A candidate must also recover
 # through the workflow's preparation and offline shard install.
-workflow=.github/workflows/real-connectors.yml
+workflow=.github/workflows/nightly-maven.yml
 prepare="$(awk '/name: Resolve and verify Maven inputs/{found=1; next} found && /run: /{sub(/^.*run: /,""); print; exit}' "$workflow")"
 [[ "$prepare" == 'bash .github/scripts/connector-maven-inputs.sh prepare' ]] || exit "$status"
 
@@ -96,9 +96,9 @@ import subprocess
 import sys
 
 duration = sys.argv[2]
-assert duration.endswith("m")
+seconds = int(duration[:-1]) * {"m": 60, "s": 1}[duration[-1]]
 try:
-    sys.exit(subprocess.run(sys.argv[3:], timeout=int(duration[:-1]) * 60).returncode)
+    sys.exit(subprocess.run(sys.argv[3:], timeout=seconds).returncode)
 except subprocess.TimeoutExpired:
     sys.exit(124)
 PYTHON
