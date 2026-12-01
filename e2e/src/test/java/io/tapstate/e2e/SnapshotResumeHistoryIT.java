@@ -86,6 +86,7 @@ class SnapshotResumeHistoryIT {
             var original = control.executionGenerationOf(SNAPSHOT).orElseThrow();
             var beforeFacts = deliveryFacts(control);
 
+            var pausing = Instant.now();
             control.lifecycle(SNAPSHOT, LifecycleVerb.PAUSE);
             Await.until("the unfinished snapshot to pause", WAIT,
                     () -> control.state(SNAPSHOT).filter(PipelineState.PAUSED::equals).isPresent(),
@@ -94,6 +95,8 @@ class SnapshotResumeHistoryIT {
             assertThat(pausedRows).as("rows delivered before the snapshot was paused").isBetween(1L, ROWS - 1L);
             updateFast(mysql, "while_paused");
             awaitCdc(fast, "while_paused");
+            var missing = Await.answered("two consecutive unavailable outbound history samples while paused", WAIT,
+                    () -> consecutiveMissingSamples(samples(history, pausing)));
             var resuming = Instant.now();
             control.lifecycle(SNAPSHOT, LifecycleVerb.RESUME);
             long replacement = Await.answered("replacement execution", WAIT,
@@ -129,7 +132,6 @@ class SnapshotResumeHistoryIT {
             assertHistory(raw);
             assertHistory(aggregate);
 
-            var missing = consecutiveMissingSamples(retained, before, resumed);
             Instant missingFrom = missing.getFirst().getDate("observedAt").toInstant().plusMillis(1);
             Instant missingTo = missing.getLast().getDate("observedAt").toInstant().plusMillis(1);
             var missingRaw = history(http, server.baseUrl(), control.credential(), missingFrom, missingTo, "raw");
@@ -189,20 +191,19 @@ class SnapshotResumeHistoryIT {
         return row.get("counters", Document.class).get(name) instanceof Number value ? value.longValue() : 0L;
     }
 
-    private static List<Document> consecutiveMissingSamples(List<Document> retained, Document before, Document resumed) {
+    private static Optional<List<Document>> consecutiveMissingSamples(List<Document> retained) {
         for (int i = 1; i < retained.size(); i++) {
             var left = retained.get(i - 1);
             var right = retained.get(i);
             var leftAt = left.getDate("observedAt");
             var rightAt = right.getDate("observedAt");
-            if (leftAt.after(before.getDate("observedAt")) && rightAt.before(resumed.getDate("observedAt"))
-                    && leftAt.before(rightAt)
+            if (leftAt.before(rightAt)
                     && Duration.between(leftAt.toInstant(), rightAt.toInstant()).compareTo(SAMPLE_INTERVAL.multipliedBy(2)) < 0
                     && outboundUnavailable(left) && outboundUnavailable(right)) {
-                return List.of(left, right);
+                return Optional.of(List.of(left, right));
             }
         }
-        throw new AssertionError("The real recovery must retain consecutive unavailable outbound samples within the gap threshold");
+        return Optional.empty();
     }
 
     private static boolean outboundUnavailable(Document row) {
