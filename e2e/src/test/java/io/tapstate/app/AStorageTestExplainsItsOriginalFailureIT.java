@@ -58,6 +58,11 @@ class AStorageTestExplainsItsOriginalFailureIT {
                 for (String user : List.of("writer", "denied"))
                     admin.getDatabase("admin").runCommand(new Document("createUser", user).append("pwd", PASSWORD).append("roles",
                             user.equals("writer") ? List.of(new Document("role", "readWrite").append("db", DATABASE)) : List.of()));
+                admin.getDatabase(DATABASE).runCommand(new Document("createRole", "without_indexes").append("roles", List.of())
+                        .append("privileges", List.of(new Document("resource", new Document("db", DATABASE).append("collection", ""))
+                                .append("actions", List.of("find", "insert", "update", "remove", "createCollection", "listCollections")))));
+                admin.getDatabase("admin").runCommand(new Document("createUser", "noindex").append("pwd", PASSWORD)
+                        .append("roles", List.of(new Document("role", "without_indexes").append("db", DATABASE))));
                 var files = InstallationFiles.initialize(work.resolve("installation"));
                 var setup = InstallationCommand.authorize(files, new MongoProperties(), Clock.systemUTC());
                 try (var context = new SpringApplicationBuilder(Bootstrap.class).run(
@@ -76,9 +81,9 @@ class AStorageTestExplainsItsOriginalFailureIT {
                     var events = new ListAppender<ILoggingEvent>();
                     events.start(); logger.setLevel(ch.qos.logback.classic.Level.WARN); logger.addAppender(events);
                     try {
-                        for (String failure : List.of("authentication", "permissions")) {
+                        for (String failure : List.of("authentication", "permissions", "indexes")) {
                             events.list.clear();
-                            String rejectedUri = uri(mongo, failure.equals("authentication") ? "writer" : "denied",
+                            String rejectedUri = uri(mongo, failure.equals("authentication") ? "writer" : failure.equals("permissions") ? "denied" : "noindex",
                                     failure.equals("authentication") ? REJECTED : PASSWORD, DATABASE);
                             var request = Map.of("operationId", setup.scope().operationId(), "generation", setup.scope().generation(),
                                     "candidate", candidate(mongo, rejectedUri), "layer", "CACHE");
@@ -87,16 +92,18 @@ class AStorageTestExplainsItsOriginalFailureIT {
                                 assertThat(answer.getStatusCode().value()).as(String.valueOf(body)).isEqualTo(400);
                                 return body;
                             });
-                            String expectedCause = failure.equals("authentication") ? "TS0480003" : "TS0470003";
+                            String expectedCause = failure.equals("authentication") ? "TS0480003"
+                                    : failure.equals("permissions") ? "TS0470003" : "TS0470002";
                             assertThat(response).containsEntry("code", "TS0210026");
                             assertThat((Map<String, Object>) response.get("params")).containsEntry("layer", "CACHE").containsEntry("causeCode", expectedCause);
                             assertThat(events.list).singleElement().satisfies(event -> {
                                 assertThat(event.getFormattedMessage()).contains("operationId=" + setup.scope().operationId(),
                                         "generation=" + setup.scope().generation(), "layer=CACHE", "causeCode=" + expectedCause,
-                                        failure.equals("authentication") ? "step=CONNECT" : "step=LIST_COLLECTIONS",
+                                        failure.equals("authentication") ? "step=CONNECT"
+                                                : failure.equals("permissions") ? "step=LIST_COLLECTIONS" : "step=TRANSACTIONAL_PERMISSIONS",
                                         failure.equals("authentication") ? "cause_code=18" : "driver_code=13",
                                         failure.equals("authentication") ? "driver_type=SECURITY" : "driver_type=COMMAND")
-                                        .doesNotContain(PASSWORD, REJECTED, "mongodb://", "writer", "denied");
+                                        .doesNotContain(PASSWORD, REJECTED, "mongodb://", "writer", "denied", "noindex");
                                 assertThat(event.getThrowableProxy()).isNull();
                             });
                             assertThat(response.toString()).doesNotContain(PASSWORD, REJECTED, "mongodb://");

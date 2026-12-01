@@ -15,6 +15,12 @@ final class MongoProbeDiagnostics {
         return new StorageProbeFailure(classified.code(), classified.args(), step, type(original), original.getCode(),
                 type(cause), cause instanceof MongoException mongo ? mongo.getCode() : -1);
     }
+    static StorageProbeFailure listCollectionsFailure(MongoException original, String database) {
+        var classified = original.getCode() == 13
+                ? new TapstateException(StoreError.CACHE_LIST_COLLECTIONS_DENIED, java.util.Map.of("database", database), null)
+                : StoreIo.coded(original);
+        return capture(classified, StorageProbeFailure.Step.LIST_COLLECTIONS, original);
+    }
     private static StorageProbeFailure.DriverType type(Throwable failure) {
         if (failure == null) return StorageProbeFailure.DriverType.NONE;
         if (failure instanceof MongoSecurityException) return StorageProbeFailure.DriverType.SECURITY;

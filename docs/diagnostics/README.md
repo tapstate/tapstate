@@ -347,7 +347,8 @@ code together with the failed probe step and bounded driver type/numeric evidenc
 of driver objects and arbitrary text are excluded from this internal evidence as well.
 
 Exercise the real HTTP storage test with rejected credentials and an authenticated account
-without `listCollections`, followed by a permitted account. The refusal must retain the
+without `listCollections`, an account that can list collections but cannot create indexes,
+then a permitted account. The refusal must retain the
 respective cause, the operator must find numeric authentication/permission evidence in the
 same operation's log, and successful retesting must leave no probe namespace or configuration
 binding. Preserve quota, unknown outcome and original-operation recovery behavior.

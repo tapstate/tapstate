@@ -56,6 +56,7 @@ import org.bson.Document;
  * lands later.
  */
 public final class MongoConnection implements AutoCloseable {
+    private static final String DATABASE_ARGUMENT = "database";
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(MongoConnection.class);
 
     /** The database used when the connection URI names none. */
@@ -184,7 +185,7 @@ public final class MongoConnection implements AutoCloseable {
                             || collection.updateOne(session, new Document("_id", id),
                                     new Document("$set", new Document(PROBE_VALUE_FIELD, "updated"))).getModifiedCount() != 1
                             || collection.deleteOne(session, new Document("_id", id)).getDeletedCount() != 1) {
-                        throw new TapstateException(StoreError.DATABASE_ACCESS_FAILED, Map.of("database", database), null);
+                        throw new TapstateException(StoreError.DATABASE_ACCESS_FAILED, Map.of(DATABASE_ARGUMENT, database), null);
                     }
                 } catch (RuntimeException | Error failure) {
                     // Preserve a programmer defect rather than allowing cleanup to replace it.
@@ -195,7 +196,7 @@ public final class MongoConnection implements AutoCloseable {
                 session.abortTransaction();
             } catch (MongoException unavailable) {
                 // Driver messages can contain credentials. Only the already validated database name travels out.
-                throw new TapstateException(StoreError.DATABASE_ACCESS_FAILED, Map.of("database", database), null);
+                throw new TapstateException(StoreError.DATABASE_ACCESS_FAILED, Map.of(DATABASE_ARGUMENT, database), null);
             }
         }
     }
@@ -230,7 +231,7 @@ public final class MongoConnection implements AutoCloseable {
                         new Document("$set", new Document(PROBE_VALUE_FIELD, "updated"))).getModifiedCount() != 1
                         || collection.deleteOne(session, new Document("_id", id)).getDeletedCount() != 1) {
                     throw new TapstateException(StoreError.DATABASE_ACCESS_FAILED,
-                            Map.of("database", databaseName), null);
+                            Map.of(DATABASE_ARGUMENT, databaseName), null);
                 }
             } finally {
                 if (session.hasActiveTransaction()) session.abortTransaction();
@@ -238,9 +239,26 @@ public final class MongoConnection implements AutoCloseable {
         } catch (MongoException refused) {
             var classified = StoreIo.coded(refused);
             if (classified.code() == IoError.STORE_QUOTA_EXCEEDED) throw classified;
-            throw MongoProbeDiagnostics.capture(new TapstateException(StoreError.DATABASE_ACCESS_FAILED, Map.of("database", databaseName), null),
+            throw MongoProbeDiagnostics.capture(new TapstateException(StoreError.DATABASE_ACCESS_FAILED, Map.of(DATABASE_ARGUMENT, databaseName), null),
                     io.tapstate.spi.store.StorageProbeFailure.Step.TRANSACTIONAL_PERMISSIONS, refused);
         }
+    }
+
+    static TapstateException connectionFailure(MongoException e, String target) {
+        // Classify explicit server authentication results. The driver also wraps SASL socket failures
+        // in MongoSecurityException; those remain connectivity failures.
+        var authenticationFailure = e instanceof com.mongodb.MongoSecurityException
+                && e.getCause() instanceof com.mongodb.MongoCommandException command ? command : null;
+        var failure = authenticationFailure != null && authenticationFailure.getErrorCode() == 334 ? unsupportedStorage()
+                : authenticationFailure != null && (authenticationFailure.getErrorCode() == 18 || authenticationFailure.getErrorCode() == 8000) ? StoreIo.coded(e)
+                : new TapstateException(StoreError.UNREACHABLE, Map.of("target", target), null);
+        // Driver messages and causes can contain credentials. Log only bounded type and numeric metadata.
+        Throwable cause = e.getCause();
+        LOG.warn("Storage connection check failed [code={}, driver_type={}, driver_code={}, cause_type={}, cause_code={}]",
+                failure.code().code(), e.getClass().getSimpleName(), e.getCode(),
+                cause == null ? "none" : cause.getClass().getSimpleName(),
+                cause instanceof MongoException mongo ? mongo.getCode() : -1);
+        return MongoProbeDiagnostics.capture(failure, io.tapstate.spi.store.StorageProbeFailure.Step.CONNECT, e);
     }
 
     /** Verifies existing Source envelopes and logical identity before handing out the store connection. */
@@ -290,20 +308,7 @@ public final class MongoConnection implements AutoCloseable {
             if (opened != null) {
                 opened.close();
             }
-            // Classify explicit server authentication results. The driver also wraps SASL socket failures
-            // in MongoSecurityException; those remain connectivity failures.
-            var authenticationFailure = e instanceof com.mongodb.MongoSecurityException
-                    && e.getCause() instanceof com.mongodb.MongoCommandException command ? command : null;
-            var failure = authenticationFailure != null && authenticationFailure.getErrorCode() == 334 ? unsupportedStorage()
-                    : authenticationFailure != null && (authenticationFailure.getErrorCode() == 18 || authenticationFailure.getErrorCode() == 8000) ? StoreIo.coded(e)
-                    : new TapstateException(StoreError.UNREACHABLE, Map.of("target", target), null);
-            // Driver messages and causes can contain credentials. Log only bounded type and numeric metadata.
-            Throwable cause = e.getCause();
-            LOG.warn("Storage connection check failed [code={}, driver_type={}, driver_code={}, cause_type={}, cause_code={}]",
-                    failure.code().code(), e.getClass().getSimpleName(), e.getCode(),
-                    cause == null ? "none" : cause.getClass().getSimpleName(),
-                    cause instanceof MongoException mongo ? mongo.getCode() : -1);
-            throw MongoProbeDiagnostics.capture(failure, io.tapstate.spi.store.StorageProbeFailure.Step.CONNECT, e);
+            throw connectionFailure(e, target);
         }
         // A replica-set member reports setName; a sharded router reports msg=isdbgrid.
         // A standalone server reports neither and cannot host checkpoint transactions.

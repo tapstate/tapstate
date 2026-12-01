@@ -2,12 +2,10 @@ package io.tapstate.adapters.mongostore;
 
 import com.mongodb.MongoException;
 import com.mongodb.client.MongoDatabase;
-import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.spi.store.StorageConnectionProbe;
 import java.security.SecureRandom;
 import java.time.Duration;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -41,10 +39,7 @@ public final class MongoStorageConnectionProbe implements StorageConnectionProbe
             try {
                 occupied = hasCollections(connection.database());
             } catch (MongoException unavailable) {
-                var classified = unavailable.getCode() == 13
-                        ? new TapstateException(StoreError.CACHE_LIST_COLLECTIONS_DENIED, Map.of("database", database), null)
-                        : StoreIo.coded(unavailable);
-                throw MongoProbeDiagnostics.capture(classified, io.tapstate.spi.store.StorageProbeFailure.Step.LIST_COLLECTIONS, unavailable);
+                throw MongoProbeDiagnostics.listCollectionsFailure(unavailable, database);
             }
             if (occupied) {
                 Optional<String> suggestion = CacheDatabaseSuggestions.find(database,
