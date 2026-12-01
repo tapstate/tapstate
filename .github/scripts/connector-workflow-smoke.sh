@@ -10,6 +10,28 @@ root=pathlib.Path(os.environ['CONNECTOR_WORKFLOW_ROOT'])
 workflow=(root/'.github/workflows/real-connectors.yml').read_text()
 nightly=(root/'.github/workflows/nightly-test.yml').read_text()
 release=(root/'.github/workflows/release.yml').read_text()
+maven=(root/'.github/workflows/nightly-maven.yml').read_text()
+prewarm=(root/'.github/workflows/nightly-maven-prewarm.yml').read_text()
+reactor=(root/'.github/workflows/reactor-regression.yml').read_text()
+
+def check_shared_maven(maven, prewarm, nightly, reactor):
+    assert "options: [resume, clean]" in prewarm and "default: resume" in prewarm
+    assert "GITHUB_REF" in prewarm and "github.event.repository.default_branch" in prewarm
+    assert "uses: ./.github/workflows/nightly-maven.yml" in prewarm and "uses: ./.github/workflows/nightly-maven.yml" in nightly
+    assert "mode: ${{ inputs.mode }}" in prewarm and "mode: ${{ inputs.mode }}" not in nightly
+    assert "needs: [source, maven-inputs]" in nightly and "needs: [prepare, maven-inputs]" in nightly
+    assert "github.run_attempt != 1" in maven and "github.run_attempt == 1" in maven
+    assert "if: inputs.mode != 'clean' &&" in maven
+    assert "if: inputs.mode == 'resume'" in maven
+    assert "nightly-reactor-v1-verified-" in maven and "nightly-reactor-v1-progress-" in maven
+    assert "name: connector-maven-inputs" in maven and "name: connector-maven-inputs" in reactor
+    assert maven.index("actions/cache/restore@v4") < maven.index("connector-maven-inputs.sh prepare")
+    assert maven.index("connector-maven-inputs.sh prepare") < maven.index("actions/cache/save@v4")
+    assert "if: steps.maven-inputs.outputs.refreshed == 'true'" in maven
+    assert "&& inputs.mode != 'nightly' && steps.maven-inputs.outcome == 'failure'" in maven
+    assert 'connector-maven-inputs.sh restore' in reactor and 'mvn -B -T 2 -o' in reactor
+    assert 'MAVEN_ARGS="-o ' in reactor and 'cache: maven' not in reactor
+
 def check(text):
     # Conventional top-level job blocks; comments cannot supply an executable gate.
     text='\n'.join(line.split('#',1)[0] for line in text.splitlines() if not line.lstrip().startswith('#'))
@@ -34,22 +56,16 @@ def check(text):
     assert 'run: test "$SHARD_RESULT" = success' in aggregate
     assert 'run: .github/scripts/witness-gate.sh' in aggregate
     assert 'shard: [shard-1, shard-2, shard-3, shard-4, shard-5, shard-6, shard-7, shard-8, shard-9, shard-10]' in witness and 'fail-fast: false' in witness
-    assert 'needs: [connector-plan, connector-jars, connector-maven]' in witness
-    maven=jobs['connector-maven']
-    for job in (maven, witness):
-        assert 'run: bash .github/scripts/setup-ci-maven.sh' in job
-    assert 'name: connector-maven-inputs' in maven and 'name: connector-maven-inputs' in witness
-    assert 'github.run_attempt != 1' in maven and 'github.run_attempt == 1' in maven
-    assert maven.index('actions/cache/restore@v4') < maven.index('connector-maven-inputs.sh prepare')
-    assert maven.index('connector-maven-inputs.sh prepare') < maven.index('actions/cache/save@v4')
-    assert "if: steps.maven-inputs.outputs.refreshed == 'true'" in maven
+    assert 'needs: [connector-plan, connector-jars]' in witness
+    assert 'run: bash .github/scripts/setup-ci-maven.sh' in witness
+    assert 'name: connector-maven-inputs' in witness
     assert witness.index('connector-maven-inputs.sh restore') < witness.index('-DskipTests install')
     steps = re.split(r'^      - ', witness, flags=re.M)[1:]
     install, = (step for step in steps if '-DskipTests install' in step)
     run, = (step for step in steps if 'connector-witnesses.sh run --input-mode' in step)
     for step, expected_args in (
-        (install, '-o'),
-        (run, '-o -Dapi.version=1.44 -Dtapstate.e2e.connectors-dir=${{ runner.temp }}/connectors '
+        (install, '-o --settings ${{ runner.temp }}/connector-maven/mirror-settings.xml'),
+        (run, '-o --settings ${{ runner.temp }}/connector-maven/mirror-settings.xml -Dapi.version=1.44 -Dtapstate.e2e.connectors-dir=${{ runner.temp }}/connectors '
               '-Dtapstate.dummy.jar=${{ runner.temp }}/cloud-test-release/connectors/dummy-connector.jar'),
     ):
         env, = re.findall(r'^        env:\n((?:^          [^\n]*\n)+)', step, re.M)
@@ -88,7 +104,7 @@ def check(text):
             assert '--checkout "$RUNNER_TEMP/connector-source" --checkout "$RUNNER_TEMP/connector-enterprise-source"' in line
     assert "workflow_call:" in text and "workflow_dispatch:" not in text and "schedule:" not in text
     assert 'SOURCE_SHA: ${{ inputs.source-sha }}' in text
-    assert text.count('ref: ${{ inputs.source-sha }}') == 5
+    assert text.count('ref: ${{ inputs.source-sha }}') == 4
     assert jars.count('--source-sha "$SOURCE_SHA"') == 3
     assert "name: ${{ inputs.connector-inputs == 'release' && 'real-connectors-release' || 'real-connectors' }}" in aggregate
     assert 'name: connector-input-identity' in jars and 'name: connector-input-identity' in aggregate
@@ -104,6 +120,16 @@ def check(text):
             assert "if: env.CONNECTOR_INPUT_MODE == 'upstream'" in block, 'upstream build step can run in Release mode'
     assert '-Dit.test=' not in text  # No second selector list can drift from source inventory.
 check(workflow)
+check_shared_maven(maven, prewarm, nightly, reactor)
+for guarded in ("if: inputs.mode != 'clean' &&", "if: inputs.mode == 'resume'",
+                "&& inputs.mode != 'nightly' && steps.maven-inputs.outcome == 'failure'",
+                "if: steps.maven-inputs.outputs.refreshed == 'true'"):
+    try:
+        check_shared_maven(maven.replace(guarded, "if: always()"), prewarm, nightly, reactor)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("Shared Maven workflow failed to reject: " + guarded)
 assert 'options: [upstream, release]' in nightly and 'default: upstream' in nightly
 assert 'uses: ./.github/workflows/real-connectors.yml' in nightly
 assert "inputs.connector-inputs != 'release'" in nightly
@@ -117,7 +143,6 @@ mutations = [
     ('name: connector-maven-inputs', 'name: unbound-maven-inputs'),
     ('connector-maven-inputs.sh restore', 'true'),
     ('MAVEN_ARGS: -o', 'MAVEN_ARGS:'),
-    ("if: steps.maven-inputs.outputs.refreshed == 'true'", 'if: always()'),
     ('--inputs "$RUNNER_TEMP/connectors/connector-inputs.json"', ''),
     ('--inputs "$RUNNER_TEMP/connector-input-identity/connector-inputs.json"', ''),
     ("if: env.CONNECTOR_INPUT_MODE == 'upstream'", "if: true"),
@@ -145,13 +170,14 @@ for before,after in mutations:
     try: check(mutated)
     except (AssertionError,KeyError,ValueError): pass
     else: raise AssertionError('workflow mutation survived: '+before)
+offline_settings = 'MAVEN_ARGS: -o --settings ${{ runner.temp }}/connector-maven/mirror-settings.xml'
 moved_offline = workflow.replace(
-    '        env:\n          MAVEN_ARGS: -o\n        run: mvn', '        run: mvn', 1
+    f'        env:\n          {offline_settings}\n        run: mvn', '        run: mvn', 1
 ).replace(
     '      - name: Restore verified Maven dependencies\n',
-    '      - name: Restore verified Maven dependencies\n        env:\n          MAVEN_ARGS: -o\n', 1
+    f'      - name: Restore verified Maven dependencies\n        env:\n          {offline_settings}\n', 1
 )
-assert 'MAVEN_ARGS: -o\n' in moved_offline and moved_offline != workflow
+assert moved_offline != workflow
 try:
     check(moved_offline)
 except (AssertionError, ValueError):
