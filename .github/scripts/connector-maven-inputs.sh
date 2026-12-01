@@ -73,7 +73,7 @@ esac
 preparation_deadline=$((SECONDS + 65 * 60))
 
 run_maven() {
-  local attempt=1 status remaining limit=720 offline=false
+  local attempt=1 status remaining timed_out limit=720 offline=false
   if [[ "$1" == -o ]]; then
     limit=480
     offline=true
@@ -90,14 +90,21 @@ run_maven() {
     if (( remaining > limit )); then
       remaining=$limit
     fi
-    if timeout --kill-after=10s "${remaining}s" mvn -B -Dstyle.color=never "$@" > "$work/maven.log" 2>&1; then
+    if LANGUAGE=C timeout --verbose --kill-after=10s "${remaining}s" \
+         mvn -B -Dstyle.color=never "$@" > "$work/maven.log" 2>&1; then
       cat "$work/maven.log"
       return
     else
       status=$?
     fi
     cat "$work/maven.log" >&2
-    if [[ "$status" == 124 ]]; then
+    timed_out=false
+    # Status 137 alone can also come from a kill outside the timeout supervisor.
+    if [[ "$status" == 124 ]] || {
+      [[ "$status" == 137 ]] &&
+        grep -Eq '^g?timeout: sending signal KILL to command ' "$work/maven.log"
+    }; then
+      timed_out=true
       echo "Maven command reached its time limit after ${remaining}s." >&2
     fi
     if [[ "$attempt" == 3 ]]; then
@@ -120,12 +127,14 @@ for marker in repository.rglob("*.lastUpdated"):
                                   if not any(url in line for url in central)))
 PY
       sleep "$((attempt * 5))"
-    elif [[ "$status" == 124 && "$offline" == false ]] &&
+    elif [[ "$timed_out" == true && "$offline" == false ]] &&
          grep -Fq '[INFO] Downloaded from ' "$work/maven.log"; then
-      "${helper[@]}" discard-untracked "$repo" || return
       echo "Maven downloaded dependencies before timing out. Retrying with the same repository."
     else
       return "$status"
+    fi
+    if [[ "$timed_out" == true ]]; then
+      "${helper[@]}" discard-untracked "$repo" || return
     fi
     attempt=$((attempt + 1))
   done
