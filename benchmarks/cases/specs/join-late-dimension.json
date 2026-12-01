@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "graph": [
+    {
+      "id": "join-facts",
+      "operator": "join"
+    }
+  ],
+  "inputs": {
+    "facts": {
+      "rows": {
+        "snapshot": "profile snapshot target",
+        "incremental": "initial mutable-key target"
+      },
+      "primary_key": "id",
+      "receives_changes": false,
+      "key_space": "consecutive integers",
+      "trial_rows": 10000,
+      "join_key": "dimension_id",
+      "required_fields": {
+        "payload": "string"
+      }
+    },
+    "dimensions": {
+      "primary_key": "id",
+      "trial_rows": 1000,
+      "receives_changes": true,
+      "required_fields": {
+        "score": "integer"
+      }
+    }
+  },
+  "parameters": {
+    "engine": "builtin",
+    "match_percent": 10,
+    "dimension_distribution": "uniform",
+    "output_key": "fact id",
+    "dimension_keys": "unique",
+    "initial_state": "Load a known matched subset and unmatched facts grouped four per future dimension; capture readiness before inserting new dimensions.",
+    "join_variant": "late-dimension",
+    "operations": [
+      "insert"
+    ],
+    "facts_per_late_dimension": 4
+  },
+  "expected": {
+    "readback": [
+      "Independently join all final facts to dimensions and compare exact target keys and projected values.",
+      "Verify that every inserted dimension completes all four corresponding facts and that facts awaiting other dimensions remain absent."
+    ]
+  },
+  "completion": {
+    "target_unit": "joined fact group per inserted dimension",
+    "evidence": "Actual acknowledgement for every expected target unit. A separate readback checks expected keys and values."
+  }
+}

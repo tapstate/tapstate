@@ -28,8 +28,47 @@ final class ObservedMongoConnectorJar {
         return build(original, witness, delegate, "mongo-write-witness-path.txt", wrapperVersion);
     }
 
-    static byte[] buildLatencyProbe(byte[] original, Path witness, Path delegate) throws IOException, URISyntaxException {
-        return build(original, witness, delegate, "mongo-latency-witness-path.txt", null);
+    static byte[] buildLatencyProbe(byte[] original, Path witness, Path delegate, boolean multipleInputs, boolean unwind,
+            boolean aggregateLatency, boolean nestLatency, boolean joinDimensionLatency) throws IOException, URISyntaxException {
+        if (joinDimensionLatency) {
+            return build(original, witness, delegate, "mongo-join-dimension-live-witness-path.txt", null);
+        }
+        if (nestLatency) {
+            return build(original, witness, delegate, "mongo-nest-live-witness-path.txt", null);
+        }
+        if (aggregateLatency) {
+            return build(original, witness, delegate, "mongo-aggregate-live-witness-path.txt", null);
+        }
+        String resource;
+        if (unwind) {
+            resource = "mongo-unwind-latency-witness-path.txt";
+        } else {
+            resource = multipleInputs ? "mongo-union-latency-witness-path.txt" : "mongo-latency-witness-path.txt";
+        }
+        return build(original, witness, delegate, resource, null);
+    }
+
+    static byte[] buildBacklogProbe(byte[] original, Path witness, Path delegate, BenchmarkBacklogProbe.Mode mode)
+            throws IOException, URISyntaxException {
+        String resource = switch (mode) {
+            case UNWIND -> "mongo-unwind-backlog-witness-path.txt";
+            case AGGREGATE -> "mongo-aggregate-backlog-witness-path.txt";
+            case NEST -> "mongo-nest-backlog-witness-path.txt";
+            default -> "mongo-backlog-witness-path.txt";
+        };
+        return build(original, witness, delegate, resource, null);
+    }
+
+    static byte[] buildSnapshotProbe(byte[] original, Path witness, Path delegate, BenchmarkSnapshotProbe.Mode mode)
+            throws IOException, URISyntaxException {
+        String resource = switch (mode) {
+            case DIRECT -> "mongo-snapshot-witness-path.txt";
+            case FILTERED, JOIN -> "mongo-filter-snapshot-witness-path.txt";
+            case UNWIND -> "mongo-unwind-snapshot-witness-path.txt";
+            case AGGREGATE -> "mongo-aggregate-snapshot-witness-path.txt";
+            case NEST -> "mongo-nest-snapshot-witness-path.txt";
+        };
+        return build(original, witness, delegate, resource, null);
     }
 
     private static byte[] build(byte[] original, Path witness, Path delegate, String resourceName, String wrapperVersion)

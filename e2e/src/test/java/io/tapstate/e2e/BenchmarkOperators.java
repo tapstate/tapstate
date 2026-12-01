@@ -37,7 +37,10 @@ final class BenchmarkOperators {
                     Map.of("records", requestedRows);
             case "unwind-basic" -> Map.of("parents", requestedRows);
             case "union-basic" -> Map.of("left", positive(requestedRows / 2), "right", requestedRows - requestedRows / 2);
-            case "join-basic", "join-steady-state", "join-lifecycle-release" -> Map.of("facts", requestedRows, "dimensions", Math.max(1, requestedRows / 10));
+            case "join-basic", "join-steady-state", "join-lifecycle-release", "join-late-dimension" ->
+                    Map.of("facts", requestedRows, "dimensions", Math.max(1, requestedRows / 10));
+            case "join-rekey", "join-composite-key" ->
+                    Map.of("facts", requestedRows, "dimensions", Math.max(2, requestedRows / 10));
             case "join-hot-update" -> Map.of("facts", Math.multiplyExact(requestedRows, 10), "dimensions", requestedRows);
             case "nest-fanout" -> {
                 if (requestedRows < 4 || requestedRows % 4 != 0) {
@@ -75,7 +78,8 @@ final class BenchmarkOperators {
         return switch (scenario) {
             case "unwind-basic" -> List.of("parents");
             case "union-basic" -> List.of("left", "right");
-            case "join-basic", "join-hot-update", "join-steady-state", "join-lifecycle-release" -> List.of("facts");
+            case "join-basic", "join-hot-update", "join-steady-state", "join-lifecycle-release",
+                    "join-rekey", "join-composite-key", "join-late-dimension" -> List.of("facts");
             case "nest-basic", "nest-child-update", "nest-fanout" -> List.of("roots");
             case "aggregate-basic" -> List.of(nodes.getLast());
             default -> List.of("records");
@@ -92,12 +96,20 @@ final class BenchmarkOperators {
                     "path", "items", "element_key", "k", "element_type", "json",
                     "source_id_field", PARENT, "include_array_index", ORDINAL));
             case "union-basic" -> List.of(Map.of("id", first, "from", List.of("left", "right"), "type", "union"));
-            case "join-basic", "join-hot-update", "join-steady-state", "join-lifecycle-release" -> List.of(Map.of(
+            case "join-basic", "join-hot-update", "join-steady-state", "join-lifecycle-release",
+                    "join-rekey", "join-late-dimension" -> List.of(Map.of(
                     "id", first, "type", "join", "engine", "builtin", "from", Map.of("f", "facts", "d", "dimensions"),
                     "sql", """
                             SELECT f._id AS _id, f.dimension_id AS dimension_id,
                                    f.payload AS fact_value, d.score AS dimension_value
                             FROM f JOIN d ON f.dimension_id = d._id
+                            """));
+            case "join-composite-key" -> List.of(Map.of(
+                    "id", first, "type", "join", "engine", "builtin", "from", Map.of("f", "facts", "d", "dimensions"),
+                    "sql", """
+                            SELECT f._id AS _id, f.dimension_id AS dimension_id, f.tenant_id AS tenant_id,
+                                   f.payload AS fact_value, d.score AS dimension_value
+                            FROM f JOIN d ON f.dimension_id = d.customer_id AND f.tenant_id = d.tenant_id
                             """));
             case "nest-basic", "nest-child-update", "nest-fanout" -> List.of(nest(first, "roots", "_id"));
             case "aggregate-basic" -> List.of(Map.of("id", first, "from", List.of("records"),
@@ -177,7 +189,7 @@ final class BenchmarkOperators {
                 : BenchmarkOperatorOracle.expected(scenario, byTable);
     }
 
-    private int aggregateGroupCount() {
+    int aggregateGroupCount() {
         return specification.getDocument("parameters").getInt32("group_count").getValue();
     }
 
