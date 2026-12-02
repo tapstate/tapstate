@@ -8,6 +8,7 @@ python3 - <<'PY'
 import os,pathlib,re
 root=pathlib.Path(os.environ['CONNECTOR_WORKFLOW_ROOT'])
 workflow=(root/'.github/workflows/real-connectors.yml').read_text()
+workflow=workflow.replace('${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} ', '')
 nightly=(root/'.github/workflows/nightly-test.yml').read_text()
 release=(root/'.github/workflows/release.yml').read_text()
 maven=(root/'.github/workflows/nightly-maven.yml').read_text()
@@ -54,8 +55,8 @@ def check(text):
     assert 'connector-witnesses.sh verify --input-mode' in aggregate and 'merge-multiple: true' in aggregate
     assert 'SHARD_RESULT: ${{ needs.connector-witnesses.result }}' in aggregate
     assert 'run: test "$SHARD_RESULT" = success' in aggregate
-    assert 'run: .github/scripts/witness-gate.sh' in aggregate
-    assert 'shard: [shard-1, shard-2, shard-3, shard-4, shard-5, shard-6, shard-7, shard-8, shard-9, shard-10]' in witness and 'fail-fast: false' in witness
+    assert '.github/scripts/witness-gate.sh\n' in aggregate and '--manifest-only' in aggregate
+    assert 'matrix: ${{ fromJSON(needs.connector-plan.outputs.matrix) }}' in witness and 'fail-fast: false' in witness
     assert 'needs: [connector-plan, connector-jars]' in witness
     assert 'run: bash .github/scripts/setup-ci-maven.sh' in witness
     assert 'name: connector-maven-inputs' in witness
@@ -148,7 +149,7 @@ mutations = [
     ("if: env.CONNECTOR_INPUT_MODE == 'upstream'", "if: true"),
     ('    if: always()', '    if: success()'),
     ('connector-witnesses.sh verify --input-mode','true # connector-witnesses.sh verify --input-mode'),
-    ('shard: [shard-1, shard-2, shard-3, shard-4, shard-5, shard-6, shard-7, shard-8, shard-9, shard-10]','shard: [shard-1, shard-2, shard-3]'),
+    ('matrix: ${{ fromJSON(needs.connector-plan.outputs.matrix) }}','matrix: {shard: [shard-1]}'),
     ('connector-cache.sh verify','connector-cache.sh key'),
     ('connector-cache.sh prepare --modules "$CONNECTOR_MODULES"', 'connector-cache.sh prepare'),
     ('scripts/build-real-connectors.sh --modules "$CONNECTOR_MODULES"', 'scripts/build-real-connectors.sh'),

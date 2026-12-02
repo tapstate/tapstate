@@ -41,6 +41,30 @@ class ActionsRunTest(unittest.TestCase):
                 self.assertFalse(actions_run.eligible_event("workflow_run", changed, 1))
         self.assertTrue(actions_run.eligible_event("workflow_dispatch", {}, 1))
 
+    def test_new_daily_chain_keeps_basic_wait_and_root_date_separate(self):
+        now = datetime.fromisoformat('2026-12-03T02:00:00+00:00')
+        root = dict(id=10,event='schedule',run_attempt=1,status='completed',conclusion='failure',
+                    created_at='2026-12-02T10:00:00+00:00',updated_at='2026-12-03T01:00:00+00:00',
+                    head_sha='a'*40,head_branch='main',head_repository={'id':42},
+                    path='.github/workflows/nightly-feature-test.yml')
+        basic = dict(id=11,event='workflow_run',run_attempt=1,status='in_progress',
+                     created_at='2026-12-03T01:01:00+00:00',head_sha='b'*40,head_branch='main',
+                     head_repository={'id':42},path='.github/workflows/nightly-basic-test.yml',
+                     display_title='Full Nightly Basic Test @ '+'a'*40+' | Feature 10/1')
+        values = actions_health.observations(now,[root],[],{},[basic])
+        self.assertEqual(values[0]['status'],'basic-running')
+        self.assertEqual(values[0]['due_at'],'2026-12-02T10:00:00+00:00')
+        self.assertEqual(actions_health.observations(now,[root],[],{},[])[0]['status'],'missing-basic')
+        basic['event']='workflow_dispatch'
+        self.assertEqual(actions_health.observations(now,[root],[],{},[basic])[0]['status'],'missing-basic')
+
+    def test_run_inventory_reads_all_pages(self):
+        page=[{'id':n} for n in range(100)]
+        with patch.object(actions_watch,'api',side_effect=[{'workflow_runs':page},{'workflow_runs':[{'id':100}]}]) as query:
+            runs=actions_watch.workflow_runs('o/r','workflows/test.yml/runs?per_page=100')
+        self.assertEqual(len(runs),101)
+        self.assertTrue(query.call_args.args[1].endswith('&page=2'))
+
     def test_manual_inputs_map_to_the_shared_selector(self):
         self.assertEqual([], actions_run.selection("all"))
         self.assertEqual(["--where", "group=nest"], actions_run.selection("group", group="nest"))
@@ -118,8 +142,11 @@ class ActionsRunTest(unittest.TestCase):
                     patch.object(actions_run.baseline, "pin", return_value={"status": "unavailable"}), \
                     patch.object(actions_run.subprocess, "run", side_effect=allocate):
                 self.assertEqual(1, actions_run.prepare(args, "workflow_dispatch", {}, attempt, run))
+                rendered = summary.read_text().splitlines()
+                self.assertEqual("<details><summary>Planned performance cases</summary>", rendered[0])
                 self.assertIn("| nest.snapshot.fanout.wide@2 | wide | 3 | Yes | - | missing whole-case estimate |",
-                              summary.read_text())
+                              rendered)
+                self.assertEqual("</details>", rendered[-1])
                 self.assertFalse(matrix.exists())
                 manifest.update(scale="qualification", unallocated=[])
                 args.output = root / "qualification"
@@ -546,13 +573,13 @@ class ActionsRunTest(unittest.TestCase):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as d:
                 output = Path(d) / "health"
                 with patch.object(actions_watch, "api", side_effect=[
-                    {"workflow_runs": [nightly]}, {"workflow_runs": [run]}, run, dict(run, status=status),
+                    {"workflow_runs": [nightly]}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": [run]}, run, dict(run, status=status),
                 ]) as api, patch.object(actions_watch.subprocess, "run", side_effect=error), \
                         patch.object(actions_watch, "trusted_artifacts", return_value=[]), \
                         patch.object(actions_watch, "latest_state",
                                      return_value={"active": {}, "updated_at": now.isoformat()}):
                     actions_watch.prepare(output, "example/repo", "main", now=now)
-                self.assertEqual(4, api.call_count)
+                self.assertEqual(6, api.call_count)
                 health = catalog.read_json(output / "health.json")
                 self.assertEqual(bool(health["cancellation_errors"]), status == "in_progress")
                 self.assertTrue((output / "card.json").is_file())
@@ -572,7 +599,7 @@ class ActionsRunTest(unittest.TestCase):
             unavailable = subprocess.CalledProcessError(1, "gh", stderr=b"gh: missing (HTTP 404)\n")
             with patch.object(actions_watch, "trusted_artifacts", side_effect=unavailable), \
                     patch.object(actions_watch, "api", side_effect=[
-                        {"workflow_runs": [nightly]}, {"workflow_runs": [original]},
+                        {"workflow_runs": [nightly]}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": [original]},
                         {"jobs": [{"name": "measure (0)", "status": "queued"}]}, original,
                     ]), patch.object(actions_watch.subprocess, "run") as cancel:
                 actions_watch.prepare(root / "cancel", "example/repo", "main", now=now)
@@ -589,7 +616,7 @@ class ActionsRunTest(unittest.TestCase):
                 output = root / f"poll-{index}"
                 with patch.object(actions_watch, "trusted_artifacts", return_value=[({}, source)]), \
                         patch.object(actions_watch, "api", side_effect=[
-                            {"workflow_runs": [nightly]}, {"workflow_runs": [completed]}, completed,
+                            {"workflow_runs": [nightly]}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": [completed]}, completed,
                         ]), patch.object(actions_watch, "artifact", side_effect=lambda _, __, name, ___:
                                          prior if name == "performance-health-observation" else {}):
                     actions_watch.prepare(output, "example/repo", "main", now=now + timedelta(minutes=10))
@@ -649,7 +676,7 @@ class ActionsRunTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "health"
             with patch.object(actions_watch, "api", side_effect=[
-                {"workflow_runs": nightlies}, {"workflow_runs": runs},
+                {"workflow_runs": nightlies}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": runs},
             ]), patch.object(actions_watch, "trusted_artifacts", return_value=[]), \
                     patch.object(actions_watch, "read_scheduled_report", side_effect=forbidden), \
                     patch.object(actions_watch, "stop_expiring_run", return_value=receipt) as cancel:

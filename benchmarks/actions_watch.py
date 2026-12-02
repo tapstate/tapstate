@@ -25,6 +25,17 @@ def api(repository, path):
     return json.loads(output)
 
 
+def workflow_runs(repository, path):
+    rows = []
+    page = 1
+    while True:
+        result = api(repository, path + f'&page={page}')['workflow_runs']
+        rows.extend(result)
+        if len(result) < 100:
+            return rows
+        page += 1
+
+
 HEALTH_PATH = ".github/workflows/pipeline-performance-health.yml"
 ARTIFACT_LIMIT = 16 * 1024 * 1024
 REPORT_NAME = "performance-report-1"
@@ -226,15 +237,20 @@ def stop_expiring_run(repository, performance, now):
 def prepare(output, repository, branch, *, now=None):
     now = now or datetime.now(timezone.utc)
     recent = (now - timedelta(days=2)).date().isoformat()
-    nightlies = api(repository, f"workflows/nightly-test.yml/runs?branch={branch}&event=schedule"
-                                f"&created=%3E%3D{recent}&per_page=25")["workflow_runs"]
-    runs = api(repository, f"workflows/pipeline-performance.yml/runs?branch={branch}&event=workflow_run"
-                            f"&created=%3E%3D{recent}&per_page=100")["workflow_runs"]
+    nightlies = workflow_runs(repository, f"workflows/nightly-test.yml/runs?branch={branch}&event=schedule"
+                                f"&created=%3E%3D{recent}&per_page=100")
+    nightlies += workflow_runs(repository, f"workflows/nightly-feature-test.yml/runs?branch={branch}&event=schedule"
+                                 f"&created=%3E%3D{recent}&per_page=100")
+    basics = workflow_runs(repository, f"workflows/nightly-basic-test.yml/runs?branch={branch}&event=workflow_run"
+                            f"&created=%3E%3D{recent}&per_page=100")
+    basics = [first_attempt(repository, run) for run in basics]
+    runs = workflow_runs(repository, f"workflows/pipeline-performance.yml/runs?branch={branch}&event=workflow_run"
+                            f"&created=%3E%3D{recent}&per_page=100")
     nightlies = [first_attempt(repository, run) for run in nightlies]
     # The attempt's original status and timestamps survive later reruns of the workflow.
     rerun_ids = {run["id"] for run in runs if run["run_attempt"] > 1}
     candidates = [first_attempt(repository, run) for run in runs]
-    observed = actions_health.observations(now, nightlies, candidates, {})
+    observed = actions_health.observations(now, nightlies, candidates, {}, basics)
     cancellations = {}
     output.mkdir(parents=True)
     check = {"budget_cancellations": cancellations, "cancellation_errors": [], "report_errors": []}
@@ -273,7 +289,7 @@ def prepare(output, repository, branch, *, now=None):
         if removed:
             removed_reports.add(run_id)
 
-    observed = actions_health.observations(now, nightlies, candidates, reports)
+    observed = actions_health.observations(now, nightlies, candidates, reports, basics)
     for observation in observed:
         if observation["status"] != "report-missing":
             continue

@@ -15,6 +15,10 @@ import catalog
 import runner
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '.github/scripts'))
+import nightly_chain
+
+
 RUNNER_PROFILE = "ubuntu-24.04-x64-op"
 BUDGET_SECONDS = 7 * 60 * 60
 REPORT_RESERVE_SECONDS = 600
@@ -64,17 +68,9 @@ def eligible_event(event_name, event, attempt):
         return True
     if event_name != "workflow_run":
         return False
-    upstream = event.get("workflow_run", {})
-    repository = event.get("repository", {})
-    return (
-        event.get("action") == "completed"
-        and upstream.get("name") == "Nightly Test"
-        and upstream.get("event") == "schedule"
-        and upstream.get("run_attempt") == 1
-        and upstream.get("head_branch") == repository.get("default_branch")
-        and (upstream.get("head_repository") or {}).get("id") == repository.get("id")
-        and repository.get("id") is not None
-    )
+    repository = event.get('repository', {})
+    return nightly_chain.performance_root(event, lambda run_id: nightly_chain.api(
+        repository['full_name'], f'actions/runs/{run_id}/attempts/1')) is not None
 
 
 def timestamp(value):
@@ -114,7 +110,7 @@ def preparation_summary(manifest):
     pending = {item["id"]: item["reason"] for item in manifest["unallocated"]}
     estimates = manifest.get("whole_case_estimates_seconds", {})
     lines = [
-        "## Planned performance cases",
+        "<details><summary>Planned performance cases</summary>",
         "",
         f"Candidate: `{manifest['identity']['code_sha']}` ({manifest['environment']})",
         "",
@@ -127,6 +123,7 @@ def preparation_summary(manifest):
         allocation = pending.get(case_id, f"Batch {slots.get(case_id, '-')}")
         lines.append(f"| {case_id}@{case['version']} | {case['profile']} | {case['repeats']} | "
                      f"{paired} | {estimates.get(case_id, '-')} | {allocation} |")
+    lines.extend(("", "</details>"))
     return "\n".join(lines) + "\n"
 
 
@@ -137,6 +134,14 @@ def prepare(args, event_name, event, attempt, run):
         raise ValueError("Workflow metadata belongs to another run attempt")
     upstream = event["workflow_run"] if event_name == "workflow_run" else None
     timing = run_timing(run, upstream)
+    if upstream is not None and upstream.get('name') == 'Nightly Basic Test':
+        daily_root = nightly_chain.basic_root(upstream, event['repository'], lambda run_id: nightly_chain.api(
+            event['repository']['full_name'], f'actions/runs/{run_id}/attempts/1'))
+        if daily_root is None:
+            raise ValueError('Cannot verify the daily Feature root')
+        timing['daily_root'] = {'run_id': daily_root['id'], 'attempt': 1, 'url': daily_root['html_url']}
+        timing['business_date'] = timestamp(daily_root['created_at']).astimezone(
+            timezone(timedelta(hours=8))).date().isoformat()
     output = args.output
     output.mkdir(parents=True)
     inputs = (event.get("inputs") or {}) if upstream is None else {}

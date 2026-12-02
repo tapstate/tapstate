@@ -8,6 +8,9 @@ on:
       source-sha:
         required: true
         type: string
+      nightly-lane:
+        type: string
+        default: ''
       connector-inputs:
         required: true
         type: string
@@ -25,9 +28,12 @@ permissions:
 env:
   CONNECTOR_INPUT_MODE: ${{ inputs.connector-inputs }}
   SOURCE_SHA: ${{ inputs.source-sha }}
+  NIGHTLY_LANE: ${{ inputs.nightly-lane }}
 
 jobs:
   connector-plan:
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +42,8 @@ jobs:
       - name: Plan active connector witnesses and record deferred acceptance
         id: plan
         run: |
-          .github/scripts/connector-witnesses.sh plan --input-mode "$CONNECTOR_INPUT_MODE" --durations .github/connector-test-durations.json --output "$RUNNER_TEMP/connector-shards.json"
+          .github/scripts/connector-witnesses.sh plan ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --durations .github/connector-test-durations.json --output "$RUNNER_TEMP/connector-shards.json"
+          echo "matrix=$(jq -c '{shard: [.shards[].id]}' "$RUNNER_TEMP/connector-shards.json")" >> "$GITHUB_OUTPUT"
           echo "requires_atlas=$(jq -r '.requires_atlas_fixtures' "$RUNNER_TEMP/connector-shards.json")" >> "$GITHUB_OUTPUT"
           jq -r '.connector_deferrals | "## Deferred external Atlas acceptance\n\(.reason)\nFollow-up: \(.issue)\n", (.classes[] | "- " + .)' "$RUNNER_TEMP/connector-shards.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Require controlled Atlas fixture inputs when selected
@@ -194,8 +201,7 @@ jobs:
     timeout-minutes: 100
     strategy:
       fail-fast: false
-      matrix:
-        shard: [shard-1, shard-2, shard-3, shard-4, shard-5, shard-6, shard-7, shard-8, shard-9, shard-10]
+      matrix: ${{ fromJSON(needs.connector-plan.outputs.matrix) }}
     env:
       NIGHTLY_MAVEN_USE_PROXY: 'true'
       SHARD: ${{ matrix.shard }}
@@ -265,10 +271,10 @@ jobs:
         # Docker 29 requires a newer API than the pinned testcontainers default.
         env:
           MAVEN_ARGS: -o --settings ${{ runner.temp }}/connector-maven/mirror-settings.xml -Dapi.version=1.44 -Dtapstate.e2e.connectors-dir=${{ runner.temp }}/connectors -Dtapstate.dummy.jar=${{ runner.temp }}/cloud-test-release/connectors/dummy-connector.jar
-        run: .github/scripts/connector-witnesses.sh run --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connectors/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --repo-local "$RUNNER_TEMP/m2"
+        run: .github/scripts/connector-witnesses.sh run ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connectors/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --repo-local "$RUNNER_TEMP/m2"
       - name: Admit reports and the sweep's witness ledger
         timeout-minutes: 3
-        run: .github/scripts/connector-witnesses.sh pack --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connectors/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --output "$RUNNER_TEMP/connector-results/$SHARD"
+        run: .github/scripts/connector-witnesses.sh pack ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connectors/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --output "$RUNNER_TEMP/connector-results/$SHARD"
       - uses: actions/upload-artifact@v4
         timeout-minutes: 4
         with:
@@ -315,13 +321,18 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/connector-results
       - name: Globally admit every witness and its exact ledger
-        run: .github/scripts/connector-witnesses.sh verify --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connector-input-identity/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --artifacts "$RUNNER_TEMP/connector-results" --restore .
+        run: .github/scripts/connector-witnesses.sh verify ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connector-input-identity/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --artifacts "$RUNNER_TEMP/connector-results" --restore .
       - name: Require successful shard jobs
         env:
           SHARD_RESULT: ${{ needs.connector-witnesses.result }}
         run: test "$SHARD_RESULT" = success
       - name: Witness gate
-        run: .github/scripts/witness-gate.sh
+        run: |
+          if [[ -n "$NIGHTLY_LANE" ]]; then
+            .github/scripts/witness-gate.sh --manifest-only
+          else
+            .github/scripts/witness-gate.sh
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: connector-aggregate
