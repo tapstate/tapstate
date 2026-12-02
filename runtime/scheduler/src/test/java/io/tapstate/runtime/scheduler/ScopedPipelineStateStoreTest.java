@@ -36,7 +36,7 @@ class ScopedPipelineStateStoreTest {
         state.create("p", StateJson.of(PipelineState.RUNNING), NOW);
         var scoped = new ScopedPipelineStateStore(SCOPE, () -> ORIGINAL, views(state, new ArrayList<>()), () -> {});
         var commits = new ArrayList<CheckpointDoc>();
-        scoped.onCommittedTransition(commits::add);
+        scoped.onCommittedCheckpoint(commits::add);
 
         scoped.fail("p", 0, NOW, null);
         scoped.fail("p", 0, NOW, null);

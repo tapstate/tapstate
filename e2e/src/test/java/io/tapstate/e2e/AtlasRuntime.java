@@ -49,6 +49,16 @@ final class AtlasRuntime implements AutoCloseable {
     private final String issuer;
     private final Map<String, String> codes = new ConcurrentHashMap<>();
     private final Map<String, String> productEvents = new ConcurrentHashMap<>();
+    private final Map<String, Object> rejectedRunTimes = new ConcurrentHashMap<>();
+    private final Map<String, Object> acceptedRunTimes = new ConcurrentHashMap<>();
+    private volatile boolean rejectSuccessfulRuns;
+
+    void rejectSuccessfulRuns(boolean reject) { rejectSuccessfulRuns = reject; }
+    boolean sawRejectedRun() { return !rejectedRunTimes.isEmpty(); }
+    boolean replayedRejectedRun() {
+        return !rejectedRunTimes.isEmpty() && acceptedRunTimes.entrySet().containsAll(rejectedRunTimes.entrySet());
+    }
+
     private final AtomicInteger requests = new AtomicInteger();
     private final AtomicInteger exchanges = new AtomicInteger();
     private String cookie;
@@ -94,9 +104,22 @@ final class AtlasRuntime implements AutoCloseable {
             }
             var body = (Map<?, ?>) JsonReader.parse(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             if (body.get("type") instanceof String type && body.get("dedupeKey") instanceof String key) {
+                if ("cluster.product.task_run_success".equals(type)) {
+                    if (rejectSuccessfulRuns) {
+                        rejectedRunTimes.put(key, body.get("occurredAt"));
+                        respond(exchange, 503, Map.of());
+                        return;
+                    }
+                    acceptedRunTimes.put(key, body.get("occurredAt"));
+                }
                 productEvents.putIfAbsent(key, type);
+                respond(exchange, 200, Map.of("code", "ok", "data", Map.of(
+                        "id", "123456789012345678901234", "orgId", "123456789012345678901235",
+                        "source", "cluster", "type", type, "schemaVersion", 1, "dedupeKey", key,
+                        "payload", Map.of("clusterId", clusterId))));
+                return;
             }
-            respond(exchange, 200, Map.of("code", "ok"));
+            respond(exchange, 400, Map.of());
         });
         cloud.createContext("/", exchange -> {
             requests.incrementAndGet();

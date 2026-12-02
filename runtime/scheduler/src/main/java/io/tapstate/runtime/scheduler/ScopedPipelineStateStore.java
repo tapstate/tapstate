@@ -23,15 +23,15 @@ public final class ScopedPipelineStateStore implements StateStore {
     private final PipelineStoreViews views;
     private final Runnable requireActive;
     private final AtomicReference<ResumeMetrics.Checkpoint> measured = new AtomicReference<>();
-    private Consumer<CheckpointDoc> transitionListener;
+    private Consumer<CheckpointDoc> checkpointListener;
 
-    public void onCommittedTransition(Consumer<CheckpointDoc> listener) {
-        transitionListener = Objects.requireNonNull(listener);
+    public void onCommittedCheckpoint(Consumer<CheckpointDoc> listener) {
+        checkpointListener = Objects.requireNonNull(listener);
     }
 
     private CasOutcome committed(CasOutcome outcome) {
-        if (transitionListener != null && outcome instanceof CasOutcome.Applied applied) {
-            transitionListener.accept(applied.next());
+        if (checkpointListener != null && outcome instanceof CasOutcome.Applied applied) {
+            checkpointListener.accept(applied.next());
         }
         return outcome;
     }
@@ -93,10 +93,17 @@ public final class ScopedPipelineStateStore implements StateStore {
     @Override public Optional<CheckpointDoc> read(String pipelineId) {
         requirePipeline(pipelineId);
         var store = views.pipelineStates(scope);
-        if (!(store instanceof StateStore.MetricReader reader)) return store.read(pipelineId);
-        var reading = reader.readForMetrics(pipelineId);
-        measured.set(reading.orElse(null));
-        return reading.map(ResumeMetrics.Checkpoint::state);
+        Optional<CheckpointDoc> checkpoint;
+        if (store instanceof StateStore.MetricReader reader) {
+            var reading = reader.readForMetrics(pipelineId);
+            measured.set(reading.orElse(null));
+            checkpoint = reading.map(ResumeMetrics.Checkpoint::state);
+        } else {
+            checkpoint = store.read(pipelineId);
+        }
+        // A replacement owner can observe a terminal write that committed before its predecessor sent the receipt.
+        if (checkpointListener != null) checkpoint.ifPresent(checkpointListener);
+        return checkpoint;
     }
     @Override public CasOutcome compareAndSwap(String pipelineId,long epoch,String next,Instant at) {
         WorkloadClaimFence original = requireOriginalClaim();

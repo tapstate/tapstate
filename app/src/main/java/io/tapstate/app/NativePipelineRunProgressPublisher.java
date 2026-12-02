@@ -85,10 +85,12 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     }
 
     @Override public void observeTransitions(PipelineIntentScope pipeline, ScopedPipelineStateStore store) {
-        if (outcomes != null) store.onCommittedTransition(checkpoint -> reportTerminal(pipeline, checkpoint));
+        if (outcomes != null) store.onCommittedCheckpoint(checkpoint -> reportTerminal(pipeline, checkpoint));
     }
 
     private void reportTerminal(PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
+        // Older checkpoints cannot be accepted by the Measurement Protocol reporting window.
+        if (checkpoint.touchTime().isBefore(Instant.now().minus(java.time.Duration.ofHours(72)))) return;
         switch (StateJson.parse(checkpoint.stateJson())) {
             case COMPLETED -> {
                 outcomes.pipeline("pipeline_activated", pipeline, 0, checkpoint.touchTime());

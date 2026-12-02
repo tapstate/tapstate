@@ -136,39 +136,50 @@ class AtlasPdkSourcePermissionsIT {
              AutoCloseable targetCleanup = () -> targetClient.getDatabase(targetDatabase).drop();
              PreparedNativeStore prepared = mode == AtlasRuntime.Mode.ON_PREM
                      ? PreparedNativeStore.create() : PreparedNativeStore.createCloud();
-             AtlasRuntime runtime = new AtlasRuntime(mode, prepared);
-             ServerHandle server = runtime.launch(Tiers.IN_PROCESS)) {
-            ControlPlane control = runtime.control(server, true);
-            runtime.register(control, CONNECTOR);
-            control.apply(workspace(source, target, pipeline, fixture.sourceUri(), targetUri, "snapshot_only"));
-            control.discoverSchema(source, CONNECTOR, settings(fixture.sourceUri()));
-            fixture.permissions(false, true);
-            try (MongoClient reader = MongoClients.create(fixture.sourceUri())) {
-                assertDenied(() -> reader.getDatabase(fixture.database).getCollection(TABLE).find().first());
-            }
-            control.lifecycle(pipeline, LifecycleVerb.START);
-            assertSafeCaptureFailure(control, pipeline, fixture.sourceUri(),
-                    "Missing privileges when read data on mongodb.");
-            MongoCollection<Document> targetRows = targetClient.getDatabase(targetDatabase).getCollection(TABLE);
-            assertThat(rows(targetRows)).as("a refused source read delivers no rows").isEmpty();
+             AtlasRuntime runtime = new AtlasRuntime(mode, prepared)) {
+            runtime.rejectSuccessfulRuns(true);
+            try (ServerHandle server = runtime.launch(Tiers.IN_PROCESS)) {
+                ControlPlane control = runtime.control(server, true);
+                runtime.register(control, CONNECTOR);
+                control.apply(workspace(source, target, pipeline, fixture.sourceUri(), targetUri, "snapshot_only"));
+                control.discoverSchema(source, CONNECTOR, settings(fixture.sourceUri()));
+                fixture.permissions(false, true);
+                try (MongoClient reader = MongoClients.create(fixture.sourceUri())) {
+                    assertDenied(() -> reader.getDatabase(fixture.database).getCollection(TABLE).find().first());
+                }
+                control.lifecycle(pipeline, LifecycleVerb.START);
+                assertSafeCaptureFailure(control, pipeline, fixture.sourceUri(),
+                        "Missing privileges when read data on mongodb.");
+                MongoCollection<Document> targetRows = targetClient.getDatabase(targetDatabase).getCollection(TABLE);
+                assertThat(rows(targetRows)).as("a refused source read delivers no rows").isEmpty();
 
-            fixture.permissions(true, true);
-            assertThat(control.testConnection(source, CONNECTOR, settings(fixture.sourceUri())).outcome())
-                    .as("the same credentials with find restored pass the real connector test").isEqualTo("PASSED");
-            control.stop(pipeline, false);
-            awaitState(control, pipeline, PipelineState.STOPPED);
-            control.lifecycle(pipeline, LifecycleVerb.START);
-            awaitRows(targetRows, Map.of("first", 10L, "second", 20L), "the restored source snapshot");
-            Await.until("the restored snapshot's explicit read count", TIMEOUT,
-                    () -> Long.valueOf(2).equals(control.snapshotRowsRead(pipeline).get(TABLE)),
-                    () -> String.valueOf(control.snapshotRowsRead(pipeline)));
-            awaitSnapshotProgress(control, pipeline);
-            awaitState(control, pipeline, PipelineState.COMPLETED);
+                fixture.permissions(true, true);
+                assertThat(control.testConnection(source, CONNECTOR, settings(fixture.sourceUri())).outcome())
+                        .as("the same credentials with find restored pass the real connector test").isEqualTo("PASSED");
+                control.stop(pipeline, false);
+                awaitState(control, pipeline, PipelineState.STOPPED);
+                control.lifecycle(pipeline, LifecycleVerb.START);
+                awaitRows(targetRows, Map.of("first", 10L, "second", 20L), "the restored source snapshot");
+                Await.until("the restored snapshot's explicit read count", TIMEOUT,
+                        () -> Long.valueOf(2).equals(control.snapshotRowsRead(pipeline).get(TABLE)),
+                        () -> String.valueOf(control.snapshotRowsRead(pipeline)));
+                awaitSnapshotProgress(control, pipeline);
+                awaitState(control, pipeline, PipelineState.COMPLETED);
+                if (mode == AtlasRuntime.Mode.CLOUD) {
+                    Await.until("the first runtime attempted its completed checkpoint", Duration.ofSeconds(25),
+                            runtime::sawRejectedRun, () -> "waiting for first delivery");
+                    Await.until("the failed run reached Cloud", Duration.ofSeconds(25),
+                            () -> runtime.productEventCount("task_run_failed") == 1, () -> "waiting for failed run");
+                }
+            }
             if (mode == AtlasRuntime.Mode.CLOUD) {
-                var expected = List.of("pipeline_created", "pipeline_activated", "task_run_failed", "task_run_success");
-                Await.until("each committed pipeline outcome reaches Cloud exactly once", Duration.ofSeconds(25),
-                        () -> expected.stream().allMatch(name -> runtime.productEventCount(name) == 1),
-                        () -> expected.stream().map(name -> name + "=" + runtime.productEventCount(name)).toList().toString());
+                runtime.rejectSuccessfulRuns(false);
+                try (var replacement = runtime.launch(Tiers.IN_PROCESS)) {
+                    var expected = List.of("pipeline_created", "pipeline_activated", "task_run_failed", "task_run_success");
+                    Await.until("replacement replays the original checkpoint key and time exactly once", TIMEOUT,
+                            () -> runtime.replayedRejectedRun() && expected.stream().allMatch(name -> runtime.productEventCount(name) == 1),
+                            () -> expected.stream().map(name -> name + "=" + runtime.productEventCount(name)).toList().toString());
+                }
             }
             runtime.assertAuthenticationBoundary();
         }
