@@ -1,5 +1,6 @@
 package io.tapstate.control.core;
 
+import io.tapstate.control.core.HistoryCursorCodec.RawCounterStart;
 import io.tapstate.control.core.PipelineMetricsHistory.CdcDelivery;
 import io.tapstate.control.core.PipelineMetricsHistory.Gap;
 import io.tapstate.control.core.PipelineMetricsHistory.GapReason;
@@ -21,6 +22,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * The one query-time rate and bucket implementation. It accepts stable-ordered raw entries a batch at a
@@ -36,7 +38,11 @@ public final class HistoryAggregator {
 
     /** One completed point and the stateless position from which a later page recomputes. */
     public record Emitted(Point point, int segment, StartReason startReason, Key resumeAfter,
-            Instant resumeAt) {
+            Instant resumeAt, RawCounterStart counterStart) {
+        public Emitted(Point point, int segment, StartReason startReason, Key resumeAfter, Instant resumeAt) {
+            this(point, segment, startReason, resumeAfter, resumeAt, null);
+        }
+
         public Emitted {
             Objects.requireNonNull(point, "point");
             Objects.requireNonNull(startReason, "startReason");
@@ -63,13 +69,14 @@ public final class HistoryAggregator {
     private final Instant to;
     private final Instant resumeFrom;
     private final Duration resolution;
-    private final Duration gapThreshold;
+    private final CounterBoundary counterBoundary;
     private final List<String> tables;
     private final int outputCeiling;
     private final List<Emitted> emitted = new ArrayList<>();
     private final List<EmittedGap> gaps = new ArrayList<>();
 
     private Entry previous;
+    private RawCounterStart previousCounterStart;
     private boolean skipFirstCdc;
     private Bucket active;
     private int segment;
@@ -97,20 +104,25 @@ public final class HistoryAggregator {
         if (outputCeiling < 1) {
             throw new IllegalArgumentException("an output ceiling is positive");
         }
-        this.gapThreshold = sampleInterval.multipliedBy(2);
+        this.counterBoundary = new CounterBoundary(sampleInterval);
     }
 
     /** Supplies the predecessor without outputting it. */
     public void begin(Entry predecessor) {
-        begin(predecessor, false);
+        begin(predecessor, false, null, null);
     }
 
-    void begin(Entry predecessor, boolean skipFirstCdc) {
+    void begin(Entry predecessor, boolean skipFirstCdc, RawCounterStart cursorStart, Supplier<Instant> earlierStart) {
         if (previous != null) {
             throw new IllegalStateException("a history aggregation predecessor is supplied once");
         }
         previous = predecessor;
         this.skipFirstCdc = skipFirstCdc;
+        counterBoundary.begin(predecessor, earlierStart);
+        if (cursorStart != null) {
+            counterBoundary.resume(cursorStart);
+        }
+        previousCounterStart = counterBoundary.cursorStart();
     }
 
     /** Adds one in-window sample. Calls may span any number of store pages. */
@@ -120,11 +132,13 @@ public final class HistoryAggregator {
             throw new IllegalStateException("rate-history entries are not in stable ascending order");
         }
         if (previous == null) {
+            counterBoundary.advance(null, current.sample());
             addFrame(current, cdcForFrame(null, current.sample(), null));
         } else {
             processPair(previous, current, true);
         }
         previous = current;
+        previousCounterStart = counterBoundary.cursorStart();
         skipFirstCdc = false;
     }
 
@@ -158,12 +172,21 @@ public final class HistoryAggregator {
             throw new IllegalStateException("rate-history time moved backwards");
         }
 
-        StartReason boundary = boundary(a, b, elapsed);
+        StartReason boundary = counterBoundary.advance(a, b);
         Instant startup = startupBaseline(a, b, from, boundary);
+        if (boundary != null) {
+            // A cursor past the verified interval start has already emitted the reset on an earlier slice.
+            StartReason reason = boundary == StartReason.COUNTER_RESET && startup != null && resumeFrom.isAfter(startup)
+                    ? StartReason.CONTINUATION : boundary;
+            startSegment(left.key(), a.observedAt(), b.observedAt(), reason);
+        }
         if (boundary == null || startup != null) {
-            addCounterInterval(left.key(), a, b, startup);
-        } else {
-            startSegment(left.key(), a.observedAt(), b.observedAt(), boundary);
+            if (startup == null && (a.countingSince() == null) != (b.countingSince() == null)) {
+                // Keep measured bucket bounds on their own side of the unavailable interval.
+                flushAtBoundary(left.key());
+            } else {
+                addCounterInterval(left.key(), a, b, startup);
+            }
         }
         if (includeRightFrame && !full()) {
             addFrame(right, cdcForFrame(a, b, boundary));
@@ -175,9 +198,7 @@ public final class HistoryAggregator {
     }
 
     private void startSegment(Key left, Instant leftAt, Instant rightAt, StartReason reason) {
-        if (active != null) {
-            flush(left, min(to, max(resumeFrom, active.end)));
-        }
+        flushAtBoundary(left);
         segment++;
         segmentReason = reason;
         if (reason == StartReason.GAP) {
@@ -189,6 +210,12 @@ public final class HistoryAggregator {
         }
     }
 
+    private void flushAtBoundary(Key left) {
+        if (active != null) {
+            flush(left, min(to, max(resumeFrom, active.end)));
+        }
+    }
+
     private void addCounterInterval(Key leftKey, RateSample left, RateSample right, Instant startup) {
         Instant baseline = startup == null ? left.observedAt() : startup;
         Instant intervalStart = max(resumeFrom, max(from, baseline));
@@ -197,22 +224,75 @@ public final class HistoryAggregator {
             Duration elapsed = Duration.between(baseline, right.observedAt());
             CounterInterval records = counter(outboundGrowth(left, right, RECORDS_OUT, startup), elapsed);
             CounterInterval bytes = counter(outboundGrowth(left, right, BYTES_OUT, startup), elapsed);
-            if (records != null || bytes != null) {
+            boolean measured = records != null || bytes != null;
+            boolean bothStartsUnavailable = left.countingSince() == null && right.countingSince() == null;
+            if (active != null && (bothStartsUnavailable || startup != null)) {
+                boolean measuredBucket = active.hasOutboundRates();
+                if (measuredBucket != measured && (measuredBucket || active.start.isBefore(intervalStart))) {
+                    flushAtBoundary(leftKey);
+                }
+            }
+            if (measured) {
                 addInterval(leftKey, intervalStart, intervalEnd, records, bytes);
             }
         }
     }
 
-    private StartReason boundary(RateSample left, RateSample right, Duration elapsed) {
-        if (!elapsed.isZero() && elapsed.compareTo(gapThreshold) >= 0) {
-            return StartReason.GAP;
+    /** Shares reset classification across resolutions without making missing intervals measurable. */
+    static final class CounterBoundary {
+        private final Duration gapThreshold;
+        private Instant lastKnownStart;
+        private Supplier<Instant> earlierStart;
+
+        CounterBoundary(Duration sampleInterval) {
+            gapThreshold = sampleInterval.multipliedBy(2);
         }
-        if (!Objects.equals(left.countingSince(), right.countingSince())
-                || decreased(left, right, RECORDS_OUT)
-                || decreased(left, right, BYTES_OUT)) {
-            return StartReason.COUNTER_RESET;
+
+        void begin(Entry predecessor, Supplier<Instant> earlierStart) {
+            lastKnownStart = predecessor == null ? null : predecessor.sample().countingSince();
+            this.earlierStart = earlierStart;
         }
-        return null;
+
+        void resume(RawCounterStart context) {
+            lastKnownStart = context.value();
+            earlierStart = null;
+        }
+
+        RawCounterStart cursorStart() {
+            // A legacy cursor can still have a pending lookback until a known start or boundary arrives.
+            return earlierStart == null ? new RawCounterStart(lastKnownStart) : null;
+        }
+
+        StartReason advance(RateSample left, RateSample right) {
+            Instant start = right.countingSince();
+            if (left != null && isGap(left.observedAt(), right.observedAt())) {
+                lastKnownStart = start;
+                earlierStart = null;
+                return StartReason.GAP;
+            }
+            if (left != null && (decreased(left, right, RECORDS_OUT) || decreased(left, right, BYTES_OUT))) {
+                lastKnownStart = start;
+                earlierStart = null;
+                return StartReason.COUNTER_RESET;
+            }
+            if (start != null) {
+                Instant before = earlierStart == null ? lastKnownStart : earlierStart.get();
+                earlierStart = null;
+                lastKnownStart = start;
+                if (before != null && !before.equals(start)) {
+                    return StartReason.COUNTER_RESET;
+                }
+            }
+            return null;
+        }
+
+        Instant lastKnownStart() {
+            return lastKnownStart;
+        }
+
+        boolean isGap(Instant left, Instant right) {
+            return Duration.between(left, right).compareTo(gapThreshold) >= 0;
+        }
     }
 
     private static boolean decreased(RateSample left, RateSample right, String name) {
@@ -241,6 +321,7 @@ public final class HistoryAggregator {
         }
         Instant baseline = origin;
         if (origin.isBefore(left.observedAt())) {
+            // Use the later observation only when it verifies both counters were still zero.
             if (previousOrigin == null || left.counters().getOrDefault(RECORDS_OUT, -1L) != 0
                     || left.counters().getOrDefault(BYTES_OUT, -1L) != 0) return null;
             baseline = left.observedAt();
@@ -256,15 +337,15 @@ public final class HistoryAggregator {
      * How much {@code name} grew from {@code left} to {@code right}, or {@code null} when the pair gives no
      * rate: a total missing on one side, totals counted from different starts, or a total that fell.
      *
-     * <p>Before the run has a counting start, both the legacy absent total and an explicitly observed
-     * zero describe no confirmed output. Once counting has started, a missing total leaves the
-     * interval unmeasured.
+     * <p>Before a counting start is available, a verified startup zero can support an interval
+     * with an adjacent legacy sample. Missing startup evidence leaves the interval unmeasured.
      */
     static Long growth(RateSample left, RateSample right, String name) {
         Long before = left.counters().get(name);
         Long after = right.counters().get(name);
         if (left.countingSince() == null && right.countingSince() == null
-                && (before == null || before == 0) && (after == null || after == 0)) {
+                && (before == null || before == 0) && (after == null || after == 0)
+                && (observedStartupZero(left, before, right) || observedStartupZero(right, after, left))) {
             return 0L;
         }
         if (before == null || after == null
@@ -273,6 +354,13 @@ public final class HistoryAggregator {
             return null;
         }
         return after - before;
+    }
+
+    private static boolean observedStartupZero(RateSample sample, Long value, RateSample neighbor) {
+        var evidence = sample.startupEvidence();
+        return value != null && value == 0 && evidence != null && evidence.zeroAt() != null
+                && !evidence.zeroAt().isAfter(sample.observedAt()) && !evidence.zeroAt().isAfter(neighbor.observedAt())
+                && (neighbor.startupEvidence() == null || evidence.sameExecution(neighbor.startupEvidence()));
     }
 
     /**
@@ -384,7 +472,9 @@ public final class HistoryAggregator {
             return;
         }
         if (emitted.size() < outputCeiling) {
-            emitted.add(new Emitted(active.point(), active.segment, active.reason, resumeAfter, resumeAt));
+            // The right-hand sample may have changed the counter start, but the cursor will replay it.
+            emitted.add(new Emitted(active.point(), active.segment, active.reason, resumeAfter, resumeAt,
+                    previousCounterStart));
         }
         active = null;
     }
@@ -395,7 +485,7 @@ public final class HistoryAggregator {
         return Instant.ofEpochSecond(aligned);
     }
 
-    private static int compare(Key left, Key right) {
+    static int compare(Key left, Key right) {
         int byTime = left.observedAt().compareTo(right.observedAt());
         return byTime != 0 ? byTime : left.internalKey().compareTo(right.internalKey());
     }
@@ -506,7 +596,11 @@ public final class HistoryAggregator {
         }
 
         boolean hasData() {
-            return frame || records.nanos != 0 || bytes.nanos != 0 || !lag.isEmpty();
+            return frame || hasOutboundRates() || !lag.isEmpty();
+        }
+
+        boolean hasOutboundRates() {
+            return records.nanos != 0 || bytes.nanos != 0;
         }
 
         Point point() {

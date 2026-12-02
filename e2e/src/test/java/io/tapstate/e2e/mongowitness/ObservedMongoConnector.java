@@ -13,11 +13,12 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
 import java.nio.file.StandardWatchEventKinds;
-import java.util.concurrent.TimeUnit;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
@@ -115,6 +116,17 @@ public final class ObservedMongoConnector implements TapConnector {
                     backlog != null || unionLatency != null));
             return;
         }
+        Path permit = witnessPath("mongo-write-permit-path.txt");
+        if (permit != null) {
+            var write = functions.getWriteRecordFunction();
+            functions.supportWriteRecord((context, events, table, consumer) -> {
+                if (table.getId().equals(permit.getFileName().toString())) {
+                    awaitWritePermit(permit);
+                }
+                write.writeRecord(context, events, table, consumer);
+            });
+            return;
+        }
         Path witness = witnessPath("mongo-write-witness-path.txt");
         if (witness == null) throw new AssertionError("missing write witness path");
         var original = functions.getWriteRecordFunction();
@@ -142,6 +154,29 @@ public final class ObservedMongoConnector implements TapConnector {
             return in == null ? null : Path.of(new String(in.readAllBytes(), StandardCharsets.UTF_8));
         } catch (IOException failure) {
             throw new AssertionError("cannot read witness path", failure);
+        }
+    }
+
+    private static void awaitWritePermit(Path permit) throws IOException, InterruptedException {
+        Path directory = permit.getParent();
+        if (!Files.isDirectory(directory) || Files.deleteIfExists(permit)) return;
+        try (var changes = directory.getFileSystem().newWatchService()) {
+            try {
+                directory.register(changes, StandardWatchEventKinds.ENTRY_CREATE);
+            } catch (NoSuchFileException released) {
+                return;
+            }
+            // Recheck after registration so a permit issued during setup is also consumed.
+            long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
+            while (Files.isDirectory(directory) && !Files.deleteIfExists(permit)) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) throw new AssertionError("snapshot fixture write permit was not released");
+                var changed = changes.poll(remaining, TimeUnit.NANOSECONDS);
+                if (changed != null) {
+                    changed.pollEvents();
+                    changed.reset();
+                }
+            }
         }
     }
 
