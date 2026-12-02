@@ -26,10 +26,7 @@ jobs:
           COMMENT_ID: ${{ github.event.comment.id }}
         run: |
           : "${GH_TOKEN:?Missing triage dispatch credential}" "${DESTINATION:?Missing triage destination}"
-          for delay in 0 5 15; do
-            sleep "$delay"
-            if gh api --silent --method POST "repos/$DESTINATION/actions/workflows/tapstate-triage.yml/dispatches" \
-              -f ref=main -f 'inputs[mode]=issue' -f "inputs[repo]=$REPO" \
-              -f "inputs[number]=$NUMBER" -f "inputs[comment_id]=$COMMENT_ID"; then exit 0; fi
-          done
-          exit 1
+          # A failed response can follow a successful dispatch. Check the destination run before replay.
+          gh api --silent --method POST "repos/$DESTINATION/actions/workflows/tapstate-triage.yml/dispatches" \
+            -f ref=main -f 'inputs[mode]=issue' -f "inputs[repo]=$REPO" \
+            -f "inputs[number]=$NUMBER" -f "inputs[comment_id]=$COMMENT_ID"
