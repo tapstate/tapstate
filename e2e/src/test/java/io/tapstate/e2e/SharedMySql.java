@@ -60,8 +60,13 @@ final class SharedMySql {
      * test that already holds the settings.
      */
     static Connection connect(Map<String, Object> settings) throws SQLException {
+        return connect(settings, 0);
+    }
+
+    static Connection connect(Map<String, Object> settings, int timeoutMillis) throws SQLException {
         String url = "jdbc:mysql://" + settings.get("host") + ":" + settings.get("port") + "/"
-                + settings.get("database") + "?sslMode=DISABLED&allowPublicKeyRetrieval=true";
+                + settings.get("database") + "?sslMode=DISABLED&allowPublicKeyRetrieval=true"
+                + "&connectTimeout=" + timeoutMillis + "&socketTimeout=" + timeoutMillis;
         return DriverManager.getConnection(
                 url, String.valueOf(settings.get("username")), String.valueOf(settings.get("password")));
     }
