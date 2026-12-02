@@ -8,6 +8,7 @@ import json
 import os
 import re
 from pathlib import Path
+from statistics import fmean
 import sys
 
 import baseline
@@ -272,6 +273,36 @@ def object_or_empty(path):
         return {}
 
 
+def sync_rates(results):
+    rates = {}
+    for row in results:
+        if row.get("status") != "completed":
+            continue
+        for name, arm in report.arms_for(row).items():
+            probe = report.COMPLETION_PROBES.get(arm.get("mode"))
+            if arm.get("status") != "completed" or not probe:
+                continue
+            completion = arm.get(probe[0], {})
+            duration = completion.get("completion_ms")
+            writes = completion.get("confirmed_target_writes")
+            if (completion.get("status") == "eligible" and type(duration) is int and duration > 0
+                    and type(writes) is int and writes >= 0):
+                rates.setdefault(row["case_id"], {}).setdefault(name, []).append(writes * 1000 / duration)
+    return rates
+
+
+def sync_rate_label(rates, repeats):
+    labels = []
+    for name, values in sorted(rates.items()):
+        label = f"{fmean(values):,.1f}"
+        if name != "single":
+            label = f"{name} {label}"
+        if isinstance(repeats, int) and len(values) != repeats:
+            label += f" ({len(values)}/{repeats})"
+        labels.append(label)
+    return " · ".join(labels) or None
+
+
 def summary(result, repository):
     attempt = result["github_attempt"]
     run_id = attempt["run_id"]
@@ -372,9 +403,10 @@ def summary(result, repository):
                                detail["mongo_images"]))
         lines.extend(["", "</details>"])
     lines.extend(workflow_anomalies(result, repository, run_id))
+    rates = sync_rates(result["results"])
     lines.extend(["", "<details><summary>Coverage by case</summary>", "",
-                  "| Case | Profile | Repeats | Execution | Comparison | Evidence qualification | Covered measurements |",
-                  "|---|---|---:|---|---|---|---|"])
+                  "| Case | Profile | Repeats | Execution | Comparison | Evidence qualification | Covered measurements | Avg sync rate (writes/s) |",
+                  "|---|---|---:|---|---|---|---|---:|"])
     for case_id in result["selected_ids"]:
         context = result["case_context"].get(case_id, {})
         case = result["case_verdicts"].get(case_id, {})
@@ -385,7 +417,7 @@ def summary(result, repository):
         }
         lines.append(table(f"{case_id}@{context.get('version', '-')}", context.get("profile"), context.get("repeats"),
                            case.get("execution"), case.get("comparison"), case.get("comparison_reasons") or "-",
-                           measurements or None))
+                           measurements or None, sync_rate_label(rates.get(case_id, {}), context.get("repeats"))))
     lines.extend(["", "</details>"])
     lines.extend(execution_failures(result, repository, run_id))
     lines.extend(other_execution_outcomes(result, repository, run_id))
