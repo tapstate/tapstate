@@ -27,6 +27,7 @@ import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.InstanceOfAssertFactories.map;
 
 /** Cloud Cookie catalog reads with CONFIG latency isolated from CACHE and application data. */
 @RequiresDocker
@@ -36,8 +37,10 @@ class CloudCatalogConfigLatencyIT {
     private static final String PIPELINE = "latency-flow";
     private static final String SOURCE = "latency-source";
     private static final String VIEW = "latency-view";
-    private static final List<String> PATHS = List.of("/api/pipelines", "/api/pipelines/" + PIPELINE, "/api/views",
-            "/api/auth/me", "/api/cluster/context", "/api/storage/status", "/auth/exchange");
+    private static final String PIPELINE_STATUS = "/api/pipelines/" + PIPELINE + "/status";
+    private static final List<String> PATHS = List.of("/api/pipelines", "/api/pipelines/" + PIPELINE,
+            PIPELINE_STATUS, "/api/views", "/api/auth/me", "/api/cluster/context", "/api/storage/status",
+            "/auth/exchange");
     private static final LinkedBlockingQueue<Map<String, Object>> READS = new LinkedBlockingQueue<>();
 
     @Test
@@ -159,21 +162,27 @@ class CloudCatalogConfigLatencyIT {
     }
 
     private static void checkResponse(String path, Map<?, ?> body, PreparedNativeStore storage) {
+        var fields = assertThat(body).asInstanceOf(map(String.class, Object.class));
         if (path.equals("/api/pipelines")) {
             assertThat((List<?>) body.get("items")).singleElement().satisfies(item ->
-                    assertThat(((Map<?, ?>) item).get("id")).isEqualTo(PIPELINE));
+                    assertThat(item).asInstanceOf(map(String.class, Object.class)).containsEntry("id", PIPELINE));
+        } else if (path.equals(PIPELINE_STATUS)) {
+            fields.containsEntry("pipelineId", PIPELINE).containsEntry("state", "STOPPED")
+                    .containsEntry("desiredState", "STOPPED").containsEntry("hasArtifact", true)
+                    .containsEntry("stopState", "RETAINED");
+            assertThat((List<?>) body.get("connectorVersions")).isNotEmpty();
         } else if (path.equals("/api/views")) {
             assertThat((List<?>) body.get("unresolved")).isEmpty();
             assertThat((List<?>) body.get("items")).singleElement().satisfies(item ->
-                    assertThat(((Map<?, ?>) item).get("id")).isEqualTo(PIPELINE + ":" + VIEW));
+                    assertThat(item).asInstanceOf(map(String.class, Object.class)).containsEntry("id", PIPELINE + ":" + VIEW));
         } else if (path.equals("/api/auth/me")) {
-            assertThat(body.get("principal")).isEqualTo(AtlasRuntime.USER);
+            fields.containsEntry("principal", AtlasRuntime.USER);
         } else if (path.equals("/api/cluster/context") || path.equals("/api/storage/status")) {
-            assertThat(body.get("clusterId")).isEqualTo(storage.clusterId());
+            fields.containsEntry("clusterId", storage.clusterId());
         } else {
-            assertThat(body.get("id")).isEqualTo(PIPELINE);
+            fields.containsEntry("id", PIPELINE);
             assertThat((List<?>) body.get("sources")).singleElement().satisfies(source ->
-                    assertThat(((Map<?, ?>) source).get("id")).isEqualTo(SOURCE));
+                    assertThat(source).asInstanceOf(map(String.class, Object.class)).containsEntry("id", SOURCE));
             assertThat((List<?>) ((Map<?, ?>) body.get("outputTargets")).get("outputs")).hasSize(1);
         }
     }

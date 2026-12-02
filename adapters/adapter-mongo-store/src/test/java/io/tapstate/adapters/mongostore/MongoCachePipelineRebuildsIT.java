@@ -1058,6 +1058,46 @@ class MongoCachePipelineRebuildsIT {
             assertCode(() -> f.configuration.requiredNotes().read(token,"late"),IoError.NOTE_SCOPE_UNAVAILABLE);
         });
     }
+    @Test void currentConnectorVersionsReuseOneFullBindingAuditInTheirReadSnapshot() {
+        withFixture(f -> {
+            var intents = f.configuration.intents();
+            var bindings = intents.connectorBindings();
+            var original = intents.load("flow").orElseThrow();
+            var active = bindings.seed(original, List.of());
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(bindings.loadCurrent("flow")).contains(active);
+                var receipt = diagnostics.snapshot();
+                assertThat(receipt).containsEntry("complete", true);
+                assertThat(((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).intValue())
+                        .as("intent, one full binding audit, populated resource collision, and current mapping")
+                        .isEqualTo(4);
+            }
+            var globals = SystemCollections.PDK_NOTE_SCOPES.on(f.config);
+            var globalId = new Document("_id", new Document("bindingVersion", f.scope.bindingVersion())
+                    .append("namespace", "pdk.global-state"));
+            var global = globals.find(globalId).first();
+            globals.updateOne(globalId, new Document("$set", new Document("ownerKind", "PIPELINE")));
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(bindings.loadCurrent("missing-pipeline")).isEmpty();
+                assertThat(((Number) ((Map<?, ?>) diagnostics.snapshot().get("mongo")).get("started")).intValue())
+                        .as("an absent intent does not perform a binding audit").isOne();
+            }
+            assertCode(() -> bindings.loadCurrent("flow"), IoError.DOCUMENT_UNREADABLE);
+            var table = SystemCollections.PIPELINE_INTENTS.on(f.config);
+            var key = new Document("_id", "flow");
+            var saved = table.find(key).first();
+            table.updateOne(key, new Document("$set", new Document("formatVersion", 2)));
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertCode(() -> bindings.loadCurrent("flow"), IoError.DOCUMENT_UNREADABLE);
+                assertThat(((Number) ((Map<?, ?>) diagnostics.snapshot().get("mongo")).get("started")).intValue())
+                        .as("malformed intent validation precedes the full binding audit").isOne();
+            }
+            table.replaceOne(key, saved);
+            globals.replaceOne(globalId, global);
+            assertThat(bindings.loadCurrent("flow")).contains(active);
+        });
+    }
+
     @Test void connectorVersionsRemainReadableDuringRetirement() {
         withFixture(f -> {
             var pipeline = f.configuration.artifacts().get("flow").orElseThrow();

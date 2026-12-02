@@ -25,6 +25,7 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationAiProviderSettingsIT", "method": "encryptedConfigurationSurvivesReopenAndExplicitDeletionWithoutAnyCache"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoValidationAiSchemaCompositionIT"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoPipelineIntentStoreIT"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoStorageBindingStoreIT", "method": "statusProjectsOnlyTheCommittedBindingAndValidatesItsManagedSource"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT", "method": "sharedNoteLookupsRespectPipelineNodeSettingsAndTheCurrentArtifactHash"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT", "method": "aVersionedCaptureGrantRequiresTheExactPreparedRevisionAndRetainsItsArtifact"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT", "method": "legacyRoutingRequiresTheNamedMembershipAndRejectsOrphanedProgress"},

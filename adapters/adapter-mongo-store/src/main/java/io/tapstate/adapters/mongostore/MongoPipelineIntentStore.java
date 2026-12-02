@@ -398,18 +398,23 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         }
         @Override public Optional<ConnectorRunBindings> loadCurrent(String pipelineId) {
             requireId(pipelineId);
-            return transaction(session -> {
-                var intent = loadInTransaction(session, pipelineId);
-                if (intent.isEmpty() || intent.orElseThrow().deleted()) return Optional.empty();
-                var scope = intent.orElseThrow().scope();
-                var mapping = readScopedMapping(session, scope, false);
+            return readSnapshot(session -> {
+                var row = intents.find(session, new Document("_id", pipelineId)).first();
+                if (row == null) return Optional.empty();
+                var intent = decode(row);
+                var checked = bindings.cachePreparationForDisplay(session);
+                if (checked.filter(value -> sameCache(value, intent.scope())).isEmpty()) throw unreadable();
+                if (intent.deleted()) return Optional.empty();
+                var scope = intent.scope();
+                // The full binding audit already verified identity and CACHE ownership in this snapshot.
+                var mapping = mappings.find(session, new Document("_id", scope.pipelineId())).first();
                 var state = MongoPipelineStateMappings.decode(pipelineId, mapping);
                 if (state.stateGeneration() != scope.stateGeneration()) throw fenced();
                 var current = currentConnectorBindings(mapping, scope);
                 return switch (state.phase()) {
                     case ACTIVE -> current;
                     case REBUILDING -> {
-                        MongoPipelineRebuildFacts.requireObservablePending(mapping, state, intent.orElseThrow());
+                        MongoPipelineRebuildFacts.requireObservablePending(mapping, state, intent);
                         yield Optional.empty();
                     }
                     case RETIRING -> {

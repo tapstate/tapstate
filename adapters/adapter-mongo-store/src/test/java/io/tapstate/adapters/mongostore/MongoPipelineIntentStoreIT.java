@@ -242,6 +242,56 @@ class MongoPipelineIntentStoreIT {
     }
 
     @Test
+    void singletonDisplayAfterCacheRetainsAuditFailuresAndLargeIntentFallback() {
+        withConfiguration((domain, database, scope) -> {
+            readyForActuation(domain, database, scope);
+            var ids = List.of(scope.pipelineId());
+            var business = domain.bindings().cachePreparation().orElseThrow().businessScope();
+            var before = domain.pipelineDisplayHeadersBeforeCache(ids, business);
+            var globalFilter = new Document("_id", new Document("bindingVersion", scope.bindingVersion())
+                    .append("namespace", "pdk.global-state"));
+            var globals = SystemCollections.PDK_NOTE_SCOPES.on(database);
+            var global = globals.find(globalFilter).first();
+            globals.updateOne(globalFilter, new Document("$set", new Document("ownerKind", "PIPELINE")));
+            var rejected = domain.pipelineDisplayHeadersAfterCache(ids, ids, before).get(scope.pipelineId());
+            assertThat(rejected.desired()).isEmpty();
+            assertThat(rejected.intentFailure()).hasValueSatisfying(failure ->
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            globals.replaceOne(globalFilter, global);
+            String revision = "a".repeat(70 * 1024);
+            SystemCollections.PIPELINE_INTENTS.on(database).updateOne(new Document("_id", scope.pipelineId()),
+                    new Document("$set", new Document("revision", revision)));
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(domain.pipelineDisplayHeadersAfterCache(ids, ids, before).get(scope.pipelineId()).desired())
+                        .hasValueSatisfying(desired -> assertThat(desired.revision()).isEqualTo(revision));
+                assertThat(((Number) ((Map<?, ?>) diagnostics.snapshot().get("mongo")).get("started")).intValue())
+                        .as("an oversized intent retains its original reads after the bounded attempt").isEqualTo(5);
+            }
+        });
+    }
+
+    @Test
+    void singletonDisplayAfterCacheRetainsHistoricalPipelineCollisionPredicates() {
+        withConfiguration((domain, database, scope) -> {
+            readyForActuation(domain, database, scope);
+            var ids = List.of(scope.pipelineId());
+            var business = domain.bindings().cachePreparation().orElseThrow().businessScope();
+            var before = domain.pipelineDisplayHeadersBeforeCache(ids, business);
+            var pipeline = SystemCollections.PIPELINES.on(database).find(new Document("_id", scope.pipelineId())).first();
+            SystemCollections.PIPELINES.on(database).drop();
+            database.createCollection(SystemCollections.PIPELINES.collectionName(),
+                    new com.mongodb.client.model.CreateCollectionOptions().collation(com.mongodb.client.model.Collation.builder()
+                            .locale("en").collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
+            SystemCollections.PIPELINES.on(database).insertMany(List.of(pipeline,
+                    new Document("_id", "VIEWS").append("kind", "pipeline").append("body", "unreadable")));
+            var rejected = domain.pipelineDisplayHeadersAfterCache(ids, ids, before).get(scope.pipelineId());
+            assertThat(rejected.desired()).isEmpty();
+            assertThat(rejected.intentFailure()).hasValueSatisfying(failure ->
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        });
+    }
+
+    @Test
     void displaySnapshotsBatchTheBindingAuditWithoutReadOnlyCommits() {
         withConfiguration((domain, database, scope) -> {
             var ids = List.of(scope.pipelineId());
@@ -272,8 +322,8 @@ class MongoPipelineIntentStoreIT {
                 var receipt = diagnostics.snapshot();
                 assertThat(receipt).containsEntry("complete", true);
                 assertThat(((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).intValue())
-                        .as("after CACHE, the current generation and full binding audit share one CONFIG snapshot")
-                        .isEqualTo(4);
+                        .as("after CACHE, the current generation, intent and full binding audit share one bounded read")
+                        .isEqualTo(1);
             }
         });
     }

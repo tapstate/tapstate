@@ -309,8 +309,7 @@ final class StorageAuthentication implements AutoCloseable {
                 else bound.cache().loadAuthScope(bound.preparation().authScope(), budget);
             }
             catch (TapstateException unavailable) {
-                LOG.warn("Storage authentication check failed [stage=cache-authentication-scope, error_code={}]", unavailable.code().code());
-                throw authenticationStoreFailure(unavailable);
+                throw authenticationStoreFailure("cache-authentication-scope", unavailable);
             }
             requireLocallyActive();
         }
@@ -321,8 +320,7 @@ final class StorageAuthentication implements AutoCloseable {
                 requireLocallyActive();
                 return setup;
             } catch (TapstateException unavailable) {
-                LOG.warn("Storage authentication check failed [stage=configuration-publication, error_code={}]", unavailable.code().code());
-                throw authenticationStoreFailure(unavailable);
+                throw authenticationStoreFailure("configuration-publication", unavailable);
             }
         }
         void requirePublished(MongoReadBudget budget) {
@@ -335,8 +333,7 @@ final class StorageAuthentication implements AutoCloseable {
                 else configuration.requireAuthenticationPublished(bound.preparation(), budget);
             }
             catch (TapstateException unavailable) {
-                LOG.warn("Storage authentication check failed [stage=configuration-publication, error_code={}]", unavailable.code().code());
-                throw authenticationStoreFailure(unavailable);
+                throw authenticationStoreFailure("configuration-publication", unavailable);
             }
             requireLocallyActive();
         }
@@ -353,7 +350,8 @@ final class StorageAuthentication implements AutoCloseable {
         java.util.Arrays.fill(signingKey, (byte)0);
     }
 
-    private static TapstateException authenticationStoreFailure(TapstateException failure) {
+    private static TapstateException authenticationStoreFailure(String stage, TapstateException failure) {
+        LOG.warn("Storage authentication check failed [stage={}, error_code={}]", stage, failure.code().code());
         if (failure.code() == IoError.STORE_QUOTA_EXCEEDED)
             return new TapstateException(ControlError.STORAGE_QUOTA_EXCEEDED, Map.of(), null);
         if (failure.code() == IoError.STORE_UNAVAILABLE) return new AuthenticationStoreUnavailable();

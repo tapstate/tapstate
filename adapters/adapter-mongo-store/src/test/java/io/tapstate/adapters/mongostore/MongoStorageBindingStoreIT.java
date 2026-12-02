@@ -54,6 +54,30 @@ class MongoStorageBindingStoreIT {
             StorageBinding.Connection.Kind.MONGODB, "mongodb://cache-user:cache-secret@cache.invalid/cache?tls=true",
             "cache", "CA-material-sentinel");
 
+    @Test
+    void statusProjectsOnlyTheCommittedBindingAndValidatesItsManagedSource() {
+        withPrepared(f -> {
+            var initial = f.domain.storageStatusRead(false);
+            assertThat(initial.setup().binding()).isEmpty();
+            assertThat(initial.defaultSource()).isEmpty();
+            assertThat(initial.recovery()).isEmpty();
+            assertThat(initial.configurationRevision()).isZero();
+
+            var committed = f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.OP, CACHE,
+                    source("views", "master"));
+            f.domain.bindings().complete(SCOPE);
+            var ready = f.domain.storageStatusRead(true);
+            assertThat(ready.setup().binding()).contains(committed.binding());
+            assertThat(ready.setup().cachePreparation()).contains(committed.preparation());
+            assertThat(ready.defaultSource()).map(SourceResource::id).contains("views");
+            assertThat(ready.recovery()).isEmpty();
+            assertThat(ready.configurationRevision()).isEqualTo(f.revision());
+
+            SystemCollections.SOURCES.on(f.database).deleteOne(new Document("_id", "views"));
+            assertThatThrownBy(() -> f.domain.storageStatusRead(true)).satisfies(MongoStorageBindingStoreIT::unreadable);
+        });
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"listIndexes", "find"})
     void setupObservationBoundsTheIndexReadAndSnapshot(String delayedCommand) {
@@ -93,7 +117,7 @@ class MongoStorageBindingStoreIT {
             try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
                 f.domain.requireRequestAuthenticationPublished(initial.preparation(), new MongoReadBudget(Duration.ofSeconds(5)));
                 assertThat(((Number)((Map<?,?>)diagnostics.snapshot().get("mongo")).get("started")).intValue()).isEqualTo(1);
-                assertThat(diagnostics.snapshot().get("complete")).isEqualTo(true);
+                assertThat(diagnostics.snapshot()).containsEntry("complete", true);
             }
             SystemCollections.STORAGE_SETUP.on(f.database).updateOne(new Document("_id", "cluster"),
                     new Document("$inc", new Document("generation", 1L)));
@@ -101,7 +125,7 @@ class MongoStorageBindingStoreIT {
                 assertThat(f.domain.requestAuthenticationSetup(initial.preparation(), new MongoReadBudget(Duration.ofSeconds(5))))
                         .contains(new StorageSetupScope(SCOPE.clusterId(), SCOPE.installationId(), SCOPE.operationId(), 2));
                 assertThat(((Number)((Map<?,?>)diagnostics.snapshot().get("mongo")).get("started")).intValue()).isEqualTo(1);
-                assertThat(diagnostics.snapshot().get("complete")).isEqualTo(true);
+                assertThat(diagnostics.snapshot()).containsEntry("complete", true);
             }
             SystemCollections.SOURCES.on(f.database).updateOne(new Document("_id", "atlas-store"),
                     new Document("$set", new Document("body", "broken-business-definition")));

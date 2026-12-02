@@ -47,6 +47,21 @@ import java.util.concurrent.TimeUnit;
  */
 public final class MongoConfigurationDomain implements AutoCloseable {
     private static final String CLUSTER_ROW_ID = "cluster";
+    private static final String MAPPING_SLOT = "mapping";
+    private static final String PIPELINE_SLOT = "pipeline";
+    private static final String PROJECT_STAGE = "$project";
+    private static final String INTENT_SLOT = "intent";
+    private static final String IDENTITY_SLOT = "identity";
+    private static final String SETUP_SLOT = "setup";
+    private static final String BINDING_SLOT = "binding";
+    private static final String RECOVERY_SLOT = "recovery";
+    private static final String SOURCE_SLOT = "source";
+    private static final String GLOBAL_SLOT = "global";
+    private static final String VALUE_FIELD = "value";
+    private static final String BINDING_VERSION_FIELD = "bindingVersion";
+    private static final String SOURCE_COLLISION_SLOT = "sourceCollision";
+    private static final List<SystemCollections> DISPLAY_FOREIGN_KINDS = List.of(
+            SystemCollections.TRANSFORM_DEFINITIONS, SystemCollections.VIEW_DEFINITIONS, SystemCollections.SERVE_DEFINITIONS);
     static final String LAYOUT = "three-layer-v1";
     static final int SCHEMA_VERSION = MongoFirstClearingStopSchema.VERSION;
     private final MongoConnection connection;
@@ -79,8 +94,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         Document identity = facts.identity();
         if (identity == null || !clusterId.equals(identity.get("clusterId"))
                 || !LAYOUT.equals(identity.get("layoutId"))
-                || !(identity.get("bindingVersion") instanceof Long binding) || binding < 0) {
-            throw unreadable(CLUSTER_ROW_ID, "identity");
+                || !(identity.get(BINDING_VERSION_FIELD) instanceof Long binding) || binding < 0) {
+            throw unreadable(CLUSTER_ROW_ID, IDENTITY_SLOT);
         }
         Document schema = facts.schema();
         if (schema == null || !(schema.get("installedVersion") instanceof Integer installed) || installed < 1) {
@@ -186,7 +201,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         var schema = original.schema();
         var identity = original.identity();
         if (identity == null || !(identity.get("clusterId") instanceof String cluster) || cluster.isBlank()
-                || !LAYOUT.equals(identity.get("layoutId")) || !(identity.get("bindingVersion") instanceof Long binding) || binding < 0
+                || !LAYOUT.equals(identity.get("layoutId")) || !(identity.get(BINDING_VERSION_FIELD) instanceof Long binding) || binding < 0
                 || expectedClusterId != null && !expectedClusterId.equals(cluster)
                 || schema == null || !(schema.get("installedVersion") instanceof Integer version) || version < 1 || version > SCHEMA_VERSION)
             throw MongoValidationSchema.componentIdentityUnverified();
@@ -236,7 +251,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             Document identity = StoreIo.call(() -> durable(SystemCollections.CONFIG_CLUSTER_IDENTITY.on(connection.database()))
                     .find(new Document("_id", CLUSTER_ROW_ID)).first());
             if (identity == null || !(identity.get("clusterId") instanceof String clusterId) || clusterId.isBlank())
-                throw unreadable(CLUSTER_ROW_ID, "identity");
+                throw unreadable(CLUSTER_ROW_ID, IDENTITY_SLOT);
             return new MongoConfigurationDomain(connection, clusterId);
         } catch (RuntimeException | Error failure) {
             connection.close(); throw failure;
@@ -832,15 +847,15 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     private Optional<StartSnapshot> readFastStartEntry(MongoDatabase database, String pipelineId) {
         var stages = MongoStartConfigRead.root();
         MongoStartConfigRead.addArtifacts(stages, List.of(pipelineId));
-        stages.add(MongoValidationClaimObservation.lookup(SystemCollections.OPERATOR_GENERATIONS, "mapping", pipelineId, null));
-        stages.add(MongoValidationClaimObservation.lookup(SystemCollections.PIPELINE_INTENTS, "intent", pipelineId, null));
+        stages.add(MongoValidationClaimObservation.lookup(SystemCollections.OPERATOR_GENERATIONS, MAPPING_SLOT, pipelineId, null));
+        stages.add(MongoValidationClaimObservation.lookup(SystemCollections.PIPELINE_INTENTS, INTENT_SLOT, pipelineId, null));
         var snapshot = MongoStartConfigRead.snapshot(database, stages);
         var resource = artifacts.capturedStartDefinition(snapshot, pipelineId);
         if (resource.isEmpty() || !(resource.orElseThrow() instanceof io.tapstate.core.model.PipelineResource pipeline))
             return Optional.empty();
-        var mapping = MongoStartConfigRead.row(snapshot, "mapping", pipelineId);
-        var rawIntent = snapshot.getList("intent", Document.class);
-        var intent = MongoStartConfigRead.row(snapshot, "intent", pipelineId);
+        var mapping = MongoStartConfigRead.row(snapshot, MAPPING_SLOT, pipelineId);
+        var rawIntent = snapshot.getList(INTENT_SLOT, Document.class);
+        var intent = MongoStartConfigRead.row(snapshot, INTENT_SLOT, pipelineId);
         if (mapping.isEmpty() || (!rawIntent.isEmpty() && intent.isEmpty())) return Optional.empty();
         var row = mapping.orElseThrow();
         var prepared = MongoPipelinePreparationFacts.decode(pipelineId, row, clusterId);
@@ -866,13 +881,13 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             var stages = MongoStartConfigRead.root();
             MongoStartConfigRead.addBinding(stages);
             String pipeline = original.pipelineId();
-            stages.add(MongoValidationClaimObservation.lookup(SystemCollections.OPERATOR_GENERATIONS, "mapping", pipeline, null));
-            stages.add(MongoValidationClaimObservation.lookup(SystemCollections.PIPELINES, "pipeline", pipeline, new Document("_id", 1)));
+            stages.add(MongoValidationClaimObservation.lookup(SystemCollections.OPERATOR_GENERATIONS, MAPPING_SLOT, pipeline, null));
+            stages.add(MongoValidationClaimObservation.lookup(SystemCollections.PIPELINES, PIPELINE_SLOT, pipeline, new Document("_id", 1)));
             stages.add(MongoValidationClaimObservation.lookup(SystemCollections.CAPTURE_PREPARATIONS, "capture", id, null));
             var snapshot = MongoStartConfigRead.snapshot(connection.database(), stages);
             if (MongoStartConfigRead.binding(snapshot, bindings, expected).isEmpty()) throw startIntentFenced();
-            var mapping = MongoStartConfigRead.row(snapshot, "mapping", pipeline);
-            if (mapping.isEmpty() || MongoStartConfigRead.row(snapshot, "pipeline", pipeline).isEmpty()) throw startIntentFenced();
+            var mapping = MongoStartConfigRead.row(snapshot, MAPPING_SLOT, pipeline);
+            if (mapping.isEmpty() || MongoStartConfigRead.row(snapshot, PIPELINE_SLOT, pipeline).isEmpty()) throw startIntentFenced();
             var current = MongoPipelineStateMappings.decode(pipeline, mapping.orElseThrow());
             if (current.phase() != PipelineStateMapping.Phase.ACTIVE || current.stateGeneration() != original.stateGeneration())
                 throw startIntentFenced();
@@ -929,6 +944,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public Map<String, PipelineDisplayHeader> pipelineDisplayHeadersAfterCache(
             List<String> page, List<String> cacheIds, Map<String, PipelineDisplayHeader> before) {
         return withDisplaySnapshot((session, database) -> {
+            var singleton = readSingletonDisplayAfterCache(session, database, page, cacheIds, before);
+            if (singleton.isPresent()) return singleton.orElseThrow();
             var mappings = readDisplayMappings(session, database, displayIds(cacheIds));
             // Unprepared pipelines had no CACHE read. Keep their original mapping and preparation.
             before.forEach((id, header) -> {
@@ -938,6 +955,100 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             });
             return readDisplayIntents(session, database, mappings, displayIds(page), true);
         });
+    }
+
+    private Optional<Map<String, PipelineDisplayHeader>> readSingletonDisplayAfterCache(
+            ClientSession session, MongoDatabase database, List<String> page, List<String> cacheIds,
+            Map<String, PipelineDisplayHeader> before) {
+        if (page.size() != 1 || !page.equals(cacheIds) || !MongoReadBudget.supportsSnapshotReads(connection.client()))
+            return Optional.empty();
+        String id = page.getFirst();
+        var original = before.get(id);
+        if (id == null || id.length() > 4096 || original == null
+                || original.preparation().phase() != PipelinePreparation.Phase.COMPLETE) return Optional.empty();
+        var row = SystemCollections.PIPELINES.on(database).aggregate(session, singletonDisplayStages(id, database)).first();
+        if (row == null || !id.equals(row.get("_id"))) return Optional.empty();
+        var facts = singletonDisplayFacts(row, id);
+        if (facts.isEmpty()) return Optional.empty();
+        var captured = facts.orElseThrow();
+        var display = displayMapping(id, captured.mapping());
+        if (display == null) return Optional.empty();
+        var scope = singletonDisplayScope(session, database, row, captured);
+        var reader = new MongoPipelineIntentStore(connection.client(), database, clusterId, bindings);
+        var header = readDisplayHeader(display.row(), display.mapping(), display.preparation(), display.recovering(),
+                captured.intent(), scope, reader);
+        return Optional.of(Map.of(id, header));
+    }
+
+    private static List<Document> singletonDisplayStages(String id, MongoDatabase database) {
+        var stages = new java.util.ArrayList<Document>();
+        stages.add(new Document("$match", new Document("_id", id)));
+        stages.add(new Document("$limit", 2));
+        stages.add(new Document(PROJECT_STAGE, new Document("_id", 1)));
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.OPERATOR_GENERATIONS, MAPPING_SLOT, id));
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.PIPELINE_INTENTS, INTENT_SLOT, id));
+        stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.CONFIG_CLUSTER_IDENTITY, IDENTITY_SLOT));
+        stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.STORAGE_SETUP, SETUP_SLOT));
+        stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.STORAGE_BINDING, BINDING_SLOT));
+        stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.STORAGE_RECOVERY, RECOVERY_SLOT));
+        var sourceId = new Document("$arrayElemAt", List.of("$binding.value.defaultSourceId", 0));
+        stages.add(displayAuthorityLookup(SystemCollections.SOURCES, SOURCE_SLOT, sourceId, false));
+        var version = new Document("$arrayElemAt", List.of("$identity.value.bindingVersion", 0));
+        stages.add(displayAuthorityLookup(SystemCollections.PDK_NOTE_SCOPES, GLOBAL_SLOT,
+                new Document(BINDING_VERSION_FIELD, version).append("namespace", "pdk.global-state"), false));
+        // The root and this collision lookup share the Pipeline collection's historical collation.
+        stages.add(displayAuthorityLookup(SystemCollections.PIPELINES, SOURCE_COLLISION_SLOT, sourceId, true));
+        for (var table : DISPLAY_FOREIGN_KINDS) stages.add(MongoBindingReadFacts.occupancy(table.on(database)));
+        return stages;
+    }
+
+    private static Document displayAuthorityLookup(SystemCollections table, String field, Object id, boolean presence) {
+        Document projection = presence ? new Document("_id", 0).append("present", new Document("$literal", true))
+                : new Document(VALUE_FIELD, MongoStartConfigRead.boundedValue());
+        return new Document("$lookup", new Document("from", table.collectionName()).append("as", field)
+                .append("let", new Document("id", id)).append("pipeline", List.of(
+                        new Document("$match", new Document("$expr", new Document("$eq", List.of("$_id", "$$id")))),
+                        new Document("$limit", presence ? 1 : 2), new Document(PROJECT_STAGE, projection))));
+    }
+
+    private record SingletonDisplayFacts(Document mapping, Document intent, Document identity, Document setup,
+            Document binding, Document recovery, Document source, Document global, String sourceId) {
+        @Override public String toString() { return "SingletonDisplayFacts[redacted]"; }
+    }
+
+    private static Optional<SingletonDisplayFacts> singletonDisplayFacts(Document row, String id) {
+        var mapping = MongoStartConfigRead.boundedRow(row, MAPPING_SLOT, id);
+        var intent = MongoStartConfigRead.boundedRow(row, INTENT_SLOT, id);
+        var identity = MongoStartConfigRead.boundedRow(row, IDENTITY_SLOT, CLUSTER_ROW_ID);
+        var setup = MongoStartConfigRead.boundedRow(row, SETUP_SLOT, CLUSTER_ROW_ID);
+        var binding = MongoStartConfigRead.boundedRow(row, BINDING_SLOT, CLUSTER_ROW_ID);
+        var recovery = MongoStartConfigRead.boundedRow(row, RECOVERY_SLOT, CLUSTER_ROW_ID);
+        if (mapping == null || intent == null || identity == null || setup == null || binding == null || recovery == null)
+            return Optional.empty();
+        if (!(binding.get("defaultSourceId") instanceof String sourceId)
+                || !(identity.get(BINDING_VERSION_FIELD) instanceof Long version)) return Optional.empty();
+        var source = MongoStartConfigRead.boundedRow(row, SOURCE_SLOT, sourceId);
+        var global = MongoStartConfigRead.boundedRow(row, GLOBAL_SLOT,
+                new Document(BINDING_VERSION_FIELD, version).append("namespace", "pdk.global-state"));
+        if (source == null || global == null) return Optional.empty();
+        return Optional.of(new SingletonDisplayFacts(mapping, intent, identity, setup, binding, recovery, source, global, sourceId));
+    }
+
+    private DisplayIntentScope singletonDisplayScope(ClientSession session, MongoDatabase database, Document row,
+            SingletonDisplayFacts facts) {
+        try {
+            boolean conflict = !row.getList(SOURCE_COLLISION_SLOT, Document.class).isEmpty();
+            for (var table : DISPLAY_FOREIGN_KINDS) {
+                if (!conflict && !row.getList(table.collectionName(), Document.class).isEmpty())
+                    conflict = table.on(database).find(session, new Document("_id", facts.sourceId())).first() != null;
+            }
+            var audited = bindings.auditedObservationFacts(facts.identity(), facts.setup(), facts.binding(), facts.recovery(),
+                    facts.source(), facts.global(), conflict);
+            return new DisplayIntentScope(Optional.of(audited.preparation()), null);
+        } catch (TapstateException malformed) {
+            if (malformed.code() != IoError.DOCUMENT_UNREADABLE) throw malformed;
+            return new DisplayIntentScope(Optional.empty(), malformed);
+        }
     }
 
     private Map<String, PipelineDisplayHeader> pipelineDisplayHeaders(
@@ -1008,23 +1119,23 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         var ids = filter.get("_id", Document.class).getList("$in", String.class);
         if (ids.stream().anyMatch(Objects::isNull)
                 || ids.stream().mapToLong(id -> 3L * id.length()).sum() > 16 * 1024) return Optional.empty();
-        var stages = List.of(new Document("$match", filter), new Document("$project", new Document("_id", 1)),
-                new Document("$project", new Document("_id", new Document("$cond", List.of(
+        var stages = List.of(new Document("$match", filter), new Document(PROJECT_STAGE, new Document("_id", 1)),
+                new Document(PROJECT_STAGE, new Document("_id", new Document("$cond", List.of(
                         new Document("$lte", List.of(new Document("$bsonSize", "$$ROOT"), 16 * 1024)), "$_id", false)))),
                 new Document("$lookup", new Document("from", SystemCollections.OPERATOR_GENERATIONS.collectionName())
-                        .append("let", new Document("id", "$_id")).append("as", "mapping")
-                        .append("pipeline", List.of(new Document("$match", new Document("$expr",
+                        .append("let", new Document("id", "$_id")).append("as", MAPPING_SLOT)
+                        .append(PIPELINE_SLOT, List.of(new Document("$match", new Document("$expr",
                                 new Document("$eq", List.of("$_id", "$$id")))), new Document("$limit", 2),
-                                new Document("$project", new Document("_id", 0)
-                                        .append("value", MongoStartConfigRead.boundedValue()))))));
+                                new Document(PROJECT_STAGE, new Document("_id", 0)
+                                        .append(VALUE_FIELD, MongoStartConfigRead.boundedValue()))))));
         var selected = new java.util.LinkedHashMap<String, Document>();
         try (var rows = SystemCollections.PIPELINES.on(database).aggregate(session, stages).batchSize(200).iterator()) {
             while (rows.hasNext()) {
                 var row = rows.next();
                 if (!(row.get("_id") instanceof String id) || !ids.contains(id)) return Optional.empty();
-                var mappings = row.getList("mapping", Document.class);
+                var mappings = row.getList(MAPPING_SLOT, Document.class);
                 if (mappings.isEmpty()) continue;
-                if (mappings.size() != 1 || !(mappings.getFirst().get("value") instanceof Document mapping)
+                if (mappings.size() != 1 || !(mappings.getFirst().get(VALUE_FIELD) instanceof Document mapping)
                         || !id.equals(mapping.get("_id"))) return Optional.empty();
                 selected.put(id, mapping);
             }
