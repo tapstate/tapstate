@@ -10,6 +10,7 @@ import com.sun.jdi.request.BreakpointRequest;
 import com.sun.jdi.request.EventRequest;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
@@ -152,10 +153,18 @@ class PeriodicObservationIsolationIT {
                         captureFailure(storage, server, sb, cacheDatabase);
                         throw failure;
                     }
+                    // This start was deliberately interrupted before its claim advanced. Retire the
+                    // original intent before releasing it so the periodic witness starts a fresh run.
+                    control.stop(A, false);
                 }
+                Await.until("the interrupted A start settles as stopped", START,
+                        () -> control.state(A).filter(PipelineState.STOPPED::equals).isPresent(),
+                        () -> "A state=" + control.state(A) + " failure=" + control.failureCode(A));
+                control.lifecycle(A, LifecycleVerb.START);
                 Await.until("both snapshot rows and published status", START,
                         () -> amount(dbA) == 0 && amount(dbB) == 0
-                                && control.observedAt(A).isPresent() && control.observedAt(B).isPresent(),
+                                && control.state(A).filter(PipelineState.RUNNING::equals).isPresent()
+                                && control.state(B).filter(PipelineState.RUNNING::equals).isPresent(),
                         () -> "A=" + amount(dbA) + ", B=" + amount(dbB));
                 update(sa);
                 Await.until("A CDC target arrives", START, () -> amount(dbA) == 1, () -> "A=" + amount(dbA));
