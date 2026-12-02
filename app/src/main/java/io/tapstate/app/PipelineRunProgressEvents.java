@@ -1,8 +1,10 @@
 package io.tapstate.app;
 
+import io.tapstate.runtime.scheduler.ScopedPipelineStateStore;
 import io.tapstate.core.lifecycle.PipelineRunStage;
 import io.tapstate.core.lifecycle.PipelineRunProgress;
 import io.tapstate.core.lifecycle.Observation;
+import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.WorkloadClaimFence;
 
@@ -39,6 +41,8 @@ interface PipelineRunProgressEvents {
     PipelineRunProgressEvents NONE = event -> {};
 
     void publish(Event event);
+
+    default void observeTransitions(PipelineIntentScope scope, ScopedPipelineStateStore store) {}
 
     default long startRevision(PipelineIntentSnapshot intent) { return 0; }
 

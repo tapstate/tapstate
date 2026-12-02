@@ -4,11 +4,14 @@ import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore.Execution;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
+import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.core.lifecycle.PipelineRunProgress;
 import io.tapstate.core.lifecycle.PipelineRunStage;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.runtime.engine.Engine;
+import io.tapstate.runtime.scheduler.ScopedPipelineStateStore;
 import io.tapstate.runtime.srs.ChangeStreamReadyObserver;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
@@ -81,6 +84,21 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         writer.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
     }
 
+    @Override public void observeTransitions(PipelineIntentScope pipeline, ScopedPipelineStateStore store) {
+        if (outcomes != null) store.onCommittedTransition(checkpoint -> reportTerminal(pipeline, checkpoint));
+    }
+
+    private void reportTerminal(PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
+        switch (StateJson.parse(checkpoint.stateJson())) {
+            case COMPLETED -> {
+                outcomes.pipeline("pipeline_activated", pipeline, 0, checkpoint.touchTime());
+                outcomes.pipeline("task_run_success", pipeline, checkpoint.epoch(), checkpoint.touchTime());
+            }
+            case FAILED -> outcomes.pipeline("task_run_failed", pipeline, checkpoint.epoch(), checkpoint.touchTime());
+            default -> { }
+        }
+    }
+
     @Override public long startRevision(PipelineIntentSnapshot intent) {
         try {
             return intents.executionBindings(intent.scope()).filter(value -> value.intentRevision() == intent.intentRevision())
@@ -100,7 +118,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         offer(key, reached, engineStage ? 4 : 0,
                 () -> update(event.intent(), event.claim(), event.startRevision(),
                         engineStage ? Execution.REQUIRE_BOUND : Execution.KEEP, event::applyTo, false,
-                        engineStage && reached ? "pipeline_activated" : null, event.at()));
+                        engineStage && reached ? event.at() : null));
     }
 
     @Override public void bind(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long startRevision,
@@ -130,11 +148,11 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
             case COMPLETED -> offer(new EventKey(intent.scope(), claim, PipelineRunStage.RUN_COMPLETED), true, 2,
                     () -> update(intent, claim, 0, Execution.REQUIRE_BOUND,
                             progress -> progress.reach(PipelineRunStage.ENGINE_RUNNING, null)
-                                    .reach(PipelineRunStage.RUN_COMPLETED, at), false, "task_run_success", at));
+                                    .reach(PipelineRunStage.RUN_COMPLETED, at), false, null));
             case STOPPED, FAILED -> offer(new EventKey(intent.scope(), claim, List.of(intent.intentRevision(), observation.state())),
                     true, 2, () -> update(intent, claim, 0, Execution.KEEP,
                             observation.state() == PipelineState.FAILED ? PipelineRunProgress::markRunFailed : PipelineRunProgress::inactive,
-                            true, observation.state() == PipelineState.FAILED ? "task_run_failed" : null, at));
+                            true, null));
             default -> { }
         }
     }
@@ -159,11 +177,11 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
 
     private boolean update(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long originalStart,
             Execution execution, UnaryOperator<PipelineRunProgress> change) {
-        return update(intent, claim, originalStart, execution, change, false, null, null);
+        return update(intent, claim, originalStart, execution, change, false, null);
     }
 
     private boolean update(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long originalStart,
-            Execution execution, UnaryOperator<PipelineRunProgress> change, boolean terminal, String event, Instant at) {
+            Execution execution, UnaryOperator<PipelineRunProgress> change, boolean terminal, Instant activatedAt) {
         var key = new BindingKey(intent.scope(), claim);
         Binding binding;
         synchronized (pendingBindings) {
@@ -199,11 +217,8 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
                 binding == null || terminal ? execution : Execution.BIND,
                 binding == null ? change : previous -> change.apply(binding.applyTo(previous, terminal)));
         if (written && binding != null) synchronized (pendingBindings) { pendingBindings.remove(key, binding); }
-        if (written && outcomes != null && event != null) {
-            if (event.equals("pipeline_activated") || event.equals("task_run_success")) {
-                outcomes.pipeline("pipeline_activated", intent.scope(), 0, at);
-            }
-            if (!event.equals("pipeline_activated")) outcomes.pipeline(event, intent.scope(), start, at);
+        if (written && outcomes != null && activatedAt != null) {
+            outcomes.pipeline("pipeline_activated", intent.scope(), 0, activatedAt);
         }
         return written;
     }

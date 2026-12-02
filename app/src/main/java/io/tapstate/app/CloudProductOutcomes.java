@@ -47,10 +47,10 @@ final class CloudProductOutcomes implements AutoCloseable {
         submit("pipeline_created", UUID.randomUUID().toString(), Instant.now(), Map.of());
     }
 
-    void pipeline(String event, PipelineIntentScope scope, long start, Instant at) {
+    void pipeline(String event, PipelineIntentScope scope, long epoch, Instant at) {
         if (at == null) return;
         String occurrence = scope.cacheIncarnation() + "/" + scope.bindingVersion() + "/" + scope.stateGeneration()
-                + "/" + start + "/" + scope.pipelineId();
+                + "/" + epoch + "/" + scope.pipelineId();
         submit(event, occurrence, at, Map.of());
     }
 
