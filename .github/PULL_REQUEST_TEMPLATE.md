@@ -91,6 +91,8 @@ CONTRIBUTING.md, "Release notes".
 
 - **CI cost delta and lane placement:** <!-- Read .github/workflows/README.md. Paste the ci-timing.sh baseline/current wall-clock medians, signed delta, sample counts, comparable event/runner, and run links. Explain any new lane placement; say "no new lane" when unchanged. If measurement is unavailable, state why and how it will be obtained; do not report zero. -->
 
+- **Test classification:** <!-- New/changed case identity, PR and nightly placement, rule and code evidence, recommendation accepted or developer adjustment. For existing classes, review changed responsibilities. Say "no test changes" when applicable. -->
+
 ## Checks
 
 - [ ] `mvn verify` is green locally

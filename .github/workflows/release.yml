@@ -51,7 +51,7 @@ on:
         type: boolean
         default: true
       check-nightly:
-        description: "Require a full Nightly Test run on the pinned commit."
+        description: "Require complete Basic and Feature tests on the pinned commit."
         type: boolean
         default: true
       build-cloud-dev:
@@ -253,7 +253,7 @@ jobs:
   nightly:
     needs: version
     if: inputs.check-nightly
-    name: Require full Nightly Test for the pinned commit
+    name: Require complete Basic and Feature tests for the pinned commit
     runs-on: ubuntu-latest
     timeout-minutes: 360
     concurrency:
@@ -269,7 +269,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts/release-nightly.py
           sparse-checkout-cone-mode: false
-      - name: Reuse or dispatch the exact full Nightly run
+      - name: Reuse or dispatch the exact independent Nightly suites
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.version.outputs.sha }}
@@ -356,9 +356,9 @@ jobs:
               echo "| 1 | required main CI | skipped by dispatch input |"
             fi
             if [ "${{ inputs.check-nightly }}" = true ]; then
-              echo "| 2 | full Nightly Test green on the pinned source | \`nightly\` |"
+              echo "| 2 | complete Nightly evidence green on the pinned source | \`nightly\` |"
             else
-              echo "| 2 | full Nightly Test | skipped by dispatch input |"
+              echo "| 2 | complete Nightly evidence | skipped by dispatch input |"
             fi
             echo "| 3 | distribution complete | \`draft\`, before the release is assembled |"
             echo "| 4 | documentation for the range has landed | this job |"

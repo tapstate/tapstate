@@ -1,0 +1,55 @@
+"""Resolve one exact source and identify full versus diagnostic Nightly execution."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import nightly_chain as chain
+
+
+def source_record(event, environment, result):
+    inputs = event.get('inputs') or {}
+    default_ref = f"refs/heads/{event['repository']['default_branch']}"
+    partial = (environment['GITHUB_REF'] != default_ref
+               or str(inputs.get('reactor-only', 'false')).lower() == 'true'
+               or bool(inputs.get('candidate-op-web-sha')) or inputs.get('connector-inputs') == 'release')
+    lane = environment['NIGHTLY_LANE']
+    parent = event.get('workflow_run') if environment['GITHUB_EVENT_NAME'] == 'workflow_run' else None
+    return {'schema': 1, 'repository': environment['GITHUB_REPOSITORY'],
+            'run_id': int(environment['GITHUB_RUN_ID']), 'attempt': int(environment['GITHUB_RUN_ATTEMPT']),
+            'workflow': chain.BASIC if lane == 'basic' else chain.FEATURE, 'lane': lane,
+            'event': environment['GITHUB_EVENT_NAME'], 'profile': 'partial' if partial else 'full',
+            'eligible': result['eligible'] == 'true', 'tested_sha': result['sha'],
+            'head_sha': environment['GITHUB_SHA'], 'definition_sha': environment['GITHUB_WORKFLOW_SHA'],
+            'parent_run': parent['id'] if parent else None}
+
+
+def main():
+    event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+    inputs = event.get('inputs') or {}
+    lane = os.environ['NIGHTLY_LANE']
+    source = inputs.get('source-sha') or os.environ['GITHUB_SHA']
+    if os.environ['GITHUB_EVENT_NAME'] == 'workflow_run':
+        parent = event['workflow_run']
+        if lane != 'basic' or not chain.feature_root(parent, event['repository']):
+            result = {'eligible': 'false', 'sha': source}
+        else:
+            result = {'eligible': 'true', 'sha': parent['head_sha']}
+    else:
+        if not re.fullmatch('[0-9a-f]{40}', source):
+            raise ValueError('source-sha must be an exact commit')
+        subprocess.run(['git', 'merge-base', '--is-ancestor', source, 'HEAD'], check=True)
+        result = {'eligible': 'true', 'sha': source}
+    if result['eligible'] == 'true':
+        record = source_record(event, os.environ, result)
+        destination = Path(os.environ['RUNNER_TEMP']) / 'nightly-source.json'
+        destination.write_text(json.dumps(record, sort_keys=True) + '\n')
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+            summary.write('Nightly source identity\n```json\n' + json.dumps(record, indent=2) + '\n```\n')
+    with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+        for key, value in result.items():
+            output.write(f'{key}={value}\n')
+
+
+if __name__ == '__main__':
+    main()

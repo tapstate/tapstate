@@ -273,6 +273,15 @@ smoke-level case is the floor — a case that fails if your change is reverted.
 
 See [Test placement](.github/workflows/README.md#test-placement) to choose which
 jobs run your case and record the execution evidence for review.
+Classify new or changed tests during development: explicit configuration wins;
+otherwise read the fixtures, product entry points and assertions to recommend PR,
+Nightly Basic or Nightly Feature placement. Accept or adjust the recommendation
+and commit the nightly assignment with its reason. Classical Pipeline sync,
+shared capture, joins and lifecycle scenarios belong in Basic; injected faults
+and extended matrices usually belong in Feature. Check changed responsibilities
+inside already configured classes as well as new files. Record rule/code evidence
+and run `python3 .github/scripts/test-classification.py check` before review.
+
 
 **Write it declaratively first.** A case is a directory under `e2e/examples/`:
 
