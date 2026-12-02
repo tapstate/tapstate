@@ -104,9 +104,11 @@ and checksum from the run's Actions artifacts. The candidate runs only the
 on-prem build and its packaging checks.
 
 Configure the repository Actions secret `NIGHTLY_FEISHU_WEBHOOK` with the
-target Feishu group's bot URL. Scheduled failures send one message with the
-failed jobs and the Actions run link. Manual runs and scheduled successes
-are silent.
+target Feishu group's bot URL. The daily Basic suite sends its own success or
+failure status and Actions run link to that group. Daily maintenance sends
+Feature failures only to the configured Nightly owner; Feature success is silent.
+Manual runs do not send these daily notifications. Performance retains its
+existing notification policy.
 
 ## Nightly Maven prewarm
 
