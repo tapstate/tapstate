@@ -541,15 +541,17 @@ has "Basic manual notification can resolve earlier source commits" notify-feishu
 has "Basic notification has a bounded delivery budget" notify-feishu 'timeout-minutes: 5'
 has "Basic sends both test outcomes" notify-feishu 'if:.*always[(][)]'
 workflow="$here/../workflows/pipeline-performance.yml"
+# shellcheck disable=SC2016  # Match the workflow expression literally.
 if job prepare | sed -n '/name: Select and allocate formal cases/,/uses: actions\/upload-artifact/p' | grep -qF 'GH_TOKEN: ${{ github.token }}'; then
   ok "performance source-lineage query has its own token"
 else
   bad "performance source-lineage query has its own token" "the selection step cannot read its Feature root"
 fi
 workflow="$here/../workflows/reactor-regression.yml"
+# shellcheck disable=SC2016  # Match the deferred shell variable literally.
 has "reactor validates the requested partition" verify-regression 'expected="nightly-\$NIGHTLY_LANE"'
-has "reactor worker prepares E2E inputs from its actual modules" test-shards 'if: matrix[.]prepare_e2e_inputs'
-has "reactor worker supplies App inputs from its actual modules" test-shards 'APP_INPUTS:.*matrix[.]prepare_app_inputs'
+has "reactor preserves fixture selection for older source planners" test-shards 'if: startsWith.*matrix[.]shard.*e2e-'
+has "reactor preserves the original App input context" test-shards 'if.*SHARD.*== app-'
 workflow="$here/../workflows/join-perf.yml"
 has "the shared Join workflow checks out the requested commit" join-perf 'ref:.*inputs[.]source-sha'
 has "the shared Join workflow invokes the matrix runner" join-perf 'run: bash [.]github/scripts/join-perf[.]sh$'

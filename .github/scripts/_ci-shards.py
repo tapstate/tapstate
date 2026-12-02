@@ -297,17 +297,51 @@ def default_groups(tests, hints, layout):
     return groups
 
 
+def reactor_input_profile(name, tests):
+    """The original reactor wrapper's fixture boundary, before suite filtering."""
+    return {'prepare_e2e_inputs': name.startswith('e2e-'),
+            'prepare_app_inputs': name.startswith('app-'),
+            'prepare_cloud_inputs': any(cloud_inputs_required(test)
+                or (not (test['module'] == 'e2e' and test['kind'] == 'it')
+                    and test['module'] != 'runtime/engine') for test in tests)}
+
+
 def fixture_metadata(shard):
-    tests = shard['tests']
-    return {'prepare_e2e_inputs': any(t['module'] == 'e2e' and t['kind'] == 'it' for t in tests),
-            'prepare_app_inputs': any(t['module'] == 'app' for t in tests)}
+    return dict(shard.get('input_profile') or reactor_input_profile(shard['id'], shard['tests']))
+
+
+def nightly_groups(tests, original_groups, hints, fallback):
+    groups = []
+    for name, original, unused in original_groups:
+        identities = {class_key(test) for test in original}
+        chosen = [test for test in tests if class_key(test) in identities]
+        if chosen:
+            rows, total = balance(chosen, 1, hints, fallback)[0]
+            groups.append((name, rows, total))
+    require(groups, 'nightly selection has no source execution contexts')
+    return groups
+
+
+def validate_nightly_profiles(plan, source):
+    original = default_groups(source, {}, plan['layout'])
+    profiles = {name: reactor_input_profile(name, tests) for name, tests, _ in original}
+    owners = {class_key(test): profiles[name] for name, tests, _ in original for test in tests}
+    app_owners = {}
+    for shard in plan['shards']:
+        require(shard['id'] in profiles and shard.get('input_profile') == profiles[shard['id']],
+                'nightly input profile differs from the original reactor')
+        for test in shard['tests']:
+            require(owners.get(class_key(test)) == shard['input_profile'],
+                    'nightly test moved into a different fixture context: ' + test['class'])
+            if test['module'] == 'app':
+                family = (test['module'], test['class'])
+                require(app_owners.setdefault(family, shard['id']) == shard['id'],
+                        'nightly App source class is split across shards')
 
 
 def matrix(plan):
     if plan['selection'] in ('nightly-basic', 'nightly-feature'):
-        return {'include': [{'shard': shard['id'], **fixture_metadata(shard), 'prepare_cloud_inputs': any(
-            cloud_inputs_required(test) or test['module'] != 'e2e' for test in shard['tests'])}
-            for shard in plan['shards']]}
+        return {'include': [{'shard': shard['id'], **fixture_metadata(shard)} for shard in plan['shards']]}
     require(plan['selection'] in ('default-reactor', 'fast-reactor') and 'layout' in plan, 'matrix requires a layout-bound default reactor plan')
     expected = default_groups(plan['expected'], {}, plan['layout'])
     require([row[0] for row in expected] == [shard['id'] for shard in plan['shards']], 'matrix shard IDs differ from layout')
@@ -327,14 +361,12 @@ def matrix(plan):
                 if test['module'] != 'app': continue
                 family = (test['module'], test['class'])
                 require(owners.setdefault(family, shard['id']) == shard['id'], 'App source class is split across shards')
-    return {'include': [{'shard': shard['id'], **fixture_metadata(shard), 'prepare_cloud_inputs': any(
-        cloud_inputs_required(test)
-        or (not (test['module'] == 'e2e' and test['kind'] == 'it') and test['module'] != 'runtime/engine')
-        for test in shard['tests'])} for shard in plan['shards']]}
+    return {'include': [{'shard': shard['id'], **fixture_metadata(shard)} for shard in plan['shards']]}
 
 
 def make_plan(args, root):
     tests = read(args.inventory) if args.inventory else discover(root)
+    original_tests = tests
     lane = getattr(args, 'nightly', None)
     binding = None
     if lane:
@@ -348,8 +380,9 @@ def make_plan(args, root):
     for value in hints.values():
         seconds(value)
     if lane:
-        groups = [(f'nightly-{i+1}', ts, total) for i, (ts, total) in
-                  enumerate(balance(tests, min(args.count, len(tests)), hints)) if ts]
+        layout, source = layout_config(args, root)
+        original_groups = default_groups(original_tests, hints, layout)
+        groups = nightly_groups(tests, original_groups, hints, layout['new_test_seconds'])
     elif args.inventory:
         groups = [(f'shard-{i+1}', ts, total) for i, (ts, total) in enumerate(balance(tests, args.count, hints))]
     else:
@@ -362,6 +395,10 @@ def make_plan(args, root):
                         for name, ts, total in groups])
     if lane:
         plan['classification'] = binding
+        plan.update(layout=layout, layout_source=source)
+        profiles = {name: reactor_input_profile(name, rows) for name, rows, _ in original_groups}
+        for shard in plan['shards']:
+            shard['input_profile'] = profiles[shard['id']]
     elif not args.inventory:
         plan.update(layout=layout, layout_source=source, duration_hints={
             'sha256': hashlib.sha256(Path(args.durations).read_bytes()).hexdigest() if args.durations else None,
@@ -380,12 +417,14 @@ def load_plan(args, root):
     require(plan['cohort_hash'] == cohort(tests), 'invalid cohort hash')
     require(len({key(t) for t in tests}) == len(tests), 'duplicate expected class')
     discovered = discover(root)
+    original_discovered = discovered
     source_metadata, planned_metadata = cloud_input_metadata(discovered), cloud_input_metadata(tests)
     if plan['selection'] in ('nightly-basic', 'nightly-feature'):
         discovered, binding = nightly_tests(root, discovered, plan['selection'].removeprefix('nightly-'))
         require(plan.get('classification') == binding, 'classification changed after planning')
         require(cohort(discovered) == plan['cohort_hash'], 'nightly source selection differs from plan')
         require(cloud_input_metadata(discovered) == planned_metadata, 'nightly Cloud metadata differs from plan')
+        validate_nightly_profiles(plan, original_discovered)
     elif plan['selection'] in ('default-reactor', 'fast-reactor'):
         if plan['selection'] == 'fast-reactor':
             discovered = fast_tests(root, discovered)

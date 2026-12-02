@@ -103,7 +103,7 @@ jobs:
           run-id: ${{ github.run_id }}
           path: ${{ runner.temp }}/connector-maven/run
       - uses: actions/download-artifact@v4
-        if: matrix.prepare_e2e_inputs
+        if: startsWith(matrix.shard, 'e2e-')
         with:
           name: reactor-regression-mongo-dummy
           path: ${{ runner.temp }}/managed-mongo
@@ -124,8 +124,6 @@ jobs:
       - name: Execute this full reactor shard
         env:
           SHARD: ${{ matrix.shard }}
-          E2E_INPUTS: ${{ matrix.prepare_e2e_inputs }}
-          APP_INPUTS: ${{ matrix.prepare_app_inputs }}
         run: |
           export MAVEN_ARGS="-o --settings $RUNNER_TEMP/connector-maven/mirror-settings.xml -Dapi.version=1.44"
           case "$SHARD" in
@@ -133,14 +131,14 @@ jobs:
               export MAVEN_ARGS="$MAVEN_ARGS -DforkCount=2"
               ;;
           esac
-          if [[ "$E2E_INPUTS" == true ]]; then
+          if [[ "$SHARD" == e2e-* ]]; then
             export MAVEN_ARGS="$MAVEN_ARGS -Dtapstate.e2e.managed-mongo-jar=$RUNNER_TEMP/managed-mongo/mongodb-connector.jar"
             if jq -e --arg shard "$SHARD" '.shards[] | select(.id == $shard) | any(.tests[]; .class == "io.tapstate.e2e.RealDummyPipelineIT")' "$RUNNER_TEMP/shards.json" >/dev/null; then
               test -f "$RUNNER_TEMP/managed-mongo/dummy-connector.jar"
               export MAVEN_ARGS="$MAVEN_ARGS -Dtapstate.dummy.jar=$RUNNER_TEMP/managed-mongo/dummy-connector.jar"
             fi
           fi
-          if [[ "$APP_INPUTS" == true ]]; then
+          if [[ "$SHARD" == app-* ]]; then
             connectors="$TAPSTATE_TEST_CLOUD_RELEASE_DIR/connectors"
             for connector in mongodb mongodb-atlas mysql postgres; do
               test -f "$connectors/$connector-connector.jar"

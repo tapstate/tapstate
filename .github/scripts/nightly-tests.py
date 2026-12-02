@@ -134,11 +134,47 @@ class NightlyAdmissionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'needs one identity'):
             shards.validate_nightly_reports([self.test],rows)
 
-    def test_mixed_shards_request_each_own_fixture(self):
-        shard=dict(tests=[self.test,dict(module='app',kind='it',**{'class':'example.HostIT'})])
-        self.assertEqual(shards.fixture_metadata(shard),dict(prepare_e2e_inputs=True,prepare_app_inputs=True))
-        shard['tests']=[dict(module='core',kind='unit',**{'class':'example.LocalTest'})]
-        self.assertEqual(shards.fixture_metadata(shard),dict(prepare_e2e_inputs=False,prepare_app_inputs=False))
+    def test_partition_keeps_original_fixture_profiles_and_class_ownership(self):
+        unit = dict(module='app',kind='unit',**{'class':'example.HostITTest'})
+        integration = dict(unit,kind='it')
+        engine = dict(module='runtime/engine',kind='unit',**{'class':'example.EngineTest'})
+        cloud = dict(module='e2e',kind='it',requires_cloud_release_inputs=True,**{'class':'example.CloudIT'})
+        original = [('e2e-1',[self.test],1),('app-1',[unit,integration],2),
+                    ('engine',[engine],1),('rest',[cloud],1)]
+        for selected in ([self.test,unit,integration,cloud],[engine]):
+            groups=shards.nightly_groups(selected,original,{},1)
+            owners={shards.key(t):name for name,rows,_ in groups for t in rows}
+            self.assertEqual(set(owners),{shards.key(t) for t in selected})
+            for name,rows,_ in groups:
+                profile=shards.reactor_input_profile(name,next(r for n,r,_ in original if n==name))
+                for test in rows:
+                    source=next((n,r) for n,r,_ in original if shards.class_key(test) in {shards.class_key(t) for t in r})
+                    self.assertEqual(profile,shards.reactor_input_profile(*source))
+            if unit in selected:
+                self.assertEqual(owners[shards.key(unit)],owners[shards.key(integration)])
+        self.assertEqual(shards.reactor_input_profile('rest',[cloud]),dict(
+            prepare_e2e_inputs=False,prepare_app_inputs=False,prepare_cloud_inputs=True))
+        self.assertEqual(shards.reactor_input_profile('engine',[engine]),dict(
+            prepare_e2e_inputs=False,prepare_app_inputs=False,prepare_cloud_inputs=False))
+
+    def test_input_drift_and_split_app_class_are_rejected_independently(self):
+        unit=dict(module='app',kind='unit',**{'class':'example.HostITTest'})
+        integration=dict(unit,kind='it')
+        other=dict(module='app',kind='unit',**{'class':'example.OtherTest'})
+        original=[('app-1',[unit,integration],2),('app-2',[other],1)]
+        profile=shards.reactor_input_profile('app-1',[unit,integration])
+        valid=dict(layout={},shards=[dict(id='app-1',tests=[unit,integration],input_profile=profile)])
+        with patch.object(shards,'default_groups',return_value=original):
+            shards.validate_nightly_profiles(valid,[unit,integration,other])
+            bad=copy.deepcopy(valid)
+            bad['shards'][0]['input_profile']['prepare_e2e_inputs']=True
+            with self.assertRaisesRegex(ValueError,'input profile differs'):
+                shards.validate_nightly_profiles(bad,[unit,integration,other])
+            bad=copy.deepcopy(valid)
+            bad['shards'][0]['tests']=[unit]
+            bad['shards'].append(dict(id='app-2',tests=[integration],input_profile=profile))
+            with self.assertRaisesRegex(ValueError,'App source class is split'):
+                shards.validate_nightly_profiles(bad,[unit,integration,other])
 
 
 class LineageTest(unittest.TestCase):
