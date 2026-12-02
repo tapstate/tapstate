@@ -37,6 +37,9 @@ class CloudCatalogConfigLatencyIT {
     private static final String PIPELINE = "latency-flow";
     private static final String SOURCE = "latency-source";
     private static final String VIEW = "latency-view";
+    private static final String NESTED_PIPELINE = "latency-nested";
+    private static final String NESTED_SOURCE = "nested-source";
+    private static final String NESTED_DETAIL = "/api/pipelines/" + NESTED_PIPELINE;
     private static final String PIPELINE_STATUS = "/api/pipelines/" + PIPELINE + "/status";
     private static final List<String> PATHS = List.of("/api/pipelines", "/api/pipelines/" + PIPELINE,
             PIPELINE_STATUS, "/api/views", "/api/auth/me", "/api/cluster/context", "/api/storage/status",
@@ -79,6 +82,19 @@ class CloudCatalogConfigLatencyIT {
                         }
                     }
                 }
+                prepareNestedDetail(control, storage, data);
+                READS.clear();
+                request(control, storage, runtime, server, NESTED_DETAIL, 0);
+                delay(raw, delayMillis);
+                try {
+                    var nested = request(control, storage, runtime, server, NESTED_DETAIL, delayMillis);
+                    assertThat(nested.elapsedMillis()).as("three-table nested detail with remote CONFIG").isLessThan(1000);
+                    assertThat(nested.groups()).filteredOn(group -> "config".equals(group.get("domain"))
+                            && "aggregate".equals(group.get("command")) && "sources".equals(group.get("collection")))
+                            .singleElement().satisfies(group -> assertThat(group.get("count")).isEqualTo(1L));
+                } finally {
+                    delay(raw, 0);
+                }
                 // Initial sign-in, the warm-up, and one fresh code per measured exchange.
                 runtime.assertAuthenticationBoundary(2 + 2 * SAMPLES_PER_DELAY);
             }
@@ -119,6 +135,47 @@ class CloudCatalogConfigLatencyIT {
         READS.clear();
     }
 
+    private static void prepareNestedDetail(ControlPlane control, PreparedNativeStore storage, MongoClient data) {
+        var database = data.getDatabase(storage.masterDatabase());
+        database.getCollection("lines").insertOne(new Document("_id", "line-1").append("order_id", "row-1"));
+        database.getCollection("customers").insertOne(new Document("_id", "customer-1").append("order_id", "row-1"));
+        Map<String, Object> settings = Map.of("isUri", true, "uri", storage.masterUri());
+        control.apply(Map.of("nested-source.tap.yml", """
+                        version: tapstate/v1
+                        kind: source
+                        id: %s
+                        connector: mongodb
+                        config: %s
+                        mode: cdc
+                        tables: [orders, lines, customers]
+                        """.formatted(NESTED_SOURCE, JsonWriter.write(settings)),
+                "nested-target.tap.yml", """
+                        version: tapstate/v1
+                        kind: source
+                        id: nested-target
+                        connector: mongodb
+                        config: %s
+                        """.formatted(JsonWriter.write(settings)),
+                "nested-pipeline.tap.yml", """
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: %s
+                        source: %s
+                        transforms:
+                          - id: assembled
+                            type: nest
+                            from: {r: orders, l: lines, c: customers}
+                            root:
+                              from: r
+                              key: [_id]
+                              embed:
+                                - {from: l, on: {order_id: _id}, as: array, path: lines, arrayKey: [_id]}
+                                - {from: c, on: {order_id: _id}, as: object, path: customer}
+                        serve: {from: assembled, sync: [{source: nested-target}]}
+                        """.formatted(NESTED_PIPELINE, NESTED_SOURCE)));
+        control.discoverSchema(NESTED_SOURCE, "mongodb", settings);
+    }
+
     private static Sample request(ControlPlane control, PreparedNativeStore storage, AtlasRuntime runtime, ServerHandle server,
             String path, int delayMillis)
             throws InterruptedException {
@@ -157,6 +214,12 @@ class CloudCatalogConfigLatencyIT {
             assertThat(((Number) group.get("failures")).longValue()).isZero();
         }
         assertThat(configCommands).isPositive();
+        if (path.equals("/api/cluster/context") || path.equals("/api/auth/me")) {
+            long pipelineChecks = groups.stream().filter(group -> "config".equals(group.get("domain"))
+                            && "find".equals(group.get("command")) && "pipelines".equals(group.get("collection")))
+                    .mapToLong(group -> ((Number) group.get("count")).longValue()).sum();
+            assertThat(pipelineChecks).as("initial and final full binding checks for " + path).isLessThanOrEqualTo(2);
+        }
         return new Sample(path, delayMillis, elapsed, configCommands,
                 ((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).longValue(), List.copyOf(groups));
     }
@@ -180,9 +243,9 @@ class CloudCatalogConfigLatencyIT {
         } else if (path.equals("/api/cluster/context") || path.equals("/api/storage/status")) {
             fields.containsEntry("clusterId", storage.clusterId());
         } else {
-            fields.containsEntry("id", PIPELINE);
+            fields.containsEntry("id", path.equals(NESTED_DETAIL) ? NESTED_PIPELINE : PIPELINE);
             assertThat((List<?>) body.get("sources")).singleElement().satisfies(source ->
-                    assertThat(source).asInstanceOf(map(String.class, Object.class)).containsEntry("id", SOURCE));
+                    assertThat(source).asInstanceOf(map(String.class, Object.class)).containsEntry("id", path.equals(NESTED_DETAIL) ? NESTED_SOURCE : SOURCE));
             assertThat((List<?>) ((Map<?, ?>) body.get("outputTargets")).get("outputs")).hasSize(1);
         }
     }
@@ -217,6 +280,7 @@ class CloudCatalogConfigLatencyIT {
             };
             var registration = new FilterRegistrationBean<>(filter);
             registration.addUrlPatterns(PATHS.toArray(String[]::new));
+            registration.addUrlPatterns(NESTED_DETAIL);
             registration.setOrder(Ordered.HIGHEST_PRECEDENCE);
             return registration;
         }

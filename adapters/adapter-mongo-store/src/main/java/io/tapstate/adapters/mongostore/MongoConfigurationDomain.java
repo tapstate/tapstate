@@ -1345,7 +1345,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             try (var session = connection.client().startSession()) {
                 return session.withTransaction(() -> {
                     requireOpen();
-                    var facts = bindings.readForStorageLifecycle(session);
+                    var status = bindings.readStatusForStorageLifecycle(session);
+                    var facts = status.facts();
                     var setup = storageSetupStateStore().view(facts);
                     var preparation = setup.cachePreparation();
                     boolean recoveryAvailable = businessAdmitted
@@ -1354,7 +1355,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     var recovery = recoveryAvailable
                             ? commands.current(session, preparation.orElseThrow().authScope(), facts)
                             : Optional.<io.tapstate.spi.store.StorageRecoveryCommands.Plan>empty();
-                    long revision = ConfigurationVersion.read(session, SystemCollections.CONFIGURATION_VERSION.on(connection.database()));
+                    long revision = status.revision();
                     requireOpen();
                     return new StorageStatusRead(setup, recovery, revision, facts.loaded().map(MongoStorageBindingStore.Loaded::defaultSource));
                 }, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)

@@ -81,6 +81,92 @@ class MongoStorageBindingStoreIT {
         });
     }
 
+    @Test
+    void statusReadCombinesAuthorityAndRevisionInItsOriginalTransaction() {
+        withPrepared(f -> {
+            var committed = f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.OP, CACHE,
+                    source("views", "master"));
+            f.domain.bindings().complete(SCOPE);
+            SystemCollections.PDK_NOTE_SCOPES.on(f.database).insertOne(new Document("_id",
+                    new Document("bindingVersion", 1L).append("namespace", "unrelated")));
+            SystemCollections.PIPELINES.on(f.database).insertOne(new Document("_id", "unrelated")
+                    .append("kind", "pipeline").append("body", "unreadable"));
+            long revision = f.revision();
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                var read = f.domain.storageStatusRead(true);
+                assertThat(read.setup().binding()).contains(committed.binding());
+                assertThat(read.setup().cachePreparation()).contains(committed.preparation());
+                assertThat(read.defaultSource()).map(SourceResource::id).contains("views");
+                assertThat(read.configurationRevision()).isEqualTo(revision);
+                var receipt = diagnostics.snapshot();
+                assertThat(receipt).containsEntry("complete", true);
+                assertThat(((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).intValue())
+                        .as("fresh index check, complete authority snapshot, local-collation collision check and commit")
+                        .isEqualTo(4);
+            }
+            SystemCollections.SOURCES.on(f.database).dropIndex("system_default_target");
+            assertThatThrownBy(() -> f.domain.storageStatusRead(true)).satisfies(MongoStorageBindingStoreIT::unreadable);
+        });
+    }
+
+    @Test
+    void statusReadRetainsLargeRowsAndHistoricalCollisionRefusal() {
+        withPrepared(f -> {
+            var committed = f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.OP, CACHE,
+                    source("views", "master"));
+            f.domain.bindings().complete(SCOPE);
+            var sourceFilter = new Document("_id", "views");
+            SystemCollections.SOURCES.on(f.database).updateOne(sourceFilter,
+                    new Document("$set", new Document("extra", "x".repeat(70 * 1024))));
+            var large = f.domain.storageStatusRead(true);
+            assertThat(large.setup().binding()).contains(committed.binding());
+            assertThat(large.defaultSource()).map(SourceResource::id).contains("views");
+            SystemCollections.SOURCES.on(f.database).updateOne(sourceFilter, new Document("$unset", new Document("extra", "")));
+            f.database.createCollection(SystemCollections.PIPELINES.collectionName(),
+                    new com.mongodb.client.model.CreateCollectionOptions().collation(com.mongodb.client.model.Collation.builder()
+                            .locale("en").collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
+            SystemCollections.PIPELINES.on(f.database).insertOne(
+                    new Document("_id", "VIEWS").append("kind", "pipeline").append("body", "unreadable"));
+            assertThatThrownBy(() -> f.domain.storageStatusRead(true)).satisfies(MongoStorageBindingStoreIT::unreadable);
+        });
+    }
+
+    @Test
+    void statusSnapshotRetriesItsIndexAndAuthorityAfterATransientReadFailure() {
+        withPrepared(f -> {
+            var committed = f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.OP, CACHE,
+                    source("views", "master"));
+            f.domain.bindings().complete(SCOPE);
+            var processId = UUID.randomUUID().toString();
+            var settings = new MongoConnectionSettings(f.settings.uri(), null, Duration.ofSeconds(5), processId);
+            try (var observer = MongoConfigurationDomain.open(settings, SCOPE.clusterId())) {
+                var admin = f.admin.getDatabase("admin");
+                admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", new Document("times", 1))
+                        .append("data", new Document("failCommands", List.of("aggregate")).append("errorCode", 112)
+                                .append("errorLabels", List.of("TransientTransactionError"))
+                                .append("appName", MongoConnection.processTag(processId))));
+                try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                    assertThat(observer.storageStatusRead(true).setup().binding()).contains(committed.binding());
+                    var receipt = diagnostics.snapshot();
+                    assertThat(receipt).containsEntry("complete", true);
+                    var counts = new java.util.HashMap<String, Long>();
+                    long failedAggregates = 0;
+                    for (var item : (List<?>) receipt.get("mongo_groups")) {
+                        var group = (Map<?, ?>) item;
+                        String command = (String) group.get("command");
+                        counts.merge(command, ((Number) group.get("started")).longValue(), Long::sum);
+                        if (command.equals("aggregate")) failedAggregates += ((Number) group.get("failures")).longValue();
+                    }
+                    assertThat(failedAggregates).as("the injected transient aggregate failure reached the real server").isEqualTo(1);
+                    assertThat(counts).containsEntry("listIndexes", 2L).containsEntry("aggregate", 2L)
+                            .containsEntry("abortTransaction", 1L).containsEntry("commitTransaction", 1L);
+                } finally {
+                    admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+                }
+            }
+        });
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"listIndexes", "find"})
     void setupObservationBoundsTheIndexReadAndSnapshot(String delayedCommand) {

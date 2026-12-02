@@ -735,7 +735,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     @Override
     public Optional<Resource> get(String id) {
         Objects.requireNonNull(id, "id");
-        return readSnapshot(session -> Optional.ofNullable(findForRead(session, id)).map(this::decode));
+        return readPointSnapshot(session -> Optional.ofNullable(findForRead(session, id)).map(this::decode));
     }
 
     @Override public Optional<io.tapstate.spi.store.SourceBindingSnapshot> sourceBinding(String id) {
@@ -1074,6 +1074,19 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 }
             }
             return new ReadableInventory(resources, Optional.empty(), Optional.empty(), exactLookupIds);
+        });
+    }
+
+    private <T> T readPointSnapshot(java.util.function.Function<ClientSession, T> body) {
+        if (!MongoReadBudget.supportsSnapshotReads(client)) return readSnapshot(body);
+        return StoreIo.call(() -> {
+            try (var session = client.startSession(com.mongodb.ClientSessionOptions.builder().snapshot(true).build())) {
+                return body.apply(session);
+            } catch (com.mongodb.MongoException failure) {
+                if (!failure.hasErrorLabel(com.mongodb.MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)) throw failure;
+                // Restart the complete identity check with the original transaction retry protocol.
+                return readSnapshot(body);
+            }
         });
     }
 

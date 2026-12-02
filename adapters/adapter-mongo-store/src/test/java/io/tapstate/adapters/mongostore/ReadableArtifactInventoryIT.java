@@ -25,7 +25,7 @@ class ReadableArtifactInventoryIT {
                     .asCompatibleSubstituteFor("mongo"))
             .withTmpFs(Map.of("/data/db","rw","/data/configdb","rw"))
             .withCreateContainerCmdModifier(cmd->cmd.getHostConfig().withMemory(768L*1024*1024).withNanoCPUs(1_000_000_000L))
-            .withCommand("--replSet","docker-rs","--bind_ip_all","--wiredTigerCacheSizeGB","0.25");
+            .withCommand("--replSet","docker-rs","--bind_ip_all","--wiredTigerCacheSizeGB","0.25","--setParameter","enableTestCommands=1");
         io.tapstate.testsupport.ContainerLabels.configure(mongo);
         mongo.start();client=MongoClients.create(mongo.getReplicaSetUrl());
     }
@@ -118,9 +118,90 @@ class ReadableArtifactInventoryIT {
                         var receipt = diagnostics.snapshot();
                         assertThat(receipt).containsEntry("complete", true);
                         assertThat(((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).intValue())
-                                .as("one bounded read, one populated foreign kind, and transaction completion")
-                                .isEqualTo(3);
+                                .as("snapshot sessions omit read-only transaction completion")
+                                .isEqualTo(MongoReadBudget.supportsSnapshotReads(reader) ? 2 : 3);
                     }
+                }
+            }
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {8, 12})
+    void pointReadsRetainTransactionSnapshotsForOlderPeers(int wireVersion) {
+        withStore((unused, db, codec) -> {
+            var source = new SourceResource("src", null, "mongodb", Map.of("uri", "mongodb://localhost/db"),
+                    null, null, null, null);
+            SystemCollections.SOURCES.on(db).insertOne(codec.encode(source));
+            SystemCollections.SERVE_DEFINITIONS.on(db).insertOne(codec.encode(serve("unrelated")));
+            var commands = new ArrayList<String>();
+            var settings = com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(mongo.getReplicaSetUrl()))
+                    .addCommandListener(new com.mongodb.event.CommandListener() {
+                        @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                            commands.add(event.getCommandName());
+                        }
+                    }).build();
+            try (var reader = MongoClients.create(settings)) {
+                reader.getDatabase(db.getName()).runCommand(new Document("ping", 1));
+                var server = mock(com.mongodb.connection.ServerDescription.class);
+                when(server.getMaxWireVersion()).thenReturn(wireVersion);
+                var topology = mock(com.mongodb.connection.ClusterDescription.class);
+                when(topology.getType()).thenReturn(com.mongodb.connection.ClusterType.REPLICA_SET);
+                when(topology.getServerDescriptions()).thenReturn(List.of(server));
+                var older = (MongoClient) java.lang.reflect.Proxy.newProxyInstance(MongoClient.class.getClassLoader(),
+                        new Class<?>[] {MongoClient.class}, (proxy, method, args) -> {
+                            if (method.getName().equals("getClusterDescription")) return topology;
+                            try { return method.invoke(reader, args); }
+                            catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
+                        });
+                var store = new MongoConfigurationArtifactStore(older, reader.getDatabase(db.getName()),
+                        new SourceConfigCipher(new byte[32]));
+                commands.clear();
+                assertThat(store.get("src")).contains(source);
+                assertThat(commands).hasSize(wireVersion < 9 ? 6 : 3);
+                assertThat(commands.stream().filter("commitTransaction"::equals)).hasSize(1);
+            }
+        });
+    }
+
+    @Test void pointReadsRestartTheWholeSnapshotAfterATransientFailure() {
+        withStore((unused, db, codec) -> {
+            var original = new SourceResource("src", null, "mongodb", Map.of("uri", "mongodb://localhost/before"),
+                    null, null, null, null);
+            var changed = new SourceResource("src", null, "mongodb", Map.of("uri", "mongodb://localhost/after"),
+                    null, null, null, null);
+            SystemCollections.SOURCES.on(db).insertOne(codec.encode(original));
+            SystemCollections.SERVE_DEFINITIONS.on(db).insertOne(codec.encode(serve("unrelated")));
+            String app = "point-retry-" + UUID.randomUUID();
+            var armed = new java.util.concurrent.atomic.AtomicBoolean(true);
+            var aggregates = new java.util.concurrent.atomic.AtomicInteger();
+            var failures = new java.util.concurrent.atomic.AtomicInteger();
+            var settings = com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(mongo.getReplicaSetUrl())).applicationName(app)
+                    .addCommandListener(new com.mongodb.event.CommandListener() {
+                        @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                            if (event.getCommandName().equals("aggregate")) aggregates.incrementAndGet();
+                            if (event.getCommandName().equals("find") && armed.compareAndSet(true, false))
+                                SystemCollections.SOURCES.on(db).replaceOne(new Document("_id", "src"), codec.encode(changed));
+                        }
+                        @Override public void commandFailed(com.mongodb.event.CommandFailedEvent event) { failures.incrementAndGet(); }
+                    }).build();
+            try (var reader = MongoClients.create(settings)) {
+                reader.getDatabase(db.getName()).runCommand(new Document("ping", 1));
+                var store = new MongoConfigurationArtifactStore(reader, reader.getDatabase(db.getName()),
+                        new SourceConfigCipher(new byte[32]));
+                client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand")
+                        .append("mode", new Document("times", 1)).append("data", new Document("failCommands", List.of("find"))
+                                .append("appName", app).append("errorCode", 251)
+                                .append("errorLabels", List.of("TransientTransactionError"))));
+                try {
+                    assertThat(store.get("src")).contains(changed);
+                    assertThat(aggregates.get()).as("the Source read restarts after the foreign-kind failure").isEqualTo(2);
+                    assertThat(failures.get()).isEqualTo(1);
+                    assertThat(armed.get()).isFalse();
+                } finally {
+                    client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
                 }
             }
         });
@@ -148,8 +229,8 @@ class ReadableArtifactInventoryIT {
                 try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
                     assertThat(store.get("src")).contains(source);
                     assertThat(((Number) ((Map<?, ?>) diagnostics.snapshot().get("mongo")).get("started")).intValue())
-                            .as("fully populated kinds retain the original five reads and transaction completion")
-                            .isEqualTo(6);
+                            .as("fully populated kinds retain five reads with a snapshot session")
+                            .isEqualTo(MongoReadBudget.supportsSnapshotReads(reader) ? 5 : 6);
                 }
                 Resource large = new SourceResource("src", null, "mongodb",
                         Map.of("uri", "mongodb://localhost/db", "padding", "x".repeat(80 * 1024)),
@@ -161,7 +242,7 @@ class ReadableArtifactInventoryIT {
                     assertThat(receipt).containsEntry("complete", true);
                     assertThat(((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).intValue())
                             .as("an oversized Source uses one same-snapshot fallback read")
-                            .isEqualTo(7);
+                            .isEqualTo(MongoReadBudget.supportsSnapshotReads(reader) ? 6 : 7);
                 }
             }
         });
