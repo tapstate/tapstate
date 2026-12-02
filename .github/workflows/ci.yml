@@ -1054,6 +1054,8 @@ jobs:
       - name: CI shard and aggregate cases
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: |
+          python3 .github/scripts/test-classification.py check
+          python3 .github/scripts/nightly-tests.py
           python3 .github/scripts/connector-witness-coverage-test.py
           bash .github/scripts/connector-witnesses-smoke.sh
           bash .github/scripts/connector-cache-smoke.sh

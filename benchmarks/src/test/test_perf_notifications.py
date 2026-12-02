@@ -137,6 +137,8 @@ class NotificationTest(unittest.TestCase):
 
     def prepare(self, folder, report, nightly, performance, now, previous):
         def query(_, path):
+            if path.startswith(("workflows/nightly-feature-test", "workflows/nightly-basic-test")):
+                return {"workflow_runs": []}
             if path.startswith("workflows/nightly"):
                 return {"workflow_runs": [nightly]}
             if path.startswith("workflows/pipeline-performance"):
@@ -436,7 +438,7 @@ class NotificationTest(unittest.TestCase):
             for index, (expected_run, send) in enumerate(((old_run, True), (new_run, True), (new_run, False))):
                 output = base / f"observation-{index}"
                 with patch.object(actions_watch, "api", side_effect=[
-                    {"workflow_runs": [new_nightly, old_nightly]}, {"workflow_runs": [new_run, old_run]},
+                    {"workflow_runs": [new_nightly, old_nightly]}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": [new_run, old_run]},
                 ]), patch.object(actions_watch, "artifact", side_effect=lambda _, run, *args: reports[run["id"]]), \
                         patch.object(actions_watch, "latest_state", return_value=state):
                     actions_watch.prepare(output, REPOSITORY, "main", now=now)
@@ -462,7 +464,7 @@ class NotificationTest(unittest.TestCase):
             base = Path(directory)
             report = raw_results(base / "report", nightly, run, {CASE_IDS[4]: (130, 131)}, self.cases)
             with patch.object(actions_watch, "api", side_effect=[
-                {"workflow_runs": [nightly]}, {"workflow_runs": [run]},
+                {"workflow_runs": [nightly]}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": [run]},
             ]), patch.object(actions_watch, "artifact", return_value=report) as fetch, \
                     patch.object(actions_watch, "latest_state",
                                  return_value={"active": {}, "updated_at": now.isoformat()}):
@@ -501,6 +503,8 @@ class NotificationTest(unittest.TestCase):
                     }
 
                     def query(_, path):
+                        if path.startswith(("workflows/nightly-feature-test", "workflows/nightly-basic-test")):
+                            return {"workflow_runs": []}
                         if path.startswith("workflows/nightly"):
                             return {"workflow_runs": [nightly]}
                         if path.startswith("workflows/pipeline-performance"):
@@ -542,7 +546,7 @@ class NotificationTest(unittest.TestCase):
             with self.subTest(status=status, rerun_listed=rerun_listed, removed=removed, latest=after_download), \
                     tempfile.TemporaryDirectory() as directory:
                 output = Path(directory) / "health"
-                responses = [{"workflow_runs": [nightly]}, {"workflow_runs": [later if rerun_listed else original]}]
+                responses = [{"workflow_runs": [nightly]}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": [later if rerun_listed else original]}]
                 if rerun_listed:
                     responses.append(original)
                 responses.extend([{"artifacts": [archive]}, *after_download])
@@ -579,7 +583,7 @@ class NotificationTest(unittest.TestCase):
                                      {CASE_IDS[4]: (130, 132)}, self.cases, missing=missing)
                 output = root / f"health-{index}"
                 with patch.object(actions_watch, "api", side_effect=[
-                    {"workflow_runs": [nightly]}, {"workflow_runs": [run]},
+                    {"workflow_runs": [nightly]}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": [run]},
                 ]), patch.object(actions_watch, "artifact", return_value=result), \
                         patch.object(actions_watch, "latest_state", return_value=pending):
                     actions_watch.prepare(output, REPOSITORY, "main", now=now)
@@ -664,7 +668,7 @@ class NotificationTest(unittest.TestCase):
             )):
                 output = root / f"poll-{index}"
                 with patch.object(actions_watch, "api", side_effect=[
-                    {"workflow_runs": [newer_nightly, older_nightly]}, {"workflow_runs": [run]},
+                    {"workflow_runs": [newer_nightly, older_nightly]}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": [run]},
                 ]), patch.object(actions_watch, "artifact", return_value=late_report), \
                         patch.object(actions_watch, "latest_state", return_value=state):
                     actions_watch.prepare(output, REPOSITORY, "main", now=now + timedelta(minutes=10 * index))
