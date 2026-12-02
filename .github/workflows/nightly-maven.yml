@@ -1,0 +1,166 @@
+name: Prepare Nightly Maven inputs
+
+on:
+  workflow_call:
+    inputs:
+      source-sha:
+        required: true
+        type: string
+      mode:
+        description: Use verified inputs for Nightly, resume a manual prewarm, or rebuild from empty
+        type: string
+        default: nightly
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  NIGHTLY_MAVEN_USE_PROXY: 'true'
+  SOURCE_SHA: ${{ inputs.source-sha }}
+
+jobs:
+  prepare-inputs:
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    concurrency:
+      group: nightly-maven-${{ github.ref }}
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source-sha }}
+          persist-credentials: false
+      - name: Load Maven preparation scripts for a historical source
+        if: inputs.source-sha != github.workflow_sha
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .connector-maven-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/connector-maven-inputs.sh
+            /.github/scripts/connector-maven-inputs.py
+      - name: Use the preparation scripts for the selected source
+        if: inputs.source-sha != github.workflow_sha
+        run: cp .connector-maven-tools/.github/scripts/connector-maven-inputs.{sh,py} .github/scripts/
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21.0.13+9.0.LTS'
+      - name: Set up the pinned reactor Maven
+        run: bash .github/scripts/setup-ci-maven.sh
+      - name: Restore the original run inputs on retry
+        if: inputs.mode == 'nightly' && github.run_attempt != 1
+        id: retry-maven-inputs
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: connector-maven-inputs
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          path: ${{ runner.temp }}/connector-maven/run
+      - name: Require the sealed dependency inputs on retry
+        if: inputs.mode == 'nightly' && github.run_attempt != 1
+        env:
+          DOWNLOAD_OUTCOME: ${{ steps.retry-maven-inputs.outcome }}
+        run: |
+          if [[ "$DOWNLOAD_OUTCOME" != success ]]; then
+            echo "::error::This run has no available sealed Nightly Maven inputs. Dispatch a new Nightly run to resolve fresh inputs."
+            exit 1
+          fi
+          bash .github/scripts/connector-maven-inputs.sh verify
+      - name: Identify reactor build inputs
+        if: inputs.mode != 'nightly' || github.run_attempt == 1
+        id: maven-key
+        run: |
+          key="$(bash .github/scripts/connector-maven-inputs.sh key)"
+          [[ "$key" =~ ^[0-9a-f]{64}$ ]]
+          {
+            echo "key=$key"
+            echo "verified=nightly-reactor-v1-verified-$RUNNER_OS-$RUNNER_ARCH-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            echo "progress=nightly-reactor-v1-progress-$RUNNER_OS-$RUNNER_ARCH-$key-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore matching verified stable dependencies
+        if: inputs.mode != 'clean' && steps.maven-key.outcome == 'success'
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/connector-maven/cache
+          key: nightly-reactor-v1-verified-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore unfinished manual prewarm progress
+        if: inputs.mode == 'resume'
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/connector-maven/progress
+          key: nightly-reactor-v1-progress-${{ runner.os }}-${{ runner.arch }}-${{ steps.maven-key.outputs.key }}-
+      - name: Resolve and verify Maven inputs
+        if: inputs.mode != 'nightly' || github.run_attempt == 1
+        id: maven-inputs
+        env:
+          CONNECTOR_MAVEN_INPUT_KEY: ${{ steps.maven-key.outputs.key }}
+        run: bash .github/scripts/connector-maven-inputs.sh prepare
+      - name: Publish verified run inputs
+        if: inputs.mode == 'nightly' && github.run_attempt == 1
+        uses: actions/upload-artifact@v4
+        with:
+          name: connector-maven-inputs
+          path: ${{ runner.temp }}/connector-maven/run/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+      - name: Save verified stable dependencies
+        continue-on-error: ${{ inputs.mode == 'nightly' }}
+        if: steps.maven-inputs.outputs.refreshed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/connector-maven/cache
+          key: ${{ steps.maven-key.outputs.verified }}
+      - name: Check that the new verified prewarm is available
+        id: verify-cache-save
+        if: inputs.mode != 'nightly' && steps.maven-inputs.outputs.refreshed == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/connector-maven/cache
+          key: ${{ steps.maven-key.outputs.verified }}
+          lookup-only: true
+          fail-on-cache-miss: true
+      - name: Require an exact match for the new verified prewarm
+        if: inputs.mode != 'nightly' && steps.maven-inputs.outputs.refreshed == 'true'
+        env:
+          CACHE_HIT: ${{ steps.verify-cache-save.outputs.cache-hit }}
+        run: test "$CACHE_HIT" = true
+      - name: Retain stable downloads after an interrupted resolution
+        if: failure() && !cancelled() && inputs.mode != 'nightly' && steps.maven-inputs.outcome == 'failure'
+        id: retain-progress
+        run: bash .github/scripts/connector-maven-inputs.sh retain-progress
+      - name: Save unfinished manual prewarm progress
+        if: failure() && !cancelled() && steps.retain-progress.outputs.saved == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/connector-maven/progress
+          key: ${{ steps.maven-key.outputs.progress }}
+      - name: Check that unfinished progress is available for resume
+        if: failure() && !cancelled() && steps.retain-progress.outputs.saved == 'true'
+        id: verify-progress-save
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/connector-maven/progress
+          key: ${{ steps.maven-key.outputs.progress }}
+          lookup-only: true
+          fail-on-cache-miss: true
+      - name: Report whether resume can recover this progress
+        if: failure() && !cancelled() && steps.retain-progress.outputs.saved == 'true'
+        env:
+          CACHE_HIT: ${{ steps.verify-progress-save.outputs.cache-hit }}
+        run: |
+          if [[ "$CACHE_HIT" != true ]]; then
+            echo "::error::Unfinished Maven progress could not be saved."
+            exit 1
+          fi
+          echo 'Dispatch Nightly Maven Prewarm with mode=resume to continue the retained downloads.' >> "$GITHUB_STEP_SUMMARY"

@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   plan:
@@ -52,40 +53,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  snapshot-lock:
-    if: ${{ !inputs.full-ci-already-verified }}
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source-sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21.0.13+9.0.LTS'
-          cache: maven
-      - name: Resolve the reactor's snapshot inputs
-        run: |
-          java -XshowSettings:properties -version 2>&1 | grep -Fx '    java.runtime.version = 21.0.13+9-LTS'
-          .github/scripts/ci-maven-cache.sh seed-stable "$HOME/.m2/repository" "$RUNNER_TEMP/snapshot-m2"
-          mvn -B -T 2 -Dmaven.repo.local="$RUNNER_TEMP/snapshot-m2" -DskipTests install
-          python3 .github/scripts/ci-snapshot-lock.py capture "$RUNNER_TEMP/snapshot-m2" "$RUNNER_TEMP/ci-snapshot-lock"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: reactor-regression-snapshot-lock
-          path: ${{ runner.temp }}/ci-snapshot-lock/
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 7
-
   test-shards:
     if: ${{ !inputs.full-ci-already-verified }}
     name: test-shards (${{ matrix.shard }})
-    needs: [plan, snapshot-lock]
+    needs: plan
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -102,15 +73,28 @@ jobs:
         with:
           distribution: temurin
           java-version: '21.0.13+9.0.LTS'
-          cache: maven
+      - name: Set up the pinned reactor Maven
+        run: bash .github/scripts/setup-ci-maven.sh
+      - name: Use the Maven input reader from the active workflow
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .nightly-maven-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/connector-maven-inputs.sh
+            /.github/scripts/connector-maven-inputs.py
       - uses: actions/download-artifact@v4
         with:
           name: reactor-regression-plan
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@v4
         with:
-          name: reactor-regression-snapshot-lock
-          path: ${{ runner.temp }}/ci-snapshot-lock
+          name: connector-maven-inputs
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          path: ${{ runner.temp }}/connector-maven/run
       - uses: actions/download-artifact@v4
         if: startsWith(matrix.shard, 'e2e-')
         with:
@@ -121,17 +105,20 @@ jobs:
         run: |
           python3 deploy/cloud/prepare-test-inputs.py --output "$RUNNER_TEMP/cloud-test-release"
           echo "TAPSTATE_TEST_CLOUD_RELEASE_DIR=$RUNNER_TEMP/cloud-test-release" >> "$GITHUB_ENV"
-      - name: Build using frozen snapshot dependencies
+      - name: Build using frozen Maven inputs
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          NIGHTLY_MAVEN_USE_PROXY: 'true'
         run: |
           java -XshowSettings:properties -version 2>&1 | grep -Fx '    java.runtime.version = 21.0.13+9-LTS'
-          .github/scripts/ci-maven-cache.sh seed "$HOME/.m2/repository" "$RUNNER_TEMP/m2"
-          python3 .github/scripts/ci-snapshot-lock.py restore "$RUNNER_TEMP/ci-snapshot-lock" "$RUNNER_TEMP/m2"
-          mvn -B -T 2 -nsu -Dmaven.repo.local="$RUNNER_TEMP/m2" -DskipTests install
+          bash .nightly-maven-tools/.github/scripts/connector-maven-inputs.sh restore
+          rm "$RUNNER_TEMP/connector-maven/run/connector-maven-inputs.tar.gz"
+          mvn -B -T 2 -o --settings "$RUNNER_TEMP/connector-maven/mirror-settings.xml" -Dmaven.repo.local="$RUNNER_TEMP/m2" -DskipTests install
       - name: Execute this full reactor shard
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          export MAVEN_ARGS="-nsu -Dapi.version=1.44"
+          export MAVEN_ARGS="-o --settings $RUNNER_TEMP/connector-maven/mirror-settings.xml -Dapi.version=1.44"
           case "$SHARD" in
             app-1|app-2|rest)
               export MAVEN_ARGS="$MAVEN_ARGS -DforkCount=2"

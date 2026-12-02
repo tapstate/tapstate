@@ -795,8 +795,15 @@ main() {
     # every other diagnostic (including another illegal transition). Keep the full
     # original output above so the exception never hides what the CLI actually said.
     # These are text renderings, not a machine-readable CLI status contract.
+    #
+    # The code is matched in both of its renderings. The CLI printed the legacy identity,
+    # `lifecycle.illegal-transition`, until the product codes were migrated; it now prints the stable
+    # one, TS0280001 (arch-tests' product-code-migrations.tsv maps the one to the other). Matching only
+    # the legacy text let the migration turn every re-run of a running demo into "the CLI exited 1",
+    # and the smoke stayed green because its fake CLI still spoke the old rendering. That is why the
+    # live lane now re-runs the installer against the real CLI.
     verb_failures="$(printf '%s\n' "$repl_out" | awk '
-        /error: lifecycle[.]illegal-transition$/ {
+        /error: (TS0280001|lifecycle[.]illegal-transition)$/ {
             if (pending != "") print pending
             pending = $0
             next

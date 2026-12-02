@@ -429,6 +429,32 @@ jobs:
             echo "snapshot: $rows rows in the target"
           fi
 
+      - name: A second run in the same directory finishes on the running demo
+        # The README and the script's own failure messages send users back to the one-liner, and on a
+        # demo that is already up that re-run reaches START on a RUNNING pipeline. The script tolerates
+        # exactly that refusal, by its text -- and the text moved under it once (the CLI went from
+        # `lifecycle.illegal-transition` to TS0280001) while the smoke's fake CLI kept the old wording,
+        # so every real re-run of 0.9.0 exited 1 with nothing red. Only the real CLI speaks the current
+        # rendering, so the re-run is proved here, against it.
+        #
+        # This checkout's leg only: the published leg runs the last release's script, whose behaviour
+        # here this change cannot alter. Placed before change-data-capture, so the step after it also
+        # shows the pipeline the re-run left behind still carries changes.
+        if: matrix.server == 'from-source'
+        env:
+          SCRIPT: ${{ steps.leg.outputs.script }}
+        run: |
+          set -euo pipefail
+          export TAPSTATE_QUICKSTART_BASE_URL="file://$RUNNER_TEMP/assets"
+          export TAPSTATE_BASE_URL="file://$RUNNER_TEMP/cli-assets"
+          # From the parent, piped, exactly as the first run: a piped re-run lands back in tapstate-demo.
+          cd "$RUNNER_TEMP"
+          cat "$SCRIPT" | sh 2>&1 | tee rerun.log
+          grep -Fq 'quickstart: pipeline started. The stack is running.' rerun.log \
+            || { echo "the re-run did not reach the end of setup" >&2; exit 1; }
+          test ! -d tapstate-demo/tapstate-demo \
+            || { echo "the re-run nested a second demo directory instead of reusing the first" >&2; exit 1; }
+
       - name: Change-data-capture carries insert, update and delete
         # The operations the script's closing instructions hand the user, in the same order. Each wait is
         # bounded: an unbounded one would spend the job timeout to say nothing, where a bounded one names

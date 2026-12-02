@@ -58,9 +58,22 @@ jobs:
           fi
           echo "sha=${PINNED_SHA:-$GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
-  reactor-regression:
+  maven-inputs:
     if: ${{ !inputs.candidate-op-web-sha }}
     needs: source
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/nightly-maven.yml
+    with:
+      source-sha: ${{ needs.source.outputs.sha }}
+
+  reactor-regression:
+    if: ${{ !inputs.candidate-op-web-sha }}
+    needs: [source, maven-inputs]
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/reactor-regression.yml
     with:
       source-sha: ${{ needs.source.outputs.sha }}
@@ -105,7 +118,10 @@ jobs:
 
   real-connectors:
     if: ${{ !inputs.candidate-op-web-sha }}
-    needs: prepare
+    needs: [prepare, maven-inputs]
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/real-connectors.yml
     with:
       source-sha: ${{ needs.prepare.outputs.source-sha }}
@@ -114,17 +130,6 @@ jobs:
       ENTERPRISE_CONNECTORS_READ_TOKEN: ${{ secrets.ENTERPRISE_CONNECTORS_READ_TOKEN }}
       TAPSTATE_ATLAS_TEST_URI: ${{ secrets.TAPSTATE_ATLAS_TEST_URI }}
       TAPSTATE_ATLAS_STANDARD_URI: ${{ secrets.TAPSTATE_ATLAS_STANDARD_URI }}
-
-  join-perf:
-    if: ${{ !inputs.candidate-op-web-sha }}
-    needs: prepare
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/join-perf.yml
-    with:
-      source-sha: ${{ needs.prepare.outputs.source-sha }}
-      trend-workflow: nightly-test.yml
 
   cli-native:
     if: ${{ !inputs.candidate-op-web-sha }}
@@ -198,7 +203,7 @@ jobs:
     if: >-
       ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
           && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release' }}
-    needs: [source, prepare, reactor-regression, real-connectors, join-perf, cli-native, release-images, gate-selftests, distribution]
+    needs: [source, prepare, maven-inputs, reactor-regression, real-connectors, cli-native, release-images, gate-selftests, distribution]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -213,7 +218,7 @@ jobs:
 
   notify-feishu:
     if: ${{ !cancelled() && github.event_name == 'schedule' && contains(needs.*.result, 'failure') }}
-    needs: [source, prepare, reactor-regression, real-connectors, join-perf, cli-native, release-images, gate-selftests, distribution, verify-full-nightly]
+    needs: [source, prepare, maven-inputs, reactor-regression, real-connectors, cli-native, release-images, gate-selftests, distribution, verify-full-nightly]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -223,9 +228,9 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SOURCE: ${{ needs.source.result }}
           PREPARE: ${{ needs.prepare.result }}
+          MAVEN_INPUTS: ${{ needs.maven-inputs.result }}
           REACTOR_REGRESSION: ${{ needs.reactor-regression.result }}
           REAL_CONNECTORS: ${{ needs.real-connectors.result }}
-          JOIN_PERF: ${{ needs.join-perf.result }}
           CLI_NATIVE: ${{ needs.cli-native.result }}
           RELEASE_IMAGES: ${{ needs.release-images.result }}
           GATE_SELFTESTS: ${{ needs.gate-selftests.result }}
@@ -240,9 +245,9 @@ jobs:
           failed=()
           [[ "$SOURCE" != failure ]] || failed+=(source)
           [[ "$PREPARE" != failure ]] || failed+=(prepare)
+          [[ "$MAVEN_INPUTS" != failure ]] || failed+=(maven-inputs)
           [[ "$REACTOR_REGRESSION" != failure ]] || failed+=(reactor-regression)
           [[ "$REAL_CONNECTORS" != failure ]] || failed+=(real-connectors)
-          [[ "$JOIN_PERF" != failure ]] || failed+=(join-perf)
           [[ "$CLI_NATIVE" != failure ]] || failed+=(cli-native)
           [[ "$RELEASE_IMAGES" != failure ]] || failed+=(release-images)
           [[ "$GATE_SELFTESTS" != failure ]] || failed+=(gate-selftests)

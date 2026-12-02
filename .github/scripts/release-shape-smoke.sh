@@ -70,9 +70,10 @@ has "Cloud dev reuses its existing workflow" cloud-dev 'uses: [.]\/[.]github/wor
 has "Cloud dev consumes the selected release version" cloud-dev 'version:.*needs[.]version[.]outputs[.]version'
 has "Cloud dev consumes the frozen Tapstate commit" cloud-dev 'source-sha:.*needs[.]version[.]outputs[.]sha'
 has "Cloud dev consumes the frozen Web commit" cloud-dev 'web-sha:.*needs[.]version[.]outputs[.]web_sha'
-has "Cloud dev only runs when requested" cloud-dev '^    if: inputs[.]build-cloud-dev$'
+has "Cloud dev only runs when requested" cloud-dev '^      && inputs[.]build-cloud-dev$'
 has "approval only treats Cloud dev as optional when disabled" approve "!inputs[.]build-cloud-dev.*needs[.]cloud-dev[.]result == 'skipped'"
-hasnt "publish cannot bypass a failed approval" publish '^    (if:|continue-on-error:)'
+has "publish requires successful approval" publish "needs[.]approve[.]result == 'success'"
+hasnt "publish cannot tolerate a failure" publish '^    continue-on-error:'
 has "cleanup waits until Cloud dev has stopped" cleanup 'needs:.*cloud-dev'
 has "cleanup waits until approval has concluded" cleanup 'needs:.*approve'
 
@@ -366,7 +367,7 @@ has "the release gate requires the CLI distribution build" gates 'needs:.*cli-na
 has "the draft waits on the gate" draft 'needs:.*gates'
 has "the release gate requires the Nightly result" gates 'needs:.*nightly'
 for j in reactor-regression connectors join-perf; do
-  hasnt "Release delegates $j to Nightly" "$j" '.'
+  hasnt "Release has no standalone $j job" "$j" '.'
 done
 has  "the draft uses the release notes it assembles" draft 'body_path: release-notes[.]md'
 has  "and GitHub appends its own list"        draft  'generate_release_notes: true'
@@ -389,7 +390,7 @@ has "and it writes the board only once the release is out" roadmap 'needs: \[ver
 # look twice. Whether a release is the newest line is decided elsewhere and has its own cases; what is
 # unheld without this one is that the job asks. Deleting the `if` leaves the workflow valid, every
 # other case here passing, and the failure arriving as a version number nobody can explain.
-has "the write-back only opens for the newest line" write-back "if: needs.version.outputs.is_latest == 'true'"
+has "the write-back only opens for the newest line" write-back "needs[.]version[.]outputs[.]is_latest == 'true'"
 
 has "the image build receives the exact release commit" release-images 'source-sha:.*needs[.]version[.]outputs[.]sha'
 has "release calls the shared image workflow" release-images 'uses: .*release-images[.]yml'
@@ -478,18 +479,25 @@ has "Nightly validates the explicit source against default branch history" sourc
 has "Nightly verifies the resolved commit" reactor-regression 'source-sha:.*needs[.]source[.]outputs[.]sha'
 has "Nightly selects the OP mode from an explicit Web commit" release-images 'onprem-only:.*inputs[.]candidate-op-web-sha'
 has "the candidate Web commit must be a full SHA" prepare 'web_sha.*\[0-9a-f\].*40'
-for job_id in reactor-regression real-connectors join-perf cli-native gate-selftests distribution; do
+for job_id in reactor-regression real-connectors cli-native gate-selftests distribution; do
   has "$job_id is omitted from the OP candidate run" "$job_id" '^    if:.*!inputs[.]candidate-op-web-sha'
 done
-has "Nightly reactor depends only on the resolved source" reactor-regression '^    needs: source$'
+has "Nightly Maven resolves against the pinned source" maven-inputs 'source-sha:.*needs[.]source[.]outputs[.]sha'
+has "Nightly reactor waits for the shared Maven inputs" reactor-regression '^    needs:.*maven-inputs'
+has "Nightly connectors wait for the shared Maven inputs" real-connectors '^    needs:.*maven-inputs'
+has "Nightly requires Maven input preparation" verify-full-nightly 'needs:.*maven-inputs'
+has "the failure alert names Maven input preparation" notify-feishu 'failed[+]=[(]maven-inputs[)]'
 has "the failure alert observes reactor regression" notify-feishu 'needs:.*reactor-regression'
 has "the failure alert names reactor regression" notify-feishu 'failed[+]=[(]reactor-regression[)]'
-for j in real-connectors join-perf cli-native release-images; do
+for j in real-connectors cli-native release-images; do
   has "Nightly calls the shared $j workflow" "$j" "uses: .*${j}[.]yml"
   has "Nightly pins $j to the resolved commit" "$j" 'source-sha:.*needs[.]prepare[.]outputs[.]source-sha'
   has "Nightly requires $j in the complete suite" verify-full-nightly "needs:.*$j"
   has "the failure alert observes $j" notify-feishu "needs:.*$j"
 done
+hasnt "Nightly omits the standalone Join performance matrix" join-perf '.'
+hasnt "Nightly completion excludes the Join performance matrix" verify-full-nightly 'join-perf'
+hasnt "Nightly alerts exclude the Join performance matrix" notify-feishu 'join-perf|JOIN_PERF'
 for j in prepare gate-selftests distribution; do
   has "the failure alert observes $j" notify-feishu "needs:.*$j"
 done
