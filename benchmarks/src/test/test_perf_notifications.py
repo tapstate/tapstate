@@ -228,7 +228,9 @@ class NotificationTest(unittest.TestCase):
                 actions_watch.prepare_test(output, REPOSITORY, performance["id"], None)
             lookup.assert_called_once_with(REPOSITORY, f"runs/{performance['id']}/attempts/1")
 
-            body = catalog.read_json(output / "card.json")["card"]["elements"]
+            card = catalog.read_json(output / "card.json")["card"]
+            self.assertEqual(f"{notifications.CARD_LABEL}\uff08\u6d4b\u8bd5\uff09", card["header"]["title"]["content"])
+            body = card["elements"]
             self.assertIn("\u624b\u52a8\u9a8c\u6536", body[0]["content"])
             self.assertIn("\u7591\u4f3c\u56de\u9000\u793a\u4f8b", body[0]["content"])
             self.assertEqual(f"https://github.com/{REPOSITORY}/actions/runs/{performance['id']}/attempts/1",
