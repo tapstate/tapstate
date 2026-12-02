@@ -114,7 +114,7 @@ def preparation_summary(manifest):
     pending = {item["id"]: item["reason"] for item in manifest["unallocated"]}
     estimates = manifest.get("whole_case_estimates_seconds", {})
     lines = [
-        "## Planned performance cases",
+        "<details><summary>Planned performance cases</summary>",
         "",
         f"Candidate: `{manifest['identity']['code_sha']}` ({manifest['environment']})",
         "",
@@ -127,6 +127,7 @@ def preparation_summary(manifest):
         allocation = pending.get(case_id, f"Batch {slots.get(case_id, '-')}")
         lines.append(f"| {case_id}@{case['version']} | {case['profile']} | {case['repeats']} | "
                      f"{paired} | {estimates.get(case_id, '-')} | {allocation} |")
+    lines.extend(("", "</details>"))
     return "\n".join(lines) + "\n"
 
 
