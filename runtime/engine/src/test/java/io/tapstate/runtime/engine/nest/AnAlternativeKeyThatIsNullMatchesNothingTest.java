@@ -9,6 +9,7 @@ import com.hazelcast.jet.core.test.TestInbox;
 import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
@@ -21,6 +22,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * How an embed's {@code orOn} alternatives compile, and how the lookup made for one treats a null key.
@@ -107,6 +110,46 @@ class AnAlternativeKeyThatIsNullMatchesNothingTest {
         assertThat(woken(outbox))
                 .as("only the transaction naming H2 is woken, and only by the location holding H2")
                 .containsExactly(List.of(4L));
+    }
+
+    @Test
+    void aCompleteCompositeAlternativeStillRejectsAnUnsupportedKey() throws Exception {
+        var lookup = compositeLookup();
+        var processor = new LookupProcessor(lookup, new HeapNestStore<>(), new HeapNestStore<>(), 2L, null);
+        processor.init(new TestOutbox(32), new TestProcessorContext());
+        var row = NestFixtures.row("tran_id", 1L, "hub_code", "H2",
+                "hub_uuid", new Bytes((byte) 4, new byte[]{1}));
+        assertThatThrownBy(() -> feed(processor, LookupProcessor.REGISTRATIONS,
+                Envelope.read(1, "wallet_tran", row, null).withOrder(at(1))))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(NestError.UNSUPPORTED_KEY_TYPE);
+                    assertThat(failure.args()).containsEntry("field", "hub_uuid")
+                            .containsEntry("purpose", "reference link");
+                });
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {LookupProcessor.REGISTRATIONS, LookupProcessor.ROWS})
+    void anIncompleteCompositeAlternativeDoesNotFileOrWake(int ordinal) throws Exception {
+        var lookup = compositeLookup();
+        HeapNestStore<Map<String, Object>> rows = new HeapNestStore<>();
+        HeapNestStore<Set<Object>> references = new HeapNestStore<>();
+        var outbox = new TestOutbox(32);
+        var processor = new LookupProcessor(lookup, rows, references, 2L, null);
+        processor.init(outbox, new TestProcessorContext());
+        var binary = new Bytes((byte) 4, new byte[]{1});
+        var skipped = NestFixtures.row("tran_id", 1L, "locn_id", 1L, "hub_code", null, "hub_uuid", binary);
+
+        feed(processor, ordinal, Envelope.read(1, "table", skipped, null).withOrder(at(1)));
+
+        assertThat(rows.count()).isZero();
+        assertThat(references.count()).isZero();
+        assertThat(woken(outbox)).isEmpty();
+    }
+
+    private static NestLookup compositeLookup() {
+        return NestTopology.compile("p", "doc", tree(Map.of("locn_code", "locn_code"),
+                List.of(Map.of("hub_code", "hub_code", "hub_uuid", "hub_uuid"))), TABLES::get).lookups().get(1);
     }
 
     @Test

@@ -41,6 +41,15 @@ final class NestKeys {
         return valuesOf(row, fields, namespace, source, purpose);
     }
 
+    /** An incomplete alternative still has a routing tuple, but will not address durable state. */
+    static List<Object> stateKeyOf(Map<String, Object> row, List<String> fields, String namespace,
+            String source, String purpose, boolean skipIncomplete) {
+        if (!skipIncomplete) return stateKeyOf(row, fields, namespace, source, purpose);
+        List<Object> key = valuesOf(row, fields, namespace);
+        if (!key.contains(null)) requireStateKey(key, fields, namespace, source, purpose);
+        return key;
+    }
+
     private static List<Object> valuesOf(Map<String, Object> row, List<String> fields, String namespace,
             String source, String purpose) {
         boolean preview = isPreview(namespace);

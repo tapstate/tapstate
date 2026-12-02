@@ -172,7 +172,7 @@ public final class NestDag {
                 ? sources.get(0)
                 : gatheredInto(dag, vertex, lookup.alias(), sources, nextOutbound, frontier);
         connectRowOwners(dag, vertex, source, lookup.partitionKey(), lookup.mapName(), LookupProcessor.ROWS,
-                ":row-owners", nextOutbound, width);
+                ":row-owners", lookup.alternative(), nextOutbound, width);
 
         List<Vertex> referrers = upstream.apply(lookup.referrerAlias());
         if (referrers == null || referrers.isEmpty()) {
@@ -183,7 +183,7 @@ public final class NestDag {
                 ? referrers.get(0)
                 : gatheredInto(dag, vertex, lookup.referrerAlias(), referrers, nextOutbound, frontier);
         draw(dag, referrer, vertex, LookupProcessor.REGISTRATIONS,
-                fieldKey(lookup.referenceFields(), lookup.mapName()), nextOutbound, width);
+                fieldKey(lookup.referenceFields(), lookup.mapName(), lookup.alternative()), nextOutbound, width);
         // The same rows a second time, keyed by what they pointed at before, so a row that now names
         // something else lands where the entry recording the old one is held. Drawn for every referenced
         // embed rather than only where structural key changes are followed: that switch is about a
@@ -191,7 +191,7 @@ public final class NestDag {
         // this on it threw away an earlier row the source had already sent. A row carrying none is keyed
         // by what it carries, which lands it beside its twin, and is refused there rather than passed over.
         draw(dag, referrer, vertex, LookupProcessor.DEPARTED_REGISTRATIONS,
-                leavingKey(lookup.referenceFields(), lookup.mapName()), nextOutbound, width);
+                leavingKey(lookup.referenceFields(), lookup.mapName(), lookup.alternative()), nextOutbound, width);
         Vertex pointing = built.get(lookup.referrerPathId());
         if (pointing == null) {
             throw new IllegalStateException("nothing was built for the level pointing at "
@@ -272,31 +272,30 @@ public final class NestDag {
         Vertex owners = dag.newVertex(ownerName, single.metaSupplier(ownerName,
                 ProcessorSupplier.of(() -> new RootMoveDispatcher(spec, settings, clock, axes, chains)), axes, chains));
         dag.edge(Edge.from(source, nextOutbound.applyAsInt(source)).to(owners).distributed().allToOne(ownerName));
-        routeOwners(dag, owners, destination, rows.ordinal(), rows.keyFields(), spec.mapName(), width);
+        routeOwners(dag, owners, destination, rows.ordinal(), fieldKey(rows.keyFields(), spec.mapName(), false), width);
         // Retain the logical control input and its frontier coverage. Data uses only output zero.
         dag.edge(width.into(Edge.from(owners, 1).to(destination, departures.ordinal()),
                 destination.getName(), (Object item) -> SETTLED_POSITIONS_LANE));
     }
 
     private static Vertex connectRowOwners(DAG dag, Vertex destination, Vertex source, List<String> keyFields,
-            String namespace, int ordinal, String suffix, ToIntFunction<Vertex> nextOutbound, NodeWidth width) {
+            String namespace, int ordinal, String suffix, boolean skipIncomplete,
+            ToIntFunction<Vertex> nextOutbound, NodeWidth width) {
         Vertex owners = dag.newVertex(destination.getName() + suffix,
                 ProcessorMetaSupplier.of(source.getMetaSupplier().preferredLocalParallelism(),
                         () -> new NestRowOwners(keyFields, namespace)))
                 .localParallelism(source.getLocalParallelism());
         dag.edge(Edge.from(source, nextOutbound.applyAsInt(source)).to(owners).isolated());
-        routeOwners(dag, owners, destination, ordinal, keyFields, namespace, width);
+        routeOwners(dag, owners, destination, ordinal, fieldKey(keyFields, namespace, skipIncomplete), width);
         return owners;
     }
 
     private static void routeOwners(DAG dag, Vertex owners, Vertex destination, int ordinal,
-            List<String> keyFields, String namespace, NodeWidth width) {
+            FunctionEx<Object, Object> arrivalKey, NodeWidth width) {
         FunctionEx<Object, Object> key = wrapped -> {
             Object item = RootMoveAcks.payload(wrapped);
-            if (item instanceof SettledPositions) return SETTLED_POSITIONS_LANE;
             if (item instanceof Tuple2<?, ?> departure) return departure.f0();
-            Envelope event = (Envelope) item;
-            return NestKeys.stateKeyOf(NestKeys.rowOf(event), keyFields, namespace, event.src(), "partition routing");
+            return arrivalKey.apply(item);
         };
         dag.edge(width.into(Edge.from(owners, 0).to(destination, ordinal), destination.getName(), key));
     }
@@ -326,7 +325,8 @@ public final class NestDag {
                 ? sources.get(0)
                 : merged(dag, destination, edge, sources, nextOutbound, frontier);
         draw(dag, source, destination, edge.ordinal(),
-                edge.carriesDepartures() ? leavingKey(edge.keyFields(), namespace) : fieldKey(edge.keyFields(), namespace),
+                edge.carriesDepartures() ? leavingKey(edge.keyFields(), namespace, false)
+                        : fieldKey(edge.keyFields(), namespace, false),
                 nextOutbound, width);
     }
 
@@ -511,11 +511,12 @@ public final class NestDag {
     }
 
     /** Reads a row's key, or routes a settlement with no row to the shared settlement lane. */
-    private static FunctionEx<Object, Object> fieldKey(List<String> fields, String namespace) {
+    private static FunctionEx<Object, Object> fieldKey(List<String> fields, String namespace, boolean skipIncomplete) {
         return item -> {
             if (item instanceof SettledPositions) return SETTLED_POSITIONS_LANE;
             Envelope event = (Envelope) item;
-            return NestKeys.stateKeyOf(NestKeys.rowOf(event), fields, namespace, event.src(), "partition routing");
+            return NestKeys.stateKeyOf(NestKeys.rowOf(event), fields, namespace,
+                    event.src(), "partition routing", skipIncomplete);
         };
     }
 
@@ -525,7 +526,7 @@ public final class NestDag {
      * already has, which lands it on the same partition as its twin - where the two keys being equal is
      * exactly what says there is no departure to make.
      */
-    private static FunctionEx<Object, Object> leavingKey(List<String> fields, String namespace) {
+    private static FunctionEx<Object, Object> leavingKey(List<String> fields, String namespace, boolean skipIncomplete) {
         return item -> {
             if (item instanceof SettledPositions) {
                 return SETTLED_POSITIONS_LANE;
@@ -533,7 +534,7 @@ public final class NestDag {
             Envelope event = (Envelope) item;
             Map<String, Object> was = event.before();
             return NestKeys.stateKeyOf(was == null ? NestKeys.rowOf(event) : was, fields, namespace,
-                    event.src(), "departure routing");
+                    event.src(), "departure routing", skipIncomplete);
         };
     }
 
