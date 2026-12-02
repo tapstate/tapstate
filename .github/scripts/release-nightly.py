@@ -181,13 +181,92 @@ class NightlyGate:
         self.wait(run, False, just_dispatched=True)
 
 
+class SuiteGate(NightlyGate):
+    """One independent complete suite, with notification failures kept separate."""
+    def __init__(self, repo, branch, sha, summary, lane):
+        super().__init__(repo, branch, sha, summary)
+        self.lane = lane
+        self.workflow = f'{self.repo}/actions/workflows/nightly-{lane}-test.yml'
+        self.title = f'Full Nightly {lane.title()} Test @ {sha}'
+
+    def matches(self, run):
+        title = run.get('display_title', '')
+        valid_title = title == self.title
+        if self.lane == 'basic':
+            valid_title |= bool(re.fullmatch(re.escape(self.title) + r' \| Feature [1-9][0-9]*/1', title))
+        return (valid_title and run.get('head_branch') == self.branch
+                and run.get('path', '').split('@', 1)[0] == f'.github/workflows/nightly-{self.lane}-test.yml'
+                and run.get('event') in {'schedule', 'workflow_run', 'workflow_dispatch'})
+
+    def matching_runs(self):
+        return [(self.first_attempt(run), False, False)
+                for run in run_pages(f'{self.workflow}/runs', 'workflow_runs') if self.matches(run)]
+
+    def passed(self, run, legacy=False):
+        return (run['status'] == 'completed' and run.get('run_attempt') == 1 and self.matches(run)
+                and any(job['name'] == f'verify-full-{self.lane}' and job['conclusion'] == 'success'
+                        for job in self.attempt_jobs(run)))
+
+
+def require_suites(repo, branch, sha, summary):
+    deadline = time.monotonic() + 345 * 60
+    pending = []
+    for lane in ('basic', 'feature'):
+        gate = SuiteGate(repo, branch, sha, summary, lane)
+        candidates = gate.matching_runs()
+        passed = next((run for run, _, _ in candidates if gate.passed(run)), None)
+        if passed:
+            gate.report('Reused', passed)
+            continue
+        running = next((run for run, _, _ in candidates if run['status'] != 'completed'), None)
+        if not running and candidates:
+            raise RuntimeError(f'No complete first-attempt {lane} evidence passed. Fix the failure before release.')
+        run = running or gate.dispatch()
+        gate.report('Waiting for' if running else 'Dispatched', run)
+        pending.append((gate, run, time.monotonic()))
+    while pending:
+        if time.monotonic() >= deadline:
+            raise RuntimeError('Timed out waiting for the independent Basic and Feature suites under their shared budget.')
+        remaining = []
+        for gate, run, dispatched_at in pending:
+            current = gate.first_attempt(read_json(f"{gate.runs}/{run['id']}"))
+            if not gate.matches(current):
+                # GitHub briefly shows the workflow label before evaluating run-name.
+                if current['status'] != 'completed' and time.monotonic() - dispatched_at < 30:
+                    remaining.append((gate, run, dispatched_at))
+                    continue
+                raise RuntimeError('Nightly suite identity does not match the exact release profile and revision.')
+            if current['status'] == 'completed':
+                if not gate.passed(current):
+                    raise RuntimeError(f'{gate.lane} did not pass its complete test aggregate.')
+                gate.report('Passed', current)
+            else:
+                remaining.append((gate, run, dispatched_at))
+        pending = remaining
+        if pending:
+            time.sleep(30)
+
+
+def split_source(repo, sha):
+    command = ['gh', 'api', f'repos/{repo}/contents/.github/ci-test-classification.json?ref={sha}']
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode == 0:
+        return True
+    if 'HTTP 404' in result.stderr:
+        return False
+    raise RuntimeError('Cannot establish the release source test policy: ' + result.stderr.strip())
+
+
 def main():
     sha, branch = sys.argv[1:]
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise SystemExit("Expected the pinned 40-character release SHA.")
     gate = NightlyGate(os.environ["GITHUB_REPOSITORY"], branch, sha, Path(os.environ["GITHUB_STEP_SUMMARY"]))
     try:
-        gate.require()
+        if split_source(os.environ['GITHUB_REPOSITORY'], sha):
+            require_suites(os.environ['GITHUB_REPOSITORY'], branch, sha, Path(os.environ['GITHUB_STEP_SUMMARY']))
+        else:
+            gate.require()
     except (RuntimeError, subprocess.CalledProcessError) as error:
         raise SystemExit(f"::error::{error}") from None
 

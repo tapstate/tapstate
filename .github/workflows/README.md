@@ -296,45 +296,86 @@ policy of that environment must allow the selected Tapstate ref.
 
 ## Test placement
 
-Add new tests to the existing Maven reactor. Choose their placement by the
-behavior they verify and the feedback needed on each change.
+Add new tests to the existing Maven reactor. Classify them during development by
+reading the tested behavior, fixtures, helper calls and assertions.
 
-| Test | Where it runs | What belongs there |
-| --- | --- | --- |
-| Unit and architecture tests | PR, main, and Nightly | Use the existing unit test naming convention, such as `*Test`, for focused checks of parsing, validation, state transitions, error codes, and architecture rules. CI discovers these tests automatically. |
-| Essential integration or end-to-end smoke | PR, main, and Nightly | Cover a critical path that every change must preserve, such as application startup, basic store reads and writes, or snapshot and CDC delivery. Keep the fixture and execution small. Add the reviewed selection to [the fast integration list](../ci-fast-integration.json). |
-| Integration and end-to-end regression | Nightly by default | Add a discovered `*IT` or a published `spec.e2e.yml` under `e2e/examples/`. Put multi-node recovery, connector combinations, long observation windows, large datasets, and performance regression here. Use the existing specialized lane for tests that require external systems or inputs. |
+| Stage | Purpose and selection |
+| --- | --- |
+| PR tests | Focused unit and architecture checks, plus essential integration smoke that needs feedback on every change at a reasonable cost. Keep the reviewed [fast selection](../ci-fast-integration.json). |
+| Nightly Basic Test | Classical Pipeline application scenarios and supporting basic capabilities: snapshot and CDC synchronization, representative transformations and target writes, shared capture, joins and document assembly, task start/stop and normal pause/resume. Common configuration, discovery and state guarantees also belong here. |
+| Nightly Feature Test | Extended integration contracts, compatibility/type matrices, injected failures, exceptional timing/concurrency, corruption recovery and capacity boundaries beyond the classical application scenarios. |
 
-Nightly full regression also runs the PR/main selection. When expanding the fast
-list, reuse a smoke test where practical, or select a single-invocation method
-or one published example. A published example selected for fast CI runs on both
-tiers. A class listed without a method or example qualifier runs as a whole,
-including new methods. Put heavier scenarios in separate integration test
-classes. The existing hundred-table witness is an approved fast smoke case.
+An explicit assignment wins. For an unconfigured test, the development assistant
+first recommends a stage from the actual business purpose and code evidence;
+the developer may accept the default recommendation or adjust it. Record the
+accepted nightly assignment and reason in
+[ci-test-classification.json](../ci-test-classification.json). Use `R-BASIC` or
+`R-FEATURE` in the reason, with the scenario and relevant assertion. A name,
+Docker dependency, multiple sources or a Join does not decide the stage. Read
+helpers before suggesting a classification. Mark uncertainty for developer
+review instead of silently assigning Feature. Stability and execution cost are
+separate review considerations; moving a failing basic scenario cannot repair it.
+
+Unit and architecture tests retain automatic PR discovery and default nightly
+Basic placement; configuration can explicitly override their nightly assignment.
+Integration classes and every published `spec.e2e.yml` require an accepted
+assignment. Run these checks before review:
+
+```sh
+python3 .github/scripts/test-classification.py inspect
+python3 .github/scripts/test-classification.py check
+```
+
+`inspect` lists unconfigured cases and source paths for semantic review; it does
+not infer business meaning from keywords. `check` rejects missing, conflicting,
+stale or unknown assignments and proves the disjoint complete nightly partition.
+New methods inherit their class assignment, so changed responsibilities must
+trigger a review even when the checker is green. Split mixed-purpose classes
+when their normal and exceptional contracts need different nightly placement;
+retain all fixtures, invocations and assertions. Published examples retain both
+their synthetic and real-connector execution contexts; one cannot substitute
+for the other. Approved connector deferrals remain explicit, never passed.
+
+The PR selection may intentionally overlap the nightly selection. Expanding the
+fast list requires the critical path, per-change feedback rationale and measured
+cost. Reuse a smoke test, a single-invocation method or one published example
+where practical; the approved hundred-table witness remains selected. An
+unqualified class selection includes future methods.
 
 A product change still needs a discriminating end-to-end case under the
-[contribution guide](../../CONTRIBUTING.md#end-to-end-cases). For a case selected
-only for Nightly, add or update it in the PR, run it locally with a focused test
-command, and record the command and result in the PR. Leave full regression to
-the scheduled Nightly. Use the existing mutation evidence when introducing or
-changing an end-to-end assertion. A bug regression should fail before the fix
-and pass afterward.
+[contribution guide](../../CONTRIBUTING.md#end-to-end-cases). For a nightly-only
+case, add it in the PR, run its focused command locally and record the result.
+Keep mutation evidence for changed end-to-end assertions and failing/passing
+observations for bug regressions. Existing PR tests, build, Sonar and review
+requirements remain; daily Nightly adds no merge gate. Follow existing defect
+handling if evidence attributes a defect to the current PR.
 
-During PR review, address failures from that PR's own CI, including build and
-Sonar. Follow up failures from the scheduled Nightly separately.
+### Daily and manual execution
 
-In the PR's **CI cost delta and lane placement** field, list where new tests run.
-For a fast-list addition, state which critical path it protects, why it needs
-per-change feedback, and the measured cost. Use roughly 20 minutes as the PR
-feedback target during review. Build and Sonar still run on PR and main.
+The sole daily schedule starts **Nightly Feature Test at 18:00 Asia/Shanghai**,
+then runs Nightly Basic Test and Pipeline Performance through completed events,
+including failure, timeout and cancellation. Each step prepares its own inputs.
+Feature and Basic use the same pinned source revision and independent reports;
+performance retains its existing version-selection policy and seven-hour budget
+from its actual start. Manual dispatch runs only the selected suite. Reruns are
+diagnostic and do not start a new daily chain. The legacy Nightly Test remains
+manual-only for historical full-regression diagnosis.
 
-Use a separate path- or label-gated lane for a distinct, expensive capability
-whose evidence requires its own inputs or execution. Run that capability's
-selected tests and explain its trigger and runner cost in review. Keep broad
-external-system, upstream-drift, and trend measurements on scheduled lanes with
-manual dispatch for investigation. Preserve a stable, non-matrix aggregate
-name when another workflow requires its check. Required checks run on every
-event that requires them.
+Basic sends its own success and failure status to the configured group. Feature
+failures are routed only to the configured Nightly owner by daily maintenance;
+Feature success adds no notification. Performance keeps its existing policy.
+Notification errors are separate from test verdicts. Release requires complete
+first-attempt Basic and Feature results for the same release source revision,
+with the existing build/packaging/distribution checks. Each run verifies its own
+connector inputs; the two suites need not share a connector digest. Performance
+is not an additional release gate.
+
+In the PR's **CI cost delta and lane placement** field, record the classifications,
+evidence, accepted recommendations or adjustments and measured cost. Aim for
+roughly 20 minutes of PR feedback. Distinct expensive capabilities may use a
+path- or label-gated lane with declared inputs and cost; keep broad drift and
+trend checks scheduled with manual diagnosis. Preserve stable aggregate check
+names and run required checks on every applicable event.
 
 ### Measuring CI cost
 

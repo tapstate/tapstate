@@ -7,6 +7,10 @@ on:
         description: Exact application commit to test
         required: true
         type: string
+      nightly-lane:
+        description: Optional independent nightly partition
+        type: string
+        default: ''
       full-ci-already-verified:
         description: Release has verified the required full main CI on this pre-fast commit
         type: boolean
@@ -31,9 +35,12 @@ jobs:
         id: plan
         env:
           SOURCE_SHA: ${{ inputs.source-sha }}
+          NIGHTLY_LANE: ${{ inputs.nightly-lane }}
         run: |
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ && "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
-          .github/scripts/ci-shard.sh plan --durations .github/ci-test-durations.json --output "$RUNNER_TEMP/shards.json"
+          selection=()
+          if [[ -n "$NIGHTLY_LANE" ]]; then selection+=(--nightly "$NIGHTLY_LANE"); fi
+          .github/scripts/ci-shard.sh plan "${selection[@]}" --durations .github/ci-test-durations.json --output "$RUNNER_TEMP/shards.json"
           matrix="$(.github/scripts/ci-shard.sh matrix --plan "$RUNNER_TEMP/shards.json")"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
@@ -96,7 +103,7 @@ jobs:
           run-id: ${{ github.run_id }}
           path: ${{ runner.temp }}/connector-maven/run
       - uses: actions/download-artifact@v4
-        if: startsWith(matrix.shard, 'e2e-')
+        if: matrix.prepare_e2e_inputs
         with:
           name: reactor-regression-mongo-dummy
           path: ${{ runner.temp }}/managed-mongo
@@ -117,6 +124,8 @@ jobs:
       - name: Execute this full reactor shard
         env:
           SHARD: ${{ matrix.shard }}
+          E2E_INPUTS: ${{ matrix.prepare_e2e_inputs }}
+          APP_INPUTS: ${{ matrix.prepare_app_inputs }}
         run: |
           export MAVEN_ARGS="-o --settings $RUNNER_TEMP/connector-maven/mirror-settings.xml -Dapi.version=1.44"
           case "$SHARD" in
@@ -124,19 +133,20 @@ jobs:
               export MAVEN_ARGS="$MAVEN_ARGS -DforkCount=2"
               ;;
           esac
-          if [[ "$SHARD" == e2e-* ]]; then
+          if [[ "$E2E_INPUTS" == true ]]; then
             export MAVEN_ARGS="$MAVEN_ARGS -Dtapstate.e2e.managed-mongo-jar=$RUNNER_TEMP/managed-mongo/mongodb-connector.jar"
             if jq -e --arg shard "$SHARD" '.shards[] | select(.id == $shard) | any(.tests[]; .class == "io.tapstate.e2e.RealDummyPipelineIT")' "$RUNNER_TEMP/shards.json" >/dev/null; then
               test -f "$RUNNER_TEMP/managed-mongo/dummy-connector.jar"
               export MAVEN_ARGS="$MAVEN_ARGS -Dtapstate.dummy.jar=$RUNNER_TEMP/managed-mongo/dummy-connector.jar"
             fi
           fi
-          if [[ "$SHARD" == app-* ]]; then
+          if [[ "$APP_INPUTS" == true ]]; then
             connectors="$TAPSTATE_TEST_CLOUD_RELEASE_DIR/connectors"
             for connector in mongodb mongodb-atlas mysql postgres; do
               test -f "$connectors/$connector-connector.jar"
               export MAVEN_ARGS="$MAVEN_ARGS -Dtapstate.pdk.it.$connector-jar=$connectors/$connector-connector.jar"
             done
+            export MAVEN_ARGS="$MAVEN_ARGS -Dtapstate.pdk.it.jarA=$connectors/mysql-connector.jar -Dtapstate.pdk.it.jarB=$connectors/mongodb-connector.jar"
           fi
           .github/scripts/ci-shard.sh run --plan "$RUNNER_TEMP/shards.json" --shard "$SHARD" --repo-local "$RUNNER_TEMP/m2"
       - name: Package the reports and coverage
@@ -180,8 +190,12 @@ jobs:
           path: ${{ runner.temp }}/regression-results
           merge-multiple: true
       - name: Admit all source-selected reports
+        env:
+          NIGHTLY_LANE: ${{ inputs.nightly-lane }}
         run: |
-          jq -e '.selection == "default-reactor"' "$RUNNER_TEMP/shards.json"
+          expected=default-reactor
+          if [[ -n "$NIGHTLY_LANE" ]]; then expected="nightly-$NIGHTLY_LANE"; fi
+          jq -e --arg expected "$expected" '.selection == $expected' "$RUNNER_TEMP/shards.json"
           .github/scripts/ci-aggregate.sh verify --plan "$RUNNER_TEMP/shards.json" --artifacts "$RUNNER_TEMP/regression-results" --restore "$RUNNER_TEMP/admitted"
 
   existing-full-ci:

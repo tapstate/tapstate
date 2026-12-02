@@ -455,8 +455,12 @@ triggers() {
   awk '/^on:$/ { inside = 1; next } /^[^ ]/ { inside = 0 }
        inside && /^  [a-z_]+:/ { sub(/:.*/, ""); sub(/^  /, ""); print }' "$1" | sort
 }
-if [ "$(triggers "$nightly")" = $'schedule\nworkflow_dispatch' ] &&
-   grep -qF -- '- cron: "0 10 * * *"' "$nightly"; then
+feature="$here/../workflows/nightly-feature-test.yml"
+basic="$here/../workflows/nightly-basic-test.yml"
+if [ "$(triggers "$nightly")" = workflow_dispatch ] &&
+   [ "$(triggers "$feature")" = $'schedule\nworkflow_dispatch' ] &&
+   [ "$(triggers "$basic")" = $'workflow_dispatch\nworkflow_run' ] &&
+   grep -qF -- '- cron: "0 10 * * *"' "$feature"; then
   ok "Nightly is scheduled for 18:00 Shanghai time or manually dispatched"
 else
   bad "Nightly is scheduled for 18:00 Shanghai time or manually dispatched" "unexpected Nightly triggers"
@@ -515,6 +519,29 @@ if grep -qE 'contents: write|packages: write|gh release create|docker push|softp
 else
   ok "Nightly does not publish or register a release"
 fi
+workflow="$feature"
+has "Feature uses the source resolver" source 'nightly-source[.]py'
+has "Feature selects its reactor partition" reactor-regression 'nightly-lane: feature'
+has "Feature selects its connector partition" real-connectors 'nightly-lane: feature'
+has "Feature retains full build and distribution admission" verify-full-feature 'needs:.*cli-native.*release-images.*distribution'
+hasnt "Feature has no group notification job" notify-feishu '.'
+workflow="$basic"
+has "Basic uses the source resolver" source 'nightly-source[.]py'
+has "Basic selects its reactor partition" reactor-regression 'nightly-lane: basic'
+has "Basic selects its connector partition" real-connectors 'nightly-lane: basic'
+has "Basic independently requires its own test jobs" verify-full-basic 'needs:.*reactor-regression.*real-connectors'
+has "Basic requires every own dependency" verify-full-basic 'all.*result == "success"'
+has "Basic sends both test outcomes" notify-feishu 'if:.*always[(][)]'
+workflow="$here/../workflows/pipeline-performance.yml"
+if job prepare | sed -n '/name: Select and allocate formal cases/,/uses: actions\/upload-artifact/p' | grep -qF 'GH_TOKEN: ${{ github.token }}'; then
+  ok "performance source-lineage query has its own token"
+else
+  bad "performance source-lineage query has its own token" "the selection step cannot read its Feature root"
+fi
+workflow="$here/../workflows/reactor-regression.yml"
+has "reactor validates the requested partition" verify-regression 'expected="nightly-\$NIGHTLY_LANE"'
+has "reactor worker prepares E2E inputs from its actual modules" test-shards 'if: matrix[.]prepare_e2e_inputs'
+has "reactor worker supplies App inputs from its actual modules" test-shards 'APP_INPUTS:.*matrix[.]prepare_app_inputs'
 workflow="$here/../workflows/join-perf.yml"
 has "the shared Join workflow checks out the requested commit" join-perf 'ref:.*inputs[.]source-sha'
 has "the shared Join workflow invokes the matrix runner" join-perf 'run: bash [.]github/scripts/join-perf[.]sh$'

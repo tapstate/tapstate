@@ -1,0 +1,228 @@
+"""Behavioral controls for classification, daily lineage and release admission."""
+import copy
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import nightly_chain as chain
+
+
+def module(name, filename):
+    spec = importlib.util.spec_from_file_location(name, HERE / filename)
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+
+policy = module('classification', '_test-classification.py')
+shards = module('shards', '_ci-shards.py')
+release = module('release_gate', 'release-nightly.py')
+
+
+class ClassificationTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        (self.root / '.github').mkdir()
+        self.tests = [dict(module='app', kind=kind, **{'class': cls}) for kind, cls in
+                      [('unit', 'example.LocalTest'), ('it', 'example.NormalIT'), ('it', 'example.FaultIT')]]
+        self.data = {'schema': 1, 'rules_revision': 'test', 'assignments': [
+            dict(module='app', **{'class': 'example.NormalIT'}, nightly='basic', reason='Classical business path'),
+            dict(module='app', **{'class': 'example.FaultIT'}, nightly='feature', reason='Injected fault isolation')]}
+        self.save()
+
+    def save(self):
+        (self.root / policy.POLICY).write_text(json.dumps(self.data))
+
+    def select(self, lane):
+        return policy.select(self.root, self.tests, lane, self.tests)[0]
+
+    def test_partition_is_complete_and_explicit_override_wins(self):
+        basic, feature = self.select('basic'), self.select('feature')
+        self.assertEqual({t['class'] for t in basic}, {'example.LocalTest', 'example.NormalIT'})
+        self.assertEqual({t['class'] for t in feature}, {'example.FaultIT'})
+        self.assertEqual(len(basic) + len(feature), len(self.tests))
+        self.data['assignments'][0]['nightly'] = 'feature'
+        self.save()
+        self.assertEqual([t['class'] for t in self.select('basic')], ['example.LocalTest'])
+
+    def test_unclassified_is_not_silently_feature(self):
+        self.data['assignments'].pop()
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'Unclassified test'):
+            self.select('feature')
+
+    def test_stale_duplicate_and_invalid_classifications_are_rejected(self):
+        for alter in ('stale', 'duplicate', 'invalid'):
+            original = copy.deepcopy(self.data)
+            if alter == 'stale':
+                self.data['assignments'][0]['class'] = 'example.GhostIT'
+            elif alter == 'duplicate':
+                self.data['assignments'].append(self.data['assignments'][0])
+            else:
+                self.data['assignments'][0]['nightly'] = 'unknown'
+            self.save()
+            with self.assertRaises(ValueError):
+                self.select('basic')
+            self.data = original
+
+    def test_examples_partition_without_splitting_tiers_or_parameters(self):
+        cls = dict(module='e2e', kind='it', **{'class': 'example.PublishedExamplesIT'})
+        self.tests.append(cls)
+        for name, lane in [('copy', 'basic'), ('fault', 'feature')]:
+            relative = f'examples/{name}/spec.e2e.yml'
+            path = self.root / 'e2e' / relative
+            path.parent.mkdir(parents=True)
+            path.write_text('name: fixture\n')
+            self.data['assignments'].append(dict(module='e2e', **{'class': cls['class']},
+                                                 example=relative, nightly=lane, reason=name))
+        self.save()
+        self.assertEqual([t['example'] for t in self.select('basic') if 'example' in t],
+                         ['examples/copy/spec.e2e.yml'])
+        self.assertEqual([t['example'] for t in self.select('feature') if 'example' in t],
+                         ['examples/fault/spec.e2e.yml'])
+        self.data['assignments'].append(dict(module='e2e', **{'class': cls['class']},
+                                             nightly='basic', reason='Conflicting whole class'))
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'conflicts'):
+            self.select('basic')
+
+
+class NightlyAdmissionTest(unittest.TestCase):
+    def setUp(self):
+        self.test = dict(module='e2e', kind='it', **{'class':'example.PublishedExamplesIT'},
+                         example='examples/normal/spec.e2e.yml')
+        self.policy = dict(connector_classes=['example.PublishedExamplesIT'], deferred_classes=[])
+
+    def cases(self):
+        rows=[]
+        for tier in ('IN_PROCESS','REAL_PROCESS'):
+            row=ET.Element('testcase', name=tier)
+            ET.SubElement(row,'system-out').text='tapstate.published-case='+self.test['example']+' on '+tier
+            rows.append(row)
+        return rows
+
+    def test_selected_examples_require_exact_tiers_without_missing_or_extra(self):
+        rows=self.cases()
+        shards.validate_nightly_reports([self.test], rows, self.policy)
+        for altered in (rows[:1],rows+rows[:1],[]):
+            with self.assertRaises(ValueError):
+                shards.validate_nightly_reports([self.test],altered,self.policy)
+
+    def test_only_explicit_connector_context_skip_is_allowed(self):
+        rows=self.cases()
+        ET.SubElement(rows[0],'skipped',message='no -Dtapstate.e2e.connectors-dir: real connector context')
+        shards.validate_nightly_reports([self.test],rows,self.policy)
+        rows[0].find('skipped').set('message','Docker unavailable')
+        with self.assertRaisesRegex(ValueError,'unexpected nightly integration skip'):
+            shards.validate_nightly_reports([self.test],rows,self.policy)
+        rows[0].find('skipped').set('message','no -Dtapstate.e2e.connectors-dir:')
+        with self.assertRaises(ValueError):
+            shards.validate_nightly_reports([self.test],rows,dict(connector_classes=[],deferred_classes=[]))
+
+    def test_mixed_shards_request_each_own_fixture(self):
+        shard=dict(tests=[self.test,dict(module='app',kind='it',**{'class':'example.HostIT'})])
+        self.assertEqual(shards.fixture_metadata(shard),dict(prepare_e2e_inputs=True,prepare_app_inputs=True))
+        shard['tests']=[dict(module='core',kind='unit',**{'class':'example.LocalTest'})]
+        self.assertEqual(shards.fixture_metadata(shard),dict(prepare_e2e_inputs=False,prepare_app_inputs=False))
+
+
+class LineageTest(unittest.TestCase):
+    def setUp(self):
+        self.repo = dict(id=42, default_branch='main', full_name='example/repo')
+        self.sha = 'a' * 40
+        self.root = dict(id=10, run_attempt=1, path=chain.FEATURE, event='schedule', status='completed',
+                         head_sha=self.sha, head_branch='main', head_repository={'id': 42},
+                         display_title=f'Full Nightly Feature Test @ {self.sha}', conclusion='failure')
+        self.basic = dict(id=11, run_attempt=1, path=chain.BASIC, event='workflow_run', status='completed',
+                          head_sha='b' * 40, head_branch='main', head_repository={'id': 42},
+                          display_title=f'Full Nightly Basic Test @ {self.sha} | Feature 10/1')
+        self.event = dict(action='completed', repository=self.repo, workflow_run=self.basic)
+
+    def test_failure_timeout_and_cancellation_need_no_artifact(self):
+        for result in ('success', 'failure', 'timed_out', 'cancelled'):
+            self.basic['conclusion'] = result
+            self.root['conclusion'] = result
+            self.assertEqual(self.root, chain.performance_root(self.event, lambda number: self.root))
+
+    def test_manual_rerun_wrong_repository_or_source_cannot_chain(self):
+        original = copy.deepcopy(self.root)
+        for changes in [dict(event='workflow_dispatch'), dict(run_attempt=2), dict(head_repository={'id': 99}),
+                        dict(head_sha='c' * 40), dict(path='other.yml')]:
+            self.root = dict(original, **changes)
+            self.assertIsNone(chain.performance_root(self.event, lambda number: self.root))
+        self.root = original
+        for changes in [dict(event='workflow_dispatch'), dict(run_attempt=2), dict(head_branch='feature'),
+                        dict(display_title=f'Full Nightly Basic Test @ {self.sha}')]:
+            event = dict(self.event, workflow_run=dict(self.basic, **changes))
+            self.assertIsNone(chain.performance_root(event, lambda number: self.root))
+
+
+class ReleaseTest(unittest.TestCase):
+    def test_exact_suite_aggregate_can_pass_despite_notification_failure(self):
+        gate = release.SuiteGate('example/repo', 'main', 'a' * 40, Path('/unused'), 'basic')
+        run = dict(id=1, run_attempt=1, event='workflow_dispatch', head_branch='main',
+                   path=chain.BASIC, display_title=gate.title, status='completed', conclusion='failure')
+        with patch.object(gate, 'attempt_jobs', return_value=[
+                {'name': 'verify-full-basic', 'conclusion': 'success'},
+                {'name': 'notify-feishu', 'conclusion': 'failure'}]):
+            self.assertTrue(gate.passed(run))
+            self.assertFalse(gate.passed(dict(run, display_title=gate.title.replace('a' * 40, 'b' * 40))))
+        with patch.object(gate, 'attempt_jobs', return_value=[{'name': 'verify-full-basic', 'conclusion': 'skipped'}]):
+            self.assertFalse(gate.passed(run))
+
+    def test_both_missing_suites_are_dispatched_before_polling(self):
+        actions = []
+        class Fake:
+            runs = 'runs'
+            def __init__(self, repo, branch, sha, summary, lane): self.lane = lane
+            def matching_runs(self): return []
+            def dispatch(self):
+                actions.append('dispatch-' + self.lane)
+                return {'id': 1 if self.lane == 'basic' else 2}
+            def report(self, *args): pass
+            def first_attempt(self, run): return run
+            def matches(self, run): return True
+            def passed(self, run): return True
+        def poll(endpoint):
+            actions.append('poll')
+            return {'status': 'completed'}
+        with patch.object(release, 'SuiteGate', Fake), patch.object(release, 'read_json', side_effect=poll):
+            release.require_suites('example/repo', 'main', 'a' * 40, Path('/unused'))
+        self.assertEqual(actions[:2], ['dispatch-basic', 'dispatch-feature'])
+        self.assertEqual(actions[2:], ['poll', 'poll'])
+
+    def test_shared_deadline_is_not_reset_between_suites(self):
+        class Fake:
+            runs = 'runs'
+            def __init__(self, repo, branch, sha, summary, lane): self.lane=lane
+            def matching_runs(self): return []
+            def dispatch(self): return {'id':self.lane}
+            def report(self,*args): pass
+        with patch.object(release,'SuiteGate',Fake), patch.object(release.time,'monotonic',
+                side_effect=[0,100,200,345*60]), patch.object(release,'read_json') as read:
+            with self.assertRaisesRegex(RuntimeError,'shared budget'):
+                release.require_suites('o/r','main','a'*40,Path('/unused'))
+        read.assert_not_called()
+
+    def test_partial_wrong_source_and_rerun_cannot_supply_complete_evidence(self):
+        gate=release.SuiteGate('o/r','main','a'*40,Path('/unused'),'feature')
+        run=dict(id=1,run_attempt=1,event='workflow_dispatch',head_branch='main',
+                 path=chain.FEATURE,display_title=gate.title,status='completed',conclusion='success')
+        with patch.object(gate,'attempt_jobs',return_value=[{'name':'verify-full-feature','conclusion':'success'}]):
+            self.assertTrue(gate.passed(run))
+            for change in (dict(run_attempt=2),dict(display_title='Nightly Feature Test (partial)'),
+                           dict(display_title=gate.title.replace('a'*40,'b'*40)),dict(path=chain.BASIC)):
+                self.assertFalse(gate.passed(dict(run,**change)))
+
+
+if __name__ == '__main__':
+    unittest.main()
