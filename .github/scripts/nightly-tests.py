@@ -247,11 +247,24 @@ class LineageTest(unittest.TestCase):
 
 
 class SourceIdentityTest(unittest.TestCase):
+    def test_non_default_manual_source_is_partial_for_both_suites(self):
+        event = {'repository': {'default_branch': 'trunk'}}
+        for lane in ('basic', 'feature'):
+            with self.subTest(lane=lane):
+                environment = dict(NIGHTLY_LANE=lane, GITHUB_EVENT_NAME='workflow_dispatch',
+                    GITHUB_REPOSITORY='o/r', GITHUB_RUN_ID='10', GITHUB_RUN_ATTEMPT='1',
+                    GITHUB_REF='refs/heads/topic', GITHUB_SHA='a'*40, GITHUB_WORKFLOW_SHA='a'*40)
+                result = {'eligible': 'true', 'sha': 'a'*40}
+                self.assertEqual(source.source_record(event, environment, result)['profile'], 'partial')
+                environment['GITHUB_REF'] = 'refs/heads/trunk'
+                self.assertEqual(source.source_record(event, environment, result)['profile'], 'full')
+
     def test_partial_manual_records_target_independently_of_workflow_head(self):
         environment = dict(NIGHTLY_LANE='feature', GITHUB_EVENT_NAME='workflow_dispatch',
             GITHUB_REPOSITORY='o/r', GITHUB_RUN_ID='10', GITHUB_RUN_ATTEMPT='1',
-            GITHUB_SHA='b'*40, GITHUB_WORKFLOW_SHA='c'*40)
-        record = source.source_record({'inputs': {'reactor-only': 'true', 'source-sha': 'a'*40}},
+            GITHUB_REF='refs/heads/main', GITHUB_SHA='b'*40, GITHUB_WORKFLOW_SHA='c'*40)
+        record = source.source_record({'repository': {'default_branch': 'main'},
+                                      'inputs': {'reactor-only': 'true', 'source-sha': 'a'*40}},
                                       environment, {'eligible':'true','sha':'a'*40})
         self.assertEqual((record['tested_sha'],record['head_sha'],record['definition_sha']),
                          ('a'*40,'b'*40,'c'*40))
@@ -261,8 +274,8 @@ class SourceIdentityTest(unittest.TestCase):
     def test_daily_basic_keeps_parent_source_after_main_advanced(self):
         environment = dict(NIGHTLY_LANE='basic', GITHUB_EVENT_NAME='workflow_run',
             GITHUB_REPOSITORY='o/r', GITHUB_RUN_ID='11', GITHUB_RUN_ATTEMPT='1',
-            GITHUB_SHA='b'*40, GITHUB_WORKFLOW_SHA='b'*40)
-        record = source.source_record({'workflow_run': {'id':10}}, environment,
+            GITHUB_REF='refs/heads/main', GITHUB_SHA='b'*40, GITHUB_WORKFLOW_SHA='b'*40)
+        record = source.source_record({'repository': {'default_branch': 'main'}, 'workflow_run': {'id':10}}, environment,
                                       {'eligible':'true','sha':'a'*40})
         self.assertEqual(record['parent_run'],10)
         self.assertEqual(record['tested_sha'],'a'*40)

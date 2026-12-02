@@ -9,7 +9,9 @@ import nightly_chain as chain
 
 def source_record(event, environment, result):
     inputs = event.get('inputs') or {}
-    partial = (str(inputs.get('reactor-only', 'false')).lower() == 'true'
+    default_ref = f"refs/heads/{event['repository']['default_branch']}"
+    partial = (environment['GITHUB_REF'] != default_ref
+               or str(inputs.get('reactor-only', 'false')).lower() == 'true'
                or bool(inputs.get('candidate-op-web-sha')) or inputs.get('connector-inputs') == 'release')
     lane = environment['NIGHTLY_LANE']
     parent = event.get('workflow_run') if environment['GITHUB_EVENT_NAME'] == 'workflow_run' else None
