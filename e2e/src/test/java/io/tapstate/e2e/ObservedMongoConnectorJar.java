@@ -28,6 +28,11 @@ final class ObservedMongoConnectorJar {
         return build(original, witness, delegate, "mongo-write-witness-path.txt", wrapperVersion);
     }
 
+    static byte[] buildWriteGate(byte[] original, Path permit) throws IOException, URISyntaxException {
+        Path delegate = permit.getParent().resolveSibling("gated-mongodb.jar");
+        return build(original, permit, delegate, "mongo-write-permit-path.txt", null);
+    }
+
     static byte[] buildLatencyProbe(byte[] original, Path witness, Path delegate, boolean multipleInputs, boolean unwind,
             boolean aggregateLatency, boolean nestLatency, boolean joinDimensionLatency) throws IOException, URISyntaxException {
         if (joinDimensionLatency) {

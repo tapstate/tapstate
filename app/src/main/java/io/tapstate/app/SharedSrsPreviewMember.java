@@ -87,7 +87,12 @@ final class SharedSrsPreviewMember implements AutoCloseable {
             if(current.isEmpty() || !valid(current.orElseThrow()) || !sameRecovery(held,current.orElseThrow())) {clear();return;}
             var selected=current.orElseThrow();
             if(selected.phase()!=StorageRecoveryCommands.Phase.RUNNING
-                    && revision.getAsLong()!=selected.controlRevision()+selected.phase().ordinal()) {clear();return;}
+                    && revision.getAsLong()!=selected.controlRevision()+selected.phase().ordinal()) {
+                // A recovery transition commits its phase and the CONFIG revision together. If the
+                // reads straddled that commit, keep the original exclusion and check again next pass.
+                if(current.equals(commands.current(auth)))clear();
+                return;
+            }
             highestRevision=Math.max(highestRevision,selected.controlRevision());reconcile(selected);
         } catch(TapstateException unavailable) {
             // Unknown CONFIG evidence cannot release the original exclusion or authorize confirmation.

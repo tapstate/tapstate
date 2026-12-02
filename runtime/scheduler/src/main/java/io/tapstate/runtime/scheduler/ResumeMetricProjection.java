@@ -50,6 +50,15 @@ final class ResumeMetricProjection {
     }
 
     static List<MetricFact> apply(ResumeMetrics.Baseline baseline, List<MetricFact> raw, Window window) {
+        return apply(baseline, raw, window, false);
+    }
+
+    static List<MetricFact> applyOrdinary(ResumeMetrics.Baseline baseline, List<MetricFact> raw, Window window) {
+        return apply(baseline, raw, window, true);
+    }
+
+    private static List<MetricFact> apply(ResumeMetrics.Baseline baseline, List<MetricFact> raw, Window window,
+            boolean retainQuietTime) {
         var previous = ResumeMetrics.index(baseline.facts());
         var instruments = new LinkedHashMap<String, MetricFact>();
         var pointsByName = new LinkedHashMap<String, List<MetricPoint>>();
@@ -58,26 +67,8 @@ final class ResumeMetricProjection {
             instruments.put(fact.name(), fact);
             var points = pointsByName.computeIfAbsent(fact.name(), ignored -> new ArrayList<>());
             for (var point : fact.points()) {
-                if (point.startTime() == null) {
-                    points.add(point);
-                    continue;
-                }
-                if (baseline.unavailable()) continue;
-                var producer = Producer.of(fact, point);
-                var slot = window.slots().get(producer);
-                if (slot == null || !slot.carry() || slot.startMillis() != point.startTime().toEpochMilli()) {
-                    points.add(point);
-                    continue;
-                }
-                windows.put(producer, point);
-                var old = previous.remove(new ResumeMetrics.Series(fact.name(), point.attributes()));
-                if (old == null) points.add(point);
-                else if (point.histogram() == null)
-                    points.add(MetricPoint.accumulated(point.attributes(), old.startTime(), point.observedAt(),
-                            Math.addExact(old.value(), point.value())));
-                else if (old.histogram().bounds().equals(point.histogram().bounds()))
-                    points.add(MetricPoint.distribution(point.attributes(), old.startTime(), point.observedAt(),
-                            add(old.histogram(), point.histogram())));
+                var projected = projectPoint(fact, point, baseline.unavailable(), window, previous, windows);
+                if (projected != null) points.add(projected);
             }
         }
         for (var fact : baseline.facts()) {
@@ -86,7 +77,8 @@ final class ResumeMetricProjection {
                 if (latest == null || !previous.containsKey(new ResumeMetrics.Series(fact.name(), old.attributes()))) continue;
                 instruments.putIfAbsent(fact.name(), fact);
                 pointsByName.computeIfAbsent(fact.name(), ignored -> new ArrayList<>()).add(new MetricPoint(
-                        old.attributes(), old.startTime(), latest.observedAt(), old.value(), old.histogram()));
+                        old.attributes(), old.startTime(), retainQuietTime ? old.observedAt() : latest.observedAt(),
+                        old.value(), old.histogram()));
             }
         }
         var result = new ArrayList<MetricFact>();
@@ -95,6 +87,25 @@ final class ResumeMetricProjection {
             if (!points.isEmpty()) result.add(new MetricFact(name, fact.type(), fact.unit(), points));
         });
         return List.copyOf(result);
+    }
+
+    private static MetricPoint projectPoint(MetricFact fact, MetricPoint point, boolean unavailable,
+            Window window, Map<ResumeMetrics.Series, MetricPoint> previous, Map<Producer, MetricPoint> seen) {
+        if (point.startTime() == null) return point;
+        if (unavailable) return null;
+        var producer = Producer.of(fact, point);
+        var slot = window.slots().get(producer);
+        if (slot == null || !slot.carry() || slot.startMillis() != point.startTime().toEpochMilli()) return point;
+        seen.put(producer, point);
+        var old = previous.remove(new ResumeMetrics.Series(fact.name(), point.attributes()));
+        if (old == null) return point;
+        if (point.histogram() == null) {
+            return MetricPoint.accumulated(point.attributes(), old.startTime(), point.observedAt(),
+                    Math.addExact(old.value(), point.value()));
+        }
+        if (!old.histogram().bounds().equals(point.histogram().bounds())) return null;
+        return MetricPoint.distribution(point.attributes(), old.startTime(), point.observedAt(),
+                add(old.histogram(), point.histogram()));
     }
 
     private static HistogramValue add(HistogramValue left, HistogramValue right) {

@@ -1,0 +1,34 @@
+name: Nightly Maven Prewarm
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Resume saved downloads or start with an empty Maven repository
+        type: choice
+        options: [resume, clean]
+        default: resume
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Run Maven prewarm on the default branch to populate its cache."
+            exit 1
+          fi
+
+  maven-inputs:
+    needs: source
+    uses: ./.github/workflows/nightly-maven.yml
+    with:
+      source-sha: ${{ github.sha }}
+      mode: ${{ inputs.mode }}

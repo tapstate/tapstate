@@ -4,6 +4,8 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CasOutcome;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.ObservationFailure;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.spi.store.*;
 import java.time.Instant;
 import java.util.Map;
@@ -38,6 +40,20 @@ public final class ScopedPipelineStateStore implements StateStore {
     public boolean unavailable() {
         var current = measured.get();
         return intentRevision > 0 && current != null && current.unavailableRevision() == intentRevision;
+    }
+
+    public Optional<ResumeMetrics.Baseline> pauseCandidate(long jobId) {
+        var current = measured.get();
+        if (current == null || StateJson.parse(current.state().stateJson()) != PipelineState.PAUSED) return Optional.empty();
+        var candidate = current.pauseCandidate();
+        return Optional.ofNullable(candidate).filter(value -> !value.unavailable()
+                && value.origin().equals(originalClaim.get()) && value.jobId() == jobId
+                && value.epoch() + 1 == current.state().epoch() && value.pauseRevision() + 1 == intentRevision);
+    }
+
+    public boolean matchesOrdinaryResume(CheckpointDoc expected, ResumeMetrics.Binding binding) {
+        return binding.revision() == intentRevision && binding.fence().equals(originalClaim.get())
+                && binding.baseline().epoch() + 2 == expected.epoch();
     }
 
     public ResumeMetrics.Binding latestBinding() {

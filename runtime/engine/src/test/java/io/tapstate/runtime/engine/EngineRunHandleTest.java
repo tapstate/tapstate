@@ -162,6 +162,28 @@ class EngineRunHandleTest {
         assertThat(sample.delivered().deliveryDurationByTable().get("orders").bucketCounts().getFirst()).isOne();
     }
 
+    @Test void aMixedExecutionScrapeCannotIdentifyAnOrdinaryResumeSample() {
+        var named = new FakeJob(1, "run-a", JobStatus.RUNNING);
+        named.job.getConfig().setArgument(Engine.OPERATOR_MANIFEST_ARGUMENT,
+                new OperatorRunManifest("p", "run-a", List.of()));
+        var run = new Fixture(named).engine.captureRun("p").orElseThrow();
+        var metrics = new HashMap<String, List<Measurement>>();
+        named.metrics = () -> JobMetrics.of(metrics);
+        String execution = com.hazelcast.jet.core.metrics.MetricTags.EXECUTION;
+        String start = com.hazelcast.jet.core.metrics.MetricNames.EXECUTION_START_TIME;
+        metrics.put(start, List.of(Measurement.of(start, 1000L, 0L, Map.of())));
+        assertThat(run.metrics().orElseThrow().executionId()).isZero();
+
+        var first = Map.of(execution, com.hazelcast.jet.Util.idToString(10));
+        metrics.put(start, List.of(Measurement.of(start, 1000L, 0L, first)));
+        assertThat(run.metrics().orElseThrow().executionId()).isEqualTo(10L);
+
+        String delivered = "recordsOut.insert.orders";
+        var differentExecution = Map.of(execution, com.hazelcast.jet.Util.idToString(11));
+        metrics.put(delivered, List.of(Measurement.of(delivered, 1L, 0L, differentExecution)));
+        assertThat(run.metrics().orElseThrow().executionId()).isZero();
+    }
+
     @Test void capturedPlacementsCannotBeReplacedThroughTheSameMutableJobConfiguration() {
         var job = new FakeJob(1, "run-a", JobStatus.RUNNING); var fixture = new Fixture(job);
         var original = new OperatorRunManifest("p", "run-a", java.util.List.of());
