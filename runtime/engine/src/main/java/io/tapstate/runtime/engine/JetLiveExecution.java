@@ -95,7 +95,9 @@ public final class JetLiveExecution {
     private static MasterContext masterContext(HazelcastInstance member, long jobId) {
         if (member == null) return null;
         var actual = localMember(member);
-        return actual == null ? null : jetService(actual).getJobCoordinationService().getMasterContext(jobId);
+        if (actual == null) return null;
+        JetServiceBackend jet = actual.node.getNodeEngine().getServiceOrNull(JetServiceBackend.SERVICE_NAME);
+        return jet == null ? null : jet.getJobCoordinationService().getMasterContext(jobId);
     }
 
     private static final class ReadOrder implements Callable<OrderedExecution>, Serializable, HazelcastInstanceAware {
