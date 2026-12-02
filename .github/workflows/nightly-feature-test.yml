@@ -207,4 +207,3 @@ jobs:
           jq -e 'all(.[]; .result == "success")' <<< "$JOBS" ||
             { echo "::error::The full Nightly suite did not pass."; exit 1; }
           printf 'Full Nightly Feature Test passed for `%s`.\n' "$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
-

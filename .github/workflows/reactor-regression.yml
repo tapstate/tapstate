@@ -147,6 +147,7 @@ jobs:
               export MAVEN_ARGS="$MAVEN_ARGS -Dtapstate.pdk.it.$connector-jar=$connectors/$connector-connector.jar"
             done
             export MAVEN_ARGS="$MAVEN_ARGS -Dtapstate.pdk.it.jarA=$connectors/mysql-connector.jar -Dtapstate.pdk.it.jarB=$connectors/mongodb-connector.jar"
+            export MAVEN_ARGS="$MAVEN_ARGS -Dtapstate.pdk.it.atlasJar=$connectors/mongodb-atlas-connector.jar -Dtapstate.pdk.it.awsRdsMysqlJar=$connectors/aws-rds-mysql-connector.jar"
           fi
           .github/scripts/ci-shard.sh run --plan "$RUNNER_TEMP/shards.json" --shard "$SHARD" --repo-local "$RUNNER_TEMP/m2"
       - name: Package the reports and coverage

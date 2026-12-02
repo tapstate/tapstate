@@ -125,7 +125,7 @@ jobs:
           NIGHTLY_LANE: basic
         run: python3 .github/scripts/nightly-source.py
       - name: Report the Basic product status
-        if: steps.notify-origin.outputs.eligible == 'true' 
+        if: steps.notify-origin.outputs.eligible == 'true'
         env:
           WEBHOOK: ${{ secrets.NIGHTLY_FEISHU_WEBHOOK }}
           RESULT: ${{ needs.verify-full-basic.result }}
