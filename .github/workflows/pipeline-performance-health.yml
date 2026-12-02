@@ -108,9 +108,9 @@ jobs:
             ${{ runner.temp }}/performance-notification-test/next-state.json
           if-no-files-found: error
           retention-days: 30
-      - name: Deliver to the designated Feishu test group
+      - name: Deliver the marked test card to the Feishu notification group
         env:
-          PERFORMANCE_FEISHU_WEBHOOK: ${{ secrets.PERFORMANCE_FEISHU_TEST_WEBHOOK }}
+          PERFORMANCE_FEISHU_WEBHOOK: ${{ secrets.PERFORMANCE_FEISHU_WEBHOOK }}
         run: python3 -B benchmarks/actions_watch.py send "$RUNNER_TEMP/performance-notification-test"
       - uses: actions/upload-artifact@v4
         if: always()
