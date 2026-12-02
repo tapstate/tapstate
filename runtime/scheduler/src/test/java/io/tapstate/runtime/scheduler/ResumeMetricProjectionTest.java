@@ -78,6 +78,21 @@ class ResumeMetricProjectionTest {
                 .containsEntry(input, new ResumeMetrics.Slot(10, true)).containsEntry(output, new ResumeMetrics.Slot(20, false));
     }
 
+    @Test void pauseBeforeResumedPublicationKeepsTheConfirmedBaseline() {
+        var output = ResumeMetrics.Producer.OUT;
+        var saved = records("insert", OLD, 7);
+        var baseline = new ResumeMetrics.Baseline(2, 1, FENCE, 8, List.of(saved), false);
+        var window = new ResumeMetrics.Window(3, 8,
+                Map.of(output, new ResumeMetrics.Slot(NEW.toEpochMilli(), true)));
+        var transition = new ResumeMetrics.Transition(ResumeMetrics.Action.PAUSE, 4, 8,
+                List.of(records("insert", NEW, 1)), Map.of(output, NEW.toEpochMilli()),
+                new ResumeMetrics.PauseProjection(baseline, window));
+        var handoff = ResumeMetrics.Handoff.EMPTY.transition(transition, FENCE, 3, List.of(), null);
+
+        assertThat(handoff.candidate()).isNotNull();
+        assertThat(handoff.candidate().facts()).containsExactly(saved);
+    }
+
     private static MetricFact records(String operation, Instant since, long count) {
         return MetricFact.single("tapstate.pipeline.records", MetricType.COUNTER, "{record}",
                 MetricPoint.accumulated(Map.of("direction", "out", "op", operation), since, since, count));
