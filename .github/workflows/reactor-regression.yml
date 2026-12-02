@@ -7,6 +7,10 @@ on:
         description: Exact application commit to test
         required: true
         type: string
+      nightly-lane:
+        description: Optional independent nightly partition
+        type: string
+        default: ''
       full-ci-already-verified:
         description: Release has verified the required full main CI on this pre-fast commit
         type: boolean
@@ -31,9 +35,12 @@ jobs:
         id: plan
         env:
           SOURCE_SHA: ${{ inputs.source-sha }}
+          NIGHTLY_LANE: ${{ inputs.nightly-lane }}
         run: |
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ && "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
-          .github/scripts/ci-shard.sh plan --durations .github/ci-test-durations.json --output "$RUNNER_TEMP/shards.json"
+          selection=()
+          if [[ -n "$NIGHTLY_LANE" ]]; then selection+=(--nightly "$NIGHTLY_LANE"); fi
+          .github/scripts/ci-shard.sh plan "${selection[@]}" --durations .github/ci-test-durations.json --output "$RUNNER_TEMP/shards.json"
           matrix="$(.github/scripts/ci-shard.sh matrix --plan "$RUNNER_TEMP/shards.json")"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
@@ -180,8 +187,12 @@ jobs:
           path: ${{ runner.temp }}/regression-results
           merge-multiple: true
       - name: Admit all source-selected reports
+        env:
+          NIGHTLY_LANE: ${{ inputs.nightly-lane }}
         run: |
-          jq -e '.selection == "default-reactor"' "$RUNNER_TEMP/shards.json"
+          expected=default-reactor
+          if [[ -n "$NIGHTLY_LANE" ]]; then expected="nightly-$NIGHTLY_LANE"; fi
+          jq -e --arg expected "$expected" '.selection == $expected' "$RUNNER_TEMP/shards.json"
           .github/scripts/ci-aggregate.sh verify --plan "$RUNNER_TEMP/shards.json" --artifacts "$RUNNER_TEMP/regression-results" --restore "$RUNNER_TEMP/admitted"
 
   existing-full-ci:
