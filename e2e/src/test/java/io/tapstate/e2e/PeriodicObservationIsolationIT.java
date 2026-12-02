@@ -19,6 +19,7 @@ import java.time.*;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
@@ -142,8 +143,15 @@ class PeriodicObservationIsolationIT {
             try {
                 try (var held = hold(vm, Mode.EXECUTION_ADVANCE, () -> control.lifecycle(A, LifecycleVerb.START))) {
                     control.lifecycle(B, LifecycleVerb.START);
-                    Await.until("B delivers its snapshot while A's execution advance is held", DELIVERY,
-                            () -> amount(dbB) == 0, () -> "B=" + amount(dbB) + "; A held at " + held.stack);
+                    long started = System.nanoTime();
+                    try {
+                        Await.until("B delivers its snapshot while A's execution advance is held", START,
+                                () -> amount(dbB) == 0, () -> "B=" + amount(dbB) + "; A held at " + held.stack);
+                        System.out.println("HELD EXECUTION_ADVANCE B snapshot arrived after " + Duration.ofNanos(System.nanoTime() - started));
+                    } catch (AssertionError failure) {
+                        captureFailure(storage, server, sb, cacheDatabase);
+                        throw failure;
+                    }
                 }
                 Await.until("both snapshot rows and published status", START,
                         () -> amount(dbA) == 0 && amount(dbB) == 0
@@ -205,7 +213,7 @@ class PeriodicObservationIsolationIT {
     private static void captureFailure(PreparedNativeStore storage, RealProcessServer server,
             Map<String, Object> source, MongoDatabase cacheDatabase) {
         // Sample the data path before closing Held resumes the original writer.
-        try (var connection = SharedMySql.connect(source); var sql = connection.createStatement()) {
+        try (var connection = SharedMySql.connect(source, 2000); var sql = connection.createStatement()) {
             try (var row = sql.executeQuery("SELECT amount FROM orders WHERE id=1")) {
                 if (row.next()) System.err.println("B source amount=" + row.getLong(1));
             }
@@ -216,12 +224,13 @@ class PeriodicObservationIsolationIT {
             System.err.println("Could not read B source progress: " + unavailable.getSQLState());
         }
         try {
-            var consumer = SystemCollections.SRS_CONSUMERS.on(cacheDatabase)
+            var boundedCache = cacheDatabase.withTimeout(2, TimeUnit.SECONDS);
+            var consumer = SystemCollections.SRS_CONSUMERS.on(boundedCache)
                     .find(new Document("pipelineId", B).append("detached", false)).first();
             if (consumer != null) {
                 var id = consumer.get("_id", Document.class);
-                var chain = SystemCollections.SRS_CHAINS.on(cacheDatabase).find(new Document("_id", id.get("chain"))).first();
-                var offsets = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(cacheDatabase).find(new Document("_id", id)).first();
+                var chain = SystemCollections.SRS_CHAINS.on(boundedCache).find(new Document("_id", id.get("chain"))).first();
+                var offsets = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(boundedCache).find(new Document("_id", id)).first();
                 if (chain != null) System.err.println("B SRS checkpoint sequence=" + chain.getEmbedded(List.of("checkpoint", "sequence"), Number.class));
                 var progress = offsets == null ? null : offsets.get("progress", Document.class);
                 if (progress != null) {
