@@ -1,4 +1,4 @@
-"""Require the first complete Nightly Test attempt for the pinned release SHA."""
+"""Require complete first-attempt Nightly evidence for the pinned release SHA."""
 
 import json
 import os
@@ -188,6 +188,13 @@ class SuiteGate(NightlyGate):
         self.lane = lane
         self.workflow = f'{self.repo}/actions/workflows/nightly-{lane}-test.yml'
         self.title = f'Full Nightly {lane.title()} Test @ {sha}'
+
+    def report(self, action, run):
+        message = (f"{action} Nightly {self.lane.title()} Test for `{self.sha}`: "
+                   f"[run {run['id']}]({run['html_url']}).")
+        print(message, flush=True)
+        with self.summary.open('a') as summary:
+            summary.write(message + '\n')
 
     def matches(self, run):
         title = run.get('display_title', '')

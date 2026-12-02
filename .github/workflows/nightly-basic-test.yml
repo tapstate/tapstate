@@ -1,7 +1,9 @@
 name: Nightly Basic Test
 run-name: >-
   ${{ github.event_name == 'workflow_run'
-      && format('Full Nightly Basic Test @ {0} | Feature {1}/{2}', github.event.workflow_run.head_sha, github.event.workflow_run.id, github.event.workflow_run.run_attempt)
+      && (github.event.workflow_run.event == 'schedule' && github.event.workflow_run.run_attempt == 1
+          && format('Full Nightly Basic Test @ {0} | Feature {1}/{2}', github.event.workflow_run.head_sha, github.event.workflow_run.id, github.event.workflow_run.run_attempt)
+          || 'Nightly Basic Test (ineligible predecessor)')
       || (!inputs.reactor-only && inputs.connector-inputs != 'release'
           && format('Full Nightly Basic Test @ {0}', inputs.source-sha || github.sha) || 'Nightly Basic Test (partial)') }}
 

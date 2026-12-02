@@ -208,6 +208,14 @@ class ReleaseTest(unittest.TestCase):
         with patch.object(gate, 'attempt_jobs', return_value=[{'name': 'verify-full-basic', 'conclusion': 'skipped'}]):
             self.assertFalse(gate.passed(run))
 
+    def test_ineligible_manual_feature_successor_is_not_release_evidence(self):
+        gate=release.SuiteGate('o/r','main','a'*40,Path('/unused'),'basic')
+        run=dict(id=1,run_attempt=1,event='workflow_run',head_branch='main',path=chain.BASIC,
+                 display_title='Nightly Basic Test (ineligible predecessor)',status='completed',conclusion='success')
+        self.assertFalse(gate.matches(run))
+        with patch.object(release,'run_pages',return_value=[run]):
+            self.assertEqual(gate.matching_runs(),[])
+
     def test_both_missing_suites_are_dispatched_before_polling(self):
         actions = []
         class Fake:

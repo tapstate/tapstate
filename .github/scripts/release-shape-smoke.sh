@@ -526,6 +526,12 @@ has "Feature selects its connector partition" real-connectors 'nightly-lane: fea
 has "Feature retains full build and distribution admission" verify-full-feature 'needs:.*cli-native.*release-images.*distribution'
 hasnt "Feature has no group notification job" notify-feishu '.'
 workflow="$basic"
+if sed -n '/^run-name:/,/^on:/p' "$basic" | grep -qF "github.event.workflow_run.event == 'schedule' && github.event.workflow_run.run_attempt == 1" &&
+   grep -qF 'Nightly Basic Test (ineligible predecessor)' "$basic"; then
+  ok "ineligible successors cannot acquire a full Basic release title"
+else
+  bad "ineligible successors cannot acquire a full Basic release title" "manual or rerun predecessors would pollute complete release candidates"
+fi
 has "Basic uses the source resolver" source 'nightly-source[.]py'
 has "Basic selects its reactor partition" reactor-regression 'nightly-lane: basic'
 has "Basic selects its connector partition" real-connectors 'nightly-lane: basic'
