@@ -356,9 +356,9 @@ jobs:
               echo "| 1 | required main CI | skipped by dispatch input |"
             fi
             if [ "${{ inputs.check-nightly }}" = true ]; then
-              echo "| 2 | full Nightly Test green on the pinned source | \`nightly\` |"
+              echo "| 2 | complete Nightly evidence green on the pinned source | \`nightly\` |"
             else
-              echo "| 2 | full Nightly Test | skipped by dispatch input |"
+              echo "| 2 | complete Nightly evidence | skipped by dispatch input |"
             fi
             echo "| 3 | distribution complete | \`draft\`, before the release is assembled |"
             echo "| 4 | documentation for the range has landed | this job |"

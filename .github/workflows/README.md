@@ -66,32 +66,39 @@ The independent entry requires a fresh report with one executed test and zero
 skips. It supplements the normal shard result and does not replace aggregate
 admission.
 
-## Nightly Test
+## Nightly Basic Test and Nightly Feature Test
 
-`nightly-test.yml` is scheduled for 18:00 Asia/Shanghai and can be run manually from
-`main`. The full reactor regression runs in parallel with real connectors,
-native CLI and MCP bundles for four
-platforms, the paired Cloud and OP image smoke, release-script self-tests,
-and distribution completeness. A manual run with `reactor-only` validates
-only the full reactor on the selected branch. A full dispatch from the default
-branch can pass a `source-sha` on that branch's history to test an earlier commit.
-Nightly only stores Actions artifacts. GitHub Release, GHCR pushes and Cloud
-registration belong to the separate release workflow.
+`nightly-feature-test.yml` owns the 18:00 Asia/Shanghai daily schedule. It tests
+the Feature partition, then `nightly-basic-test.yml` tests the Basic partition
+on the same pinned source. Completed events continue the daily chain even after
+failure, timeout or cancellation; Pipeline Performance follows Basic with its
+existing version-selection and notification policy. Each suite prepares and
+reports its own inputs and results. See [Test placement](#test-placement) for
+the classification rules and configuration.
 
-Release requires a successful full Nightly Test for the exact pinned Tapstate
-commit with the default upstream connector inputs. It reuses an eligible
-success, waits for an active run or dispatches the full suite if one has never
-run. An unsuccessful full suite stops release before packaging. Existing
-scheduled and manual runs can qualify when their full coverage and connector
-inputs are verifiable. Release
-then builds the pinned versions and verifies the distribution. CLI, MCP and
-paired OP and Cloud runtime smoke execute in Nightly.
+Feature also retains native CLI and MCP bundles for four platforms, paired Cloud
+and OP image smoke, release-script self-tests and distribution completeness.
+A manual dispatch runs only the chosen suite. `reactor-only` selects only that
+suite's reactor partition; a full default-branch dispatch may select an earlier
+`source-sha` containing the split policy. For older source revisions, use the
+legacy `nightly-test.yml`, which remains manual-only and runs the original full
+scope. Nightly stores Actions artifacts; publication and registration belong to
+release.
+
+Release requires complete first-attempt Basic and Feature evidence for the same
+pinned commit and the default upstream connector-input mode. It reuses eligible
+results, waits for active runs and dispatches whichever suites are missing under
+one shared waiting deadline. Full and partial profiles remain distinct, and each
+suite verifies its own connector inputs. No cross-suite connector-digest equality
+or performance gate is added. Earlier source revisions retain their original
+full Nightly evidence path. Release still builds and checks the pinned
+CLI/MCP, OP/Cloud and distribution artifacts.
 
 Release temporarily omits the separate required-main-CI status lookups in its
-pin and gates jobs. The full Nightly gate must pass before release builds start.
+pin and gates jobs. The complete Nightly evidence gate must pass before release builds start.
 
 For a pre-merge OP candidate, select the Runtime work branch and pass the
-matching full Web commit SHA as `candidate-op-web-sha`. Nightly runs the same
+matching full Web commit SHA as `candidate-op-web-sha` in Nightly Feature Test. It runs the same
 on-prem image and native archive build used for release. Download the archive
 and checksum from the run's Actions artifacts. The candidate runs only the
 on-prem build and its packaging checks.
@@ -128,7 +135,7 @@ gh workflow run nightly-maven-prewarm.yml --ref main -f mode=clean
 
 ## Real connector fixture inputs
 
-The real-connectors workflow is called by Nightly Test. Its default
+The real-connectors workflow is called independently by both Nightly suites. Its default
 Nightly input policy builds seven checked upstream connector kinds,
 including `mongodb-atlas` and `aws-rds-mysql`. Connector production uses Maven
 3.9.16 with a verified distribution checksum. Its snapshot manifest, sealed JAR
