@@ -50,6 +50,15 @@ final class ResumeMetricProjection {
     }
 
     static List<MetricFact> apply(ResumeMetrics.Baseline baseline, List<MetricFact> raw, Window window) {
+        return apply(baseline, raw, window, false);
+    }
+
+    static List<MetricFact> applyOrdinary(ResumeMetrics.Baseline baseline, List<MetricFact> raw, Window window) {
+        return apply(baseline, raw, window, true);
+    }
+
+    private static List<MetricFact> apply(ResumeMetrics.Baseline baseline, List<MetricFact> raw, Window window,
+            boolean retainQuietTime) {
         var previous = ResumeMetrics.index(baseline.facts());
         var instruments = new LinkedHashMap<String, MetricFact>();
         var pointsByName = new LinkedHashMap<String, List<MetricPoint>>();
@@ -86,7 +95,8 @@ final class ResumeMetricProjection {
                 if (latest == null || !previous.containsKey(new ResumeMetrics.Series(fact.name(), old.attributes()))) continue;
                 instruments.putIfAbsent(fact.name(), fact);
                 pointsByName.computeIfAbsent(fact.name(), ignored -> new ArrayList<>()).add(new MetricPoint(
-                        old.attributes(), old.startTime(), latest.observedAt(), old.value(), old.histogram()));
+                        old.attributes(), old.startTime(), retainQuietTime ? old.observedAt() : latest.observedAt(),
+                        old.value(), old.histogram()));
             }
         }
         var result = new ArrayList<MetricFact>();

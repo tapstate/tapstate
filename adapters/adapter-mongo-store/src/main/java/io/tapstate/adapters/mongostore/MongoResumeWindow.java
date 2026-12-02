@@ -103,7 +103,8 @@ final class MongoResumeWindow {
     }
 
     static ResumeMetrics.Checkpoint checkpoint(MongoCachePipelineAccess access, Document state) {
-        var binding = MongoResumeMetrics.read(state).applied();
+        var handoff = MongoResumeMetrics.read(state);
+        var binding = handoff.applied();
         ResumeMetrics.Prior prior = null;
         if (binding != null) {
             var rows = state.getList(PRIOR, Document.class);
@@ -125,6 +126,6 @@ final class MongoResumeWindow {
             }
         }
         return new ResumeMetrics.Checkpoint(MongoStateStore.toCheckpoint(state), binding,
-                MongoResumeMetrics.unavailableRevision(state), prior);
+                MongoResumeMetrics.unavailableRevision(state), prior, handoff.candidate());
     }
 }

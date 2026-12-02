@@ -8,6 +8,7 @@ import io.tapstate.core.lifecycle.MetricPoint;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -19,7 +20,15 @@ public final class ResumeMetrics {
 
     public enum Action { PAUSE, REBUILD, IN_PLACE }
 
-    public record Transition(Action action, long revision, long jobId, List<MetricFact> raw, Map<Producer, Long> starts) {
+    /** In-memory provenance for facts projected by an earlier ordinary resume. */
+    public record PauseProjection(Baseline baseline, Window window) {}
+
+    public record Transition(Action action, long revision, long jobId, List<MetricFact> raw,
+            Map<Producer, Long> starts, PauseProjection ordinaryProjection) {
+        public Transition(Action action, long revision, long jobId, List<MetricFact> raw, Map<Producer, Long> starts) {
+            this(action, revision, jobId, raw, starts, null);
+        }
+
         public Transition {
             Objects.requireNonNull(action);
             raw = List.copyOf(raw);
@@ -58,7 +67,12 @@ public final class ResumeMetrics {
             var prior = applied != null && applied.fence().equals(claim) ? applied : null;
             return switch (command.action()) {
                 case PAUSE -> {
-                    var facts = qualified(observed, window, command, prior);
+                    var ordinary = command.ordinaryProjection();
+                    var facts = ordinary == null
+                            ? qualified(observed, window, command, prior == null ? null : prior.baseline(),
+                                    prior == null ? 0 : prior.revision())
+                            : retainKnown(qualified(observed, ordinary.window(), command, ordinary.baseline(),
+                                    ordinary.window().intentRevision()), ordinary);
                     boolean unavailable = prior != null && prior.baseline().unavailable();
                     yield new Handoff(prior, facts.isEmpty() && !unavailable ? null :
                             new Baseline(command.revision(), epoch, claim, command.jobId(), facts, unavailable));
@@ -120,7 +134,12 @@ public final class ResumeMetrics {
         }
     }
 
-    public record Checkpoint(CheckpointDoc state, Binding applied, long unavailableRevision, Prior prior) {
+    public record Checkpoint(CheckpointDoc state, Binding applied, long unavailableRevision, Prior prior,
+            Baseline pauseCandidate) {
+        public Checkpoint(CheckpointDoc state, Binding applied, long unavailableRevision, Prior prior) {
+            this(state, applied, unavailableRevision, prior, null);
+        }
+
         public Checkpoint(CheckpointDoc state, Binding applied, long unavailableRevision) {
             this(state, applied, unavailableRevision, null);
         }
@@ -128,11 +147,12 @@ public final class ResumeMetrics {
     }
 
     /** Select only the saved stable series identified by the captured native producer. */
-    private static List<MetricFact> qualified(List<MetricFact> saved, Window window, Transition command, Binding prior) {
+    private static List<MetricFact> qualified(List<MetricFact> saved, Window window, Transition command,
+            Baseline previous, long previousRevision) {
         var measured = index(command.raw());
-        var applied = prior == null ? Map.<Series, MetricPoint>of() : index(prior.baseline().facts());
-        var slots = prior != null && window != null && window.jobId() == command.jobId()
-                && window.intentRevision() == prior.revision() ? window.slots() : Map.<Producer, Slot>of();
+        var applied = previous == null ? Map.<Series, MetricPoint>of() : index(previous.facts());
+        var slots = previous != null && window != null && window.jobId() == command.jobId()
+                && window.intentRevision() == previousRevision ? window.slots() : Map.<Producer, Slot>of();
         var selected = new ArrayList<MetricFact>();
         for (var fact : saved) {
             var points = fact.points().stream().filter(point -> {
@@ -151,6 +171,26 @@ public final class ResumeMetrics {
             if (!points.isEmpty()) selected.add(new MetricFact(fact.name(), fact.type(), fact.unit(), points));
         }
         return List.copyOf(selected);
+    }
+
+    /** An unmeasured resumed execution cannot erase the already confirmed part of its cumulative series. */
+    private static List<MetricFact> retainKnown(List<MetricFact> qualified, PauseProjection prior) {
+        var measured = index(qualified);
+        var result = new LinkedHashMap<String, MetricFact>();
+        qualified.forEach(fact -> result.put(fact.name(), fact));
+        for (var fact : prior.baseline().facts()) {
+            var retained = fact.points().stream().filter(point -> {
+                var slot = prior.window().slots().get(Producer.of(fact, point));
+                return slot != null && slot.carry() && point.startTime() != null
+                        && !measured.containsKey(new Series(fact.name(), point.attributes()));
+            }).toList();
+            if (retained.isEmpty()) continue;
+            var sampled = result.get(fact.name());
+            var points = new ArrayList<>(sampled == null ? List.<MetricPoint>of() : sampled.points());
+            points.addAll(retained);
+            result.put(fact.name(), new MetricFact(fact.name(), fact.type(), fact.unit(), points));
+        }
+        return List.copyOf(result.values());
     }
 
     public record Series(String name, Map<String, String> attributes) {}

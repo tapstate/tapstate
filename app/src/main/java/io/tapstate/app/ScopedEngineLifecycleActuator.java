@@ -93,6 +93,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     private boolean recoveringSource;
     private long progressStartRevision;
     private Boolean coldResume;
+    private Engine.OrdinaryResume ordinaryResume;
 
     ScopedEngineLifecycleActuator(PipelineConvergencePass pass,Engine engine,DagSource dags,
             PipelineCaptureCoordinator captures,PipelineActuationOwnership ownership,String defaultDatabase,
@@ -607,13 +608,19 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             requireLocal();
             var nativeSample = ObservationPublisher.NativeSample.from(reading.jobId(), id(), clock.instant(),
                     reading.captured(), reading.delivered(), reading.stages());
+            run.rememberMetricPause(pass.intent().intentRevision(), reading.executionId(), nativeSample.starts());
             return new ResumeMetrics.Transition(ResumeMetrics.Action.PAUSE,
-                    pass.intent().intentRevision(), nativeSample.jobId(), nativeSample.facts(), nativeSample.starts());
+                    pass.intent().intentRevision(), nativeSample.jobId(), nativeSample.facts(), nativeSample.starts(),
+                    run.metricPauseProjection(reading.executionId(), nativeSample.starts()));
         }
         var desired = pass.intent().desired();
         if (desired.reassemble() || desired.rebuiltAtStateEpoch() != null) return null;
         requireLocal();
         coldResume = capture == null || !capture.loadDelivered(id());
+        ordinaryResume = coldResume ? null : pass.metricState().pauseCandidate(run.jobId())
+                .map(candidate -> run.prepareMetricResume(
+                        new ResumeMetrics.Binding(candidate, pass.intent().intentRevision(), command)))
+                .orElse(null);
         return new ResumeMetrics.Transition(coldResume
                 ? ResumeMetrics.Action.REBUILD : ResumeMetrics.Action.IN_PLACE,
                 pass.intent().intentRevision(), run.jobId(), List.of());
@@ -628,7 +635,10 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                 (coldResume != null ? coldResume : !capture.loadDelivered(id()))) {
             require(); start(id()); return;
         }
-        require(); run.resume(); require();
+        require();
+        run.activateMetricResume(ordinaryResume);
+        run.resume();
+        require();
     }
     @Override public synchronized Optional<SourceRecovery> recoverSource(
             String pipeline, java.util.function.BooleanSupplier currentIntent) {

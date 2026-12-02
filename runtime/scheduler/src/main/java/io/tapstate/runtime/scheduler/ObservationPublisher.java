@@ -884,6 +884,23 @@ public final class ObservationPublisher {
         }
     }
 
+    @FunctionalInterface public interface OrdinaryResumeSample {
+        Optional<OrdinarySample> read(PipelineIntentScope scope, ScopedPipelineStateStore state,
+                CheckpointDoc checkpoint, Instant at);
+    }
+
+    public record OrdinarySample(NativeSample sample, ResumeMetrics.Window window, ResumeMetrics.Baseline baseline,
+            DeliveryReading delivery) {
+        public static final OrdinarySample AWAITING_SAMPLE = new OrdinarySample(null, null, null, null);
+    }
+
+    private OrdinaryResumeSample ordinaryResumeSample = (scope, state, checkpoint, at) -> Optional.empty();
+
+    public ObservationPublisher withOrdinaryResumeSample(OrdinaryResumeSample source) {
+        ordinaryResumeSample = Objects.requireNonNull(source);
+        return this;
+    }
+
     private ResumeSample resumeSample;
 
     public ObservationPublisher withResumeSample(ResumeSample source) {
@@ -1082,7 +1099,14 @@ public final class ObservationPublisher {
                 boolean sampledBeforeStop = actual == PipelineState.STOPPED && stoppedDelivery != null;
                 List<MetricFact> movementFacts;
                 DeliveryReading nativeDelivery = null;
-                if (resume != null) {
+                var ordinary = state != null && actual == PipelineState.RUNNING
+                        ? ordinaryResumeSample.read(scope, state, checkpoint, at).orElse(null) : null;
+                if (ordinary != null) {
+                    if (ordinary.sample() == null) return Optional.empty();
+                    nativeDelivery = ordinary.delivery();
+                    movementFacts = ordinary.window() == null ? ordinary.sample().facts()
+                            : ResumeMetricProjection.applyOrdinary(ordinary.baseline(), ordinary.sample().facts(), ordinary.window());
+                } else if (resume != null) {
                     var sample = Objects.requireNonNull(resumeSample).read(scope, resume.applied(), at);
                     var projection = ResumeMetricProjection.project(scope, resume, sample.orElse(null));
                     if (projection == null) return Optional.empty();
