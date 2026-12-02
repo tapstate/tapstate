@@ -142,8 +142,11 @@ class ActionsRunTest(unittest.TestCase):
                     patch.object(actions_run.baseline, "pin", return_value={"status": "unavailable"}), \
                     patch.object(actions_run.subprocess, "run", side_effect=allocate):
                 self.assertEqual(1, actions_run.prepare(args, "workflow_dispatch", {}, attempt, run))
+                rendered = summary.read_text().splitlines()
+                self.assertEqual("<details><summary>Planned performance cases</summary>", rendered[0])
                 self.assertIn("| nest.snapshot.fanout.wide@2 | wide | 3 | Yes | - | missing whole-case estimate |",
-                              summary.read_text())
+                              rendered)
+                self.assertEqual("</details>", rendered[-1])
                 self.assertFalse(matrix.exists())
                 manifest.update(scale="qualification", unallocated=[])
                 args.output = root / "qualification"
