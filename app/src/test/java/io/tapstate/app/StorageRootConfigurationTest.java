@@ -1,9 +1,15 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain.StorageStatusRead;
 import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.DefaultSourceVerification;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.spi.store.StorageBinding;
+import io.tapstate.spi.store.StorageSetupStateStore;
 import io.tapstate.core.common.TapstateException;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.servlet.HandlerExecutionChain;
@@ -26,6 +32,35 @@ class StorageRootConfigurationTest {
         assertThatThrownBy(() -> new StorageRootConfiguration().storageSnapshots(root, provider).load(caller, active))
                 .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(ControlError.BOOTSTRAP_FORBIDDEN));
         verify(root, never()).snapshotProjection(any());
+    }
+
+    @Test void statusPublishesTheAuditedSourceVerificationOnlyForItsLiveBusinessOwner() {
+        var original = mock(StorageRuntime.Bound.class);
+        var binding = mock(StorageBinding.class);
+        when(original.binding()).thenReturn(binding);
+        var owner = spy(new NativeBusinessContext(mock(StorageRoot.class, RETURNS_DEEP_STUBS), original, null));
+        var application = mock(GenericApplicationContext.class);
+        ReflectionTestUtils.setField(owner, "context", application);
+        var verifier = mock(DefaultSourceVerification.class);
+        when(application.getBean(DefaultSourceVerification.class)).thenReturn(verifier);
+        var source = Optional.of(mock(SourceResource.class));
+        var report = mock(DefaultSourceVerification.Verification.class);
+        when(verifier.snapshot(source)).thenReturn(report);
+        var setup = mock(StorageSetupStateStore.View.class);
+        var snapshot = new StorageStatusRead(setup, Optional.empty(), 1, source);
+
+        assertThat(owner.applicationDataVerification(snapshot).status()).isEqualTo(DefaultSourceVerification.Status.UNKNOWN);
+        doReturn(true).when(owner).available();
+        when(setup.binding()).thenReturn(Optional.of(mock(StorageBinding.class)));
+        assertThat(owner.applicationDataVerification(snapshot).status()).isEqualTo(DefaultSourceVerification.Status.UNKNOWN);
+        verifyNoInteractions(verifier);
+
+        when(setup.binding()).thenReturn(Optional.of(binding));
+        assertThat(owner.applicationDataVerification(snapshot)).isSameAs(report);
+        doThrow(StorageRuntime.unavailable()).when(original).requireBusiness();
+        assertThat(owner.applicationDataVerification(snapshot).status()).isEqualTo(DefaultSourceVerification.Status.UNKNOWN);
+        verify(verifier).snapshot(source);
+        verifyNoMoreInteractions(verifier);
     }
 
     @Test void theRootSnapshotIncludesTheCurrentBusinessVerification() {

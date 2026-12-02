@@ -351,7 +351,8 @@ final class StorageAuthentication implements AutoCloseable {
     }
 
     private static TapstateException authenticationStoreFailure(String stage, TapstateException failure) {
-        LOG.warn("Storage authentication check failed [stage={}, error_code={}]", stage, failure.code().code());
+        if (LOG.isWarnEnabled())
+            LOG.warn("Storage authentication check failed [stage={}, error_code={}]", stage, failure.code().code());
         if (failure.code() == IoError.STORE_QUOTA_EXCEEDED)
             return new TapstateException(ControlError.STORAGE_QUOTA_EXCEEDED, Map.of(), null);
         if (failure.code() == IoError.STORE_UNAVAILABLE) return new AuthenticationStoreUnavailable();

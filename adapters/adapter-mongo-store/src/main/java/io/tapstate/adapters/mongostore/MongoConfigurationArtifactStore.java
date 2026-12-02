@@ -66,14 +66,14 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
 
     private static final String MATCHED_IDS = "matches";
     private static final String CONDITIONAL = "$cond";
-    private static final String SOURCE = "source";
-    private static final String PIPELINE = "pipeline";
-    private static final String PROJECT = "$project";
-    private static final String LOOKUP = "$lookup";
-    private static final String VALUE = "value";
-    private static final String LIMIT = "$limit";
-    private static final String MATCH = "$match";
-    private static final String IDENTITY = "identity";
+    private static final String SOURCE_KIND = "source";
+    private static final String PIPELINE_SLOT = "pipeline";
+    private static final String PROJECT_STAGE = "$project";
+    private static final String LOOKUP_STAGE = "$lookup";
+    private static final String VALUE_FIELD = "value";
+    private static final String LIMIT_STAGE = "$limit";
+    private static final String MATCH_STAGE = "$match";
+    private static final String IDENTITY_FIELD = "identity";
 
     private final MongoClient client;
     private final MongoDatabase database;
@@ -97,8 +97,8 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         this.database = Objects.requireNonNull(database, "database");
         this.ciphers = Objects.requireNonNull(ciphers, "ciphers");
         Map<String, MongoCollection<Document>> tables = new LinkedHashMap<>();
-        tables.put(SOURCE, durable(SystemCollections.SOURCES.on(database)));
-        tables.put(PIPELINE, durable(SystemCollections.PIPELINES.on(database)));
+        tables.put("source", durable(SystemCollections.SOURCES.on(database)));
+        tables.put("pipeline", durable(SystemCollections.PIPELINES.on(database)));
         tables.put("transform", durable(SystemCollections.TRANSFORM_DEFINITIONS.on(database)));
         tables.put("view", durable(SystemCollections.VIEW_DEFINITIONS.on(database)));
         tables.put("serve", durable(SystemCollections.SERVE_DEFINITIONS.on(database)));
@@ -150,13 +150,13 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 throw new Refused(id, ArtifactMutation.VERSION_CONFLICT);
             }
             requireUnmanaged(stored);
-            if (SOURCE.equals(stored.get("kind"))) {
+            if ("source".equals(stored.get("kind"))) {
                 MongoSourceIdentity.requireWritable(MongoSourceIdentitySchema.read(session, database,
                         ciphers.current().activeKeyId()), stored, id);
             }
             requireClearingInputsUnchanged(session, List.of(), Set.of(id));
             requireRebuildDependenciesUnchanged(session, Set.of(id));
-            if (PIPELINE.equals(stored.getString("kind"))) stateMappings.refuseRemoval(session, id);
+            if ("pipeline".equals(stored.getString("kind"))) stateMappings.refuseRemoval(session, id);
             else stateMappings.requireNoRetainedIdentity(session, id);
             collection(stored.getString("kind")).deleteOne(session, new Document("_id", id));
             return ArtifactMutation.DELETED;
@@ -166,9 +166,9 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     /** Only the validated original lifecycle transaction may remove a Pipeline whose notes are retired. */
     void deleteRetiredPipeline(ClientSession session,String id,String expectedHash) {
         var stored=find(session,id);
-        if(stored==null || !PIPELINE.equals(stored.get("kind")) || !expectedHash.equals(stored.get("contentHash")))throw MongoPipelineRetirementFacts.fenced();
+        if(stored==null || !"pipeline".equals(stored.get("kind")) || !expectedHash.equals(stored.get("contentHash")))throw MongoPipelineRetirementFacts.fenced();
         requireUnmanaged(stored);
-        if(collection(PIPELINE).deleteOne(session,new Document("_id",id).append("contentHash",expectedHash)).getDeletedCount()!=1)throw MongoPipelineRetirementFacts.fenced();
+        if(collection("pipeline").deleteOne(session,new Document("_id",id).append("contentHash",expectedHash)).getDeletedCount()!=1)throw MongoPipelineRetirementFacts.fenced();
     }
 
     @Override
@@ -264,7 +264,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     /** Materialize Pipeline and physical Source definitions under their published identities in one transaction. */
     Map<String, Resource> startupDefinitions(ClientSession session, String pipelineId) {
         if (!MongoReadBudget.supportsSnapshotReads(client)) return Map.of();
-        var pipelineRow = collections.get(PIPELINE).find(session, new Document("_id", pipelineId)).first();
+        var pipelineRow = collections.get("pipeline").find(session, new Document("_id", pipelineId)).first();
         if (pipelineRow == null || !pipelineId.equals(pipelineRow.get("_id"))) return Map.of();
         var decoded = decode(pipelineRow);
         if (!(decoded instanceof PipelineResource pipeline)) return Map.of();
@@ -338,24 +338,24 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
 
     private Document validationInputRows(ClientSession session, List<String> requested, boolean headersOnly) {
         var stages = new ArrayList<Document>();
-        stages.add(new Document(MATCH, new Document("_id", ConfigurationVersion.ID)));
+        stages.add(new Document("$match", new Document("_id", ConfigurationVersion.ID)));
         var selected = new Document("_id", 0);
         for (var entry : collections.entrySet()) {
             var pipeline = new ArrayList<Document>();
-            pipeline.add(new Document(MATCH, new Document("_id", new Document("$in", requested))));
+            pipeline.add(new Document("$match", new Document("_id", new Document("$in", requested))));
             if (headersOnly) {
-                pipeline.add(new Document(PROJECT, new Document("kind", new Document(CONDITIONAL,
+                pipeline.add(new Document("$project", new Document("kind", new Document(CONDITIONAL,
                         List.of(new Document("$eq", List.of("$kind", entry.getKey())), entry.getKey(), "")))
                         .append("hash", new Document(CONDITIONAL, List.of(
                                 new Document("$eq", List.of(new Document("$type", "$contentHash"), "string")),
                                 new Document("$substrCP", List.of("$contentHash", 0, 65)), "")))
                         .append("bytes", new Document("$bsonSize", "$$ROOT"))));
             }
-            stages.add(new Document(LOOKUP, new Document("from", entry.getValue().getNamespace().getCollectionName())
-                    .append(PIPELINE, pipeline).append("as", entry.getKey())));
+            stages.add(new Document("$lookup", new Document("from", entry.getValue().getNamespace().getCollectionName())
+                    .append("pipeline", pipeline).append("as", entry.getKey())));
             selected.put(entry.getKey(), 1);
         }
-        stages.add(new Document(PROJECT, selected));
+        stages.add(new Document("$project", selected));
         var rows = versions.aggregate(session, stages).first();
         if (rows == null) throw unreadable("validation", "input-snapshot");
         return rows;
@@ -364,7 +364,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     private void requireValidationInputSize(ClientSession session,java.util.Collection<String> ids){
         var requested = List.copyOf(ids); long stored = 0;
         for (var collection : collections.values()) {
-            var size = collection.aggregate(session, List.of(new Document(MATCH, new Document("_id", new Document("$in", requested))),
+            var size = collection.aggregate(session, List.of(new Document("$match", new Document("_id", new Document("$in", requested))),
                     new Document("$group", new Document("_id", null).append("bytes", new Document("$sum", new Document("$bsonSize", "$$ROOT")))))).first();
             if (size != null) {
                 var number = size.get("bytes"); long bytes;
@@ -433,7 +433,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
 
     /** Proves the declared dependencies before a clearing Stop starts protecting them. */
     void requireClearingDependencies(ClientSession session, Document pipeline) {
-        requireKind(pipeline, PIPELINE);
+        requireKind(pipeline, "pipeline");
         var pending = new ArrayDeque<Resource>();
         var checked = new HashSet<ReferenceGraph.Edge>();
         pending.add(decode(pipeline));
@@ -507,7 +507,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         if (proposed.stream().noneMatch(candidate -> !CanonicalHash.of(candidate).equals(currentHash))) return;
         if (drifted && proposed.stream().allMatch(candidate -> candidate instanceof PipelineResource
                 && pinnedHash.equals(CanonicalHash.of(candidate)))) {
-            throw new TapstateException(IoError.PIPELINE_CLEAR_UNPROVEN, Map.of(PIPELINE, pipelineId), null);
+            throw new TapstateException(IoError.PIPELINE_CLEAR_UNPROVEN, Map.of("pipeline", pipelineId), null);
         }
         throw clearingInputConflict(pipelineId, pipelineId);
     }
@@ -553,7 +553,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     }
 
     private static TapstateException clearingInputConflict(String pipelineId, String artifactId) {
-        return new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT, Map.of(PIPELINE, pipelineId, "id", artifactId), null);
+        return new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT, Map.of("pipeline", pipelineId, "id", artifactId), null);
     }
 
     /** A pending rebuild keeps its exact authoring dependencies; unrelated configuration remains writable. */
@@ -573,7 +573,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         try (var pending = mappings.find(session, new Document("phase", "REBUILDING")).iterator()) {
             while (pending.hasNext()) {
                 Document mapping = pending.next();
-                if (!(mapping.get("_id") instanceof String pipelineId)) throw unreadable(PIPELINE, "stateMapping");
+                if (!(mapping.get("_id") instanceof String pipelineId)) throw unreadable("pipeline", "stateMapping");
                 MongoPipelineStateMappings.decode(pipelineId, mapping);
                 var queue = new java.util.ArrayDeque<Resource>();
                 var root = getInTransaction(session, pipelineId).orElseThrow(() -> unreadable(pipelineId, "references"));
@@ -598,7 +598,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
 
     private Map<String, Set<PipelineConnectorNodes.Identity>> privateNodes(ClientSession session) {
         Map<String, Set<PipelineConnectorNodes.Identity>> result = new LinkedHashMap<>();
-        for (Document row : read(session, collection(PIPELINE), PIPELINE)) {
+        for (Document row : read(session, collection("pipeline"), "pipeline")) {
             PipelineResource pipeline = (PipelineResource) decode(row);
             result.put(pipeline.id(), privateNodes(pipeline, id -> find(session, id)));
         }
@@ -670,20 +670,20 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 throw new Refused(resource.id(), ArtifactMutation.VERSION_CONFLICT);
             }
         }
-        if (!PIPELINE.equals(resource.kind())) stateMappings.requireNoRetainedIdentity(session, resource.id());
+        if (!"pipeline".equals(resource.kind())) stateMappings.requireNoRetainedIdentity(session, resource.id());
         if (observed != null) {
             requireUnmanaged(observed);
-            if (PIPELINE.equals(observed.getString("kind"))) {
+            if ("pipeline".equals(observed.getString("kind"))) {
                 pipelineMapping = stateMappings.requireActiveRow(session, resource.id());
-                if (!PIPELINE.equals(resource.kind())) stateMappings.refuseRemoval(session, resource.id());
+                if (!"pipeline".equals(resource.kind())) stateMappings.refuseRemoval(session, resource.id());
             }
         }
-        if (PIPELINE.equals(resource.kind()) && (observed == null || !PIPELINE.equals(observed.getString("kind")))) {
+        if ("pipeline".equals(resource.kind()) && (observed == null || !"pipeline".equals(observed.getString("kind")))) {
             pipelineMapping = stateMappings.createRow(session,resource.id(),() -> bindings.cachePreparationForTransaction(session)
                     .orElseThrow(MongoPipelineRetirementFacts::fenced).businessScope());
         }
         MongoSourceIdentitySchema.State sourceState = null;
-        if (SOURCE.equals(resource.kind()) || observed != null && SOURCE.equals(observed.get("kind"))) {
+        if ("source".equals(resource.kind()) || observed != null && "source".equals(observed.get("kind"))) {
             sourceState = MongoSourceIdentitySchema.read(session, database, ciphers.current().activeKeyId());
             MongoSourceIdentity.requireWritable(sourceState, observed, resource.id());
         }
@@ -760,17 +760,17 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             var stages = MongoStartConfigRead.root();
             var bounded = new Document(CONDITIONAL, List.of(
                     new Document("$lte", List.of(new Document("$bsonSize", "$$ROOT"), 64 * 1024)), "$$ROOT", false));
-            stages.add(new Document(PROJECT, new Document(IDENTITY, bounded)));
+            stages.add(new Document("$project", new Document("identity", bounded)));
             stages.add(MongoValidationClaimObservation.lookup(SystemCollections.SCHEMA_MIGRATIONS, "schema", "config",
-                    new Document(VALUE, bounded)));
+                    new Document("value", bounded)));
             MongoStartConfigRead.addArtifacts(stages, List.of(id));
             if (ciphers instanceof SourceConfigCipherProvider.Snapshot)
                 stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.CLUSTER_KEYS, "sourceKey", "cluster"));
             var selected = budget.database(database).withReadConcern(ReadConcern.SNAPSHOT);
             var captured = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(selected).aggregate(stages).first();
-            var identity = captured != null && captured.get(IDENTITY) instanceof Document value ? value : null;
+            var identity = captured != null && captured.get("identity") instanceof Document value ? value : null;
             var schema = MongoStartConfigRead.row(captured, "schema", "config")
-                    .filter(value -> value.get(VALUE) instanceof Document).map(value -> value.get(VALUE, Document.class));
+                    .filter(value -> value.get("value") instanceof Document).map(value -> value.get("value", Document.class));
             var resources = MongoStartConfigRead.artifacts(captured, List.of(id));
             if (identity == null || schema.isEmpty() || resources.isEmpty() || resources.orElseThrow().size() != 1)
                 return fallback.get();
@@ -778,7 +778,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             if (state == null || state.phase() != MongoSourceIdentitySchema.Phase.READY)
                 throw MongoSourceIdentitySchema.unavailable(id);
             var stored = resources.orElseThrow().getFirst();
-            if (!SOURCE.equals(stored.get("kind"))) return Optional.empty();
+            if (!"source".equals(stored.get("kind"))) return Optional.empty();
             MongoSourceIdentity.read(stored);
             var key = MongoStartConfigRead.boundedRow(captured, "sourceKey", "cluster");
             var cipher = key != null && ciphers instanceof SourceConfigCipherProvider.Snapshot verifier
@@ -806,7 +806,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 throw MongoSourceIdentitySchema.unavailable(id);
             }
             Document row = find(session, id);
-            if (row == null || !SOURCE.equals(row.get("kind"))) { return null; }
+            if (row == null || !"source".equals(row.get("kind"))) { return null; }
             MongoSourceIdentity.read(row);
             return row;
         });
@@ -844,8 +844,8 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     private StartRoot startRoot(ClientSession session, String id) {
         if (!MongoBindingReadFacts.supported(client)) return null;
         var stages = MongoStartConfigRead.root();
-        stages.add(new Document(PROJECT, new Document("root", MongoStartConfigRead.boundedValue())));
-        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.PIPELINES, PIPELINE, id));
+        stages.add(new Document("$project", new Document("root", MongoStartConfigRead.boundedValue())));
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.PIPELINES, "pipeline", id));
         stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_BINDING, "binding", "cluster"));
         stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_SETUP, "setup", "cluster"));
         stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.STORAGE_RECOVERY, "recovery"));
@@ -854,15 +854,15 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         var globalId = new Document("bindingVersion", version).append("namespace", "pdk.global-state");
         stages.add(joinStartRow(SystemCollections.SOURCES, "defaultSource", defaultId));
         stages.add(joinStartRow(SystemCollections.PDK_NOTE_SCOPES, "global", globalId));
-        var otherKinds = List.of(PIPELINE, "transform", "view", "serve");
+        var otherKinds = List.of("pipeline", "transform", "view", "serve");
         for (var kind : otherKinds) {
-            stages.add(new Document(LOOKUP, new Document("from", collection(kind).getNamespace().getCollectionName())
-                    .append("as", "occupied_" + kind).append(PIPELINE, List.of(new Document(LIMIT, 1),
-                            new Document(PROJECT, new Document("_id", 0).append("present", new Document("$literal", true)))))));
+            stages.add(new Document("$lookup", new Document("from", collection(kind).getNamespace().getCollectionName())
+                    .append("as", "occupied_" + kind).append("pipeline", List.of(new Document("$limit", 1),
+                            new Document("$project", new Document("_id", 0).append("present", new Document("$literal", true)))))));
         }
         var result = identity.aggregate(session, stages).first();
         if (result == null || !(result.get("root") instanceof Document root) || !"cluster".equals(root.get("_id"))) return null;
-        var definition = MongoStartConfigRead.boundedRow(result, PIPELINE, id);
+        var definition = MongoStartConfigRead.boundedRow(result, "pipeline", id);
         var binding = MongoStartConfigRead.boundedRow(result, "binding", "cluster");
         var setup = MongoStartConfigRead.boundedRow(result, "setup", "cluster");
         var recovery = MongoStartConfigRead.boundedRow(result, "recovery", "cluster");
@@ -872,7 +872,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         var source = MongoStartConfigRead.boundedRow(result, "defaultSource", sourceId);
         var global = MongoStartConfigRead.boundedRow(result, "global", new Document("bindingVersion", bindingVersion).append("namespace", "pdk.global-state"));
         if (source == null || global == null) return null;
-        requireKind(definition, PIPELINE);
+        requireKind(definition, "pipeline");
         var pipeline = (PipelineResource) decode(definition);
         // A populated foreign collection retains its own collation for the collision check.
         boolean conflict = otherKinds.stream().anyMatch(kind -> !result.getList("occupied_" + kind, Document.class).isEmpty()
@@ -882,10 +882,10 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     }
 
     private static Document joinStartRow(SystemCollections table, String name, Document id) {
-        return new Document(LOOKUP, new Document("from", table.collectionName()).append("as", name)
-                .append("let", new Document("id", id)).append(PIPELINE, List.of(
-                        new Document(MATCH, new Document("$expr", new Document("$eq", List.of("$_id", "$$id")))),
-                        new Document(LIMIT, 2), new Document(PROJECT, new Document(VALUE, MongoStartConfigRead.boundedValue())))));
+        return new Document("$lookup", new Document("from", table.collectionName()).append("as", name)
+                .append("let", new Document("id", id)).append("pipeline", List.of(
+                        new Document("$match", new Document("$expr", new Document("$eq", List.of("$_id", "$$id")))),
+                        new Document("$limit", 2), new Document("$project", new Document("value", MongoStartConfigRead.boundedValue())))));
     }
 
     @Override public Optional<ReadableInventory> runtimeStartInventory(String pipelineId) {
@@ -895,7 +895,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             PipelineResource pipeline;
             Optional<String> binding;
             if (captured == null) {
-                var row = find(session, pipelineId, Set.of(PIPELINE));
+                var row = find(session, pipelineId, Set.of("pipeline"));
                 if (row == null || !pipelineId.equals(row.getString("_id"))) return Optional.empty();
                 pipeline = (PipelineResource) decode(row);
                 binding = bindings.loadForTransaction(session).map(io.tapstate.spi.store.StorageBinding::defaultSourceId);
@@ -918,7 +918,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 }
                 // The managed target can be used implicitly by an inline or referenced view.
                 if (pipeline.view() != null && binding.isPresent() && !references.containsKey(binding.orElseThrow())) {
-                    requested.computeIfAbsent(SOURCE, ignored -> new java.util.LinkedHashSet<>()).add(binding.orElseThrow());
+                    requested.computeIfAbsent("source", ignored -> new java.util.LinkedHashSet<>()).add(binding.orElseThrow());
                 }
                 for (var entry : requested.entrySet()) {
                     var remaining = entry.getValue();
@@ -1026,7 +1026,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         var result = new LinkedHashMap<String, Document>();
         for (var entry : collections.entrySet()) {
             Document filter = new Document("_id", new Document("$in", requested));
-            if (includeStore && SOURCE.equals(entry.getKey())) filter = new Document("$or",
+            if (includeStore && "source".equals(entry.getKey())) filter = new Document("$or",
                     List.of(filter, new Document("body.metadata.labels.store", "true")));
             Object selectedRow = "$$ROOT";
             if (materializeId != null && !"serve".equals(entry.getKey())) {
@@ -1035,8 +1035,8 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                         "$$ROOT", new Document("_id", "$_id").append("kind", "$kind").append("contentHash", "$contentHash")));
             }
             var projection = new Document("row", selectedRow).append(MATCHED_IDS, matchingRequestedIds(requested));
-            try (var cursor = entry.getValue().aggregate(session, List.of(new Document(MATCH, filter),
-                    new Document(PROJECT, projection))).batchSize(32).iterator()) {
+            try (var cursor = entry.getValue().aggregate(session, List.of(new Document("$match", filter),
+                    new Document("$project", projection))).batchSize(32).iterator()) {
                 while (cursor.hasNext()) {
                     var selected = cursor.next();
                     Document row = selected.get("row", Document.class);
@@ -1090,23 +1090,23 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         if (!MongoReadBudget.supportsSnapshotReads(client)) return Map.of();
         // Five slices of at most seventeen 64 KiB documents stay below the BSON result limit.
         // The extra row proves overflow even when a document cannot be captured inline.
-        var capture = List.of(new Document(LIMIT, INVENTORY_INLINE_ROWS + 1),
-                new Document(PROJECT, new Document("_id", 0).append(VALUE, MongoStartConfigRead.boundedValue())));
+        var capture = List.of(new Document(LIMIT_STAGE, INVENTORY_INLINE_ROWS + 1),
+                new Document(PROJECT_STAGE, new Document("_id", 0).append(VALUE_FIELD, MongoStartConfigRead.boundedValue())));
         var stages = new ArrayList<Document>();
         stages.addAll(capture);
-        stages.add(new Document("$facet", new Document(SOURCE, List.of(new Document(LIMIT, INVENTORY_INLINE_ROWS + 1)))));
+        stages.add(new Document("$facet", new Document(SOURCE_KIND, List.of(new Document(LIMIT_STAGE, INVENTORY_INLINE_ROWS + 1)))));
         for (var entry : collections.entrySet()) {
-            if (entry.getKey().equals(SOURCE)) continue;
-            stages.add(new Document(LOOKUP, new Document("from", entry.getValue().getNamespace().getCollectionName())
-                    .append(PIPELINE, capture).append("as", entry.getKey())));
+            if (entry.getKey().equals(SOURCE_KIND)) continue;
+            stages.add(new Document(LOOKUP_STAGE, new Document("from", entry.getValue().getNamespace().getCollectionName())
+                    .append(PIPELINE_SLOT, capture).append("as", entry.getKey())));
         }
-        var row = collection(SOURCE).aggregate(session, stages).first();
+        var row = collection(SOURCE_KIND).aggregate(session, stages).first();
         if (row == null) return Map.of();
         var complete = new LinkedHashMap<String, List<Document>>();
         for (String kind : collections.keySet()) {
             var slice = row.getList(kind, Document.class);
-            if (slice.size() > INVENTORY_INLINE_ROWS || slice.stream().anyMatch(value -> !(value.get(VALUE) instanceof Document))) continue;
-            complete.put(kind, slice.stream().map(value -> value.get(VALUE, Document.class)).toList());
+            if (slice.size() > INVENTORY_INLINE_ROWS || slice.stream().anyMatch(value -> !(value.get(VALUE_FIELD) instanceof Document))) continue;
+            complete.put(kind, slice.stream().map(value -> value.get(VALUE_FIELD, Document.class)).toList());
         }
         return complete;
     }
@@ -1171,7 +1171,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             var row = collection(kind).find(new Document("_id", id)).first();
             if (row == null) return new ReadableInventory(List.of(), Optional.empty());
             requireKind(row, kind);
-            var managed = SOURCE.equals(kind) && MongoStorageBindingStore.DEFAULT_ROLE.equals(row.get("systemRole"))
+            var managed = "source".equals(kind) && MongoStorageBindingStore.DEFAULT_ROLE.equals(row.get("systemRole"))
                     ? Optional.of(row.getString("_id")) : Optional.<String>empty();
             return new ReadableInventory(List.of(decode(row)), Optional.empty(), managed);
         });
@@ -1184,7 +1184,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             try (var cursor = collection(kind).find().iterator()) {
                 while (cursor.hasNext()) {
                     var document = cursor.next(); requireKind(document, kind);
-                    if (SOURCE.equals(kind) && MongoStorageBindingStore.DEFAULT_ROLE.equals(document.get("systemRole")))
+                    if ("source".equals(kind) && MongoStorageBindingStore.DEFAULT_ROLE.equals(document.get("systemRole")))
                         managed = Optional.of(document.getString("_id"));
                     try { resources.add(decode(document)); }
                     catch (TapstateException failure) { if (failure.code() != IoError.DOCUMENT_UNREADABLE) throw failure; }
@@ -1211,7 +1211,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                     if (entry.getKey().equals(kind)) continue;
                     Document collision = entry.getValue().find(session,
                             new Document("_id", new Document("$in", ids))).projection(new Document("_id", 1)).first();
-                    if (collision != null) throw unreadable(String.valueOf(collision.get("_id")), IDENTITY);
+                    if (collision != null) throw unreadable(String.valueOf(collision.get("_id")), "identity");
                 }
             }
             return selected.stream().map(this::browse).toList();
@@ -1221,10 +1221,10 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     /** Verifies encrypted Source bodies at open without retaining the entire inventory in memory. */
     void verifySourceEnvelopes() {
         readSnapshot(session -> {
-            try (MongoCursor<Document> cursor = collection(SOURCE).find(session).iterator()) {
+            try (MongoCursor<Document> cursor = collection("source").find(session).iterator()) {
                 while (cursor.hasNext()) {
                     Document source = cursor.next();
-                    requireKind(source, SOURCE);
+                    requireKind(source, "source");
                     codec.decode(source);
                 }
             }
@@ -1243,43 +1243,43 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     /** Empty namespaces can be excluded in one snapshot without borrowing another collection's collation. */
     private Document findForRead(ClientSession session, String id) {
         if (!MongoBindingReadFacts.supported(client)) return find(session, id);
-        var source = collection(SOURCE);
+        var source = collection(SOURCE_KIND);
         var stages = new ArrayList<Document>();
-        stages.add(new Document(MATCH, new Document("_id", id)));
-        stages.add(new Document(LIMIT, 1));
+        stages.add(new Document(MATCH_STAGE, new Document("_id", id)));
+        stages.add(new Document(LIMIT_STAGE, 1));
         // Wrapping a near-limit BSON document would exceed the aggregate result limit.
-        stages.add(new Document(PROJECT, new Document("_id", 0)
-                .append(VALUE, MongoStartConfigRead.boundedValue())));
+        stages.add(new Document(PROJECT_STAGE, new Document("_id", 0)
+                .append(VALUE_FIELD, MongoStartConfigRead.boundedValue())));
         // A facet returns one envelope even when no Source matches the requested ID.
-        stages.add(new Document("$facet", new Document(SOURCE, List.of(new Document(LIMIT, 1)))));
+        stages.add(new Document("$facet", new Document(SOURCE_KIND, List.of(new Document(LIMIT_STAGE, 1)))));
         for (var entry : collections.entrySet()) {
-            if (entry.getKey().equals(SOURCE)) continue;
+            if (entry.getKey().equals(SOURCE_KIND)) continue;
             stages.add(MongoBindingReadFacts.occupancy(entry.getValue()));
         }
         var envelope = source.aggregate(session, stages).first();
         if (envelope == null) return find(session, id);
-        Document found = capturedSource(session, id, envelope.getList(SOURCE, Document.class));
+        Document found = capturedSource(session, id, envelope.getList(SOURCE_KIND, Document.class)).orElse(null);
         for (var entry : collections.entrySet()) {
-            if (entry.getKey().equals(SOURCE)
+            if (entry.getKey().equals(SOURCE_KIND)
                     || envelope.getList(entry.getValue().getNamespace().getCollectionName(), Document.class).isEmpty()) continue;
             // Populated kinds still evaluate their own ID predicate, including historical collations.
             var candidate = entry.getValue().find(session, new Document("_id", id)).first();
             if (candidate != null) {
                 requireKind(candidate, entry.getKey());
-                if (found != null) throw unreadable(id, IDENTITY);
+                if (found != null) throw unreadable(id, IDENTITY_FIELD);
                 found = candidate;
             }
         }
         return found;
     }
 
-    private Document capturedSource(ClientSession session, String id, List<Document> sources) {
-        if (sources.isEmpty()) return null;
-        var source = collection(SOURCE);
-        var found = sources.getFirst().get(VALUE) instanceof Document captured
+    private Optional<Document> capturedSource(ClientSession session, String id, List<Document> sources) {
+        if (sources.isEmpty()) return Optional.empty();
+        var source = collection(SOURCE_KIND);
+        var found = sources.getFirst().get(VALUE_FIELD) instanceof Document captured
                 ? captured : source.find(session, new Document("_id", id)).first();
-        if (found != null) requireKind(found, SOURCE);
-        return found;
+        if (found != null) requireKind(found, SOURCE_KIND);
+        return Optional.ofNullable(found);
     }
 
     private Document find(ClientSession session, String id) {
@@ -1293,7 +1293,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             Document candidate = entry.getValue().find(session, new Document("_id", id)).first();
             if (candidate == null) continue;
             requireKind(candidate, entry.getKey());
-            if (found != null) throw unreadable(id, IDENTITY);
+            if (found != null) throw unreadable(id, "identity");
             found = candidate;
         }
         return found;
@@ -1315,7 +1315,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         }
         Set<String> ids = new HashSet<>();
         for (Document document : documents) {
-            if (!ids.add(document.getString("_id"))) throw unreadable(document.getString("_id"), IDENTITY);
+            if (!ids.add(document.getString("_id"))) throw unreadable(document.getString("_id"), "identity");
         }
         return documents;
     }

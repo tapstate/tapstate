@@ -50,6 +50,11 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     private static final String MAPPING_SLOT = "mapping";
     private static final String PIPELINE_SLOT = "pipeline";
     private static final String PROJECT_STAGE = "$project";
+    private static final String MATCH_STAGE = "$match";
+    private static final String LIMIT_STAGE = "$limit";
+    private static final String LITERAL_STAGE = "$literal";
+    private static final String EXPRESSION_STAGE = "$expr";
+    private static final String LAYOUT_ID_FIELD = "layoutId";
     private static final String INTENT_SLOT = "intent";
     private static final String IDENTITY_SLOT = "identity";
     private static final String SETUP_SLOT = "setup";
@@ -93,7 +98,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         OpeningFacts facts = openingFacts(connection.client(), database);
         Document identity = facts.identity();
         if (identity == null || !clusterId.equals(identity.get("clusterId"))
-                || !LAYOUT.equals(identity.get("layoutId"))
+                || !LAYOUT.equals(identity.get(LAYOUT_ID_FIELD))
                 || !(identity.get(BINDING_VERSION_FIELD) instanceof Long binding) || binding < 0) {
             throw unreadable(CLUSTER_ROW_ID, IDENTITY_SLOT);
         }
@@ -201,7 +206,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         var schema = original.schema();
         var identity = original.identity();
         if (identity == null || !(identity.get("clusterId") instanceof String cluster) || cluster.isBlank()
-                || !LAYOUT.equals(identity.get("layoutId")) || !(identity.get(BINDING_VERSION_FIELD) instanceof Long binding) || binding < 0
+                || !LAYOUT.equals(identity.get(LAYOUT_ID_FIELD)) || !(identity.get(BINDING_VERSION_FIELD) instanceof Long binding) || binding < 0
                 || expectedClusterId != null && !expectedClusterId.equals(cluster)
                 || schema == null || !(schema.get("installedVersion") instanceof Integer version) || version < 1 || version > SCHEMA_VERSION)
             throw MongoValidationSchema.componentIdentityUnverified();
@@ -561,12 +566,12 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     MongoValidationSchema.requireAbsent(database, MongoValidationSchema.CONFIG);
                     if (SystemCollections.OPERATOR_GENERATIONS.on(database).find(session,
                             new Document("validationPreparation", new Document("$exists", true)))
-                            .projection(new Document("_id", 0).append("found", new Document("$literal", true))).limit(1).first() != null) throw MongoValidationSchema.refused();
+                            .projection(new Document("_id", 0).append("found", new Document(LITERAL_STAGE, true))).limit(1).first() != null) throw MongoValidationSchema.refused();
                     // The original operation must still be able to settle under schema 1. Publishing
                     // PREPARING first would block both its completion and this marker backfill.
                     if (SystemCollections.OPERATOR_GENERATIONS.on(database).find(session,
                             new Document("phase", new Document("$nin", java.util.List.of("ACTIVE", "RETIRED"))))
-                            .projection(new Document("_id", 0).append("found", new Document("$literal", true))).limit(1).first() != null)
+                            .projection(new Document("_id", 0).append("found", new Document(LITERAL_STAGE, true))).limit(1).first() != null)
                         throw MongoValidationSchema.refused();
                     MongoValidationSchema.create(session, database, MongoValidationSchema.CONFIG);
                     var marker = MongoValidationSchema.configurationMarker(operation.toString(), "PREPARING", 0, scope);
@@ -694,7 +699,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     }
                     String phase;
                     if (changed == 0) {
-                        if (mappings.find(session, missing).projection(new Document("_id", 0).append("found", new Document("$literal", true))).limit(1).first() != null)
+                        if (mappings.find(session, missing).projection(new Document("_id", 0).append("found", new Document(LITERAL_STAGE, true))).limit(1).first() != null)
                             throw MongoValidationSchema.refused();
                         phase = "READY";
                     } else {
@@ -752,7 +757,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                         initialRecovery.originalScope(), initialRecovery.manifest(), true);
             } else if (initial != null) bindings.requireOriginalInitialPreparation(session, initial);
             var identity = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(database).find(session, new Document("_id", CLUSTER_ROW_ID)).first();
-            if (identity == null || !clusterId.equals(identity.get("clusterId")) || !LAYOUT.equals(identity.get("layoutId"))
+            if (identity == null || !clusterId.equals(identity.get("clusterId")) || !LAYOUT.equals(identity.get(LAYOUT_ID_FIELD))
                     || !bindings.cachePreparationForTransaction(session).map(value -> scope.equals(value.businessScope())).orElse(false)) throw MongoValidationSchema.refused();
         }
 
@@ -982,8 +987,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
 
     private static List<Document> singletonDisplayStages(String id, MongoDatabase database) {
         var stages = new java.util.ArrayList<Document>();
-        stages.add(new Document("$match", new Document("_id", id)));
-        stages.add(new Document("$limit", 2));
+        stages.add(new Document(MATCH_STAGE, new Document("_id", id)));
+        stages.add(new Document(LIMIT_STAGE, 2));
         stages.add(new Document(PROJECT_STAGE, new Document("_id", 1)));
         stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.OPERATOR_GENERATIONS, MAPPING_SLOT, id));
         stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.PIPELINE_INTENTS, INTENT_SLOT, id));
@@ -1003,12 +1008,12 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     }
 
     private static Document displayAuthorityLookup(SystemCollections table, String field, Object id, boolean presence) {
-        Document projection = presence ? new Document("_id", 0).append("present", new Document("$literal", true))
+        Document projection = presence ? new Document("_id", 0).append("present", new Document(LITERAL_STAGE, true))
                 : new Document(VALUE_FIELD, MongoStartConfigRead.boundedValue());
         return new Document("$lookup", new Document("from", table.collectionName()).append("as", field)
-                .append("let", new Document("id", id)).append("pipeline", List.of(
-                        new Document("$match", new Document("$expr", new Document("$eq", List.of("$_id", "$$id")))),
-                        new Document("$limit", presence ? 1 : 2), new Document(PROJECT_STAGE, projection))));
+                .append("let", new Document("id", id)).append(PIPELINE_SLOT, List.of(
+                        new Document(MATCH_STAGE, new Document(EXPRESSION_STAGE, new Document("$eq", List.of("$_id", "$$id")))),
+                        new Document(LIMIT_STAGE, presence ? 1 : 2), new Document(PROJECT_STAGE, projection))));
     }
 
     private record SingletonDisplayFacts(Document mapping, Document intent, Document identity, Document setup,
@@ -1119,13 +1124,13 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         var ids = filter.get("_id", Document.class).getList("$in", String.class);
         if (ids.stream().anyMatch(Objects::isNull)
                 || ids.stream().mapToLong(id -> 3L * id.length()).sum() > 16 * 1024) return Optional.empty();
-        var stages = List.of(new Document("$match", filter), new Document(PROJECT_STAGE, new Document("_id", 1)),
+        var stages = List.of(new Document(MATCH_STAGE, filter), new Document(PROJECT_STAGE, new Document("_id", 1)),
                 new Document(PROJECT_STAGE, new Document("_id", new Document("$cond", List.of(
                         new Document("$lte", List.of(new Document("$bsonSize", "$$ROOT"), 16 * 1024)), "$_id", false)))),
                 new Document("$lookup", new Document("from", SystemCollections.OPERATOR_GENERATIONS.collectionName())
                         .append("let", new Document("id", "$_id")).append("as", MAPPING_SLOT)
-                        .append(PIPELINE_SLOT, List.of(new Document("$match", new Document("$expr",
-                                new Document("$eq", List.of("$_id", "$$id")))), new Document("$limit", 2),
+                        .append(PIPELINE_SLOT, List.of(new Document(MATCH_STAGE, new Document(EXPRESSION_STAGE,
+                                new Document("$eq", List.of("$_id", "$$id")))), new Document(LIMIT_STAGE, 2),
                                 new Document(PROJECT_STAGE, new Document("_id", 0)
                                         .append(VALUE_FIELD, MongoStartConfigRead.boundedValue()))))));
         var selected = new java.util.LinkedHashMap<String, Document>();
@@ -2231,7 +2236,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                             new Document("$in", List.of(fenceType, List.of("int", "long"))),
                             new Document("$gte", List.of(fenceField, 0L)),
                             new Document("$lt", List.of(fenceField, Long.MAX_VALUE))))));
-            return new Document("_id", CLUSTER_ROW_ID).append("keyId", keyId).append("$expr", advanceable);
+            return new Document("_id", CLUSTER_ROW_ID).append("keyId", keyId).append(EXPRESSION_STAGE, advanceable);
         }
 
         private SourceConfigCipher decode(Document document) {
@@ -2353,7 +2358,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     return session.withTransaction(() -> {
                         if (closed) throw MongoValidationSchema.refused();
                         var identity = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(connection.database()).find(session, new Document("_id", CLUSTER_ROW_ID)).first();
-                        if (identity == null || !cluster.equals(identity.get("clusterId")) || !MongoConfigurationDomain.LAYOUT.equals(identity.get("layoutId"))
+                        if (identity == null || !cluster.equals(identity.get("clusterId")) || !MongoConfigurationDomain.LAYOUT.equals(identity.get(LAYOUT_ID_FIELD))
                                 || !bindings.cachePreparationForTransaction(session).filter(preparation::equals).isPresent()) throw MongoValidationSchema.refused();
                         MongoValidationSchema.verify(connection.database(), MongoValidationSchema.CONFIG);
                         return work.apply(session);

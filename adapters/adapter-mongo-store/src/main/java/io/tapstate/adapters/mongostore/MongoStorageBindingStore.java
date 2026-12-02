@@ -39,21 +39,24 @@ import java.util.function.Function;
 public final class MongoStorageBindingStore implements StorageBindingStore {
     private static final String SINGLETON_ID = "cluster";
     private static final String BINDING_VERSION = "bindingVersion";
-    private static final String SYSTEM_ROLE = "systemRole";
-    private static final String PROJECT = "$project";
-    private static final String SETUP = "setup";
-    private static final String BINDING = "binding";
-    private static final String RECOVERY = "recovery";
-    private static final String GLOBAL_NAMESPACE = "pdk.global-state";
-    private static final String NAMESPACE = "namespace";
-    private static final String DEFAULT_SOURCE_ID = "defaultSourceId";
-    private static final String LOOKUP = "$lookup";
-    private static final String MATCH = "$match";
-    private static final String PIPELINE = "pipeline";
-    private static final String LIMIT = "$limit";
-    private static final String OPERATION_ID = "operationId";
-    private static final String INSTALLATION_ID = "installationId";
-    private static final String SOURCE_HASH = "sourceHash";
+    private static final String SYSTEM_ROLE_FIELD = "systemRole";
+    private static final String PROJECT_STAGE = "$project";
+    private static final String SETUP_SLOT = "setup";
+    private static final String BINDING_SLOT = "binding";
+    private static final String RECOVERY_SLOT = "recovery";
+    private static final String GLOBAL_NOTE_NAMESPACE = "pdk.global-state";
+    private static final String NAMESPACE_FIELD = "namespace";
+    private static final String DEFAULT_SOURCE_ID_FIELD = "defaultSourceId";
+    private static final String LOOKUP_STAGE = "$lookup";
+    private static final String MATCH_STAGE = "$match";
+    private static final String PIPELINE_SLOT = "pipeline";
+    private static final String LIMIT_STAGE = "$limit";
+    private static final String OPERATION_ID_FIELD = "operationId";
+    private static final String INSTALLATION_ID_FIELD = "installationId";
+    private static final String SOURCE_HASH_FIELD = "sourceHash";
+    private static final String CLUSTER_ID_FIELD = "clusterId";
+    private static final String LAYOUT_ID_FIELD = "layoutId";
+    private static final String GENERATION_FIELD = "generation";
 
     static final String BOUND = "STORAGE_BOUND";
     static final String DEFAULT_ROLE = "DEFAULT_TARGET";
@@ -126,7 +129,7 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         var declared = SystemCollections.SOURCES.indexes().getFirst();
         Document index = IndexEnsure.existing(sources, declared);
         if (index == null || !Boolean.TRUE.equals(index.get("unique"))
-                || !new Document(SYSTEM_ROLE, 1).equals(index.get("key"))
+                || !new Document("systemRole", 1).equals(index.get("key"))
                 || !Document.parse(declared.partialFilterJson()).equals(index.get("partialFilterExpression"))) {
             throw unreadable();
         }
@@ -228,25 +231,25 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
 
     private Optional<AuditedBinding> auditedSnapshot(ClientSession session, MongoReadBudget budget) {
         var stages = MongoStartConfigRead.root();
-        stages.add(new Document(PROJECT, new Document("identity", MongoStartConfigRead.boundedValue())));
-        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_SETUP, SETUP, SINGLETON_ID));
-        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_BINDING, BINDING, SINGLETON_ID));
-        stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.STORAGE_RECOVERY, RECOVERY));
+        stages.add(new Document(PROJECT_STAGE, new Document("identity", MongoStartConfigRead.boundedValue())));
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_SETUP, SETUP_SLOT, SINGLETON_ID));
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_BINDING, BINDING_SLOT, SINGLETON_ID));
+        stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.STORAGE_RECOVERY, RECOVERY_SLOT));
         stages.add(auditedLookup(SystemCollections.SOURCES, "source",
                 new Document("$arrayElemAt", List.of("$binding.value.defaultSourceId", 0))));
         stages.add(auditedLookup(SystemCollections.PDK_NOTE_SCOPES, "global",
-                new Document(BINDING_VERSION, "$identity.bindingVersion").append(NAMESPACE, GLOBAL_NAMESPACE)));
+                new Document(BINDING_VERSION, "$identity.bindingVersion").append(NAMESPACE_FIELD, GLOBAL_NOTE_NAMESPACE)));
         for (var table : otherResources) stages.add(MongoBindingReadFacts.occupancy(table));
 
         var row = MongoStartConfigRead.snapshot(budget == null ? database : budget.database(database), session, stages);
         if (row == null || !(row.get("identity") instanceof Document cluster)) return Optional.empty();
-        var stage = MongoStartConfigRead.boundedRow(row, SETUP, SINGLETON_ID);
-        var stored = MongoStartConfigRead.boundedRow(row, BINDING, SINGLETON_ID);
-        var recovery = MongoStartConfigRead.boundedRow(row, RECOVERY, SINGLETON_ID);
+        var stage = MongoStartConfigRead.boundedRow(row, SETUP_SLOT, SINGLETON_ID);
+        var stored = MongoStartConfigRead.boundedRow(row, BINDING_SLOT, SINGLETON_ID);
+        var recovery = MongoStartConfigRead.boundedRow(row, RECOVERY_SLOT, SINGLETON_ID);
         if (stage == null || stored == null || recovery == null
-                || !(stored.get(DEFAULT_SOURCE_ID) instanceof String sourceId)
+                || !(stored.get(DEFAULT_SOURCE_ID_FIELD) instanceof String sourceId)
                 || !(cluster.get(BINDING_VERSION) instanceof Long version)) return Optional.empty();
-        var noteId = new Document(BINDING_VERSION, version).append(NAMESPACE, GLOBAL_NAMESPACE);
+        var noteId = new Document(BINDING_VERSION, version).append(NAMESPACE_FIELD, GLOBAL_NOTE_NAMESPACE);
         var source = MongoStartConfigRead.boundedRow(row, "source", sourceId);
         var global = MongoStartConfigRead.boundedRow(row, "global", noteId);
         if (source == null || global == null) return Optional.empty();
@@ -265,11 +268,11 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
     }
 
     private static Document auditedLookup(SystemCollections collection, String field, Object idExpression) {
-        return new Document(LOOKUP, new Document("from", collection.collectionName()).append("as", field)
+        return new Document(LOOKUP_STAGE, new Document("from", collection.collectionName()).append("as", field)
                 .append("let", new Document("id", idExpression))
-                .append(PIPELINE, List.of(new Document(MATCH, new Document("$expr",
-                        new Document("$eq", List.of("$_id", "$$id")))), new Document(LIMIT, 2),
-                        new Document(PROJECT, new Document("value", MongoStartConfigRead.boundedValue())))));
+                .append(PIPELINE_SLOT, List.of(new Document(MATCH_STAGE, new Document("$expr",
+                        new Document("$eq", List.of("$_id", "$$id")))), new Document(LIMIT_STAGE, 2),
+                        new Document(PROJECT_STAGE, new Document("value", MongoStartConfigRead.boundedValue())))));
     }
 
     private void requireAuthenticationPublished(ClientSession session, CachePreparation original) {
@@ -291,14 +294,14 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         return StoreIo.call(() -> {
             requireActive.run(); budget.requireRemaining();
             var selected = budget.database(database).withReadConcern(ReadConcern.SNAPSHOT);
-            var pipeline = List.of(new Document(MATCH, new Document("_id", SINGLETON_ID)),
-                    new Document(PROJECT, new Document("clusterId", 1).append("layoutId", 1).append(BINDING_VERSION, 1)),
-                    authorityLookup(SystemCollections.STORAGE_BINDING, BINDING, new Document("_id", 1)
+            var pipeline = List.of(new Document("$match", new Document("_id", SINGLETON_ID)),
+                    new Document("$project", new Document("clusterId", 1).append("layoutId", 1).append(BINDING_VERSION, 1)),
+                    authorityLookup(SystemCollections.STORAGE_BINDING, "binding", new Document("_id", 1)
                             .append("clusterId", 1).append("layoutId", 1).append(BINDING_VERSION, 1)
-                            .append(INSTALLATION_ID, 1).append(OPERATION_ID, 1).append("generation", 1)
-                            .append("mode", 1).append(DEFAULT_SOURCE_ID, 1)),
-                    authorityLookup(SystemCollections.STORAGE_SETUP, SETUP, null),
-                    authorityLookup(SystemCollections.STORAGE_RECOVERY, RECOVERY, null));
+                            .append("installationId", 1).append("operationId", 1).append("generation", 1)
+                            .append("mode", 1).append("defaultSourceId", 1)),
+                    authorityLookup(SystemCollections.STORAGE_SETUP, "setup", null),
+                    authorityLookup(SystemCollections.STORAGE_RECOVERY, "recovery", null));
             Document row = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(selected).aggregate(pipeline).first();
             var currentSetup = decodeRequestAuthenticationSetup(row, original);
             budget.requireRemaining(); requireActive.run();
@@ -310,23 +313,24 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         if (row == null || !SINGLETON_ID.equals(row.get("_id"))) throw refused();
         requireClusterIdentity(row);
         var expected = original.authScope();
-        if (!expected.clusterId().equals(row.get("clusterId"))
+        if (!expected.clusterId().equals(row.get(CLUSTER_ID_FIELD))
                 || !Long.valueOf(expected.bindingVersion()).equals(row.get(BINDING_VERSION))) throw refused();
-        Document bound = authorityDocument(row, BINDING), stage = authorityDocument(row, SETUP);
+        Document bound = authorityDocument(row, BINDING_SLOT);
+        Document stage = authorityDocument(row, SETUP_SLOT);
         StorageSetupScope currentSetup;
         try {
-            if (!expected.clusterId().equals(bound.get("clusterId"))
-                    || !MongoConfigurationDomain.LAYOUT.equals(bound.get("layoutId"))
+            if (!expected.clusterId().equals(bound.get(CLUSTER_ID_FIELD))
+                    || !MongoConfigurationDomain.LAYOUT.equals(bound.get(LAYOUT_ID_FIELD))
                     || !Long.valueOf(expected.bindingVersion()).equals(bound.get(BINDING_VERSION))
                     || !expected.mode().name().equals(bound.get("mode"))) throw refused();
-            var owner = new StorageSetupScope(expected.clusterId(), bound.getString(INSTALLATION_ID),
-                    bound.getString(OPERATION_ID), bound.getLong("generation"));
+            var owner = new StorageSetupScope(expected.clusterId(), bound.getString(INSTALLATION_ID_FIELD),
+                    bound.getString(OPERATION_ID_FIELD), bound.getLong(GENERATION_FIELD));
             long generation = requireSetupIdentity(stage, expected.clusterId());
             requireBoundSetup(stage, owner, expected.bindingVersion(), StorageBinding.defaultSourceId(expected.mode()), generation);
-            currentSetup = new StorageSetupScope(expected.clusterId(), stage.getString(INSTALLATION_ID),
-                    stage.getString(OPERATION_ID), generation);
-            if (!StorageBinding.defaultSourceId(expected.mode()).equals(bound.get(DEFAULT_SOURCE_ID))) throw refused();
-            var current = MongoStorageRecoveryStore.read(authorityDocument(row, RECOVERY), owner,
+            currentSetup = new StorageSetupScope(expected.clusterId(), stage.getString(INSTALLATION_ID_FIELD),
+                    stage.getString(OPERATION_ID_FIELD), generation);
+            if (!StorageBinding.defaultSourceId(expected.mode()).equals(bound.get(DEFAULT_SOURCE_ID_FIELD))) throw refused();
+            var current = MongoStorageRecoveryStore.read(authorityDocument(row, RECOVERY_SLOT), owner,
                     expected.mode(), expected.bindingVersion(), () -> stage).authentication();
             if (current.pending() || !current.preparation().equals(original)) throw refused();
         } catch (NullPointerException | IllegalArgumentException | ClassCastException malformed) { throw unreadable(); }
@@ -339,25 +343,25 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
             String cluster = expected.clusterId();
             if (!cluster.equals(bound.get("clusterId")) || !MongoConfigurationDomain.LAYOUT.equals(bound.get("layoutId"))
                     || !Long.valueOf(version).equals(bound.get(BINDING_VERSION))) throw refused();
-            var owner = new StorageSetupScope(cluster, bound.getString(INSTALLATION_ID),
-                    bound.getString(OPERATION_ID), bound.getLong("generation"));
+            var owner = new StorageSetupScope(cluster, bound.getString("installationId"),
+                    bound.getString("operationId"), bound.getLong("generation"));
             var mode = StorageBinding.Mode.valueOf(bound.getString("mode"));
             String defaultId = StorageBinding.defaultSourceId(mode);
             requireBoundSetup(stage, owner, version, defaultId, requireSetupIdentity(stage, cluster));
-            if (!defaultId.equals(bound.get(DEFAULT_SOURCE_ID))
+            if (!defaultId.equals(bound.get("defaultSourceId"))
                     || !MongoStorageRecoveryStore.read(recovery, owner, mode, version, () -> stage)
                             .preparation().businessScope().equals(expected)) throw refused();
             String json = ciphers.current().decrypt(bindingContext(cluster), "cache-binding", bound.getString("cache"));
-            String hash = fingerprint(mode, json, bound.getString(SOURCE_HASH));
+            String hash = fingerprint(mode, json, bound.getString("sourceHash"));
             if (!hash.equals(bound.get("candidateHash")) || !hash.equals(stage.get("candidateHash"))) throw refused();
             return new StorageBinding(owner, mode, version, defaultId, decodeConnection(json));
         } catch (IllegalArgumentException | NullPointerException | ClassCastException malformed) { throw unreadable(); }
     }
 
     private static Document authorityLookup(SystemCollections table, String field, Document projection) {
-        var stages = new java.util.ArrayList<Document>(); stages.add(new Document(LIMIT, 2));
-        if (projection != null) stages.add(new Document(PROJECT, projection));
-        return new Document(LOOKUP, new Document("from", table.collectionName()).append(PIPELINE, stages).append("as", field));
+        var stages = new java.util.ArrayList<Document>(); stages.add(new Document("$limit", 2));
+        if (projection != null) stages.add(new Document("$project", projection));
+        return new Document("$lookup", new Document("from", table.collectionName()).append("pipeline", stages).append("as", field));
     }
 
     private static Document authorityDocument(Document row, String field) {
@@ -426,7 +430,7 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
                 if (!expected.clusterId().equals(cluster.get("clusterId"))) throw refused();
                 if (sources.find(session, new Document("_id", captured.id())).first() != null
                         || hasOtherResource(session, captured.id())
-                        || sources.find(session, new Document(SYSTEM_ROLE, DEFAULT_ROLE)).first() != null) throw refused();
+                        || sources.find(session, new Document("systemRole", DEFAULT_ROLE)).first() != null) throw refused();
                 new MongoPipelineStateMappings(client, database).requireNoRetainedIdentity(session, captured.id());
                 ConfigurationVersion.advance(session, versions, client);
                 SourceConfigCipher cipher = cipherForWrite(session);
@@ -434,23 +438,23 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
                 var sourceState = MongoSourceIdentitySchema.read(session, database, cipher.activeKeyId());
                 Document encodedSource = MongoSourceIdentity.decorate(sourceState, null, captured,
                         codec.encode(captured, session), cipher);
-                sources.insertOne(session, encodedSource.append(SYSTEM_ROLE, DEFAULT_ROLE));
+                sources.insertOne(session, encodedSource.append("systemRole", DEFAULT_ROLE));
                 bindings.insertOne(session, new Document("_id", SINGLETON_ID)
                         .append("clusterId", expected.clusterId()).append("layoutId", MongoConfigurationDomain.LAYOUT)
                         .append(BINDING_VERSION, 1L).append("mode", mode.name())
-                        .append(INSTALLATION_ID, expected.installationId()).append(OPERATION_ID, expected.operationId())
-                        .append("generation", expected.generation()).append(DEFAULT_SOURCE_ID, captured.id())
-                        .append(SOURCE_HASH, CanonicalHash.of(captured)).append("candidateHash", candidateHash)
+                        .append("installationId", expected.installationId()).append("operationId", expected.operationId())
+                        .append("generation", expected.generation()).append("defaultSourceId", captured.id())
+                        .append("sourceHash", CanonicalHash.of(captured)).append("candidateHash", candidateHash)
                         .append("cache", cipher.encrypt(bindingContext(expected.clusterId()), "cache-binding", cacheJson)));
                 if (identity.updateOne(session, new Document("_id", SINGLETON_ID).append(BINDING_VERSION, 0L),
                         new Document("$set", new Document(BINDING_VERSION, 1L))).getMatchedCount() != 1) throw refused();
                 if (setup.updateOne(session, setupFilter(expected, MongoConfigurationBootstrap.PREPARED),
                         new Document("$set", new Document("phase", BOUND).append(BINDING_VERSION, 1L)
-                                .append(DEFAULT_SOURCE_ID, captured.id()).append("candidateHash", candidateHash)))
+                                .append("defaultSourceId", captured.id()).append("candidateHash", candidateHash)))
                         .getMatchedCount() != 1) throw refused();
                 // Binding owns this Cluster-wide scope; pipeline teardown never initializes or clears it.
                 noteScopes.insertOne(session, new Document("_id", new Document(BINDING_VERSION, 1L)
-                        .append(NAMESPACE, GLOBAL_NAMESPACE)).append("ownerKind", "GLOBAL")
+                        .append("namespace", "pdk.global-state")).append("ownerKind", "GLOBAL")
                         .append("ownerId", expected.clusterId()).append("generation", 1L).append("writeFence", 0L)
                         .append("outgoingCarries", 0L).append("incomingCarries", 0L).append("originGeneration", 0L));
                 MongoStorageRecoveryStore.allocate(session, database, binding, incarnation);
@@ -509,12 +513,12 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
     Optional<CachePreparation> admittedCachePreparation(ClientSession session) {
         if (!MongoBindingReadFacts.supported(client)) return cachePreparationForTransaction(session);
         var stages = MongoStartConfigRead.root();
-        stages.add(new Document(PROJECT, new Document("root", MongoStartConfigRead.boundedValue())));
+        stages.add(new Document("$project", new Document("root", MongoStartConfigRead.boundedValue())));
         appendAdmittedPreparation(stages);
         var row = identity.aggregate(session, stages).first();
-        var bound = MongoStartConfigRead.boundedRow(row, BINDING, SINGLETON_ID);
-        var stage = MongoStartConfigRead.boundedRow(row, SETUP, SINGLETON_ID);
-        var recovery = MongoStartConfigRead.boundedRow(row, RECOVERY, SINGLETON_ID);
+        var bound = MongoStartConfigRead.boundedRow(row, "binding", SINGLETON_ID);
+        var stage = MongoStartConfigRead.boundedRow(row, "setup", SINGLETON_ID);
+        var recovery = MongoStartConfigRead.boundedRow(row, "recovery", SINGLETON_ID);
         if (row != null && row.get("root") instanceof Document root && SINGLETON_ID.equals(root.get("_id"))
                 && bound != null && stage != null && recovery != null)
             return admittedObservationFacts(root, stage, bound, null, recovery).preparation();
@@ -523,14 +527,14 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
 
     static void appendAdmittedPreparation(List<Document> stages) {
         var bindingFields = new Document("clusterId", 1).append("layoutId", 1).append(BINDING_VERSION, 1)
-                .append(INSTALLATION_ID, 1).append(OPERATION_ID, 1).append("generation", 1)
-                .append("mode", 1).append(DEFAULT_SOURCE_ID, 1).append("candidateHash", 1);
-        stages.add(new Document(LOOKUP, new Document("from", SystemCollections.STORAGE_BINDING.collectionName())
-                .append("as", BINDING).append(PIPELINE, List.of(new Document(MATCH, new Document("_id", SINGLETON_ID)),
-                        new Document(LIMIT, 2), new Document(PROJECT, bindingFields),
-                        new Document(PROJECT, new Document("value", MongoStartConfigRead.boundedValue()))))));
-        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_SETUP, SETUP, SINGLETON_ID));
-        stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.STORAGE_RECOVERY, RECOVERY));
+                .append("installationId", 1).append("operationId", 1).append("generation", 1)
+                .append("mode", 1).append("defaultSourceId", 1).append("candidateHash", 1);
+        stages.add(new Document("$lookup", new Document("from", SystemCollections.STORAGE_BINDING.collectionName())
+                .append("as", "binding").append("pipeline", List.of(new Document("$match", new Document("_id", SINGLETON_ID)),
+                        new Document("$limit", 2), new Document("$project", bindingFields),
+                        new Document("$project", new Document("value", MongoStartConfigRead.boundedValue()))))));
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_SETUP, "setup", SINGLETON_ID));
+        stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.STORAGE_RECOVERY, "recovery"));
     }
 
     record AdmittedFacts(Optional<CachePreparation> preparation, Document version) {}
@@ -580,10 +584,10 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
             if (stored == null || !clusterId.equals(stored.get("clusterId"))
                     || !MongoConfigurationDomain.LAYOUT.equals(stored.get("layoutId"))
                     || !Long.valueOf(version).equals(stored.get(BINDING_VERSION))) throw unreadable();
-            var owner = new StorageSetupScope(clusterId, stored.getString(INSTALLATION_ID),
-                    stored.getString(OPERATION_ID), stored.getLong("generation"));
+            var owner = new StorageSetupScope(clusterId, stored.getString("installationId"),
+                    stored.getString("operationId"), stored.getLong("generation"));
             var mode = StorageBinding.Mode.valueOf(stored.getString("mode"));
-            String defaultId = stored.getString(DEFAULT_SOURCE_ID);
+            String defaultId = stored.getString("defaultSourceId");
             requireBoundSetup(state, owner, version, defaultId, generation);
             if (!StorageBinding.defaultSourceId(mode).equals(defaultId)
                     || !(stored.get("candidateHash") instanceof String candidate)
@@ -677,8 +681,8 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
 
     private static long requireSetupIdentity(Document state, String clusterId) {
         if (state == null || !clusterId.equals(state.get("clusterId"))
-                || !(state.get(INSTALLATION_ID) instanceof String installationId) || installationId.isBlank()
-                || !(state.get(OPERATION_ID) instanceof String operationId) || operationId.isBlank()
+                || !(state.get("installationId") instanceof String installationId) || installationId.isBlank()
+                || !(state.get("operationId") instanceof String operationId) || operationId.isBlank()
                 || !(state.get("generation") instanceof Long currentGeneration) || currentGeneration < 1) throw unreadable();
         return currentGeneration;
     }
@@ -686,8 +690,8 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
     private void requireUnbound(ClientSession session, Document stored, Document state) {
         if (!MongoConfigurationBootstrap.PREPARED.equals(state.get("phase"))
                 || (state.containsKey(BINDING_VERSION) && !Long.valueOf(0).equals(state.get(BINDING_VERSION)))
-                || state.containsKey(DEFAULT_SOURCE_ID) || state.containsKey("candidateHash")) throw unreadable();
-        if (stored != null || sources.find(session, new Document(SYSTEM_ROLE, DEFAULT_ROLE)).first() != null) throw unreadable();
+                || state.containsKey("defaultSourceId") || state.containsKey("candidateHash")) throw unreadable();
+        if (stored != null || sources.find(session, new Document("systemRole", DEFAULT_ROLE)).first() != null) throw unreadable();
         MongoStorageRecoveryStore.requireAbsent(session, database);
     }
 
@@ -726,7 +730,7 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
             var source = sources.find(session, new Document("_id", defaultId)).first();
             defaultSource = requireDefaultSource(stored, source, facts == null ? hasOtherResource(session, defaultId) : facts.conflictingResource());
             var global = facts == null ? noteScopes.find(session, new Document("_id", new Document(BINDING_VERSION, version)
-                    .append(NAMESPACE, GLOBAL_NAMESPACE))).first() : facts.global();
+                    .append("namespace", "pdk.global-state"))).first() : facts.global();
             requireGlobalScope(global, clusterId);
         }
         return new TransactionFacts(Optional.of(new Loaded(binding, stored.getString("candidateHash"),
@@ -734,10 +738,10 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
     }
 
     private SourceResource requireDefaultSource(Document stored, Document source, boolean conflictingResource) {
-        if (source == null || !DEFAULT_ROLE.equals(source.get(SYSTEM_ROLE)) || conflictingResource) throw unreadable();
+        if (source == null || !DEFAULT_ROLE.equals(source.get(SYSTEM_ROLE_FIELD)) || conflictingResource) throw unreadable();
         var decoded = codec.decode(source);
         if (!(decoded instanceof SourceResource resource)
-                || !CanonicalHash.of(resource).equals(stored.get(SOURCE_HASH))) throw unreadable();
+                || !CanonicalHash.of(resource).equals(stored.get(SOURCE_HASH_FIELD))) throw unreadable();
         return resource;
     }
 
@@ -746,14 +750,14 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
             if (stored == null || !clusterId.equals(stored.get("clusterId"))
                     || !MongoConfigurationDomain.LAYOUT.equals(stored.get("layoutId"))
                     || !version.equals(stored.get(BINDING_VERSION))) throw unreadable();
-            var scope = new StorageSetupScope(clusterId, stored.getString(INSTALLATION_ID),
-                    stored.getString(OPERATION_ID), stored.getLong("generation"));
+            var scope = new StorageSetupScope(clusterId, stored.getString("installationId"),
+                    stored.getString("operationId"), stored.getLong("generation"));
             var mode = StorageBinding.Mode.valueOf(stored.getString("mode"));
-            String defaultId = stored.getString(DEFAULT_SOURCE_ID);
+            String defaultId = stored.getString("defaultSourceId");
             requireBoundSetup(state, scope, version, defaultId, currentGeneration);
             String cacheJson = ciphers.current().decrypt(bindingContext(clusterId), "cache-binding", stored.getString("cache"));
             var cache = decodeConnection(cacheJson);
-            String candidate = fingerprint(mode, cacheJson, stored.getString(SOURCE_HASH));
+            String candidate = fingerprint(mode, cacheJson, stored.getString("sourceHash"));
             if (!candidate.equals(stored.get("candidateHash")) || !candidate.equals(state.get("candidateHash"))) throw unreadable();
             return new StorageBinding(scope, mode, version, defaultId, cache);
         } catch (NullPointerException | IllegalArgumentException | ClassCastException invalid) {
@@ -766,11 +770,11 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
             String defaultId, long currentGeneration) {
         if (currentGeneration < scope.generation() || !(BOUND.equals(state.get("phase")) || "COMPLETE".equals(state.get("phase")))
                 || !version.equals(state.get(BINDING_VERSION))
-                || !defaultId.equals(state.get(DEFAULT_SOURCE_ID))) throw unreadable();
+                || !defaultId.equals(state.get("defaultSourceId"))) throw unreadable();
         // A later purpose may advance capability generation; installation and original operation remain fixed.
         if (!scope.clusterId().equals(state.get("clusterId"))
-                || !scope.installationId().equals(state.get(INSTALLATION_ID))
-                || !scope.operationId().equals(state.get(OPERATION_ID))) throw unreadable();
+                || !scope.installationId().equals(state.get("installationId"))
+                || !scope.operationId().equals(state.get("operationId"))) throw unreadable();
     }
 
     private static void requireGlobalScope(Document global, String clusterId) {
@@ -810,15 +814,15 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
 
     private static void requireSetup(Document state, StorageSetupScope scope, String phase) {
         if (state == null || !scope.clusterId().equals(state.get("clusterId"))
-                || !scope.installationId().equals(state.get(INSTALLATION_ID))
-                || !scope.operationId().equals(state.get(OPERATION_ID))
+                || !scope.installationId().equals(state.get("installationId"))
+                || !scope.operationId().equals(state.get("operationId"))
                 || !Long.valueOf(scope.generation()).equals(state.get("generation"))
                 || !phase.equals(state.get("phase"))) throw refused();
     }
 
     private static Document setupFilter(StorageSetupScope scope, String phase) {
         return new Document("_id", SINGLETON_ID).append("clusterId", scope.clusterId())
-                .append(INSTALLATION_ID, scope.installationId()).append(OPERATION_ID, scope.operationId())
+                .append("installationId", scope.installationId()).append("operationId", scope.operationId())
                 .append("generation", scope.generation()).append("phase", phase);
     }
 
@@ -845,7 +849,7 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         return new TapstateException(StoreError.INITIALIZATION_REFUSED, Map.of(), null);
     }
     private static TapstateException unreadable() {
-        return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "storage-binding", "field", BINDING), null);
+        return new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "storage-binding", "field", "binding"), null);
     }
     static String targetFingerprint(StorageBinding.Connection target) {
         return fingerprint(StorageBinding.Mode.OP, encodeConnection(target), "cache-target");

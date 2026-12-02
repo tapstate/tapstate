@@ -292,6 +292,33 @@ class MongoPipelineIntentStoreIT {
     }
 
     @Test
+    void singletonDisplayAfterCacheRetainsForeignCollationAndMissingAuthorityRefusals() {
+        withConfiguration((domain, database, scope) -> {
+            var desired = readyForActuation(domain, database, scope);
+            var ids = List.of(scope.pipelineId());
+            var business = domain.bindings().cachePreparation().orElseThrow().businessScope();
+            var before = domain.pipelineDisplayHeadersBeforeCache(ids, business);
+            assertThat(domain.pipelineDisplayHeadersAfterCache(ids, ids, before).get(scope.pipelineId()).desired())
+                    .contains(desired);
+            database.createCollection(SystemCollections.SERVE_DEFINITIONS.collectionName(),
+                    new com.mongodb.client.model.CreateCollectionOptions().collation(com.mongodb.client.model.Collation.builder()
+                            .locale("en").collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
+            SystemCollections.SERVE_DEFINITIONS.on(database).insertOne(
+                    new Document("_id", "VIEWS").append("kind", "serve").append("body", "unreadable"));
+            var collision = domain.pipelineDisplayHeadersAfterCache(ids, ids, before).get(scope.pipelineId());
+            assertThat(collision.desired()).isEmpty();
+            assertThat(collision.intentFailure()).hasValueSatisfying(failure ->
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            SystemCollections.SERVE_DEFINITIONS.on(database).drop();
+            SystemCollections.CONFIG_CLUSTER_IDENTITY.on(database).deleteOne(new Document("_id", "cluster"));
+            var absentAuthority = domain.pipelineDisplayHeadersAfterCache(ids, ids, before).get(scope.pipelineId());
+            assertThat(absentAuthority.desired()).isEmpty();
+            assertThat(absentAuthority.intentFailure()).hasValueSatisfying(failure ->
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        });
+    }
+
+    @Test
     void displaySnapshotsBatchTheBindingAuditWithoutReadOnlyCommits() {
         withConfiguration((domain, database, scope) -> {
             var ids = List.of(scope.pipelineId());

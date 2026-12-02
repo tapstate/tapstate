@@ -62,6 +62,7 @@ class MongoStorageBindingStoreIT {
             assertThat(initial.defaultSource()).isEmpty();
             assertThat(initial.recovery()).isEmpty();
             assertThat(initial.configurationRevision()).isZero();
+            assertThat(f.domain.artifacts().get("views")).isEmpty();
 
             var committed = f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.OP, CACHE,
                     source("views", "master"));
@@ -72,8 +73,10 @@ class MongoStorageBindingStoreIT {
             assertThat(ready.defaultSource()).map(SourceResource::id).contains("views");
             assertThat(ready.recovery()).isEmpty();
             assertThat(ready.configurationRevision()).isEqualTo(f.revision());
+            assertThat(f.domain.artifacts().get("views")).contains(ready.defaultSource().orElseThrow());
 
             SystemCollections.SOURCES.on(f.database).deleteOne(new Document("_id", "views"));
+            assertThat(f.domain.artifacts().get("views")).isEmpty();
             assertThatThrownBy(() -> f.domain.storageStatusRead(true)).satisfies(MongoStorageBindingStoreIT::unreadable);
         });
     }
