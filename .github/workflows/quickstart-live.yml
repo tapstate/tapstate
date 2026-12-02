@@ -110,12 +110,10 @@ jobs:
         id: leg
         env:
           GH_TOKEN: ${{ github.token }}
-          UPGRADE_FROM_TAG: ${{ inputs.upgrade-from }}
-          UPGRADE_TO_TAG: ${{ inputs.upgrade-to }}
+          LEG: ${{ matrix.server }}
+          REPO: ${{ github.repository }}
         run: |
           set -eu
-          range="$(.github/scripts/latest-release-tag.sh --upgrade-range)"
-          read -r from to <<< "$range"
           mkdir -p "$RUNNER_TEMP/script"
           script="$RUNNER_TEMP/script/quickstart.sh"
           if [ "$LEG" = published ]; then
@@ -552,8 +550,8 @@ jobs:
 
   quickstart-upgrade:
     # Publishing a release and being able to move onto it are two different claims, and only the lane
-    # above makes the first one. This lane makes the second: a machine already running the previous
-    # release moves to the newest one and keeps the data it had.
+    # above makes the first one. This lane makes the second: a machine moves between two published
+    # releases and keeps the data it had. Scheduled runs use the two highest published versions.
     #
     # That is the half where the two releases actually meet, and nothing else in this repository looks
     # at it. Resources the older server persisted have to be readable by the newer one; the store has to
@@ -582,26 +580,12 @@ jobs:
         id: leg
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+          UPGRADE_FROM_TAG: ${{ inputs.upgrade-from }}
+          UPGRADE_TO_TAG: ${{ inputs.upgrade-to }}
         run: |
           set -eu
-          from="$(.github/scripts/latest-release-tag.sh --previous)"
-          to="$(.github/scripts/latest-release-tag.sh)"
-          [ "$from" != "$to" ] || {
-            echo "resolved the same release at both ends ($from); this would upgrade a version to itself" >&2
-            exit 1
-          }
-          # Both ends are ordered by publication date, which is not the same as version order: a patch
-          # shipped onto an older line publishes after the newer line it does not belong to, so the two
-          # can come back the wrong way round. Refuse rather than run, because the run would be a
-          # downgrade wearing an upgrade's name and every assertion below would still pass. Teaching
-          # this lane to pick the ancestor of a given release is the fix when that day comes; until
-          # there are two lines it would be untestable machinery.
-          [ "$(printf '%s\n%s\n' "${from#v}" "${to#v}" | sort -V | tail -1)" = "${to#v}" ] || {
-            echo "the newest published release ($to) is an older version than the one before it ($from)." >&2
-            echo "That is two release lines, and this lane would upgrade backwards across them." >&2
-            exit 1
-          }
+          range="$(.github/scripts/latest-release-tag.sh --upgrade-range)"
+          read -r from to <<< "$range"
           mkdir -p "$RUNNER_TEMP/script"
           script="$RUNNER_TEMP/script/quickstart.sh"
           git fetch --quiet origin "refs/tags/$from:refs/tags/$from"
