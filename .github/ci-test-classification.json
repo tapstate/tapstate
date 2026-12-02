@@ -1534,6 +1534,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.app.AStorageTestExplainsItsOriginalFailureIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: Common installation storage checks distinguish authentication, permissions and index refusals without leaking secrets; authenticationAndPermissionsHaveDifferentEvidenceForTheSameSetup also verifies the normal successful test stamp and no persisted setup."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.app.AnOnPremSrvViewsConnectionKeepsItsAuthenticationDatabaseIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. the_original_and_derived_connections_both_authenticate_against_admin"
