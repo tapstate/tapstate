@@ -10,16 +10,20 @@ import com.sun.jdi.request.BreakpointRequest;
 import com.sun.jdi.request.EventRequest;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import java.nio.file.*;
+import java.sql.SQLException;
 import java.time.*;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 @RequiresDocker
@@ -110,10 +114,12 @@ class PeriodicObservationIsolationIT {
         seed(sa); seed(sb);
         String ta = SharedMongo.replicaSetUrl("ta604_" + suffix);
         String tb = SharedMongo.replicaSetUrl("tb604_" + suffix);
-        List<Mode> failures = new ArrayList<>();
         try (var storage = PreparedNativeStore.create("probe604", "probe604-pass");
              var server = RealProcessServer.startPreparedInJvm(storage.configurationUri(),
                      List.of("-Xmx1024m", "-XX:ActiveProcessorCount=2",
+                             // JDI holds a carrier at A's breakpoint and briefly stops later batches for inspection.
+                             // Give the fixture separate carriers for those events and the unfaulted runtime work.
+                             "-Djdk.virtualThreadScheduler.parallelism=4", "-Djdk.virtualThreadScheduler.maxPoolSize=4",
                              "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0"),
                      port -> List.of("--tapstate.cluster.id=" + storage.clusterId(), "--tapstate.hz.member-port=0",
                              "--tapstate.hz.jet.cooperative-thread-count=2"));
@@ -132,17 +138,33 @@ class PeriodicObservationIsolationIT {
             control.discoverSchema(B + "_source", "mysql", sb);
             MongoDatabase dbA = ca.getDatabase(new ConnectionString(ta).getDatabase());
             MongoDatabase dbB = cb.getDatabase(new ConnectionString(tb).getDatabase());
-            var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(cache.getDatabase(storage.cacheDatabase()));
+            var cacheDatabase = cache.getDatabase(storage.cacheDatabase());
+            var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(cacheDatabase);
             var vm = server.attachDebugger();
             try {
                 try (var held = hold(vm, Mode.EXECUTION_ADVANCE, () -> control.lifecycle(A, LifecycleVerb.START))) {
                     control.lifecycle(B, LifecycleVerb.START);
-                    Await.until("B delivers its snapshot while A's execution advance is held", DELIVERY,
-                            () -> amount(dbB) == 0, () -> "B=" + amount(dbB) + "; A held at " + held.stack);
+                    long started = System.nanoTime();
+                    try {
+                        Await.until("B delivers its snapshot while A's execution advance is held", START,
+                                () -> amount(dbB) == 0, () -> "B=" + amount(dbB) + "; A held at " + held.stack);
+                        System.out.println("HELD EXECUTION_ADVANCE B snapshot arrived after " + Duration.ofNanos(System.nanoTime() - started));
+                    } catch (AssertionError failure) {
+                        captureFailure(storage, server, sb, cacheDatabase);
+                        throw failure;
+                    }
+                    // This start was deliberately interrupted before its claim advanced. Retire the
+                    // original intent before releasing it so the periodic witness starts a fresh run.
+                    control.stop(A, false);
                 }
+                Await.until("the interrupted A start settles as stopped", START,
+                        () -> control.state(A).filter(PipelineState.STOPPED::equals).isPresent(),
+                        () -> "A state=" + control.state(A) + " failure=" + control.failureCode(A));
+                control.lifecycle(A, LifecycleVerb.START);
                 Await.until("both snapshot rows and published status", START,
                         () -> amount(dbA) == 0 && amount(dbB) == 0
-                                && control.observedAt(A).isPresent() && control.observedAt(B).isPresent(),
+                                && control.state(A).filter(PipelineState.RUNNING::equals).isPresent()
+                                && control.state(B).filter(PipelineState.RUNNING::equals).isPresent(),
                         () -> "A=" + amount(dbA) + ", B=" + amount(dbB));
                 update(sa);
                 Await.until("A CDC target arrives", START, () -> amount(dbA) == 1, () -> "A=" + amount(dbA));
@@ -157,41 +179,83 @@ class PeriodicObservationIsolationIT {
                     var positive = awaitFresh(read, beforeControl, beforeControl.amount + 1, "unblocked control");
                     System.out.println("CONTROL " + mode + " before=" + beforeControl + " fresh=" + positive);
                     Reading beforeHold;
-                    Reading endHold;
                     try (var held = hold(vm, mode, () -> {})) {
                         beforeHold = read.get();
                         System.out.println("HOLD " + mode + " baseline=" + beforeHold + " stack=" + held.stack);
                         update(sb);
                         long expect = beforeHold.amount + 1;
-                        Await.until("B target advances while A held", DELIVERY, () -> amount(dbB) == expect,
-                                () -> "B target=" + amount(dbB) + " expected=" + expect);
-                        var atArrival = read.get();
-                        // Native metrics collect every five seconds by default; use the same delivery budget for both faces.
-                        var until = System.nanoTime() + DELIVERY.toNanos();
-                        int polls = 0;
-                        do {
-                            Await.pauseBeforeNextPoll(Duration.ofMillis(350));
-                            endHold = read.get();
-                            ++polls;
-                        } while (System.nanoTime() < until && (!endHold.follows(beforeHold, expect)
-                                || !held.includesPersistedBatch(endHold.observedAt)));
-                        System.out.println("HELD " + mode + " arrival=" + atArrival + " end=" + endHold + " polls=" + polls
-                                + " observedAtDeltaMs=" + Duration.between(beforeHold.observedAt, endHold.observedAt).toMillis()
-                                + " laterBatchTimes=" + held.laterBatchTimes);
-                        if (!endHold.follows(beforeHold, expect) || !held.includesPersistedBatch(endHold.observedAt)) failures.add(mode);
+                        try {
+                            Await.until("B target advances while A held in " + mode, DELIVERY, () -> amount(dbB) == expect,
+                                    () -> "B target=" + amount(dbB) + " expected=" + expect);
+                            var atArrival = read.get();
+                            var endHold = awaitFresh(read, beforeHold, expect, "while A held in " + mode,
+                                    reading -> held.includesPersistedBatch(reading.observedAt));
+                            System.out.println("HELD " + mode + " arrival=" + atArrival + " end=" + endHold
+                                    + " laterBatchTimes=" + held.laterBatchTimes);
+                        } catch (AssertionError failure) {
+                            captureFailure(storage, server, sb, cacheDatabase);
+                            throw failure;
+                        }
                     }
                     var recovered = awaitFresh(read, beforeHold, beforeHold.amount + 1, "after release");
                     System.out.println("RELEASE " + mode + " recovered=" + recovered);
                 }
             } finally { vm.dispose(); }
         }
-        if (!failures.isEmpty()) throw new AssertionError("B's real target advanced but its observation did not follow during: " + failures);
     }
 
     private static Reading awaitFresh(Supplier<Reading> read, Reading prior, long expect, String phase) {
-        Await.until("B target and observation move " + phase, DELIVERY, () -> read.get().follows(prior, expect),
-                () -> "prior=" + prior + " actual=" + read.get());
-        return read.get();
+        return awaitFresh(read, prior, expect, phase, reading -> true);
+    }
+
+    private static Reading awaitFresh(Supplier<Reading> read, Reading prior, long expect, String phase,
+            Predicate<Reading> witnessed) {
+        var latest = new AtomicReference<Reading>();
+        Await.until("B target and observation move " + phase, DELIVERY, () -> {
+            var reading = read.get();
+            latest.set(reading);
+            return reading.follows(prior, expect) && witnessed.test(reading);
+        }, () -> "prior=" + prior + " actual=" + latest.get());
+        return latest.get();
+    }
+
+    private static void captureFailure(PreparedNativeStore storage, RealProcessServer server,
+            Map<String, Object> source, MongoDatabase cacheDatabase) {
+        // Sample the data path before closing Held resumes the original writer.
+        try (var connection = SharedMySql.connect(source, 2000); var sql = connection.createStatement()) {
+            try (var row = sql.executeQuery("SELECT amount FROM orders WHERE id=1")) {
+                if (row.next()) System.err.println("B source amount=" + row.getLong(1));
+            }
+            try (var position = sql.executeQuery("SHOW MASTER STATUS")) {
+                if (position.next()) System.err.println("B source binlog=" + position.getString("File") + ":" + position.getLong("Position"));
+            }
+        } catch (SQLException unavailable) {
+            System.err.println("Could not read B source progress: " + unavailable.getSQLState());
+        }
+        try {
+            var boundedCache = cacheDatabase.withTimeout(2, TimeUnit.SECONDS);
+            var consumer = SystemCollections.SRS_CONSUMERS.on(boundedCache)
+                    .find(new Document("pipelineId", B).append("detached", false)).first();
+            if (consumer != null) {
+                var id = consumer.get("_id", Document.class);
+                var chain = SystemCollections.SRS_CHAINS.on(boundedCache).find(new Document("_id", id.get("chain"))).first();
+                var offsets = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(boundedCache).find(new Document("_id", id)).first();
+                if (chain != null) System.err.println("B SRS checkpoint sequence=" + chain.getEmbedded(List.of("checkpoint", "sequence"), Number.class));
+                var progress = offsets == null ? null : offsets.get("progress", Document.class);
+                if (progress != null) {
+                    var sequence = progress.getList("perTableSeq", Document.class, List.of()).stream()
+                            .filter(table -> "orders".equals(table.getString("table"))).findFirst()
+                            .map(table -> table.get("sequence", Number.class));
+                    System.err.println("B SRS consumer sequence=" + sequence.orElse(null) + " sink acknowledgement sequence="
+                            + progress.getEmbedded(List.of("sinkAcked", "sequence"), Number.class));
+                }
+            }
+        } catch (RuntimeException unavailable) {
+            System.err.println("Could not read B SRS progress: " + unavailable.getClass().getSimpleName());
+        } finally {
+            FailureScene.writeThreads(storage.clusterId(), server);
+            FailureScene.writeMemberLogs(storage.clusterId(), Map.of("server", server.output()));
+        }
     }
 
     private static Reading read(MongoCollection<Document> observations, MongoDatabase database) {
