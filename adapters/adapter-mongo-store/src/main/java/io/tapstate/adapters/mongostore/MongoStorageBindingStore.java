@@ -189,6 +189,18 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         }
     }
 
+    Optional<String> managedDefaultSourceId() {
+        if (!MongoReadBudget.supportsSnapshotReads(client)) return load().map(StorageBinding::defaultSourceId);
+        return MongoStructureFailureScope.call(client, null, () -> StoreIo.call(() -> {
+            requireActive.run();
+            try (var session = client.startSession(com.mongodb.ClientSessionOptions.builder().snapshot(true).build())) {
+                var audited = auditedSnapshot(session, null);
+                var binding = audited.map(AuditedBinding::binding).or(() -> load(session).map(Loaded::binding));
+                return binding.map(StorageBinding::defaultSourceId);
+            }
+        }));
+    }
+
     /** Display intent validation retains the complete binding audit in the caller's CONFIG snapshot. */
     Optional<CachePreparation> cachePreparationForDisplay(ClientSession session) {
         if (MongoReadBudget.supportsSnapshotReads(client)) {

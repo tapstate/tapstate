@@ -62,6 +62,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             .build();
     private static final int INVENTORY_ID_BATCH_SIZE = 64;
     private static final int INVENTORY_ID_BATCH_BYTES = 16 * 1024;
+    private static final int INVENTORY_INLINE_ROWS = 16;
 
     private static final String MATCHED_IDS = "matches";
     private static final String CONDITIONAL = "$cond";
@@ -104,7 +105,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     }
 
     @Override public Optional<String> managedDefaultSourceId() {
-        return bindings.load().map(io.tapstate.spi.store.StorageBinding::defaultSourceId);
+        return bindings.managedDefaultSourceId();
     }
 
     List<String> artifactIdCollections() {
@@ -1044,8 +1045,8 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
 
     @Override
     public ReadableInventory readableInventory() {
-        return readSnapshot(session -> {
-            List<Document> stored = documents(session);
+        return readInventorySnapshot(session -> {
+            List<Document> stored = documents(session, inventorySlices(session));
             Set<String> populated = new HashSet<>();
             Map<String, Resource> readable = new LinkedHashMap<>();
             for (Document document : stored) {
@@ -1066,6 +1067,40 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             }
             return new ReadableInventory(resources, Optional.empty(), Optional.empty(), exactLookupIds);
         });
+    }
+
+    private <T> T readInventorySnapshot(java.util.function.Function<ClientSession, T> body) {
+        if (!MongoReadBudget.supportsSnapshotReads(client)) return readSnapshot(body);
+        return StoreIo.call(() -> {
+            try (var session = client.startSession(com.mongodb.ClientSessionOptions.builder().snapshot(true).build())) {
+                return body.apply(session);
+            }
+        });
+    }
+
+    private Map<String, List<Document>> inventorySlices(ClientSession session) {
+        if (!MongoReadBudget.supportsSnapshotReads(client)) return Map.of();
+        // Five slices of at most seventeen 64 KiB documents stay below the BSON result limit.
+        // The extra row proves overflow even when a document cannot be captured inline.
+        var capture = List.of(new Document("$limit", INVENTORY_INLINE_ROWS + 1),
+                new Document("$project", new Document("_id", 0).append("value", MongoStartConfigRead.boundedValue())));
+        var stages = new ArrayList<Document>();
+        stages.addAll(capture);
+        stages.add(new Document("$facet", new Document("source", List.of(new Document("$limit", INVENTORY_INLINE_ROWS + 1)))));
+        for (var entry : collections.entrySet()) {
+            if (entry.getKey().equals("source")) continue;
+            stages.add(new Document("$lookup", new Document("from", entry.getValue().getNamespace().getCollectionName())
+                    .append("pipeline", capture).append("as", entry.getKey())));
+        }
+        var row = collection("source").aggregate(session, stages).first();
+        if (row == null) return Map.of();
+        var complete = new LinkedHashMap<String, List<Document>>();
+        for (String kind : collections.keySet()) {
+            var slice = row.getList(kind, Document.class);
+            if (slice.size() > INVENTORY_INLINE_ROWS || slice.stream().anyMatch(value -> !(value.get("value") instanceof Document))) continue;
+            complete.put(kind, slice.stream().map(value -> value.get("value", Document.class)).toList());
+        }
+        return complete;
     }
 
     private Optional<Resource> decodeReadable(Document stored) {
@@ -1253,8 +1288,19 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     }
 
     private List<Document> documents(ClientSession session) {
+        return documents(session, Map.of());
+    }
+
+    private List<Document> documents(ClientSession session, Map<String, List<Document>> captured) {
         List<Document> documents = new ArrayList<>();
-        for (var entry : collections.entrySet()) documents.addAll(read(session, entry.getValue(), entry.getKey()));
+        for (var entry : collections.entrySet()) {
+            var slice = captured.get(entry.getKey());
+            if (slice == null) documents.addAll(read(session, entry.getValue(), entry.getKey()));
+            else {
+                slice.forEach(document -> requireKind(document, entry.getKey()));
+                documents.addAll(slice);
+            }
+        }
         Set<String> ids = new HashSet<>();
         for (Document document : documents) {
             if (!ids.add(document.getString("_id"))) throw unreadable(document.getString("_id"), "identity");

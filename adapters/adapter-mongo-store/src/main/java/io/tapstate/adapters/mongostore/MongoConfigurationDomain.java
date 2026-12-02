@@ -997,6 +997,49 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     }
 
     private Map<String, DisplayMapping> readDisplayMappings(ClientSession session, MongoDatabase database, Document filter) {
+        var combined = readDisplayMappingBatch(session, database, filter);
+        return combined.orElseGet(() -> readDisplayMappingsIndividually(session, database, filter));
+    }
+
+    /** Only exact requested IDs can share predicates across collections with different collations. */
+    private Optional<Map<String, DisplayMapping>> readDisplayMappingBatch(
+            ClientSession session, MongoDatabase database, Document filter) {
+        if (!MongoReadBudget.supportsSnapshotReads(connection.client())) return Optional.empty();
+        var ids = filter.get("_id", Document.class).getList("$in", String.class);
+        if (ids.stream().anyMatch(Objects::isNull)
+                || ids.stream().mapToLong(id -> 3L * id.length()).sum() > 16 * 1024) return Optional.empty();
+        var stages = List.of(new Document("$match", filter), new Document("$project", new Document("_id", 1)),
+                new Document("$project", new Document("_id", new Document("$cond", List.of(
+                        new Document("$lte", List.of(new Document("$bsonSize", "$$ROOT"), 16 * 1024)), "$_id", false)))),
+                new Document("$lookup", new Document("from", SystemCollections.OPERATOR_GENERATIONS.collectionName())
+                        .append("let", new Document("id", "$_id")).append("as", "mapping")
+                        .append("pipeline", List.of(new Document("$match", new Document("$expr",
+                                new Document("$eq", List.of("$_id", "$$id")))), new Document("$limit", 2),
+                                new Document("$project", new Document("_id", 0)
+                                        .append("value", MongoStartConfigRead.boundedValue()))))));
+        var selected = new java.util.LinkedHashMap<String, Document>();
+        try (var rows = SystemCollections.PIPELINES.on(database).aggregate(session, stages).batchSize(200).iterator()) {
+            while (rows.hasNext()) {
+                var row = rows.next();
+                if (!(row.get("_id") instanceof String id) || !ids.contains(id)) return Optional.empty();
+                var mappings = row.getList("mapping", Document.class);
+                if (mappings.isEmpty()) continue;
+                if (mappings.size() != 1 || !(mappings.getFirst().get("value") instanceof Document mapping)
+                        || !id.equals(mapping.get("_id"))) return Optional.empty();
+                selected.put(id, mapping);
+            }
+        }
+        // Keep the original missing/ambiguous-ID and malformed-row behavior on the fallback path.
+        if (selected.isEmpty()) return Optional.empty();
+        var result = new java.util.HashMap<String, DisplayMapping>();
+        selected.forEach((id, row) -> {
+            var display = displayMapping(id, row);
+            if (display != null) result.put(id, display);
+        });
+        return Optional.of(result);
+    }
+
+    private Map<String, DisplayMapping> readDisplayMappingsIndividually(ClientSession session, MongoDatabase database, Document filter) {
         var definitions = SystemCollections.PIPELINES.on(database).find(session, filter)
                 .projection(new Document("_id", 1)).map(row -> row.getString("_id"))
                 .into(new java.util.HashSet<String>());
@@ -1004,12 +1047,17 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         for (var row : SystemCollections.OPERATOR_GENERATIONS.on(database).find(session, filter)) {
             String id = row.getString("_id");
             if (!definitions.contains(id)) continue;
-            var mapping = MongoPipelineStateMappings.decode(id, row);
-            if (mapping.phase() != PipelineStateMapping.Phase.ACTIVE) continue;
-            var preparation = MongoPipelinePreparationFacts.decode(id, row, clusterId);
-            result.put(id, new DisplayMapping(row, mapping, preparation, row.containsKey("cacheRecovery")));
+            var display = displayMapping(id, row);
+            if (display != null) result.put(id, display);
         }
         return result;
+    }
+
+    private DisplayMapping displayMapping(String id, Document row) {
+        var mapping = MongoPipelineStateMappings.decode(id, row);
+        if (mapping.phase() != PipelineStateMapping.Phase.ACTIVE) return null;
+        var preparation = MongoPipelinePreparationFacts.decode(id, row, clusterId);
+        return new DisplayMapping(row, mapping, preparation, row.containsKey("cacheRecovery"));
     }
 
     private record DisplayMapping(Document row, PipelineStateMapping mapping, PipelinePreparation preparation,

@@ -214,6 +214,34 @@ class MongoPipelineIntentStoreIT {
     }
 
     @Test
+    void displayMappingBatchRetainsCollectionLocalCollationResults() {
+        withConfiguration((domain, database, scope) -> {
+            var ids = List.of(scope.pipelineId());
+            var expected = domain.pipelineDisplayHeaders(ids, false);
+            var pipelines = SystemCollections.PIPELINES.on(database);
+            var original = pipelines.find(new Document("_id", scope.pipelineId())).first();
+            pipelines.drop();
+            database.createCollection(SystemCollections.PIPELINES.collectionName(),
+                    new com.mongodb.client.model.CreateCollectionOptions().collation(
+                            com.mongodb.client.model.Collation.builder().locale("en")
+                                    .collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
+            pipelines.insertOne(original);
+            assertThat(domain.pipelineDisplayHeaders(ids, false)).isEqualTo(expected);
+            assertThat(domain.pipelineDisplayHeaders(List.of("FLOW"), false)).isEmpty();
+            var mappings = SystemCollections.OPERATOR_GENERATIONS.on(database);
+            var mapping = mappings.find(new Document("_id", scope.pipelineId())).first();
+            mappings.drop();
+            database.createCollection(SystemCollections.OPERATOR_GENERATIONS.collectionName(),
+                    new com.mongodb.client.model.CreateCollectionOptions().collation(
+                            com.mongodb.client.model.Collation.builder().locale("en")
+                                    .collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
+            mappings.insertOne(mapping);
+            assertThat(domain.pipelineDisplayHeaders(ids, false)).isEqualTo(expected);
+            assertThat(domain.pipelineDisplayHeaders(List.of("FLOW"), false)).isEqualTo(expected);
+        });
+    }
+
+    @Test
     void displaySnapshotsBatchTheBindingAuditWithoutReadOnlyCommits() {
         withConfiguration((domain, database, scope) -> {
             var ids = List.of(scope.pipelineId());
@@ -226,8 +254,8 @@ class MongoPipelineIntentStoreIT {
                 var receipt = diagnostics.snapshot();
                 assertThat(receipt).containsEntry("complete", true);
                 assertThat(((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).intValue())
-                        .as("definitions, mappings, intents, full audit, and the populated Pipeline collision check")
-                        .isEqualTo(5);
+                        .as("combined definitions/mappings, intents, full audit, and the populated Pipeline collision check")
+                        .isEqualTo(4);
             }
             var running = readyForActuation(domain, database, scope, 1);
             Map<String, MongoConfigurationDomain.PipelineDisplayHeader> before;
@@ -236,7 +264,7 @@ class MongoPipelineIntentStoreIT {
                 assertThat(before.get(scope.pipelineId()).desired()).isEmpty();
                 assertThat(((Number) ((Map<?, ?>) diagnostics.snapshot().get("mongo")).get("started")).intValue())
                         .as("prepared mappings defer intents and their full binding audit until after CACHE")
-                        .isEqualTo(2);
+                        .isEqualTo(1);
             }
             try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
                 assertThat(domain.pipelineDisplayHeadersAfterCache(ids, ids, before).get(scope.pipelineId()).desired())
@@ -245,7 +273,7 @@ class MongoPipelineIntentStoreIT {
                 assertThat(receipt).containsEntry("complete", true);
                 assertThat(((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).intValue())
                         .as("after CACHE, the current generation and full binding audit share one CONFIG snapshot")
-                        .isEqualTo(5);
+                        .isEqualTo(4);
             }
         });
     }

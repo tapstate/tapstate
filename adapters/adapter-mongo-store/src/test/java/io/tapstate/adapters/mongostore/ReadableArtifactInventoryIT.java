@@ -205,6 +205,58 @@ class ReadableArtifactInventoryIT {
         } finally {db.drop();}
     }
 
+    @Test void smallInventorySharesOneSnapshotAndKeepsTheOriginalKindAndRowOrder() {
+        withStore((unused, db, codec) -> {
+            Resource source = new SourceResource("src", null, "mongodb", Map.of(), null, null, null, null);
+            var last = serve("last");
+            var first = serve("first");
+            SystemCollections.SOURCES.on(db).insertOne(codec.encode(source));
+            SystemCollections.SERVE_DEFINITIONS.on(db).insertMany(List.of(codec.encode(last), codec.encode(first)));
+            var settings = com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(mongo.getReplicaSetUrl()))
+                    .addCommandListener(MongoCommandObservation.LISTENER).build();
+            try (var reader = MongoClients.create(settings)) {
+                reader.getDatabase(db.getName()).runCommand(new Document("ping", 1));
+                var store = new MongoConfigurationArtifactStore(reader, reader.getDatabase(db.getName()), new SourceConfigCipher(new byte[32]));
+                try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                    var inventory = store.readableInventory();
+                    assertThat(inventory.resources()).containsExactly(source, last, first);
+                    assertThat(inventory.exactLookupIds()).containsExactlyInAnyOrder("src", "last", "first");
+                    var groups = (List<?>) diagnostics.snapshot().get("mongo_groups");
+                    assertThat(commands(groups, "find")).isEqualTo(MongoReadBudget.supportsSnapshotReads(reader) ? 0 : 5);
+                    assertThat(commands(groups, "aggregate")).isEqualTo(MongoReadBudget.supportsSnapshotReads(reader) ? 3 : 2);
+                    assertThat(commands(groups, "commitTransaction")).isEqualTo(MongoReadBudget.supportsSnapshotReads(reader) ? 0 : 1);
+                    assertThat(diagnostics.snapshot()).containsEntry("complete", true);
+                }
+            }
+        });
+    }
+
+    @Test void anOversizedInventorySliceRetainsTheCompleteOtherSlices() {
+        withStore((unused, db, codec) -> {
+            Resource source = new SourceResource("src", null, "mongodb",
+                    Map.of("uri", "mongodb://localhost/db", "padding", "x".repeat(80 * 1024)), null, null, null, null);
+            Resource sink = serve("sink");
+            SystemCollections.SOURCES.on(db).insertOne(codec.encode(source));
+            SystemCollections.SERVE_DEFINITIONS.on(db).insertOne(codec.encode(sink));
+            var settings = com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(mongo.getReplicaSetUrl()))
+                    .addCommandListener(MongoCommandObservation.LISTENER).build();
+            try (var reader = MongoClients.create(settings)) {
+                reader.getDatabase(db.getName()).runCommand(new Document("ping", 1));
+                var store = new MongoConfigurationArtifactStore(reader, reader.getDatabase(db.getName()), new SourceConfigCipher(new byte[32]));
+                try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                    assertThat(store.readableInventory().resources()).containsExactly(source, sink);
+                    var groups = (List<?>) diagnostics.snapshot().get("mongo_groups");
+                    assertThat(commands(groups, "find")).as("only the oversized Source slice falls back on snapshot-capable stores").isEqualTo(MongoReadBudget.supportsSnapshotReads(reader) ? 1 : 5);
+                    assertThat(commands(groups, "aggregate")).isEqualTo(MongoReadBudget.supportsSnapshotReads(reader) ? 3 : 2);
+                    assertThat(commands(groups, "commitTransaction")).isEqualTo(MongoReadBudget.supportsSnapshotReads(reader) ? 0 : 1);
+                    assertThat(diagnostics.snapshot()).containsEntry("complete", true);
+                }
+            }
+        });
+    }
+
     @Test void fullInventoryUsesBoundedBatchesAndKeepsScanOrder() {
         withStore((unused, db, codec) -> {
             Resource source = new SourceResource("src", null, "mongodb", Map.of(), null, null, null, null);
@@ -214,19 +266,23 @@ class ReadableArtifactInventoryIT {
             var settings = com.mongodb.MongoClientSettings.builder()
                     .applyConnectionString(new com.mongodb.ConnectionString(mongo.getReplicaSetUrl()))
                     .addCommandListener(MongoCommandObservation.LISTENER).build();
-            try (var reader = MongoClients.create(settings); var diagnostics = MongoHttpDiagnosticsScope.open()) {
-                var store = new MongoConfigurationArtifactStore(reader, reader.getDatabase(db.getName()), new SourceConfigCipher(new byte[32]));
-                var inventory = store.readableInventory();
-                var expected = new ArrayList<Resource>();
-                expected.add(source);
-                expected.addAll(serves);
-                assertThat(inventory.resources()).containsExactlyElementsOf(expected);
-                assertThat(inventory.exactLookupIds()).containsExactlyInAnyOrderElementsOf(
-                        expected.stream().map(Resource::id).toList());
-                assertThat(diagnostics.snapshot()).containsEntry("complete", true);
-                var groups = (List<?>) diagnostics.snapshot().get("mongo_groups");
-                assertThat(commands(groups, "find")).as("one scan per resource collection").isEqualTo(5);
-                assertThat(commands(groups, "aggregate")).as("two bounded batches in each nonempty collection").isEqualTo(4);
+            try (var reader = MongoClients.create(settings)) {
+                reader.getDatabase(db.getName()).runCommand(new Document("ping", 1));
+                boolean snapshots = MongoReadBudget.supportsSnapshotReads(reader);
+                try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                    var store = new MongoConfigurationArtifactStore(reader, reader.getDatabase(db.getName()), new SourceConfigCipher(new byte[32]));
+                    var inventory = store.readableInventory();
+                    var expected = new ArrayList<Resource>();
+                    expected.add(source);
+                    expected.addAll(serves);
+                    assertThat(inventory.resources()).containsExactlyElementsOf(expected);
+                    assertThat(inventory.exactLookupIds()).containsExactlyInAnyOrderElementsOf(
+                            expected.stream().map(Resource::id).toList());
+                    assertThat(diagnostics.snapshot()).containsEntry("complete", true);
+                    var groups = (List<?>) diagnostics.snapshot().get("mongo_groups");
+                    assertThat(commands(groups, "find")).as("only the overflowing Serve slice needs a separate scan on snapshot-capable stores").isEqualTo(snapshots ? 1 : 5);
+                    assertThat(commands(groups, "aggregate")).as("two identity batches in each populated collection and an optional slice capture").isEqualTo(snapshots ? 5 : 4);
+                }
             }
         });
     }
@@ -280,24 +336,39 @@ class ReadableArtifactInventoryIT {
             SystemCollections.VIEW_DEFINITIONS.on(db).insertOne(original);
             SystemCollections.SERVE_DEFINITIONS.on(db).insertOne(codec.encode(serve("alias")));
             var request=new java.util.concurrent.atomic.AtomicInteger(-1);var armed=new java.util.concurrent.atomic.AtomicBoolean(true);
+            var recreated=new java.util.concurrent.atomic.AtomicBoolean();
+            var captureCommand=new java.util.concurrent.atomic.AtomicReference<String>();
             var listener=new com.mongodb.event.CommandListener(){
                 public void commandStarted(com.mongodb.event.CommandStartedEvent e){
-                    if(e.getDatabaseName().equals(db.getName()) && e.getCommandName().equals("find")
-                        && e.getCommand().getString("find").getValue().equals(SystemCollections.SOURCES.collectionName()) && armed.compareAndSet(true,false))request.set(e.getRequestId());
+                    if(!e.getDatabaseName().equals(db.getName()))return;
+                    boolean sourceFind=e.getCommandName().equals("find")
+                            && e.getCommand().getString("find").getValue().equals(SystemCollections.SOURCES.collectionName());
+                    boolean sourceCapture=e.getCommandName().equals("aggregate")
+                            && e.getCommand().getString("aggregate").getValue().equals(SystemCollections.SOURCES.collectionName())
+                            && e.getCommand().getArray("pipeline").getValues().stream()
+                                    .anyMatch(stage->stage.isDocument() && stage.asDocument().containsKey("$facet"));
+                    if((sourceFind || sourceCapture) && armed.compareAndSet(true,false)){
+                        captureCommand.set(e.getCommandName());request.set(e.getRequestId());
+                    }
                 }
                 public void commandSucceeded(com.mongodb.event.CommandSucceededEvent e){
                     if(e.getRequestId()!=request.get())return;
                     SystemCollections.VIEW_DEFINITIONS.on(db).drop();
                     db.createCollection(SystemCollections.VIEW_DEFINITIONS.collectionName());
                     SystemCollections.VIEW_DEFINITIONS.on(db).insertOne(original);
+                    recreated.set(true);
                 }
             };
             var settings=com.mongodb.MongoClientSettings.builder().applyConnectionString(new com.mongodb.ConnectionString(mongo.getReplicaSetUrl())).addCommandListener(listener).build();
             try(var reader=MongoClients.create(settings)){
+                reader.getDatabase(db.getName()).runCommand(new Document("ping",1));
+                boolean snapshots=MongoReadBudget.supportsSnapshotReads(reader);
                 var store=new MongoConfigurationArtifactStore(reader,reader.getDatabase(db.getName()),new SourceConfigCipher(new byte[32]));
                 assertThat(store.listReadable()).containsExactly(view);
+                assertThat(captureCommand.get()).isEqualTo(snapshots ? "aggregate" : "find");
             }
             assertThat(armed.get()).isFalse();
+            assertThat(recreated.get()).isTrue();
             assertThat(SystemCollections.VIEW_DEFINITIONS.on(db).find(new Document("_id","alias")).first()).isNull();
         });
     }

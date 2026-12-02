@@ -61,6 +61,10 @@ class OnPremInstallationCompletionTest {
             files.saveCapability(new SetupCapabilityService.Issued(scope, StorageSetupStateStore.Purpose.SETUP,
                     Clock.systemUTC().instant().plusSeconds(300), "a".repeat(43)));
             when(configuration.bindings()).thenReturn(bindings); when(configuration.setupStates()).thenReturn(states);
+            when(configuration.storageStatusRead(anyBoolean())).thenAnswer(ignored ->
+                    new MongoConfigurationDomain.StorageStatusRead(
+                            new StorageSetupStateStore.View(states.load(), bindings.load(), bindings.cachePreparation()),
+                            Optional.empty(), 0, Optional.empty()));
             when(configuration.databaseName()).thenReturn("config"); when(configuration.recoveryCommands()).thenReturn(mock(StorageRecoveryCommands.class));
             when(configuration.prepareInitialValidationSchema(eq(preparation), same(cache), any()))
                     .thenAnswer(call -> {
