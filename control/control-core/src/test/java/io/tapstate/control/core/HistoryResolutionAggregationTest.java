@@ -9,6 +9,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -234,6 +235,136 @@ class HistoryResolutionAggregationTest {
             assertThat(point.intervalStart()).isEqualTo(firstConfirmedAt);
             assertThat(point.recordsOut().delta()).isZero();
             assertThat(point.bytesOut().delta()).isZero();
+        });
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = HistoryResolution.class, names = {"RAW", "PT5M"})
+    void temporarilyUnavailableOutboundStartDoesNotResetHistory(HistoryResolution resolution) {
+        Instant first = Instant.parse("2026-09-21T10:03:00Z");
+        Instant resumed = first.plusSeconds(120);
+        Instant advanced = resumed.plusSeconds(60);
+        var store = new HistoryTestSupport.MutableHistory();
+        var retained = Map.of("records.out", 100L, "bytes.out", 1_000L);
+        store.add(new RateSample("orders", first, retained, Map.of(), COUNTING_SINCE));
+        store.add(new RateSample("orders", first.plusSeconds(60), Map.of("recordCount", 0L), Map.of(), null));
+        store.add(new RateSample("orders", resumed, retained, Map.of(), COUNTING_SINCE));
+        store.add(new RateSample("orders", advanced, Map.of("records.out", 160L, "bytes.out", 1_600L),
+                Map.of(), COUNTING_SINCE));
+
+        var answer = service(store, 2, 25_000).query(new PipelineHistoryQuery("orders", first,
+                advanced.plusSeconds(1), resolution, 20, List.of(), null));
+
+        assertThat(answer.gaps()).isEmpty();
+        var measured = points(answer).stream()
+                .filter(point -> point.recordsOut() != null || point.bytesOut() != null).toList();
+        assertThat(measured).singleElement().satisfies(point -> {
+            assertThat(point.intervalStart()).isEqualTo(resumed);
+            assertThat(point.intervalEnd()).isEqualTo(advanced);
+            assertThat(point.recordsOut().delta()).isEqualByComparingTo("60");
+            assertThat(point.recordsOut().averageRate()).isEqualByComparingTo("1");
+            assertThat(point.bytesOut().delta()).isEqualByComparingTo("600");
+            assertThat(point.bytesOut().averageRate()).isEqualByComparingTo("10");
+        });
+        assertThat(answer.segments()).as("%s segment start reasons", resolution)
+                .extracting(PipelineMetricsHistory.Segment::startReason)
+                .containsExactly(PipelineMetricsHistory.StartReason.WINDOW_START);
+    }
+
+    @Test
+    void verifiedStartupIntervalKeepsEarlierUnmeasuredFramesOutsideItsBounds() {
+        Instant first = Instant.parse("2026-09-21T10:00:00Z");
+        Instant origin = first.plusSeconds(60);
+        Instant confirmed = origin.plusSeconds(60);
+        Instant to = confirmed.plusSeconds(1);
+        var store = new HistoryTestSupport.MutableHistory();
+        store.add(new RateSample("orders", first, Map.of("recordCount", 0L), Map.of(), null));
+        store.add(new RateSample("orders", origin, Map.of("recordCount", 0L), Map.of(), null,
+                new RateSample.StartupEvidence(1, 2, null)));
+        store.add(new RateSample("orders", confirmed, Map.of("records.out", 60L, "bytes.out", 600L),
+                Map.of(), origin, new RateSample.StartupEvidence(1, 2, origin)));
+        var history = service(store, 2, 25_000);
+
+        var raw = points(history.query(new PipelineHistoryQuery("orders", first, to, HistoryResolution.RAW,
+                20, List.of(), null)));
+        assertThat(raw.getLast().intervalStart()).isEqualTo(origin);
+        assertThat(raw.getLast().intervalEnd()).isEqualTo(confirmed);
+
+        var whole = points(history.query(new PipelineHistoryQuery("orders", first, to, HistoryResolution.PT5M,
+                20, List.of(), null)));
+        assertThat(whole.getLast().intervalStart()).isEqualTo(origin);
+        assertThat(whole.getLast().intervalEnd()).isEqualTo(confirmed);
+        assertThat(whole.getLast().recordsOut().averageRate()).isEqualByComparingTo("1");
+        assertThat(whole.getLast().bytesOut().averageRate()).isEqualByComparingTo("10");
+        assertThat(whole).hasSize(2);
+        assertThat(whole.getFirst().intervalStart()).isEqualTo(first);
+        assertThat(whole.getFirst().intervalEnd()).isEqualTo(origin);
+        assertThat(whole.getFirst().recordsOut()).isNull();
+        assertThat(whole.getFirst().bytesOut()).isNull();
+
+        var firstPage = history.query(new PipelineHistoryQuery("orders", first, to, HistoryResolution.PT5M,
+                1, List.of(), null));
+        assertThat(firstPage.nextCursor()).isNotBlank();
+        assertThat(points(firstPage)).containsExactly(whole.getFirst());
+        var lastPage = history.query(new PipelineHistoryQuery("orders", first, to, HistoryResolution.PT5M,
+                1, List.of(), firstPage.nextCursor()));
+        assertThat(points(lastPage)).containsExactly(whole.getLast());
+        assertThat(lastPage.nextCursor()).isNull();
+    }
+
+    @Test
+    void aggregatePaginationKeepsMissingIntervalsAndMeasuredBounds() {
+        Instant first = Instant.parse("2026-09-21T10:00:00Z");
+        var store = new HistoryTestSupport.MutableHistory();
+        store.add(sample(first.toString(), 100, 1_000, 0, Map.of(), COUNTING_SINCE));
+        store.add(sample(first.plusSeconds(60).toString(), 160, 1_600, 0, Map.of(), COUNTING_SINCE));
+        store.add(new RateSample("orders", first.plusSeconds(120), Map.of("recordCount", 0L), Map.of(), null));
+        store.add(new RateSample("orders", first.plusSeconds(150), Map.of("recordCount", 0L), Map.of(), null));
+        store.add(sample(first.plusSeconds(180).toString(), 160, 1_600, 0, Map.of(), COUNTING_SINCE));
+        store.add(sample(first.plusSeconds(240).toString(), 220, 2_200, 0, Map.of(), COUNTING_SINCE));
+        var service = service(store, 2, 25_000);
+        Instant to = first.plusSeconds(241);
+
+        var whole = service.query(new PipelineHistoryQuery("orders", first, to, HistoryResolution.PT5M,
+                20, List.of(), null));
+        List<PipelineMetricsHistory.Point> paged = new ArrayList<>();
+        String cursor = null;
+        for (int page = 0; page < 3; page++) {
+            var next = service.query(new PipelineHistoryQuery("orders", first, to, HistoryResolution.PT5M,
+                    1, List.of(), cursor));
+            var expected = page == 0 ? PipelineMetricsHistory.StartReason.WINDOW_START
+                    : PipelineMetricsHistory.StartReason.CONTINUATION;
+            assertThat(next.segments()).extracting(PipelineMetricsHistory.Segment::startReason)
+                    .containsExactly(expected);
+            paged.addAll(points(next));
+            cursor = next.nextCursor();
+            if (cursor == null) break;
+        }
+        assertThat(cursor).isNull();
+        assertThat(paged).containsExactlyElementsOf(points(whole)).hasSize(3);
+        assertThat(paged.get(1).recordsOut()).isNull();
+        assertThat(paged.get(1).bytesOut()).isNull();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = HistoryResolution.class, names = {"RAW", "PT5M"})
+    void aKnownOutboundDecreaseIsAResetEvenWithoutBothStarts(HistoryResolution resolution) {
+        Instant first = Instant.parse("2026-09-21T10:00:00Z");
+        var store = new HistoryTestSupport.MutableHistory();
+        store.add(new RateSample("orders", first, Map.of("records.out", 100L, "bytes.out", 1_000L),
+                Map.of(), COUNTING_SINCE));
+        store.add(new RateSample("orders", first.plusSeconds(60), Map.of("records.out", 120L, "bytes.out", 100L),
+                Map.of(), null));
+
+        var answer = service(store, 2, 25_000).query(new PipelineHistoryQuery("orders", first,
+                first.plusSeconds(120), resolution, 20, List.of(), null));
+
+        assertThat(answer.segments()).extracting(PipelineMetricsHistory.Segment::startReason)
+                .containsExactly(PipelineMetricsHistory.StartReason.WINDOW_START,
+                        PipelineMetricsHistory.StartReason.COUNTER_RESET);
+        assertThat(points(answer)).allSatisfy(point -> {
+            assertThat(point.recordsOut()).isNull();
+            assertThat(point.bytesOut()).isNull();
         });
     }
 
