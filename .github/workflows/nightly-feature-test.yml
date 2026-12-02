@@ -47,6 +47,14 @@ jobs:
         env:
           NIGHTLY_LANE: feature
         run: python3 .github/scripts/nightly-source.py
+      - name: Retain this attempt's actual tested source
+        if: steps.pin.outputs.eligible == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-source-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nightly-source.json
+          if-no-files-found: error
+          retention-days: 30
 
   maven-inputs:
     if: ${{ needs.source.outputs.eligible == 'true' && !inputs.candidate-op-web-sha }}

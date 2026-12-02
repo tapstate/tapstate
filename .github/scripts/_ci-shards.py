@@ -362,7 +362,6 @@ def make_plan(args, root):
                         for name, ts, total in groups])
     if lane:
         plan['classification'] = binding
-        plan['reactor_skip_policy'] = nightly_skip_policy(root)
     elif not args.inventory:
         plan.update(layout=layout, layout_source=source, duration_hints={
             'sha256': hashlib.sha256(Path(args.durations).read_bytes()).hexdigest() if args.durations else None,
@@ -385,7 +384,6 @@ def load_plan(args, root):
     if plan['selection'] in ('nightly-basic', 'nightly-feature'):
         discovered, binding = nightly_tests(root, discovered, plan['selection'].removeprefix('nightly-'))
         require(plan.get('classification') == binding, 'classification changed after planning')
-        require(plan.get('reactor_skip_policy') == nightly_skip_policy(root), 'reactor context policy differs from source')
         require(cohort(discovered) == plan['cohort_hash'], 'nightly source selection differs from plan')
         require(cloud_input_metadata(discovered) == planned_metadata, 'nightly Cloud metadata differs from plan')
     elif plan['selection'] in ('default-reactor', 'fast-reactor'):
@@ -984,44 +982,44 @@ def validate_smoke_reports(tests, cases):
         require(rows, 'fast integration class executed no testcases')
 
 
-def nightly_skip_policy(root):
-    import importlib.util
-    spec = importlib.util.spec_from_file_location('nightly_connector_contexts', Path(__file__).with_name('_connector-witnesses.py'))
-    contexts = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(contexts)
-    active, deferrals, _ = contexts.active_inventory(root)
-    return {'connector_classes': sorted({test['class'] for test in active}),
-            'deferred_classes': deferrals['classes'], 'deferral': deferrals}
-
-
-def validate_nightly_reports(tests, cases, policy):
-    name = tests[0]['class']
-    require(cases, 'nightly integration class executed no testcases: ' + name)
-    connector = name in policy['connector_classes']
-    deferred = name in policy['deferred_classes']
-    for case in cases:
-        skipped = case.find('skipped')
-        if skipped is not None:
-            reason = (skipped.get('message', '') + ' ' + (skipped.text or ''))
-            require(deferred or (connector and 'no -Dtapstate.e2e.connectors-dir:' in reason),
-                    'unexpected nightly integration skip: ' + name + ': ' + reason)
+def validate_nightly_reports(tests, cases):
+    """Keep existing conditions while admitting only the selected example invocations."""
     examples = [test['example'] for test in tests if 'example' in test]
-    if examples:
-        markers = [line.removeprefix('tapstate.published-case=') for case in cases
-                   for out in case.findall('system-out') for line in (out.text or '').splitlines()
-                   if line.startswith('tapstate.published-case=')]
-        require(Counter(markers) == Counter(f'{example} on {tier}' for example in examples
-                                           for tier in ('IN_PROCESS', 'REAL_PROCESS')),
-                'nightly published execution differs from selected examples and tiers')
+    if not examples:
+        return
+    expected = Counter(f'{example} on {tier}' for example in examples
+                       for tier in ('IN_PROCESS', 'REAL_PROCESS'))
+    markers = []
+    unidentified_skips = 0
+    executed = 0
+    for case in cases:
+        identities = [line.removeprefix('tapstate.published-case=')
+                      for out in case.findall('system-out') for line in (out.text or '').splitlines()
+                      if line.startswith('tapstate.published-case=')]
+        if case.find('skipped') is None:
+            executed += 1
+            require(len(identities) == 1, 'executed nightly example needs one identity')
+        elif not identities:
+            unidentified_skips += 1
+        require(len(identities) <= 1, 'nightly example has duplicate identities')
+        markers.extend(identities)
+    actual = Counter(markers)
+    require(not actual - expected, 'nightly published execution contains unselected or duplicate invocations')
+    # A class-level condition can prevent parameter expansion. Retain the old skip
+    # verdict and counters, without inventing successful example executions.
+    if not executed and not actual:
+        return
+    require(sum((expected - actual).values()) == unidentified_skips,
+            'nightly published execution differs from selected examples and tiers')
 
 
-def reports(root, shard, *, fast=False, nightly_policy=None):
+def reports(root, shard, *, fast=False, nightly=False):
     actual = set()
     seen = set()
     paths = []
     smoke = {}
     for test in shard['tests']:
-        if (fast or nightly_policy is not None) and test['kind'] == 'it':
+        if (fast and test['kind'] == 'it') or (nightly and 'example' in test):
             smoke.setdefault(class_key(test), [])
     statistics = dict(reported_classes=0, tests=0, skipped=0, zero_case_classes=0)
     modules = ({module for module, _ in reactor(root)} if (root / 'pom.xml').exists() else
@@ -1065,8 +1063,8 @@ def reports(root, shard, *, fast=False, nightly_policy=None):
     require(actual == expected, 'report class set differs: missing=' + str(sorted(expected - actual)) + ' extra=' + str(sorted(actual - expected)))
     for identity, cases in smoke.items():
         selected_tests = [test for test in shard['tests'] if class_key(test) == identity]
-        if nightly_policy is not None:
-            validate_nightly_reports(selected_tests, cases, nightly_policy)
+        if nightly:
+            validate_nightly_reports(selected_tests, cases)
         else:
             validate_smoke_reports(selected_tests, cases)
     for test in shard['tests']:
@@ -1094,7 +1092,7 @@ def pack(args, root, plan):
                 'case observer classes/service changed after selected verify')
     witness_ledgers = ledger_paths(root, shard)
     report_paths, statistics, report_classes = reports(root, shard, fast=plan['selection'] == 'fast-reactor',
-                                                         nightly_policy=plan.get('reactor_skip_policy'))
+                                                         nightly=plan['selection'] in ('nightly-basic', 'nightly-feature'))
     output = Path(args.output)
     require(not output.exists(), 'artifact output already exists: ' + str(output))
     files = output / 'files'
@@ -1163,7 +1161,7 @@ def verify(args, root, plan):
         actual_ledgers = [p.relative_to(files).as_posix() for p in ledger_paths(files, shard)]
         require(actual_ledgers == ledgers, 'witness ledger file set differs: ' + shard['id'])
         _, statistics, report_classes = reports(files, shard, fast=plan['selection'] == 'fast-reactor',
-                                                      nightly_policy=plan.get('reactor_skip_policy'))
+                                                      nightly=plan['selection'] in ('nightly-basic', 'nightly-feature'))
         require(statistics == declared_statistics and report_classes == declared_classes,
                 'report evidence differs from manifest: ' + shard['id'])
         print(shard['id'] + ': ' + json.dumps(statistics, sort_keys=True))

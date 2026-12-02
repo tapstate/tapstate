@@ -350,6 +350,14 @@ observations for bug regressions. Existing PR tests, build, Sonar and review
 requirements remain; daily Nightly adds no merge gate. Follow existing defect
 handling if evidence attributes a defect to the current PR.
 
+The initial split preserves the current execution contexts and conditional skips.
+It does not enable opt-in browser peers, Cloud environments, performance runner
+entry points or unavailable connector fixtures. Reports retain skipped and
+zero-case coverage gaps separately; these are not successful test executions.
+Partition admission checks selected example identities without changing their
+existing conditions. The dedicated connector lane retains its existing strict
+zero-skip admission and approved explicit deferrals.
+
 ### Daily and manual execution
 
 The sole daily schedule starts **Nightly Feature Test at 18:00 Asia/Shanghai**,

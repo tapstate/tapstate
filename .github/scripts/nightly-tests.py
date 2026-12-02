@@ -24,6 +24,7 @@ def module(name, filename):
 policy = module('classification', '_test-classification.py')
 shards = module('shards', '_ci-shards.py')
 release = module('release_gate', 'release-nightly.py')
+source = module('nightly_source', 'nightly-source.py')
 
 
 class ClassificationTest(unittest.TestCase):
@@ -100,7 +101,6 @@ class NightlyAdmissionTest(unittest.TestCase):
     def setUp(self):
         self.test = dict(module='e2e', kind='it', **{'class':'example.PublishedExamplesIT'},
                          example='examples/normal/spec.e2e.yml')
-        self.policy = dict(connector_classes=['example.PublishedExamplesIT'], deferred_classes=[])
 
     def cases(self):
         rows=[]
@@ -112,21 +112,27 @@ class NightlyAdmissionTest(unittest.TestCase):
 
     def test_selected_examples_require_exact_tiers_without_missing_or_extra(self):
         rows=self.cases()
-        shards.validate_nightly_reports([self.test], rows, self.policy)
-        for altered in (rows[:1],rows+rows[:1],[]):
+        shards.validate_nightly_reports([self.test], rows)
+        for altered in (rows[:1],rows+rows[:1]):
             with self.assertRaises(ValueError):
-                shards.validate_nightly_reports([self.test],altered,self.policy)
+                shards.validate_nightly_reports([self.test],altered)
 
-    def test_only_explicit_connector_context_skip_is_allowed(self):
+    def test_existing_conditional_skips_and_zero_case_reports_are_preserved(self):
         rows=self.cases()
-        ET.SubElement(rows[0],'skipped',message='no -Dtapstate.e2e.connectors-dir: real connector context')
-        shards.validate_nightly_reports([self.test],rows,self.policy)
-        rows[0].find('skipped').set('message','Docker unavailable')
-        with self.assertRaisesRegex(ValueError,'unexpected nightly integration skip'):
-            shards.validate_nightly_reports([self.test],rows,self.policy)
-        rows[0].find('skipped').set('message','no -Dtapstate.e2e.connectors-dir:')
-        with self.assertRaises(ValueError):
-            shards.validate_nightly_reports([self.test],rows,dict(connector_classes=[],deferred_classes=[]))
+        for case in rows:
+            ET.SubElement(case,'skipped',message='existing optional connector context')
+        shards.validate_nightly_reports([self.test],rows)
+        all_skipped=ET.Element('testcase',name='class condition')
+        ET.SubElement(all_skipped,'skipped',message='existing opt-in property is unset')
+        shards.validate_nightly_reports([self.test],[all_skipped])
+        shards.validate_nightly_reports([self.test],[])
+        ordinary=dict(module='app',kind='it',**{'class':'example.OptionalIT'})
+        shards.validate_nightly_reports([ordinary],[all_skipped])
+        shards.validate_nightly_reports([ordinary],[])
+        rows=self.cases()
+        rows[1].remove(rows[1].find('system-out'))
+        with self.assertRaisesRegex(ValueError,'needs one identity'):
+            shards.validate_nightly_reports([self.test],rows)
 
     def test_mixed_shards_request_each_own_fixture(self):
         shard=dict(tests=[self.test,dict(module='app',kind='it',**{'class':'example.HostIT'})])
@@ -164,6 +170,29 @@ class LineageTest(unittest.TestCase):
                         dict(display_title=f'Full Nightly Basic Test @ {self.sha}')]:
             event = dict(self.event, workflow_run=dict(self.basic, **changes))
             self.assertIsNone(chain.performance_root(event, lambda number: self.root))
+
+
+class SourceIdentityTest(unittest.TestCase):
+    def test_partial_manual_records_target_independently_of_workflow_head(self):
+        environment = dict(NIGHTLY_LANE='feature', GITHUB_EVENT_NAME='workflow_dispatch',
+            GITHUB_REPOSITORY='o/r', GITHUB_RUN_ID='10', GITHUB_RUN_ATTEMPT='1',
+            GITHUB_SHA='b'*40, GITHUB_WORKFLOW_SHA='c'*40)
+        record = source.source_record({'inputs': {'reactor-only': 'true', 'source-sha': 'a'*40}},
+                                      environment, {'eligible':'true','sha':'a'*40})
+        self.assertEqual((record['tested_sha'],record['head_sha'],record['definition_sha']),
+                         ('a'*40,'b'*40,'c'*40))
+        self.assertEqual(record['profile'],'partial')
+        self.assertIsNone(record['parent_run'])
+
+    def test_daily_basic_keeps_parent_source_after_main_advanced(self):
+        environment = dict(NIGHTLY_LANE='basic', GITHUB_EVENT_NAME='workflow_run',
+            GITHUB_REPOSITORY='o/r', GITHUB_RUN_ID='11', GITHUB_RUN_ATTEMPT='1',
+            GITHUB_SHA='b'*40, GITHUB_WORKFLOW_SHA='b'*40)
+        record = source.source_record({'workflow_run': {'id':10}}, environment,
+                                      {'eligible':'true','sha':'a'*40})
+        self.assertEqual(record['parent_run'],10)
+        self.assertEqual(record['tested_sha'],'a'*40)
+        self.assertEqual(record['profile'],'full')
 
 
 class ReleaseTest(unittest.TestCase):
