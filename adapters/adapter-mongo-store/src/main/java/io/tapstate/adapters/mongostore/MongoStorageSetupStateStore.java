@@ -33,7 +33,9 @@ final class MongoStorageSetupStateStore implements StorageSetupStateStore {
         Objects.requireNonNull(guard, "guard");
         return new MongoStorageSetupStateStore(client, database, bindings, () -> { active.run(); guard.run(); });
     }
-    @Override public Status load() { return transaction(this::load); }
+    @Override public Status load() {
+        return transaction(session -> view(bindings.readForStorageNavigation(session)).status());
+    }
     @Override public View loadView() { return transaction(this::view); }
 
     View loadView(MongoReadBudget budget) {

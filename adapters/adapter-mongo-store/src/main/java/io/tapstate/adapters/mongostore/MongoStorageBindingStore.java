@@ -710,19 +710,31 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
             var captured = auditedSnapshot(session, null, true);
             if (captured.isPresent()) {
                 var snapshot = captured.orElseThrow();
-                var audited = snapshot.audited();
-                var loaded = new Loaded(audited.binding(), snapshot.stored().getString("candidateHash"),
-                        audited.recovery(), audited.defaultSource());
-                return new StatusFacts(new TransactionFacts(Optional.of(loaded), snapshot.setup()),
-                        ConfigurationVersion.revision(snapshot.version()));
+                return new StatusFacts(lifecycleFacts(snapshot), ConfigurationVersion.revision(snapshot.version()));
             }
         }
         return new StatusFacts(read(session), ConfigurationVersion.read(session, versions));
     }
 
+    TransactionFacts readForStorageNavigation(ClientSession session) {
+        verifyIndex();
+        if (MongoReadBudget.supportsSnapshotReads(client)) {
+            var captured = auditedSnapshot(session, null, false);
+            if (captured.isPresent()) return lifecycleFacts(captured.orElseThrow());
+        }
+        return read(session);
+    }
+
     TransactionFacts readForStorageLifecycle(ClientSession session) {
         verifyIndex();
         return read(session);
+    }
+
+    private static TransactionFacts lifecycleFacts(AuditedSnapshot snapshot) {
+        var audited = snapshot.audited();
+        var loaded = new Loaded(audited.binding(), snapshot.stored().getString("candidateHash"),
+                audited.recovery(), audited.defaultSource());
+        return new TransactionFacts(Optional.of(loaded), snapshot.setup());
     }
 
     TransactionFacts readForStorageLifecycle(ClientSession session, MongoReadBudget budget) {
