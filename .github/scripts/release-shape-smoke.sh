@@ -540,6 +540,14 @@ has "Basic requires every own dependency" verify-full-basic 'all.*result == "suc
 has "Basic manual notification can resolve earlier source commits" notify-feishu 'fetch-depth: 0'
 has "Basic notification has a bounded delivery budget" notify-feishu 'timeout-minutes: 5'
 has "Basic sends both test outcomes" notify-feishu 'if:.*always[(][)]'
+has "Basic publishes failure when its full check was prevented from running" notify-feishu "RESULT: .*verify-full-basic[.]result == 'skipped' && 'failure'"
+for suite in "$basic" "$feature"; do
+  if sed -n '/^run-name:/,/^on:/p' "$suite" | grep -qF "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"; then
+    ok "$(basename "$suite") restricts the full dispatch title to the default branch"
+  else
+    bad "$(basename "$suite") restricts the full dispatch title to the default branch" "a diagnostic run can appear to have the complete release profile"
+  fi
+done
 workflow="$here/../workflows/pipeline-performance.yml"
 # shellcheck disable=SC2016  # Match the workflow expression literally.
 if job prepare | sed -n '/name: Select and allocate formal cases/,/uses: actions\/upload-artifact/p' | grep -qF 'GH_TOKEN: ${{ github.token }}'; then

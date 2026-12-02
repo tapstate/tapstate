@@ -4,7 +4,8 @@ run-name: >-
       && (github.event.workflow_run.event == 'schedule' && github.event.workflow_run.run_attempt == 1
           && format('Full Nightly Basic Test @ {0} | Feature {1}/{2}', github.event.workflow_run.head_sha, github.event.workflow_run.id, github.event.workflow_run.run_attempt)
           || 'Nightly Basic Test (ineligible predecessor)')
-      || (!inputs.reactor-only && inputs.connector-inputs != 'release'
+      || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+          && !inputs.reactor-only && inputs.connector-inputs != 'release'
           && format('Full Nightly Basic Test @ {0}', inputs.source-sha || github.sha) || 'Nightly Basic Test (partial)') }}
 
 on:
@@ -140,7 +141,7 @@ jobs:
         if: steps.notify-origin.outputs.eligible == 'true'
         env:
           WEBHOOK: ${{ secrets.NIGHTLY_FEISHU_WEBHOOK }}
-          RESULT: ${{ needs.verify-full-basic.result }}
+          RESULT: ${{ needs.verify-full-basic.result == 'skipped' && 'failure' || needs.verify-full-basic.result }}
           SOURCE_SHA: ${{ steps.notify-origin.outputs.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
