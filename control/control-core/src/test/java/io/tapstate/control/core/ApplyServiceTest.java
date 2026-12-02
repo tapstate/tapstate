@@ -92,6 +92,16 @@ class ApplyServiceTest {
     private static final String CDC_MG = TGT_MG + "mode: cdc\ntables: [orders]\n";
 
     @Test
+    void countsOnlyNewlyCommittedPipelinesAcrossRepeatedWorkspaceApplies() {
+        var creations = new AtomicInteger();
+        service.onPipelineCreated(creations::incrementAndGet);
+        var batch = nestBatch(null);
+        service.apply("author", batch);
+        service.apply("author", batch);
+        assertThat(creations).hasValue(1);
+    }
+
+    @Test
     void materializesThePreImageDefaultOnceAndPreservesAnExplicitFalse() {
         var probes = new AtomicInteger();
         ApplyService preImage = withPreImageProbe(probes, true, "boolean");

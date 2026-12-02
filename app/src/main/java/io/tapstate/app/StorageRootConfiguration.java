@@ -20,6 +20,11 @@ import java.util.Map;
         ControlAuthProperties.class, ConnectorPluginProperties.class})
 @Import({ClusterMembershipConfiguration.class, StorageHttpFace.class})
 class StorageRootConfiguration {
+    @Bean(destroyMethod = "close")
+    CloudProductOutcomes cloudProductOutcomes(CloudRuntimeSettings settings) {
+        return settings.cloud() ? new CloudProductOutcomes(settings) : null;
+    }
+
     @Bean io.tapstate.core.validation.ValidationMetadataBudget validationMetadataBudget(){return new io.tapstate.core.validation.ValidationMetadataBudget();}
     @Bean(destroyMethod = "close") ValidationMemberResources validationMemberResources(io.tapstate.core.validation.ValidationMetadataBudget budget) { return new ValidationMemberResources(budget); }
     @Bean MemoryValidationSchedules memoryValidationSchedules(){return new MemoryValidationSchedules();}

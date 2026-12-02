@@ -60,7 +60,8 @@ class ConnectionTestCoalescingTest {
     }
 
     @Test void concurrentRequestsShareOneAuditedPhysicalTestAndOneReport() throws Exception {
-        var f = new Fixture(); var service = f.service(null);
+        var f = new Fixture(); var publications = new AtomicInteger();
+        var service = f.service(null).onPublishedResult(result -> publications.incrementAndGet());
         try (var requests = Executors.newFixedThreadPool(2)) {
             var original = requests.submit(() -> service.test("views", "mongodb", SETTINGS, "first"));
             try {
@@ -70,7 +71,7 @@ class ConnectionTestCoalescingTest {
                 assertThat(f.probes).hasValue(1); assertThat(f.audits).hasValue(1); assertThat(f.saves).hasValue(0);
                 f.release.countDown();
                 assertThat(joined.get(2, TimeUnit.SECONDS)).isEqualTo(original.get(2, TimeUnit.SECONDS));
-                assertThat(f.saves).hasValue(1);
+                assertThat(f.saves).hasValue(1); assertThat(publications).hasValue(1);
             } finally { f.release.countDown(); }
         }
     }

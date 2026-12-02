@@ -218,7 +218,7 @@ final class CloudAlertSdkChannel implements NotificationChannel {
     @Override public void close() {
         closed.set(true); for (var client : clients) { client.close(CloseMode.IMMEDIATE); } deadlines.shutdownNow();
     }
-    private static final class BoundedApiClient extends ApiClient {
+    static final class BoundedApiClient extends ApiClient {
         private final CloseableHttpClient transport;
         BoundedApiClient(CloseableHttpClient client) { super(client); transport = client; }
         @Override protected <T> T processResponse(CloseableHttpResponse response, TypeReference<T> type) throws ApiException, IOException, org.apache.hc.core5.http.ParseException {

@@ -26,6 +26,13 @@ import java.util.function.Function;
  */
 public final class ConnectionTestService {
 
+    private java.util.function.Consumer<ConnectionTestResult> publishedResult = ignored -> {};
+
+    public ConnectionTestService onPublishedResult(java.util.function.Consumer<ConnectionTestResult> listener) {
+        publishedResult = Objects.requireNonNull(listener);
+        return this;
+    }
+
     /** Optional runtime-local observation; it never adds fields to the persisted test report. */
     public interface Observer {
         Attempt begin(ConnectionConfig connection);
@@ -143,7 +150,9 @@ public final class ConnectionTestService {
                         ConnectionTestResult result = deadline.isPresent() ? probe.probeDefault(config, deadline.getAsLong()) : probe.probe(config);
                         ConnectionTestResult safeResult = ConnectionTestResultRedactor.redact(
                                 result, secretValues, testText, resolved.sourceId());
-                        return ConnectionTestReport.from(attempt.publish(safeResult, publication));
+                        var published = attempt.publish(safeResult, publication);
+                        publishedResult.accept(published);
+                        return ConnectionTestReport.from(published);
                     });
         } catch (TapstateException failure) {
             TapstateException safe = ConnectionTestResultRedactor.redact(failure, secretValues);

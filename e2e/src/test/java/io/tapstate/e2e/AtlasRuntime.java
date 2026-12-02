@@ -48,6 +48,7 @@ final class AtlasRuntime implements AutoCloseable {
     private final KeyPair keys;
     private final String issuer;
     private final Map<String, String> codes = new ConcurrentHashMap<>();
+    private final Map<String, String> productEvents = new ConcurrentHashMap<>();
     private final AtomicInteger requests = new AtomicInteger();
     private final AtomicInteger exchanges = new AtomicInteger();
     private String cookie;
@@ -84,6 +85,18 @@ final class AtlasRuntime implements AutoCloseable {
                     "kty", "RSA", "kid", KID, "use", "sig", "alg", "RS256",
                     "n", base64(unsigned(key.getModulus().toByteArray())),
                     "e", base64(unsigned(key.getPublicExponent().toByteArray()))))));
+        });
+        cloud.createContext("/v1/api/clusters/" + clusterId + "/events", exchange -> {
+            requests.incrementAndGet();
+            if (!("Bearer " + TOKEN).equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                respond(exchange, 401, Map.of());
+                return;
+            }
+            var body = (Map<?, ?>) JsonReader.parse(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            if (body.get("type") instanceof String type && body.get("dedupeKey") instanceof String key) {
+                productEvents.putIfAbsent(key, type);
+            }
+            respond(exchange, 200, Map.of("code", "ok"));
         });
         cloud.createContext("/", exchange -> {
             requests.incrementAndGet();
@@ -173,6 +186,10 @@ final class AtlasRuntime implements AutoCloseable {
         if (mode == Mode.ON_PREM) {
             for (String connector : connectors) control.registerConnector(connector, ConnectorJars.bytesFor(connector));
         }
+    }
+
+    long productEventCount(String name) {
+        return productEvents.values().stream().filter(("cluster.product." + name)::equals).count();
     }
 
     void assertAuthenticationBoundary() {

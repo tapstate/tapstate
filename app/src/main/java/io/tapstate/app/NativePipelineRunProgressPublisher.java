@@ -62,6 +62,12 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     private final LinkedHashMap<Object, Boolean> recorded = new LinkedHashMap<>(128, 0.75f, true);
     private final LinkedHashMap<BindingKey, Binding> pendingBindings = new LinkedHashMap<>();
     private boolean prepared;
+    private CloudProductOutcomes outcomes;
+
+    NativePipelineRunProgressPublisher withOutcomes(CloudProductOutcomes value) {
+        outcomes = value;
+        return this;
+    }
 
     NativePipelineRunProgressPublisher(MongoCacheDomain cache, CacheBusinessScope scope, PipelineIntentStore intents,
             Runnable active, HazelcastInstance member, Engine engine) {
@@ -93,7 +99,8 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
                 List.of(event.intent().intentRevision(), event.stage())) : event;
         offer(key, reached, engineStage ? 4 : 0,
                 () -> update(event.intent(), event.claim(), event.startRevision(),
-                        engineStage ? Execution.REQUIRE_BOUND : Execution.KEEP, event::applyTo));
+                        engineStage ? Execution.REQUIRE_BOUND : Execution.KEEP, event::applyTo, false,
+                        engineStage && reached ? "pipeline_activated" : null, event.at()));
     }
 
     @Override public void bind(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long startRevision,
@@ -123,11 +130,11 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
             case COMPLETED -> offer(new EventKey(intent.scope(), claim, PipelineRunStage.RUN_COMPLETED), true, 2,
                     () -> update(intent, claim, 0, Execution.REQUIRE_BOUND,
                             progress -> progress.reach(PipelineRunStage.ENGINE_RUNNING, null)
-                                    .reach(PipelineRunStage.RUN_COMPLETED, at)));
+                                    .reach(PipelineRunStage.RUN_COMPLETED, at), false, "task_run_success", at));
             case STOPPED, FAILED -> offer(new EventKey(intent.scope(), claim, List.of(intent.intentRevision(), observation.state())),
                     true, 2, () -> update(intent, claim, 0, Execution.KEEP,
                             observation.state() == PipelineState.FAILED ? PipelineRunProgress::markRunFailed : PipelineRunProgress::inactive,
-                            true));
+                            true, observation.state() == PipelineState.FAILED ? "task_run_failed" : null, at));
             default -> { }
         }
     }
@@ -152,11 +159,11 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
 
     private boolean update(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long originalStart,
             Execution execution, UnaryOperator<PipelineRunProgress> change) {
-        return update(intent, claim, originalStart, execution, change, false);
+        return update(intent, claim, originalStart, execution, change, false, null, null);
     }
 
     private boolean update(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long originalStart,
-            Execution execution, UnaryOperator<PipelineRunProgress> change, boolean terminal) {
+            Execution execution, UnaryOperator<PipelineRunProgress> change, boolean terminal, String event, Instant at) {
         var key = new BindingKey(intent.scope(), claim);
         Binding binding;
         synchronized (pendingBindings) {
@@ -192,6 +199,12 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
                 binding == null || terminal ? execution : Execution.BIND,
                 binding == null ? change : previous -> change.apply(binding.applyTo(previous, terminal)));
         if (written && binding != null) synchronized (pendingBindings) { pendingBindings.remove(key, binding); }
+        if (written && outcomes != null && event != null) {
+            if (event.equals("pipeline_activated") || event.equals("task_run_success")) {
+                outcomes.pipeline("pipeline_activated", intent.scope(), 0, at);
+            }
+            if (!event.equals("pipeline_activated")) outcomes.pipeline(event, intent.scope(), start, at);
+        }
         return written;
     }
 

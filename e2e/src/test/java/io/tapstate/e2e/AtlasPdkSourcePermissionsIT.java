@@ -111,6 +111,12 @@ class AtlasPdkSourcePermissionsIT {
             assertThat((List<?>) report.get("checks")).anySatisfy(value ->
                     assertThat(((Map<?, ?>) value).get("diagnostic")).isInstanceOf(Map.class));
             assertThat(JsonReader.parse(latest.body())).isEqualTo(report);
+            if (mode == AtlasRuntime.Mode.CLOUD) {
+                Await.until("the managed control plane receives both connection outcomes", Duration.ofSeconds(20),
+                        () -> runtime.productEventCount("data_source_connection_success") == 1
+                                && runtime.productEventCount("data_source_connection_failed") == 1,
+                        () -> "waiting for authenticated connection result delivery");
+            }
             runtime.assertAuthenticationBoundary();
         }
     }
