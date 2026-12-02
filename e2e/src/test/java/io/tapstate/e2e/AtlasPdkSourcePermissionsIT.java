@@ -164,6 +164,12 @@ class AtlasPdkSourcePermissionsIT {
                     () -> String.valueOf(control.snapshotRowsRead(pipeline)));
             awaitSnapshotProgress(control, pipeline);
             awaitState(control, pipeline, PipelineState.COMPLETED);
+            if (mode == AtlasRuntime.Mode.CLOUD) {
+                var expected = List.of("pipeline_created", "pipeline_activated", "task_run_failed", "task_run_success");
+                Await.until("each committed pipeline outcome reaches Cloud exactly once", Duration.ofSeconds(25),
+                        () -> expected.stream().allMatch(name -> runtime.productEventCount(name) == 1),
+                        () -> expected.stream().map(name -> name + "=" + runtime.productEventCount(name)).toList().toString());
+            }
             runtime.assertAuthenticationBoundary();
         }
     }

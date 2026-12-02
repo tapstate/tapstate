@@ -114,6 +114,7 @@ public final class ApplyService {
     private final DeploymentProfile deploymentProfile;
     private final DslParser parser = new DslParser();
     private final CanonicalWriter writer = new CanonicalWriter();
+    private Runnable pipelineCreated = () -> {};
     private static final Set<String> SOURCE_PATCH_FIELDS = Set.of(
             "metadata", "config", "mode", "tables", "srs", "execution", "experimental");
     private static final String PRE_IMAGE = "preImage";
@@ -760,6 +761,15 @@ public final class ApplyService {
         }
     }
 
+    void publishedNewPipeline() {
+        pipelineCreated.run();
+    }
+
+    public ApplyService onPipelineCreated(Runnable listener) {
+        pipelineCreated = Objects.requireNonNull(listener);
+        return this;
+    }
+
     /**
      * Validates the batch (via {@link #plan}), then writes the changed set — created and updated
      * artifacts — into the store as one atomic batch, returning one outcome per artifact in submission
@@ -774,15 +784,6 @@ public final class ApplyService {
      * and an audit-write failure refuses the whole apply ({@code control.audit-blocked}) with the store
      * untouched.
      */
-    void publishedNewPipeline() { pipelineCreated.run(); }
-
-    private Runnable pipelineCreated = () -> {};
-
-    public ApplyService onPipelineCreated(Runnable listener) {
-        pipelineCreated = Objects.requireNonNull(listener);
-        return this;
-    }
-
     public ApplyResult apply(String principal, List<ArtifactDraft> drafts) {
         Objects.requireNonNull(principal, "principal");
         AttributedPlan attributed = attributedWithSnapshots(principal, plan(drafts));
