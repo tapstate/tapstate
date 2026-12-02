@@ -57,6 +57,10 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
     private static final String CLUSTER_ID_FIELD = "clusterId";
     private static final String LAYOUT_ID_FIELD = "layoutId";
     private static final String GENERATION_FIELD = "generation";
+    private static final String IDENTITY_SLOT = "identity";
+    private static final String CONNECTOR_IDENTITY_SLOT = "connectorIdentity";
+    private static final String INTENT_SLOT = "intent";
+    private static final String MAPPING_SLOT = "mapping";
 
     static final String BOUND = "STORAGE_BOUND";
     static final String DEFAULT_ROLE = "DEFAULT_TARGET";
@@ -239,7 +243,13 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
 
     private Optional<AuditedSnapshot> auditedSnapshot(ClientSession session, MongoReadBudget budget, boolean status) {
         var stages = MongoStartConfigRead.root();
-        stages.add(new Document(PROJECT_STAGE, new Document("identity", MongoStartConfigRead.boundedValue())));
+        stages.add(new Document(PROJECT_STAGE, new Document(IDENTITY_SLOT, MongoStartConfigRead.boundedValue())));
+        appendAuditedStages(stages, status);
+        var row = MongoStartConfigRead.snapshot(budget == null ? database : budget.database(database), session, stages);
+        return decodeAuditedSnapshot(session, budget, row, status);
+    }
+
+    private void appendAuditedStages(List<Document> stages, boolean status) {
         stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_SETUP, SETUP_SLOT, SINGLETON_ID));
         stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_BINDING, BINDING_SLOT, SINGLETON_ID));
         stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.STORAGE_RECOVERY, RECOVERY_SLOT));
@@ -250,9 +260,11 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         for (var table : otherResources) stages.add(MongoBindingReadFacts.occupancy(table));
         if (status) stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.CONFIGURATION_VERSION,
                 "version", ConfigurationVersion.ID));
+    }
 
-        var row = MongoStartConfigRead.snapshot(budget == null ? database : budget.database(database), session, stages);
-        if (row == null || !(row.get("identity") instanceof Document cluster)) return Optional.empty();
+    private Optional<AuditedSnapshot> decodeAuditedSnapshot(
+            ClientSession session, MongoReadBudget budget, Document row, boolean status) {
+        if (row == null || !(row.get(IDENTITY_SLOT) instanceof Document cluster)) return Optional.empty();
         var stage = MongoStartConfigRead.boundedRow(row, SETUP_SLOT, SINGLETON_ID);
         var stored = MongoStartConfigRead.boundedRow(row, BINDING_SLOT, SINGLETON_ID);
         var recovery = MongoStartConfigRead.boundedRow(row, RECOVERY_SLOT, SINGLETON_ID);
@@ -268,6 +280,31 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         boolean collision = auditedCollision(session, budget, row, sourceId);
         var audited = auditedObservationFacts(cluster, stage, stored, recovery, source, global, collision);
         return Optional.of(new AuditedSnapshot(audited, stage, stored, versionRow));
+    }
+
+    record ConnectorRows(Document intent, Document mapping, Document authority) {
+        @Override public String toString() { return "ConnectorRows[redacted]"; }
+    }
+
+    Optional<ConnectorRows> currentConnectorRows(ClientSession session, String pipelineId) {
+        if (!MongoReadBudget.supportsSnapshotReads(client) || pipelineId.length() > 4096) return Optional.empty();
+        var stages = new java.util.ArrayList<Document>();
+        stages.add(new Document(MATCH_STAGE, new Document("_id", pipelineId)));
+        stages.add(new Document(PROJECT_STAGE, new Document(INTENT_SLOT, MongoStartConfigRead.boundedValue())));
+        stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.CONFIG_CLUSTER_IDENTITY, CONNECTOR_IDENTITY_SLOT));
+        stages.add(new Document("$set", new Document(IDENTITY_SLOT,
+                new Document("$arrayElemAt", List.of("$connectorIdentity.value", 0)))));
+        appendAuditedStages(stages, false);
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.OPERATOR_GENERATIONS, MAPPING_SLOT, pipelineId));
+        var row = SystemCollections.PIPELINE_INTENTS.on(database).aggregate(session, stages).first();
+        if (row == null) return Optional.of(new ConnectorRows(null, null, null));
+        if (!(row.get(INTENT_SLOT) instanceof Document intent) || !pipelineId.equals(intent.get("_id"))
+                || MongoStartConfigRead.boundedRow(row, CONNECTOR_IDENTITY_SLOT, SINGLETON_ID) == null) return Optional.empty();
+        return Optional.of(new ConnectorRows(intent, MongoStartConfigRead.boundedRow(row, MAPPING_SLOT, pipelineId), row));
+    }
+
+    Optional<CachePreparation> preparationForConnectorRows(ClientSession session, ConnectorRows rows) {
+        return decodeAuditedSnapshot(session, null, rows.authority(), false).map(value -> value.audited().preparation());
     }
 
     private boolean auditedCollision(ClientSession session, MongoReadBudget budget, Document row, String sourceId) {

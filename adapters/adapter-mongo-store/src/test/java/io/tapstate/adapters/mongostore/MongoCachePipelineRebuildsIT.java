@@ -1069,8 +1069,8 @@ class MongoCachePipelineRebuildsIT {
                 var receipt = diagnostics.snapshot();
                 assertThat(receipt).containsEntry("complete", true);
                 assertThat(((Number) ((Map<?, ?>) receipt.get("mongo")).get("started")).intValue())
-                        .as("intent, one full binding audit, populated resource collision, and current mapping")
-                        .isEqualTo(4);
+                        .as("one bounded intent, mapping and full-authority read plus the collection-local collision check")
+                        .isEqualTo(2);
             }
             var globals = SystemCollections.PDK_NOTE_SCOPES.on(f.config);
             var globalId = new Document("_id", new Document("bindingVersion", f.scope.bindingVersion())
@@ -1096,6 +1096,108 @@ class MongoCachePipelineRebuildsIT {
             globals.replaceOne(globalId, global);
             assertThat(bindings.loadCurrent("flow")).contains(active);
         });
+    }
+
+    @Test void currentConnectorVersionsKeepOneSnapshotWhenTheMappingChangesDuringTheRead() {
+        withFixture(f -> {
+            var intents = f.configuration.intents();
+            var active = intents.connectorBindings().seed(intents.load("flow").orElseThrow(), List.of());
+            var saved = f.mapping();
+            var changed = new java.util.concurrent.atomic.AtomicBoolean();
+            var listener = new com.mongodb.event.CommandListener() {
+                @Override public void commandSucceeded(com.mongodb.event.CommandSucceededEvent event) {
+                    if (event.getCommandName().equals("aggregate") && changed.compareAndSet(false, true)) {
+                        SystemCollections.OPERATOR_GENERATIONS.on(f.config).updateOne(new Document("_id", "flow"),
+                                new Document("$set", new Document("stateGeneration", f.scope.stateGeneration() + 1))
+                                        .append("$unset", new Document("connectorBindings", "")));
+                    }
+                }
+            };
+            try (var observed = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(CONFIG.getReplicaSetUrl()))
+                    .addCommandListener(listener).build())) {
+                var db = observed.getDatabase(f.config.getName());
+                db.runCommand(new Document("ping", 1));
+                var bindings = connectorIntentStore(observed, db).connectorBindings();
+                assertThat(bindings.loadCurrent("flow")).contains(active);
+                assertThat(changed).isTrue();
+                assertCode(() -> bindings.loadCurrent("flow"), IoError.PIPELINE_INTENT_FENCED);
+            } finally {
+                SystemCollections.OPERATOR_GENERATIONS.on(f.config).replaceOne(new Document("_id", "flow"), saved);
+            }
+        });
+    }
+
+    @Test void currentConnectorVersionsRetainCollatedAliasesAndDamagedForeignMappings() {
+        withFixture(f -> {
+            var intents = f.configuration.intents();
+            var bindings = intents.connectorBindings();
+            var active = bindings.seed(intents.load("flow").orElseThrow(), List.of());
+            var table = SystemCollections.PIPELINE_INTENTS.on(f.config);
+            var saved = table.find(new Document("_id", "flow")).first();
+            table.drop();
+            var collation = com.mongodb.client.model.Collation.builder().locale("en")
+                    .collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build();
+            f.config.createCollection(SystemCollections.PIPELINE_INTENTS.collectionName(),
+                    new com.mongodb.client.model.CreateCollectionOptions().collation(collation));
+            table.insertOne(saved);
+            assertThat(bindings.loadCurrent("flow")).contains(active);
+            assertThat(bindings.loadCurrent("FLOW")).contains(active);
+            table.drop();
+            f.config.createCollection(SystemCollections.PIPELINE_INTENTS.collectionName());
+            table.insertOne(saved);
+            var mappings = SystemCollections.OPERATOR_GENERATIONS.on(f.config);
+            var mapping = f.mapping();
+            mappings.drop();
+            f.config.createCollection(SystemCollections.OPERATOR_GENERATIONS.collectionName(),
+                    new com.mongodb.client.model.CreateCollectionOptions().collation(collation));
+            mappings.insertOne(new Document(mapping).append("_id", "FLOW"));
+            assertCode(() -> bindings.loadCurrent("flow"), IoError.DOCUMENT_UNREADABLE);
+        });
+    }
+
+    @Test void currentConnectorVersionsRetainLargeIntentAndLegacyWireFallbacks() {
+        withFixture(f -> {
+            var intents = f.configuration.intents();
+            var active = intents.connectorBindings().seed(intents.load("flow").orElseThrow(), List.of());
+            var table = SystemCollections.PIPELINE_INTENTS.on(f.config);
+            var saved = table.find(new Document("_id", "flow")).first();
+            table.updateOne(new Document("_id", "flow"), new Document("$set", new Document("revision", "r".repeat(70 * 1024))));
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(intents.connectorBindings().loadCurrent("flow")).contains(active);
+                assertThat(((Number) ((Map<?, ?>) diagnostics.snapshot().get("mongo")).get("started")).intValue())
+                        .as("an oversized intent keeps the original reads after the bounded attempt").isEqualTo(5);
+            }
+            table.replaceOne(new Document("_id", "flow"), saved);
+            try (var observed = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(CONFIG.getReplicaSetUrl()))
+                    .addCommandListener(MongoCommandObservation.LISTENER).build())) {
+                var db = observed.getDatabase(f.config.getName());
+                db.runCommand(new Document("ping", 1));
+                MongoClient legacy = (MongoClient) java.lang.reflect.Proxy.newProxyInstance(MongoClient.class.getClassLoader(),
+                        new Class<?>[]{MongoClient.class}, (proxy, method, arguments) -> {
+                            if (method.getName().equals("getClusterDescription"))
+                                return new com.mongodb.connection.ClusterDescription(com.mongodb.connection.ClusterConnectionMode.SINGLE,
+                                        com.mongodb.connection.ClusterType.UNKNOWN, List.of());
+                            return invokeActual(method, observed, arguments);
+                        });
+                var bindings = connectorIntentStore(legacy, db).connectorBindings();
+                try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                    assertThat(bindings.loadCurrent("flow")).contains(active);
+                    var groups = (List<?>) diagnostics.snapshot().get("mongo_groups");
+                    assertThat(groups.stream().map(Map.class::cast).filter(group -> "commitTransaction".equals(group.get("command")))
+                            .mapToLong(group -> ((Number) group.get("started")).longValue()).sum()).isOne();
+                    assertThat(groups.stream().map(Map.class::cast).filter(group -> "aggregate".equals(group.get("command")))
+                            .mapToLong(group -> ((Number) group.get("started")).longValue()).sum()).isZero();
+                }
+            }
+        });
+    }
+
+    private static MongoPipelineIntentStore connectorIntentStore(MongoClient client, MongoDatabase database) {
+        var material = SystemCollections.CLUSTER_KEYS.on(database).find().first().getString("material");
+        var cipher = SourceConfigCipherProvider.fixed(new SourceConfigCipher(java.util.Base64.getUrlDecoder().decode(material)));
+        return new MongoPipelineIntentStore(client, database, "cluster-a", new MongoStorageBindingStore(client, database, cipher));
     }
 
     @Test void connectorVersionsRemainReadableDuringRetirement() {
