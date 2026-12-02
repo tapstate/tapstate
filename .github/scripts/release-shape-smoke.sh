@@ -537,6 +537,8 @@ has "Basic selects its reactor partition" reactor-regression 'nightly-lane: basi
 has "Basic selects its connector partition" real-connectors 'nightly-lane: basic'
 has "Basic independently requires its own test jobs" verify-full-basic 'needs:.*reactor-regression.*real-connectors'
 has "Basic requires every own dependency" verify-full-basic 'all.*result == "success"'
+has "Basic manual notification can resolve earlier source commits" notify-feishu 'fetch-depth: 0'
+has "Basic notification has a bounded delivery budget" notify-feishu 'timeout-minutes: 5'
 has "Basic sends both test outcomes" notify-feishu 'if:.*always[(][)]'
 workflow="$here/../workflows/pipeline-performance.yml"
 if job prepare | sed -n '/name: Select and allocate formal cases/,/uses: actions\/upload-artifact/p' | grep -qF 'GH_TOKEN: ${{ github.token }}'; then
