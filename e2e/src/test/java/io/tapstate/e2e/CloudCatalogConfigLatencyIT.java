@@ -32,6 +32,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 @RequiresDocker
 @RequiresCloudReleaseInputs
 class CloudCatalogConfigLatencyIT {
+    private static final int SAMPLES_PER_DELAY = 3;
     private static final String PIPELINE = "latency-flow";
     private static final String SOURCE = "latency-source";
     private static final String VIEW = "latency-view";
@@ -62,7 +63,7 @@ class CloudCatalogConfigLatencyIT {
                 var control = runtime.control(server, true);
                 prepare(control, storage, data);
                 for (String path : PATHS) request(control, storage, runtime, server, path, 0);
-                for (int repeat = 0; repeat < 3; repeat++) {
+                for (int repeat = 0; repeat < SAMPLES_PER_DELAY; repeat++) {
                     var delays = repeat % 2 == 0 ? List.of(0, delayMillis) : List.of(delayMillis, 0);
                     for (int millis : delays) for (String path : PATHS) {
                         delay(raw, millis);
@@ -75,23 +76,24 @@ class CloudCatalogConfigLatencyIT {
                         }
                     }
                 }
-                int measuredExchanges = Math.toIntExact(samples.stream().filter(sample -> sample.path().equals("/auth/exchange")).count());
-                runtime.assertAuthenticationBoundary(2 + measuredExchanges); // Initial sign-in and warm-up each redeem a code.
+                // Initial sign-in, the warm-up, and one fresh code per measured exchange.
+                runtime.assertAuthenticationBoundary(2 + 2 * SAMPLES_PER_DELAY);
             }
         } finally {
             READS.clear();
         }
-        assertThat(samples).hasSize(18);
         for (String path : PATHS) for (int millis : List.of(0, delayMillis)) {
             var times = samples.stream().filter(sample -> sample.path().equals(path) && sample.delayMillis() == millis)
                     .mapToLong(Sample::elapsedMillis).sorted().toArray();
+            assertThat(times).as(path + " at " + millis + "ms").hasSize(SAMPLES_PER_DELAY);
             long overOneSecond = java.util.Arrays.stream(times).filter(time -> time >= 1000).count();
             System.out.printf(java.util.Locale.ROOT,
                     "CLOUD_CATALOG_CONFIG_SUMMARY path=%s delay_ms=%d samples=%d median_ms=%d max_ms=%d over_1s=%d%n",
-                    path, millis, times.length, times[1], times[2], overOneSecond);
+                    path, millis, times.length, times[times.length / 2], times[times.length - 1], overOneSecond);
         }
-        assertThat(samples).allSatisfy(sample -> assertThat(sample.elapsedMillis())
-                .as(sample.path() + " with CONFIG delay " + sample.delayMillis() + "ms").isLessThan(1000));
+        assertThat(samples.stream().filter(sample -> sample.elapsedMillis() >= 1000)
+                .map(sample -> sample.path() + " (" + sample.delayMillis() + "ms CONFIG): " + sample.elapsedMillis() + "ms"))
+                .as("HTTP samples reaching one second").isEmpty();
     }
 
     private static void prepare(ControlPlane control, PreparedNativeStore storage, MongoClient data) {
