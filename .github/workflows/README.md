@@ -389,7 +389,7 @@ In the PR's **CI cost delta and lane placement** field, record the classificatio
 evidence, accepted recommendations or adjustments and measured cost. Aim for
 roughly 20 minutes of PR feedback. Distinct expensive capabilities may use a
 path- or label-gated lane with declared inputs and cost; keep broad drift and
-trend checks scheduled with manual diagnosis. Preserve stable aggregate check
+trend checks on scheduled lanes with manual diagnosis. Preserve stable aggregate check
 names and run required checks on every applicable event.
 
 ### Measuring CI cost
