@@ -8,7 +8,7 @@ import java.util.Optional;
 /**
  * The result of one convergence pass: its {@link ConvergeStatus}, the resulting checkpoint when the
  * pass ended at a state, and the job failure cause when the pass drove a dead job to FAILED. The
- * checkpoint is present for {@link ConvergeStatus#CONVERGED} and {@link ConvergeStatus#FAILED}; the
+ * checkpoint is present for converged, failed, and pending work; the
  * failure is present only for {@link ConvergeStatus#FAILED}.
  */
 public record ConvergeResult(
@@ -39,6 +39,10 @@ public record ConvergeResult(
 
     static ConvergeResult superseded() {
         return new ConvergeResult(ConvergeStatus.SUPERSEDED, Optional.empty(), Optional.empty());
+    }
+
+    static ConvergeResult stopPending(CheckpointDoc checkpoint) {
+        return new ConvergeResult(ConvergeStatus.STOP_PENDING, Optional.of(checkpoint), Optional.empty());
     }
 
     static ConvergeResult failed(CheckpointDoc checkpoint, io.tapstate.core.common.FailureFact fact) {

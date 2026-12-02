@@ -650,6 +650,7 @@ class ScopedEngineLifecycleActuatorTest {
         when(previous.awaitTerminal(any())).thenReturn(false); var actor = actuator();
         assertThatThrownBy(() -> actor.stop("p",false)).isInstanceOfSatisfying(TapstateException.class,
                 failure -> assertThat(failure.code()).isEqualTo(EngineError.JOB_STILL_ENDING));
+        assertThat(actor.closeForStop("p", false)).isFalse();
         verify(fixedCapture,never()).stopCapture(anyString(),anyBoolean()); assertThat(released).isEmpty();
     }
     @Test void explicitPurgeUsesTheOriginalRebuildCommandAndCannotStartAgainOnItsOldScope() {

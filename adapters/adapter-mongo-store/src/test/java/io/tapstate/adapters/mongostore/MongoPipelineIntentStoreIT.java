@@ -601,6 +601,43 @@ class MongoPipelineIntentStoreIT {
     }
 
     @Test
+    void stopCompletionPermitOrdersTheOriginalStopWithAnExplicitStart() {
+        withConfiguration((domain, database, scope) -> {
+            readyForActuation(domain, database, scope);
+            var store = domain.intents();
+            var stop = intent(PipelineState.STOPPED, false, false, null);
+            var start = intent(PipelineState.RUNNING, false, true, 1L);
+            assertThat(store.compareAndSet(scope, 1, stop)).isTrue();
+            var original = store.load("flow").orElseThrow();
+            var permit = new io.tapstate.spi.store.StopReservation.StopPermit(2, 2, UUID.randomUUID());
+            var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(database);
+            var current = schemas.find(new Document("_id", "config")).first();
+            assertThat(current.getInteger("installedVersion")).isEqualTo(MongoStopReservation.CONFIG_VERSION);
+            schemas.updateOne(current, new Document("$set", new Document("installedVersion", MongoFirstClearingStopSchema.VERSION)));
+            assertThatThrownBy(() -> store.acquireStopCompletion(original, permit)).satisfies(MongoPipelineIntentStoreIT::fenced);
+
+            SystemCollections.SCHEMA_MIGRATIONS.on(database).updateOne(new Document("_id", "config"),
+                    new Document("$set", new Document("installedVersion", MongoStopReservation.CONFIG_VERSION)));
+            assertThat(store.acquireStopCompletion(original, permit)).isTrue();
+            assertThat(store.acquireStopCompletion(original, permit)).isTrue();
+            assertThat(store.stopCompletionPermit(original)).contains(permit);
+            assertThatThrownBy(() -> store.compareAndSetExplicitStart(scope, 2, start))
+                    .satisfies(MongoPipelineIntentStoreIT::fenced);
+            assertThat(store.load("flow")).contains(original);
+
+            var wrong = new io.tapstate.spi.store.StopReservation.StopPermit(2, 2, UUID.randomUUID());
+            store.releaseStopCompletion(original, wrong);
+            assertThat(store.stopCompletionPermit(original)).contains(permit);
+            store.releaseStopCompletion(original, permit);
+            store.releaseStopCompletion(original, permit);
+            assertThat(store.stopCompletionPermit(original)).isEmpty();
+            assertThat(store.compareAndSetExplicitStart(scope, 2, start)).isTrue();
+            assertThat(store.acquireStopCompletion(original, permit)).isFalse();
+            assertThat(store.load("flow").orElseThrow().intentRevision()).isEqualTo(3);
+        });
+    }
+
+    @Test
     void stopThenStartCoalescesIntoOneLatestValueWithTheOriginalOneTimeStamp() {
         withConfiguration((domain, database, scope) -> {
             readyForActuation(domain, database, scope);

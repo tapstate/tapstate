@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.runtime.engine.EngineError;
 import io.tapstate.core.lifecycle.ExecutionPlan;
 import io.tapstate.core.lifecycle.NodeParallelism;
 import io.tapstate.core.model.BatchSpec;
@@ -304,6 +305,12 @@ final class EngineLifecycleActuator implements LifecycleActuator {
 
     @Override
     public synchronized void stop(String pipelineId, boolean purgeState) {
+        if (!closeForStop(pipelineId, purgeState)) throw new TapstateException(EngineError.JOB_STILL_ENDING,
+                Map.of("pipeline", pipelineId, "seconds", JOB_TEARDOWN_BUDGET.toSeconds()), null);
+    }
+
+    @Override
+    public synchronized boolean closeForStop(String pipelineId, boolean purgeState) {
         requireLegacy();
         submittedRuns.remove(pipelineId);
         waitingForCapture.remove(pipelineId);
@@ -323,9 +330,9 @@ final class EngineLifecycleActuator implements LifecycleActuator {
             stateTeardown.noteLocations(
                     pipelineId, dagSource.stateLocations(pipelineId, stateTeardown.defaultDatabase()));
         }
-        boolean jobOver = engine.awaitTerminal(pipelineId, JOB_TEARDOWN_BUDGET);
+        if (!engine.awaitTerminal(pipelineId, JOB_TEARDOWN_BUDGET)) return false;
         captureCoordinator.stopCapture(pipelineId, purgeState);
-        if (purgeState && jobOver && !engine.isLost()) {
+        if (purgeState && !engine.isLost()) {
             // Only once nothing is left to write into it. A processor still winding down writes state as it
             // closes, and a drop racing that leaves entries behind with the note already gone.
             //
@@ -336,6 +343,7 @@ final class EngineLifecycleActuator implements LifecycleActuator {
             // way back.
             stateTeardown.finishPending(pipelineId);
         }
+        return true;
     }
 
     @Override

@@ -84,6 +84,7 @@ class PipelineStopConvergenceTest {
         when(states.pipelineStates(any())).thenReturn(scopedState);
         when(states.pipelineStates(any(), any(), any())).thenReturn(scopedState);
         LifecycleActuator actuator = mock(LifecycleActuator.class);
+        when(actuator.closeForStop(anyString(), eq(false))).thenCallRealMethod();
         doAnswer(call -> {
             String id = call.getArgument(0);
             calls.computeIfAbsent(id, ignored -> new AtomicInteger()).incrementAndGet();

@@ -257,6 +257,12 @@ final class ControlPlane {
         return interpretObservedAt(response.statusCode(), response.body(), pipelineId);
     }
 
+    Map<?, ?> explain(String pipelineId) {
+        var response = send(authedGet("/api/pipelines/" + urlSegment(pipelineId) + "/explain"));
+        expect(response, 200, "explain pipeline " + pipelineId);
+        return (Map<?, ?>) JsonReader.parse(response.body());
+    }
+
     static Optional<Instant> interpretObservedAt(int status, String body, String pipelineId) {
         if (status == 404 && MonitorError.NO_OBSERVATION.code().equals(codeOf(body))) {
             return Optional.empty();

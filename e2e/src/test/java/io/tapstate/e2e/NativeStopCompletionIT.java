@@ -1,0 +1,209 @@
+package io.tapstate.e2e;
+
+import com.mongodb.ConnectionString;
+import com.mongodb.client.MongoClients;
+import com.sun.jdi.Bootstrap;
+import com.sun.jdi.LongValue;
+import com.sun.jdi.ObjectReference;
+import com.sun.jdi.StringReference;
+import com.sun.jdi.Value;
+import com.sun.jdi.VirtualMachine;
+import com.sun.jdi.event.BreakpointEvent;
+import com.sun.jdi.event.EventSet;
+import com.sun.jdi.request.EventRequest;
+import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.testsupport.RequiresDocker;
+import org.bson.Document;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Drives the native Stop worker while the exact source tasklet is still closing. */
+@RequiresDocker
+class NativeStopCompletionIT {
+    private static final String A = "stop_a";
+    private static final String B = "stop_b";
+    private static final String TABLE = "orders";
+    private static final String PROCESSOR = "io.tapstate.runtime.srs.SrsSourceProcessor";
+    private static final Duration READY = Duration.ofMinutes(2);
+
+    @Test void aHeldSourceCloseLeavesTheActualStatePendingWhileAnotherPipelineMoves(@TempDir Path directory)
+            throws Exception {
+        Path sourceA = Files.createDirectory(directory.resolve("source-a"));
+        Path sourceB = Files.createDirectory(directory.resolve("source-b"));
+        Path targetA = Files.createDirectory(directory.resolve("target-a"));
+        Path targetB = Files.createDirectory(directory.resolve("target-b"));
+        int debugPort;
+        try (var socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            debugPort = socket.getLocalPort();
+        }
+        try (var storage = PreparedNativeStore.create();
+                var server = RealProcessServer.launchingPreparedInJvm(storage.configurationUri(), List.of(
+                        "-Xmx768m", "-XX:ActiveProcessorCount=2",
+                        "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:" + debugPort), port -> List.of())) {
+            try {
+                server.awaitReady();
+            } catch (AssertionError startup) {
+                try {
+                    var diagnostic = connect(debugPort);
+                    try {
+                        for (var thread : diagnostic.allThreads()) {
+                            if (!thread.name().equals("main")) continue;
+                            thread.suspend();
+                            try { startup.addSuppressed(new AssertionError("Server main thread: " + thread.frames())); }
+                            finally { thread.resume(); }
+                        }
+                    } finally { diagnostic.dispose(); }
+                } catch (Exception unavailable) { startup.addSuppressed(unavailable); }
+                throw startup;
+            }
+            var vm = connect(debugPort);
+            try {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                var files = new FileEndpoints();
+                files.seed(EndpointAddress.uri(sourceA.toString()), TABLE, SeedRows.generated(1));
+                files.seed(EndpointAddress.uri(sourceB.toString()), TABLE, SeedRows.generated(1));
+                control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+                control.apply(Map.of("source_a.tap.yml", Workspaces.cdcSourceYaml("source_a", sourceA, List.of(TABLE), Map.of()),
+                        "source_b.tap.yml", Workspaces.cdcSourceYaml("source_b", sourceB, List.of(TABLE), Map.of()),
+                        "target_a.tap.yml", Workspaces.targetYaml("target_a", targetA),
+                        "target_b.tap.yml", Workspaces.targetYaml("target_b", targetB),
+                        "stop_a.tap.yml", Workspaces.pipelineYaml(A, "source_a", "target_a", List.of(TABLE)),
+                        "stop_b.tap.yml", Workspaces.pipelineYaml(B, "source_b", "target_b", List.of(TABLE))));
+                control.discoverSchema("source_a", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", sourceA.toString()));
+                control.discoverSchema("source_b", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", sourceB.toString()));
+                control.lifecycle(A, LifecycleVerb.START);
+                control.lifecycle(B, LifecycleVerb.START);
+                Await.until("both old executions to deliver their baseline rows", READY,
+                        () -> control.recordsOut(A).orElse(0L) >= 1 && control.recordsOut(B).orElse(0L) >= 1
+                                && control.observedAt(B).isPresent(),
+                        () -> "A=" + control.pipelineStatus(A) + ", B=" + control.pipelineStatus(B));
+
+                try (var client = MongoClients.create(storage.cacheUri()); var config = MongoClients.create(storage.configurationUri())) {
+                    var checkpoints = client.getDatabase(new ConnectionString(storage.cacheUri()).getDatabase())
+                            .getCollection("pipeline_state");
+                    var id = new Document("_id", A);
+                    var intents = config.getDatabase(new ConnectionString(storage.configurationUri()).getDatabase())
+                            .getCollection("pipeline_intents");
+                    var before = checkpoints.find(id).first();
+                    var close = vm.classesByName(PROCESSOR)
+                            .getFirst().methodsByName("close", "()V").getFirst();
+                    assertThat(close.declaringType().classLoader().referenceType().name())
+                            .isEqualTo("org.springframework.boot.loader.launch.LaunchedClassLoader");
+                    byte[] originalCode = close.bytecodes();
+                    var request = vm.eventRequestManager().createBreakpointRequest(close.location());
+                    request.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
+                    request.enable();
+                    control.stop(A, false);
+                    var held = awaitOriginalClose(vm);
+                    try {
+                        request.disable();
+                        long entered = System.nanoTime();
+                        var during = checkpoints.find(id).first();
+                        assertThat(during.getLong("epoch")).isGreaterThan(before.getLong("epoch"));
+                        assertThat(during).containsEntry("stateJson", "RUNNING").containsKey("stopReservation");
+                        assertThat(during.get("stopReservation", Document.class).getLong("jobId")).isEqualTo(held.jobId());
+                        assertThat(intents.find(id).first()).containsEntry("targetState", "STOPPED")
+                                .doesNotContainKey("stopCompletionPermit");
+                        assertThat(control.explain(A).get("pending")).isEqualTo(Map.of("reason", "STOP_PENDING"));
+                        for (int step = 0; step < 3; step++) {
+                            awaitOffset(entered, Duration.ofSeconds(step == 0 ? 0 : step == 1 ? 12 : 23));
+                            proofOfMovement(control, files, sourceB, targetB, step + 2L);
+                            assertThat(checkpoints.find(id).first().getString("stateJson")).isEqualTo("RUNNING");
+                        }
+                        assertThat(System.nanoTime() - entered).isLessThan(Duration.ofSeconds(30).toNanos());
+                        awaitOffset(entered, Duration.ofSeconds(30));
+                        assertThat(checkpoints.find(id).first().getString("stateJson")).isEqualTo("RUNNING");
+                        assertThat(control.explain(A).get("pending")).isEqualTo(Map.of("reason", "STOP_PENDING"));
+                        assertThat(close.isObsolete()).isFalse();
+                        assertThat(close.bytecodes()).containsExactly(originalCode);
+                    } finally {
+                        held.events().resume();
+                    }
+                    Await.until("the held job and capture to finish before STOPPED is published", READY,
+                            () -> "STOPPED".equals(checkpoints.find(id).first().getString("stateJson"))
+                                    && !checkpoints.find(id).first().containsKey("stopReservation")
+                                    && !intents.find(id).first().containsKey("stopCompletionPermit")
+                                    && control.state(A).filter(PipelineState.STOPPED::equals).isPresent(),
+                            () -> String.valueOf(checkpoints.find(id).first()));
+                }
+            } finally {
+                vm.dispose();
+            }
+        }
+    }
+
+    private static VirtualMachine connect(int port) throws Exception {
+        var attach = Bootstrap.virtualMachineManager().attachingConnectors().stream()
+                .filter(connector -> connector.name().equals("com.sun.jdi.SocketAttach")).findFirst().orElseThrow();
+        var arguments = attach.defaultArguments();
+        arguments.get("hostname").setValue("127.0.0.1");
+        arguments.get("port").setValue(Integer.toString(port));
+        arguments.get("timeout").setValue("10000");
+        return attach.attach(arguments);
+    }
+
+    private record HeldClose(EventSet events, long jobId) { }
+
+    private static HeldClose awaitOriginalClose(VirtualMachine vm) throws Exception {
+        long deadline = System.nanoTime() + READY.toNanos();
+        while (System.nanoTime() < deadline) {
+            EventSet events = vm.eventQueue().remove(1000);
+            if (events == null) continue;
+            boolean held = false;
+            try {
+                for (var event : events) {
+                    if (!(event instanceof BreakpointEvent hit)) continue;
+                    var tasklet = hit.thread().frames().stream()
+                            .filter(frame -> frame.location().declaringType().name()
+                                    .equals("com.hazelcast.jet.impl.execution.ProcessorTasklet")
+                                    && frame.location().method().name().equals("closeProcessor")).findFirst().orElseThrow();
+                    var context = (ObjectReference) field(tasklet.thisObject(), "context");
+                    var job = (ObjectReference) field(context, "jobConfig");
+                    if (!A.equals(((StringReference) field(job, "name")).value())) continue;
+                    assertThat(((StringReference) field(context, "vertexName")).value()).isEqualTo("source_a");
+                    assertThat(events.suspendPolicy()).isEqualTo(EventRequest.SUSPEND_EVENT_THREAD);
+                    held = true;
+                    return new HeldClose(events, ((LongValue) field(context, "jobId")).value());
+                }
+            } finally {
+                if (!held) events.resume();
+            }
+        }
+        throw new AssertionError("the original source tasklet did not enter close");
+    }
+
+    private static Value field(ObjectReference owner, String name) {
+        var field = owner.referenceType().allFields().stream().filter(candidate -> candidate.name().equals(name))
+                .findFirst().orElseThrow();
+        return owner.getValue(field);
+    }
+
+    private static void proofOfMovement(ControlPlane control, FileEndpoints files, Path source, Path target, long id) {
+        long before = control.recordsOut(B).orElseThrow();
+        Instant observed = control.observedAt(B).orElseThrow();
+        files.insert(EndpointAddress.uri(source.toString()), TABLE, List.of(Map.of("id", id, "seq", id)));
+        Await.until("independent target, records.out and observedAt to advance", Duration.ofSeconds(7),
+                () -> files.fetch(EndpointAddress.uri(target.toString()), TABLE, Map.of("id", id)).isPresent()
+                        && control.recordsOut(B).orElse(0L) > before
+                        && control.observedAt(B).filter(observed::isBefore).isPresent(),
+                () -> String.valueOf(control.pipelineStatus(B)));
+    }
+
+    private static void awaitOffset(long entered, Duration elapsed) throws InterruptedException {
+        long remaining = entered + elapsed.toNanos() - System.nanoTime();
+        if (remaining > 0) Thread.sleep(Duration.ofNanos(remaining));
+    }
+}

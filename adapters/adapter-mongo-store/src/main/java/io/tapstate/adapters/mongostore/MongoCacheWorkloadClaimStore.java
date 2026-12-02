@@ -490,6 +490,7 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
                     if (advanced.isPresent()) {
                         var access = new MongoCachePipelineAccess(client, database, storedScope(session, expected.key()), null, requireActive);
                         var row = access.state(session, true);
+                        if (MongoStopReservation.read(row) != null) throw claimFenced();
                         access.updateState(session, row, MongoResumeMetrics.advance(row, WorkloadClaimFence.from(expected),
                                 WorkloadClaimFence.from(advanced.orElseThrow()), revision), false);
                     }
@@ -501,6 +502,7 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
                 var access = new MongoCachePipelineAccess(client, database, retained, null, requireActive);
                 var state = access.stateRow(session);
                 access.requirePreparedClaim(advanced.row());
+                if (MongoStopReservation.read(state) != null) throw claimFenced();
                 access.updateState(session, state, MongoResumeMetrics.advance(state, WorkloadClaimFence.from(expected),
                         WorkloadClaimFence.from(advanced.claim()), revision), false);
                 return Optional.of(advanced.claim());

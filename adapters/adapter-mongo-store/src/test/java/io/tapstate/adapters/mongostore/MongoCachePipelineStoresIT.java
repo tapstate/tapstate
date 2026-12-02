@@ -20,6 +20,7 @@ import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.DeadlineWorkloadClaimStore;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.StateStore;
 import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
@@ -400,6 +401,40 @@ class MongoCachePipelineStoresIT {
             assertThat(states.compareAndSwap("orders", 1, "PAUSED", AT)).isInstanceOf(CasOutcome.Applied.class);
             observations.save(observation(PipelineState.PAUSED), 2);
             assertThat(observations.read("orders").orElseThrow().state()).isEqualTo(PipelineState.PAUSED);
+        });
+    }
+
+    @Test void aStopReservationSurvivesTakeoverUntilItsExactCompletionIsRetired() {
+        withFixture(f -> {
+            var id = SCOPE.pipelineId();
+            var states = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE);
+            assertThat(states.compareAndSwap(id, 0, "RUNNING", AT)).isInstanceOf(CasOutcome.Applied.class);
+            var reservationStore = (StateStore.StopReservations) states;
+            var old = reservationStore.readStop(id);
+            var permit = new io.tapstate.spi.store.StopReservation.StopPermit(5, 2, UUID.randomUUID());
+            var subject = new io.tapstate.spi.store.StopReservation.Subject(123L, SCOPE, f.fence());
+            var reservation = new io.tapstate.spi.store.StopReservation(permit, subject, 1L, false);
+            assertThat(reservationStore.reserveStop(id, old, reservation)).isInstanceOf(CasOutcome.Applied.class);
+            assertThat(states.read(id).orElseThrow().stateJson()).isEqualTo("RUNNING");
+            assertThat(states.compareAndSwap(id, 2, "STOPPED", AT)).isEqualTo(new CasOutcome.Fenced(2));
+
+            var claims = f.domain().workloadClaims(BUSINESS);
+            claims.release(claims.read(KEY).orElseThrow().claim());
+            var owner = new WorkloadOwner("node-b", "boot-b");
+            var next = WorkloadClaimFence.from(claims.acquirePipeline(SCOPE, owner, 1, Duration.ofSeconds(30)).claim());
+            assertCode(() -> reservationStore.completeStop(id, permit, AT), IoError.WORKLOAD_CLAIM_FENCED);
+            var takeover = (StateStore.StopReservations) f.domain().pipelineStates(SCOPE, next, ACTIVE);
+            assertThat(takeover.readStop(id).reservation()).isEqualTo(reservation);
+            var wrong = new io.tapstate.spi.store.StopReservation.StopPermit(5, 2, UUID.randomUUID());
+            assertThat(takeover.completeStop(id, wrong, AT)).isEqualTo(new CasOutcome.Fenced(2));
+            var settled = takeover.completeStop(id, permit, AT.plusSeconds(1));
+            assertThat(settled).isInstanceOf(CasOutcome.Applied.class);
+            assertThat(takeover.completeStop(id, permit, AT.plusSeconds(2))).isEqualTo(settled);
+            assertThat(takeover.readStop(id).checkpoint().stateJson()).isEqualTo("STOPPED");
+            var completed = takeover.readStop(id).reservation();
+            assertThat(completed.completed()).isTrue();
+            assertThat(takeover.retireStop(id, completed)).isTrue();
+            assertThat(takeover.completeStop(id, permit, AT)).isEqualTo(new CasOutcome.Fenced(3));
         });
     }
 

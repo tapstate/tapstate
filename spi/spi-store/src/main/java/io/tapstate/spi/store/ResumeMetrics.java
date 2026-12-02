@@ -120,7 +120,11 @@ public final class ResumeMetrics {
         }
     }
 
-    public record Checkpoint(CheckpointDoc state, Binding applied, long unavailableRevision, Prior prior) {
+    public record Checkpoint(CheckpointDoc state, Binding applied, long unavailableRevision, Prior prior,
+            StopReservation stopReservation) {
+        public Checkpoint(CheckpointDoc state, Binding applied, long unavailableRevision, Prior prior) {
+            this(state, applied, unavailableRevision, prior, null);
+        }
         public Checkpoint(CheckpointDoc state, Binding applied, long unavailableRevision) {
             this(state, applied, unavailableRevision, null);
         }

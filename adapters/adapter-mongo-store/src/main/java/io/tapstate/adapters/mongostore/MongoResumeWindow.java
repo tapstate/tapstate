@@ -125,6 +125,6 @@ final class MongoResumeWindow {
             }
         }
         return new ResumeMetrics.Checkpoint(MongoStateStore.toCheckpoint(state), binding,
-                MongoResumeMetrics.unavailableRevision(state), prior);
+                MongoResumeMetrics.unavailableRevision(state), prior, MongoStopReservation.read(state));
     }
 }
