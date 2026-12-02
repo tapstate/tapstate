@@ -22,8 +22,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * How an embed's {@code orOn} alternatives compile, and how the lookup made for one treats a null key.
@@ -128,9 +126,17 @@ class AnAlternativeKeyThatIsNullMatchesNothingTest {
                 });
     }
 
-    @ParameterizedTest
-    @ValueSource(ints = {LookupProcessor.REGISTRATIONS, LookupProcessor.ROWS})
-    void anIncompleteCompositeAlternativeDoesNotFileOrWake(int ordinal) throws Exception {
+    @Test
+    void anIncompleteCompositeAlternativeDoesNotRegisterAReferrer() throws Exception {
+        assertIncompleteCompositeAlternativeDoesNotFileOrWake(LookupProcessor.REGISTRATIONS);
+    }
+
+    @Test
+    void anIncompleteCompositeAlternativeDoesNotFileAWatchedRow() throws Exception {
+        assertIncompleteCompositeAlternativeDoesNotFileOrWake(LookupProcessor.ROWS);
+    }
+
+    private static void assertIncompleteCompositeAlternativeDoesNotFileOrWake(int ordinal) throws Exception {
         var lookup = compositeLookup();
         HeapNestStore<Map<String, Object>> rows = new HeapNestStore<>();
         HeapNestStore<Set<Object>> references = new HeapNestStore<>();
