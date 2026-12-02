@@ -1,8 +1,10 @@
 package io.tapstate.control.core;
 
+import io.tapstate.control.core.HistoryAggregator.CounterBoundary;
 import io.tapstate.control.core.HistoryAggregator.Emitted;
 import io.tapstate.control.core.HistoryAggregator.EmittedGap;
 import io.tapstate.control.core.HistoryCursorCodec.QueryBinding;
+import io.tapstate.control.core.HistoryCursorCodec.RawCounterStart;
 import io.tapstate.control.core.HistoryCursorCodec.State;
 import io.tapstate.control.core.PipelineMetricsHistory.Consistency;
 import io.tapstate.control.core.PipelineMetricsHistory.Gap;
@@ -36,6 +38,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Supplier;
 
 /** The bounded, store-backed query service behind {@code pipeline.metrics.history}. */
 public final class PipelineHistoryQueryService {
@@ -47,6 +50,7 @@ public final class PipelineHistoryQueryService {
 
     private static final String PIPELINE_KIND = "pipeline";
     private static final BigDecimal NANOS_PER_SECOND = BigDecimal.valueOf(1_000_000_000L);
+    private static final int COUNTER_START_LOOKBACK_INTERVALS = 32;
 
     private final ArtifactQueryService artifacts;
     private final RateHistoryStore history;
@@ -129,14 +133,21 @@ public final class PipelineHistoryQueryService {
             return measured(empty, cost);
         }
 
+        CounterBoundary counterBoundary = new CounterBoundary(sampleInterval);
+        if (frozen.rawCounterStart() != null && predecessor != null) {
+            counterBoundary.resume(frozen.rawCounterStart());
+        } else {
+            counterBoundary.begin(predecessor, earlierCounterStart(frozen, binding.pipelineId(), predecessor, cost));
+        }
         Projection projection = rawProjection(page.entries(), predecessor,
                 frozen.afterKey() == null ? StartReason.WINDOW_START : StartReason.CONTINUATION,
-                frozen.from(), frozen.to(), normalized.tables(), missingCdcBaseline(frozen, predecessor));
+                frozen.from(), frozen.to(), normalized.tables(), missingCdcBaseline(frozen, predecessor),
+                counterBoundary);
         String next = null;
         if (page.hasMore() && !page.entries().isEmpty()) {
             Entry last = page.entries().getLast();
             next = cursors.issue(binding, frozen.from(), frozen.to(), frozen.cutoff(),
-                    last.key(), last.sample().observedAt());
+                    last.key(), last.sample().observedAt(), counterBoundary.cursorStart());
         }
         List<Segment> segments = segments(projection.points());
         List<Gap> gaps = relatedGaps(projection.points(), projection.gaps());
@@ -153,7 +164,10 @@ public final class PipelineHistoryQueryService {
                 effective.duration(), sampleInterval, normalized.tables(),
                 frozen.afterKey() == null ? StartReason.WINDOW_START : StartReason.CONTINUATION,
                 binding.limit() + 1);
-        aggregator.begin(predecessor, missingCdcBaseline(frozen, predecessor));
+        boolean missingBaseline = missingCdcBaseline(frozen, predecessor);
+        RawCounterStart cursorStart = missingBaseline ? null : frozen.rawCounterStart();
+        aggregator.begin(predecessor, missingBaseline, cursorStart,
+                cursorStart == null ? earlierCounterStart(frozen, binding.pipelineId(), predecessor, cost) : null);
 
         Key after = frozen.afterKey();
         boolean storeHasMore = true;
@@ -202,7 +216,7 @@ public final class PipelineHistoryQueryService {
         if (hasMore && !emitted.isEmpty()) {
             Emitted last = emitted.getLast();
             next = cursors.issue(binding, frozen.from(), frozen.to(), frozen.cutoff(),
-                    last.resumeAfter(), last.resumeAt());
+                    last.resumeAfter(), last.resumeAt(), last.counterStart());
         }
         List<Segment> segments = segments(emitted);
         List<Gap> gaps = relatedGaps(emitted, all.gaps());
@@ -218,6 +232,65 @@ public final class PipelineHistoryQueryService {
         // An older fallback can support clipped throughput, but a discrete CDC delta
         // from that fallback could include deliveries already attributed to the previous page.
         return afterKey != null && (predecessor == null || !afterKey.equals(predecessor.key()));
+    }
+
+    private Supplier<Instant> earlierCounterStart(Frozen frozen, String pipelineId, Entry predecessor, Cost cost) {
+        if (frozen.afterKey() == null || predecessor == null || predecessor.sample().countingSince() != null
+                || predecessor.sample().observedAt().isBefore(frozen.from())) {
+            return null;
+        }
+        // A continuation only needs this context if a known start arrives before the next gap.
+        return () -> counterStartBeforeCursor(frozen, pipelineId, predecessor, cost);
+    }
+
+    private Instant counterStartBeforeCursor(Frozen frozen, String pipelineId, Entry cursor, Cost cost) {
+        Duration step = sampleInterval.multipliedBy(COUNTER_START_LOOKBACK_INTERVALS);
+        int pageSize = Math.min(rawBatchSize, COUNTER_START_LOOKBACK_INTERVALS);
+        RateSample next = cursor.sample();
+        // Include earlier keys at the cursor timestamp, including in millisecond-precision stores.
+        Instant upper = min(frozen.to(), next.observedAt().plusMillis(1));
+        // Look backward in bounded time ranges while retaining the store's ascending order within each range.
+        while (upper.isAfter(frozen.from())) {
+            Instant lower = max(frozen.from(), upper.minus(step));
+            CounterBoundary boundary = new CounterBoundary(sampleInterval);
+            RateSample first = null;
+            RateSample last = null;
+            boolean foundContext = false;
+            Key after = null;
+            Page page;
+            scan: do {
+                page = history.readPage(pipelineId, lower, upper, after, pageSize);
+                cost.lookbackPage(page);
+                requireScanBudget(cost);
+                for (Entry entry : page.entries()) {
+                    if (HistoryAggregator.compare(entry.key(), cursor.key()) >= 0) break scan;
+                    RateSample sample = entry.sample();
+                    if (first == null) first = sample;
+                    StartReason reason = boundary.advance(last, sample);
+                    foundContext |= reason != null || sample.countingSince() != null;
+                    last = sample;
+                }
+                after = page.lastKey().orElse(null);
+            } while (page.hasMore());
+            if (last != null) {
+                if (boundary.advance(last, next) != null) return null;
+                if (foundContext) return boundary.lastKnownStart();
+                next = first;
+            } else if (boundary.isGap(lower, next.observedAt())) {
+                return null;
+            }
+            upper = lower;
+        }
+        cost.storeReads++;
+        Optional<Entry> beforeWindow = history.predecessor(pipelineId, frozen.from());
+        beforeWindow.ifPresent(ignored -> cost.rawDocumentsScanned++);
+        requireScanBudget(cost);
+        RateSample before = retained(beforeWindow, frozen).map(Entry::sample).orElse(null);
+        if (before == null) return null;
+        CounterBoundary boundary = new CounterBoundary(sampleInterval);
+        boundary.advance(null, before);
+        boundary.advance(before, next);
+        return boundary.lastKnownStart();
     }
 
     private Entry boundaryBefore(Normalized normalized, Frozen frozen, Cost cost) {
@@ -287,7 +360,7 @@ public final class PipelineHistoryQueryService {
         if (normalized.cursor() != null) {
             State state = cursors.read(normalized.cursor(), normalized.binding());
             return new Frozen(state.effectiveFrom(), state.effectiveTo(), state.retentionCutoff(),
-                    state.afterKey(), state.resumeAt());
+                    state.afterKey(), state.resumeAt(), state.rawCounterStart());
         }
         Instant now = clock.instant();
         Instant cutoff = now.minus(history.retention());
@@ -296,7 +369,7 @@ public final class PipelineHistoryQueryService {
         if (effectiveFrom.isAfter(effectiveTo)) {
             effectiveFrom = effectiveTo;
         }
-        return new Frozen(effectiveFrom, effectiveTo, cutoff, null, effectiveFrom);
+        return new Frozen(effectiveFrom, effectiveTo, cutoff, null, effectiveFrom, null);
     }
 
     private void requirePipeline(String pipelineId) {
@@ -339,8 +412,8 @@ public final class PipelineHistoryQueryService {
         return EffectiveHistoryResolution.PT6H;
     }
 
-    private Projection rawProjection(List<Entry> entries, Entry predecessor, StartReason initialReason,
-            Instant from, Instant to, List<String> tables, boolean skipFirstCdc) {
+    private static Projection rawProjection(List<Entry> entries, Entry predecessor, StartReason initialReason,
+            Instant from, Instant to, List<String> tables, boolean skipFirstCdc, CounterBoundary counterBoundary) {
         List<Emitted> points = new ArrayList<>();
         List<EmittedGap> gaps = new ArrayList<>();
         Entry previous = predecessor;
@@ -349,9 +422,9 @@ public final class PipelineHistoryQueryService {
         for (Entry current : entries) {
             RateSample left = previous == null ? null : previous.sample();
             RateSample right = current.sample();
-            StartReason boundary = left == null ? null : boundary(left, right);
+            StartReason boundary = counterBoundary.advance(left, right);
             Instant startup = HistoryAggregator.startupBaseline(left, right, from, boundary);
-            if (boundary != null && startup == null) {
+            if (boundary != null) {
                 segment++;
                 reason = boundary;
                 if (boundary == StartReason.GAP) {
@@ -376,7 +449,7 @@ public final class PipelineHistoryQueryService {
         var cdcReading = HistoryAggregator.cdcReading(cdc.count(), cdc.totalMillis());
         Instant end = right.observedAt();
         List<Lag> lag = lag(right, tables);
-        if (left == null || boundary != null && startup == null) {
+        if (left == null || (boundary != null && startup == null)) {
             return new Point(end, end, null, null, lag, cdcReading);
         }
 
@@ -386,26 +459,6 @@ public final class PipelineHistoryQueryService {
         Rate bytes = rawRate(HistoryAggregator.outboundGrowth(left, right, HistoryAggregator.BYTES_OUT, startup), elapsed);
         Instant start = records == null && bytes == null ? end : baseline;
         return new Point(start, end, records, bytes, lag, cdcReading);
-    }
-
-    private StartReason boundary(RateSample left, RateSample right) {
-        Duration elapsed = Duration.between(left.observedAt(), right.observedAt());
-        if (!elapsed.isNegative() && !elapsed.isZero()
-                && elapsed.compareTo(sampleInterval.multipliedBy(2)) >= 0) {
-            return StartReason.GAP;
-        }
-        if (!Objects.equals(left.countingSince(), right.countingSince())
-                || decreased(left, right, HistoryAggregator.RECORDS_OUT)
-                || decreased(left, right, HistoryAggregator.BYTES_OUT)) {
-            return StartReason.COUNTER_RESET;
-        }
-        return null;
-    }
-
-    private static boolean decreased(RateSample left, RateSample right, String counter) {
-        Long before = left.counters().get(counter);
-        Long after = right.counters().get(counter);
-        return before != null && after != null && after < before;
     }
 
     private static Rate rawRate(Long growth, Duration elapsed) {
@@ -516,7 +569,8 @@ public final class PipelineHistoryQueryService {
     private record Normalized(QueryBinding binding, List<String> tables, String cursor) {
     }
 
-    private record Frozen(Instant from, Instant to, Instant cutoff, Key afterKey, Instant resumeAt) {
+    private record Frozen(Instant from, Instant to, Instant cutoff, Key afterKey, Instant resumeAt,
+            RawCounterStart rawCounterStart) {
     }
 
     private record Projection(List<Emitted> points, List<EmittedGap> gaps) {
@@ -526,8 +580,19 @@ public final class PipelineHistoryQueryService {
         private int storeReads;
         private int rawDocumentsScanned;
         private int peakRawEntriesHeld;
+        private int pageEntries;
 
         void page(Page page, int boundaryHeld) {
+            pageEntries = page.entries().size();
+            countPage(page, boundaryHeld);
+        }
+
+        void lookbackPage(Page page) {
+            // The active predecessor, the cursor sample and the range edges may still be held.
+            countPage(page, pageEntries + 5);
+        }
+
+        private void countPage(Page page, int boundaryHeld) {
             storeReads++;
             rawDocumentsScanned += page.entries().size() + (page.hasMore() ? 1 : 0);
             peakRawEntriesHeld = Math.max(peakRawEntriesHeld, page.entries().size() + boundaryHeld);
