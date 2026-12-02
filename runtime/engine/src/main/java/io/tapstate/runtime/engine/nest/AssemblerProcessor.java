@@ -408,7 +408,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         this.store = Objects.requireNonNull(store, "store");
         this.rootBatch = store instanceof MapNestStore<?> map && map.batchesRoots() && hasDirectOwnedSnapshotShape()
-                ? new RootStateBatch(store, System::nanoTime) : null;
+                ? new RootStateBatch(store, clock) : null;
         this.outputStream = Objects.requireNonNull(outputStream, "outputStream");
         this.sending = Objects.requireNonNull(sending, "sending");
         this.batchDeepSnapshots = vertex.pathId().isEmpty() && sending.foldingAllowed()
@@ -744,7 +744,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 || !(item instanceof Envelope event)
                 || event.op() == io.tapstate.core.event.Op.READ || event.op() == io.tapstate.core.event.Op.DDL) return null;
         Map<String, Object> row = NestKeys.rowOf(event);
-        List<Object> key = NestKeys.valuesOf(row, edge.keyFields(), vertex.mapName());
+        List<Object> key = NestKeys.stateKeyOf(row, edge.keyFields(), vertex.mapName(), event.src(), "parent link");
         Map<String, Object> before = NestKeys.replacedRow(edge, event);
         if (before != null && (!key.equals(NestKeys.valuesOf(before, edge.keyFields(), vertex.mapName()))
                 || !NestKeys.valuesOf(row, edge.elementKey(), vertex.mapName())
@@ -811,7 +811,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             Map<Object, Touched> touched) {
         boolean leaving = payload instanceof Tuple2<?, ?>;
         Envelope event = leaving ? (Envelope) ((Tuple2<?, ?>) payload).f1() : (Envelope) payload;
-        var destination = NestKeys.valuesOf(event.after(), vertex.partitionKey(), vertex.mapName());
+        var destination = NestKeys.stateKeyOf(event.after(), vertex.partitionKey(), vertex.mapName(),
+                event.src(), "root identity");
         Object local = leaving ? ((Tuple2<?, ?>) payload).f0() : destination;
         var order = NestKeys.orderOf(event);
         Touched document = movedRoot(local, event, order, touched);
@@ -965,7 +966,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                     || (event.after() == null && event.before() == null)) break;
             Object key;
             try {
-                key = NestKeys.valuesOf(NestKeys.rowOf(event), vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
+                key = NestKeys.stateKeyOf(NestKeys.rowOf(event), vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
             } catch (TapstateException invalidRow) {
                 // Report a malformed row only when ordinary processing reaches it.
                 break;
@@ -1009,7 +1010,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                     || (event.after() == null && event.before() == null)) break;
             Object key;
             try {
-                key = NestKeys.valuesOf(NestKeys.rowOf(event), vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
+                key = NestKeys.stateKeyOf(NestKeys.rowOf(event), vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
             } catch (TapstateException invalidRow) {
                 break;
             }
@@ -1085,7 +1086,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         for (Object item : inbox) {
             if (!(item instanceof Envelope event) || event.op() != io.tapstate.core.event.Op.READ
                     || rows.size() == DrainFolding.MAX_KEYS_HELD) break;
-            Object key = NestKeys.valuesOf(NestKeys.rowOf(event), edge.keyFields(), vertex.mapName(), event.src(), "parent link");
+            Object key = NestKeys.stateKeyOf(NestKeys.rowOf(event), edge.keyFields(), vertex.mapName(), event.src(), "parent link");
             long weight = PayloadBytes.of(event);
             if ((!keys.contains(key) && keys.size() == RootWrites.KEYS)
                     || (!rows.isEmpty() && weight > RootWrites.BYTES - inputBytes)) break;
@@ -1152,7 +1153,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             if (++examined > MAX_SNAPSHOT_LOOKAHEAD) return false;
             if (!(item instanceof Envelope event) || event.op() != io.tapstate.core.event.Op.READ) return false;
             try {
-                Object key = NestKeys.valuesOf(NestKeys.rowOf(event), vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
+                Object key = NestKeys.stateKeyOf(NestKeys.rowOf(event), vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
                 if (candidates.contains(key) && !seen.add(key)) return false;
             } catch (TapstateException invalidRow) {
                 // The ordinary path reports a malformed row at its original point in the drain.
@@ -1168,7 +1169,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         for (Object item : inbox) {
             if (!(item instanceof Envelope event) || event.op() != io.tapstate.core.event.Op.READ
                     || rows.size() == RootWrites.KEYS) return rows;
-            Object key = NestKeys.valuesOf(NestKeys.rowOf(event), vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
+            Object key = NestKeys.stateKeyOf(NestKeys.rowOf(event), vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
             if (rows.containsKey(key)) return rows;
             long weight = PayloadBytes.of(event);
             if (!rows.isEmpty() && weight > RootWrites.BYTES - bytes) return rows;
@@ -1444,12 +1445,12 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             return;
         }
         ElementRef ref = new ElementRef(edge.pathId(), null,
-                NestKeys.valuesOf(row, edge.elementKey(), vertex.mapName(), event.src(), "array element"), null);
+                NestKeys.valuesOf(row, edge.elementKey(), vertex.mapName()), null);
         Map<String, Object> was = NestKeys.replacedRow(edge, event);
         ElementRef from = was == null ? null
-                : new ElementRef(edge.pathId(), null, NestKeys.valuesOf(was, edge.elementKey(), vertex.mapName(), event.src(), "array element"), null);
-        List<Object> joining = NestKeys.valuesOf(row, edge.keyFields(), vertex.mapName(), event.src(), "parent link");
-        List<Object> leaving = was == null ? null : NestKeys.valuesOf(was, edge.keyFields(), vertex.mapName(), event.src(), "parent link");
+                : new ElementRef(edge.pathId(), null, NestKeys.valuesOf(was, edge.elementKey(), vertex.mapName()), null);
+        List<Object> joining = NestKeys.stateKeyOf(row, edge.keyFields(), vertex.mapName(), event.src(), "parent link");
+        List<Object> leaving = was == null ? null : NestKeys.stateKeyOf(was, edge.keyFields(), vertex.mapName(), event.src(), "parent link");
         boolean departed = leaving != null && !leaving.equals(joining);
         // Which document this copy is about is the key it was routed on, not the key its row now names. The
         // departure copy was sent here by what the row is leaving, so that is the document this instance
@@ -1494,9 +1495,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      */
     private void handleRoot(NestInbound edge, boolean departure, Envelope event, Map<String, Object> row, SourceOrder order,
             Map<Object, Touched> touched) {
-        List<Object> key = NestKeys.valuesOf(row, vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
+        List<Object> key = NestKeys.stateKeyOf(row, vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
         Map<String, Object> was = NestKeys.replacedRow(edge, event);
-        List<Object> leaving = was == null ? null : NestKeys.valuesOf(was, vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
+        List<Object> leaving = was == null ? null : NestKeys.stateKeyOf(was, vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
         boolean movedKey = leaving != null && !leaving.equals(key);
         if (departure) {
             if (movedKey) {

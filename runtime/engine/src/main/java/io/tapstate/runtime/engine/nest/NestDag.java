@@ -295,7 +295,8 @@ public final class NestDag {
             Object item = RootMoveAcks.payload(wrapped);
             if (item instanceof SettledPositions) return SETTLED_POSITIONS_LANE;
             if (item instanceof Tuple2<?, ?> departure) return departure.f0();
-            return NestKeys.valuesOf(NestKeys.rowOf((Envelope) item), keyFields, namespace);
+            Envelope event = (Envelope) item;
+            return NestKeys.stateKeyOf(NestKeys.rowOf(event), keyFields, namespace, event.src(), "partition routing");
         };
         dag.edge(width.into(Edge.from(owners, 0).to(destination, ordinal), destination.getName(), key));
     }
@@ -514,7 +515,7 @@ public final class NestDag {
         return item -> {
             if (item instanceof SettledPositions) return SETTLED_POSITIONS_LANE;
             Envelope event = (Envelope) item;
-            return NestKeys.valuesOf(NestKeys.rowOf(event), fields, namespace, event.src(), "partition routing");
+            return NestKeys.stateKeyOf(NestKeys.rowOf(event), fields, namespace, event.src(), "partition routing");
         };
     }
 
@@ -531,7 +532,7 @@ public final class NestDag {
             }
             Envelope event = (Envelope) item;
             Map<String, Object> was = event.before();
-            return NestKeys.valuesOf(was == null ? NestKeys.rowOf(event) : was, fields, namespace,
+            return NestKeys.stateKeyOf(was == null ? NestKeys.rowOf(event) : was, fields, namespace,
                     event.src(), "departure routing");
         };
     }

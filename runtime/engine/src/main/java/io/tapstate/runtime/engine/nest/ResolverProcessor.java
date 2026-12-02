@@ -526,13 +526,13 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
         var row = NestKeys.rowOf(event);
         var before = NestKeys.replacedRow(edge, event);
         if (!edge.pathId().equals(vertex.pathId())) {
-            return before == null || NestKeys.valuesOf(row, edge.keyFields(), vertex.mapName(), event.src(), "parent link")
-                    .equals(NestKeys.valuesOf(before, edge.keyFields(), vertex.mapName(), event.src(), "parent link"));
+            return before == null || NestKeys.valuesOf(row, edge.keyFields(), vertex.mapName())
+                    .equals(NestKeys.valuesOf(before, edge.keyFields(), vertex.mapName()));
         }
-        var key = NestKeys.valuesOf(row, vertex.partitionKey(), vertex.mapName(), event.src(), "resolver identity");
-        if (before != null && (!key.equals(NestKeys.valuesOf(before, vertex.partitionKey(), vertex.mapName(), event.src(), "resolver identity"))
-                || !NestKeys.valuesOf(row, vertex.parentKeyFields(), vertex.mapName(), event.src(), "parent link")
-                        .equals(NestKeys.valuesOf(before, vertex.parentKeyFields(), vertex.mapName(), event.src(), "parent link")))) return false;
+        var key = NestKeys.stateKeyOf(row, vertex.partitionKey(), vertex.mapName(), event.src(), "resolver identity");
+        if (before != null && (!key.equals(NestKeys.valuesOf(before, vertex.partitionKey(), vertex.mapName()))
+                || !NestKeys.valuesOf(row, vertex.parentKeyFields(), vertex.mapName())
+                        .equals(NestKeys.valuesOf(before, vertex.parentKeyFields(), vertex.mapName())))) return false;
 
         // Taking in a parked subtree writes and deletes across two namespaces. It keeps its own
         // synchronous handoff path, starting only after all preceding states have committed.
@@ -639,9 +639,9 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
             }
             own(edge, event, row, touched);
         } else {
-            List<Object> parent = NestKeys.valuesOf(row, edge.keyFields(), vertex.mapName(), event.src(), "parent link");
+            List<Object> parent = NestKeys.stateKeyOf(row, edge.keyFields(), vertex.mapName(), event.src(), "parent link");
             Map<String, Object> was = NestKeys.replacedRow(edge, event);
-            List<Object> parentBefore = was == null ? null : NestKeys.valuesOf(was, edge.keyFields(), vertex.mapName(), event.src(), "parent link");
+            List<Object> parentBefore = was == null ? null : NestKeys.stateKeyOf(was, edge.keyFields(), vertex.mapName(), event.src(), "parent link");
             Object parentWas = was == null ? null : parentIdentity(edge, parentBefore);
             NestElement arriving = departing(
                     element(edge, event, row, parentIdentity(edge, parent), null, was, parentWas),
@@ -689,8 +689,8 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
     private void own(NestInbound edge, Envelope event, Map<String, Object> row,
             Map<Object, ResolverState> touched) {
         SourceOrder order = NestKeys.orderOf(event);
-        List<Object> key = NestKeys.valuesOf(row, vertex.partitionKey(), vertex.mapName(), event.src(), "resolver identity");
-        List<Object> parent = NestKeys.valuesOf(row, vertex.parentKeyFields(), vertex.mapName(), event.src(), "parent link");
+        List<Object> key = NestKeys.stateKeyOf(row, vertex.partitionKey(), vertex.mapName(), event.src(), "resolver identity");
+        List<Object> parent = NestKeys.stateKeyOf(row, vertex.parentKeyFields(), vertex.mapName(), event.src(), "parent link");
         ResolverState state = stateFor(key, touched);
         // Asked before anything goes out, because what this level sends on has to agree with what it kept.
         // The entry rejects a row it has already moved past - a replay resuming below a reparent is the
@@ -702,7 +702,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
             return;
         }
         Map<String, Object> was = NestKeys.replacedRow(edge, event);
-        List<Object> parentBefore = was == null ? null : NestKeys.valuesOf(was, vertex.parentKeyFields(), vertex.mapName(), event.src(), "parent link");
+        List<Object> parentBefore = was == null ? null : NestKeys.stateKeyOf(was, vertex.parentKeyFields(), vertex.mapName(), event.src(), "parent link");
         Object parentWas = was == null ? null : parentIdentity(edge, parentBefore);
         NestElement arriving = departing(
                 element(edge, event, row, parentIdentity(edge, parent), key, was, parentWas),
@@ -768,6 +768,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
         if (leaving.equals(joining)) {
             return;
         }
+        NestKeys.requireStateKey(leaving, vertex.partitionKey(), vertex.mapName(), event.src(), "resolver identity");
         ResolverState leftBehind = stateFor(leaving, touched);
         // The value this row answered to is unclaimed now, and the entry it declared may not go on
         // answering for it: a child naming it afterwards would be placed under a parent no row carries,
@@ -781,6 +782,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
         if (waiting.isEmpty()) {
             return;
         }
+        NestKeys.requireStateKey(joining, vertex.partitionKey(), vertex.mapName(), event.src(), "resolver identity");
         ParkedSubtree.At at = new ParkedSubtree.At(vertex.pathId(), joining);
         ParkedSubtree held = parking.load(at);
         ParkedSubtree now = new ParkedSubtree(waiting);

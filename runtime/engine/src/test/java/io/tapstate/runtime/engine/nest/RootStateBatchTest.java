@@ -29,7 +29,6 @@ import io.tapstate.runtime.engine.OperatorMapCoordinates;
 import io.tapstate.runtime.engine.OperatorRunManifest;
 import io.tapstate.spi.store.KeyedStateStore;
 import io.tapstate.spi.store.PipelineIntentScope;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -48,10 +47,10 @@ class RootStateBatchTest {
         var batch = new RootStateBatch(recording(commits), clock::get);
 
         batch.add("first", new RootAssembly());
-        clock.set(Duration.ofMillis(29).toNanos());
+        clock.set(29);
         batch.beforeRead("other");
         assertThat(commits).isEmpty();
-        clock.set(Duration.ofMillis(30).toNanos());
+        clock.set(30);
         batch.beforeRead("other");
         assertThat(commits).containsExactly(List.of("first"));
 
@@ -70,6 +69,36 @@ class RootStateBatchTest {
         batch.beforeRead("A");
         assertThat(commits).containsExactly(List.of("A", "B"));
         assertThat(batch.pending()).isFalse();
+    }
+
+    @Test
+    void theAssemblerUsesItsInjectedClockForTheRootBatchDeadline() throws Exception {
+        withBackedStore((topology, store, cold, counts) -> {
+            var outbox = new TestOutbox(32);
+            var clock = new AtomicLong();
+            var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc",
+                    ChainAxes.assign(List.of("policy")), Map.of(1, List.of("policy")), ReplayFloor.NONE,
+                    NestSettings.defaults(), clock::get, NestSendPolicy.within(50));
+            processor.init(outbox, new TestProcessorContext());
+            feed(processor, 0, Envelope.insert(1, "customer", row("customer_id", "C1"), null)
+                    .withOrder(NestFixtures.at(1)));
+            outbox.queue(0).clear();
+            cold.writes.clear();
+
+            clock.set(100);
+            feed(processor, 1, policy(2, "C1", "P1"));
+            // Let the system clock pass the batch deadline while the injected clock is still frozen.
+            Thread.sleep(50);
+            clock.set(129);
+            assertThat(processor.tryProcess()).isTrue();
+            assertThat(cold.writes).isEmpty();
+            assertThat(outbox.queue(0)).isEmpty();
+
+            clock.set(130);
+            assertThat(processor.tryProcess()).isTrue();
+            assertThat(cold.writes).containsExactly(1);
+            assertThat(outbox.queue(0)).hasSize(1);
+        });
     }
 
     @Test

@@ -3,24 +3,22 @@ package io.tapstate.runtime.engine.nest;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
-import java.util.function.LongSupplier;
 
 /** Synchronous commit of independent root replacements. The caller releases outputs after the batch clears. */
 final class RootStateBatch {
     private static final int MAX_KEYS = 16;
-    private static final long WAIT_NANOS = TimeUnit.MILLISECONDS.toNanos(30);
+    private static final long WAIT_MILLIS = 30;
     static final long MAX_BYTES = 4L * 1024 * 1024 - 16L * 1024;
 
     private final NestStore<RootAssembly> store;
-    private final LongSupplier clock;
+    private final NestClock clock;
     private final boolean reuseEncoding;
     private final Map<Object, RootAssembly> states = new LinkedHashMap<>();
     private final Map<Object, byte[]> encoded = new LinkedHashMap<>();
     private long bytes;
     private long started;
 
-    RootStateBatch(NestStore<RootAssembly> store, LongSupplier clock) {
+    RootStateBatch(NestStore<RootAssembly> store, NestClock clock) {
         this.store = store;
         this.clock = clock;
         this.reuseEncoding = store instanceof MapNestStore<?> map && map.batchesRoots();
@@ -30,12 +28,8 @@ final class RootStateBatch {
         return !states.isEmpty();
     }
 
-    long deadline() {
-        return started + WAIT_NANOS;
-    }
-
     boolean due() {
-        return pending() && clock.getAsLong() - deadline() >= 0;
+        return pending() && clock.millis() - started >= WAIT_MILLIS;
     }
 
     boolean contains(Object key) {
@@ -48,7 +42,7 @@ final class RootStateBatch {
     }
 
     void add(Object key, RootAssembly state) {
-        long arrival = clock.getAsLong();
+        long arrival = clock.millis();
         byte[] prepared = reuseEncoding ? StateWaveSize.encode(state) : null;
         long weight = (prepared == null ? StateWaveSize.of(state) : prepared.length) + 1024L;
         if (pending() && bytes + weight > MAX_BYTES) {

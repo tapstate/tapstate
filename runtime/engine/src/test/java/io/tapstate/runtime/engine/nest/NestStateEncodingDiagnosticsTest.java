@@ -23,7 +23,7 @@ class NestStateEncodingDiagnosticsTest {
 
     @Test void unsupportedKeyNamesItsSourceFieldAndPurpose() {
         var row = Map.<String, Object>of("parent_id", new Bytes((byte) 4, new byte[]{1}));
-        assertThatThrownBy(() -> NestKeys.valuesOf(row, List.of("parent_id"),
+        assertThatThrownBy(() -> NestKeys.stateKeyOf(row, List.of("parent_id"),
                 "nest.test", "billing.claim", "parent link"))
                 .isInstanceOfSatisfying(TapstateException.class, failure -> {
                     assertThat(failure.code()).isEqualTo(NestError.UNSUPPORTED_KEY_TYPE);
