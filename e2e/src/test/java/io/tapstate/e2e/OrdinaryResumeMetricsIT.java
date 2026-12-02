@@ -150,7 +150,7 @@ class OrdinaryResumeMetricsIT {
                     () -> nativeOutputWindow(job).filter(window -> !window.equals(previous)));
             files.cdc(sourceAddress, TABLE, CdcOp.INSERT, 1);
             var restarted = awaitLedger(control, writes, beforeRestart, beforeRestart, previousReading.observedAt());
-            assertThat(restarted.starts()).doesNotContainAnyElementsOf(first.starts());
+            assertThat(restarted.starts()).isNotEmpty().doesNotContainAnyElementsOf(first.starts());
             assertThat(control.executionGenerationOf(PIPELINE)).contains(generation);
             assertThat(files.count(targetAddress, TABLE)).isEqualTo(6L);
         }

@@ -54,6 +54,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 /**
@@ -257,15 +258,15 @@ public final class Engine {
 
     private static final class OrdinaryMetrics {
         final long jobId;
-        volatile PausedMetrics pause;
-        volatile OrdinaryResume resume;
+        final AtomicReference<PausedMetrics> pause = new AtomicReference<>();
+        final AtomicReference<OrdinaryResume> resume = new AtomicReference<>();
 
         OrdinaryMetrics(long jobId) { this.jobId = jobId; }
     }
 
     public boolean hasOrdinaryResume(String pipelineId) {
         var state = ordinaryMetrics.get(pipelineId);
-        return state != null && state.resume != null;
+        return state != null && state.resume.get() != null;
     }
 
     public enum MetricResumeMatch { AWAITING_ORDER, RAW, CARRY }
@@ -349,12 +350,12 @@ public final class Engine {
             if (state == created) {
                 job.getFuture().whenComplete((ignored, failure) -> ordinaryMetrics.remove(pipelineId, created));
             }
-            state.pause = new PausedMetrics(revision, execution, Map.copyOf(starts));
+            state.pause.set(new PausedMetrics(revision, execution, Map.copyOf(starts)));
         }
 
         public OrdinaryResume prepareMetricResume(ResumeMetrics.Binding binding) {
             var state = ordinaryMetrics.get(pipelineId);
-            var pause = state == null || state.jobId != jobId() ? null : state.pause;
+            var pause = state == null || state.jobId != jobId() ? null : state.pause.get();
             if (pause == null || pause.revision() != binding.baseline().pauseRevision()) return null;
             var order = JetLiveExecution.orderedExecution(member, jobId());
             if (order == null || order.status() != JobStatus.SUSPENDED || order.current() != pause.executionId()) return null;
@@ -363,12 +364,12 @@ public final class Engine {
 
         public void activateMetricResume(OrdinaryResume resume) {
             var state = ordinaryMetrics.get(pipelineId);
-            if (state != null && state.jobId == jobId()) state.resume = resume;
+            if (state != null && state.jobId == jobId()) state.resume.set(resume);
         }
 
         public OrdinaryResume metricResume() {
             var state = ordinaryMetrics.get(pipelineId);
-            return state == null || state.jobId != jobId() ? null : state.resume;
+            return state == null || state.jobId != jobId() ? null : state.resume.get();
         }
 
         public MetricResumeMatch matchMetricResume(OrdinaryResume resume, long execution) {

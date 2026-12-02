@@ -68,11 +68,7 @@ public final class ResumeMetrics {
             return switch (command.action()) {
                 case PAUSE -> {
                     var ordinary = command.ordinaryProjection();
-                    var facts = ordinary == null
-                            ? qualified(observed, window, command, prior == null ? null : prior.baseline(),
-                                    prior == null ? 0 : prior.revision())
-                            : retainKnown(qualified(observed, ordinary.window(), command, ordinary.baseline(),
-                                    ordinary.window().intentRevision()), ordinary);
+                    var facts = pauseFacts(command, observed, window, prior, ordinary);
                     boolean unavailable = prior != null && prior.baseline().unavailable();
                     yield new Handoff(prior, facts.isEmpty() && !unavailable ? null :
                             new Baseline(command.revision(), epoch, claim, command.jobId(), facts, unavailable));
@@ -146,6 +142,18 @@ public final class ResumeMetrics {
         public Checkpoint(CheckpointDoc state, Binding applied) { this(state, applied, 0); }
     }
 
+    private static List<MetricFact> pauseFacts(Transition command, List<MetricFact> observed, Window window,
+            Binding prior, PauseProjection ordinary) {
+        if (ordinary != null) {
+            var measured = qualified(observed, ordinary.window(), command, ordinary.baseline(),
+                    ordinary.window().intentRevision());
+            return retainKnown(measured, ordinary);
+        }
+        var baseline = prior == null ? null : prior.baseline();
+        long revision = prior == null ? 0 : prior.revision();
+        return qualified(observed, window, command, baseline, revision);
+    }
+
     /** Select only the saved stable series identified by the captured native producer. */
     private static List<MetricFact> qualified(List<MetricFact> saved, Window window, Transition command,
             Baseline previous, long previousRevision) {
@@ -155,22 +163,26 @@ public final class ResumeMetrics {
                 && window.intentRevision() == previousRevision ? window.slots() : Map.<Producer, Slot>of();
         var selected = new ArrayList<MetricFact>();
         for (var fact : saved) {
-            var points = fact.points().stream().filter(point -> {
-                if (point.startTime() == null) return false;
-                var key = new Series(fact.name(), point.attributes());
-                var nativePoint = measured.get(key);
-                if (nativePoint != null && point.startTime().equals(nativePoint.startTime())) return true;
-                // A carried fact needs native provenance in addition to its logical start.
-                var baseline = applied.get(key);
-                if (baseline == null || !point.startTime().equals(baseline.startTime())) return false;
-                var producer = Producer.of(fact, point);
-                var slot = slots.get(producer);
-                var currentStart = command.starts().get(producer);
-                return slot != null && slot.carry() && currentStart != null && slot.startMillis() == currentStart;
-            }).toList();
+            var points = fact.points().stream()
+                    .filter(point -> qualifies(fact, point, measured, applied, slots, command.starts())).toList();
             if (!points.isEmpty()) selected.add(new MetricFact(fact.name(), fact.type(), fact.unit(), points));
         }
         return List.copyOf(selected);
+    }
+
+    private static boolean qualifies(MetricFact fact, MetricPoint point, Map<Series, MetricPoint> measured,
+            Map<Series, MetricPoint> applied, Map<Producer, Slot> slots, Map<Producer, Long> starts) {
+        if (point.startTime() == null) return false;
+        var key = new Series(fact.name(), point.attributes());
+        var nativePoint = measured.get(key);
+        if (nativePoint != null && point.startTime().equals(nativePoint.startTime())) return true;
+        // A carried fact needs native provenance in addition to its logical start.
+        var baseline = applied.get(key);
+        if (baseline == null || !point.startTime().equals(baseline.startTime())) return false;
+        var producer = Producer.of(fact, point);
+        var slot = slots.get(producer);
+        var currentStart = starts.get(producer);
+        return slot != null && slot.carry() && currentStart != null && slot.startMillis() == currentStart;
     }
 
     /** An unmeasured resumed execution cannot erase the already confirmed part of its cumulative series. */

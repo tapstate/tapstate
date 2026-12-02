@@ -1095,28 +1095,12 @@ public final class ObservationPublisher {
                         : measuredCapture == null ? snapshots.apply(pipelineId) : measuredCapture.snapshot();
                 SnapshotReading readThisRun = capture != null ? capture.run()
                         : measuredCapture == null ? runSnapshots.apply(pipelineId) : measuredCapture.runSnapshot();
-                var resume = state == null || actual != PipelineState.RUNNING ? null : state.resumeCheckpoint(checkpoint);
                 boolean sampledBeforeStop = actual == PipelineState.STOPPED && stoppedDelivery != null;
-                List<MetricFact> movementFacts;
-                DeliveryReading nativeDelivery = null;
-                var ordinary = state != null && actual == PipelineState.RUNNING
-                        ? ordinaryResumeSample.read(scope, state, checkpoint, at).orElse(null) : null;
-                if (ordinary != null) {
-                    if (ordinary.sample() == null) return Optional.empty();
-                    nativeDelivery = ordinary.delivery();
-                    movementFacts = ordinary.window() == null ? ordinary.sample().facts()
-                            : ResumeMetricProjection.applyOrdinary(ordinary.baseline(), ordinary.sample().facts(), ordinary.window());
-                } else if (resume != null) {
-                    var sample = Objects.requireNonNull(resumeSample).read(scope, resume.applied(), at);
-                    var projection = ResumeMetricProjection.project(scope, resume, sample.orElse(null));
-                    if (projection == null) return Optional.empty();
-                    continuation = projection.publication();
-                    movementFacts = projection.facts();
-                } else {
-                    nativeDelivery = sampledBeforeStop ? stoppedDelivery : deliveries.apply(pipelineId);
-                    movementFacts = nativeFacts(pipelineId, at, captures.apply(pipelineId), nativeDelivery,
-                            stages.apply(pipelineId));
-                }
+                var movement = movement(checkpoint, actual, scope, state, at, sampledBeforeStop ? stoppedDelivery : null);
+                if (movement == null) return Optional.empty();
+                continuation = movement.continuation();
+                var nativeDelivery = movement.nativeDelivery();
+                var movementFacts = movement.facts();
                 List<MetricFact> measured = new ArrayList<>(facts(pipelineId, actual, at, readings, gaps, pinned,
                         nestDeadLetters.apply(pipelineId), joinRecomputeDone.apply(pipelineId),
                         joinRecomputeExpected.apply(pipelineId), loaded, readThisRun, movementFacts));
@@ -1182,6 +1166,35 @@ public final class ObservationPublisher {
             // at the time it was published, rather than reading it back or measuring it again.
             return Optional.of(new Publication(published, true, startupEvidence));
         });
+    }
+
+    private record Movement(List<MetricFact> facts, DeliveryReading nativeDelivery, ResumeMetrics.Publication continuation) {}
+
+    private Movement movement(CheckpointDoc checkpoint, PipelineState actual, PipelineIntentScope scope,
+            ScopedPipelineStateStore state, Instant at, DeliveryReading stoppedDelivery) {
+        if (state != null && actual == PipelineState.RUNNING) {
+            var ordinary = ordinaryResumeSample.read(scope, state, checkpoint, at).orElse(null);
+            if (ordinary != null) return ordinaryMovement(ordinary);
+            var resume = state.resumeCheckpoint(checkpoint);
+            if (resume != null) {
+                var sample = Objects.requireNonNull(resumeSample).read(scope, resume.applied(), at);
+                var projection = ResumeMetricProjection.project(scope, resume, sample.orElse(null));
+                return projection == null ? null : new Movement(projection.facts(), null, projection.publication());
+            }
+        }
+        String pipelineId = checkpoint.pipelineId();
+        var delivery = stoppedDelivery == null ? deliveries.apply(pipelineId) : stoppedDelivery;
+        return new Movement(nativeFacts(pipelineId, at, captures.apply(pipelineId), delivery, stages.apply(pipelineId)),
+                delivery, null);
+    }
+
+    private static Movement ordinaryMovement(OrdinarySample ordinary) {
+        if (ordinary.sample() == null) return null;
+        var facts = ordinary.sample().facts();
+        if (ordinary.window() != null) {
+            facts = ResumeMetricProjection.applyOrdinary(ordinary.baseline(), facts, ordinary.window());
+        }
+        return new Movement(facts, ordinary.delivery(), null);
     }
 
     private InitialLoad initialLoadAt(String pipelineId, Instant at) {

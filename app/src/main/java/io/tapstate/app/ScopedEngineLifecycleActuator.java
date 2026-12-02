@@ -616,12 +616,13 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         var desired = pass.intent().desired();
         if (desired.reassemble() || desired.rebuiltAtStateEpoch() != null) return null;
         requireLocal();
-        coldResume = capture == null || !capture.loadDelivered(id());
-        ordinaryResume = coldResume ? null : pass.metricState().pauseCandidate(run.jobId())
+        boolean rebuild = capture == null || !capture.loadDelivered(id());
+        coldResume = rebuild;
+        ordinaryResume = rebuild ? null : pass.metricState().pauseCandidate(run.jobId())
                 .map(candidate -> run.prepareMetricResume(
                         new ResumeMetrics.Binding(candidate, pass.intent().intentRevision(), command)))
                 .orElse(null);
-        return new ResumeMetrics.Transition(coldResume
+        return new ResumeMetrics.Transition(rebuild
                 ? ResumeMetrics.Action.REBUILD : ResumeMetrics.Action.IN_PLACE,
                 pass.intent().intentRevision(), run.jobId(), List.of());
     }
