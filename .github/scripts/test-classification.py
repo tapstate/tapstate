@@ -22,7 +22,8 @@ def main():
     root = args.root.resolve()
     shards = load('shards', HERE / '_ci-shards.py')
     classification = load('classification', HERE / '_test-classification.py')
-    source = shards.discover(root)
+    source_paths = {} if args.command == 'inspect' else None
+    source = shards.discover(root, source_paths=source_paths)
     assignments, binding = classification.policy(root, source)
     tests = classification.expand(root, source)
     if args.command == 'inspect':
@@ -31,8 +32,9 @@ def main():
             key = classification.identity(test)
             if test['kind'] == 'unit' or key in assignments or (key[0], key[1], '') in assignments:
                 continue
-            path = (Path(test['module']) / 'src/test/java' / (test['class'].replace('.', '/') + '.java'))
-            result.append(dict(test, source=path.as_posix(), recommendation='needs-development-review',
+            path = ((Path(test['module']) / test['example']).as_posix() if 'example' in test
+                    else source_paths[shards.key(test)])
+            result.append(dict(test, source=path, recommendation='needs-development-review',
                                evidence='Read the test, fixture, product entry points and assertions; classify its business purpose.'))
         print(json.dumps({'unconfigured': result, 'rules': binding}, indent=2))
         return

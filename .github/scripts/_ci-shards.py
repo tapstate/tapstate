@@ -102,7 +102,7 @@ def reactor(root):
     return modules
 
 
-def discover(root):
+def discover(root, *, source_paths=None):
     tests = []
     for module, bound_it in reactor(root):
         for source in sorted((root / module / 'src/test/java').rglob('*.java')):
@@ -131,6 +131,8 @@ def discover(root):
                     if requires_cloud_release_inputs:
                         test['requires_cloud_release_inputs'] = True
                     tests.append(test)
+                    if source_paths is not None:
+                        source_paths[key(test)] = source.relative_to(root).as_posix()
     return sorted(tests, key=key)
 
 

@@ -3,6 +3,7 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -95,6 +96,43 @@ class ClassificationTest(unittest.TestCase):
         self.save()
         with self.assertRaisesRegex(ValueError, 'conflicts'):
             self.select('basic')
+
+
+    def test_example_assignment_alias_cannot_bypass_the_canonical_key(self):
+        relative = 'examples/copy/spec.e2e.yml'
+        path = self.root / 'e2e' / relative
+        path.parent.mkdir(parents=True)
+        path.write_text('name: copy\n')
+        cls = {'module': 'e2e', 'kind': 'it', 'class': 'example.PublishedExamplesIT'}
+        self.tests.append(cls)
+        row = {'module': 'e2e', 'class': cls['class'], 'example': relative,
+               'nightly': 'basic', 'reason': 'Copy reaches the target'}
+        for alias in ('examples/copy/./spec.e2e.yml', 'examples//copy/spec.e2e.yml'):
+            with self.subTest(alias=alias):
+                self.data['assignments'][2:] = [row, dict(row, example=alias, nightly='feature')]
+                self.save()
+                with self.assertRaisesRegex(ValueError, 'invalid classified example'):
+                    self.select('basic')
+
+    def test_inspect_reports_the_files_found_by_discovery(self):
+        (self.root / 'pom.xml').write_text('<project><modules><module>e2e</module></modules></project>')
+        e2e = self.root / 'e2e'
+        (e2e / 'src/test/java').mkdir(parents=True)
+        (e2e / 'pom.xml').write_text(
+            '<project><build><plugins><plugin><artifactId>maven-failsafe-plugin</artifactId>'
+            '<executions><execution><goals><goal>integration-test</goal></goals></execution></executions>'
+            '</plugin></plugins></build></project>')
+        for name in ('NewCaseIT', 'PublishedExamplesIT'):
+            (e2e / f'src/test/java/{name}.java').write_text(f'package io.tapstate.e2e;\nclass {name} {{}}\n')
+        (e2e / 'examples/copy').mkdir(parents=True)
+        (e2e / 'examples/copy/spec.e2e.yml').write_text('name: copy\n')
+        self.data['assignments'] = []
+        self.save()
+        result = subprocess.check_output([sys.executable, str(HERE / 'test-classification.py'),
+                                          'inspect', '--root', str(self.root)], text=True)
+        self.assertEqual({row['class']: row['source'] for row in json.loads(result)['unconfigured']},
+                         {'io.tapstate.e2e.NewCaseIT': 'e2e/src/test/java/NewCaseIT.java',
+                          'io.tapstate.e2e.PublishedExamplesIT': 'e2e/examples/copy/spec.e2e.yml'})
 
 
 class NightlyAdmissionTest(unittest.TestCase):
@@ -274,17 +312,32 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(actions[2:], ['poll', 'poll'])
 
     def test_shared_deadline_is_not_reset_between_suites(self):
+        budget = 345 * 60
+        clock = 0
         class Fake:
             runs = 'runs'
-            def __init__(self, repo, branch, sha, summary, lane): self.lane=lane
+            def __init__(self, repo, branch, sha, summary, lane): self.lane = lane
             def matching_runs(self): return []
-            def dispatch(self): return {'id':self.lane}
-            def report(self,*args): pass
-        with patch.object(release,'SuiteGate',Fake), patch.object(release.time,'monotonic',
-                side_effect=[0,100,200,345*60]), patch.object(release,'read_json') as read:
-            with self.assertRaisesRegex(RuntimeError,'shared budget'):
-                release.require_suites('o/r','main','a'*40,Path('/unused'))
-        read.assert_not_called()
+            def dispatch(self):
+                nonlocal clock
+                if self.lane == 'feature':
+                    clock = budget - 1
+                return {'id': self.lane}
+            def first_attempt(self, run): return run
+            def matches(self, run): return True
+            def passed(self, run): return True
+            def report(self, action, run):
+                nonlocal clock
+                if action == 'Passed':
+                    clock = budget
+        def poll(endpoint):
+            self.assertEqual(endpoint, 'runs/basic', 'the second suite polled after the shared deadline')
+            return {'status': 'completed'}
+        with patch.object(release, 'SuiteGate', Fake), patch.object(release.time, 'monotonic',
+                side_effect=lambda: clock), patch.object(release, 'read_json', side_effect=poll) as read:
+            with self.assertRaisesRegex(RuntimeError, 'shared budget'):
+                release.require_suites('o/r', 'main', 'a'*40, Path('/unused'))
+        read.assert_called_once_with('runs/basic')
 
     def test_partial_wrong_source_and_rerun_cannot_supply_complete_evidence(self):
         gate=release.SuiteGate('o/r','main','a'*40,Path('/unused'),'feature')

@@ -3130,14 +3130,14 @@
       "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/a-child-collection-arrives-from-another-engine/spec.e2e.yml",
       "nightly": "basic",
-      "reason": "R-BASIC: Classical Pipeline sync, merge, lifecycle or required diagnostic guarantee. "
+      "reason": "R-BASIC: Cross-engine document assembly writes three orders to MongoDB with the expected shipment counts of two, one, and three."
     },
     {
       "module": "e2e",
       "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/a-child-collection-from-another-engine-lands-in-the-managed-store/spec.e2e.yml",
       "nightly": "basic",
-      "reason": "R-BASIC: Classical Pipeline sync, merge, lifecycle or required diagnostic guarantee. "
+      "reason": "R-BASIC: Cross-engine assembly materializes three managed order documents and verifies each customer and shipment count."
     },
     {
       "module": "e2e",
@@ -3165,7 +3165,7 @@
       "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/a-declared-view-materializes-with-no-serve-block/spec.e2e.yml",
       "nightly": "basic",
-      "reason": "R-BASIC: Classical Pipeline sync, merge, lifecycle or required diagnostic guarantee. "
+      "reason": "R-BASIC: A declared view without a serve block materializes all four orders in the named managed view."
     },
     {
       "module": "e2e",
@@ -3438,7 +3438,7 @@
       "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/default-selection-reaches-every-discovered-table/spec.e2e.yml",
       "nightly": "basic",
-      "reason": "R-BASIC: Classical Pipeline sync, merge, lifecycle or required diagnostic guarantee. "
+      "reason": "R-BASIC: The default source selection synchronizes both discovered tables, with two orders and three customers in their respective targets."
     },
     {
       "module": "e2e",
@@ -3459,28 +3459,28 @@
       "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/many-parents-share-flat-children/spec.e2e.yml",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended combination, boundary or failure contract. "
+      "reason": "R-FEATURE: The multi-branch document assembly resolves shared region and tier data, verifying both names for each of the three customers."
     },
     {
       "module": "e2e",
       "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/negative-lookahead-source-regex-roundtrip/spec.e2e.yml",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended combination, boundary or failure contract. "
+      "reason": "R-FEATURE: A persisted source regex with negative lookahead still selects orders at startup, verified by the two rows delivered to the orders target."
     },
     {
       "module": "e2e",
       "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/nest-rollup-fields-snapshot/spec.e2e.yml",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended combination, boundary or failure contract. "
+      "reason": "R-FEATURE: The snapshot computes nested rollups, verifying quantity, amount, reward quantity and latest score, plus zero totals for the empty transaction."
     },
     {
       "module": "e2e",
       "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/one-row-with-a-list-becomes-one-row-per-element/spec.e2e.yml",
       "nightly": "basic",
-      "reason": "R-BASIC: Classical Pipeline sync, merge, lifecycle or required diagnostic guarantee. "
+      "reason": "R-BASIC: List expansion produces four target rows and preserves each order, customer, and SKU association."
     },
     {
       "module": "e2e",
@@ -3536,7 +3536,7 @@
       "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/the-snapshot-half-reaches-the-target/spec.e2e.yml",
       "nightly": "basic",
-      "reason": "R-BASIC: Classical Pipeline sync, merge, lifecycle or required diagnostic guarantee. "
+      "reason": "R-BASIC: The snapshot arm delivers all three orders through a filter that admits snapshot-origin rows."
     },
     {
       "module": "e2e",
@@ -3550,14 +3550,14 @@
       "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/two-engines-reach-one-target/spec.e2e.yml",
       "nightly": "basic",
-      "reason": "R-BASIC: Classical Pipeline sync, merge, lifecycle or required diagnostic guarantee. "
+      "reason": "R-BASIC: A single snapshot copies both MySQL orders and PostgreSQL shipments to MongoDB, with independent counts of five and four."
     },
     {
       "module": "e2e",
       "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/two-tables-become-one-document-in-the-managed-store/spec.e2e.yml",
       "nightly": "basic",
-      "reason": "R-BASIC: Classical Pipeline sync, merge, lifecycle or required diagnostic guarantee. "
+      "reason": "R-BASIC: Parent and child tables produce two managed order documents, preserving each customer and the respective item counts of three and one."
     },
     {
       "module": "e2e",

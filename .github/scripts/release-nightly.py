@@ -232,10 +232,10 @@ def require_suites(repo, branch, sha, summary):
         gate.report('Waiting for' if running else 'Dispatched', run)
         pending.append((gate, run, time.monotonic()))
     while pending:
-        if time.monotonic() >= deadline:
-            raise RuntimeError('Timed out waiting for the independent Basic and Feature suites under their shared budget.')
         remaining = []
         for gate, run, dispatched_at in pending:
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Timed out waiting for the independent Basic and Feature suites under their shared budget.')
             current = gate.first_attempt(read_json(f"{gate.runs}/{run['id']}"))
             if not gate.matches(current):
                 # GitHub briefly shows the workflow label before evaluating run-name.

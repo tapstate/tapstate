@@ -40,6 +40,7 @@ def policy(root, discovered):
         if 'example' in row:
             example = Path(row['example'])
             require(row['module'] == 'e2e' and row['class'].endswith('.PublishedExamplesIT')
+                    and row['example'] == example.as_posix() and len(example.parts) > 1
                     and not example.is_absolute() and '..' not in example.parts
                     and example.parts[0] == 'examples' and example.name.endswith('.e2e.yml')
                     and (Path(root) / 'e2e' / example).is_file(), 'invalid classified example')
