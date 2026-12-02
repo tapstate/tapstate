@@ -33,6 +33,7 @@ import io.tapstate.runtime.engine.nest.NestStateMetricNames;
 import io.tapstate.spi.store.KeyedStateStore;
 import io.tapstate.spi.store.OperatorPlacement;
 import io.tapstate.spi.store.OperatorStateStores;
+import io.tapstate.spi.store.ResumeMetrics;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -46,11 +47,14 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 /**
@@ -78,6 +82,7 @@ public final class Engine {
     public static final String OPERATOR_MANIFEST_ARGUMENT = "tapstate.operator-manifest";
 
     private final HazelcastInstance member;
+    private final Map<String, OrdinaryMetrics> ordinaryMetrics = new ConcurrentHashMap<>();
 
     /**
      * The layer behind the nest state maps, asked how much a namespace holds altogether. Absent on a run
@@ -247,7 +252,68 @@ public final class Engine {
     }
 
     public record RunMetrics(long jobId, OperatorRunManifest manifest, CaptureReading captured,
-            DeliveryReading delivered, StageReading stages) {}
+            DeliveryReading delivered, StageReading stages, long executionId) {}
+
+    private record PausedMetrics(long revision, long executionId, Map<ResumeMetrics.Producer, Long> starts) {}
+
+    private static final class OrdinaryMetrics {
+        final long jobId;
+        final AtomicReference<PausedMetrics> pause = new AtomicReference<>();
+        final AtomicReference<OrdinaryResume> resume = new AtomicReference<>();
+
+        OrdinaryMetrics(long jobId) { this.jobId = jobId; }
+    }
+
+    public boolean hasOrdinaryResume(String pipelineId) {
+        var state = ordinaryMetrics.get(pipelineId);
+        return state != null && state.resume.get() != null;
+    }
+
+    public enum MetricResumeMatch { AWAITING_ORDER, RAW, CARRY }
+
+    /** A baseline is pinned to one logical intent and the first proved successor of its paused execution. */
+    public static final class OrdinaryResume {
+        private final ResumeMetrics.Binding binding;
+        private final PausedMetrics pause;
+        private final UUID coordinator;
+        private long resumedExecution;
+        private boolean refused;
+        private boolean retriedLookup;
+
+        private OrdinaryResume(ResumeMetrics.Binding binding, PausedMetrics pause, UUID coordinator) {
+            this.binding = binding;
+            this.pause = pause;
+            this.coordinator = coordinator;
+        }
+
+        public ResumeMetrics.Binding binding() { return binding; }
+        public ResumeMetrics.Window window(long jobId, Map<ResumeMetrics.Producer, Long> starts) {
+            var slots = new java.util.EnumMap<ResumeMetrics.Producer, ResumeMetrics.Slot>(ResumeMetrics.Producer.class);
+            starts.forEach((producer, start) -> slots.put(producer, new ResumeMetrics.Slot(start,
+                    pause.starts().containsKey(producer) && !pause.starts().get(producer).equals(start))));
+            return new ResumeMetrics.Window(binding.revision(), jobId, slots);
+        }
+        public boolean isPausedExecution(long execution) { return pause.executionId() == execution; }
+
+        private synchronized MetricResumeMatch match(HazelcastInstance member, long job, long execution) {
+            if (refused || execution == pause.executionId()) return MetricResumeMatch.RAW;
+            if (resumedExecution == 0) {
+                var order = JetLiveExecution.orderedExecution(member, job);
+                if (order == null && !retriedLookup) {
+                    retriedLookup = true;
+                    return MetricResumeMatch.AWAITING_ORDER;
+                }
+                if (order == null || !coordinator.equals(order.coordinator()) || order.current() != execution
+                        || order.previous() != pause.executionId()) {
+                    refused = true;
+                    return MetricResumeMatch.RAW;
+                }
+                resumedExecution = execution;
+            }
+            if (resumedExecution != execution) refused = true;
+            return refused ? MetricResumeMatch.RAW : MetricResumeMatch.CARRY;
+        }
+    }
 
     /** A local, non-serializable handle for the one concrete job whose configuration was verified. */
     public final class Run {
@@ -273,7 +339,50 @@ public final class Engine {
             var manifest = operatorManifest();
             var collected = job.getMetrics();
             return Optional.of(new RunMetrics(jobId(), manifest, SourceArrivals.reading(collected),
-                    deliveryIn(collected), stageDurationsIn(collected)));
+                    deliveryIn(collected), stageDurationsIn(collected), sampledExecution(collected)));
+        }
+
+        public void rememberMetricPause(long revision, long execution, Map<ResumeMetrics.Producer, Long> starts) {
+            if (execution == 0) return;
+            var created = new OrdinaryMetrics(jobId());
+            var state = ordinaryMetrics.compute(pipelineId,
+                    (id, before) -> before != null && before.jobId == jobId() ? before : created);
+            if (state == created) {
+                job.getFuture().whenComplete((ignored, failure) -> ordinaryMetrics.remove(pipelineId, created));
+            }
+            state.pause.set(new PausedMetrics(revision, execution, Map.copyOf(starts)));
+        }
+
+        public OrdinaryResume prepareMetricResume(ResumeMetrics.Binding binding) {
+            var state = ordinaryMetrics.get(pipelineId);
+            var pause = state == null || state.jobId != jobId() ? null : state.pause.get();
+            if (pause == null || pause.revision() != binding.baseline().pauseRevision()) return null;
+            var order = JetLiveExecution.orderedExecution(member, jobId());
+            if (order == null || order.status() != JobStatus.SUSPENDED || order.current() != pause.executionId()) return null;
+            return new OrdinaryResume(binding, pause, order.coordinator());
+        }
+
+        public void activateMetricResume(OrdinaryResume resume) {
+            var state = ordinaryMetrics.get(pipelineId);
+            if (state != null && state.jobId == jobId()) state.resume.set(resume);
+        }
+
+        public OrdinaryResume metricResume() {
+            var state = ordinaryMetrics.get(pipelineId);
+            return state == null || state.jobId != jobId() ? null : state.resume.get();
+        }
+
+        public MetricResumeMatch matchMetricResume(OrdinaryResume resume, long execution) {
+            return resume.match(member, jobId(), execution);
+        }
+
+        public ResumeMetrics.PauseProjection metricPauseProjection(long execution,
+                Map<ResumeMetrics.Producer, Long> starts) {
+            var resume = metricResume();
+            if (execution == 0 || resume == null || matchMetricResume(resume, execution) != MetricResumeMatch.CARRY) {
+                return null;
+            }
+            return new ResumeMetrics.PauseProjection(resume.binding().baseline(), resume.window(jobId(), starts));
         }
 
         public Optional<DeliveryReading> deliveryBeforeStop() {
@@ -986,6 +1095,20 @@ public final class Engine {
     public OptionalLong countingSince(String pipelineId) {
         Job job = liveJob(pipelineId);
         return job == null ? OptionalLong.empty() : deliveryStart(job.getMetrics());
+    }
+
+    private static long sampledExecution(JobMetrics metrics) {
+        var starts = metrics.get(MetricNames.EXECUTION_START_TIME);
+        if (starts.isEmpty()) return 0;
+        String execution = starts.getFirst().tag(MetricTags.EXECUTION);
+        if (execution == null) return 0;
+        for (var name : metrics.metrics()) {
+            for (var measurement : metrics.get(name)) {
+                var attempt = measurement.tag(MetricTags.EXECUTION);
+                if (attempt != null && !attempt.equals(execution)) return 0;
+            }
+        }
+        return com.hazelcast.jet.Util.idFromString(execution);
     }
 
     private static OptionalLong deliveryStart(JobMetrics metrics) {
