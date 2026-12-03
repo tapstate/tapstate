@@ -90,25 +90,30 @@ class ActionsReviewTest(unittest.TestCase):
                 review.plan(inputs, manifests, root / "candidate")
                 outputs.assert_called_once_with(batches="[0]")
 
-            for arm, sha in (("main", MAIN), ("candidate", CANDIDATE)):
-                manifest = catalog.read_json(manifests / arm / "manifest.json")
-                self.assertEqual(sha, manifest["identity"]["code_sha"])
-                folder = batches / f"performance-review-{arm}-1-0" / "run"
-                folder.mkdir(parents=True)
-                row = dict(case_id=CASE, case_version=1, repeat=1, status="completed", code_sha=sha, run_id=arm,
-                           definition_sha256=definition["definition_sha256"], effective_load=workload,
-                           environment_profile="fixture" if arm == "main" else "wrong-profile")
-                runner.write_json(folder / "summary.json",
-                                  dict(identity=manifest["identity"], github_attempt=ATTEMPT, batch=0,
-                                       manifest_sha256=manifest["manifest_sha256"], run_id=arm, process_exit=0,
-                                       results=[row]))
-            # The ordinary reconciler rejects incomplete raw evidence instead of making it eligible.
-            self.assertEqual(1, review.collect(inputs, manifests, batches, output, root / "artifacts.json"))
-            bundle = catalog.read_json(output / "performance-review.json")
-            self.assertEqual(receipt, bundle["candidate"]["report"]["baseline"])
-            self.assertEqual(MAIN, bundle["main"]["manifest"]["identity"]["code_sha"])
-            self.assertEqual("completed", bundle["main"]["report"]["results"][0]["status"])
-            self.assertEqual("invalid", bundle["candidate"]["report"]["results"][0]["status"])
+            for label, profile, expected, status in (
+                ("matching", "fixture", 0, "completed"),
+                ("mismatched", "wrong-profile", 1, "invalid"),
+            ):
+                with self.subTest(label=label):
+                    for arm, sha in (("main", MAIN), ("candidate", CANDIDATE)):
+                        manifest = catalog.read_json(manifests / arm / "manifest.json")
+                        self.assertEqual(sha, manifest["identity"]["code_sha"])
+                        folder = batches / label / f"performance-review-{arm}-1-0" / "run"
+                        folder.mkdir(parents=True)
+                        row = dict(case_id=CASE, case_version=1, repeat=1, status="completed", code_sha=sha,
+                                   run_id=arm, definition_sha256=definition["definition_sha256"],
+                                   effective_load=workload, environment_profile="fixture" if arm == "main" else profile)
+                        runner.write_json(folder / "summary.json", dict(
+                            identity=manifest["identity"], github_attempt=ATTEMPT, batch=0,
+                            manifest_sha256=manifest["manifest_sha256"], run_id=arm, process_exit=0, results=[row]))
+                    self.assertEqual(expected, review.collect(inputs, manifests, batches / label, output / label,
+                                                              root / "artifacts.json"))
+                    bundle = catalog.read_json(output / label / "performance-review.json")
+                    for arm, sha, result in (("main", MAIN, "completed"), ("candidate", CANDIDATE, status)):
+                        original = bundle[arm]
+                        self.assertEqual(receipt, original["report"]["baseline"])
+                        self.assertEqual(sha, original["manifest"]["identity"]["code_sha"])
+                        self.assertEqual(result, original["report"]["results"][0]["status"])
 
 
 if __name__ == "__main__":
