@@ -1978,6 +1978,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.ASourceColumnWithTheReservedNameIsRenamedIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Naming compatibility boundary beyond the classical sync scenarios: a source column that collides with the reserved internal field is renamed at discovery, in delivered rows and in the key. theColumnIsReportedAndDeliveredUnderTheNewName, aKeyColumnIsKeyedUnderTheNewName"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. turningTheBufferOffWhileHeldIsRefusedAndKeepsWhatTheHeldRunRecorded"
