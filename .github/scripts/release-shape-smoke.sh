@@ -375,14 +375,6 @@ has  "and GitHub appends its own list"        draft  'generate_release_notes: tr
 # The draft is a draft, and creates no tag until somebody publishes it.
 has "the release starts as a draft"           draft  'draft: true'
 
-# --- the roadmap is written after the release, and never holds one back -------------------------
-# Both halves are one edit away from inverting. Drop `continue-on-error` and a board the credential
-# cannot reach turns every release run red -- after the release is already out, so the red says to
-# re-run a publish that must not be re-run. Move it off `publish` and it marks work Shipped that a
-# rejected approval means nobody ever received.
-has "the roadmap job is allowed to fail"        roadmap 'continue-on-error: true'
-has "and it writes the board only once the release is out" roadmap 'needs: \[version, publish\]'
-
 # --- the version write-back runs for the newest line and no other -------------------------------
 # The condition is the whole job. Opening the write-back for a fix to an older line walks the default
 # branch's version backwards -- 0.5.1 replacing 0.6.0 -- in a pull request where all six pins agree
@@ -591,7 +583,7 @@ else
   bad "the Nightly gate distinguishes complete evidence from runs that cannot authorize a release" "the Actions API fixture checks failed"
 fi
 
-has "Sonar refresh follows publication and post-publication work" release-sonar 'needs:.*publish, satellites, cloud-ghcr, roadmap, write-back'
+has "Sonar refresh follows publication and post-publication work" release-sonar 'needs:.*publish, satellites, cloud-ghcr, write-back'
 has "Sonar refresh requires successful publication" release-sonar "needs[.]publish[.]result == 'success'"
 has "Sonar refresh only runs for the latest release line" release-sonar "needs[.]version[.]outputs[.]is_latest == 'true'"
 has "the pinned commit must support the Sonar release profile" version "grep -q .*release-sonar:.*[.]github/workflows/ci[.]yml"
