@@ -281,9 +281,32 @@ def analyze(root, inputs, baseline, java):
             gaps.append({'path': path, 'reason': 'No source impact rule for this change.'})
             continue
 
+        is_java_test = '/src/test/java/' in path and bool(JAVA_TEST.fullmatch(Path(path).name))
+        is_java_source = path.endswith('.java') and ('/src/main/java/' in path or '/src/test/java/' in path)
+        if is_java_source:
+            consumers, complete = fixture_consumers(root, tested, path)
+            for consumer in consumers:
+                java_consumers.setdefault(consumer, []).append(path)
+        else:
+            consumers, complete = [], True
+        if is_java_source and (consumers or not complete or not is_java_test):
+            integration = [consumer for consumer in consumers if java_identity(
+                consumer, source(root, tested, consumer))['kind'] == 'it']
+            fallbacks.append({
+                'scope': 'affected_java_modules_and_connector_scenarios',
+                'changed_path': path,
+                'modules': sorted({consumer.partition('/src/test/java/')[0] for consumer in consumers}
+                                  | {path.partition('/src/')[0]}),
+                'integration_sources': integration,
+                'required_execution_contexts': ['existing_reactor', 'existing_real_connector_profiles'],
+                'reason': 'Keep related module and connector coverage; existing fast CI may omit these scenarios.',
+            })
+            gaps.append({'path': path, 'scope': 'transitive_java_consumers',
+                         'reason': ('Reflection and indirect consumers cannot be established by lexical matching.'
+                                    if complete else 'Consumer traversal reached its bound; module and connector fallback is required.')})
         code = source(root, tested, path)
         lines, deletion_only = line_changes(root, before, head, path)
-        if '/src/test/java/' in path and JAVA_TEST.fullmatch(Path(path).name):
+        if is_java_test:
             identity = java_identity(path, code)
             methods, seeds = [], []
             reason = 'A new file or deletion-only hunk requires the whole class.'
@@ -324,35 +347,15 @@ def analyze(root, inputs, baseline, java):
                 python_production[path] = (symbols, callers_of(symbols, references))
         else:
             gaps.append({'path': path, 'reason': 'Production Java or a shared Java fixture needs dependency and boundary review.'})
-            if '/src/main/java/' in path or '/src/test/java/' in path:
-                consumers, complete = fixture_consumers(root, tested, path)
-                for consumer in consumers:
-                    java_consumers.setdefault(consumer, []).append(path)
-                integration = [consumer for consumer in consumers if java_identity(
-                    consumer, source(root, tested, consumer))['kind'] == 'it']
-                fallbacks.append({
-                    'scope': 'affected_java_modules_and_connector_scenarios',
-                    'changed_path': path,
-                    'modules': sorted({consumer.partition('/src/test/java/')[0] for consumer in consumers}
-                                      | {path.partition('/src/')[0]}),
-                    'integration_sources': integration,
-                    'required_execution_contexts': ['existing_reactor', 'existing_real_connector_profiles'],
-                    'reason': 'Keep related module and connector coverage; existing fast CI may omit these scenarios.',
-                })
-                gaps.append({'path': path, 'scope': 'transitive_java_consumers',
-                             'reason': ('Lexical consumers were found; reflection and indirect production consumers remain unresolved.'
-                                        if complete else 'Consumer traversal reached its bound; module and connector fallback is required.')})
 
     if merged_changes:
         gaps.append({'paths': sorted(merged_changes), 'reason': 'The tested merge tree also carries base changes.'})
-    changed_test_paths = {test['path'] for test in candidates}
-    for path, production in sorted(java_consumers.items()):
-        if path in changed_test_paths:
-            continue
+    candidates = [test for test in candidates if test['path'] not in java_consumers]
+    for path, dependencies in sorted(java_consumers.items()):
         code = source(root, tested, path)
         candidates.append(as_candidate(java_identity(path, code), path, 'P-BOUNDARY',
                                        'The Java test names a changed type or depends on a shared test fixture.')
-                          | {'matched_source_paths': production, 'required_inputs': java_fixture_inputs(code)})
+                          | {'matched_source_paths': dependencies, 'required_inputs': java_fixture_inputs(code)})
     for path, symbols in python_tests.items():
         for method, references in sorted(symbols.items()):
             qualified = path.removesuffix('.py').replace('/', '.') + '.' + method
@@ -473,8 +476,11 @@ def main():
         {'path': item['candidate']['path'],
          'selector': {field: item['candidate'][field] for field in ('class', 'example', 'method')
                       if field in item['candidate']},
-         'reason': 'A source-matched selector is missing from the existing reactor plan.'}
-        for item in comparison['candidate_comparison'] if item['relation'] == 'missing_from_existing_reactor_plan'
+         'reason': ('The existing reactor plan selects only specific methods of the affected class.'
+                    if item['relation'] == 'broader_than_existing_method_selection'
+                    else 'A source-matched selector is missing from the existing reactor plan.')}
+        for item in comparison['candidate_comparison']
+        if item['relation'] in {'missing_from_existing_reactor_plan', 'broader_than_existing_method_selection'}
     ]
     report.update(
         changed_paths=[{'status': status, 'path': path} for status, path in changed],

@@ -137,6 +137,41 @@ class CandidateScopeTest(unittest.TestCase):
         self.assertIn('existing_real_connector_profiles', fallback['required_execution_contexts'])
         self.assertTrue(any(gap.get('scope') == 'transitive_java_consumers' for gap in gaps))
 
+    def test_changed_test_class_can_supply_another_test_fixture(self):
+        fixture = 'app/src/test/java/sample/SeedTest.java'
+        consumer = 'app/src/test/java/sample/ConsumerTest.java'
+        self.put(fixture, 'package sample;\nclass SeedTest {\n static int seed() { return 1; }\n @Test void check() { seed(); }\n}')
+        self.put(consumer, 'package sample; class ConsumerTest { @Test void check() { SeedTest.seed(); } }')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Share a fixture from a test class')
+        before = self.git('rev-parse', 'HEAD').strip()
+        self.put(fixture, (self.root / fixture).read_text().replace('return 1', 'return 2'))
+        self.git('commit', '-qam', 'Change the shared fixture')
+        after = self.git('rev-parse', 'HEAD').strip()
+        inputs = {'merge_base': before, 'head': after, 'source_read_sha': after}
+        selected, *_ = candidate.analyze(self.root, inputs, self.plan, 'java')
+        self.assertIn(('sample.ConsumerTest', None), [(test['class'], test.get('method')) for test in selected])
+
+    def test_changed_consumer_method_does_not_hide_production_impact(self):
+        production = 'app/src/main/java/sample/Value.java'
+        consumer = 'app/src/test/java/sample/ConsumerTest.java'
+        self.put(production, 'package sample; class Value { int value = 1; }')
+        self.put(consumer, 'package sample;\nclass ConsumerTest {\n'
+                           ' @Test void observesValue() { new Value(); }\n'
+                           ' @Test void unrelated() { int number = 1; }\n}')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Add distinct consumer methods')
+        before = self.git('rev-parse', 'HEAD').strip()
+        self.put(production, (self.root / production).read_text().replace('value = 1', 'value = 2'))
+        self.put(consumer, (self.root / consumer).read_text().replace('number = 1', 'number = 2'))
+        self.git('commit', '-qam', 'Change production and an unrelated test method')
+        after = self.git('rev-parse', 'HEAD').strip()
+        inputs = {'merge_base': before, 'head': after, 'source_read_sha': after}
+        selected, *_ = candidate.analyze(self.root, inputs, self.plan, 'java')
+        by_consumer = [test for test in selected if test['class'] == 'sample.ConsumerTest']
+        self.assertEqual([None], [test.get('method') for test in by_consumer])
+        self.assertEqual([production], by_consumer[0]['matched_source_paths'])
+
 
 if __name__ == '__main__':
     unittest.main()
