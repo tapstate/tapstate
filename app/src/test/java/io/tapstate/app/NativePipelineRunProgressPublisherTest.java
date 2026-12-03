@@ -202,9 +202,9 @@ class NativePipelineRunProgressPublisherTest {
         Instant prepared = Instant.parse("2026-11-26T10:00:00Z");
         Instant ready = prepared.plusSeconds(1);
         Instant running = sawRunning ? ready.plusSeconds(1) : null;
-        var outcomes = mock(CloudProductOutcomes.class);
+        var receipts = mock(PipelineOutcomeReceipts.class);
         try (var publisher = new NativePipelineRunProgressPublisher(cache, business, intents, () -> {},
-                member, mock(Engine.class)).withOutcomes(outcomes)) {
+                member, mock(Engine.class)).withOutcomes(receipts)) {
             publisher.bind(intent, claim, 4, PipelineRunProgress.Mode.SNAPSHOT_ONLY, prepared, ready);
             assertThat(firstWrite.await(5, TimeUnit.SECONDS)).isTrue();
             var observedFrom = Instant.now();
@@ -219,7 +219,7 @@ class NativePipelineRunProgressPublisherTest {
                     new PipelineRunProgress.Milestone(PipelineRunStage.CONNECTORS_READY, ready),
                     new PipelineRunProgress.Milestone(PipelineRunStage.ENGINE_RUNNING, running));
             var reported = ArgumentCaptor.forClass(Instant.class);
-            verify(outcomes, timeout(5000)).pipeline(eq("pipeline_activated"), eq(scope), eq(0L), reported.capture());
+            verify(receipts, timeout(5000)).activate(eq(scope), reported.capture());
             if (sawRunning) assertThat(reported.getValue()).isEqualTo(running);
             else assertThat(reported.getValue()).isBetween(observedFrom, observedBy);
 
@@ -236,7 +236,7 @@ class NativePipelineRunProgressPublisherTest {
                     PipelineRunProgressEvents.Edge.REACHED, Instant.now(), 4));
             assertThat(delivery.get(5, TimeUnit.SECONDS).milestones()).extracting(PipelineRunProgress.Milestone::stage)
                     .contains(PipelineRunStage.INITIAL_LOAD_COMPLETED);
-            verify(outcomes, times(1)).pipeline(eq("pipeline_activated"), eq(scope), eq(0L), any());
+            verify(receipts, times(1)).activate(eq(scope), any());
         }
     }
 

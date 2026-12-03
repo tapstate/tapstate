@@ -88,7 +88,7 @@ class CloudProductOutcomesTest {
             }
         });
         var settings = start(server);
-        var time = Instant.parse("2026-01-01T00:00:00Z");
+        var time = Instant.now().minusSeconds(1).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
         try (var outcomes = CloudProductOutcomes.loopbackFixture(CloudRuntimeSettings.resolve(settings), 256, Clock.systemUTC())) {
             for (var outcome : ConnectionTestResult.Outcome.values()) {
                 outcomes.connection(new ConnectionTestResult("private-source", "private-custom-connector",
@@ -96,10 +96,11 @@ class CloudProductOutcomesTest {
             }
             outcomes.created();
             var scope = new PipelineIntentScope(settings.getClusterId(), 1, "cache", "private-pipeline", 1);
-            outcomes.pipeline("pipeline_activated", scope, 0, time);
-            outcomes.pipeline("task_run_success", scope, 2, time);
-            outcomes.pipeline("task_run_failed", scope, 3, time);
-            outcomes.pipeline("task_run_success", scope, 4, time);
+            var receipts = outcomes.pipelineReceipts();
+            receipts.activate(scope, time);
+            receipts.terminal(scope, "task_run_success", 2, time);
+            receipts.terminal(scope, "task_run_failed", 3, time);
+            receipts.terminal(scope, "task_run_success", 4, time);
             var keys = new java.util.HashSet<String>();
             String previous = null;
             String previousEvent = null;
@@ -306,7 +307,7 @@ class CloudProductOutcomesTest {
         when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
         try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 8, clock);
              var publisher = new NativePipelineRunProgressPublisher(mock(), mock(), mock(), () -> {}, member, mock())
-                     .withOutcomes(outcomes)) {
+                     .withOutcomes(outcomes.pipelineReceipts())) {
             publisher.observeTransitions(scope, store);
             rereadCheckpoint(store, scope, outcomes, processed);
             assertThat(requests).hasSize(initialAttempts);
@@ -325,9 +326,73 @@ class CloudProductOutcomesTest {
         } finally { server.stop(0); }
     }
 
+    @Test void aScanRetriesTheOriginalActivationAfterAnAmbiguousReceiptWithoutANewRunningSignal() throws Exception {
+        var json = new ObjectMapper();
+        var requests = new CopyOnWriteArrayList<JsonNode>();
+        var counted = ConcurrentHashMap.<String>newKeySet();
+        var processed = new Semaphore(0);
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/api/clusters/012345678901234567890123/events", exchange -> {
+            try (exchange) {
+                var body = json.readTree(exchange.getRequestBody());
+                boolean marker = "cluster.product.pipeline_created".equals(body.path("type").asText());
+                if (!marker) {
+                    requests.add(body);
+                    counted.add(body.path("dedupeKey").asText());
+                }
+                boolean confirm = marker || requests.size() >= 3;
+                var reply = json.writeValueAsBytes(confirm ? validReceipt(body) : Map.of("code", "unknown"));
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(!marker && requests.size() == 2 ? 503 : 200, reply.length);
+                exchange.getResponseBody().write(reply);
+                if (marker) processed.release();
+            }
+        });
+        var settings = CloudRuntimeSettings.resolve(start(server));
+        var scope = new PipelineIntentScope(settings.clusterId(), 1, "cache", "orders", 1);
+        var at = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        var now = new AtomicReference<>(at);
+        var clock = mock(Clock.class);
+        when(clock.instant()).thenAnswer(call -> now.get());
+        var member = mock(HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+        var desired = new InMemoryDesiredStore();
+        desired.save(new io.tapstate.core.lifecycle.DesiredState(scope.pipelineId(), PipelineState.RUNNING, "rev-1"));
+        var ownership = mock(PipelineActuationOwnership.class);
+        when(ownership.permit(scope.pipelineId())).thenReturn(PipelineActuationOwnership.Permit.denied());
+        try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 8, clock);
+             var publisher = new NativePipelineRunProgressPublisher(mock(), mock(), mock(), () -> {}, member, mock());
+             var driver = new ConvergenceDriver(mock(), desired, mock(), () -> true, ownership)
+                     .withRunProgress(publisher)) {
+            var receipts = outcomes.pipelineReceipts();
+            publisher.withOutcomes(receipts);
+            receipts.activate(scope, at);
+            awaitSender(outcomes, processed);
+            assertThat(requests).hasSize(2);
+            now.set(at.plusSeconds(29));
+            driver.reconcile();
+            awaitSender(outcomes, processed);
+            assertThat(requests).hasSize(2);
+            now.set(at.plusSeconds(30));
+            driver.reconcile();
+            awaitSender(outcomes, processed);
+            now.set(at.plusSeconds(3600));
+            receipts.activate(scope, now.get());
+            driver.reconcile();
+            awaitSender(outcomes, processed);
+            assertThat(requests).hasSize(3).containsOnly(requests.getFirst());
+            assertThat(Instant.parse(requests.getFirst().path("occurredAt").asText())).isEqualTo(at);
+            assertThat(counted).hasSize(1);
+        } finally { server.stop(0); }
+    }
+
     private static void rereadCheckpoint(ScopedPipelineStateStore store, PipelineIntentScope scope,
             CloudProductOutcomes outcomes, Semaphore processed) throws InterruptedException {
         store.read(scope.pipelineId()).orElseThrow();
+        awaitSender(outcomes, processed);
+    }
+
+    private static void awaitSender(CloudProductOutcomes outcomes, Semaphore processed) throws InterruptedException {
         // The single sender handles this marker after it finishes any delivery triggered by the read.
         outcomes.created();
         assertThat(processed.tryAcquire(5, TimeUnit.SECONDS)).isTrue();

@@ -17,9 +17,6 @@ import java.time.Instant;
 import java.util.Date;
 import java.util.Map;
 import java.util.Locale;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
@@ -30,11 +27,11 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /** Internal occurrence keys are used by the control plane's existing event-center unique index. */
 final class CloudProductOutcomes implements AutoCloseable {
     private static final org.slf4j.Logger LOG = LoggerFactory.getLogger(CloudProductOutcomes.class);
-    private static final int HISTORY_LIMIT = 4096;
     private static final int CHECKPOINT_ATTEMPTS = 2;
     private static final int ONE_SHOT_ATTEMPTS = CHECKPOINT_ATTEMPTS + 1;
     private static final Duration ATTEMPT_TIMEOUT = Duration.ofSeconds(2);
@@ -42,13 +39,10 @@ final class CloudProductOutcomes implements AutoCloseable {
     private static final Duration DELIVERY_TIMEOUT = ATTEMPT_TIMEOUT.multipliedBy(ONE_SHOT_ATTEMPTS).plus(ONE_SHOT_BACKOFF);
     private static final Duration DRAIN_TIMEOUT = DELIVERY_TIMEOUT.plusSeconds(1);
 
-    private enum Delivery { ACCEPTED, PERMANENTLY_REJECTED, RETRYABLE }
+    enum Delivery { ACCEPTED, PERMANENTLY_REJECTED, RETRYABLE }
     private final CloudRuntimeSettings settings;
     private final Clock clock;
     private final boolean transportAllowed;
-    private final Set<String> inFlight = new HashSet<>();
-    // Accepted and permanently rejected keys stay suppressed until eviction. Transient failures have a retry deadline.
-    private final LinkedHashMap<String, Instant> retryAfter = new LinkedHashMap<>(128, 0.75f, true);
     private final AtomicLong dropped = new AtomicLong();
     private final AtomicLong unconfirmed = new AtomicLong();
     private final ThreadPoolExecutor sender;
@@ -88,53 +82,43 @@ final class CloudProductOutcomes implements AutoCloseable {
             case "mysql" -> "mysql";
             default -> "other";
         };
-        submit(event, UUID.randomUUID().toString(), Instant.ofEpochMilli(result.testedAt()), Map.of("source_type", type), false);
+        submit(event, UUID.randomUUID().toString(), Instant.ofEpochMilli(result.testedAt()), Map.of("source_type", type), null);
     }
 
     void created() {
-        submit("pipeline_created", UUID.randomUUID().toString(), Instant.now(), Map.of(), false);
+        submit("pipeline_created", UUID.randomUUID().toString(), Instant.now(), Map.of(), null);
     }
 
-    void pipeline(String event, PipelineIntentScope scope, long epoch, Instant at) {
-        if (at == null) return;
+    PipelineOutcomeReceipts pipelineReceipts() {
+        return transportAllowed ? new PipelineOutcomeReceipts(this, clock) : null;
+    }
+
+    void pipeline(String event, PipelineIntentScope scope, long epoch, Instant at, Consumer<Delivery> receipt) {
         String occurrence = scope.cacheIncarnation() + "/" + scope.bindingVersion() + "/" + scope.stateGeneration()
                 + "/" + epoch + "/" + scope.pipelineId();
-        submit(event, occurrence, at, Map.of(), true);
+        submit(event, occurrence, at, Map.of(), receipt);
     }
 
-    private void submit(String event, String occurrence, Instant at, Map<String, Object> params, boolean repeatable) {
+    private void submit(String event, String occurrence, Instant at, Map<String, Object> params, Consumer<Delivery> receipt) {
         if (!transportAllowed) return;
         String key = UUID.nameUUIDFromBytes((settings.clusterId() + "/" + event + "/" + occurrence)
                 .getBytes(StandardCharsets.UTF_8)).toString();
-        if (repeatable && !reserve(key)) return;
         try {
             sender.execute(() -> {
                 Delivery delivery = Delivery.RETRYABLE;
                 try {
                     var body = new ClusterEventRequest().type("cluster.product." + event)
                             .severity(ClusterEventRequest.SeverityEnum.INFO).occurredAt(Date.from(at)).dedupeKey(key).payload(params);
-                    delivery = deliver(body, repeatable);
+                    delivery = deliver(body, receipt != null);
                     if (delivery != Delivery.ACCEPTED) noteLoss(unconfirmed, "unconfirmed", event);
                 } finally {
-                    if (repeatable) finish(key, delivery);
+                    if (receipt != null) receipt.accept(delivery);
                 }
             });
         } catch (RejectedExecutionException unavailable) {
-            if (repeatable) finish(key, Delivery.RETRYABLE);
+            if (receipt != null) receipt.accept(Delivery.RETRYABLE);
             noteLoss(dropped, "queue rejected", event);
         }
-    }
-
-    private synchronized boolean reserve(String key) {
-        Instant after = retryAfter.get(key);
-        if (after != null && clock.instant().isBefore(after)) return false;
-        return inFlight.add(key);
-    }
-
-    private synchronized void finish(String key, Delivery delivery) {
-        inFlight.remove(key);
-        retryAfter.put(key, delivery == Delivery.RETRYABLE ? clock.instant().plusSeconds(30) : Instant.MAX);
-        if (retryAfter.size() > HISTORY_LIMIT) retryAfter.pollFirstEntry();
     }
 
     private Delivery deliver(ClusterEventRequest body, boolean repeatable) {

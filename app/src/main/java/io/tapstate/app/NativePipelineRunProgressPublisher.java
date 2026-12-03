@@ -66,9 +66,9 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     private final LinkedHashMap<Object, Boolean> recorded = new LinkedHashMap<>(128, 0.75f, true);
     private final LinkedHashMap<BindingKey, Binding> pendingBindings = new LinkedHashMap<>();
     private boolean prepared;
-    private CloudProductOutcomes outcomes;
+    private PipelineOutcomeReceipts outcomes;
 
-    NativePipelineRunProgressPublisher withOutcomes(CloudProductOutcomes value) {
+    NativePipelineRunProgressPublisher withOutcomes(PipelineOutcomeReceipts value) {
         outcomes = value;
         return this;
     }
@@ -85,16 +85,18 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         writer.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
     }
 
+    @Override public void retainPipelines(Set<String> pipelineIds) {
+        if (outcomes != null) outcomes.retain(pipelineIds);
+    }
+
     @Override public void observeTransitions(PipelineIntentScope pipeline, ScopedPipelineStateStore store) {
         if (outcomes != null) store.onCommittedCheckpoint(checkpoint -> reportTerminal(pipeline, checkpoint));
     }
 
     private void reportTerminal(PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
-        // Older checkpoints cannot be accepted by the Measurement Protocol reporting window.
-        if (checkpoint.touchTime().isBefore(Instant.now().minus(java.time.Duration.ofHours(72)))) return;
         switch (StateJson.parse(checkpoint.stateJson())) {
-            case COMPLETED -> outcomes.pipeline("task_run_success", pipeline, checkpoint.epoch(), checkpoint.touchTime());
-            case FAILED -> outcomes.pipeline("task_run_failed", pipeline, checkpoint.epoch(), checkpoint.touchTime());
+            case COMPLETED -> outcomes.terminal(pipeline, "task_run_success", checkpoint.epoch(), checkpoint.touchTime());
+            case FAILED -> outcomes.terminal(pipeline, "task_run_failed", checkpoint.epoch(), checkpoint.touchTime());
             default -> { }
         }
     }
@@ -221,7 +223,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
                 binding == null ? change : previous -> change.apply(binding.applyTo(previous, terminal)));
         if (written && binding != null) synchronized (pendingBindings) { pendingBindings.remove(key, binding); }
         if (written && outcomes != null && activatedAt != null) {
-            outcomes.pipeline("pipeline_activated", intent.scope(), 0, activatedAt);
+            outcomes.activate(intent.scope(), activatedAt);
         }
         return written;
     }

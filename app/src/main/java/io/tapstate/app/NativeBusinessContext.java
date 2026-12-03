@@ -980,9 +980,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         }
         @Bean(destroyMethod = "close") NativePipelineRunProgressPublisher pipelineRunProgressPublisher(
                 NativeBusinessContext owner, HazelcastInstance member, Engine engine) {
+            var sender = owner.parent.getBeanProvider(CloudProductOutcomes.class).getIfAvailable();
             return new NativePipelineRunProgressPublisher(owner.original.cache(), owner.original.preparation().businessScope(),
                     owner.configuration.intents(), owner.memberStorage::requireNode, member, engine)
-                    .withOutcomes(owner.parent.getBeanProvider(CloudProductOutcomes.class).getIfAvailable());
+                    .withOutcomes(sender == null ? null : sender.pipelineReceipts());
         }
         @Bean(initMethod = "start", destroyMethod = "")
         RetiredPipelinePayloadCleanup retiredPipelinePayloadCleanup(NativeBusinessContext owner, NodeSessionLease node) {

@@ -329,6 +329,7 @@ final class ConvergenceDriver implements AutoCloseable {
             }
             // No other scan admits work until this snapshot has been pruned. Workers may only
             // remove their own completed reservation, so an active claim cannot be pruned away.
+            runProgress.retainPipelines(retained);
             PipelineDiagnostics.measure(null, Phase.PIPELINE_RETAIN, () -> { retain(List.copyOf(retained)); return null; });
         } finally { scanning.set(false); }
     }
