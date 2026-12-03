@@ -114,12 +114,12 @@ def assign_component_owner(api, path, assessed_issue, assessment, report):
     assigned = {user["login"] for user in updated["assignees"]}
     if owner not in assigned:
         raise RuntimeError("GitHub did not confirm the component owner assignment")
-    if assigned != {owner}:
-        # A maintainer assigned someone between our last read and the additive POST.
-        # Withdraw only our own addition, never remove a later human claim.
-        changes = [e for e in api.pages(path + "/events") if e["event"] in ("assigned", "unassigned")
-                   and (e.get("assignee") or {}).get("login") == owner]
-        if changes and changes[-1]["event"] == "assigned" and changes[-1]["actor"]["login"] == BOT:
+    # History was clear before the write. A human can both assign and remove
+    # someone in that interval, leaving the POST response with just our owner.
+    changes = [e for e in api.pages(path + "/events") if e["event"] in ("assigned", "unassigned")]
+    if assigned != {owner} or any(e["actor"]["login"] != BOT for e in changes):
+        last_owner_change = next((e for e in reversed(changes) if e["assignee"]["login"] == owner), None)
+        if last_owner_change and last_owner_change["event"] == "assigned" and last_owner_change["actor"]["login"] == BOT:
             api.request(path + "/assignees", "DELETE", {"assignees": [owner]})
         return
     print(f"{path} component={component} assignee={owner}")

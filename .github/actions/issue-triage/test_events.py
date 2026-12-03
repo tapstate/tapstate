@@ -143,6 +143,23 @@ class NativeEventTests(TestCase):
         self.assertEqual(self.api.issue["assignees"], [{"login": "human"}])
 
     @patch("triage.converse")
+    def test_concurrent_removal_wins_even_when_post_returns_only_the_routed_owner(self, ai):
+        ai.return_value = dict(label="bug", evidence="Save fails", needs_info=False, reply="",
+                               component="web", component_evidence="Save fails")
+        request = self.api.request
+        def interleave(path, method="GET", data=None):
+            if method == "POST" and path.endswith("/assignees"):
+                for event in ("assigned", "unassigned"):
+                    self.api.history.append({"event": event, "actor": {"login": "maintainer"},
+                                             "assignee": {"login": "human"}})
+            return request(path, method, data)
+        self.api.request = interleave
+        self.run_event()
+        self.assertEqual(self.api.issue["assignees"], [])
+        self.run_event()
+        self.assertEqual(self.api.issue["assignees"], [])
+
+    @patch("triage.converse")
     def test_ask_then_answer_and_replay(self, ai):
         self.api.issue.update(title="Unexpected result", body="Something happened")
         ai.side_effect = [{"label": "needs-triage", "evidence": "", "needs_info": True, "reply": "What happened on save?"},
