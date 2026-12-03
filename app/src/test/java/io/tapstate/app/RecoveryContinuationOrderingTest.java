@@ -41,7 +41,7 @@ class RecoveryContinuationOrderingTest {
                 new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, "mongodb://fixture/cache", "cache", null));
         when(bound.binding()).thenReturn(originalBinding);
         when(bound.cache()).thenReturn(mock(MongoCacheDomain.class));
-        when(business.applicationDataVerification()).thenReturn(new DefaultSourceVerification.Verification(
+        when(business.applicationDataVerification(any())).thenReturn(new DefaultSourceVerification.Verification(
                 DefaultSourceVerification.Status.UNKNOWN, null, null));
         var current=new AtomicReference<StorageRuntime.Business>();
         when(runtime.configuration()).thenReturn(Optional.of(configuration));when(runtime.requireConfiguration()).thenReturn(configuration);
@@ -65,6 +65,10 @@ class RecoveryContinuationOrderingTest {
         var bindings=mock(StorageBindingStore.class);when(configuration.bindings()).thenReturn(bindings);when(bindings.guardedBy(any())).thenReturn(bindings);
         when(bindings.cachePreparation()).thenReturn(Optional.of(new CachePreparation("auth",auth)));when(setup.guardedBy(any())).thenReturn(setup);
         when(commands.guardedBy(any())).thenReturn(commands);when(runtime.businessStarted()).thenReturn(true);
+        when(configuration.storageStatusRead(anyBoolean())).thenAnswer(ignored ->
+                new MongoConfigurationDomain.StorageStatusRead(new StorageSetupStateStore.View(setup.load(),
+                        Optional.of(originalBinding), Optional.of(new CachePreparation("auth", auth))),
+                        Optional.of(plan), 0, Optional.empty()));
         var caller=StorageControlAccess.ordinary(StorageBinding.Mode.OP,setup.load().scope(),auth,
                 TapstatePrincipal.humanJwt(new VerifiedToken("admin",Scope.ADMIN)),null,() -> {});
         assertThat(root.snapshot(caller,() -> {}).allowedActions()).contains("storage.recovery.plan","storage.recovery.confirm","storage.recovery.status");
