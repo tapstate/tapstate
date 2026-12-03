@@ -1,10 +1,17 @@
 name: Published connector cache benchmark
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      partial:
+        description: Validate one missing JAR using a prefix-restored bundle
+        default: false
+        type: boolean
 permissions:
   contents: read
   actions: read
 jobs:
   onprem:
+    if: '!inputs.partial'
     runs-on: ubuntu-latest
     outputs:
       cache-key: ${{ steps.stage.outputs.cache-key }}
@@ -49,3 +56,47 @@ jobs:
         with:
           profile: cloud
           onprem-key: ${{ needs.onprem.outputs.cache-key }}
+  partial:
+    if: inputs.partial
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21.0.13+9.0.LTS'
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-boot-jar
+          path: app/target
+          run-id: 46831818462
+          github-token: ${{ github.token }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/release-connector-jars
+          key: published-connector-jars-v1-partial-diagnostic
+          restore-keys: published-connector-jars-v1-
+      - name: Verify seven cached JARs and one Nexus download
+        env:
+          TAPSTATE_OP_DOWNLOAD_TIMEOUT_SECONDS: '600'
+          TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS: '1'
+          TAPSTATE_OP_DOWNLOAD_RETRY: '1'
+        run: |
+          set -euo pipefail
+          selection="$RUNNER_TEMP/selection.json"
+          cache="$RUNNER_TEMP/release-connector-jars"
+          python3 -B deploy/cloud/stage-published-connectors.py \
+            --boot-jar app/target/app-*-boot.jar --profile onprem --selection-output "$selection"
+          while read -r digest; do
+            test -f "$cache/$digest.jar"
+          done < <(jq -r '.[].sha256' "$selection")
+          missing="$(jq -r '.[] | select(.id == "mongodb") | .sha256' "$selection")"
+          rm "$cache/$missing.jar"
+          python3 -B deploy/cloud/stage-published-connectors.py \
+            --boot-jar app/target/app-*-boot.jar --profile onprem --selection-file "$selection" \
+            --cache-dir "$cache" --stage-dir "$RUNNER_TEMP/onprem-stage" 2>&1 | tee "$RUNNER_TEMP/cache-check.log"
+          test "$(grep -c 'Connector cache hit:' "$RUNNER_TEMP/cache-check.log")" = 7
+          test "$(grep -c 'Connector cache miss:' "$RUNNER_TEMP/cache-check.log")" = 1
+          grep -F "Connector cache miss: mongodb sha256=$missing" "$RUNNER_TEMP/cache-check.log"
