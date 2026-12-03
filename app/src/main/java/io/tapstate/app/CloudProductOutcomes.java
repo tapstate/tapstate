@@ -25,6 +25,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -53,7 +54,7 @@ final class CloudProductOutcomes implements AutoCloseable {
     private final ThreadPoolExecutor sender;
     // The sender owns one SDK call at a time. A stalled resolver cannot create additional I/O workers.
     private final ThreadPoolExecutor transportWorker = worker("cloud-product-transport", 1);
-    private volatile CloseableHttpClient activeTransport;
+    private final AtomicReference<CloseableHttpClient> activeTransport = new AtomicReference<>();
 
     CloudProductOutcomes(CloudRuntimeSettings settings) {
         this(settings, 256, Clock.systemUTC(), false);
@@ -139,42 +140,30 @@ final class CloudProductOutcomes implements AutoCloseable {
     private Delivery deliver(ClusterEventRequest body, boolean repeatable) {
         long deadline = System.nanoTime() + DELIVERY_TIMEOUT.toNanos();
         int attempts = repeatable ? CHECKPOINT_ATTEMPTS : ONE_SHOT_ATTEMPTS;
-        for (int attempt = 0; attempt < attempts && !Thread.currentThread().isInterrupted(); attempt++) {
-            try {
+        try {
+            for (int attempt = 0; attempt < attempts; attempt++) {
                 // Checkpoint reads can try again later. A one-shot observation has no replay source.
                 if (attempt == CHECKPOINT_ATTEMPTS) {
-                    if (deadline - System.nanoTime() <= ONE_SHOT_BACKOFF.toNanos()) break;
-                    TimeUnit.NANOSECONDS.sleep(ONE_SHOT_BACKOFF.toNanos());
+                    TimeUnit.NANOSECONDS.sleep(Math.min(ONE_SHOT_BACKOFF.toNanos(), deadline - System.nanoTime()));
                 }
                 long now = System.nanoTime();
                 long remaining = deadline - now;
-                if (remaining <= 0) break;
+                if (remaining <= 0 || Thread.currentThread().isInterrupted()) return Delivery.RETRYABLE;
                 if (confirmed(body, now + Math.min(remaining, ATTEMPT_TIMEOUT.toNanos()))) return Delivery.ACCEPTED;
-            } catch (ExecutionException failure) {
-                if (failure.getCause() instanceof ApiException unavailable) {
-                    int status = unavailable.getCode();
-                    if (status > 0 && status < 500 && status != 408 && status != 429) {
-                        return status >= 400 ? Delivery.PERMANENTLY_REJECTED : Delivery.RETRYABLE;
-                    }
-                } else if (failure.getCause() instanceof Error error) {
-                    throw error;
-                }
-            } catch (TimeoutException unknownReceipt) {
-                // The server may already have accepted the original occurrence.
-            } catch (InterruptedException stopping) {
-                Thread.currentThread().interrupt();
-                break;
-            } catch (RejectedExecutionException stopping) {
-                break;
             }
+        } catch (ApiException finalResponse) {
+            return finalResponse.getCode() >= 400 ? Delivery.PERMANENTLY_REJECTED : Delivery.RETRYABLE;
+        } catch (InterruptedException stopping) {
+            Thread.currentThread().interrupt();
+        } catch (RejectedExecutionException stopping) {
+            // The bounded I/O worker is no longer accepting calls.
         }
         return Delivery.RETRYABLE;
     }
 
-    private boolean confirmed(ClusterEventRequest body, long deadline)
-            throws ExecutionException, InterruptedException, TimeoutException {
+    private boolean confirmed(ClusterEventRequest body, long deadline) throws ApiException, InterruptedException {
         var transport = HttpClients.custom().disableRedirectHandling().disableAutomaticRetries().build();
-        activeTransport = transport;
+        activeTransport.set(transport);
         var request = new FutureTask<>(() -> {
             if (deadline - System.nanoTime() <= 0) return false;
             int millis = (int) ATTEMPT_TIMEOUT.toMillis();
@@ -186,12 +175,27 @@ final class CloudProductOutcomes implements AutoCloseable {
         try {
             transportWorker.execute(request);
             return request.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException unknownReceipt) {
+            // The server may already have accepted the original occurrence.
+            return false;
+        } catch (ExecutionException failure) {
+            if (failure.getCause() instanceof Error error) throw error;
+            if (failure.getCause() instanceof ApiException response && endsImmediateRetries(response.getCode())) throw response;
+            return false;
         } finally {
             request.cancel(true);
-            transport.close(CloseMode.IMMEDIATE);
+            abortActiveTransport();
             transportWorker.remove(request);
-            activeTransport = null;
         }
+    }
+
+    private static boolean endsImmediateRetries(int status) {
+        return status > 0 && status < 500 && status != 408 && status != 429;
+    }
+
+    private void abortActiveTransport() {
+        var active = activeTransport.getAndSet(null);
+        if (active != null) active.close(CloseMode.IMMEDIATE);
     }
 
     private static void noteLoss(AtomicLong counter, String reason, String event) {
@@ -210,8 +214,7 @@ final class CloudProductOutcomes implements AutoCloseable {
         } finally {
             int discarded = sender.shutdownNow().size();
             transportWorker.shutdownNow();
-            var active = activeTransport;
-            if (active != null) active.close(CloseMode.IMMEDIATE);
+            abortActiveTransport();
             if (discarded > 0) LOG.warn("Cloud product sender stopped with {} queued outcomes", discarded);
         }
     }
