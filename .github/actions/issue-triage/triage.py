@@ -129,13 +129,14 @@ def reconcile_assignment(api, path, owner, assigned):
     for delay in (0, 1, 2, 4):
         if delay:
             time.sleep(delay)
+        events = [e for e in api.pages(path + "/events") if e["event"] in ("assigned", "unassigned")]
+        if delay:
             latest = api.request(path)
             if f'{latest["repository_url"]}/issues/{latest["number"]}' != "https://api.github.com/" + path:
                 return False
             assigned = {user["login"] for user in latest["assignees"]}
             if owner not in assigned:
                 return False
-        events = [e for e in api.pages(path + "/events") if e["event"] in ("assigned", "unassigned")]
         bot_added = False
         human_claim = False
         prior_activity = False

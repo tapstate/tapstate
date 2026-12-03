@@ -264,6 +264,26 @@ class NativeEventTests(TestCase):
                 self.assertEqual(success, target != owner)
                 self.assertEqual(bool(self.api.issue["assignees"]), target != owner)
 
+    def test_competing_owner_added_during_final_event_read(self):
+        owner = "feynmx"
+        path = "repos/tapstate/tapstate-web/issues/9"
+        self.api.issue["assignees"] = [{"login": owner}]
+        bot_event = {"event": "assigned", "actor": {"login": triage.BOT}, "assignee": {"login": owner}}
+        other_event = {"event": "assigned", "actor": {"login": "maintainer"}, "assignee": {"login": "other"}}
+        reads = 0
+
+        def visible_events(path):
+            nonlocal reads
+            reads += 1
+            if reads < 4:
+                return []
+            self.api.issue["assignees"].append({"login": "other"})
+            return [bot_event, other_event]
+
+        with patch.object(self.api, "pages", side_effect=visible_events):
+            self.assertFalse(triage.reconcile_assignment(self.api, path, owner, {owner}))
+        self.assertEqual(self.api.issue["assignees"], [{"login": "other"}])
+
     def test_lagging_timeline_reports_sole_assignee_without_claiming_authorship(self):
         path = "repos/tapstate/tapstate-web/issues/9"
         self.api.issue["assignees"] = [{"login": "feynmx"}]
