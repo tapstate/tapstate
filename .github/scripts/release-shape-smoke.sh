@@ -300,15 +300,18 @@ has "and retires the request it made of the documentation site" cleanup 'docs-re
 # ordering stands, and the attempt is made atomic from the other end instead.
 has "and retires the image it pushed"         cleanup 'packages/container/.*versions'
 has "and holds the permission to do that"     cleanup 'packages: write'
-# Every one of the three is guarded on nothing having been published, and the image is the one where
-# getting that wrong deletes the image out from under a release that DID go out. A step-level `if:`
-# is invisible to a grep over the whole job, so what is pinned is that there are three of them: drop
-# the guard from the new step and this is 2.
-if [ "$(job cleanup | grep -cE "publish[.]result != 'success'")" = 3 ]; then
-  ok "each of the three is guarded on nothing having been published"
+# Draft and documentation cleanup stay behind the publication guard. Image cleanup also requires
+# publication to have started so an attempt that never reached it cannot delete a versioned image.
+if [ "$(job cleanup | grep -cE "publish[.]result != 'success'")" = 2 ]; then
+  ok "draft and documentation cleanup require an unpublished release"
 else
-  bad "each of the three is guarded on nothing having been published" \
-      "wanted 3 (draft, documentation request, image), got $(job cleanup | grep -cE "publish[.]result != 'success'")"
+  bad "draft and documentation cleanup require an unpublished release" "expected two step-level guards"
+fi
+if grep -A1 -F 'name: retire the image this attempt pushed' <<<"$(job cleanup)" |
+   grep -Fxq "        if: needs.publish.result == 'failure' || needs.publish.result == 'cancelled'"; then
+  ok "image cleanup requires a failed or cancelled publication job"
+else
+  bad "image cleanup requires a failed or cancelled publication job" "missing the attempt guard"
 fi
 
 # --- one dispatch: the pin is this workflow's own first job ----------------------------------------
@@ -336,13 +339,15 @@ has "and refuses a branch that exists"    version 'already exists'
 
 # The Nightly verdict precedes the production builds, which still verify their own assets.
 has "the pin checks required CI against the exact source SHA" version 'checks-on-commit[.]sh'
-has "the main CI check can be turned off" version '^        if: inputs[.]check-main-ci$'
+has "only the latest line uses the optional main CI check" version "if: inputs[.]check-main-ci && inputs[.]maintenance-tag == ''"
 hasnt "the release gates temporarily omit required main CI lookups" gates 'checks-on-commit[.]sh|\-\-from-ruleset|required CI green'
 has "the Nightly gate follows the short pin job" nightly '^    needs: version$'
+has "the release derives maintenance sources from the base tag" version 'release-maintenance[.]py'
+hasnt "the release no longer accepts a dispatch commit" version 'inputs[.]commit'
 has "the Nightly gate receives the pinned source" nightly 'SOURCE_SHA:.*needs[.]version[.]outputs[.]sha'
 has "the Nightly gate runs the dispatch-and-reuse helper" nightly 'run: python3 [.]github/scripts/release-nightly[.]py'
 has "cleanup observes the Nightly gate" cleanup 'needs:.*nightly'
-has "Nightly only runs when requested" nightly '^    if: inputs[.]check-nightly$'
+has "maintenance always requires Nightly" nightly "if: inputs[.]check-nightly [|][|] inputs[.]maintenance-tag != ''"
 for j in cli-native release-images; do
   has "$j waits for the Nightly gate" "$j" 'needs:.*nightly'
   has "$j skips repeated smoke in Release" "$j" '^      skip-smoke: true$'
@@ -575,6 +580,12 @@ if python3 "$here/release-cloud-dev-gates-test.py"; then
 else
   bad "the actual distribution-completeness check blocks Cloud dev publication" \
       "the release dependency graph or one of its negative controls failed"
+fi
+
+if python3 "$here/release-maintenance-test.py"; then
+  ok "maintenance resolution uses the exact reviewed refs across repositories"
+else
+  bad "maintenance resolution uses the exact reviewed refs across repositories" "see fixture failures above"
 fi
 
 if python3 "$here/release-nightly-test.py"; then
