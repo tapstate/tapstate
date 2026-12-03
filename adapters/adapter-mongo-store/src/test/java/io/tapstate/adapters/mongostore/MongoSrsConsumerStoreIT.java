@@ -6,6 +6,7 @@ import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.ProcessNodeSession;
 import io.tapstate.spi.store.SrsConsumerContext;
 import io.tapstate.spi.store.SrsConsumerMembership;
 import io.tapstate.spi.store.SrsConsumerStore;
@@ -4772,6 +4773,97 @@ class MongoSrsConsumerStoreIT {
             }
         });
     }
+    @Test
+    void processCaptureAppendsWithoutClaimCommandsAndRefusesAnInFlightAppendAfterRevocation() {
+        withBusiness(f -> {
+            var claims = new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()));
+            assertThat(claims.release(f.capture())).isTrue();
+            SystemCollections.CACHE_IDENTITY.on(f.database()).updateOne(new Document("_id", "cluster"),
+                    new Document("$set", new Document("claimAdmissionFence", 0L)));
+            var operations = new MongoClaimOperations(f.client());
+            var authority = new MongoCacheWorkloadClaimStore(f.client(), f.database(), SCOPE, () -> {}, null, operations);
+            var ttl = Duration.ofSeconds(30);
+            var nodeKey = new WorkloadClaimKey(SCOPE.clusterId(), WorkloadClaimType.NODE_SESSION, SCOPE.clusterId());
+            var node = authority.acquireProcessNode(nodeKey, new WorkloadOwner(SCOPE.clusterId(), "local-boot"), ttl).claim();
+            var parent = WorkloadClaimFence.from(node);
+            ProcessNodeSession.open(node, ttl);
+            try {
+                var capture = authority.acquireNodeBackedCapture(f.capture().key(), parent, 1).claim();
+                var fence = WorkloadClaimFence.from(capture);
+                var lease = MongoSrsLease.selected().withAppendFences(operations.srsAppendFences);
+                var models = new MongoSrsModelStore(f.client(), f.database(), SCOPE, () -> {}, () -> {}, lease);
+                var log = new MongoSrsLogStore(f.client(), SystemCollections.SRS_EVENTS.on(f.database()),
+                        SystemCollections.SRS_LOG_BOUNDS.on(f.database()), SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()), models, lease);
+                var table = new SourceTable("orders", List.of(new SourceField("id", "int")), List.of(), List.of());
+                var orders = ring("orders");
+                assertThat(f.chains().openEpoch(CHAIN, 0, fence)).hasValue(1);
+                models.publishInitial(new SrsModelKey(CHAIN, "orders", SCOPE.cacheIncarnation(), 1, 0), orders, table, fence);
+
+                var first = new SrsLogRecord("first", Op.INSERT, 1, null, Map.of("id", 1), 0, fence, 1);
+                var commands = new ArrayList<String>();
+                MongoCommandObservation.COLLECTIONS.set((command, collection) -> commands.add(command + ":" + collection));
+                try { log.storeAll(orders, 0, List.of(first)); }
+                finally { MongoCommandObservation.COLLECTIONS.remove(); }
+                assertThat(commands).noneMatch(command -> command.endsWith(":workload_claims"));
+                assertThat(commands).contains("update:srs_events", "update:srs_log_bounds");
+
+                // Give an already-running writer its own stale local view so the durable guard must stop it.
+                var staleLocal = new MongoSrsAppendFences();
+                staleLocal.opened(fence, parent);
+                var staleLog = new MongoSrsLogStore(f.client(), SystemCollections.SRS_EVENTS.on(f.database()),
+                        SystemCollections.SRS_LOG_BOUNDS.on(f.database()), SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()),
+                        models, lease.withAppendFences(staleLocal));
+                var beforeBounds = new CountDownLatch(1);
+                var resume = new CountDownLatch(1);
+                try (var executor = Executors.newSingleThreadExecutor()) {
+                    var append = executor.submit(() -> {
+                        MongoCommandObservation.COLLECTIONS.set((command, collection) -> {
+                            if ("update".equals(command) && "srs_log_bounds".equals(collection)) {
+                                beforeBounds.countDown();
+                                awaitReclaimBarrier(resume);
+                            }
+                        });
+                        try {
+                            staleLog.storeAll(orders, 1, List.of(new SrsLogRecord("old", Op.INSERT, 2, null, Map.of("id", 2), 0, fence, 1)));
+                            throw new AssertionError("old append committed after revocation");
+                        } catch (TapstateException refused) {
+                            return refused.code();
+                        } finally {
+                            MongoCommandObservation.COLLECTIONS.remove();
+                        }
+                    });
+                    try {
+                        assertThat(beforeBounds.await(5, TimeUnit.SECONDS)).isTrue();
+                        assertThat(authority.release(capture)).isTrue();
+                    } finally {
+                        resume.countDown();
+                    }
+                    assertThat(append.get(8, TimeUnit.SECONDS)).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED);
+                }
+                assertThat(log.bounds(orders).largestSequence()).isZero();
+                assertThat(log.load(orders, 1)).isEmpty();
+                var next = WorkloadClaimFence.from(authority.acquireNodeBackedCapture(capture.key(), parent, 1).claim());
+                assertThat(next.claimGeneration()).isGreaterThan(fence.claimGeneration());
+                assertThat(f.chains().openEpoch(CHAIN, 1, next)).hasValue(2);
+                models.publishInitial(new SrsModelKey(CHAIN, "orders", SCOPE.cacheIncarnation(), 2, 0), orders, table, next);
+                log.storeAll(orders, 1, List.of(new SrsLogRecord("next", Op.INSERT, 3, null, Map.of("id", 3), 0, next, 2)));
+                assertThat(log.bounds(orders).largestSequence()).isEqualTo(1);
+
+                // After process loss the new Node Session revokes any rings left by the previous boot.
+                ProcessNodeSession.close(node);
+                var restarted = authority.acquireProcessNode(nodeKey, new WorkloadOwner(SCOPE.clusterId(), "next-boot"), ttl);
+                assertThat(restarted.acquired()).isTrue();
+                var retainedBounds = SystemCollections.SRS_LOG_BOUNDS.on(f.database())
+                        .find(new Document("_id", MongoSrsLogStore.boundsId(orders))).first();
+                assertThat(retainedBounds).doesNotContainKey(MongoSrsAppendFences.FIELD);
+                assertThat(log.bounds(orders).largestSequence()).isEqualTo(1);
+            } finally {
+                ProcessNodeSession.close(node);
+                operations.closeIfIdle();
+            }
+        });
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {"node-expired", "node-boot", "node-generation", "released-reacquired", "wrong-capture", "retired", "late-node-expiry"})
     void nodeBackedCaptureKeepsOriginalFenceThroughModelChainAndLogWrites(String scenario) {

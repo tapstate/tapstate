@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.hazelcast.config.Config;
 import com.hazelcast.config.InMemoryFormat;
@@ -415,6 +416,89 @@ class NestOverTwoSourcesDataFlowTest {
         }
     }
 
+    @Test
+    void sourceRowsMatchOnInstantKeysWithoutLosingNanoseconds() {
+        var store = seedStore(ReadMode.SNAPSHOT_ONLY);
+        var first = java.time.Instant.parse("2026-11-30T00:00:00.000000001Z");
+        var second = first.plusNanos(1);
+        var alias = java.time.OffsetDateTime.parse("2026-11-30T08:00:00.000000001+08:00").toInstant();
+        Map<String, List<Envelope>> rows = Map.of(
+                PARENT_TABLE, List.of(
+                        Envelope.read(1, PARENT_TABLE, Map.of("id", first, "name", "first"), Map.of()),
+                        Envelope.read(2, PARENT_TABLE, Map.of("id", second, "name", "second"), Map.of())),
+                CHILD_TABLE, List.of(
+                        Envelope.read(1, CHILD_TABLE, Map.of("id", 1L, "order_id", alias, "sku", "first-child"), Map.of()),
+                        Envelope.read(2, CHILD_TABLE, Map.of("id", 2L, "order_id", second, "sku", "second-child"), Map.of())));
+        var actuator = wireRuntime(store, new SrsCoordinator(store.meta()), rows);
+        actuator.start(PIPELINE);
+        try {
+            awaitCompleted(member.getJet().getJob(PIPELINE));
+            var latest = latestPerRoot(List.copyOf(CapturingSinkWriter.collected()));
+            assertThat(latest).containsOnlyKeys(first, second);
+            assertThat(elementsOf(latest.get(first))).singleElement().satisfies(
+                    item -> assertThat(item).containsEntry("sku", "first-child"));
+            assertThat(elementsOf(latest.get(second))).singleElement().satisfies(
+                    item -> assertThat(item).containsEntry("sku", "second-child"));
+        } finally {
+            stopQuietly(actuator);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aBinaryLeafIdentityCanBeStoredInsideTheRootState(boolean nativeRouting) {
+        var execution = nativeRouting ? new io.tapstate.core.model.ExecutionSpec(2, null) : null;
+        var store = seedStore(ReadMode.SNAPSHOT_ONLY, pipeline(ReadMode.SNAPSHOT_ONLY, execution));
+        var binaryId = new io.tapstate.core.event.Bytes((byte) 4, new byte[]{1});
+        var rows = snapshotRows();
+        rows.put(CHILD_TABLE, List.of(Envelope.read(1, CHILD_TABLE,
+                Map.of("id", binaryId, "order_id", 1L, "sku", "binary-child"), Map.of())));
+        var actuator = wireRuntime(store, new SrsCoordinator(store.meta()), rows);
+        actuator.start(PIPELINE);
+        try {
+            awaitCompleted(member.getJet().getJob(PIPELINE));
+            var latest = latestPerRoot(List.copyOf(CapturingSinkWriter.collected()));
+            assertThat(elementsOf(latest.get(1L))).singleElement().satisfies(
+                    item -> assertThat(item).containsEntry("id", binaryId).containsEntry("sku", "binary-child"));
+        } finally {
+            stopQuietly(actuator);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aRuntimeKeyTypeFailureSurvivesTheTerminalJetJob(boolean nativeRouting) throws Exception {
+        var execution = nativeRouting ? new io.tapstate.core.model.ExecutionSpec(2, null) : null;
+        var store = seedStore(ReadMode.SNAPSHOT_ONLY, pipeline(ReadMode.SNAPSHOT_ONLY, execution));
+        var rows = snapshotRows();
+        var invalidKey = new io.tapstate.core.event.Bytes((byte) 4, new byte[]{1});
+        rows.put(CHILD_TABLE, List.of(Envelope.read(1, CHILD_TABLE,
+                Map.of("id", 1L, "order_id", invalidKey, "sku", "invalid"), Map.of())));
+        var actuator = wireRuntime(store, new SrsCoordinator(store.meta()), rows);
+        var converger = new PipelineConverger(store.desired(), store.state(), actuator, Clock.systemUTC());
+        store.desired().save(new DesiredState(PIPELINE, PipelineState.RUNNING, "test"));
+        converger.converge(PIPELINE);
+        try {
+            Job job = member.getJet().getJob(PIPELINE);
+            assertThatThrownBy(() -> job.getFuture().get(20, TimeUnit.SECONDS))
+                    .isInstanceOf(java.util.concurrent.ExecutionException.class);
+            assertThat(job.getStatus()).isEqualTo(JobStatus.FAILED);
+            var failure = PipelineFailures.of(PIPELINE, actuator.failure(PIPELINE).orElseThrow());
+            assertThat(failure.code()).isEqualTo("TS0490038");
+            assertThat(failure.params()).containsEntry("field", "order_id")
+                    .containsEntry("actual", io.tapstate.core.event.Bytes.class.getName())
+                    .containsEntry("purpose", nativeRouting ? "partition routing" : "parent link");
+            assertThat(failure.params().get("source")).isEqualTo(CHILD_TABLE);
+            var childProgress = coordinator.snapshotProgress(PIPELINE).byTable().get(CHILD_TABLE);
+            assertThat(childProgress == null || !childProgress.landed()).isTrue();
+            converger.converge(PIPELINE);
+            assertThat(store.state().read(PIPELINE).orElseThrow().stateJson())
+                    .isEqualTo(StateJson.of(PipelineState.FAILED));
+        } finally {
+            stopQuietly(actuator);
+        }
+    }
+
     private void awaitPendingWrite() {
         long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
         while (CapturingSinkWriter.collected().isEmpty() && System.nanoTime() < deadline) {
@@ -638,6 +722,10 @@ class NestOverTwoSourcesDataFlowTest {
     }
 
     private static PipelineResource pipeline(ReadMode readMode) {
+        return pipeline(readMode, null);
+    }
+
+    private static PipelineResource pipeline(ReadMode readMode, io.tapstate.core.model.ExecutionSpec execution) {
         Embed item = new Embed("i", Map.of("order_id", "id"), EmbedAs.ARRAY, EMBED_PATH, List.of("id"),
                 null, null, null);
         TransformBody.Nest body = new TransformBody.Nest(null, null,
@@ -645,7 +733,7 @@ class NestOverTwoSourcesDataFlowTest {
         Map<String, FromRef> aliases = new LinkedHashMap<>();
         aliases.put("o", FromRef.literal(PARENT_TABLE));
         aliases.put("i", FromRef.literal(CHILD_TABLE));
-        Step step = Step.inline(STEP, FromClause.aliases(aliases), body, null);
+        Step step = Step.inline(STEP, FromClause.aliases(aliases), body, execution, null);
         return new PipelineResource(PIPELINE, null,
                 List.of(SourceRef.spec(PARENT_SOURCE, true), SourceRef.spec(CHILD_SOURCE, true)),
                 List.of(step), null,

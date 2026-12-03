@@ -334,11 +334,27 @@ jobs:
             git rev-parse HEAD
           } > "$output/environment.txt" 2>&1
           budget_script=.github/scripts/performance-with-budget.sh
+          connector_ids=$(jq -er --argjson batch "$BATCH" '
+            [.batches[] | select(.index == $batch) | .entries[].case
+             | .source, (.workload_spec.scenario.additional_source_connectors // [])[]] | unique | .[]
+            ' "$RUNNER_TEMP/performance-inputs/manifest.json")
+          connector_args=()
+          while IFS= read -r connector; do
+            connector_args+=(--include-connector "$connector")
+          done <<< "$connector_ids"
           bash "$budget_script" "connector preparation" python3 -B deploy/cloud/prepare-test-inputs.py \
-            --mongodb-only --with-dummy --output "$RUNNER_TEMP/connectors" > "$output/connectors.log" 2>&1
+            --mongodb-only --with-dummy "${connector_args[@]}" --output "$RUNNER_TEMP/connectors" > "$output/connectors.log" 2>&1
           bash "$budget_script" "MongoDB image pull" docker pull mongo:7.0 > "$output/mongo-pull.log" 2>&1
           bash "$budget_script" "MongoDB image inspection" \
             docker image inspect mongo:7.0 --format '{{json .RepoDigests}}' > "$output/mongo-image.json"
+          for database in postgres:16 mysql:8.0; do
+            connector="${database%%:*}"
+            if grep -Fxq "$connector" <<< "$connector_ids"; then
+              bash "$budget_script" "$connector image pull" docker pull "$database" > "$output/$connector-pull.log" 2>&1
+              bash "$budget_script" "$connector image inspection" \
+                docker image inspect "$database" --format '{{json .RepoDigests}}' > "$output/$connector-image.json"
+            fi
+          done
           export MAVEN_ARGS="${MAVEN_ARGS:+$MAVEN_ARGS }-Dmaven.repo.local=$STORE/repository"
           bash "$budget_script" "application build" mvn -B -o -T 2 -pl app,e2e -am -DskipTests package > "$output/build.log" 2>&1
           mapfile -t boot_jars < <(find app/target -maxdepth 1 -type f -name 'app-*-boot.jar')

@@ -700,6 +700,34 @@
       },
       "version": 1
     },
+    "nest.live.customer360.sustained@1": {
+      "definition_sha256": "a03dcc5f57b9a073131303f04f185bc66c094e9b275561f4ebedff2cc6592d94",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 600,
+        "mix": null,
+        "rate": 400,
+        "repeats": 3,
+        "rows": 51201,
+        "timeout_seconds": 900,
+        "warmup_seconds": 30
+      },
+      "version": 1
+    },
+    "nest.snapshot.banking.deep@1": {
+      "definition_sha256": "c2e7cc063d3407a694cf45a9b57cb9cb49e236b54568f2dc0185c69594e459e2",
+      "load": {
+        "backlog_events": 30000,
+        "measurement_seconds": 300,
+        "mix": null,
+        "rate": 100,
+        "repeats": 3,
+        "rows": 176352,
+        "timeout_seconds": 900,
+        "warmup_seconds": 1
+      },
+      "version": 1
+    },
     "nest.snapshot.basic.large@1": {
       "definition_sha256": "ff77e6a023371b46124124cab866061a6f2ddb18af265e769de2f7f3283d6716",
       "load": {
