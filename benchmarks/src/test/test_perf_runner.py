@@ -47,6 +47,14 @@ class PerfRunnerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, reason):
                 runner.select(self.cases, ids, filters, "all")
 
+    def test_relational_nest_is_selected_by_explicit_id_only(self):
+        ids = ["nest.snapshot.banking.deep", "nest.live.customer360.sustained"]
+        for filters in ([], ["group=nest"], ["operators=nest"]):
+            self.assertFalse(set(ids) & {case["id"] for case in runner.select(self.cases, [], filters, "all")})
+        selected = runner.select(self.cases, ids, [], "all")
+        self.assertEqual(set(ids), {case["id"] for case in selected})
+        self.assertTrue(all(runner.implemented(case) for case in selected))
+
     def test_late_dimension_fixture_reserves_fact_groups_for_both_windows(self):
         cases = runner.select(self.cases, ["join.live.late-dimension.standard"], [], "all")
         default, = runner.checked_entries(runner.make_entries(cases, Namespace()))

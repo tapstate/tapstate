@@ -3875,7 +3875,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.ThreeLayerSharedCaptureIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. everyMemberEndsTheOriginalSharedTenuresWithoutResettingTheUnrelatedReaderOrLosingAQuietTable, completedMultiMemberSharedRecoveryStillExposesTheStoppedReaders"
+      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. everyMemberEndsTheOriginalSharedTenuresWithoutResettingTheUnrelatedReaderOrLosingAQuietTable, completedMultiMemberSharedRecoveryStillExposesTheStoppedReaders. aReaderStartsWhenItsSharedOriginPublishesBeforeThePlanningDeadline holds a planning retry through expiry and verifies initial delivery from the original request."
     },
     {
       "module": "e2e",

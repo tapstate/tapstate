@@ -675,7 +675,7 @@ final class StorageRoot implements AutoCloseable {
             wakeRecovery();
             if (runtime.requireConfiguration().setupStates().load().phase() == StorageSetupStateStore.Phase.COMPLETE) {
                 var retained = original.orElseThrow();
-                retained.cache().prepareRetainedAggregateState(retained.preparation().businessScope(), retained::requireActive);
+                retained.cache().prepareRetainedOperatorStructures(retained.preparation().businessScope(), retained::requireActive);
                 startInitialBusiness(retained, assembly);
                 wakeRecovery();
             }

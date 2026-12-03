@@ -171,6 +171,7 @@ public final class MongoSrsLogStore implements SrsLogStore {
                     new UpdateOptions().upsert(true)));
         }
         if (split) {
+            boolean localAppend = lease.ownsAppend(fence);
             // The ring, bounds and model checks are the append's proof: run on the first fenced append after its
             // lease ran out, and on any append naming a model the standing lease has not proved; skipped
             // otherwise, where the claim compare-and-set alone fences the write and every event is still held
@@ -179,7 +180,7 @@ public final class MongoSrsLogStore implements SrsLogStore {
             for (SrsLogRecord record : original) named.add(new ProvenModel(ring, identity(record)));
             ProvenModels[] standing = {null};
             var proven = new java.util.HashMap<ProvenModel, MongoSrsModelStore.EventModelRange>();
-            transaction(fence, true, before -> {
+            transaction(fence, true, localAppend, before -> {
                 var known = provenModels.get();
                 if (known == null || known.lease() != before || !Objects.equals(known.fence(), fence)) return false;
                 standing[0] = known;
@@ -198,7 +199,9 @@ public final class MongoSrsLogStore implements SrsLogStore {
                     for (SrsLogRecord record : original) ranges.get(new ProvenModel(ring, identity(record))).requireAt(at++, ring, record);
                 }
                 collection.bulkWrite(session, writes, new BulkWriteOptions().ordered(true));
-                boundsCollection.bulkWrite(session, List.of(appendBounds(ring, lastSeq)));
+                var boundsWrite = localAppend ? appendLocalBounds(ring, lastSeq, fence) : appendBounds(ring, lastSeq);
+                var updated = boundsCollection.bulkWrite(session, List.of(boundsWrite));
+                if (localAppend && updated.getMatchedCount() != 1) throw MongoCacheWorkloadClaimStore.claimFenced();
                 return null;
             }, (before, published) -> {
                 if (published == null || models == null) return;
@@ -454,12 +457,19 @@ public final class MongoSrsLogStore implements SrsLogStore {
     }
 
     static SrsLogBounds decodeSplitBounds(Document stored) {
-        if (!stored.keySet().equals(java.util.Set.of("_id", LARGEST_SEQUENCE, TRIMMED_THROUGH))
+        if (!validSplitBoundsShape(stored)
                 || !(stored.get(LARGEST_SEQUENCE) instanceof Long largest) || !(stored.get(TRIMMED_THROUGH) instanceof Long trimmed)) {
             throw unreadableSplit("bounds");
         }
         try { return new SrsLogBounds(largest, trimmed); }
         catch (IllegalArgumentException invalid) { throw unreadableSplit("bounds"); }
+    }
+
+    static boolean validSplitBoundsShape(Document stored) {
+        var keys = stored.keySet();
+        return keys.equals(java.util.Set.of("_id", LARGEST_SEQUENCE, TRIMMED_THROUGH))
+                || (keys.equals(java.util.Set.of("_id", LARGEST_SEQUENCE, TRIMMED_THROUGH, MongoSrsAppendFences.FIELD))
+                        && MongoSrsAppendFences.validStamp(stored.get(MongoSrsAppendFences.FIELD)));
     }
 
     private record ModelIdentity(long epoch, long version, WorkloadClaimFence fence) {}
@@ -496,7 +506,7 @@ public final class MongoSrsLogStore implements SrsLogStore {
     }
 
     private <T> T transaction(WorkloadClaimFence fence, java.util.function.Function<ClientSession, T> action) {
-        return transaction(fence, false, before -> false, (session, proving) -> action.apply(session), (before, published) -> {});
+        return transaction(fence, false, false, before -> false, (session, proving) -> action.apply(session), (before, published) -> {});
     }
 
     /**
@@ -505,7 +515,8 @@ public final class MongoSrsLogStore implements SrsLogStore {
      * compare-and-set and its payload alone. A proving leasable write publishes the lease once it has
      * committed; whatever a leasable write throws ends the lease, so the next one proves again.
      */
-    private <T> T transaction(WorkloadClaimFence fence, boolean leasable, java.util.function.Predicate<MongoSrsLease.Lease> covers,
+    private <T> T transaction(WorkloadClaimFence fence, boolean leasable, boolean localAppend,
+            java.util.function.Predicate<MongoSrsLease.Lease> covers,
             java.util.function.BiFunction<ClientSession, Boolean, T> action,
             java.util.function.BiConsumer<MongoSrsLease.Lease, MongoSrsLease.Lease> proved) {
         return MongoStructureFailureScope.inspectOnFailure(client, () -> {
@@ -525,7 +536,9 @@ public final class MongoSrsLogStore implements SrsLogStore {
                                     if (leased) models.checkActive();
                                     else models.beforeAttempt(session);
                                 }
-                                if (fence != null) {
+                                if (localAppend) {
+                                    if (!lease.ownsAppend(fence)) throw MongoCacheWorkloadClaimStore.claimFenced();
+                                } else if (fence != null) {
                                     if (WorkloadClaimDocuments.proveCapture(session, workloadClaims, fence, PROVE_THE_CLAIM).getMatchedCount() != 1) {
                                         throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
                                     }
@@ -534,7 +547,8 @@ public final class MongoSrsLogStore implements SrsLogStore {
                                 boolean proving = !leased || !lease.stands(before) || !covers.test(before);
                                 validated[0] = proving;
                                 if (leased && proving) models.beforeAttempt(session);
-                                if (leased && proving) claimRemaining[0] = MongoSrsLease.remainingMillis(workloadClaims, session, fence);
+                                if (leased && proving) claimRemaining[0] = localAppend ? Long.MAX_VALUE
+                                        : MongoSrsLease.remainingMillis(workloadClaims, session, fence);
                                 T value = action.apply(session, proving);
                                 if (models != null) {
                                     if (proving) models.checkDomain(session);
@@ -562,6 +576,14 @@ public final class MongoSrsLogStore implements SrsLogStore {
                 new Document("$max", new Document(LARGEST_SEQUENCE, lastSeq))
                         .append("$setOnInsert", new Document(TRIMMED_THROUGH, -1L)),
                 new UpdateOptions().upsert(true));
+    }
+
+    private static UpdateOneModel<Document> appendLocalBounds(String ring, long lastSeq, WorkloadClaimFence fence) {
+        var filter = new Document("_id", boundsId(ring)).append(MongoSrsAppendFences.FENCE, WorkloadClaimDocuments.stored(fence));
+        // Even an idempotent retry must write the fence document and conflict with revocation.
+        var update = new Document("$max", new Document(LARGEST_SEQUENCE, lastSeq))
+                .append("$inc", new Document(MongoSrsAppendFences.WRITES, 1L));
+        return new UpdateOneModel<>(filter, update);
     }
 
     static String boundsId(String ring) {
