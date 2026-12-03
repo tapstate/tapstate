@@ -56,5 +56,94 @@ check "it checks out the merge result, not the head" \
 check "and it is not a pull_request_target" \
   "$(grep -q 'pull_request_target' "$ad" && echo 1 || echo 0)"
 
+# Exercise the boundary with a real checkout and a recording scanner.
+python3 - "$here" <<'PYTEST'
+from pathlib import Path
+import json, os, re, subprocess, sys, tempfile
+
+here = Path(sys.argv[1])
+workflow = (here / '../workflows/sonar-pr.yml').read_text()
+
+def job(name):
+    return re.split(r'^  [\w-]+:\n', workflow.split(f'  {name}:\n', 1)[1], maxsplit=1, flags=re.M)[0]
+
+assert "needs.resolve.outputs.fork == 'false'" in job('analyze')
+builder = job('build-fork')
+scanner = job('analyze-fork')
+assert "needs.resolve.outputs.fork == 'true'" in builder
+assert "needs.resolve.outputs.fork == 'true'" in scanner
+assert 'secrets.' not in builder and 'cache:' not in builder
+assert 'mvn -B verify' in builder and 'jacoco:report@jacoco-report-reactor' in builder
+assert 'mvn ' not in scanner and 'secrets.SONAR_TOKEN' in scanner
+assert 'github.workflow_sha' in scanner
+assert 'needs.resolve.outputs.head_sha' in builder and 'needs.resolve.outputs.head_sha' in scanner
+assert 'needs.build-fork.outputs.inputs' in scanner
+
+with tempfile.TemporaryDirectory() as temporary:
+    work = Path(temporary).resolve()
+    source, inputs = work / 'source', work / 'inputs'
+    for path in (
+        source / 'module/src/main/java/Example.java',
+        source / 'module/src/test/java/ExampleTest.java',
+        source / 'sonar-project.properties',
+        inputs / 'module/target/classes/Example.class',
+        inputs / 'module/target/test-classes/ExampleTest.class',
+        inputs / 'module/target/site/jacoco/jacoco.xml',
+        inputs / 'module/target/sonar-dependencies/example.jar',
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('fixture')
+    subprocess.run(['git', 'init', '-q'], cwd=source, check=True)
+    subprocess.run(['git', 'add', '.'], cwd=source, check=True)
+    subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
+                    'commit', '-qm', 'fixture'], cwd=source, check=True)
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip()
+    verifier = scanner.split('      - name: Verify the fork revision is current\n', 1)[1]
+    verifier = verifier.split('        run: |\n', 1)[1].split('      - name:', 1)[0]
+    verifier = '\n'.join(line[10:] for line in verifier.splitlines())
+    gh = work / 'gh'
+    gh.write_text('#!/bin/sh\nprintf "%s\\n" "$PR_STATE_FIXTURE"\n')
+    gh.chmod(0o700)
+    verify_environment = dict(os.environ, PATH=f'{work}:{os.environ["PATH"]}',
+                              PR='17', REPO='test/example', HEAD_SHA=head, BASE_SHA=head)
+    for candidate, expected in ((head, 0), ('b' * 40, 1)):
+        verify_environment['PR_STATE_FIXTURE'] = json.dumps(
+            {'state': 'OPEN', 'headRefOid': candidate, 'baseRefOid': head})
+        result = subprocess.run(['bash', '-c', verifier], env=verify_environment,
+                                cwd=work, capture_output=True)
+        assert result.returncode == expected, result.stderr.decode()
+    executable = work / 'sonar-scanner'
+    record = work / 'scan.json'
+    executable.write_text(
+        '#!/usr/bin/env python3\n'
+        'import json, os, sys\n'
+        'from pathlib import Path\n'
+        'settings = Path(sys.argv[1].split("=", 1)[1])\n'
+        'assert settings.parent != Path.cwd() and len(sys.argv) == 2\n'
+        'Path(os.environ["SCAN_RECORD"]).write_text(json.dumps(settings.read_text().splitlines()))\n'
+    )
+    executable.chmod(0o700)
+    command = [sys.executable, str(here / 'sonar-fork-scan.py'), str(source), str(inputs), str(work)]
+    environment = dict(os.environ, PATH=f'{work}:{os.environ["PATH"]}', SCAN_RECORD=str(record),
+                       PR='17', HEAD_REF='feature', BASE_REF='main', HEAD_SHA='a' * 40,
+                       SONAR_TOKEN='test-token', SONAR_HOST_URL='https://example.invalid')
+    subprocess.run(command, env=environment, check=True)
+    args = json.loads(record.read_text())
+    assert 'sonar.projectKey=tapstate' in args and 'sonar.pullrequest.key=17' in args
+    assert 'sonar.scm.revision=' + 'a' * 40 in args
+    assert 'sonar.sources=module/src/main/java' in args
+    assert 'sonar.java.test.binaries=' + str(inputs / 'module/target/test-classes') in args
+    assert 'sonar.coverage.jacoco.xmlReportPaths=' + str(inputs / 'module/target/site/jacoco/jacoco.xml') in args
+    record.unlink()
+    (inputs / 'sonar-project.properties').write_text('fixture')
+    result = subprocess.run(command, env=environment, capture_output=True, text=True)
+    assert result.returncode and 'Unexpected scanner input' in result.stderr and not record.exists()
+    (inputs / 'sonar-project.properties').unlink()
+    (inputs / 'module/target/classes/Example.class').unlink()
+    result = subprocess.run(command, env=environment, capture_output=True, text=True)
+    assert result.returncode and 'Missing classes' in result.stderr and not record.exists()
+PYTEST
+check "fork scanning uses only trusted configuration and admitted inputs" "$?"
+
 printf '\n%s passed, %s failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

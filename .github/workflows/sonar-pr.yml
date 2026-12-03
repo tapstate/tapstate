@@ -1,18 +1,5 @@
 name: sonar-pr
-# Analyze ONE pull request on demand, including one from a fork.
-#
-# Why it is manual: the analysis needs this repository's secrets, and a fork's own workflow run is
-# never given them. So the decision to run this repository's token over somebody else's code is a
-# person's, taken once, at the moment they have already read the diff - which is the same moment
-# and the same person as the approval a fork's first pull request already waits on.
-#
-# It checks out refs/pull/<n>/merge, the MERGE RESULT, because that is what review is about and what
-# the branch alone cannot show.
-#
-# The three sonar.pullrequest.* properties are passed explicitly on purpose. sonar-maven-plugin
-# autodetects them from a GitHub Actions `pull_request` event, and this is a workflow_dispatch, so
-# there is nothing for it to detect: omit them and the run is filed as a BRANCH analysis, which on
-# this server overwrites the project's own state.
+# A maintainer dispatches analysis for one PR. Fork builds run without scanner credentials.
 on:
   workflow_dispatch:
     inputs:
@@ -25,16 +12,15 @@ permissions:
   pull-requests: read
 
 jobs:
-  analyze:
-    # Match CI's analysis lock, including its pending queue policy.
-    concurrency:
-      group: sonarqube-${{ inputs.pr }}
-      cancel-in-progress: false
-      queue: max
+  resolve:
     runs-on: ubuntu-latest
+    outputs:
+      head: ${{ steps.pr.outputs.head }}
+      base: ${{ steps.pr.outputs.base }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      base_sha: ${{ steps.pr.outputs.base_sha }}
+      fork: ${{ steps.pr.outputs.fork }}
     steps:
-      # Read through env, never interpolated into the script body: the same rule the intake
-      # translation follows, and the input here is a string a human typed into a form.
       - name: Resolve the pull request
         id: pr
         env:
@@ -44,14 +30,30 @@ jobs:
         run: |
           set -euo pipefail
           case "$PR" in ''|*[!0-9]*) echo "::error::pr must be a number, got: $PR"; exit 1 ;; esac
-          json="$(gh pr view "$PR" -R "$REPO" --json headRefName,baseRefName,state)"
+          json="$(gh pr view "$PR" -R "$REPO" --json headRefName,baseRefName,headRefOid,baseRefOid,isCrossRepository,state)"
           state="$(printf '%s' "$json" | jq -r .state)"
           [ "$state" = OPEN ] || { echo "::error::pull request $PR is $state, not open"; exit 1; }
+          head_sha="$(jq -er '.headRefOid | select(test("^[a-f0-9]{40}$"))' <<<"$json")"
+          base_sha="$(jq -er '.baseRefOid | select(test("^[a-f0-9]{40}$"))' <<<"$json")"
+          fork="$(jq -er '.isCrossRepository | select(type == "boolean") | tostring' <<<"$json")"
           {
+            printf 'head_sha=%s\n' "$head_sha"
+            printf 'base_sha=%s\n' "$base_sha"
+            printf 'fork=%s\n' "$fork"
             printf 'head=%s\n' "$(printf '%s' "$json" | jq -r .headRefName)"
             printf 'base=%s\n' "$(printf '%s' "$json" | jq -r .baseRefName)"
           } >> "$GITHUB_OUTPUT"
 
+  analyze:
+    needs: resolve
+    if: needs.resolve.outputs.fork == 'false'
+    # Match CI's analysis lock, including its pending queue policy.
+    concurrency:
+      group: sonarqube-${{ inputs.pr }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    steps:
       - uses: actions/checkout@v4
         with:
           ref: refs/pull/${{ inputs.pr }}/merge
@@ -64,15 +66,14 @@ jobs:
           java-version: "21"
           cache: maven
 
-      # A maintainer-requested fork analysis builds its approved merge result separately - a result
-      # produced differently is not comparable with the one every other pull request gets.
+      # Keep the existing same-repository manual analysis on the merge result.
       - name: Build, test and analyze
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
           PR: ${{ inputs.pr }}
-          HEAD_REF: ${{ steps.pr.outputs.head }}
-          BASE_REF: ${{ steps.pr.outputs.base }}
+          HEAD_REF: ${{ needs.resolve.outputs.head }}
+          BASE_REF: ${{ needs.resolve.outputs.base }}
         run: |
           set -euo pipefail
           [ -n "${SONAR_TOKEN:-}" ] && [ -n "${SONAR_HOST_URL:-}" ] \
@@ -89,3 +90,111 @@ jobs:
             -Dsonar.pullrequest.key="$PR" \
             -Dsonar.pullrequest.branch="$HEAD_REF" \
             -Dsonar.pullrequest.base="$BASE_REF"
+
+  build-fork:
+    needs: resolve
+    if: needs.resolve.outputs.fork == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      inputs: ${{ steps.inputs.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.head_sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Build and collect coverage
+        run: |
+          set -euo pipefail
+          mvn -B verify dependency:copy-dependencies -DoutputDirectory=target/sonar-dependencies
+          mvn -B -N jacoco:merge@jacoco-merge-reactor
+          mvn -B jacoco:report@jacoco-report-reactor
+      - uses: actions/upload-artifact@v4
+        id: inputs
+        with:
+          name: fork-sonar-inputs-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 1
+          path: |
+            **/target/classes/**/*.class
+            **/target/test-classes/**/*.class
+            **/target/sonar-dependencies/*.jar
+            **/target/site/jacoco/jacoco.xml
+
+  analyze-fork:
+    needs: [resolve, build-fork]
+    if: needs.resolve.outputs.fork == 'true'
+    concurrency:
+      group: sonarqube-${{ inputs.pr }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.head_sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the build artifact
+        env:
+          ARTIFACT_ID: ${{ needs.build-fork.outputs.inputs }}
+        run: "[[ $ARTIFACT_ID =~ ^[0-9]+$ ]]"
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.build-fork.outputs.inputs }}
+          path: ${{ runner.temp }}/fork-sonar-inputs
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install pinned SonarScanner CLI
+        run: |
+          set -euo pipefail
+          version=8.5.0.16571
+          archive="$RUNNER_TEMP/sonar-scanner.zip"
+          curl --fail --silent --show-error --location \
+            "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-${version}.zip" \
+            --output "$archive"
+          printf '%s  %s\n' 4d0e8b2631974c90427a4085dd6ca8be7e3587de2055a69a96d020941e3a629e "$archive" \
+            | sha256sum --check
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/sonar-scanner-$version/bin" >> "$GITHUB_PATH"
+      - name: Verify the fork revision is current
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          json="$(gh pr view "$PR" -R "$REPO" --json state,headRefOid,baseRefOid)"
+          jq -e --arg head "$HEAD_SHA" --arg base "$BASE_SHA" \
+            '.state == "OPEN" and .headRefOid == $head and .baseRefOid == $base' <<<"$json" >/dev/null || {
+              echo '::error::The PR head or base changed. Dispatch a new scan for the current revision.'
+              exit 1
+            }
+          test "$(git -C source rev-parse HEAD)" = "$HEAD_SHA"
+          git -C source cat-file -e "$BASE_SHA^{commit}"
+      - name: Analyze fork inputs
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          PR: ${{ inputs.pr }}
+          HEAD_REF: ${{ needs.resolve.outputs.head }}
+          BASE_REF: ${{ needs.resolve.outputs.base }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+          SONAR_USER_HOME: ${{ runner.temp }}/fork-sonar-home
+        run: |
+          python3 trusted/.github/scripts/sonar-fork-scan.py source "$RUNNER_TEMP/fork-sonar-inputs" "$RUNNER_TEMP"
