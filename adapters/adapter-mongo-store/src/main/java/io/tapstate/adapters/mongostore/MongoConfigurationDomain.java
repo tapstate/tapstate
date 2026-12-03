@@ -807,6 +807,11 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         return artifacts;
     }
 
+    public boolean mayReadSharedSource(String pipeline, String source) {
+        requireOpen();
+        return artifacts.mayReadSharedSource(pipeline, source);
+    }
+
     public CatalogStore catalog() {
         return catalog;
     }

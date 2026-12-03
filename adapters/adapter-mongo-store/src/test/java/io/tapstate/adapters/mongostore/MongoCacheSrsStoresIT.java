@@ -35,6 +35,83 @@ class MongoCacheSrsStoresIT {
             SystemCollections.SRS_MODEL_CONTEXTS,SystemCollections.SRS_EVENTS,SystemCollections.SRS_LOG_BOUNDS,
             SystemCollections.SRS_CONSUMERS,SystemCollections.CACHE_SRS_CONSUMER_OFFSETS,SystemCollections.CACHE_WORKLOAD_CLAIMS);
 
+    @Test void routeHandoffKeepsBothCheckpointsOnRefusalAndTranslatesTheConfirmedBoundaryInBothDirections() {
+        withFixture(f -> {
+            var prepared = f.pipeline();
+            var claims = f.domain.workloadClaims(f.scope);
+            CaptureHistoryFixture.expired(f.database, f.scope, "private-capture", "private-channel",
+                    f.node.owner(), 1, Duration.ofMinutes(2));
+            var privateClaim = claims.acquire(new WorkloadClaimKey(f.scope.clusterId(), WorkloadClaimType.CAPTURE, "private-capture"),
+                    f.node.owner(), 1, Duration.ofMinutes(2)).claim();
+            var privateFence = WorkloadClaimFence.from(privateClaim);
+            var captureAuthority = f.domain.capturePreparations(f.scope, ACTIVE);
+            var channel = new DirectChannelContext(prepared.scope, "private-channel", "source", "private-capture");
+            var tables = Set.of("orders");
+            var direct = new DirectChannelPreparation(channel, tables, io.tapstate.core.model.ReadMode.CDC_ONLY, "mc-" + "a".repeat(64));
+            var directInputs = new PipelinePreparationInputs("a".repeat(64), Map.of("source", "b".repeat(64)),
+                    Map.of("source", tables), List.of(direct));
+            var sharedInputs = new PipelinePreparationInputs("c".repeat(64), directInputs.sourceHashes(),
+                    directInputs.selectedTables(), List.of());
+            var pipelineKey = new Document("_id", MongoWorkloadClaimStore.id(prepared.fence.key()));
+            var workload = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database);
+            workload.updateOne(pipelineKey, new Document("$set", new Document("pipelineSources",
+                    MongoPipelineSourcePreparations.encode(directInputs))));
+            var offsets = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(f.database);
+            offsets.insertOne(MongoDirectChannelRecords.progress(MongoDirectChannelRecords.initial(channel, tables)));
+            var privateStore = f.domain.directChannels(f.scope, ACTIVE);
+            assertThat(privateStore.beginCapture(channel, 0, 0, privateFence, prepared.fence)).hasValue(1);
+            assertThat(privateStore.confirmAnchor(channel, 1, "before", privateFence, prepared.fence)).isTrue();
+            assertThat(privateStore.beginWriterRun(channel, 1, "writers", Map.of("orders", List.of("writer")), prepared.fence)).isTrue();
+            var token = new ChainPosition(new SourceOrder(1, 0), "equivalent");
+            assertThat(privateStore.recordBatch(new DirectBatch(channel, 1, 1, token, Map.of("orders", 0L)),
+                    0, privateFence, prepared.fence)).isTrue();
+            assertThat(privateStore.advanceWriter(channel, 1, "writers", "orders", "writer",
+                    new WriterProgress(token.order(), null), prepared.fence)).isTrue();
+            assertThat(privateStore.load(channel).cursor().sinkAcked()).isEqualTo(token);
+
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            stores.chains().requestTables(CHAIN, tables, f.capture);
+            assertThat(stores.chains().openEpoch(CHAIN, 0, f.capture)).hasValue(1);
+            var model = f.model();
+            stores.models().publish(model, f.capture);
+            assertThat(stores.chains().publishServingTables(CHAIN, 1, tables, f.capture)).isTrue();
+            stores.log().store(RING, 0, new SrsLogRecord(token.token(), Op.INSERT, 1,
+                    null, Map.of("id", 1), 0, f.capture, 1));
+            var checkpoint = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 1), token.token()),
+                    Map.of("orders", new SrsTableCheckpoint(model.key(), 0)));
+            var sourceCheckpoint = stores.chains().checkpoint(CHAIN, 0, checkpoint, f.capture).orElseThrow();
+            SystemCollections.CACHE_PIPELINE_STATE.on(f.database).updateOne(new Document("_id", "pipeline"),
+                    new Document("$set", new Document("stateJson", "PAUSED")));
+            var execution = WorkloadClaimFence.from(claims.advanceExecution(claims.read(prepared.fence.key()).orElseThrow().claim(),
+                    1, Set.of(f.node.owner().nodeId())).orElseThrow());
+            var sharedCapture = captureAuthority.load(MongoCaptureCachePreparations.requirePreparation(
+                    workload.find(new Document("_id", MongoWorkloadClaimStore.id(f.capture.key()))).first(), f.capture.key(), f.scope));
+            var before = f.snapshot();
+            assertThatThrownBy(() -> captureAuthority.commitRoutes(prepared.scope, sharedInputs, execution,
+                    Map.of("source", sharedCapture), false)).isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.DIRECT_TO_SRS_UNPROVEN));
+            assertThat(f.snapshot()).isEqualTo(before);
+
+            stores.batchCheckpoints().index(CHAIN, f.capture, List.of(checkpoint), checkpoint, sourceCheckpoint.checkpointAt());
+            captureAuthority.commitRoutes(prepared.scope, sharedInputs, execution, Map.of("source", sharedCapture), false);
+            var context = new SrsConsumerContext(f.consumer(), prepared.scope.stateGeneration());
+            assertThat(stores.consumers().progress(context).orElseThrow().ringDoneThrough()).isEqualTo(Map.of("orders", 0L));
+            assertThat(MongoPipelineSourcePreparations.retained(workload.find(pipelineKey).first(), prepared.scope).directChannels()).isEmpty();
+            f.domain.pipelinePreparations(f.scope, ACTIVE).verifySources(prepared.scope, sharedInputs);
+            captureAuthority.commitRoutes(prepared.scope, sharedInputs, execution, Map.of("source", sharedCapture), false);
+
+            var next = WorkloadClaimFence.from(claims.advanceExecution(claims.read(execution.key()).orElseThrow().claim(),
+                    1, Set.of(f.node.owner().nodeId())).orElseThrow());
+            var directCapture = captureAuthority.load(MongoCaptureCachePreparations.requirePreparation(
+                    workload.find(new Document("_id", MongoWorkloadClaimStore.id(privateFence.key()))).first(), privateFence.key(), f.scope));
+            captureAuthority.commitRoutes(prepared.scope, directInputs, next, Map.of("source", directCapture), false);
+            assertThat(privateStore.load(channel).resumeToken()).isEqualTo(token.token());
+            assertThat(privateStore.load(channel).current().pipelineFence()).isEqualTo(next);
+            assertThat(stores.consumers().progress(context).orElseThrow().ringDoneThrough()).isEqualTo(Map.of("orders", 0L));
+        });
+    }
+
     @Test void replicaMappingAndPendingWriteSurviveReopeningTheStore() {
         withFixture(f -> {
             f.domain.prepareSrsReplicaControls(f.scope, ACTIVE);
@@ -234,7 +311,8 @@ class MongoCacheSrsStoresIT {
             assertThat(config.get(id)).isEmpty();
             assertThat(config.compareAndSave(id, ConfigurationVersion.revision(revision.find().first()), false, discovered)).isEmpty();
             long before = ConfigurationVersion.revision(revision.find().first());
-            assertThat(config.compareAndSave(id, before, true, discovered)).contains(new SrsReplicaSettingsStore.Settings(id, true, discovered, 1));
+            var enabled = config.compareAndSave(id, before, true, discovered).orElseThrow();
+            assertThat(enabled).isEqualTo(new SrsReplicaSettingsStore.Settings(id, true, discovered, 1));
             var disabled = new SourceResource(source.id(), source.metadata(), source.connector(), source.config(),
                     source.mode(), source.tables(), new io.tapstate.core.model.Srs(null, null, null, null, false), null);
             var sourceHash = io.tapstate.core.model.canonical.CanonicalHash.of(source);
@@ -243,10 +321,14 @@ class MongoCacheSrsStoresIT {
                     error -> assertThat(error.code()).isEqualTo(StoreError.SRS_HAS_ENABLED_REPLICAS));
             assertThat(config.compareAndSave(id, before, false, selected)).isEmpty();
             long after = ConfigurationVersion.revision(revision.find().first());
-            assertThat(config.compareAndSave(id, after, false, selected)).contains(new SrsReplicaSettingsStore.Settings(id, false, selected, 2));
+            assertThat(config.requestRebuild(enabled, before)).isEmpty();
+            assertThat(config.requestRebuild(enabled, after)).contains(new SrsReplicaSettingsStore.Settings(id, true, discovered, 2));
+            long rebuilt = ConfigurationVersion.revision(revision.find().first());
+            assertThat(config.requestRebuild(enabled, rebuilt)).isEmpty();
+            assertThat(config.compareAndSave(id, rebuilt, false, selected)).contains(new SrsReplicaSettingsStore.Settings(id, false, selected, 3));
             assertThat(f.configuration.artifacts().replace(source.id(), sourceHash, disabled)).isEqualTo(ArtifactMutation.REPLACED);
             assertThat(config.compareAndSave(id, ConfigurationVersion.revision(revision.find().first()), true, selected)).isEmpty();
-            assertThat(f.configuration.srsReplicaSettings().get(id)).contains(new SrsReplicaSettingsStore.Settings(id, false, selected, 2));
+            assertThat(f.configuration.srsReplicaSettings().get(id)).contains(new SrsReplicaSettingsStore.Settings(id, false, selected, 3));
             assertThat(SystemCollections.SRS_REPLICA_SETTINGS.on(f.configDatabase).countDocuments()).isOne();
             assertThat(f.database.listCollectionNames()).doesNotContain("srs_replica_settings");
         });
@@ -311,6 +393,33 @@ class MongoCacheSrsStoresIT {
                     .isPresent().get().extracting(SrsRetentionPolicy::trimOnly).isEqualTo(false);
             assertThat(stores.chains().trimOnlyChains(null, 8).chains()).isEmpty();
             assertThat(stores.chains().openEpoch(CHAIN, 1, reader)).hasValue(2);
+        });
+    }
+
+    @Test void failedTableExpansionCanRestoreTheOriginalSubscriptionOnlyBeforeModelPublication() {
+        withFixture(f -> {
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            var chain = stores.chains();
+            var model = f.model();
+            chain.openServingEpoch(CHAIN, 0, Set.of("orders"), f.capture).orElseThrow();
+            stores.models().publish(model, f.capture);
+            stores.log().store(RING, 0, new SrsLogRecord("original", Op.INSERT, 1, null, Map.of("id", 1), 0, f.capture, 1));
+            var checkpoint = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 1), "original"),
+                    Map.of("orders", new SrsTableCheckpoint(model.key(), 0)));
+            var previous = chain.checkpoint(CHAIN, 0, checkpoint, f.capture).orElseThrow();
+            var attempted = chain.openServingEpoch(CHAIN, 1, Set.of("orders", "customers"), f.capture).orElseThrow();
+            var restored = chain.rollbackUnpublishedExpansion(previous, attempted, f.capture).orElseThrow();
+            assertThat(restored.epoch()).isEqualTo(attempted.epoch());
+            assertThat(restored.checkpoint()).isEqualTo(checkpoint);
+            assertThat(restored.servingTables()).containsExactly("orders");
+            assertThat(restored.requestedTables()).containsExactly("orders");
+
+            var published = chain.openServingEpoch(CHAIN, restored.epoch(), Set.of("orders", "customers"), f.capture).orElseThrow();
+            stores.models().publish(new SrsModel(new SrsModelKey(CHAIN, "customers", f.scope.cacheIncarnation(), published.epoch(), 0),
+                    "customers-ring",
+                    new SourceTable("customers", List.of(new SourceField("id", "integer")), List.of("id"), List.of()), 0), f.capture);
+            assertThat(chain.rollbackUnpublishedExpansion(restored, published, f.capture)).isEmpty();
+            assertThat(chain.load(CHAIN).orElseThrow().servingTables()).containsExactlyInAnyOrder("orders", "customers");
         });
     }
 

@@ -217,7 +217,7 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             var state=MongoPipelineStateMappings.decode(request.pipeline().pipelineId(),mapping);
             if(state.phase()!=PipelineStateMapping.Phase.ACTIVE || state.stateGeneration()!=request.pipeline().stateGeneration())throw fenced();
             var verified = new MongoPipelineStatePreparations(client,database,cluster,bindings,artifacts,active)
-                    .verifiedInputs(session,request.pipeline(),request.inputs());
+                    .verifiedInputs(session, request.pipeline(), request.inputs(), directBindings(mapping, request.pipeline()));
             var pipeline = verified.pipeline();
             var reference = pipeline.sourceReference(request.sourceId());
             var source = verified.sources().get(reference.id());
@@ -288,6 +288,15 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             return new Issuance(preparation,true,MongoStorageBindingStore.targetFingerprint(creation.binding().cache()),source.srs()==null?null:source.srs().retention(),newSharedHistory);
         });
         active.run();return issued.won()?new CaptureCreationResult.Issued(new Creation(issued.preparation(),request,issued.targetFingerprint(),issued.retention(),issued.newSharedHistory(),active)):new CaptureCreationResult.AlreadyIssued(issued.preparation());
+    }
+
+    private static Set<String> directBindings(Document mapping, PipelineIntentScope scope) {
+        var bindings = MongoPipelineStateMappings.connectorBindings(mapping).orElse(null);
+        if (bindings == null || !scope.equals(bindings.scope())) return Set.of();
+        var handoff = bindings.handoff();
+        var selected = handoff == null || handoff.phase() == ConnectorRunBindings.Phase.REQUESTED ? bindings.effective() : handoff.candidates();
+        return selected.stream().filter(value -> value.purpose() == PipelineNode.Purpose.CAPTURE && value.chainId() == null)
+                .map(ConnectorRunBindings.Binding::nodeId).collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
     private record CapturedHistory(SourceRef reference, SourceResource source, Document capture, List<Document> prior,
             Document snapshot) {}
@@ -368,7 +377,7 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             if (captured.orElseThrow().get(request.pipeline().pipelineId()) instanceof PipelineResource candidatePipeline
                     && !captured.orElseThrow().keySet().containsAll(candidatePipeline.sourceIds())) return Optional.empty();
             var verified = MongoPipelineStatePreparations.verifiedInputs(request.pipeline(), request.inputs(),
-                    captured.orElseThrow(), captured.orElseThrow()::get);
+                    captured.orElseThrow(), captured.orElseThrow()::get, directBindings(mapping.orElseThrow(), request.pipeline()));
             var pipeline = verified.pipeline();
             var reference = pipeline.sourceReference(request.sourceId());
             var source = verified.sources().get(reference.id());

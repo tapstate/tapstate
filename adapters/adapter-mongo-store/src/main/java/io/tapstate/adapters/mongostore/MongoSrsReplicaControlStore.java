@@ -56,6 +56,23 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
         return StoreIo.call(() -> transact(id, false, session -> Optional.ofNullable(load(session, id))));
     }
 
+    @Override public Map<SrsReplicaId, SrsReplicaControl> loadAll(List<SrsReplicaId> ids) {
+        if (ids.isEmpty()) return Map.of();
+        var keys = new java.util.HashMap<Document, SrsReplicaId>();
+        for (var replica : ids) {
+            if (!scope.equals(replica.scope())) throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+            keys.put(id(replica), replica);
+        }
+        return StoreIo.call(() -> transact(ids.getFirst(), false, session -> {
+            var result = new java.util.HashMap<SrsReplicaId, SrsReplicaControl>();
+            for (var row : controls.find(session, new Document(ID, new Document("$in", keys.keySet())))) {
+                var replica = keys.get(row.get(ID));
+                result.put(replica, decode(replica, id(replica), row));
+            }
+            return Map.copyOf(result);
+        }));
+    }
+
     @Override
     public Optional<List<Map<String, Object>>> matching(SrsReplicaId id, long generation, long keyVersion,
             long requiredSequence, List<String> indexFields, List<Map<String, Object>> equalities) {
@@ -223,7 +240,10 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
     private SrsReplicaControl load(ClientSession session, SrsReplicaId replica) {
         Document key = id(replica);
         Document row = controls.find(session, new Document(ID, key)).first();
-        if (row == null) return null;
+        return row == null ? null : decode(replica, key, row);
+    }
+
+    private static SrsReplicaControl decode(SrsReplicaId replica, Document key, Document row) {
         try {
             if (!row.keySet().equals(FIELDS) || !Integer.valueOf(1).equals(row.get("formatVersion"))
                     || !key.equals(row.get(ID))) throw unreadable(replica, "control", null);

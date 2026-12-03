@@ -194,5 +194,49 @@
   "TS0480048": {
     "message": "Pipeline '{pipeline}' is clearing state and currently uses resource '{id}'.",
     "solution": "Wait for the clearing Stop to complete, then retry the write."
+  },
+  "TS0480049": {
+    "message": "Pipeline {pipeline} source {source} cannot resume through the shared log: {reason}.",
+    "solution": "Restore the direct read mode and resume from its retained checkpoint, or retry after the shared index can prove that checkpoint."
+  },
+  "TS0480050": {
+    "message": "Pipeline {pipeline} source {source} cannot resume directly: {reason}.",
+    "solution": "Restore shared reading and resume from its retained checkpoint, or explicitly clear state and start a full load."
+  },
+  "TS0480051": {
+    "message": "Pipeline {pipeline} source {source} needs {table} sequence {sequence}; the first retained shared sequence is {firstRetained}.",
+    "solution": "Restore the direct read mode and resume from its retained checkpoint."
+  },
+  "TS0480052": {
+    "message": "Source {source} table {table} has dependent pipelines: {pipelines}.",
+    "solution": "Stop the dependent pipelines before disabling the replica. Remove their dependency before changing its row key."
+  },
+  "TS0480053": {
+    "message": "Source {source} still has running shared consumers: {pipelines}.",
+    "solution": "Pause or stop the listed pipelines before stopping the shared log."
+  },
+  "TS0480054": {
+    "message": "Source {source} table {table} has no proven complete change images for a keyless replica.",
+    "solution": "Choose a usable row key or verify the source image capability before enabling the replica."
+  },
+  "TS0480055": {
+    "message": "Source {source} table {table} has no usable replica row key.",
+    "solution": "Select a verified row key for this table before starting its dependent pipeline."
+  },
+  "TS0480056": {
+    "message": "Pipeline {pipeline} requires the shared log for Source {source}, but it is disabled.",
+    "solution": "Enable the Source shared log, or switch an eligible source node to direct reading and resume from a verified checkpoint."
+  },
+  "TS0480057": {
+    "message": "Source {source} table {table} cannot apply replica event {sequence}: {reason}.",
+    "solution": "Check the source image and row key. Use a confirmed single-table rebuild when the connector can prove subsequent events."
+  },
+  "TS0480058": {
+    "message": "Pipeline {pipeline} cannot switch Source {source}, node {node}, to direct reading because the source log window expired.",
+    "solution": "Restore the source log required by the saved checkpoint, or verify the retained shared route or a fresh full load."
+  },
+  "TS0480059": {
+    "message": "Pipeline {pipeline} cannot resume direct reading for Source {source}, node {node}, because the source log window expired.",
+    "solution": "Restore the source log required by the saved checkpoint, or confirm a fresh full load."
   }
 }

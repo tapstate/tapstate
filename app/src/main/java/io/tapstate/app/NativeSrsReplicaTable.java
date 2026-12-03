@@ -104,7 +104,9 @@ final class NativeSrsReplicaTable {
                         try {
                             return physical.rows().replay(row, evidence.forEvent(item, generation, sequence));
                         } catch (SrsReplicaRows.Failure invalid) {
-                            throw unavailable(input, invalid);
+                            throw new TapstateException(io.tapstate.spi.store.IoError.SRS_REPLICA_EVENT_UNPROVEN,
+                                    Map.of("source", held.id().sourceId(), "table", input.stream(),
+                                            "sequence", sequence, "reason", invalid.reason().name()), invalid);
                         }
                     }, batchSize);
         };

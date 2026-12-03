@@ -1,6 +1,7 @@
 package io.tapstate.spi.store;
 
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -38,6 +39,21 @@ public interface SrsReplicaSettingsStore {
 
     Optional<Settings> get(Identity identity);
 
+    default Map<Identity, Settings> getAll(List<Identity> identities) {
+        var results = new java.util.HashMap<Identity, Settings>();
+        for (var identity : identities) get(identity).ifPresent(settings -> results.put(identity, settings));
+        return Map.copyOf(results);
+    }
+
+    default long configurationRevision() { throw new UnsupportedOperationException("CONFIG revision is unavailable"); }
+
+    default List<Settings> enabled(String sourceId, String binding) { return List.of(); }
+
+    default long countEnabled(String sourceId, String binding) { return enabled(sourceId, binding).size(); }
+
     /** The expected CONFIG revision must cover the original Source and published dependency checks. */
     Optional<Settings> compareAndSave(Identity identity, long expectedConfigurationRevision, boolean enabled, RowKey key);
+
+    /** Reissues the saved key at a new version so the replica owner can drain and rebuild it. */
+    default Optional<Settings> requestRebuild(Settings original, long expectedConfigurationRevision) { return Optional.empty(); }
 }

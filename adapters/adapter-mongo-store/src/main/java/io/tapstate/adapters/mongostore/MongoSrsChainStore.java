@@ -254,6 +254,32 @@ public final class MongoSrsChainStore implements SrsChainStore {
         return openServingEpoch(chain, expectedEpoch, OptionalLong.of(expectedConsumerRevision), tables, fence);
     }
 
+    @Override public Optional<SrsChainState> rollbackUnpublishedExpansion(SrsChainState previous, SrsChainState attempted,
+            WorkloadClaimFence fence) {
+        String chain = previous.miningChainId();
+        var added = new TreeSet<>(attempted.servingTables());
+        added.removeAll(previous.servingTables());
+        if (!chain.equals(attempted.miningChainId()) || !previous.captureId().equals(attempted.captureId())
+                || attempted.epoch() != previous.epoch() + 1 || previous.checkpoint() == null || added.isEmpty()
+                || !attempted.servingTables().containsAll(previous.servingTables())) return Optional.empty();
+        return changingChain(() -> transaction(session -> {
+            prove(session, fence);
+            var row = requireRoot(session, chain);
+            requireCurrent(row, attempted.epoch(), fence);
+            var held = state(session, row);
+            if (held.checkpointRevision() != previous.checkpointRevision() || !previous.checkpoint().equals(held.checkpoint())
+                    || !Objects.equals(previous.resumeOverride(), held.resumeOverride()) || held.pendingFreshFull() != null
+                    || !held.requestedTables().equals(attempted.requestedTables())
+                    || !held.servingTables().equals(attempted.servingTables())) return Optional.empty();
+            var models = new MongoSrsModelContexts(database, scope);
+            if (added.stream().anyMatch(table -> models.head(row, table) != null)) return Optional.empty();
+            var recovered = new Document(row).append("requestedTables", sorted(previous.requestedTables()))
+                    .append("servingTables", sorted(previous.servingTables()));
+            replace(session, row, recovered);
+            return Optional.of(decode(recovered));
+        }));
+    }
+
     private Optional<SrsChainState> openServingEpoch(String chain, long expectedEpoch, OptionalLong expectedConsumerRevision,
             Set<String> tables, WorkloadClaimFence fence) {
         requireName(chain);

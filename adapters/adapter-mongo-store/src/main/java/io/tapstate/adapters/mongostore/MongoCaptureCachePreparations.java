@@ -261,7 +261,9 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
             pipeline.updateState(session,state,new Document(),false);
             var retained = captured == null ? MongoPipelineSourcePreparations.retained(session, database, request.pipeline())
                     : MongoPipelineSourcePreparations.retained(captured.claim(), request.pipeline());
-            if(!retained.equals(request.inputs()))throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());
+            if (!retained.equals(request.inputs()) && !(MongoPipelineSourcePreparations.retainedStart(state)
+                    && MongoPipelineSourcePreparations.modeChanges(retained, request.inputs()).contains(request.sourceId())))
+                throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());
             if (captured == null) identity.admitClaim(session); else identity.admitClaim(session, captured.identity());
             Date now=MongoCachePipelinePreparations.proveNode(session,database,scope,request.originalNode());
             var key=new WorkloadClaimKey(scope.clusterId(),WorkloadClaimType.CAPTURE,preparation.captureId());
@@ -273,6 +275,25 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
             }
             requireNoPriorFacts(session, preparation, birth == null || !shared ? Set.copyOf(SHARED_HISTORY) : birth.populated());
             return insertBirth(session, preparation, request.originalNode(), now, ringRetention);
+        });
+    }
+
+    @Override public Set<String> commitRoutes(PipelineIntentScope pipeline, PipelinePreparationInputs requested,
+            WorkloadClaimFence execution, Map<String, CaptureCacheState> captures, boolean snapshot) {
+        return checkpointTransaction(pipeline, active, session -> {
+            var claim = MongoPipelineSourcePreparations.claim(session, database, pipeline);
+            var before = MongoPipelineSourcePreparations.retained(claim, pipeline);
+            if (before.sameRecovery(requested)) return Set.of();
+            var changed = MongoPipelineSourcePreparations.modeChanges(before, requested);
+            var access = new MongoCachePipelineAccess(client, database, pipeline, execution, active);
+            var state = access.state(session, true);
+            if (changed.isEmpty() || !MongoPipelineSourcePreparations.retainedStart(state))
+                throw MongoPipelineSourcePreparations.identityUnproven(pipeline);
+            access.proveClaim(session, true);
+            access.updateState(session, state, new Document(), false);
+            new MongoSrsRouteHandoffs(client, database, scope, active)
+                    .commit(session, pipeline, requested, execution, captures, snapshot, claim, before, changed);
+            return changed;
         });
     }
 

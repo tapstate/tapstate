@@ -82,6 +82,63 @@ class SourceController {
         return queries == null ? ResponseEntity.notFound().build() : ResponseEntity.of(queries.detail(id, capture, table, days));
     }
 
+    @Verb("source.list")
+    @GetMapping("/sources/srs")
+    java.util.List<io.tapstate.spi.store.SrsManagementViews.Source> sharedSources(
+            @RequestParam(name = "limit", required = false) Integer limit,
+            @RequestParam(name = "offset", required = false) Integer offset) {
+        var page = ListWindow.window(limit, offset);
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? java.util.List.of() : queries.sources(page.offset(), page.limit());
+    }
+
+    @Verb("source.get")
+    @GetMapping("/sources/{id}/srs")
+    ResponseEntity<io.tapstate.spi.store.SrsManagementViews.Source> sharedSource(@PathVariable("id") String id) {
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? ResponseEntity.notFound().build() : ResponseEntity.of(queries.source(id));
+    }
+
+    @Verb("source.schema")
+    @GetMapping("/sources/{id}/srs/tables")
+    java.util.List<io.tapstate.spi.store.SrsManagementViews.Table> sharedTables(@PathVariable("id") String id,
+            @RequestParam("capture") String capture, @RequestParam(name = "limit", required = false) Integer limit,
+            @RequestParam(name = "offset", required = false) Integer offset) {
+        var page = ListWindow.window(limit, offset);
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? java.util.List.of() : queries.tables(id, capture, page.offset(), page.limit());
+    }
+
+    @Verb("source.schema")
+    @GetMapping("/sources/{id}/srs/replicas/{table}")
+    ResponseEntity<io.tapstate.spi.store.SrsManagementViews.Replica> replica(@PathVariable("id") String id,
+            @PathVariable("table") String table, @RequestParam("capture") String capture) {
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? ResponseEntity.notFound().build() : ResponseEntity.of(queries.replica(id, capture, table));
+    }
+
+    record ReplicaEdit(boolean enabled, io.tapstate.spi.store.SrsReplicaSettingsStore.RowKey rowKey, Long expectedKeyVersion) {}
+
+    @Verb("source.update")
+    @PutMapping("/sources/{id}/srs/replicas/{table}")
+    ResponseEntity<io.tapstate.spi.store.SrsManagementViews.Replica> updateReplica(@PathVariable("id") String id,
+            @PathVariable("table") String table, @RequestParam("capture") String capture, @RequestBody ReplicaEdit edit) {
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? ResponseEntity.notFound().build()
+                : ResponseEntity.of(queries.updateReplica(id, capture, table, edit.enabled(), edit.rowKey(), edit.expectedKeyVersion()));
+    }
+
+    record ReplicaRebuild(long expectedKeyVersion, long expectedGeneration, long configurationRevision) {}
+
+    @Verb("source.update")
+    @PostMapping("/sources/{id}/srs/replicas/{table}/rebuild")
+    ResponseEntity<io.tapstate.spi.store.SrsManagementViews.Replica> rebuildReplica(@PathVariable("id") String id,
+            @PathVariable("table") String table, @RequestParam("capture") String capture, @RequestBody ReplicaRebuild request) {
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? ResponseEntity.notFound().build() : ResponseEntity.of(queries.rebuildReplica(id,
+                capture, table, request.expectedKeyVersion(), request.expectedGeneration(), request.configurationRevision()));
+    }
+
     @Verb("source.update")
     @PutMapping("/sources/{id}")
     ResponseEntity<SourceView> replace(

@@ -54,6 +54,10 @@ public interface SrsChainStore {
         throw new UnsupportedOperationException("combined Capture epoch opening is not supported");
     }
 
+    /** Restores the old subscription after the replacement reader exits before publishing a new table. */
+    default Optional<SrsChainState> rollbackUnpublishedExpansion(SrsChainState previous, SrsChainState attempted,
+            WorkloadClaimFence fence) { return Optional.empty(); }
+
     default Optional<SrsChainState> publishServingTablesAndGet(String chain, long epoch, Set<String> tables, WorkloadClaimFence fence) {
         throw new UnsupportedOperationException("Capture serving-state receipt is not supported");
     }

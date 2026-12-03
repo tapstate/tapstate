@@ -14,6 +14,7 @@ import io.tapstate.spi.store.SourcePositionEdits;
 import io.tapstate.spi.store.SourceResumeOverride;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.ConsumerOffset;
+import io.tapstate.spi.store.ConsumerProgressKind;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsChainState;
 import io.tapstate.spi.store.SrsLogBounds;
@@ -2201,6 +2202,46 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     }
 
     private record AttachedSnapshot(SrsConsumerMembership member, Document root, MongoSrsConsumerRecords.Cursor cursor) {}
+
+    SrsConsumerProgress handoffProgress(ClientSession session, PipelineIntentScope pipeline, String source,
+            WorkloadClaimFence nextExecution) {
+        var filter = new Document("_id.cacheIncarnation", scope.cacheIncarnation())
+                .append("pipelineId", pipeline.pipelineId()).append("sourceId", source)
+                .append("stateGeneration", pipeline.stateGeneration()).append("detached", false);
+        var rows = SystemCollections.SRS_CONSUMERS.on(database).find(session, filter).limit(2).into(new ArrayList<>());
+        if (rows.size() != 1) throw MongoSrsRouteHandoffs.unproven(pipeline, source, false, "shared progress is missing or ambiguous");
+        var member = records.membership(rows.getFirst());
+        if (member.commandFence().executionGeneration() >= nextExecution.executionGeneration())
+            throw MongoSrsRouteHandoffs.unproven(pipeline, source, false, "shared reader has not been fenced by its replacement");
+        var held = requireOwn(session, member.context());
+        var cursor = held.cursor();
+        return new SrsConsumerProgress(member.context(), member.revision(), cursor.revision(), cursor.value(),
+                cursor.snapshot(), cursor.writerRun(), cursor.ringDoneThrough());
+    }
+
+    void adoptDirectCheckpoint(ClientSession session, SrsConsumerContext context, WorkloadClaimFence execution,
+            io.tapstate.core.event.ChainPosition point, Map<String, Long> sequences, SrsSnapshotPin completedSnapshot) {
+        var view = view(session, context.key().miningChainId());
+        var held = view.members().get(context.key().consumerId());
+        long revision = held == null ? 0 : held.revision();
+        if (revision >= Long.MAX_VALUE - 1 || held != null && !held.context().equals(context))
+            throw unavailable(context.key().miningChainId());
+        var previous = held == null || held.detached() ? null : view.cursors().get(context.key().consumerId());
+        if (previous != null && previous.ringDoneThrough().entrySet().stream()
+                .anyMatch(entry -> sequences.getOrDefault(entry.getKey(), -1L) < entry.getValue()))
+            throw unavailable(context.key().miningChainId());
+        validateSnapshot(session, context, completedSnapshot);
+        var next = new SrsConsumerMembership(context, revision + 1, false, sequences.keySet(), execution);
+        var cursor = new ConsumerOffset(context.key().consumerId(), sequences, point,
+                completedSnapshot == null ? List.of() : sequences.keySet().stream().sorted().toList(),
+                completedSnapshot == null ? null : point.token(),
+                completedSnapshot == null ? 0 : completedSnapshot.snapshotEpoch(), Map.of(), ConsumerProgressKind.SRS);
+        Document row = records.cursor(next, cursor, previous == null ? 0 : previous.revision() + 1,
+                completedSnapshot, null, sequences);
+        writeMember(session, held, next);
+        writeAttachedCursor(session, held, previous, row);
+        changeRoot(session, view, previous == null ? 1 : 0);
+    }
 
     private static AttachedSnapshot unchangedAttachment(View view, SrsConsumerMembership member) {
         return new AttachedSnapshot(member, view.root(), view.cursors().get(member.context().key().consumerId()));

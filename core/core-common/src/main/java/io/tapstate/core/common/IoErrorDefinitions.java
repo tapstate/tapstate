@@ -111,6 +111,29 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition CLEARING_PIPELINE_INPUT_CONFLICT =
             DEFINITIONS.define(48, Severity.ERROR, Set.of(PIPELINE, "id"));
 
+    public static final ProductErrorDefinition DIRECT_TO_SRS_UNPROVEN =
+            DEFINITIONS.define(49, Severity.ERROR, Set.of(PIPELINE, "source", "reason"));
+    public static final ProductErrorDefinition SRS_TO_DIRECT_UNPROVEN =
+            DEFINITIONS.define(50, Severity.ERROR, Set.of(PIPELINE, "source", "reason"));
+    public static final ProductErrorDefinition DIRECT_TO_SRS_WINDOW_EXPIRED =
+            DEFINITIONS.define(51, Severity.ERROR, Set.of(PIPELINE, "source", "table", "sequence", "firstRetained"));
+    public static final ProductErrorDefinition SRS_REPLICA_IN_USE =
+            DEFINITIONS.define(52, Severity.ERROR, Set.of("source", "table", "pipelines"));
+    public static final ProductErrorDefinition SRS_LOG_HAS_RUNNING_CONSUMERS =
+            DEFINITIONS.define(53, Severity.ERROR, Set.of("source", "pipelines"));
+    public static final ProductErrorDefinition SRS_REPLICA_IMAGE_UNPROVEN =
+            DEFINITIONS.define(54, Severity.ERROR, Set.of("source", "table"));
+    public static final ProductErrorDefinition SRS_REPLICA_KEY_REQUIRED =
+            DEFINITIONS.define(55, Severity.ERROR, Set.of("source", "table"));
+    public static final ProductErrorDefinition SRS_SOURCE_LOG_DISABLED =
+            DEFINITIONS.define(56, Severity.ERROR, Set.of(PIPELINE, "source"));
+    public static final ProductErrorDefinition SRS_REPLICA_EVENT_UNPROVEN =
+            DEFINITIONS.define(57, Severity.ERROR, Set.of("source", "table", "sequence", "reason"));
+    public static final ProductErrorDefinition SRS_TO_DIRECT_SOURCE_WINDOW_EXPIRED =
+            DEFINITIONS.define(58, Severity.ERROR, Set.of(PIPELINE, "source", "node"));
+    public static final ProductErrorDefinition DIRECT_SOURCE_WINDOW_EXPIRED =
+            DEFINITIONS.define(59, Severity.ERROR, Set.of(PIPELINE, "source", "node"));
+
     private IoErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

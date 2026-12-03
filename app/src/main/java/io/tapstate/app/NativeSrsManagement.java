@@ -1,0 +1,259 @@
+package io.tapstate.app;
+
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.SharedReplicaInputs;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.core.model.*;
+import io.tapstate.core.model.canonical.SourceCaptureIdentity;
+import io.tapstate.runtime.srs.SrsRingbuffer;
+import io.tapstate.spi.store.*;
+
+import java.util.*;
+import java.util.function.Supplier;
+
+/** Uses the admitted CACHE and original CONFIG for published Source management. */
+final class NativeSrsManagement implements SrsManagementViews {
+    private final MongoConfigurationDomain configuration;
+    private final StorageRuntime.Bound bound;
+    private final ThreeLayerStorePort port;
+    private final Runnable active;
+    private final Supplier<SrsStores> srs;
+    private final NativeSrsReplicaCoordinator replicas;
+
+    NativeSrsManagement(MongoConfigurationDomain configuration, StorageRuntime.Bound bound, ThreeLayerStorePort port,
+            Runnable active, Supplier<SrsStores> srs, NativeSrsReplicaCoordinator replicas) {
+        this.configuration = configuration;
+        this.bound = bound;
+        this.port = port;
+        this.active = active;
+        this.srs = srs;
+        this.replicas = replicas;
+    }
+
+    @Override public List<Source> sources(int offset, int limit) {
+        return port.artifacts().list().stream().filter(SourceResource.class::isInstance).map(SourceResource.class::cast)
+                .sorted(Comparator.comparing(SourceResource::id)).skip(offset).limit(limit).map(this::summary).toList();
+    }
+
+    @Override public Optional<Source> source(String id) { return saved(id).map(this::summary); }
+
+    private Source summary(SourceResource saved) {
+        String captureId = canonicalCapture(saved);
+        var capture = preparation(saved, captureId);
+        var running = capture.flatMap(value -> port.workloadClaims().read(
+                        new WorkloadClaimKey(scope().clusterId(), WorkloadClaimType.CAPTURE, value.captureId())))
+                .filter(value -> !value.leaseRemaining().isZero() && !value.leaseRemaining().isNegative());
+        boolean enabled = saved.srsEnabled() && (saved.mode() == SourceMode.CDC
+                || saved.mode() == null && saved.srs() != null && Boolean.TRUE.equals(saved.srs().enabled()));
+        var chain = capture.flatMap(value -> srs.get().chains().load(value.chainId()));
+        boolean capturing = running.isPresent() && chain.isPresent()
+                && srs.get().chains().retentionPolicy(chain.orElseThrow().miningChainId()).filter(SrsRetentionPolicy::trimOnly).isEmpty();
+        var state = enabled ? capturing && chain.orElseThrow().checkpoint() != null ? LogState.RUNNING : LogState.STARTING
+                : capturing ? LogState.STOPPING : LogState.STOPPED;
+        var failure = port.srsLogFailure(saved.id(), captureId);
+        if (enabled && failure != null) state = LogState.FAILED;
+        String retention = saved.srs() == null ? null : saved.srs().retention();
+        return new Source(saved.id(), captureId, enabled, state, retention == null ? "7d" : retention,
+                configuration.srsReplicaSettings().countEnabled(saved.id(), captureId), failure);
+    }
+
+    @Override public List<Table> tables(String source, String capture, int offset, int limit) {
+        var saved = saved(source).orElse(null);
+        if (saved == null) return List.of();
+        var boundCapture = preparation(saved, capture).orElse(null);
+        if (boundCapture == null && !canonicalCapture(saved).equals(capture)) return List.of();
+        var schema = discovered(saved);
+        if (schema == null) return List.of();
+        var page = schema.tables().stream().sorted(Comparator.comparing(SourceTable::name)).skip(offset).limit(limit).toList();
+        if (page.isEmpty()) return List.of();
+        var identities = page.stream().map(table -> identity(saved, capture, table.name())).toList();
+        var settings = configuration.srsReplicaSettings().getAll(identities);
+        var controls = bound.cache().srsReplicaControls(scope(), active).loadAll(identities.stream().map(this::physical).toList());
+        var chain = boundCapture == null ? null : srs.get().chains().load(boundCapture.chainId()).orElse(null);
+        var serving = chain == null ? Set.<String>of() : chain.servingTables();
+        var rings = new HashMap<String, String>();
+        for (var table : page) if (serving.contains(table.name()))
+            rings.put(table.name(), SrsRingbuffer.ringName(chain.miningChainId(), table.name()));
+        var times = srs.get().log().lastDurableTimes(Set.copyOf(rings.values()));
+        var result = new ArrayList<Table>(page.size());
+        for (var id : identities) {
+            var wanted = settings.get(id);
+            var held = controls.get(physical(id));
+            result.add(new Table(id.table(), serving.contains(id.table()), replicaState(wanted, held),
+                    acknowledged(held), times.get(rings.getOrDefault(id.table(), ""))));
+        }
+        return List.copyOf(result);
+    }
+
+    @Override public Set<String> dependents(String source, String capture, String table) {
+        var saved = saved(source).orElse(null);
+        if (saved == null || preparation(saved, capture).isEmpty()) return Set.of();
+        var resources = new LinkedHashMap<String, Resource>();
+        port.artifacts().list().forEach(value -> resources.put(value.id(), value));
+        var selected = new TreeSet<String>();
+        for (var value : resources.values()) {
+            if (!(value instanceof PipelineResource pipeline)) continue;
+            ConnectorRunBindings retained = null;
+            boolean readBinding = false;
+            for (var input : SharedReplicaInputs.resolve(pipeline, resources)) {
+                var node = pipeline.sourceReference(input.node());
+                if (!node.id().equals(source) || node instanceof SourceRef.Spec spec && Boolean.FALSE.equals(spec.srs())
+                        || input.table() != null && !input.table().equals(table)) continue;
+                if (!PipelineSourceConfig.chain(node, saved).equals(PipelineSourceConfig.chain(SourceRef.bare(source), saved))) continue;
+                if (!readBinding) {
+                    retained = configuration.intents().connectorBindings().load(port.scope(pipeline.id())).orElse(null);
+                    readBinding = true;
+                }
+                var binding = retained == null ? null : retained.find(node.binding(), PipelineNode.Purpose.CAPTURE).orElse(null);
+                var actual = binding == null ? canonicalCapture(saved) : binding.captureId();
+                if (capture.equals(actual)) selected.add(pipeline.id());
+            }
+        }
+        return Set.copyOf(selected);
+    }
+
+    @Override public Optional<Replica> replica(String source, String capture, String table, DataBrowser browser) {
+        var saved = saved(source).orElse(null);
+        if (saved == null || preparation(saved, capture).isEmpty()) return Optional.empty();
+        var id = identity(saved, capture, table);
+        var settingsStore = configuration.srsReplicaSettings();
+        long revision = settingsStore.configurationRevision();
+        var settings = settingsStore.get(id).orElse(null);
+        var control = bound.cache().srsReplicaControls(scope(), active).load(physical(id)).orElse(null);
+        var state = replicaState(settings, control);
+        var failure = settings != null && settings.enabled() && replicas != null ? replicas.failure(physical(id)) : null;
+        if (failure != null) state = ReplicaState.FAILED;
+        var cache = cacheConnection();
+        DataBrowserTableInfo statistics = null;
+        if (browser != null && control != null && control.phase() != SrsReplicaControl.Phase.RESERVED) {
+            try {
+                statistics = browser.stats(cache, control.collection());
+            } catch (TapstateException unavailable) {
+                // PDK table information may be unavailable for a retained physical name.
+            }
+        }
+        var linked = dependents(source, capture, table);
+        boolean rebuild = settings != null && control != null && settings.keyVersion() != control.keyVersion();
+        var actions = new ArrayList<String>();
+        if (settings == null) actions.add("selectKey");
+        else if (!settings.enabled()) actions.add("enable");
+        else {
+            actions.add("disable");
+            if (canRebuild(settings, control, failure != null)) actions.add("rebuild");
+        }
+        return Optional.of(new Replica(table, capture, state, settings == null ? null : settings.rowKey(),
+                settings == null ? null : settings.keyVersion(), acknowledged(control), control == null ? null : control.catchUpThrough(),
+                rebuild, control == null ? null : control.collection(), statistics, linked.size(), List.copyOf(actions),
+                failure, control == null ? null : control.generation(), revision));
+    }
+
+    @Override public Optional<Replica> update(String source, String capture, String table, boolean enabled,
+            SrsReplicaSettingsStore.RowKey key, Long expectedKeyVersion, DataBrowser browser) {
+        var store = configuration.srsReplicaSettings();
+        long revision = store.configurationRevision();
+        var saved = saved(source).orElse(null);
+        if (saved == null || preparation(saved, capture).isEmpty()) return Optional.empty();
+        var schema = discovered(saved);
+        var model = schema == null ? null : schema.tables().stream().filter(value -> value.name().equals(table)).findFirst().orElse(null);
+        if (model == null) return Optional.empty();
+        var id = identity(saved, capture, table);
+        var previous = store.get(id).orElse(null);
+        Long keyVersion = previous == null ? null : previous.keyVersion();
+        if (!Objects.equals(expectedKeyVersion, keyVersion)) throw ThreeLayerStorePort.refused();
+        var desiredKey = key == null && previous != null ? previous.rowKey() : key;
+        if (desiredKey == null && !model.primaryKey().isEmpty())
+            desiredKey = new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.DISCOVERED, model.primaryKey());
+        if (desiredKey == null || !model.fields().stream().map(SourceField::name).toList().containsAll(desiredKey.fields())
+                || desiredKey.kind() == SrsReplicaSettingsStore.KeyKind.DISCOVERED && !model.primaryKey().equals(desiredKey.fields()))
+            throw new TapstateException(IoError.DOCUMENT_INVALID, Map.of("id", source, "field", "replicaRowKey"), null);
+        if (enabled) NativeSrsReplicaCoordinator.requireImageAdmission(id, desiredKey);
+        var linked = dependents(source, capture, table);
+        boolean changesExistingKey = previous != null && !previous.rowKey().equals(desiredKey);
+        if (changesExistingKey && !linked.isEmpty() || !enabled && linked.stream().anyMatch(this::activeConsumer))
+            throw new TapstateException(IoError.SRS_REPLICA_IN_USE, Map.of("source", source, "table", table, "pipelines", linked), null);
+        if (store.compareAndSave(id, revision, enabled, desiredKey).isEmpty()) throw ThreeLayerStorePort.refused();
+        return replica(source, capture, table, browser);
+    }
+
+    @Override public Optional<Replica> rebuild(String source, String capture, String table, long expectedKeyVersion,
+            long expectedGeneration, long revision, DataBrowser browser) {
+        var saved = saved(source).orElse(null);
+        if (saved == null || preparation(saved, capture).isEmpty()) return Optional.empty();
+        var identity = identity(saved, capture, table);
+        var settingsStore = configuration.srsReplicaSettings();
+        var settings = settingsStore.get(identity).orElseThrow(ThreeLayerStorePort::refused);
+        var physical = physical(identity);
+        var control = bound.cache().srsReplicaControls(scope(), active).load(physical).orElseThrow(ThreeLayerStorePort::refused);
+        if (settings.keyVersion() != expectedKeyVersion || control.generation() != expectedGeneration
+                || !canRebuild(settings, control, replicas != null && replicas.failure(physical) != null)
+                || settingsStore.requestRebuild(settings, revision).isEmpty()) throw ThreeLayerStorePort.refused();
+        return replica(source, capture, table, browser);
+    }
+
+    private static boolean canRebuild(SrsReplicaSettingsStore.Settings settings, SrsReplicaControl control, boolean failed) {
+        return control != null && settings.enabled() && settings.keyVersion() == control.keyVersion()
+                && control.pendingWrite() == null && (control.phase() == SrsReplicaControl.Phase.READY || failed);
+    }
+
+    private boolean activeConsumer(String pipeline) {
+        return port.state().read(pipeline).filter(value -> {
+            var state = StateJson.parse(value.stateJson());
+            return state == PipelineState.RUNNING || state == PipelineState.PAUSED;
+        }).isPresent() || port.desired().read(pipeline).filter(value -> value.targetState() == PipelineState.RUNNING).isPresent();
+    }
+
+    private Optional<SourceResource> saved(String id) {
+        return port.artifacts().get(id).filter(SourceResource.class::isInstance).map(SourceResource.class::cast);
+    }
+
+    private Optional<CapturePreparation> preparation(SourceResource source, String capture) {
+        return configuration.capturePreparations().readForSource(scope(), source.id(), capture);
+    }
+
+    private SourceModel discovered(SourceResource source) { return SourceDiscovery.matched(port.schemas().get(source.id()), source); }
+
+    private static String canonicalCapture(SourceResource source) {
+        return SourceCaptureIdentity.sharedCapture(PipelineSourceConfig.chain(SourceRef.bare(source.id()), source));
+    }
+
+    static SrsReplicaSettingsStore.Identity identity(SourceResource source, String capture, String table) {
+        return new SrsReplicaSettingsStore.Identity(source.id(), capture,
+                source.config().get("database") instanceof String database ? database : "",
+                source.config().get("schema") instanceof String schema ? schema : "", table);
+    }
+
+    private SrsReplicaId physical(SrsReplicaSettingsStore.Identity identity) {
+        return new SrsReplicaId(scope(), identity.sourceId(), identity.binding(), identity.database(), identity.schema(), identity.table());
+    }
+
+    private CacheBusinessScope scope() { return bound.preparation().businessScope(); }
+
+    ConnectionConfig cacheConnection() {
+        var cache = bound.binding().cache();
+        var settings = new LinkedHashMap<String, Object>();
+        settings.put("isUri", true);
+        settings.put("uri", cache.uri());
+        settings.put("database", cache.database());
+        if (cache.caPem() != null) settings.put(io.tapstate.control.core.StorageSetupService.CA_BUNDLE_FIELD, cache.caPem());
+        return new ConnectionConfig("srs-cache", cache.kind() == StorageBinding.Connection.Kind.ATLAS ? "mongodb-atlas" : "mongodb", settings);
+    }
+
+    private static ReplicaState replicaState(SrsReplicaSettingsStore.Settings settings, SrsReplicaControl control) {
+        if (settings == null) return ReplicaState.EXCLUDED;
+        if (!settings.enabled()) return ReplicaState.DISABLED;
+        if (control == null || control.phase() == SrsReplicaControl.Phase.RESERVED
+                || settings.keyVersion() != control.keyVersion()) return ReplicaState.BUILDING;
+        if (control.writer() == null && control.phase() != SrsReplicaControl.Phase.READY) return ReplicaState.WAITING_FOR_WRITER;
+        return switch (control.phase()) {
+            case RESERVED, CLEARING, BUILDING -> ReplicaState.BUILDING;
+            case CATCHING_UP -> ReplicaState.CATCHING_UP;
+            case READY -> ReplicaState.READY;
+        };
+    }
+
+    private static Long acknowledged(SrsReplicaControl control) {
+        return control == null || control.acknowledgedThrough() < 0 ? null : control.acknowledgedThrough();
+    }
+}

@@ -782,8 +782,8 @@ class ControlPlaneConfiguration {
         return new SourceSchemaQueryService(artifactStore, schemaStore);
     }
 
-    @Bean io.tapstate.control.core.SourceLogQueryService sourceLogQueryService(StorePort storePort) {
-        return new io.tapstate.control.core.SourceLogQueryService(storePort);
+    @Bean io.tapstate.control.core.SourceLogQueryService sourceLogQueryService(StorePort storePort, DataBrowser browser) {
+        return new io.tapstate.control.core.SourceLogQueryService(storePort, browser);
     }
 
     // The read face over a declared source's own database. Unlike the two connection probes, the browser

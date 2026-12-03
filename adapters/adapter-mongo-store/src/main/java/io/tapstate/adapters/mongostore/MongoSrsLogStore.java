@@ -354,6 +354,22 @@ public final class MongoSrsLogStore implements SrsLogStore {
         return value instanceof Number number && number.longValue() >= 0 ? number.longValue() : null;
     }
 
+    @Override public Map<String, Long> lastDurableTimes(java.util.Set<String> rings) {
+        if (rings.isEmpty()) return Map.of();
+        return transaction(null, session -> {
+            var bounds = inspectRetainedBounds(session, client.getDatabase(collection.getNamespace().getDatabaseName()), rings).byRing();
+            var keys = bounds.entrySet().stream().filter(entry -> entry.getValue().largestSequence() > entry.getValue().trimmedThrough())
+                    .map(entry -> key(entry.getKey(), entry.getValue().largestSequence())).toList();
+            if (keys.isEmpty()) return Map.of();
+            var zerosExcluded = new java.util.HashMap<String, Long>();
+            for (var row : collection.find(session, new Document("_id", new Document("$in", keys))).projection(new Document("ts", 1))) {
+                if (row.get("ts") instanceof Long time && time > 0)
+                    zerosExcluded.put(row.get("_id", Document.class).getString("ring"), time);
+            }
+            return Map.copyOf(zerosExcluded);
+        });
+    }
+
     private record Endpoints(Long first, Long last, Long firstTime, Long lastTime) {}
 
     @Override public void pruneDailyCounts(String ring, WorkloadClaimFence fence) {

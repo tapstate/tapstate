@@ -241,6 +241,7 @@ public final class LivePipelines {
                 .map(ReferenceGraph.Edge::id)
                 .filter(pipelines::contains)
                 .filter(pipeline -> !routeIsQuiescent(pipeline, replacement.id()))
+                .filter(pipeline -> state.mayReadSharedSource(pipeline, replacement.id()))
                 .sorted()
                 .toList();
         if (!live.isEmpty()) {

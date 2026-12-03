@@ -6,21 +6,17 @@ import com.mongodb.ConnectionString;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.SystemCollections;
-import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
-import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsConsumerId;
 import io.tapstate.testsupport.DockerGate;
 
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -28,46 +24,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-/**
- * Turning the shared replay store off while a pipeline is held, then resuming it, is refused with a code,
- * and the refusal leaves everything the held run recorded as it was.
- *
- * <p>The switch decides which record a pipeline recovers from. With the buffer on, it is the pipeline's
- * cursor on the shared capture of its source; with it off, it is the record of an independent channel that
- * reads the source directly. The held run wrote the first, and the resume asks for the second, of which
- * there is none. The first cannot stand in for it: what the held run confirmed is a place in the shared
- * capture's log, and the capture's position in the source may run ahead of that place, keeping the changes
- * in between only in the log. An independent channel reads the source and not the log, so nothing the held
- * run recorded proves where it may safely begin. A record that cannot prove a safe start is refused with a
- * code that says so, and the retained state is kept: clearing it, by a full reload or by accepting a new
- * starting point and the gap that comes with it, is the user's decision and never a side effect of the
- * refusal.
- *
- * <p><strong>What the refusal has to leave alone, and why each part is read.</strong>
- * <ul>
- *   <li>The cursor the held run recorded on the shared capture, read just before the resume and again after
- *       the refusal, and compared whole. A refusal that reset part of it would still pass a check that it is
- *       there.</li>
- *   <li>The pipeline's recorded intent: the refused resume leaves the original pause in place and
- *       does not ask to clear the pipeline's state.</li>
- *   <li>The target after recovery. Re-select shared reading and resume from the retained cursor. Once
- *       the consumer catches up, compare the inserted, deleted and pre-pause rows with the source
- *       changes and verify the durable consumer position advanced.</li>
- * </ul>
- *
- * <p>Mongo on both ends. The artifact is re-applied while the pipeline is held, changing one word in it, so
- * what the resume asks for is a pipeline that no longer buffers.
- *
- * <p>Gated on Docker and on a directory of real connector jars
- * ({@code -Dtapstate.e2e.connectors-dir}); the real-process tier additionally needs the app module
- * packaged. Run it with:
- *
- * <pre>
- *   mvn -pl e2e -am verify -Dapi.version=1.44 \
- *     -Dtapstate.e2e.connectors-dir=/path/to/connectors \
- *     -Dit.test=ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT -Dtest=NoSuchUnitTestOnPurpose
- * </pre>
- */
+/** Transfers a paused MongoDB consumer to direct reading from a verifiable acknowledged boundary. */
 class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(90);
@@ -90,8 +47,17 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
 
     @ParameterizedTest
     @EnumSource(Tiers.class)
-    void turningTheBufferOffWhileHeldIsRefusedAndKeepsWhatTheHeldRunRecorded(Tiers tier) throws Exception {
-        String suffix = "srs_switch_paused_" + tier.name().toLowerCase(Locale.ROOT);
+    void switchingToDirectResumesFromTheAcknowledgedSharedBoundary(Tiers tier) throws Exception {
+        switchToDirect(tier, false);
+    }
+
+    @Test
+    void stoppingSourceLogsReassemblesAnEligiblePausedReader() throws Exception {
+        switchToDirect(Tiers.IN_PROCESS, true);
+    }
+
+    private static void switchToDirect(Tiers tier, boolean sourceShutdown) throws Exception {
+        String suffix = "srs_switch_paused_" + tier.name().toLowerCase(Locale.ROOT) + (sourceShutdown ? "_shutdown" : "");
         String database = suffix + "_src";
         String sourceUri = SharedMongo.replicaSetUrl(database);
         String targetUri = SharedMongo.replicaSetUrl(suffix + "_tgt");
@@ -99,7 +65,7 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
 
         try (PreparedNativeStore storage = PreparedNativeStore.create();
                 MongoClient source = MongoClients.create(new ConnectionString(sourceUri));
-                MongoClient store = MongoClients.create(storage.configurationUri());
+                MongoClient cache = MongoClients.create(storage.cacheUri());
                 StoreDocuments documents = StoreDocuments.nativeSrsAt(storage.cacheUri());
                 MongoEndpoints mongo = new MongoEndpoints();
                 ServerHandle server = tier.launch(storage)) {
@@ -116,54 +82,64 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
             control.lifecycle(suffix, LifecycleVerb.PAUSE);
             awaitState(control, suffix, PipelineState.PAUSED);
 
-            // Changes a run would carry if one ran. Nothing is reading the source now, so both land in the
-            // source's own log and nowhere else.
+            String chain = sharedCapture(documents);
+            String capture = documents.chain(chain).getString("captureId");
+            var summary = control.srsDetails(SOURCE_ID, "");
+            assertThat(summary).containsEntry("capture", capture).containsEntry("logsEnabled", true);
+            var status = control.srsDetails(SOURCE_ID, "/logs/" + COLLECTION + "?capture=" + capture);
+            assertThat(status).containsEntry("collection", "srs_events").containsKeys("dailyCounts", "lastDurableTime");
+
+            // The independent shared log can capture these while the business pipeline is paused.
             delete(source, database, DELETED_WHILE_PAUSED);
             insert(source, database, ADDED_WHILE_PAUSED, ADDED_NAME);
 
-            // The one word this case turns. Applied while the pipeline is held, so the resume that follows
-            // asks for a pipeline that no longer buffers, against a record written by one that did.
-            // The whole workspace goes back, not just the pipeline: an apply replaces what is there rather
-            // than patching it, so sending the pipeline alone leaves its source and target referring to
-            // nothing and is refused outright.
-            control.apply(workspace(suffix, sourceUri, targetUri, false));
+            var edited = workspace(suffix, sourceUri, targetUri, sourceShutdown);
+            if (sourceShutdown) edited.compute(SOURCE_ID + ".tap.yml", (id, yaml) -> yaml + "srs: { enabled: false }\n");
+            control.apply(edited);
 
-            String chain = sharedCapture(documents);
             String consumer = SrsConsumerId.of(suffix, SOURCE_ID).value();
             Document recorded = documents.consumerOffset(chain, consumer);
-            assertThat(recorded)
-                    .as("the cursor the held run recorded on the shared capture, read before the resume")
-                    .isNotNull();
+            assertThat(recorded).isNotNull();
             long pausedAcknowledgement = acknowledgedThrough(recorded);
+            var acknowledged = recorded.get("progress", Document.class).get("sinkAcked", Document.class);
+            assertThat(acknowledged).isNotNull();
+            String token = acknowledged.getString("token");
+            var cacheDb = cache.getDatabase(new ConnectionString(storage.cacheUri()).getDatabase());
+            var index = SystemCollections.SRS_BATCH_CHECKPOINTS.on(cacheDb);
+            Await.until("the committed shared checkpoint covering the paused target", TIMEOUT,
+                    () -> index.find(new Document("chain", chain).append("token", token)
+                            .append("tables", new Document("$elemMatch", new Document("table", COLLECTION)
+                                .append("sequence", pausedAcknowledgement)))).first() != null,
+                    () -> "shared checkpoint index did not cover the paused acknowledgement");
 
-            Document heldIntent = intent(store, storage.configurationUri(), suffix);
-            assertThat(heldIntent).isNotNull();
-            var resume = HttpClient.newHttpClient().send(HttpRequest.newBuilder(server.baseUrl().resolve(
-                            "/api/pipelines/" + suffix + ":" + LifecycleVerb.RESUME.id()))
-                    .timeout(Duration.ofSeconds(10)).header("Authorization", "Bearer " + control.credential())
-                    .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
-            assertThat(resume.statusCode()).as("resume refusal: %s", resume.body()).isEqualTo(500);
-            var refusal = (Map<?, ?>) JsonReader.parse(resume.body());
-            assertThat(refusal.get("code")).isEqualTo(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
-            assertThat(control.state(suffix)).contains(PipelineState.PAUSED);
-            assertThat(documents.consumerOffset(chain, consumer))
-                    .as("the refusal leaves the held run's cursor exactly as it was")
-                    .isEqualTo(recorded);
-            assertThat(intent(store, storage.configurationUri(), suffix))
-                    .as("the refusal leaves the held intent and revision intact")
-                    .isEqualTo(heldIntent);
-            control.apply(workspace(suffix, sourceUri, targetUri, true));
             control.lifecycle(suffix, LifecycleVerb.RESUME);
             awaitState(control, suffix, PipelineState.RUNNING);
-            awaitName(mongo, target, ADDED_WHILE_PAUSED, ADDED_NAME, "the insert after resumed shared reading catches up");
+            awaitName(mongo, target, ADDED_WHILE_PAUSED, ADDED_NAME, "the insert replayed by direct reading");
             Await.until("the paused delete to reach the target", TIMEOUT,
                     () -> namesOf(mongo, target, DELETED_WHILE_PAUSED).isEmpty(),
                     () -> namesOf(mongo, target, DELETED_WHILE_PAUSED).toString());
-            Await.until("the original consumer's durable progress to advance", TIMEOUT,
-                    () -> acknowledgedThrough(documents.consumerOffset(chain, consumer)) >= pausedAcknowledgement + 2,
-                    () -> "consumer progress still matches the paused checkpoint");
+            var direct = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(cacheDb);
+            Await.until("direct target acknowledgements to settle replay", TIMEOUT,
+                    () -> {
+                        var progress = direct.find(new Document("_id.scope.pipelineId", suffix)).first();
+                        if (progress == null) return false;
+                        assertThat(progress.get("_id", Document.class).get("scope", Document.class).getLong("stateGeneration"))
+                                .isEqualTo(1L);
+                        var current = progress.get("current", Document.class);
+                        return current != null && current.getLong("settledThrough") > 0;
+                    },
+                    () -> "direct progress has not settled a source batch");
+            assertThat(documents.consumerOffset(chain, consumer)).isEqualTo(recorded);
             assertThat(namesOf(mongo, target, CHANGED_BEFORE)).containsExactly(BEFORE_PAUSE);
             awaitCount(mongo, target, "the target row count after the insert and delete have both settled");
+            if (sourceShutdown) {
+                control.apply(workspace(suffix, sourceUri, targetUri, true));
+                rename(source, database, ADDED_WHILE_PAUSED, "after-reenable");
+                awaitName(mongo, target, ADDED_WHILE_PAUSED, "after-reenable", "the direct change after re-enabling Source logs");
+                control.apply(edited);
+                assertThat(control.srsDetails(SOURCE_ID, "")).containsEntry("logsEnabled", false);
+                assertThat(documents.consumerOffset(chain, consumer)).isEqualTo(recorded);
+            }
         }
     }
 
@@ -240,27 +216,14 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                 .formatted(TARGET_ID, uri, database);
     }
 
-    /**
-     * The one capture this case's store holds: the shared one the buffered run read through. The resume is
-     * refused before an independent channel is opened, so it stays the only one.
-     */
+    /** The shared capture before the direct channel opens. */
     private static String sharedCapture(StoreDocuments documents) {
         Set<String> chains = documents.miningChainIds();
         assertThat(chains).as("the captures this case's store holds").hasSize(1);
         return chains.iterator().next();
     }
 
-    /**
-     * The pipeline's recorded intent, read from the store's own document: no face of the product serves it,
-     * and whether a refusal rewrote it is the question.
-     */
-    private static Document intent(MongoClient store, String storeUri, String pipelineId) {
-        return store.getDatabase(new ConnectionString(storeUri).getDatabase())
-                .getCollection(SystemCollections.PIPELINE_INTENTS.collectionName())
-                .find(new Document("_id", pipelineId))
-                .first();
-    }
-
+    /** The target-acknowledged table boundary before switching readers. */
     private static long acknowledgedThrough(Document cursor) {
         if (cursor == null) return -1L;
         return cursor.getList("ringDoneThrough", Document.class).stream()
@@ -296,7 +259,12 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
 
     private static void awaitState(ControlPlane control, String pipelineId, PipelineState expected) {
         Await.until("%s to reach %s".formatted(pipelineId, expected), TIMEOUT,
-                () -> control.state(pipelineId).filter(expected::equals).isPresent(),
+                () -> {
+                    var actual = control.state(pipelineId);
+                    if (actual.orElse(null) == PipelineState.FAILED)
+                        throw new AssertionError("Pipeline failed with " + control.failureCode(pipelineId));
+                    return actual.filter(expected::equals).isPresent();
+                },
                 () -> control.state(pipelineId) + ", failure " + control.failureCode(pipelineId));
     }
 

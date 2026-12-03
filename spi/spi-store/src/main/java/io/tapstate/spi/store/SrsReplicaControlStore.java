@@ -6,6 +6,12 @@ import java.util.Optional;
 public interface SrsReplicaControlStore {
     Optional<SrsReplicaControl> load(SrsReplicaId id);
 
+    default java.util.Map<SrsReplicaId, SrsReplicaControl> loadAll(java.util.List<SrsReplicaId> ids) {
+        var result = new java.util.HashMap<SrsReplicaId, SrsReplicaControl>();
+        for (var id : ids) load(id).ifPresent(control -> result.put(id, control));
+        return java.util.Map.copyOf(result);
+    }
+
     /** For a proved first build only. Recovery requires the original mapping via load. */
     SrsReplicaControl reserveFirst(SrsReplicaId id, long keyVersion);
 

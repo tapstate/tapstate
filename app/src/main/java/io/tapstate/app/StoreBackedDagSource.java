@@ -290,8 +290,8 @@ final class StoreBackedDagSource implements DagSource {
     private StartPreparation prepareCapturedStart(ReadOnlyArtifactSnapshot snapshot,String pipelineId,String defaultDatabase,
             io.tapstate.spi.store.DerivedSchemaStore records, PipelineConvergencePass pass,
             java.util.function.BiConsumer<Set<String>, Map<String, String>> connectorInputs) {
-        PipelineResource pipeline = PipelineInlining.inline(StoredArtifacts.requirePipeline(snapshot,pipelineId),snapshot);
-        var sources = pipeline.sourceIds().stream().distinct().map(id -> StoredArtifacts.requireSource(snapshot,id)).toList();
+        PipelineResource authored = PipelineInlining.inline(StoredArtifacts.requirePipeline(snapshot,pipelineId),snapshot);
+        var sources = authored.sourceIds().stream().distinct().map(id -> StoredArtifacts.requireSource(snapshot,id)).toList();
         var schemas = pass != null && storePort instanceof ThreeLayerStorePort nativeStore
                 ? nativeStore.startSchemas() : storePort.schemas();
         SourceModelSnapshot models = SourceModelSnapshot.capture(pipelineId, sources, schemas);
@@ -299,6 +299,7 @@ final class StoreBackedDagSource implements DagSource {
                 ? new CapturedStartGuard.Inspection(Map.of(), models)
                 : capturedStartGuard.inspect(pass, snapshot, models);
         models = inspection.models();
+        PipelineResource pipeline = models.effective(authored);
         StoreBackedDagSource captured = new StoreBackedDagSource(
                 storePort, sinkWriterBinder, nestSettings, storeReachability, sourcePlacement, snapshot,
                 requireMarkedStore, members, parallelismBudget, records, models::modelForBinding, boundedLoads, CapturedStartGuard.NONE, initialReceipts);

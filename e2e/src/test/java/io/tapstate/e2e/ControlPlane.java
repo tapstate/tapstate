@@ -1189,6 +1189,14 @@ final class ControlPlane {
         return entriesOf(response.body(), "collections");
     }
 
+    Map<String, Object> srsDetails(String source, String suffix) {
+        var response = send(authedGet("/api/sources/" + urlSegment(source) + "/srs" + suffix));
+        expect(response, 200, "read shared log status for " + source);
+        if (!(JsonReader.parse(response.body()) instanceof Map<?, ?> map))
+            throw new AssertionError("the SRS answer was not an object: " + response.body());
+        return asObject(map);
+    }
+
     /** The refusal a listing was expected to be met with, read on the same terms every other one is. */
     Refusal collectionsExpectingRefusal(String sourceId) {
         HttpResponse<String> response = send(authedGet("/api/sources/" + sourceId + "/collections"));

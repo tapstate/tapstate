@@ -876,12 +876,21 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             Runnable requireActive) {
         return pipelineAccess(scope, null, requireActive).startCheckpoint();
     }
+
+    /** Loads the committed effective routes without accessing a source log or a connector. */
+    public io.tapstate.spi.store.PipelinePreparationInputs retainedSourceRoutes(io.tapstate.spi.store.PipelineIntentScope scope,
+            Runnable requireActive) {
+        return pipelineAccess(scope, null, requireActive).retainedStartRead(
+                (session, claim) -> MongoPipelineSourcePreparations.retained(claim, scope));
+    }
     /** Verifies the retained selection without loading cursor or batch data. */
     public void verifyRetainedTableSelection(io.tapstate.spi.store.PipelineIntentScope scope,
             io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive) {
-        pipelineAccess(scope, null, requireActive).transaction(session -> {
+        var access = pipelineAccess(scope, null, requireActive);
+        access.transaction(session -> {
             var retained = MongoPipelineSourcePreparations.retained(session, database, scope);
-            MongoCachePipelinePreparations.verifyTableSelection(scope, expected, retained);
+            if (MongoPipelineSourcePreparations.modeChanges(retained, expected).isEmpty())
+                MongoCachePipelinePreparations.verifyTableSelection(scope, expected, retained);
             return null;
         });
     }

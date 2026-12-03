@@ -195,8 +195,7 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
         requireScope(scope);
         var access = new MongoCachePipelineAccess(client, database, scope, null, requireActive);
         access.metadataTransaction(SystemCollections.DIRECT_CHANNEL_OFFSETS, false, session -> {
-            verifyRetainedSources(session, scope, expected,
-                    MongoPipelineSourcePreparations.retained(session, database, scope));
+            verifyRetainedSources(session, scope, expected, MongoPipelineSourcePreparations.claim(session, database, scope));
             return null;
         });
     }
@@ -214,7 +213,7 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
         try {
             prepared = access.retainedStartRead((session, claim) -> {
                 checkingSink[0] = false;
-                verifyRetainedSources(session, scope, expected, MongoPipelineSourcePreparations.retained(claim, scope));
+                verifyRetainedSources(session, scope, expected, claim);
                 checkingSink[0] = true;
                 requireSinkActive.run();
                 boolean present = sinks.hasPreparedModels(session, claim);
@@ -230,9 +229,12 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
     }
 
     private void verifyRetainedSources(ClientSession session, PipelineIntentScope scope, PipelinePreparationInputs expected,
-            PipelinePreparationInputs original) {
-        verifyTableSelection(scope, expected, original);
-        MongoPipelineSourcePreparations.verifyAll(session, client, database, scope, original, requireActive);
+            Document claim) {
+        var original = MongoPipelineSourcePreparations.retained(claim, scope);
+        if (MongoPipelineSourcePreparations.modeChanges(original, expected).isEmpty()) {
+            verifyTableSelection(scope, expected, original);
+        }
+        MongoPipelineSourcePreparations.verifyAll(session, client, database, scope, original, claim, requireActive);
         MongoSnapshotStateStore.order(session, database, scope);
     }
 

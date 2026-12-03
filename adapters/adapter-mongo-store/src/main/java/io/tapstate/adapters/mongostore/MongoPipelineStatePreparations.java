@@ -25,6 +25,7 @@ import org.bson.Document;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
@@ -237,18 +238,29 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
     record VerifiedInputs(PipelinePreparationInputs inputs, PipelineResource pipeline, Map<String, SourceResource> sources) {}
 
     VerifiedInputs verifiedInputs(ClientSession session,PipelineIntentScope scope,PipelinePreparationInputs requested) {
+        return verifiedInputs(session, scope, requested, Set.of());
+    }
+
+    VerifiedInputs verifiedInputs(ClientSession session, PipelineIntentScope scope, PipelinePreparationInputs requested,
+            Set<String> authorizedDirect) {
         var ids = new java.util.LinkedHashSet<String>();
         ids.add(scope.pipelineId());
         if (requested != null) ids.addAll(requested.sourceHashes().keySet());
         var captured = artifacts.startupDefinitions(session, scope.pipelineId());
         if (captured.isEmpty()) captured = artifacts.preparationInputsInTransaction(session, ids);
         return verifiedInputs(scope, requested, captured,
-                id -> artifacts.getInTransaction(session, id).orElseThrow(MongoPipelineStatePreparations::fenced));
+                id -> artifacts.getInTransaction(session, id).orElseThrow(MongoPipelineStatePreparations::fenced), authorizedDirect);
     }
 
     static VerifiedInputs verifiedInputs(PipelineIntentScope scope, PipelinePreparationInputs requested,
             Map<String, io.tapstate.core.model.Resource> captured,
             Function<String, io.tapstate.core.model.Resource> uncapturedSource) {
+        return verifiedInputs(scope, requested, captured, uncapturedSource, Set.of());
+    }
+
+    static VerifiedInputs verifiedInputs(PipelineIntentScope scope, PipelinePreparationInputs requested,
+            Map<String, io.tapstate.core.model.Resource> captured,
+            Function<String, io.tapstate.core.model.Resource> uncapturedSource, Set<String> authorizedDirect) {
         if (!(captured.get(scope.pipelineId()) instanceof PipelineResource pipeline)) throw fenced();
         if (requested != null && !new java.util.HashSet<>(pipeline.sourceBindings()).equals(requested.sourceHashes().keySet()))
             throw fenced();
@@ -259,6 +271,12 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
             if (!(source instanceof SourceResource actual)) throw fenced();
             sources.put(id, actual);
         }
+        var overrides = requested == null ? Set.<String>of() : requested.directChannels().stream()
+                .map(channel -> channel.context().sourceId()).filter(authorizedDirect::contains)
+                .filter(node -> pipeline.sourceReference(node) instanceof SourceRef.Spec spec && Boolean.TRUE.equals(spec.srs()))
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        var effective = PipelinePreparationInputs.withDirectRoutes(pipeline, overrides);
+        requireSharedSources(effective, sources::get);
         var selected = new java.util.HashMap<String,java.util.Set<String>>();
         if (requested == null) {
             var settings = pipeline.settings(); ReadMode mode = settings == null || settings.readMode() == null ? ReadMode.SNAPSHOT_AND_CDC : settings.readMode();
@@ -281,10 +299,29 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
             }
         }
         PipelinePreparationInputs actual;
-        try { actual = PipelinePreparationInputs.of(scope,pipeline,sources,selected); }
+        try {
+            actual = PipelinePreparationInputs.of(scope,effective,sources,selected);
+            if (!overrides.isEmpty()) actual = new PipelinePreparationInputs(
+                    io.tapstate.core.model.canonical.CanonicalHash.of(pipeline), actual.sourceHashes(), selected, actual.directChannels());
+        }
         catch (IllegalArgumentException invalid) { throw fenced(); }
         if (requested != null && !actual.equals(requested)) throw fenced();
-        return new VerifiedInputs(actual, pipeline, sources);
+        return new VerifiedInputs(actual, effective, sources);
+    }
+
+    static void requireSharedSources(PipelineResource pipeline, Function<String, SourceResource> sources) {
+        requireSharedSources(pipeline, sources, Set.of());
+    }
+
+    static void requireSharedSources(PipelineResource pipeline, Function<String, SourceResource> sources, Set<String> allowDirect) {
+        if (pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY) return;
+        for (var node : pipeline.sources()) {
+            if (!(node instanceof SourceRef.Spec spec) || !Boolean.TRUE.equals(spec.srs()) || allowDirect.contains(node.binding())) continue;
+            var source = sources.apply(node.id());
+            if (source == null || !source.srsEnabled() || source.mode() == io.tapstate.core.model.SourceMode.SNAPSHOT)
+                throw new TapstateException(IoError.SRS_SOURCE_LOG_DISABLED,
+                        Map.of("pipeline", pipeline.id(), "source", node.id()), null);
+        }
     }
 
     @Override public void requireIssued(PipelineIntentScope scope, String preparationId) {

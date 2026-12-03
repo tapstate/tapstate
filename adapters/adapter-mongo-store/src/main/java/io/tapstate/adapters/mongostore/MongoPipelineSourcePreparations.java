@@ -12,6 +12,7 @@ import java.util.*;
 
 /** The original CACHE first-creation inputs, retained with the existing Pipeline claim rather than reissued on load. */
 final class MongoPipelineSourcePreparations {
+    static final String ROUTE_HISTORY = "srsRouteHistory";
     private MongoPipelineSourcePreparations() {}
     static Document encode(PipelinePreparationInputs value) {
         var sources = new ArrayList<Document>(); var selected = new ArrayList<Document>(); var direct = new ArrayList<Document>();
@@ -45,12 +46,45 @@ final class MongoPipelineSourcePreparations {
         } catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw rebuild(scope); }
     }
     static PipelinePreparationInputs retained(ClientSession session,MongoDatabase database,PipelineIntentScope scope) {
+        return retained(claim(session, database, scope), scope);
+    }
+
+    static Document claim(ClientSession session,MongoDatabase database,PipelineIntentScope scope) {
         var key = new WorkloadClaimKey(scope.clusterId(),WorkloadClaimType.PIPELINE_ACTUATION,scope.pipelineId());
         var table = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database);
         var row = table.find(session,new Document("_id",MongoWorkloadClaimStore.id(key))).first();
         if (row == null) throw rebuild(scope);
         new MongoWorkloadClaimStore(table).inStrictSession(session).decodeStored(row);
-        return retained(row, scope);
+        return row;
+    }
+
+    /** A handoff may change the mode of a retained node while keeping its source and table scope. */
+    static Set<String> modeChanges(PipelinePreparationInputs before, PipelinePreparationInputs after) {
+        if (!before.selectedTables().equals(after.selectedTables())) return Set.of();
+        var old = directBySource(before);
+        var next = directBySource(after);
+        if (old.entrySet().stream().anyMatch(entry -> next.containsKey(entry.getKey())
+                && !entry.getValue().equals(next.get(entry.getKey())))) return Set.of();
+        var changed = new TreeSet<String>();
+        old.keySet().stream().filter(node -> !next.containsKey(node)).forEach(changed::add);
+        next.keySet().stream().filter(node -> !old.containsKey(node)).forEach(changed::add);
+        if (before.sourceHashes().entrySet().stream().anyMatch(entry -> !changed.contains(entry.getKey())
+                && !entry.getValue().equals(after.sourceHashes().get(entry.getKey())))) return Set.of();
+        return Collections.unmodifiableSet(changed);
+    }
+
+    static Map<String, DirectChannelPreparation> directBySource(PipelinePreparationInputs inputs) {
+        var bySource = new TreeMap<String, DirectChannelPreparation>();
+        inputs.directChannels().forEach(channel -> bySource.put(channel.context().sourceId(), channel));
+        return bySource;
+    }
+
+    static boolean retainedStart(Document state) {
+        // Native convergence publishes RUNNING before assembling its replacement execution.
+        return switch (io.tapstate.core.lifecycle.StateJson.parse(state.getString("stateJson"))) {
+            case RUNNING, PAUSED, STOPPED, FAILED -> true;
+            default -> false;
+        };
     }
 
     static PipelinePreparationInputs retained(Document row, PipelineIntentScope scope) {
@@ -93,21 +127,29 @@ final class MongoPipelineSourcePreparations {
         }
         if (!expected.isEmpty() || SystemCollections.DIRECT_BATCHES.on(database).find(session,batches(scope)).first() != null) throw rebuild(scope);
     }
-    static void verifyAll(ClientSession session,MongoClient client,MongoDatabase database,PipelineIntentScope scope,PipelinePreparationInputs inputs,Runnable active) {
+    static void verifyAll(ClientSession session,MongoClient client,MongoDatabase database,PipelineIntentScope scope,PipelinePreparationInputs inputs,Document claim,Runnable active) {
         var expected = new HashMap<Document,DirectChannelPreparation>();
         for (var channel : inputs.directChannels()) expected.put(MongoDirectChannelRecords.id(channel.context()),channel);
+        var archived = MongoSrsRouteHandoffs.archived(claim, scope);
+        for (var channel : archived.values()) expected.putIfAbsent(MongoDirectChannelRecords.id(channel.context()), channel);
+        verifyOffsets(session, client, database, scope, active, expected);
+    }
+
+    private static void verifyOffsets(ClientSession session, MongoClient client, MongoDatabase database, PipelineIntentScope scope,
+            Runnable active, Map<Document, DirectChannelPreparation> expected) {
         var business = new CacheBusinessScope(scope.clusterId(),scope.bindingVersion(),scope.cacheIncarnation());
         var direct = new MongoDirectChannelStore(client,database,business,active);
+        var known = Set.copyOf(expected.keySet());
         for (var row : SystemCollections.DIRECT_CHANNEL_OFFSETS.on(database).find(session,offsets(scope))) {
             var original = expected.remove(row.get("_id",Document.class)); if (original == null) throw rebuild(scope);
             var actual = MongoDirectChannelRecords.progress(row); if (!original.tables().equals(actual.tables())) throw rebuild(scope);
-            direct.requireChannel(session,original.context());
+            direct.requireChannel(session,original.context(), original.tables());
         }
         if (!expected.isEmpty()) throw rebuild(scope);
         // Each channel validates its own complete batch closure; an unlisted channel must not hide here.
         for (var row : SystemCollections.DIRECT_BATCHES.on(database).find(session,batches(scope))) {
             var channel = MongoDirectChannelRecords.batch(row).context();
-            if (inputs.directChannels().stream().noneMatch(value -> value.context().equals(channel))) throw rebuild(scope);
+            if (!known.contains(MongoDirectChannelRecords.id(channel))) throw rebuild(scope);
         }
     }
     private static Document offsets(PipelineIntentScope scope) { return new Document("_id.scope",MongoPipelinePreparationFacts.scope(scope)); }

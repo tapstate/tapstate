@@ -68,6 +68,9 @@ public interface SrsLogStore {
 
     default Optional<SrsLogDetails> details(String ring, int days) { return Optional.empty(); }
 
+    /** One page of newest durable event timestamps, omitting empty or unknown rings. */
+    default Map<String, Long> lastDurableTimes(java.util.Set<String> rings) { return Map.of(); }
+
     /** Establishes append accounting for an admitted table even when no source rows have arrived. */
     default void openDailyCoverage(String ring, WorkloadClaimFence originalCaptureFence) {
     }

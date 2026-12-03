@@ -352,13 +352,29 @@ final class ThreeLayerStorePort implements StorePort {
     @Override public ClusterMembershipStore clusterMembership() { active(); return bound.cache().clusterMembership(business()); }
     @Override public SrsLogStore srsLog() { active(); return bound.cache().srs(business(), this::active).log(); }
 
+    private volatile NativeSrsReplicaCoordinator srsReplicas;
+    private volatile ScopedPipelineCaptureCoordinator srsCapture;
+
+    void attachSrsReplicas(NativeSrsReplicaCoordinator replicas) { srsReplicas = replicas; }
+    void attachSrsCapture(ScopedPipelineCaptureCoordinator capture) { srsCapture = capture; }
+
+    ObservationFailure srsLogFailure(String source, String capture) {
+        var coordinator = srsCapture;
+        return coordinator == null ? null : coordinator.logFailure(source, capture);
+    }
+
+    @Override public SrsManagementViews srsManagement() {
+        active();
+        return new NativeSrsManagement(configuration, bound, this, this::active, this::metadataStores, srsReplicas);
+    }
+
     @Override public Optional<SrsLogDetails> srsLogDetails(String sourceId, String captureId, String table, int days) {
         active();
         return configuration.capturePreparations().readForSource(business(), sourceId, captureId).flatMap(preparation -> {
             var stores = metadataStores();
             if (!stores.chains().serves(preparation.chainId(), captureId, table)) return Optional.empty();
             return stores.log().details(io.tapstate.runtime.srs.SrsRingbuffer.ringName(preparation.chainId(), table), days);
-        });
+        }).map(details -> details.withFailure(srsLogFailure(sourceId, captureId)));
     }
 
     @Override public int endTransactionsLeftOpenBy(String processId) {
@@ -426,8 +442,22 @@ final class ThreeLayerStorePort implements StorePort {
                 active();
                 var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
                 if (!scope.pipelineId().equals(desired.pipelineId())) throw refused();
-                submit(desired, scope, original.desired(), original.revision(), Optional.empty(), false);
+                boolean reassembleReadRoutes = desired.targetState() == PipelineState.RUNNING && desired.reassemble()
+                        && original.desired().filter(prior -> prior.targetState() == PipelineState.PAUSED).isPresent();
+                submit(desired, scope, original.desired(), original.revision(), Optional.empty(), reassembleReadRoutes);
                 return true;
+            }
+
+            @Override public boolean reassemblePausedSourceRoutes(io.tapstate.core.model.PipelineResource pipeline, StartIntent original) {
+                var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
+                var artifacts = artifacts();
+                var sources = new LinkedHashMap<String, io.tapstate.core.model.SourceResource>();
+                for (String id : pipeline.sourceIds()) sources.put(id, StoredArtifacts.requireSource(artifacts, id));
+                if (sources.values().stream().allMatch(io.tapstate.core.model.SourceResource::srsEnabled)) return false;
+                var retained = bound.cache().retainedSourceRoutes(scope, ThreeLayerStorePort.this::active);
+                var alreadyDirect = retained.directChannels().stream().map(channel -> channel.context().sourceId()).toList();
+                return RetainedSourceRoutes.directOverrides(pipeline, PipelineInlining.inline(pipeline, artifacts), sources, retained)
+                        .stream().anyMatch(node -> !alreadyDirect.contains(node));
             }
             @Override public ClearingStopIntent readForClearingStop(String pipeline) {
                 active();
@@ -502,7 +532,11 @@ final class ThreeLayerStorePort implements StorePort {
                     throw new TapstateException(io.tapstate.control.core.PipelineError.VERSION_CONFLICT,
                             Map.of("id", desired.pipelineId()), null);
                 }
-                if (desired.targetState() == PipelineState.RUNNING && !clearsFirst) {
+                boolean retainedResume = desired.targetState() == PipelineState.RUNNING
+                        && previous.filter(value -> value.targetState() == PipelineState.PAUSED).isPresent()
+                        && configuration.preparations().read(original.pipelineId())
+                                .filter(value -> value.phase() == PipelinePreparation.Phase.COMPLETE && original.equals(value.scope())).isPresent();
+                if (desired.targetState() == PipelineState.RUNNING && !clearsFirst && !retainedResume) {
                     if (captured.isEmpty()) prepare.prepare(original, revision, null);
                     else {
                         var inputs = captured.orElseThrow();
@@ -527,6 +561,10 @@ final class ThreeLayerStorePort implements StorePort {
     @Override public StateStore state() {
         if (pass != null) return pass.state();
         return new StateStore() {
+            @Override public boolean mayReadSharedSource(String pipeline, String source) {
+                active();
+                return configuration.mayReadSharedSource(pipeline, source);
+            }
             @Override public Optional<CheckpointDoc> read(String pipeline) {
                 return readCheckpoint(pipeline, scope(pipeline));
             }

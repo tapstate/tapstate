@@ -1980,7 +1980,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. turningTheBufferOffWhileHeldIsRefusedAndKeepsWhatTheHeldRunRecorded"
+      "reason": "R-FEATURE: Verifies a retained SRS-to-direct handoff at a real MongoDB target acknowledgement, including an eligible paused pipeline after Source log shutdown."
     },
     {
       "module": "e2e",

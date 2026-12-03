@@ -54,6 +54,43 @@ final class MongoSrsReplicaSettingsStore implements SrsReplicaSettingsStore {
         return transaction(session -> read(session, identity));
     }
 
+    @Override public long configurationRevision() {
+        return transaction(session -> ConfigurationVersion.read(session, SystemCollections.CONFIGURATION_VERSION.on(database)));
+    }
+
+    @Override public Map<Identity, Settings> getAll(List<Identity> identities) {
+        if (identities.isEmpty()) return Map.of();
+        return transaction(session -> {
+            var result = new java.util.HashMap<Identity, Settings>();
+            var ids = identities.stream().map(MongoSrsReplicaSettingsStore::id).toList();
+            for (var row : SystemCollections.SRS_REPLICA_SETTINGS.on(database).find(session,
+                    new Document("_id", new Document("$in", ids)))) {
+                var setting = decode(row);
+                result.put(setting.identity(), setting);
+            }
+            return Map.copyOf(result);
+        });
+    }
+
+    @Override public List<Settings> enabled(String sourceId, String binding) {
+        return transaction(session -> {
+            var list = new java.util.ArrayList<Settings>();
+            for (var row : SystemCollections.SRS_REPLICA_SETTINGS.on(database).find(session, enabledBinding(sourceId, binding))) list.add(decode(row));
+            return List.copyOf(list);
+        });
+    }
+
+    @Override public long countEnabled(String sourceId, String binding) {
+        return transaction(session -> SystemCollections.SRS_REPLICA_SETTINGS.on(database)
+                .countDocuments(session, enabledBinding(sourceId, binding)));
+    }
+
+    private static Document enabledBinding(String sourceId, String binding) {
+        var low = new Document("sourceId", sourceId).append("captureBinding", binding).append("database", new org.bson.BsonMinKey());
+        var high = new Document("sourceId", sourceId).append("captureBinding", binding).append("database", new org.bson.BsonMaxKey());
+        return new Document("_id", new Document("$gte", low).append("$lte", high)).append("enabled", true);
+    }
+
     @Override public Optional<Settings> compareAndSave(Identity identity, long expectedConfigurationRevision, boolean enabled, RowKey key) {
         return transaction(session -> {
             var versions = SystemCollections.CONFIGURATION_VERSION.on(database);
@@ -62,7 +99,7 @@ final class MongoSrsReplicaSettingsStore implements SrsReplicaSettingsStore {
                 var source = artifacts.getInTransaction(session, identity.sourceId())
                         .filter(io.tapstate.core.model.SourceResource.class::isInstance)
                         .map(io.tapstate.core.model.SourceResource.class::cast).orElse(null);
-                if (source == null || !source.srsEnabled()) return Optional.empty();
+                if (source == null || !source.srsEnabled() || source.mode() == io.tapstate.core.model.SourceMode.SNAPSHOT) return Optional.empty();
             }
             var before = read(session, identity).orElse(null);
             if (before == null && !enabled) return Optional.empty();
@@ -80,15 +117,37 @@ final class MongoSrsReplicaSettingsStore implements SrsReplicaSettingsStore {
         });
     }
 
+    @Override public Optional<Settings> requestRebuild(Settings original, long expectedConfigurationRevision) {
+        return transaction(session -> {
+            var versions = SystemCollections.CONFIGURATION_VERSION.on(database);
+            if (!original.enabled() || ConfigurationVersion.read(session, versions) != expectedConfigurationRevision
+                    || !read(session, original.identity()).filter(original::equals).isPresent()) return Optional.empty();
+            var identity = original.identity();
+            var version = Math.incrementExact(original.keyVersion());
+            ConfigurationVersion.advanceForPublication(session, versions, client);
+            var row = new Document("_id", id(identity)).append("keyVersion", original.keyVersion());
+            if (SystemCollections.SRS_REPLICA_SETTINGS.on(database).updateOne(session, row,
+                    new Document("$set", new Document("keyVersion", version))).getMatchedCount() != 1) throw unreadable();
+            return Optional.of(new Settings(identity, true, original.rowKey(), version));
+        });
+    }
+
     private Optional<Settings> read(ClientSession session, Identity identity) {
         var row = SystemCollections.SRS_REPLICA_SETTINGS.on(database).find(session, new Document("_id", id(identity))).first();
-        if (row == null) return Optional.empty();
+        return Optional.ofNullable(row).map(MongoSrsReplicaSettingsStore::decode);
+    }
+
+    private static Settings decode(Document row) {
         try {
             if (!row.keySet().equals(Set.of("_id", "formatVersion", "everEnabled", "enabled", "keyKind", "keyFields", "keyVersion"))
                     || !Integer.valueOf(1).equals(row.get("formatVersion")) || !Boolean.TRUE.equals(row.get("everEnabled"))
                     || !(row.get("enabled") instanceof Boolean enabled) || !(row.get("keyVersion") instanceof Long version)) throw unreadable();
             var key = new RowKey(KeyKind.valueOf(row.getString("keyKind")), row.getList("keyFields", String.class));
-            return Optional.of(new Settings(identity, enabled, key, version));
+            var id = row.get("_id", Document.class);
+            var identity = new Identity(id.getString("sourceId"), id.getString("captureBinding"), id.getString("database"),
+                    id.getString("schema"), id.getString("table"));
+            if (!id.equals(id(identity))) throw unreadable();
+            return new Settings(identity, enabled, key, version);
         } catch (IllegalArgumentException | ClassCastException | NullPointerException invalid) {
             throw unreadable();
         }

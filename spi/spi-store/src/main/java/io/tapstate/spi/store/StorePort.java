@@ -118,6 +118,8 @@ public interface StorePort {
      */
     SrsLogStore srsLog();
 
+    default SrsManagementViews srsManagement() { return SrsManagementViews.UNAVAILABLE; }
+
     default java.util.Optional<SrsLogDetails> srsLogDetails(String sourceId, String captureId, String table, int days) {
         return java.util.Optional.empty();
     }
