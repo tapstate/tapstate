@@ -25,6 +25,7 @@ import io.tapstate.spi.store.WorkloadOwner;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -114,10 +115,13 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
                 || event.stage() == PipelineRunStage.INITIAL_LOAD_COMPLETED;
         Object key = reached ? new EventKey(event.intent().scope(), event.claim(),
                 List.of(event.intent().intentRevision(), event.stage())) : event;
+        // A live Jet completion proves the job ran but gives no RUNNING transition time.
+        // Timestamp that observation for analytics before queuing it; keep the progress milestone time unknown.
+        Instant activationObservedAt = reached && event.stage() == PipelineRunStage.ENGINE_RUNNING
+                ? Objects.requireNonNullElseGet(event.at(), Instant::now) : null;
         offer(key, reached, engineStage ? 4 : 0,
                 () -> update(event.intent(), event.claim(), event.startRevision(),
-                        engineStage ? Execution.REQUIRE_BOUND : Execution.KEEP, event::applyTo, false,
-                        event.stage() == PipelineRunStage.ENGINE_RUNNING && reached ? event.at() : null));
+                        engineStage ? Execution.REQUIRE_BOUND : Execution.KEEP, event::applyTo, false, activationObservedAt));
     }
 
     @Override public void bind(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long startRevision,
