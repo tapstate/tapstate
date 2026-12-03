@@ -1,0 +1,32 @@
+name: Triage an issue
+description: Classify a new report or respond to a mention in the reporting repository.
+inputs:
+  app-client-id:
+    description: GitHub App client ID
+    required: true
+  app-private-key:
+    description: GitHub App signing credential
+    required: true
+  bedrock-key:
+    description: Model-scoped Bedrock credential
+    required: true
+  milestone-config:
+    description: Current delivery milestone as a JSON object
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+      id: bot
+      with:
+        client-id: ${{ inputs.app-client-id }}
+        private-key: ${{ inputs.app-private-key }}
+        permission-issues: write
+    - name: Process issue event
+      shell: bash
+      env:
+        TRIAGE_GITHUB_TOKEN: ${{ steps.bot.outputs.token }}
+        AWS_BEARER_TOKEN_BEDROCK: ${{ inputs.bedrock-key }}
+        AWS_EC2_METADATA_DISABLED: 'true'
+        TRIAGE_MILESTONE_CONFIG: ${{ inputs.milestone-config }}
+      run: python3 "$GITHUB_ACTION_PATH/triage.py"
