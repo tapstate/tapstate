@@ -11,7 +11,7 @@ import triage
 class Repo:
     def __init__(self):
         self.issue = dict(title="Save fails", body="Save fails on submit.", number=9, state="open",
-                          milestone=None, labels=[], type=None, repository_url="https://api.github.com/repos/tapstate/tapstate-web")
+                          milestone=None, labels=[], assignees=[], type=None, repository_url="https://api.github.com/repos/tapstate/tapstate-web")
         self.history = []
         self.writes = []
 
@@ -21,6 +21,14 @@ class Repo:
         self.writes.append(data)
         if method == "PATCH":
             self.issue["milestone"] = {"number": data["milestone"]}
+        if path.endswith("/assignees") and method == "POST":
+            self.issue["assignees"].extend({"login": login} for login in data["assignees"])
+            self.history.extend({"event": "assigned", "assignee": {"login": login}, "actor": {"login": triage.BOT}}
+                                for login in data["assignees"])
+            return copy.deepcopy(self.issue)
+        if path.endswith("/assignees") and method == "DELETE":
+            self.issue["assignees"] = [user for user in self.issue["assignees"] if user["login"] not in data["assignees"]]
+            return copy.deepcopy(self.issue)
         if method == "POST":
             self.issue["labels"].extend({"name": a} for a in data["labels"])
             return self.issue["labels"]
@@ -64,6 +72,75 @@ class NativeEventTests(TestCase):
     def mention(self, body, login="author", kind="User"):
         self.api.comments.append(dict(id=850, body=body, user={"login": login, "type": kind},
                                       issue_url=self.api.issue["repository_url"] + "/issues/9"))
+
+    @patch("triage.converse")
+    def test_opening_routes_once_by_component_regardless_of_reporting_repository(self, ai):
+        for component, owner in (("web", "feynmx"), ("tapstate", "ply0011"), ("cloud", "openlg")):
+            with self.subTest(component=component):
+                self.api = Thread()
+                ai.return_value = dict(label="bug", evidence="Save fails", needs_info=False, reply="",
+                                       component=component, component_evidence="Save fails on submit.")
+                self.run_event()
+                self.assertTrue(ai.call_args.args[1]["route_component"])
+                self.assertEqual(self.api.issue["assignees"], [{"login": owner}])
+                self.run_event()
+                self.assertFalse(ai.call_args.args[1]["route_component"])
+                self.assertEqual(self.api.writes.count({"assignees": [owner]}), 1)
+
+    @patch("triage.converse")
+    def test_invalid_routes_leave_unassigned_and_clarification_still_posts(self, ai):
+        for component, quote in ((None, ""), ("someone", "Save fails"), ("web", "never reported"), ([], "")):
+            with self.subTest(component=component):
+                self.api = Thread()
+                ai.return_value = dict(label="needs-triage", evidence="", needs_info=True, reply="Where does it fail?",
+                                       component=component, component_evidence=quote)
+                self.run_event()
+                self.assertFalse(self.api.issue["assignees"])
+                self.assertTrue(self.api.comments[-1]["body"].startswith("Where does it fail?"))
+
+    @patch("triage.converse")
+    def test_assignment_exclusions(self, ai):
+        ai.return_value = dict(label="bug", evidence="Save fails", needs_info=False, reply="Thanks.",
+                               component="tapstate", component_evidence="Save fails")
+        for override in ({"labels": [{"name": "tracking"}]}, {"title": "Save fails (tracking)"},
+                         {"assignees": [{"login": "human"}]}):
+            with self.subTest(override=override):
+                self.api = Thread()
+                self.api.issue.update(override)
+                self.run_event()
+                self.assertFalse(ai.call_args.args[1]["route_component"])
+                self.assertFalse(any("assignees" in write for write in self.api.writes))
+        self.api = Thread()
+        self.mention("@tapstate-triage assign this")
+        self.run_event(850)
+        self.assertFalse(ai.call_args.args[1]["route_component"])
+        self.assertFalse(self.api.issue["assignees"])
+        self.api.history.append({"event": "unassigned"})
+        self.run_event()
+        self.assertFalse(self.api.issue["assignees"])
+
+    @patch("triage.converse")
+    def test_manual_assignment_during_analysis_wins(self, ai):
+        def take_issue(*args):
+            self.api.issue["assignees"] = [{"login": "human"}]
+            return dict(label="bug", evidence="Save fails", needs_info=False, reply="",
+                        component="web", component_evidence="Save fails")
+        ai.side_effect = take_issue
+        self.run_event()
+        self.assertEqual(self.api.issue["assignees"], [{"login": "human"}])
+
+    @patch("triage.converse")
+    def test_manual_assignment_during_post_keeps_only_the_human_choice(self, ai):
+        ai.return_value = dict(label="bug", evidence="Save fails", needs_info=False, reply="",
+                               component="web", component_evidence="Save fails")
+        request = self.api.request
+        def interleave(path, method="GET", data=None):
+            if method == "POST" and path.endswith("/assignees"):
+                self.api.issue["assignees"] = [{"login": "human"}]
+            return request(path, method, data)
+        self.api.request = interleave
+        self.run_event()
+        self.assertEqual(self.api.issue["assignees"], [{"login": "human"}])
 
     @patch("triage.converse")
     def test_ask_then_answer_and_replay(self, ai):
