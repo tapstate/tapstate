@@ -766,15 +766,16 @@ public final class RootAssembly implements Serializable {
      * answers to a key of nulls, and asking would spend a lookup to be told so.
      */
     public Map<String, Set<List<Object>>> referencesNeeded(List<EmbedSlot> slots) {
-        return referencesNeeded(slots, false, Set.of());
+        return referencesNeeded(slots, false, Set.of(), true);
     }
 
     private Map<String, Set<List<Object>>> referencesNeeded(List<EmbedSlot> slots, boolean allowMissingObjects,
-            Set<String> completedObjectLookups) {
+            Set<String> completedObjectLookups, boolean forLookup) {
         Objects.requireNonNull(slots, "slots");
         Map<String, Set<List<Object>>> needed = new LinkedHashMap<>();
         if (rootPresent) {
-            collectReferences(rootFields, children, slots, needed, allowMissingObjects, completedObjectLookups);
+            collectReferences(rootFields, children, slots, needed, allowMissingObjects, completedObjectLookups,
+                    forLookup);
         }
         return needed;
     }
@@ -814,7 +815,7 @@ public final class RootAssembly implements Serializable {
         Objects.requireNonNull(slots, "slots");
         Objects.requireNonNull(resolved, "resolved");
         for (Map.Entry<String, Set<List<Object>>> named :
-                referencesNeeded(slots, allowMissingObjects, completedObjectLookups).entrySet()) {
+                referencesNeeded(slots, allowMissingObjects, completedObjectLookups, false).entrySet()) {
             Map<Object, Map<String, Object>> rows = resolved.getOrDefault(named.getKey(), Map.of());
             for (List<Object> key : named.getValue()) {
                 if (!rows.containsKey(key)) {
@@ -827,7 +828,8 @@ public final class RootAssembly implements Serializable {
 
     private static void collectReferences(Map<String, Object> fields,
             Map<String, Map<List<Object>, ElementNode>> held, List<EmbedSlot> slots,
-            Map<String, Set<List<Object>>> needed, boolean allowMissingObjects, Set<String> completedObjectLookups) {
+            Map<String, Set<List<Object>>> needed, boolean allowMissingObjects, Set<String> completedObjectLookups,
+            boolean forLookup) {
         for (EmbedSlot slot : slots) {
             if (slot.isReference()) {
                 // An alternative settles the way an object does, whatever the slot's shape: a document whose
@@ -843,6 +845,10 @@ public final class RootAssembly implements Serializable {
                     List<Object> key = NestKeys.valuesOf(fields, reference.referenceFields(),
                             reference.lookupMap());
                     if (!key.contains(null)) {
+                        if (forLookup) {
+                            NestKeys.requireStateKey(key, reference.referenceFields(), reference.lookupMap(),
+                                    reference.lookupMap(), "reference link");
+                        }
                         needed.computeIfAbsent(reference.lookupMap(), namespace -> new LinkedHashSet<>())
                                 .add(key);
                     }
@@ -856,7 +862,7 @@ public final class RootAssembly implements Serializable {
             for (ElementNode element : elements.values()) {
                 if (!element.deleted()) {
                     collectReferences(element.fields(), element.children(), slot.children(), needed,
-                            allowMissingObjects, completedObjectLookups);
+                            allowMissingObjects, completedObjectLookups, forLookup);
                 }
             }
         }
@@ -1243,15 +1249,23 @@ public final class RootAssembly implements Serializable {
             Map<String, Map<List<Object>, ElementNode>> held, List<EmbedSlot> slots,
             Map<String, Map<Object, Map<String, Object>>> resolved, boolean rememberTopLevelFlatFields,
             String root, RollupLevel level) {
-        Map<String, String> occupied = new LinkedHashMap<>();
-        for (String field : document.keySet()) {
-            occupied.put(field, "the parent row");
+        if (slots.isEmpty()) return;
+        boolean needsCollisionTracking = false;
+        for (EmbedSlot slot : slots) {
+            if (slot.as() == EmbedAs.FLAT || slot.as() == EmbedAs.ROLLUP || !slot.rollups().isEmpty()) {
+                needsCollisionTracking = true;
+                break;
+            }
+        }
+        Map<String, String> occupied = needsCollisionTracking ? new LinkedHashMap<>() : null;
+        if (occupied != null) {
+            for (String field : document.keySet()) occupied.put(field, "the parent row");
         }
         for (EmbedSlot slot : slots) {
             if (slot.as() == EmbedAs.FLAT) {
                 continue;
             }
-            if (slot.path() != null) {
+            if (occupied != null && slot.path() != null) {
                 occupied.putIfAbsent(slot.path(), slot.diagnosticPath());
             }
             if (slot.isReference()) {
@@ -1349,15 +1363,20 @@ public final class RootAssembly implements Serializable {
 
     private Map<String, Object> renderOne(ElementNode element, EmbedSlot slot,
             Map<String, Map<Object, Map<String, Object>>> resolved, String root) {
-        Map<String, Object> rendered = new LinkedHashMap<>(element.fields());
-        renderInto(rendered, element.children(), slot.children(), resolved, false, root,
+        var childSlots = slot.children();
+        if (childSlots.isEmpty()) return new LinkedHashMap<>(element.fields());
+        var rendered = LinkedHashMap.<String, Object>newLinkedHashMap(element.fields().size() + childSlots.size());
+        rendered.putAll(element.fields());
+        renderInto(rendered, element.children(), childSlots, resolved, false, root,
                 new RollupLevel(slot.diagnosticPath()));
         return rendered;
     }
 
     private List<Map<String, Object>> liveOf(Map<List<Object>, ElementNode> elements, EmbedSlot slot,
             Map<String, Map<Object, Map<String, Object>>> resolved, String root) {
-        List<Map<String, Object>> live = new ArrayList<>();
+        // The state may include tombstones, so limit how much space we reserve speculatively.
+        List<Map<String, Object>> live = elements == null ? new ArrayList<>()
+                : new ArrayList<>(Math.min(elements.size(), 64));
         if (elements != null) {
             for (ElementNode element : elements.values()) {
                 if (!element.deleted()) {

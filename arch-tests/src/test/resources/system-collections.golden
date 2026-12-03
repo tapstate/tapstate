@@ -98,6 +98,7 @@ sink_preparations | cache | MongoSinkPreparationStore | migrated | 1 | _id.scope
 capture_preparations | config | MongoCaptureStatePreparations | migrated | 1 | _id.clusterId+_id.bindingVersion+_id.capture
 snapshot_orders | cache | MongoSnapshotStateStore | migrated | 1 | -
 snapshot_counts | cache | MongoSnapshotStateStore | migrated | 1 | _id.scope
+nest_write_fences | cache | MongoLocalNestWrites | migrated | 1 | _id.scope.clusterId+_id.scope.bindingVersion+_id.scope.cacheIncarnation+_id.scope.pipelineId+_id.scope.stateGeneration
 alert_rules | config | MongoAlertConfigurationStore | migrated | 2 | _id.authorityId+_id.clusterId+cleanupAt+_id
 alert_receivers | config | MongoAlertConfigurationStore | migrated | 2 | _id.authorityId+_id.clusterId+cleanupAt+_id
 alert_subscriptions | config | MongoAlertConfigurationStore | migrated | 2 | _id.authorityId+_id.clusterId+cleanupAt+_id

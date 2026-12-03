@@ -26,9 +26,8 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A NEST view keeps applying changes with the same documents while its state store validates once per
- * claim lease: each state write is fenced by its compare-and-set on the pipeline's claim, and no longer
- * also advances the pipeline state's runtime write fence in the same transaction.
+ * In single mode, a NEST view keeps applying changes while state writes use their own placement fence.
+ * Each state transaction proves the current writer without updating the shared pipeline claim or runtime fence.
  */
 class ANestViewFencesEveryStateWriteOnItsClaimAloneIT {
     private static final String PARENTS = "orders";
@@ -45,11 +44,11 @@ class ANestViewFencesEveryStateWriteOnItsClaimAloneIT {
     }
 
     @Test
-    void changesConvergeWhileStateWritesLeaveTheRuntimeWriteFenceAlone() throws Exception {
+    void changesConvergeWithThePlacementFenceInEveryStateTransaction() throws Exception {
         var source = SharedMySql.settings("nest_lease_fenced_source");
         seed(source);
         try (PreparedNativeStore storage = PreparedNativeStore.create(); MongoEndpoints mongo = new MongoEndpoints();
-                ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+                ServerHandle server = InProcessServer.startPrepared(storage, List.of("--tapstate.cluster.profile=single"))) {
             start(server, storage, source);
             NestStateOutlivesARunAndIsDiscardedBetweenThemIT.awaitCustomer(
                     () -> mongo.documents(EndpointAddress.uri(storage.masterUri()), VIEW), "customer-0", "the initial assembly");
@@ -57,6 +56,7 @@ class ANestViewFencesEveryStateWriteOnItsClaimAloneIT {
                 var cache = client.getDatabase(storage.cacheDatabase());
                 var watched = Aggregates.match(Filters.in("ns.coll", List.of(BARRIER,
                         SystemCollections.CACHE_NEST_STATE.collectionName(),
+                        SystemCollections.CACHE_NEST_WRITE_FENCES.collectionName(),
                         SystemCollections.CACHE_WORKLOAD_CLAIMS.collectionName(),
                         SystemCollections.CACHE_PIPELINE_STATE.collectionName())));
                 try (var changes = cache.watch(List.of(watched)).maxAwaitTime(250, TimeUnit.MILLISECONDS).cursor()) {
@@ -69,16 +69,17 @@ class ANestViewFencesEveryStateWriteOnItsClaimAloneIT {
                                 "change " + change + " to reach the document");
                     }
                     cache.getCollection(BARRIER).insertOne(new Document("_id", PIPELINE));
-                    assertClaimOnlyTransactions(changes);
+                    assertPlacementFencedTransactions(changes);
                 }
             }
         }
     }
 
-    private static void assertClaimOnlyTransactions(MongoChangeStreamCursor<ChangeStreamDocument<Document>> changes) {
+    private static void assertPlacementFencedTransactions(MongoChangeStreamCursor<ChangeStreamDocument<Document>> changes) {
         Set<Transaction> state = new HashSet<>();
+        Set<Transaction> placements = new HashSet<>();
         Set<Transaction> claims = new HashSet<>();
-        Set<Transaction> fences = new HashSet<>();
+        Set<Transaction> runtimeFences = new HashSet<>();
         Await.until("the CACHE stream to reach the marker after the observed writes", () -> {
             ChangeStreamDocument<Document> change;
             while ((change = changes.tryNext()) != null) {
@@ -86,21 +87,26 @@ class ANestViewFencesEveryStateWriteOnItsClaimAloneIT {
                 if (collection.equals(BARRIER)) return true;
                 if (collection.equals(SystemCollections.CACHE_NEST_STATE.collectionName())) {
                     state.add(transaction(change));
+                } else if (collection.equals(SystemCollections.CACHE_NEST_WRITE_FENCES.collectionName())
+                        && updated(change, "writes")) {
+                    placements.add(transaction(change));
                 } else if (collection.equals(SystemCollections.CACHE_WORKLOAD_CLAIMS.collectionName())
                         && updated(change, "fencedPipelineWrites")) {
                     claims.add(transaction(change));
                 } else if (collection.equals(SystemCollections.CACHE_PIPELINE_STATE.collectionName())
                         && updated(change, "runtimeWriteFence")) {
-                    fences.add(transaction(change));
+                    runtimeFences.add(transaction(change));
                 }
             }
             return false;
-        }, () -> "state transactions=" + state.size() + ", claim transactions=" + claims.size()
-                + ", fence transactions=" + fences.size());
+        }, () -> "state transactions=" + state.size() + ", placement transactions=" + placements.size()
+                + ", claim transactions=" + claims.size() + ", runtime fence transactions=" + runtimeFences.size());
         assertThat(state.size()).as("committed Nest writes for the %d changes", CHANGES).isGreaterThanOrEqualTo(CHANGES);
-        assertThat(claims).as("each Nest write transaction proves the pipeline claim").containsAll(state);
+        assertThat(placements).as("each single-mode Nest write transaction proves its placement fence").containsAll(state);
+        assertThat(state).as("no Nest write transaction updates the shared pipeline claim")
+                .doesNotContainAnyElementsOf(claims);
         assertThat(state).as("no Nest write transaction also advances the runtime write fence")
-                .doesNotContainAnyElementsOf(fences);
+                .doesNotContainAnyElementsOf(runtimeFences);
     }
 
     private static boolean updated(ChangeStreamDocument<Document> change, String field) {
