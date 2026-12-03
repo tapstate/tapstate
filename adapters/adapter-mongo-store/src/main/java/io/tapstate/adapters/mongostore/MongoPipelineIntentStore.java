@@ -398,29 +398,50 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         }
         @Override public Optional<ConnectorRunBindings> loadCurrent(String pipelineId) {
             requireId(pipelineId);
-            return transaction(session -> {
-                var intent = loadInTransaction(session, pipelineId);
-                if (intent.isEmpty() || intent.orElseThrow().deleted()) return Optional.empty();
-                var scope = intent.orElseThrow().scope();
-                var mapping = readScopedMapping(session, scope, false);
-                var state = MongoPipelineStateMappings.decode(pipelineId, mapping);
-                if (state.stateGeneration() != scope.stateGeneration()) throw fenced();
-                var current = currentConnectorBindings(mapping, scope);
-                return switch (state.phase()) {
-                    case ACTIVE -> current;
-                    case REBUILDING -> {
-                        MongoPipelineRebuildFacts.requireObservablePending(mapping, state, intent.orElseThrow());
-                        yield Optional.empty();
-                    }
-                    case RETIRING -> {
-                        var retirement = MongoPipelineRetirementFacts.read(mapping);
-                        if (!retirement.phase().equals("RETIRING") || !retirement.request().scope().equals(scope)
-                                || !retirement.request().operationId().equals(state.operationId())) throw fenced();
-                        yield Optional.empty();
-                    }
-                    case RETIRED -> throw fenced();
-                };
-            });
+            return readSnapshot(session -> loadCurrentSnapshot(session, pipelineId));
+        }
+        private Optional<ConnectorRunBindings> loadCurrentSnapshot(ClientSession session, String pipelineId) {
+            var captured = bindings.currentConnectorRows(session, pipelineId);
+            if (captured.isEmpty()) return loadCurrentIndividually(session, pipelineId);
+            var rows = captured.orElseThrow();
+            if (rows.intent() == null) return Optional.empty();
+            var intent = decode(rows.intent());
+            var checked = bindings.preparationForConnectorRows(session, rows);
+            if (checked.isEmpty()) return loadCurrentIndividually(session, pipelineId);
+            if (!sameCache(checked.orElseThrow(), intent.scope())) throw unreadable();
+            if (intent.deleted()) return Optional.empty();
+            if (rows.mapping() == null) return loadCurrentIndividually(session, pipelineId);
+            return currentBindings(pipelineId, intent, rows.mapping());
+        }
+        private Optional<ConnectorRunBindings> loadCurrentIndividually(ClientSession session, String pipelineId) {
+            var row = intents.find(session, new Document("_id", pipelineId)).first();
+            if (row == null) return Optional.empty();
+            var intent = decode(row);
+            var checked = bindings.cachePreparationForDisplay(session);
+            if (checked.filter(value -> sameCache(value, intent.scope())).isEmpty()) throw unreadable();
+            if (intent.deleted()) return Optional.empty();
+            var mapping = mappings.find(session, new Document("_id", intent.scope().pipelineId())).first();
+            return currentBindings(pipelineId, intent, mapping);
+        }
+        private Optional<ConnectorRunBindings> currentBindings(String pipelineId, PipelineIntentSnapshot intent, Document mapping) {
+            var scope = intent.scope();
+            var state = MongoPipelineStateMappings.decode(pipelineId, mapping);
+            if (state.stateGeneration() != scope.stateGeneration()) throw fenced();
+            var current = currentConnectorBindings(mapping, scope);
+            return switch (state.phase()) {
+                case ACTIVE -> current;
+                case REBUILDING -> {
+                    MongoPipelineRebuildFacts.requireObservablePending(mapping, state, intent);
+                    yield Optional.empty();
+                }
+                case RETIRING -> {
+                    var retirement = MongoPipelineRetirementFacts.read(mapping);
+                    if (!retirement.phase().equals("RETIRING") || !retirement.request().scope().equals(scope)
+                            || !retirement.request().operationId().equals(state.operationId())) throw fenced();
+                    yield Optional.empty();
+                }
+                case RETIRED -> throw fenced();
+            };
         }
         @Override public Optional<ConnectorRunBindings> previousForRecovery(PipelineIntentScope target) {
             return transaction(session -> {
