@@ -334,6 +334,20 @@ with tempfile.TemporaryDirectory() as tmp:
             assert ('comes from a fork' if fork=='true' else 'not configured') in summary.read_text()
         else:
             assert not summary.read_text()
+    output=Path(tmp)/'output'; output.write_text('')
+    env=dict(os.environ,SONAR_TOKEN='token',SONAR_HOST_URL='https://example.invalid',
+             GITHUB_REF='refs/heads/maintenance/0.9',GITHUB_OUTPUT=str(output))
+    run=subprocess.run(['bash','-e','-c',guard],env=env,capture_output=True,text=True)
+    assert run.returncode==0 and output.read_text().strip()=='run=false', run.stdout+run.stderr
+    for build_result in ('success', 'failure'):
+        summary=Path(tmp)/'summary'; summary.write_text('')
+        env=dict(os.environ,GITHUB_REF='refs/heads/maintenance/0.9',DOCS_ONLY='false',
+                 BUILD_RESULT=build_result,SONAR_ENABLED='false',SONAR_OUTCOME='skipped',
+                 GITHUB_STEP_SUMMARY=str(summary))
+        run=subprocess.run(['bash','-e','-c',command],env=env,capture_output=True,text=True)
+        assert (run.returncode==0)==(build_result=='success'), run.stdout+run.stderr
+        if build_result=='success':
+            assert 'not evaluated for maintenance branch pushes' in summary.read_text()
     # Run the real scanner command against a Maven recorder: no test lifecycle is
     # hidden in the command. The release profile is covered by the release fixture.
     recorder=Path(tmp)/'mvn'
@@ -414,5 +428,5 @@ printf '%s' "${GH_TOKEN+present}${GITHUB_TOKEN+present}" > "$SCANNER_AUTH"
     revision_controls+=1
     calls=[json.loads(line) for line in api_log.read_text().splitlines()]
     assert calls and all(row==['api','--method','GET','repos/tapstate/tapstate/git/ref/heads/main','--jq','.object.sha'] for row in calls)
-print(f'sonar-workflow smoke: 7 event/ref cases, 26 runtime cases, {revision_controls} revision-order controls and {lock_mutations} lock mutations passed, including bounded comments and reports for complete and interrupted pagination')
+print(f'sonar-workflow smoke: 7 event/ref cases, 29 runtime cases, {revision_controls} revision-order controls and {lock_mutations} lock mutations passed, including bounded comments and reports for complete and interrupted pagination')
 PY

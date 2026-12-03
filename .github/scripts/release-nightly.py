@@ -36,13 +36,17 @@ def run_pages(endpoint, key):
 
 
 class NightlyGate:
-    def __init__(self, repo, branch, sha, summary):
+    def __init__(self, repo, branch, sha, summary, maintenance=None):
         self.repo = f"repos/{repo}"
         self.workflow = f"{self.repo}/actions/workflows/{WORKFLOW}"
         self.runs = f"{self.repo}/actions/runs"
         self.branch = branch
         self.sha = sha
+        self.maintenance = maintenance
         self.title = f"Full Nightly Test @ {sha}"
+        if maintenance:
+            web_sha, version = maintenance["maintenance-web-sha"], maintenance["maintenance-version"]
+            self.title += f" / {web_sha} / {version}"
         self.summary = summary
 
     def first_attempt(self, run):
@@ -59,7 +63,7 @@ class NightlyGate:
                 continue
             if run["display_title"] == self.title and run["event"] in {"schedule", "workflow_dispatch"}:
                 candidates.append((self.first_attempt(run), False, False))
-            elif (run["event"] in {"schedule", "workflow_dispatch"} and run["head_sha"] == self.sha
+            elif (not self.maintenance and run["event"] in {"schedule", "workflow_dispatch"} and run["head_sha"] == self.sha
                   and run["display_title"] == "Nightly Test"):
                 legacy.append(run)
         if legacy and self.legacy_full_workflow():
@@ -118,6 +122,8 @@ class NightlyGate:
         response = read_json(
             f"{self.workflow}/dispatches", "-X", "POST", "-H", "X-GitHub-Api-Version: 2026-03-10",
             "-f", f"ref={self.branch}", "-f", f"inputs[source-sha]={self.sha}",
+            *(argument for key, value in (self.maintenance or {}).items()
+              for argument in ("-f", f"inputs[{key}]={value}")),
         )
         return {"id": response["workflow_run_id"], "html_url": response["html_url"]}
 
@@ -268,9 +274,18 @@ def main():
     sha, branch = sys.argv[1:]
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise SystemExit("Expected the pinned 40-character release SHA.")
-    gate = NightlyGate(os.environ["GITHUB_REPOSITORY"], branch, sha, Path(os.environ["GITHUB_STEP_SUMMARY"]))
+    maintenance = None
+    if os.environ.get("MAINTENANCE_TAG"):
+        maintenance = {
+            "maintenance-tag": os.environ["MAINTENANCE_TAG"],
+            "maintenance-web-sha": os.environ["WEB_SHA"],
+            "maintenance-version": os.environ["RELEASE_VERSION"],
+        }
+    gate = NightlyGate(os.environ["GITHUB_REPOSITORY"], branch, sha, Path(os.environ["GITHUB_STEP_SUMMARY"]),
+                       maintenance=maintenance)
     try:
-        if split_source(os.environ['GITHUB_REPOSITORY'], sha):
+        # Maintenance uses the full manual workflow that validates the pinned Web SHA and version.
+        if not maintenance and split_source(os.environ['GITHUB_REPOSITORY'], sha):
             require_suites(os.environ['GITHUB_REPOSITORY'], branch, sha, Path(os.environ['GITHUB_STEP_SUMMARY']))
         else:
             gate.require()
