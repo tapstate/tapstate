@@ -43,6 +43,31 @@ class ConnectorClassLoaderTest {
     }
 
     @Test
+    void privateClassesLoadWithoutExpectedParentMissesWhileMissingClassesStillFail(@TempDir Path dir) throws Exception {
+        Path jar = widgetJar(dir, "local");
+        Path events = dir.resolve("class-loading.jfr");
+        long threadId = Thread.currentThread().threadId();
+        try (var recording = new jdk.jfr.Recording();
+             ConnectorClassLoader loader = ConnectorClassLoader.open(List.of(jar))) {
+            recording.enable("jdk.JavaExceptionThrow");
+            recording.start();
+            assertThat(loader.load("synthetic.Widget").getName()).isEqualTo("synthetic.Widget");
+            assertThat(loader.load("java.lang.String")).isSameAs(String.class);
+            assertThat(loader.load("javax.xml.namespace.QName")).isSameAs(javax.xml.namespace.QName.class);
+            assertThatThrownBy(() -> loader.load("synthetic.Missing")).isInstanceOf(ClassNotFoundException.class);
+            recording.stop();
+            recording.dump(events);
+        }
+        var misses = jdk.jfr.consumer.RecordingFile.readAllEvents(events).stream()
+                .filter(event -> event.getThread().getJavaThreadId() == threadId)
+                .filter(event -> ClassNotFoundException.class.getName().equals(event.getClass("thrownClass").getName()))
+                .map(event -> event.getString("message")).toList();
+        assertThat(misses).as("a genuine missing class exercises exception recording").contains("synthetic.Missing");
+        assertThat(misses).as("a private class already present in the artifact needs no rejected parent lookup")
+                .doesNotContain("synthetic.Widget");
+    }
+
+    @Test
     void twoConnectorsWithTheSameClassNameStayIsolated(@TempDir Path dir) throws Exception {
         Path jarA = widgetJar(dir.resolve("a"), "A");
         Path jarB = widgetJar(dir.resolve("b"), "B");

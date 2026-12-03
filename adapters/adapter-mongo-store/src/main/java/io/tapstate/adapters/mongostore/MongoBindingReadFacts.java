@@ -108,6 +108,10 @@ final class MongoBindingReadFacts {
                 .append("pipeline", List.of(new Document("$limit", limit), projection)).append("as", field));
     }
 
+    static Document occupancy(MongoCollection<Document> table) {
+        return probe(table, table.getNamespace().getCollectionName(), 1, presence());
+    }
+
     private static Document presence() {
         return new Document("$project", new Document("_id", 0).append("present", new Document("$literal", true)));
     }

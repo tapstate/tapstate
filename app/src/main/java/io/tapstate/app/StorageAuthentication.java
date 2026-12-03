@@ -115,9 +115,10 @@ final class StorageAuthentication implements AutoCloseable {
             Optional<VerifiedToken> verified;
             Optional<CredentialEvidence> evidence;
             Optional<String> organization = Optional.empty();
+            Optional<io.tapstate.spi.store.StorageSetupScope> setup = Optional.empty();
             if (cloud.cloud()) {
                 // Admission reads current publication once; the CACHE transaction is the session boundary.
-                original.requirePublished(budget, true);
+                setup = original.requestSetup(budget);
                 var authenticated = authenticateCloud(original, presented, budget);
                 verified = authenticated.map(AuthenticatedCloudSession::identity);
                 organization = authenticated.map(value -> value.clusterContext().organizationId());
@@ -153,7 +154,7 @@ final class StorageAuthentication implements AutoCloseable {
                                             request == Request.PIPELINE_STOP ? request : Request.ORDINARY).map(AuthenticatedIdentity::identity);
                             if (checked.filter(identity::equals).isEmpty()) throw unauthenticated();
                         }
-                    }, evidence));
+                    }, evidence, setup));
         }
     }
 
@@ -308,10 +309,19 @@ final class StorageAuthentication implements AutoCloseable {
                 else bound.cache().loadAuthScope(bound.preparation().authScope(), budget);
             }
             catch (TapstateException unavailable) {
-                LOG.warn("Storage authentication check failed [stage=cache-authentication-scope, error_code={}]", unavailable.code().code());
-                throw authenticationStoreFailure(unavailable);
+                throw authenticationStoreFailure("cache-authentication-scope", unavailable);
             }
             requireLocallyActive();
+        }
+        Optional<io.tapstate.spi.store.StorageSetupScope> requestSetup(MongoReadBudget budget) {
+            requireLocallyActive();
+            try {
+                var setup = configuration.requestAuthenticationSetup(bound.preparation(), budget);
+                requireLocallyActive();
+                return setup;
+            } catch (TapstateException unavailable) {
+                throw authenticationStoreFailure("configuration-publication", unavailable);
+            }
         }
         void requirePublished(MongoReadBudget budget) {
             requirePublished(budget, false);
@@ -323,8 +333,7 @@ final class StorageAuthentication implements AutoCloseable {
                 else configuration.requireAuthenticationPublished(bound.preparation(), budget);
             }
             catch (TapstateException unavailable) {
-                LOG.warn("Storage authentication check failed [stage=configuration-publication, error_code={}]", unavailable.code().code());
-                throw authenticationStoreFailure(unavailable);
+                throw authenticationStoreFailure("configuration-publication", unavailable);
             }
             requireLocallyActive();
         }
@@ -341,7 +350,9 @@ final class StorageAuthentication implements AutoCloseable {
         java.util.Arrays.fill(signingKey, (byte)0);
     }
 
-    private static TapstateException authenticationStoreFailure(TapstateException failure) {
+    private static TapstateException authenticationStoreFailure(String stage, TapstateException failure) {
+        if (LOG.isWarnEnabled())
+            LOG.warn("Storage authentication check failed [stage={}, error_code={}]", stage, failure.code().code());
         if (failure.code() == IoError.STORE_QUOTA_EXCEEDED)
             return new TapstateException(ControlError.STORAGE_QUOTA_EXCEEDED, Map.of(), null);
         if (failure.code() == IoError.STORE_UNAVAILABLE) return new AuthenticationStoreUnavailable();

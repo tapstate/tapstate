@@ -90,11 +90,10 @@ public final class PipelineViewService {
     private PipelineView view(StoredResource stored) {
         PipelineResource pipeline = pipeline(stored.resource());
         PipelineStatus status = observations == null ? null : observations.findStatuses(List.of(pipeline.id())).get(pipeline.id());
-        return view(stored, status, new java.util.HashMap<>());
-    }
-
-    private PipelineView view(StoredResource stored, PipelineStatus status, Map<String, Optional<StoredResource>> sources) {
-        return view(stored, status, sources, outputNames == null ? null : outputNames::resolve);
+        var outputResources = new java.util.HashMap<String, Optional<Resource>>();
+        var outputs = outputNames == null ? null : outputNames.forArtifactPage(id -> outputResources
+                .computeIfAbsent(id, key -> artifacts.getResource(key).map(StoredResource::resource)));
+        return view(stored, status, new java.util.HashMap<>(), outputs);
     }
 
     private PipelineView view(StoredResource stored, PipelineStatus status, Map<String, Optional<StoredResource>> sources,
