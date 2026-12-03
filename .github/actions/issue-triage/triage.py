@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 TYPE_LABELS = {"bug", "enhancement", "execution", "documentation", "question"}
@@ -115,15 +116,16 @@ def assign_component_owner(api, path, assessed_issue, assessment, report):
     owner = COMPONENT_OWNERS[component]
     # Add just the selected login; never replace a human assignment made during this write.
     updated = api.request(path + "/assignees", "POST", {"assignees": [owner]})
-    assigned = {user["login"] for user in updated["assignees"]}
+    assigned = {user["login"] for user in updated.get("assignees", [])}
     if owner not in assigned:
-        raise RuntimeError("GitHub did not confirm the component owner assignment")
+        print(f"::warning::{path}: GitHub did not confirm the assignment of {owner}.")
+        return
     if reconcile_assignment(api, path, owner, assigned):
         print(f"{path} component={component} assignee={owner}")
 
 
 def reconcile_assignment(api, path, owner, assigned):
-    conflict = assigned != {owner}
+    saw_overlap = assigned != {owner}
     for delay in (0, 1, 2, 4):
         if delay:
             time.sleep(delay)
@@ -134,25 +136,35 @@ def reconcile_assignment(api, path, owner, assigned):
             if owner not in assigned:
                 return False
         events = [e for e in api.pages(path + "/events") if e["event"] in ("assigned", "unassigned")]
-        conflict = conflict or assigned != {owner}
         bot_added = False
         human_claim = False
+        prior_activity = False
         for event in events:
             by_bot = (event.get("actor") or {}).get("login") == BOT
-            conflict = conflict or not by_bot
+            if not by_bot:
+                saw_overlap = True
+                # A claim or withdrawal preceding our write takes precedence.
+                # Changes to other logins after our write matter only while present.
+                if not bot_added:
+                    prior_activity = True
             if (event.get("assignee") or {}).get("login") == owner:
                 bot_added = by_bot and event["event"] == "assigned"
                 if not by_bot:
                     human_claim = event["event"] == "assigned"
         if human_claim:
             return False
-        # Even our own event can appear before an overlapping human change.
-        if delay and bot_added and not conflict:
+        saw_overlap = saw_overlap or assigned != {owner}
+        if delay and bot_added and not saw_overlap:
             return True
-    # GitHub does not support a conditional removal. On conflict, allow the
-    # audit trail time to catch up; never infer authorship from absence.
-    if conflict and bot_added:
+
+    if bot_added:
+        if assigned == {owner} and not prior_activity:
+            return True
+        # Only undo an attributed bot addition. GitHub has no conditional DELETE.
         api.request(path + "/assignees", "DELETE", {"assignees": [owner]})
+    elif assigned == {owner} and not saw_overlap:
+        print(f"{path} sole assignee={owner}; assignment author unconfirmed.")
+        return True
     else:
         print(f"::warning::{path}: cannot verify who assigned {owner}; check the issue's assignees manually.")
     return False
@@ -304,12 +316,18 @@ def issue_event(api, repo, number, milestone, comment_id=None):
     if (current["title"], current["body"]) != (issue["title"], issue["body"]):
         raise RuntimeError("Report changed during inference; retry this event")
     apply_metadata(api, repo, number, None if comment_id else milestone, label, current)
-    if route_component and can_route(current):
-        assign_component_owner(api, path, issue, assessment, report)
     if reply:
         posted = api.request(path + "/comments", "POST", {"body": reply + "\n\n" + marker})
         if posted["user"]["login"] != BOT or not posted["body"].endswith(marker):
             raise RuntimeError("Triage reply was not confirmed under the App identity")
+    if route_component and can_route(current):
+        try:
+            assign_component_owner(api, path, issue, assessment, report)
+        except HTTPError as error:
+            error.close()
+            print(f"::warning::{path}: component assignment request failed (HTTP {error.code}).")
+        except (URLError, TimeoutError, ConnectionError) as error:
+            print(f"::warning::{path}: component assignment request failed ({type(error).__name__}).")
 
 
 def main():

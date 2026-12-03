@@ -2,6 +2,7 @@ import copy
 import json
 import os
 import tempfile
+from urllib.error import HTTPError
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -100,6 +101,34 @@ class NativeEventTests(TestCase):
                 self.run_event()
                 self.assertFalse(self.api.issue["assignees"])
                 self.assertTrue(self.api.comments[-1]["body"].startswith("Where does it fail?"))
+
+    @patch("triage.converse")
+    def test_optional_assignment_failure_preserves_triage_reply(self, ai):
+        ai.return_value = dict(label="bug", evidence="Save fails", needs_info=True, reply="Which version?",
+                               component="web", component_evidence="Save fails")
+        for status in (403, 422, 503, None):
+            with self.subTest(status=status):
+                self.api = Thread()
+                request = self.api.request
+
+                def reject_assignment(path, method="GET", data=None):
+                    if method == "POST" and path.endswith("/assignees"):
+                        if status:
+                            raise HTTPError(path, status, "assignment failed", {}, None)
+                        return {"assignees": []}
+                    return request(path, method, data)
+
+                self.api.request = reject_assignment
+                with patch("builtins.print") as log:
+                    self.run_event()
+                    self.run_event()
+                self.assertEqual(self.api.issue["milestone"], {"number": 17})
+                self.assertEqual(self.api.issue["labels"], [{"name": "bug"}])
+                self.assertEqual([(c["user"]["login"], c["body"]) for c in self.api.comments],
+                                 [(triage.BOT, "Which version?\n\n<!-- tapstate-triage:opened -->")])
+                reason = f"HTTP {status}" if status else "did not confirm"
+                self.assertTrue(any("::warning::" in str(call) and reason in str(call)
+                                    for call in log.call_args_list))
 
     @patch("triage.converse")
     def test_assignment_exclusions(self, ai):
@@ -214,6 +243,35 @@ class NativeEventTests(TestCase):
                 self.assertGreaterEqual(pages.call_count, 2)
                 self.assertEqual(success, not earlier)
                 self.assertEqual(bool(self.api.issue["assignees"]), not earlier)
+
+    def test_explicit_owner_removal_and_transient_third_party(self):
+        path = "repos/tapstate/tapstate-web/issues/9"
+        owner = "feynmx"
+        bot_event = {"event": "assigned", "actor": {"login": triage.BOT}, "assignee": {"login": owner}}
+        for target in ("other", owner):
+            with self.subTest(target=target):
+                self.api = Thread()
+                self.api.issue["assignees"] = [{"login": owner}]
+                changes = [{"event": kind, "actor": {"login": "maintainer"}, "assignee": {"login": target}}
+                           for kind in ("assigned", "unassigned")]
+                if target == owner:
+                    # The maintainer cleared this owner before the bot's additive POST.
+                    self.api.history = changes + [bot_event]
+                else:
+                    # A second assignee came and went after the bot's POST.
+                    self.api.history = [bot_event] + changes
+                success = triage.reconcile_assignment(self.api, path, owner, {owner})
+                self.assertEqual(success, target != owner)
+                self.assertEqual(bool(self.api.issue["assignees"]), target != owner)
+
+    def test_lagging_timeline_reports_sole_assignee_without_claiming_authorship(self):
+        path = "repos/tapstate/tapstate-web/issues/9"
+        self.api.issue["assignees"] = [{"login": "feynmx"}]
+        with patch("builtins.print") as log:
+            self.assertTrue(triage.reconcile_assignment(self.api, path, "feynmx", {"feynmx"}))
+        self.assertFalse(self.api.writes)
+        self.assertTrue(any("sole assignee=feynmx" in str(call) for call in log.call_args_list))
+        self.assertFalse(any("::warning::" in str(call) for call in log.call_args_list))
 
     @patch("triage.converse")
     def test_ask_then_answer_and_replay(self, ai):
