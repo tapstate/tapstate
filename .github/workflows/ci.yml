@@ -1206,6 +1206,10 @@ jobs:
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/issue-templates-smoke.sh
 
+      - name: Issue triage event cases
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: python3 -m unittest discover -s .github/actions/issue-triage
+
   image-smoke:
     needs: shard-plan
     if: ${{ !inputs.release-sonar }}
