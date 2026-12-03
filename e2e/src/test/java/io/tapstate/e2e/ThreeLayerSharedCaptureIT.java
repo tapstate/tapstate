@@ -65,6 +65,7 @@ class ThreeLayerSharedCaptureIT {
     }
 
     private void multiMemberSharedRecovery(boolean stopAfterRecovery, boolean preImage, boolean checkOriginDeadline) throws Exception {
+        boolean overlap = checkOriginDeadline || preImage && Boolean.getBoolean("tapstate.e2e.probe.pending-shared-origin");
         String suffix=UUID.randomUUID().toString().replace("-","");String clusterId="shared-members-"+suffix;
         String configDb="members_cfg_"+suffix,cacheDb="members_cache_"+suffix,configUri=CONFIG.getReplicaSetUrl(configDb);
         String sourceUri=DATA.getReplicaSetUrl("members_source_"+suffix),secondUri=DATA.getReplicaSetUrl("members_second_"+suffix);
@@ -78,7 +79,7 @@ class ThreeLayerSharedCaptureIT {
                         List.of("--tapstate.hz.jet.cooperative-thread-count=2","--SDK_STATUS_SENDER_ENABLED=false",
                                 "--logging.level.io.tapstate.app.HazelcastOperatorReadiness=DEBUG","--logging.level.io.tapstate.app.PipelineActuationOwnership=DEBUG",
                                 "--tapstate.connectors.seed-dir="+work.resolve("no-member-seeds")),
-                        checkOriginDeadline ? List.of("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0") : List.of())) {
+                        overlap ? List.of("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0") : List.of())) {
             for(String node:nodes) {
                 Await.until(node+" to admit the original native business storage",BOUND,
                         () -> "READY".equals(cluster.member(node).storageStatus().get("businessPhase")),() -> String.valueOf(cluster.member(node).storageStatus()));
@@ -99,7 +100,6 @@ class ThreeLayerSharedCaptureIT {
             control.apply(resources);control.discoverSchema("input","mongodb",sourceSettings(sourceUri, preImage));
             control.discoverSchema("second","mongodb",sourceSettings(secondUri, preImage));
             control.lifecycle("reader_c",LifecycleVerb.START);awaitRows(mongo,second,c,"items",BOUND);
-            boolean overlap = checkOriginDeadline || preImage && Boolean.getBoolean("tapstate.e2e.probe.pending-shared-origin");
             if (overlap) {
                 startDuringOriginPublication(cluster, nodes, control, configClient.getDatabase(configDb), checkOriginDeadline);
             } else {
@@ -891,19 +891,11 @@ class ThreeLayerSharedCaptureIT {
                         System.out.println("probe: held the origin publisher on " + publisher + " at " + namespace);
                         String peer = nodes.stream().filter(node -> !node.equals(publisher)).findFirst().orElseThrow();
                         var reader = cluster.member(peer);
-                        if (atDeadline) {
-                            startReaderAtOriginDeadline(debuggers, debugger, events, reader, scopes, namespace);
-                            Await.until("reader_a to start after its original origin wait expired", BOUND, () -> {
-                                assertThat(reader.failureCode("reader_a")).isEmpty();
-                                return reader.state("reader_a").filter(PipelineState.RUNNING::equals).isPresent();
-                            }, () -> reader.state("reader_a").toString());
-                        } else {
-                            try {
-                                startReaderOnAnotherMember(debugger, reader);
-                            } finally {
-                                events.resume();
-                            }
-                        }
+                        startReaderWhileOriginIsPending(debuggers, debugger, events, reader, scopes, selector, atDeadline);
+                        Await.until("reader_a to start after the matching origin publishes", BOUND, () -> {
+                            assertThat(reader.failureCode("reader_a")).as("reader_a startup failure").isEmpty();
+                            return reader.state("reader_a").filter(PipelineState.RUNNING::equals).isPresent();
+                        }, () -> reader.state("reader_a").toString());
                         return;
                     }
                     events.resume();
@@ -915,46 +907,17 @@ class ThreeLayerSharedCaptureIT {
         }
     }
 
-    private static void startReaderOnAnotherMember(VirtualMachine publisher, ControlPlane peer) throws Exception {
-        var request = breakpoint(publisher, "PipelineFirstStatePreparer", "prepareDeferred");
-        var contenders = new ArrayList<EventSet>();
-        try {
-            peer.lifecycle("reader_a", LifecycleVerb.START);
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-            Optional<String> failure;
-            do {
-                var events = publisher.eventQueue().remove(100);
-                if (events != null) {
-                    boolean hold = false;
-                    for (var event : events) {
-                        if (!(event instanceof BreakpointEvent hit) || !request.equals(hit.request())) continue;
-                        var pending = (ObjectReference) hit.thread().frame(0).getArgumentValues().getFirst();
-                        var scope = objectField(objectField(pending, "intent"), "scope");
-                        var pipeline = (StringReference) objectField(scope, "pipelineId");
-                        hold = "reader_a".equals(pipeline.value());
-                    }
-                    if (hold) contenders.add(events); else events.resume();
-                }
-                failure = peer.failureCode("reader_a");
-                if (failure.isPresent()) break;
-            } while (System.nanoTime() < deadline);
-            System.out.println("probe: reader_a failure while the matching origin was pending " + failure
-                    + "; held local contenders=" + contenders.size());
-        } finally {
-            request.disable();
-            contenders.forEach(EventSet::resume);
-        }
-    }
-
-    private static void startReaderAtOriginDeadline(List<VirtualMachine> debuggers, VirtualMachine publisher,
-            EventSet publication, ControlPlane peer, MongoCollection<Document> scopes, String namespace) throws Exception {
+    private static void startReaderWhileOriginIsPending(List<VirtualMachine> debuggers, VirtualMachine publisher,
+            EventSet publication, ControlPlane peer, MongoCollection<Document> scopes, Document pendingOrigin,
+            boolean atDeadline) throws Exception {
+        String namespace = pendingOrigin.getString("_id.namespace");
         var local = breakpoint(publisher, "PipelineFirstStatePreparer", "prepareDeferred");
         var remote = debuggers.stream().filter(vm -> vm != publisher)
                 .map(vm -> breakpoint(vm, "PipelineConnectorExecutions", "waitForPlanningOrigin")).toList();
         var contenders = new ArrayList<EventSet>();
         try {
             peer.lifecycle("reader_a", LifecycleVerb.START);
-            long setupDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            long setupDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(atDeadline ? 15 : 10);
             long firstWait = 0;
             VirtualMachine reader = null;
             while (System.nanoTime() < setupDeadline) {
@@ -975,8 +938,9 @@ class ThreeLayerSharedCaptureIT {
                                 break;
                             }
                             var pending = (ObjectReference) frame.getArgumentValues().get(1);
-                            var chain = (StringReference) objectField(objectField(pending, "preparation"), "canonicalChainId");
-                            if (!namespace.equals("pdk.chain." + chain.value())) continue;
+                            var owner = objectField(objectField(pending, "token"), "owner");
+                            var origin = (StringReference) objectField(owner, "namespace");
+                            if (!namespace.equals(origin.value())) continue;
                             long observed = System.nanoTime();
                             if (reader == null) {
                                 reader = vm;
@@ -985,15 +949,20 @@ class ThreeLayerSharedCaptureIT {
                                 var executions = frame.thisObject();
                                 long budget = ((LongValue) executions.getValue(
                                         executions.referenceType().fieldByName("captureWaitNanos"))).value();
+                                assertThat(peer.failureCode("reader_a")).as("reader_a failure while waiting for %s", namespace).isEmpty();
+                                assertThat(scopes.find(pendingOrigin).first()).as("pending origin %s", namespace).isNotNull();
+                                System.out.println("probe: reader_a retried planning while " + namespace + " was pending");
                                 remote.forEach(EventRequest::disable);
                                 publication.resume();
-                                var published = new Document("_id.namespace", namespace).append("originGeneration", 1L);
+                                var published = new Document(pendingOrigin).append("originGeneration", 1L);
                                 Await.until("the held publisher to commit the matching origin", Duration.ofSeconds(10),
                                         () -> scopes.find(published).first() != null, published::toJson);
-                                // Wait registration happened between the first breakpoint and this retry.
-                                assertThat(System.nanoTime() - firstWait).as("elapsed at publication").isLessThan(budget);
-                                Await.until("the reader's original wait to expire", Duration.ofNanos(budget).plusSeconds(2),
-                                        () -> System.nanoTime() - observed >= budget, () -> "reader_a still held");
+                                if (atDeadline) {
+                                    // Wait registration happened between the first breakpoint and this retry.
+                                    assertThat(System.nanoTime() - firstWait).as("elapsed at publication").isLessThan(budget);
+                                    Await.until("the reader's original wait to expire", Duration.ofNanos(budget).plusSeconds(2),
+                                            () -> System.nanoTime() - observed >= budget, () -> "reader_a still held");
+                                }
                                 return;
                             }
                         }
@@ -1001,9 +970,9 @@ class ThreeLayerSharedCaptureIT {
                         if (!contenders.contains(events)) events.resume();
                     }
                 }
-                assertThat(peer.failureCode("reader_a")).isEmpty();
+                assertThat(peer.failureCode("reader_a")).as("reader_a failure while waiting for %s", namespace).isEmpty();
             }
-            throw new AssertionError("The fixture did not observe two planning waits for reader_a's matching origin");
+            throw new AssertionError("The fixture did not observe reader_a retry planning while " + namespace + " was pending");
         } finally {
             local.disable();
             remote.forEach(EventRequest::disable);
