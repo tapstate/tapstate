@@ -66,6 +66,10 @@ class ThreeLayerSharedCaptureIT {
 
     private void multiMemberSharedRecovery(boolean stopAfterRecovery, boolean preImage, boolean checkOriginDeadline) throws Exception {
         boolean overlap = checkOriginDeadline || preImage && Boolean.getBoolean("tapstate.e2e.probe.pending-shared-origin");
+        String probeAgent = "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0";
+        // Member JVMs inherit JAVA_TOOL_OPTIONS from the reproduction command.
+        List<String> inheritedOptions = List.of(System.getenv().getOrDefault("JAVA_TOOL_OPTIONS", "").split("\\s+"));
+        List<String> probeJvmOptions = overlap && !inheritedOptions.contains(probeAgent) ? List.of(probeAgent) : List.of();
         String suffix=UUID.randomUUID().toString().replace("-","");String clusterId="shared-members-"+suffix;
         String configDb="members_cfg_"+suffix,cacheDb="members_cache_"+suffix,configUri=CONFIG.getReplicaSetUrl(configDb);
         String sourceUri=DATA.getReplicaSetUrl("members_source_"+suffix),secondUri=DATA.getReplicaSetUrl("members_second_"+suffix);
@@ -79,7 +83,7 @@ class ThreeLayerSharedCaptureIT {
                         List.of("--tapstate.hz.jet.cooperative-thread-count=2","--SDK_STATUS_SENDER_ENABLED=false",
                                 "--logging.level.io.tapstate.app.HazelcastOperatorReadiness=DEBUG","--logging.level.io.tapstate.app.PipelineActuationOwnership=DEBUG",
                                 "--tapstate.connectors.seed-dir="+work.resolve("no-member-seeds")),
-                        overlap ? List.of("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0") : List.of())) {
+                        probeJvmOptions)) {
             for(String node:nodes) {
                 Await.until(node+" to admit the original native business storage",BOUND,
                         () -> "READY".equals(cluster.member(node).storageStatus().get("businessPhase")),() -> String.valueOf(cluster.member(node).storageStatus()));
