@@ -16,6 +16,7 @@ import io.tapstate.spi.store.SrsCaptureCheckpoint;
 import io.tapstate.spi.store.SrsChainState;
 import io.tapstate.spi.store.SrsChainStore;
 import io.tapstate.spi.store.SrsModelKey;
+import io.tapstate.spi.store.SrsRetentionPolicy;
 import io.tapstate.spi.store.SrsTableCheckpoint;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -39,6 +40,7 @@ import java.util.function.Function;
 
 /** Chain control and exact logged-capture checkpoints share the original capture claim transaction. */
 public final class MongoSrsChainStore implements SrsChainStore {
+    private static final String RETENTION_POLICY = "retentionPolicy";
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
     private final MongoClient client;
@@ -114,10 +116,112 @@ public final class MongoSrsChainStore implements SrsChainStore {
             return Optional.of(readState(session,row,true));
         });
     }
+
+    @Override public boolean serves(String chain, String captureId, String table) {
+        requireName(chain);
+        return transaction(session -> SystemCollections.SRS_CHAINS.on(database).find(session,
+                        new Document("_id", chain).append("cacheIncarnation", scope.cacheIncarnation())
+                                .append("captureId", captureId).append("servingTables", table)
+                                .append("recoveryControl", new Document("$exists", false)))
+                .projection(new Document("_id", 1)).first() != null);
+    }
+
+    @Override public Optional<SrsRetentionPolicy> retentionPolicy(String chain) {
+        requireName(chain);
+        return transaction(session -> {
+            var root = requireRoot(session, chain);
+            decode(root);
+            return readRetentionPolicy(root);
+        });
+    }
+
+    @Override public TrimOnlyPage trimOnlyChains(String afterChain, int limit) {
+        if (limit < 1 || limit > 128) throw new IllegalArgumentException("invalid SRS maintenance page size");
+        return transaction(session -> {
+            var filter = new Document("cacheIncarnation", scope.cacheIncarnation());
+            if (afterChain != null) filter.append("_id", new Document("$gt", afterChain));
+            var rows = SystemCollections.SRS_CHAINS.on(database).find(session, filter)
+                    .sort(new Document("_id", 1)).limit(limit).into(new ArrayList<>());
+            var result = new ArrayList<TrimOnlyChain>(rows.size());
+            for (var row : rows) {
+                if (row.containsKey("recoveryControl") || trimAuthority(row) == null) continue;
+                var held = decode(row);
+                var policy = readRetentionPolicy(row).orElseThrow(MongoSrsChainStore::unreadable);
+                result.add(new TrimOnlyChain(held.miningChainId(), held.captureId(), policy));
+            }
+            return new TrimOnlyPage(result, rows.size() == limit ? rows.getLast().getString("_id") : null);
+        });
+    }
+
+    @Override public Optional<SrsRetentionPolicy> setRetentionPolicy(String chain, long expectedRevision,
+            Map<String, Integer> effectiveDays, boolean trimOnly, WorkloadClaimFence fence) {
+        requireName(chain);
+        if (expectedRevision < 0 || expectedRevision == Long.MAX_VALUE) throw new IllegalArgumentException("invalid policy revision");
+        var next = new SrsRetentionPolicy(expectedRevision + 1, effectiveDays, trimOnly);
+        return transaction(session -> {
+            prove(session, fence);
+            var row = requireRoot(session, chain);
+            var held = decode(row);
+            requireCapture(row, fence);
+            if (!held.requestedTables().containsAll(next.daysByTable().keySet())) throw unproven(chain);
+            var current = readRetentionPolicy(row);
+            var original = WorkloadClaimDocuments.readCapture(row.get("captureFence", Document.class));
+            var priorTrim = trimAuthority(row);
+            // A trim-only owner must be a new tenure. Its live claim excludes all writes by the old reader.
+            if (trimOnly ? original.equals(fence) : priorTrim == null ? !original.equals(fence) : priorTrim.equals(fence)) {
+                throw fenced();
+            }
+            if (current.filter(policy -> policy.daysByTable().equals(next.daysByTable()) && policy.trimOnly() == trimOnly)
+                    .isPresent() && (!trimOnly || fence.equals(priorTrim))) {
+                return current;
+            }
+            if (current.map(SrsRetentionPolicy::revision).orElse(0L) != expectedRevision) return Optional.empty();
+            var days = new java.util.TreeMap<>(next.daysByTable()).entrySet().stream()
+                    .map(entry -> new Document("table", entry.getKey()).append("days", entry.getValue())).toList();
+            var stored = new Document("revision", next.revision()).append("tables", days).append("trimOnly", trimOnly);
+            if (trimOnly) stored.append("trimFence", WorkloadClaimDocuments.stored(fence));
+            var replacement = new Document(row).append(RETENTION_POLICY, stored);
+            if (!trimOnly && priorTrim != null) replacement.put("captureFence", WorkloadClaimDocuments.stored(fence));
+            replace(session, row, replacement);
+            return Optional.of(next);
+        });
+    }
+
+    static Optional<SrsRetentionPolicy> readRetentionPolicy(Document root) {
+        if (!root.containsKey(RETENTION_POLICY)) return Optional.empty();
+        if (!(root.get(RETENTION_POLICY) instanceof Document policy)
+                || !(policy.get("revision") instanceof Long revision) || !(policy.get("trimOnly") instanceof Boolean trimOnly)
+                || !(policy.get("tables") instanceof List<?> tables)) throw unreadable();
+        if (!policy.keySet().equals(trimOnly
+                ? Set.of("revision", "tables", "trimOnly", "trimFence") : Set.of("revision", "tables", "trimOnly"))) throw unreadable();
+        if (trimOnly) {
+            var authority = trimAuthority(root);
+            if (authority == null || !authority.key().resourceId().equals(root.get("captureId"))) throw unreadable();
+        }
+        var days = new HashMap<String, Integer>();
+        for (var value : tables) {
+            if (!(value instanceof Document entry) || !entry.keySet().equals(Set.of("table", "days"))
+                    || !(entry.get("table") instanceof String table) || !(entry.get("days") instanceof Integer count)
+                    || days.putIfAbsent(table, count) != null) throw unreadable();
+        }
+        try { return Optional.of(new SrsRetentionPolicy(revision, days, trimOnly)); }
+        catch (IllegalArgumentException invalid) { throw unreadable(); }
+    }
+
+    static WorkloadClaimFence trimAuthority(Document root) {
+        var policy = root.get(RETENTION_POLICY, Document.class);
+        if (policy == null || !Boolean.TRUE.equals(policy.get("trimOnly"))) return null;
+        return WorkloadClaimDocuments.readCapture(policy.get("trimFence", Document.class));
+    }
+
+    static void requireCaptureRunning(Document root) {
+        if (trimAuthority(root) != null) throw fenced();
+    }
     @Override public SrsChainState requestTables(String chain, Set<String> tables, WorkloadClaimFence fence) {
         requireName(chain); Set<String> captured = tables(tables);
         return changingChain(() -> transaction(session -> {
             prove(session, fence); Document row = requireRoot(session, chain); requireCapture(row, fence);
+            requireCaptureRunning(row);
             SrsChainState held = state(session, row); var union = new TreeSet<>(held.requestedTables()); union.addAll(captured);
             if (union.equals(held.requestedTables())) return held;
             var replacement = new Document(row).append("requestedTables", new ArrayList<>(union));
@@ -129,6 +233,7 @@ public final class MongoSrsChainStore implements SrsChainStore {
         if (expectedEpoch < 0 || expectedEpoch >= Long.MAX_VALUE - 1) throw new IllegalArgumentException("invalid expected capture epoch");
         return changingChain(() -> transaction(session -> {
             prove(session, fence); Document row = requireRoot(session, chain); requireCapture(row, fence);
+            requireCaptureRunning(row);
             SrsChainState held = state(session, row);
             if (held.epoch() == expectedEpoch + 1 && WorkloadClaimDocuments.readCapture(row.get("captureFence", Document.class)).equals(fence)) {
                 return OptionalLong.of(held.epoch());
@@ -160,6 +265,7 @@ public final class MongoSrsChainStore implements SrsChainStore {
             Document row = capturedRoot == null ? requireRoot(session, chain) : capturedRoot;
             MongoSrsRecoveryControls.requireOrdinary(row);
             requireCapture(row, fence);
+            requireCaptureRunning(row);
             var held = expectedConsumerRevision.isPresent() ? startupState(session, row, true) : state(session, row);
             if (expectedConsumerRevision.isPresent() && held.consumerRevision() != expectedConsumerRevision.getAsLong())
                 return Optional.empty();
@@ -403,7 +509,23 @@ public final class MongoSrsChainStore implements SrsChainStore {
     }
     private void requireCurrent(Document row, long epoch, WorkloadClaimFence fence) {
         requireCapture(row, fence);
+        requireCaptureRunning(row);
         if (!Long.valueOf(epoch).equals(row.get("epoch")) || !fence.equals(WorkloadClaimDocuments.readCapture(row.get("captureFence", Document.class)))) throw fenced();
+    }
+
+    Document reserveRetentionRevision(ClientSession session, String chain, long revision, WorkloadClaimFence fence) {
+        var current = SystemCollections.SRS_CHAINS.on(database).findOneAndUpdate(session,
+                new Document("_id", chain).append("cacheIncarnation", scope.cacheIncarnation())
+                        .append("captureId", fence.key().resourceId()).append(RETENTION_POLICY + ".revision", revision)
+                        .append("modelWriteFence", new Document("$gte", 0L).append("$lt", Long.MAX_VALUE - 1)),
+                new Document("$inc", new Document("modelWriteFence", 1L)));
+        if (current == null) return null;
+        MongoSrsRecoveryControls.requireOrdinary(current);
+        readRetentionPolicy(current).orElseThrow(() -> unproven(chain));
+        var authority = trimAuthority(current);
+        if (authority == null) authority = WorkloadClaimDocuments.readCapture(current.get("captureFence", Document.class));
+        if (!fence.equals(authority)) throw fenced();
+        return current;
     }
     /** A pin takes the chain write fence early and validates this exact preimage before commit. */
     Document reserveSnapshotPin(ClientSession session, String chain) {
@@ -431,13 +553,16 @@ public final class MongoSrsChainStore implements SrsChainStore {
     }
     private static SrsChainState decodeOriginalControl(Document row, CacheBusinessScope scope, MongoSrsModelContexts contexts) {
         try {
-            if (!row.keySet().equals(Set.of("_id", "formatVersion", "cacheIncarnation", "captureId", "captureFence", "retention", "epoch",
+            var keys = new HashSet<>(row.keySet());
+            keys.remove(RETENTION_POLICY);
+            if (!keys.equals(Set.of("_id", "formatVersion", "cacheIncarnation", "captureId", "captureFence", "retention", "epoch",
                     "requestedTables", "servingTables", "modelContextHeads", "modelWriteFence", "checkpointRevision", "checkpoint", "checkpointAt", "consumerCount", "consumerRevision", "resumeOverride"))
                     || !Integer.valueOf(1).equals(row.get("formatVersion")) || !scope.cacheIncarnation().equals(row.get("cacheIncarnation"))
                     || !(row.get("epoch") instanceof Long epoch) || !(row.get("checkpointRevision") instanceof Long revision)
                     || !(row.get("consumerCount") instanceof Long consumerCount) || !(row.get("consumerRevision") instanceof Long consumerRevision)
                     || !(row.get("modelWriteFence") instanceof Long write) || write < 0 || write == Long.MAX_VALUE
                     || (row.get("retention") != null && !(row.get("retention") instanceof String))) throw unreadable();
+            readRetentionPolicy(row);
             var fence = WorkloadClaimDocuments.readCapture(row.get("captureFence", Document.class));
             if (!scope.clusterId().equals(fence.key().clusterId()) || !fence.key().resourceId().equals(row.get("captureId"))) throw unreadable();
             var heads = contexts.heads(row);

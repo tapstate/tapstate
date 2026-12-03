@@ -166,6 +166,25 @@ class LivePipelinesTest {
     }
 
     @Test
+    void aPendingPauseDoesNotLetAPipelineOrItsSourceChangeReadMode() {
+        state.put("p1", PipelineState.RUNNING);
+        desired.put("p1", PipelineState.PAUSED);
+        var stored = pipelineWithSwitch("p1", "orders", true);
+        assertThatThrownBy(() -> live.refuseBufferingChangeWhileLive(stored,
+                pipelineWithSwitch("p1", "orders", false))).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> live.refuseBufferingChangeWhileLive(source("orders", true),
+                source("orders", false), List.of(source("orders", true), stored))).isInstanceOf(TapstateException.class);
+    }
+
+    @Test
+    void aRunningDirectPipelineDoesNotBlockSharedLogShutdown() {
+        state.put("p1", PipelineState.RUNNING);
+        desired.put("p1", PipelineState.RUNNING);
+        live.refuseBufferingChangeWhileLive(source("orders", true), source("orders", false),
+                List.of(source("orders", true), pipelineWithSwitch("p1", "orders", false)));
+    }
+
+    @Test
     void refusesRestoringInheritanceWhileAnOverriddenCaptureIsRunning() {
         state.put("p1", PipelineState.RUNNING);
         desired.put("p1", PipelineState.RUNNING);

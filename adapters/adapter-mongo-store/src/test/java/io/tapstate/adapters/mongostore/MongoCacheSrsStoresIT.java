@@ -4,7 +4,9 @@ import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.IndexOptions;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.spi.store.*;
 import io.tapstate.testsupport.RequiresDocker;
@@ -16,6 +18,9 @@ import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import static org.assertj.core.api.Assertions.*;
@@ -149,6 +154,163 @@ class MongoCacheSrsStoresIT {
             assertThat(stores.log().bounds(RING).trimmedThrough()).isZero();
             assertThat(stores.log().load(RING, 0)).isEmpty();
             assertThat(stores.log().load(RING, 1)).isPresent();
+        });
+    }
+
+    @Test void logManagementUsesCommittedBatchesAndPrunesAnExpiredPrefixBeforeAnUnexpiredEvent() {
+        withFixture(f -> {
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            var model = f.model();
+            stores.chains().requestTables(CHAIN, Set.of("orders"), f.capture);
+            assertThat(stores.chains().openEpoch(CHAIN, 0, f.capture)).hasValue(1);
+            stores.models().publish(model, f.capture);
+            assertThat(stores.chains().publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+            var now = Instant.now();
+            var fresh = now.toEpochMilli();
+            var old = now.minus(Duration.ofDays(3)).toEpochMilli();
+            var events = List.of(new SrsLogRecord("first", Op.INSERT, old, null, Map.of("id", 1), 0, f.capture, 1),
+                    new SrsLogRecord("second", Op.INSERT, fresh, null, Map.of("id", 2), 0, f.capture, 1),
+                    new SrsLogRecord("last", Op.INSERT, old - 1, null, Map.of("id", 3), 0, f.capture, 1));
+            var first = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 1), "first"),
+                    Map.of("orders", new SrsTableCheckpoint(model.key(), 0)));
+            var last = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 3), "last"),
+                    Map.of("orders", new SrsTableCheckpoint(model.key(), 2)));
+            stores.log().storeAll(RING, 0, events);
+            stores.log().storeAll(RING, 0, events);
+            var today = LocalDate.ofInstant(now, ZoneOffset.UTC);
+            assertThat(stores.log().dailyCounts(RING, today.minusDays(1), today)).containsExactlyEntriesOf(Map.of(today, 3L));
+
+            var index = stores.batchCheckpoints();
+            assertThatThrownBy(() -> index.index(CHAIN, f.capture, List.of(first), last, now)).isInstanceOf(TapstateException.class);
+            assertThat(index.exact(CHAIN, "capture", "first", Set.of("orders"))).isEmpty();
+            var saved = stores.chains().checkpoint(CHAIN, 0, last, f.capture).orElseThrow();
+            index.index(CHAIN, f.capture, List.of(first, last), last, saved.checkpointAt());
+            index.index(CHAIN, f.capture, List.of(first, last), last, saved.checkpointAt());
+            assertThat(SystemCollections.SRS_BATCH_CHECKPOINTS.on(f.database).countDocuments()).isEqualTo(2);
+            assertThat(index.exact(CHAIN, "capture", "first", Set.of("orders"))).contains(Map.of("orders", 0L));
+            assertThat(index.exact(CHAIN, "capture", "older-token", Set.of("orders"))).isEmpty();
+            assertThat(index.exact(CHAIN, "different-capture", "first", Set.of("orders"))).isEmpty();
+
+            var shortPolicy = stores.chains().setRetentionPolicy(CHAIN, 0, Map.of("orders", 1), false, f.capture).orElseThrow();
+            var relaxed = stores.chains().setRetentionPolicy(CHAIN, shortPolicy.revision(), Map.of("orders", 7), false, f.capture).orElseThrow();
+            stores.log().trimExpired(CHAIN, RING, "orders", shortPolicy.revision(), now, f.capture);
+            assertThat(stores.log().bounds(RING).trimmedThrough()).isEqualTo(-1);
+            var reduced = stores.chains().setRetentionPolicy(CHAIN, relaxed.revision(), Map.of("orders", 1), false, f.capture).orElseThrow();
+            stores.log().trimExpired(CHAIN, RING, "orders", reduced.revision(), now, f.capture);
+            assertThat(stores.log().bounds(RING)).isEqualTo(new SrsLogBounds(2, 0, old, true));
+            assertThat(stores.log().readBatch(RING, 1, 2).records().keySet()).containsExactly(1L, 2L);
+            assertThatThrownBy(() -> stores.log().store(RING, 0, events.getFirst())).isInstanceOf(TapstateException.class);
+            assertThat(stores.log().load(RING, 0)).isEmpty();
+            assertThat(stores.log().dailyCounts(RING, today, today)).containsEntry(today, 3L);
+            var detail = stores.log().details(RING, 7).orElseThrow();
+            assertThat(detail.collection()).isEqualTo("srs_events");
+            assertThat(detail.collectionRows()).isEqualTo(2L);
+            assertThat(detail.collectionBytes()).isPositive();
+            assertThat(detail.firstReadable()).isEqualTo(1L);
+            assertThat(detail.largestWritten()).isEqualTo(2L);
+            assertThat(detail.firstEventTime()).isEqualTo(fresh);
+            assertThat(detail.lastEventTime()).isEqualTo(old - 1);
+            assertThat(detail.dailyCounts()).containsEntry(today, 3L);
+
+            index.prune(CHAIN, reduced.revision(), saved.checkpointAt().plus(Duration.ofDays(2)), f.capture);
+            assertThat(index.exact(CHAIN, "capture", "first", Set.of("orders"))).isEmpty();
+            SystemCollections.SRS_BATCH_CHECKPOINTS.on(f.database).dropIndex(MongoSrsBatchCheckpointStore.TOKEN_INDEX);
+            assertThatThrownBy(() -> index.exact(CHAIN, "capture", "last", Set.of("orders"))).isInstanceOf(TapstateException.class);
+            assertThat(stores.chains().load(CHAIN).orElseThrow().checkpoint()).isEqualTo(last);
+        });
+    }
+
+    @Test void replicaSettingsKeepDisabledKeysInConfigAndRejectAnOutdatedDependencyRead() {
+        withFixture(f -> {
+            var config = f.configuration.srsReplicaSettings();
+            var id = new SrsReplicaSettingsStore.Identity("crm", "capture", "sales", "", "orders");
+            var source = new SourceResource("crm", null, "mongodb", Map.of("uri", "mongodb://source.invalid/sales"),
+                    io.tapstate.core.model.SourceMode.CDC, null, null, null);
+            assertThat(f.configuration.artifacts().create(source)).isEqualTo(ArtifactMutation.CREATED);
+            var discovered = new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.DISCOVERED, List.of("id"));
+            var selected = new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.SELECTED, List.of("sku", "tenant"));
+            var revision = SystemCollections.CONFIGURATION_VERSION.on(f.configDatabase);
+            assertThat(config.get(id)).isEmpty();
+            assertThat(config.compareAndSave(id, ConfigurationVersion.revision(revision.find().first()), false, discovered)).isEmpty();
+            long before = ConfigurationVersion.revision(revision.find().first());
+            assertThat(config.compareAndSave(id, before, true, discovered)).contains(new SrsReplicaSettingsStore.Settings(id, true, discovered, 1));
+            var disabled = new SourceResource(source.id(), source.metadata(), source.connector(), source.config(),
+                    source.mode(), source.tables(), new io.tapstate.core.model.Srs(null, null, null, null, false), null);
+            var sourceHash = io.tapstate.core.model.canonical.CanonicalHash.of(source);
+            assertThatThrownBy(() -> f.configuration.artifacts().replace(source.id(), sourceHash, disabled))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(StoreError.SRS_HAS_ENABLED_REPLICAS));
+            assertThat(config.compareAndSave(id, before, false, selected)).isEmpty();
+            long after = ConfigurationVersion.revision(revision.find().first());
+            assertThat(config.compareAndSave(id, after, false, selected)).contains(new SrsReplicaSettingsStore.Settings(id, false, selected, 2));
+            assertThat(f.configuration.artifacts().replace(source.id(), sourceHash, disabled)).isEqualTo(ArtifactMutation.REPLACED);
+            assertThat(config.compareAndSave(id, ConfigurationVersion.revision(revision.find().first()), true, selected)).isEmpty();
+            assertThat(f.configuration.srsReplicaSettings().get(id)).contains(new SrsReplicaSettingsStore.Settings(id, false, selected, 2));
+            assertThat(SystemCollections.SRS_REPLICA_SETTINGS.on(f.configDatabase).countDocuments()).isOne();
+            assertThat(f.database.listCollectionNames()).doesNotContain("srs_replica_settings");
+        });
+    }
+
+    @Test void aSavedSourceCanCreateItsOriginalCaptureBeforeAnyBusinessPipeline() {
+        withFixture(f -> {
+            var source = new SourceResource("crm", null, "mongodb", Map.of("uri", "mongodb://source.invalid/sales"),
+                    io.tapstate.core.model.SourceMode.CDC, null, null, null);
+            assertThat(f.configuration.artifacts().create(source)).isEqualTo(ArtifactMutation.CREATED);
+            var config = f.configuration.capturePreparations();
+            var hash = io.tapstate.core.model.canonical.CanonicalHash.of(source);
+            var claim = "a".repeat(64);
+            var issued = (CaptureCreationResult.Issued) config.issueForSource(f.scope, source.id(), hash, claim, f.node);
+            var prepares = f.domain.capturePreparations(f.scope, ACTIVE);
+            var birth = prepares.createFirst(issued.creation());
+            assertThat(birth.chain()).get().extracting(SrsChainState::epoch).isEqualTo(0L);
+            assertThat(birth.preparation().chainId()).isEqualTo(io.tapstate.core.model.PipelineSourceConfig.chain(
+                    io.tapstate.core.model.SourceRef.bare(source.id()), source));
+            assertThat(config.issueForSource(f.scope, source.id(), hash, claim, f.node))
+                    .isEqualTo(new CaptureCreationResult.AlreadyIssued(birth.preparation()));
+            assertThat(config.readForSource(f.scope, source.id(), birth.preparation().captureId())).contains(birth.preparation());
+            assertThat(config.readForSource(f.scope, "unrelated", birth.preparation().captureId())).isEmpty();
+            assertThat(prepares.load(birth.preparation())).isEqualTo(birth);
+            assertThat(SystemCollections.PIPELINE_INTENTS.on(f.configDatabase).countDocuments()).isZero();
+        });
+    }
+
+    @Test void stoppedLogPruningUsesANewTenureAndCannotOpenACaptureEpoch() {
+        withFixture(f -> {
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            var model = f.model();
+            stores.chains().requestTables(CHAIN, Set.of("orders"), f.capture);
+            assertThat(stores.chains().openEpoch(CHAIN, 0, f.capture)).hasValue(1);
+            stores.models().publish(model, f.capture);
+            assertThat(stores.chains().publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+            stores.log().store(RING, 0, new SrsLogRecord("token", Op.INSERT, 1, null, Map.of("id", 1), 0, f.capture, 1));
+            var checkpoint = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 1), "token"),
+                    Map.of("orders", new SrsTableCheckpoint(model.key(), 0)));
+            assertThat(stores.chains().checkpoint(CHAIN, 0, checkpoint, f.capture)).isPresent();
+            var config = Map.of("orders", 1);
+            var policy = stores.chains().setRetentionPolicy(CHAIN, 0, config, false, f.capture).orElseThrow();
+            assertThatThrownBy(() -> stores.chains().setRetentionPolicy(CHAIN, policy.revision(), config, true, f.capture))
+                    .isInstanceOf(TapstateException.class);
+
+            var claims = f.domain.workloadClaims(f.scope);
+            assertThat(claims.release(claims.read(f.capture.key()).orElseThrow().claim())).isTrue();
+            var held = claims.acquire(f.capture.key(), f.capture.owner(), 1, Duration.ofMinutes(2)).claim();
+            var cleaner = WorkloadClaimFence.from(held);
+            var stopped = stores.chains().setRetentionPolicy(CHAIN, policy.revision(), config, true, cleaner).orElseThrow();
+            assertThat(stores.chains().trimOnlyChains(null, 8).chains()).containsExactly(new SrsChainStore.TrimOnlyChain(CHAIN,
+                    f.capture.key().resourceId(), stopped));
+            assertThatThrownBy(() -> stores.chains().openEpoch(CHAIN, 1, cleaner)).isInstanceOf(TapstateException.class);
+            stores.log().trimExpired(CHAIN, RING, "orders", stopped.revision(), Instant.now(), cleaner);
+            assertThat(stores.log().bounds(RING)).isEqualTo(new SrsLogBounds(0, 0, 1, true));
+            assertThat(stores.chains().load(CHAIN).orElseThrow().checkpoint()).isEqualTo(checkpoint);
+
+            assertThat(claims.release(held)).isTrue();
+            var restarted = claims.acquire(f.capture.key(), f.capture.owner(), 1, Duration.ofMinutes(2)).claim();
+            var reader = WorkloadClaimFence.from(restarted);
+            assertThat(stores.chains().setRetentionPolicy(CHAIN, stopped.revision(), config, false, reader))
+                    .isPresent().get().extracting(SrsRetentionPolicy::trimOnly).isEqualTo(false);
+            assertThat(stores.chains().trimOnlyChains(null, 8).chains()).isEmpty();
+            assertThat(stores.chains().openEpoch(CHAIN, 1, reader)).hasValue(2);
         });
     }
 

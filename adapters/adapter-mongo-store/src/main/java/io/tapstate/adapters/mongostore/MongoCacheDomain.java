@@ -288,6 +288,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             inspectionGeneration = structures.currentGeneration();
         }
         var required = java.util.EnumSet.copyOf(MongoCacheMetadataStructure.BUSINESS_TABLES);
+        required.addAll(MongoCacheMetadataStructure.SRS_LOG_MANAGEMENT_TABLES);
         required.add(SystemCollections.CACHE_IDENTITY);
         required.add(SystemCollections.CACHE_SCHEMA_MIGRATIONS);
         if (auth.mode() == StorageBinding.Mode.OP) {
@@ -369,6 +370,26 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
 
     public io.tapstate.spi.store.SrsReplicaControlStore srsReplicaControls(CacheBusinessScope expected, Runnable requireActive) {
         return replicaTables(expected, requireActive);
+    }
+
+    /** Prepares log accounting and its checkpoint index before starting a retained cache. */
+    public void prepareSrsLogManagement(CacheBusinessScope expected, Runnable requireActive) {
+        Runnable active = () -> { businessActive(); requireActive.run(); };
+        var structure = new MongoCacheMetadataStructure(database, rateRetention);
+        StoreIo.run(() -> {
+            active.run();
+            if (!structure.hasSrsLogManagement()) {
+                try (var session = client.startSession()) {
+                    session.withTransaction(() -> {
+                        active.run();
+                        new MongoCacheBusinessIdentity(database, expected).admitMetadataWrite(session);
+                        structure.prepareSrsLogManagementInTransaction(session, active);
+                        return null;
+                    }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.LOCAL)
+                            .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());
+                }
+            }
+        });
     }
 
     public io.tapstate.spi.store.SrsReplicaLookup srsReplicaLookup(CacheBusinessScope expected, Runnable requireActive) {
@@ -593,9 +614,11 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return new io.tapstate.spi.store.SrsStores(
                 new MongoSrsChainStore(client, database, expected, active, verifyStructure, lease,srsControlProofs), models,
                 new MongoSrsLogStore(client, SystemCollections.SRS_EVENTS.on(database), SystemCollections.SRS_LOG_BOUNDS.on(database),
-                        SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database), models, lease),
+                        SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database), models, lease,
+                        SystemCollections.SRS_LOG_DAILY.on(database), java.time.Clock.systemUTC()),
                 new MongoSrsConsumerStore(client, database, expected, active, verifyStructure, MongoSrsLease.selected(),
-                        runtime, srsControlProofs, relations, readiness, claimOperations));
+                        runtime, srsControlProofs, relations, readiness, claimOperations),
+                new MongoSrsBatchCheckpointStore(client, database, expected, active));
     }
 
     private boolean canBatchSrsControlSnapshot() {

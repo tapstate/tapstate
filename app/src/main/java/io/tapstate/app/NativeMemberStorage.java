@@ -80,7 +80,8 @@ final class NativeMemberStorage implements MemberStorage, AutoCloseable {
                 bound.requireBusiness(); active.run();
                 if (!expected.equals(bound.preparation().businessScope())) throw ThreeLayerStorePort.refused();
                 Runnable original = () -> { bound.requireBusiness(); active.run(); };
-                return new SrsStores(sources.chains().guardedBy(original), sources.models().guardedBy(original), sources.log(), sources.consumers().guardedBy(original));
+                return new SrsStores(sources.chains().guardedBy(original), sources.models().guardedBy(original),
+                        sources.log(), sources.consumers().guardedBy(original), sources.batchCheckpoints());
             }
             @Override public boolean supportsAdmittedCaptureStartup() { return true; }
 

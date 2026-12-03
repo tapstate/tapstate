@@ -16,6 +16,7 @@ import io.tapstate.spi.capture.Subscription;
 import io.tapstate.spi.store.*;
 
 import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,12 +26,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** One original native capture session: actual models precede its events and complete checkpoints. */
 public final class SrsCaptureWriter implements AutoCloseable {
+    private static final int INDEX_BATCH_LIMIT = 128;
+    private static final int INDEX_BACKLOG_LIMIT = 8;
     private final CacheBusinessScope scope;
     private final SrsChainState opened;
     private final WorkloadClaimFence fence;
     private final SrsChainStore chains;
     private final SrsModelStore models;
     private final SrsLogStore log;
+    private final SrsBatchCheckpointStore checkpointIndex;
+    private final ArrayDeque<SrsCaptureCheckpoint> pendingIndexBatches = new ArrayDeque<>();
+    private final ArrayDeque<CommittedBatches> committedIndexBatches = new ArrayDeque<>();
     private final HazelcastInstance member;
     private final Runnable guard;
     private final boolean positionEditsRestricted;
@@ -77,6 +83,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
         this.chains = stores.chains().guardedBy(this::requireActive);
         this.models = stores.models().guardedBy(this::requireActive);
         this.log = stores.log();
+        this.checkpointIndex = stores.batchCheckpoints();
         this.revision = opened.checkpointRevision();
         this.checkpointInEpoch = opened.checkpoint() != null && opened.checkpoint().position().order().epoch() == opened.epoch();
         this.batchOrder = checkpointInEpoch ? Math.max(0, opened.checkpoint().position().order().seq()) : 0;
@@ -195,6 +202,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
                         ? prior.sequence()
                         : saved.ddlSequence() - 1;
         frontiers.put(table, new SrsTableCheckpoint(key, sequence));
+        log.openDailyCoverage(saved.ringName(), fence);
     }
 
     /** Starts only once; a snapshot preparation receipt cannot replace this CDC session's own callback. */
@@ -257,6 +265,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
         if (opened.pendingFreshFull() != null) return;
         if (opened.checkpoint() == null || opened.checkpoint().position().order().epoch() != opened.epoch()) {
             pendingCheckpoint = checkpointAt(new ChainPosition(SourceOrder.snapshotRow(opened.epoch()), position.token()));
+            rememberForIndex(pendingCheckpoint);
             flushCheckpoint();
         }
     }
@@ -270,6 +279,8 @@ public final class SrsCaptureWriter implements AutoCloseable {
             if (model == null) throw new TapstateException(CaptureError.EVENT_TABLE_NOT_SELECTED, Map.of("table", event.src()), null);
             // The connector's DDL origin is not a complete structural model or an ordered model boundary.
             if (event.op() == Op.DDL || event.op() == Op.READ) throw unavailable(event.src());
+            if (event.ts() <= 0) throw new TapstateException(CaptureError.SRS_EVENT_TIME_UNAVAILABLE,
+                    Map.of("chain", opened.miningChainId(), "table", event.src()), null);
             SourcePosition token = i == events.size() - 1 ? position.orElse(null) : null;
             selected.computeIfAbsent(event.src(), ignored -> new ArrayList<>()).add(new SrsItem(token, event.op(), event.ts(),
                     event.before(), event.after(), model.key().modelVersion(), fence, opened.epoch()));
@@ -286,6 +297,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
             if (batchOrder >= Long.MAX_VALUE - 1) throw unproven();
             long next = batchOrder + 1;
             pendingCheckpoint = checkpointAt(new ChainPosition(new SourceOrder(opened.epoch(), next), token.token()));
+            rememberForIndex(pendingCheckpoint);
             if (!batchCheckpoints || !checkpointInEpoch) flushCheckpoint();
             batchOrder = next;
         });
@@ -305,7 +317,45 @@ public final class SrsCaptureWriter implements AutoCloseable {
         revision = saved.checkpointRevision();
         checkpointInEpoch = true;
         pendingCheckpoint = null;
+        if (!pendingIndexBatches.isEmpty()) {
+            var committed = new CommittedBatches(List.copyOf(pendingIndexBatches), expected, saved.checkpointAt());
+            pendingIndexBatches.clear();
+            synchronized (committedIndexBatches) {
+                if (committedIndexBatches.size() == INDEX_BACKLOG_LIMIT) committedIndexBatches.removeFirst();
+                committedIndexBatches.addLast(committed);
+            }
+        }
     }
+
+    private void rememberForIndex(SrsCaptureCheckpoint checkpoint) {
+        if (!checkpointIndex.available()) return;
+        if (pendingIndexBatches.size() == INDEX_BATCH_LIMIT) pendingIndexBatches.removeFirst();
+        pendingIndexBatches.addLast(checkpoint);
+    }
+
+    /** Runs on the independent index worker, outside the writer and checkpoint locks. */
+    void indexCommitted() {
+        CommittedBatches next;
+        synchronized (committedIndexBatches) {
+            next = committedIndexBatches.peekFirst();
+        }
+        if (next == null) return;
+        guard.run();
+        checkpointIndex.index(opened.miningChainId(), fence, next.batches(), next.coveredBy(), next.committedAt());
+        synchronized (committedIndexBatches) {
+            if (committedIndexBatches.peekFirst() == next) committedIndexBatches.removeFirst();
+        }
+    }
+
+    void pruneDailyCounts() {
+        guard.run();
+        for (String table : opened.servingTables()) {
+            log.pruneDailyCounts(SrsRingbuffer.ringName(opened.miningChainId(), table), fence);
+        }
+    }
+
+    private record CommittedBatches(List<SrsCaptureCheckpoint> batches, SrsCaptureCheckpoint coveredBy,
+                                    java.time.Instant committedAt) {}
 
     synchronized void finishCheckpointing() {
         flushCheckpoint();

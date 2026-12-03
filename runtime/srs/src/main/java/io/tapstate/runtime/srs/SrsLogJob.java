@@ -1,0 +1,149 @@
+package io.tapstate.runtime.srs;
+
+import com.hazelcast.core.HazelcastInstance;
+import com.hazelcast.jet.Job;
+import com.hazelcast.jet.config.JobConfig;
+import com.hazelcast.jet.config.ProcessingGuarantee;
+import com.hazelcast.jet.core.AbstractProcessor;
+import com.hazelcast.jet.core.DAG;
+import com.hazelcast.jet.core.Processor;
+import com.hazelcast.jet.core.ProcessorMetaSupplier;
+import com.hazelcast.jet.core.ProcessorSupplier;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.IoError;
+
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
+
+/** One capture-owned, member-local Jet Job for a physical shared log chain. */
+public final class SrsLogJob {
+    private static final String PREFIX = "tapstate.srs.log.";
+    private static final String REGISTRATION = "srs-log-registration";
+    private final Job job;
+    private final Opening opening;
+
+    private SrsLogJob(Job job, Opening opening) {
+        this.job = job;
+        this.opening = opening;
+    }
+
+    public static SrsLogJob submit(HazelcastInstance member, String chain, Supplier<NativeSrsCaptureRunUnit.Tail> source) {
+        String name = PREFIX + chain;
+        String key = name + "/" + UUID.randomUUID();
+        var opening = new Opening(source);
+        var address = member.getCluster().getLocalMember().getAddress();
+        var graph = new DAG();
+        graph.newVertex("capture-log", ProcessorMetaSupplier.forceTotalParallelismOne(new LocalSupplier(key), address))
+                .localParallelism(1);
+        var config = new JobConfig().setName(name).setArgument(REGISTRATION, key)
+                .setProcessingGuarantee(ProcessingGuarantee.NONE).setAutoScaling(false).setSuspendOnFailure(false);
+        member.getUserContext().put(key, opening);
+        try {
+            var submitted = submitOrReadBack(member, graph, config);
+            if (!key.equals(submitted.getConfig().getArgument(REGISTRATION))) throw fenced();
+            submitted.getFuture().whenComplete((ignored, failure) -> {
+                member.getUserContext().remove(key, opening);
+                if (failure != null) opening.started.completeExceptionally(failure);
+                else opening.started.completeExceptionally(fenced());
+            });
+            return new SrsLogJob(submitted, opening);
+        } catch (RuntimeException | Error failure) {
+            opening.stopping.set(true);
+            member.getUserContext().remove(key, opening);
+            throw failure;
+        }
+    }
+
+    private static Job submitOrReadBack(HazelcastInstance member, DAG graph, JobConfig config) {
+        try {
+            return member.getJet().newJobIfAbsent(graph, config);
+        } catch (RuntimeException failure) {
+            var observed = member.getJet().getJob(config.getName());
+            if (observed != null && config.getArgument(REGISTRATION).equals(observed.getConfig().getArgument(REGISTRATION))) {
+                return observed;
+            }
+            throw failure;
+        }
+    }
+
+    public Job job() { return job; }
+
+    public NativeSrsCaptureRunUnit.Tail opened() {
+        try {
+            return opening.started.join();
+        } catch (CompletionException failure) {
+            if (failure.getCause() instanceof RuntimeException runtime) throw runtime;
+            if (failure.getCause() instanceof Error error) throw error;
+            throw failure;
+        }
+    }
+
+    /** Stops the admitted reader and releases the name after the original reader has exited. */
+    public void stop() {
+        opening.stopping.set(true);
+        if (!job.getFuture().isDone()) job.cancel();
+        job.getFuture().handle((ignored, failure) -> null).join();
+    }
+
+    private static final class Opening {
+        final Supplier<NativeSrsCaptureRunUnit.Tail> source;
+        final AtomicBoolean stopping = new AtomicBoolean();
+        final CompletableFuture<NativeSrsCaptureRunUnit.Tail> started = new CompletableFuture<>();
+
+        Opening(Supplier<NativeSrsCaptureRunUnit.Tail> source) { this.source = source; }
+    }
+
+    private static final class LocalSupplier implements ProcessorSupplier {
+        private final String registration;
+        private transient Opening opening;
+
+        LocalSupplier(String registration) { this.registration = registration; }
+
+        @Override public void init(Context context) {
+            if (!(context.hazelcastInstance().getUserContext().get(registration) instanceof Opening local)) throw fenced();
+            opening = local;
+        }
+
+        @Override public Collection<? extends Processor> get(int count) {
+            if (count != 1 || opening == null) throw fenced();
+            return List.of(new LogProcessor(opening));
+        }
+    }
+
+    private static final class LogProcessor extends AbstractProcessor {
+        private final Opening opening;
+        private NativeSrsCaptureRunUnit.Tail tail;
+
+        LogProcessor(Opening opening) { this.opening = opening; }
+
+        @Override public boolean isCooperative() { return false; }
+
+        @Override public boolean complete() {
+            if (opening.stopping.get()) return true;
+            if (tail == null) {
+                try {
+                    tail = opening.source.get();
+                    opening.started.complete(tail);
+                } catch (RuntimeException | Error failure) {
+                    opening.started.completeExceptionally(failure);
+                    throw failure;
+                }
+            }
+            return false;
+        }
+
+        @Override public void close() {
+            if (tail != null) tail.close();
+        }
+    }
+
+    private static TapstateException fenced() {
+        return new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+    }
+}

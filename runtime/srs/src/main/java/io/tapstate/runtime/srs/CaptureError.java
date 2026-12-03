@@ -86,7 +86,11 @@ public enum CaptureError implements TapstateErrorCode {
      * source never was, and every change made while the snapshot ran would be missed silently — which is
      * why this refuses rather than choosing a start of its own.
      */
-    SNAPSHOT_REPORTS_NO_SEAM(CaptureErrorDefinitions.SNAPSHOT_REPORTS_NO_SEAM);
+    SNAPSHOT_REPORTS_NO_SEAM(CaptureErrorDefinitions.SNAPSHOT_REPORTS_NO_SEAM),
+    SRS_EVENT_TIME_UNAVAILABLE(CaptureErrorDefinitions.SRS_EVENT_TIME_UNAVAILABLE),
+    SRS_TIME_START_UNPROVEN(CaptureErrorDefinitions.SRS_TIME_START_UNPROVEN),
+    SRS_TIME_START_TRIMMED(CaptureErrorDefinitions.SRS_TIME_START_TRIMMED),
+    SRS_RESUME_WINDOW_EXPIRED(CaptureErrorDefinitions.SRS_RESUME_WINDOW_EXPIRED);
 
     private final ProductErrorDefinition definition;
 

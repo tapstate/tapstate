@@ -782,6 +782,10 @@ class ControlPlaneConfiguration {
         return new SourceSchemaQueryService(artifactStore, schemaStore);
     }
 
+    @Bean io.tapstate.control.core.SourceLogQueryService sourceLogQueryService(StorePort storePort) {
+        return new io.tapstate.control.core.SourceLogQueryService(storePort);
+    }
+
     // The read face over a declared source's own database. Unlike the two connection probes, the browser
     // holds live state between calls — a pool of initialized connector instances — so the assembly root
     // owns its shutdown; the three probes share that one browser rather than holding one each, which is

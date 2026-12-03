@@ -14,6 +14,27 @@ public interface SrsChainStore {
     /** Loads the chain and its exact checkpoint models without synthesizing schema history. */
     Optional<SrsChainState> load(String miningChainId);
 
+    default boolean serves(String chain, String captureId, String table) {
+        return load(chain).filter(state -> captureId.equals(state.captureId()))
+                .map(state -> state.servingTables().contains(table)).orElse(false);
+    }
+
+    default Optional<SrsRetentionPolicy> retentionPolicy(String chain) { return Optional.empty(); }
+
+    record TrimOnlyChain(String chain, String captureId, SrsRetentionPolicy policy) {}
+    record TrimOnlyPage(java.util.List<TrimOnlyChain> chains, String nextChain) {
+        public TrimOnlyPage { chains = java.util.List.copyOf(chains); }
+    }
+
+    /** Reads one page of authorized stopped chains without loading their model or log payloads. */
+    default TrimOnlyPage trimOnlyChains(String afterChain, int limit) { return new TrimOnlyPage(java.util.List.of(), null); }
+
+    /** A policy mutation competes with pruning on the same physical chain control record. */
+    default Optional<SrsRetentionPolicy> setRetentionPolicy(String chain, long expectedRevision,
+            java.util.Map<String, Integer> effectiveDays, boolean trimOnly, WorkloadClaimFence fence) {
+        throw new UnsupportedOperationException("SRS retention policy is not supported");
+    }
+
     /** Unions requests under the original live capture claim; an older narrow callback cannot certify them. */
     SrsChainState requestTables(String miningChainId, Set<String> tables, WorkloadClaimFence originalCaptureFence);
 

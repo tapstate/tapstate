@@ -50,10 +50,9 @@ import java.util.Set;
  *       there.</li>
  *   <li>The pipeline's recorded intent: the refused resume leaves the original pause in place and
  *       does not ask to clear the pipeline's state.</li>
- *   <li>The target. A change made while the pipeline ran reaches it first, so this pipeline is seen carrying
- *       changes when it runs. A delete and an insert are then made at the source while it is held. After the
- *       refusal the deleted document is still in the target and the inserted one is not: nothing ran before
- *       the refusal and moved them.</li>
+ *   <li>The target after recovery. Re-select shared reading and resume from the retained cursor. Once
+ *       the consumer catches up, compare the inserted, deleted and pre-pause rows with the source
+ *       changes and verify the durable consumer position advanced.</li>
  * </ul>
  *
  * <p>Mongo on both ends. The artifact is re-applied while the pipeline is held, changing one word in it, so
@@ -135,6 +134,7 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
             assertThat(recorded)
                     .as("the cursor the held run recorded on the shared capture, read before the resume")
                     .isNotNull();
+            long pausedAcknowledgement = acknowledgedThrough(recorded);
 
             Document heldIntent = intent(store, storage.configurationUri(), suffix);
             assertThat(heldIntent).isNotNull();
@@ -152,12 +152,18 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
             assertThat(intent(store, storage.configurationUri(), suffix))
                     .as("the refusal leaves the held intent and revision intact")
                     .isEqualTo(heldIntent);
-            assertThat(namesOf(mongo, target, DELETED_WHILE_PAUSED))
-                    .as("the document deleted while held is still in the target: no run carried the delete")
-                    .containsExactly("order-" + DELETED_WHILE_PAUSED);
-            assertThat(namesOf(mongo, target, ADDED_WHILE_PAUSED))
-                    .as("the document inserted while held is not in the target: no run carried the insert")
-                    .isEmpty();
+            control.apply(workspace(suffix, sourceUri, targetUri, true));
+            control.lifecycle(suffix, LifecycleVerb.RESUME);
+            awaitState(control, suffix, PipelineState.RUNNING);
+            awaitName(mongo, target, ADDED_WHILE_PAUSED, ADDED_NAME, "the insert after resumed shared reading catches up");
+            Await.until("the paused delete to reach the target", TIMEOUT,
+                    () -> namesOf(mongo, target, DELETED_WHILE_PAUSED).isEmpty(),
+                    () -> namesOf(mongo, target, DELETED_WHILE_PAUSED).toString());
+            Await.until("the original consumer's durable progress to advance", TIMEOUT,
+                    () -> acknowledgedThrough(documents.consumerOffset(chain, consumer)) >= pausedAcknowledgement + 2,
+                    () -> "consumer progress still matches the paused checkpoint");
+            assertThat(namesOf(mongo, target, CHANGED_BEFORE)).containsExactly(BEFORE_PAUSE);
+            awaitCount(mongo, target, "the target row count after the insert and delete have both settled");
         }
     }
 
@@ -253,6 +259,13 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                 .getCollection(SystemCollections.PIPELINE_INTENTS.collectionName())
                 .find(new Document("_id", pipelineId))
                 .first();
+    }
+
+    private static long acknowledgedThrough(Document cursor) {
+        if (cursor == null) return -1L;
+        return cursor.getList("ringDoneThrough", Document.class).stream()
+                .filter(position -> COLLECTION.equals(position.getString("table")))
+                .mapToLong(position -> position.getLong("sequence")).findFirst().orElse(-1L);
     }
 
     /** Written by a driver of the database rather than through any face of the product. */

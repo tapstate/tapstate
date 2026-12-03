@@ -539,7 +539,7 @@ class IndependentCdcRecoveryIT {
                 String code = switch (loss) {
                     case OLD_PROGRESS -> IoError.DOCUMENT_UNREADABLE.code();
                     case OLD_GENERATION -> IoError.SRS_EVENT_MODEL_UNAVAILABLE.code();
-                    case TRIMMED -> CaptureError.RECOVERY_LOG_GAP.code();
+                    case TRIMMED -> CaptureError.SRS_RESUME_WINDOW_EXPIRED.code();
                     case HOLE -> IoError.SRS_CHECKPOINT_UNPROVEN.code();
                 };
                 Await.until("the failed pipeline to expose its recovery diagnostic", TIMEOUT,

@@ -36,6 +36,8 @@ final class MongoCacheMetadataStructure {
             SystemCollections.CACHE_NEST_WRITE_FENCES)).toList();
     private static final List<SystemCollections> RETAINED_OPERATOR_TABLES = List.of(
             SystemCollections.CACHE_AGGREGATE_STATE, SystemCollections.CACHE_NEST_WRITE_FENCES);
+    static final List<SystemCollections> SRS_LOG_MANAGEMENT_TABLES = List.of(
+            SystemCollections.SRS_LOG_DAILY, SystemCollections.SRS_BATCH_CHECKPOINTS);
     private static final SystemCollections.IndexSpec FILE_NAMES = new SystemCollections.IndexSpec(
             List.of("filename", "uploadDate"), false, "filename_1_uploadDate_1");
     private static final SystemCollections.IndexSpec CHUNK_ORDER = new SystemCollections.IndexSpec(
@@ -67,6 +69,7 @@ final class MongoCacheMetadataStructure {
         var tables = new java.util.ArrayList<>(BUSINESS_TABLES);
         tables.add(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS);
         tables.add(SystemCollections.SRS_REPLICA_CONTROL);
+        tables.addAll(SRS_LOG_MANAGEMENT_TABLES);
         prepareInTransaction(session, requireActive, tables);
     }
 
@@ -77,6 +80,18 @@ final class MongoCacheMetadataStructure {
     void prepareSrsReplicaControlsInTransaction(ClientSession session, Runnable requireActive) {
         var control = SystemCollections.SRS_REPLICA_CONTROL;
         prepareInTransaction(session, requireActive, List.of(control));
+    }
+
+    boolean hasSrsLogManagement() {
+        var required = names(SRS_LOG_MANAGEMENT_TABLES);
+        return collections(required).keySet().equals(required);
+    }
+
+    void prepareSrsLogManagementInTransaction(ClientSession session, Runnable requireActive) {
+        var existing = collections(names(SRS_LOG_MANAGEMENT_TABLES));
+        var missing = SRS_LOG_MANAGEMENT_TABLES.stream()
+                .filter(table -> !existing.containsKey(table.collectionName())).toList();
+        if (!missing.isEmpty()) prepareInTransaction(session, requireActive, missing);
     }
 
     boolean hasPipelineRunProgress() {

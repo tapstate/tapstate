@@ -64,10 +64,10 @@ class MongoSplitSrsLogStoreIT {
             assertThat(SystemCollections.SRS_EVENTS.on(f.database()).countDocuments()).isZero();
             try (var reopened = client()) {
                 var log = log(reopened, reopened.getDatabase(f.database().getName()));
-                assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(11, 11));
+                assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(11, 11, 1, false));
                 log.store(RING, 12, record);
                 assertThat(log.readBatch(RING, 10, 5).records().keySet()).containsExactly(12L);
-                assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(12, 11));
+                assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(12, 11, 1, false));
             }
             assertThat(f.database().listCollectionNames().into(new ArrayList<>()))
                     .containsExactlyInAnyOrder("srs_events", "srs_log_bounds", "workload_claims");
@@ -291,7 +291,20 @@ class MongoSplitSrsLogStoreIT {
             assertThat(f.log().readBatch(RING, 10, 3).records().keySet()).containsExactly(10L, 12L);
             f.log().trim(RING, 10, f.fence());
             assertThat(f.log().load(OTHER, 11)).isPresent();
-            assertThat(f.log().bounds(RING)).isEqualTo(new SrsLogBounds(12, 10));
+            assertThat(f.log().bounds(RING)).isEqualTo(new SrsLogBounds(12, 10, 1, false));
+        });
+    }
+
+    @Test
+    void fullTrimKeepsCompleteTimeEvidenceAcrossReopeningEvenWhenEventTimesRegress() {
+        withCache(f -> {
+            f.log().storeAll(RING, 0, List.of(record(200, f.fence()), record(800, f.fence()), record(600, f.fence())));
+            f.log().trim(RING, 2, f.fence());
+            try (var reopened = client()) {
+                var log = log(reopened, reopened.getDatabase(f.database().getName()));
+                assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(2, 2, 800, true));
+                assertThat(log.readBatch(RING, 0, 3).records()).isEmpty();
+            }
         });
     }
 

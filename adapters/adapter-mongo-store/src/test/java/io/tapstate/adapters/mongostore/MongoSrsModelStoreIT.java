@@ -608,7 +608,7 @@ class MongoSrsModelStoreIT {
             assertThat(new MongoSrsChainStore(f.client(), f.database(), SCOPE)
                     .openEpoch(CHAIN, 7, WorkloadClaimFence.from(next))).hasValue(8);
             log.trim(RING, 1, WorkloadClaimFence.from(next));
-            assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(1, 1));
+            assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(1, 1, 1, false));
             assertThat(log.load(RING, 1)).isEmpty();
             assertThat(f.models().require(key(0))).isEqualTo(model(0, table("id", null)));
         });
@@ -782,7 +782,9 @@ class MongoSrsModelStoreIT {
             assertThatThrownBy(() -> f.models().publish(model(0, table("latest", null)), f.fence()))
                     .satisfies(MongoSrsModelStoreIT::unavailable);
             assertThat(models(f.database()).countDocuments()).isZero();
-            assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(1, fullyTrimmed ? 1 : -1));
+            assertThat(log.bounds(RING)).isEqualTo(fullyTrimmed
+                    ? new SrsLogBounds(1, 1, 1, false)
+                    : new SrsLogBounds(1, -1));
             assertThat(claim(f.database())).isEqualTo(claim);
         });
     }

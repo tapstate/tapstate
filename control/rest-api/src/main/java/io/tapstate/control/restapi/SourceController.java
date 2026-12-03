@@ -2,6 +2,7 @@ package io.tapstate.control.restapi;
 
 import io.tapstate.control.core.SchemaReport;
 import io.tapstate.control.core.SourceSchemaQueryService;
+import io.tapstate.control.core.SourceLogQueryService;
 import io.tapstate.control.core.SourceInput;
 import io.tapstate.control.core.SourceError;
 import io.tapstate.control.core.SourceProjectionService;
@@ -32,10 +33,13 @@ class SourceController {
 
     private final SourceProjectionService sources;
     private final SourceSchemaQueryService schemas;
+    private final org.springframework.beans.factory.ObjectProvider<SourceLogQueryService> sharedLogs;
 
-    SourceController(SourceProjectionService sources, SourceSchemaQueryService schemas) {
+    SourceController(SourceProjectionService sources, SourceSchemaQueryService schemas,
+            org.springframework.beans.factory.ObjectProvider<SourceLogQueryService> sharedLogs) {
         this.sources = Objects.requireNonNull(sources, "sources");
         this.schemas = Objects.requireNonNull(schemas, "schemas");
+        this.sharedLogs = Objects.requireNonNull(sharedLogs, "sharedLogs");
     }
 
     @Verb("source.create")
@@ -67,6 +71,15 @@ class SourceController {
     @GetMapping("/sources/{id}/schema")
     ResponseEntity<SchemaReport> schema(@PathVariable("id") String id) {
         return ResponseEntity.of(schemas.find(id));
+    }
+
+    @Verb("source.schema")
+    @GetMapping("/sources/{id}/srs/logs/{table}")
+    ResponseEntity<io.tapstate.spi.store.SrsLogDetails> logDetails(@PathVariable("id") String id,
+            @PathVariable("table") String table, @RequestParam("capture") String capture,
+            @RequestParam(name = "days", defaultValue = "7") int days) {
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? ResponseEntity.notFound().build() : ResponseEntity.of(queries.detail(id, capture, table, days));
     }
 
     @Verb("source.update")

@@ -288,6 +288,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
         if (batchBytes == null) requireBusiness(session);
         else requireActive.run();
         Document chain = requireChain(session, model.key());
+        MongoSrsChainStore.requireCaptureRunning(chain);
         if (!Long.valueOf(model.key().captureEpoch()).equals(chain.get("epoch"))
                 || !fence.key().resourceId().equals(chain.get("captureId"))) throw unavailable(model.key());
         if (WorkloadClaimDocuments.proveCapture(session, SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database), fence, PROVE_CAPTURE)
@@ -963,6 +964,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
         requirePublished(control, model);
         EventModelRange range = range(session, model, control, facts);
         if (writing) {
+            MongoSrsChainStore.requireCaptureRunning(chain);
             if (chain.getLong("modelWriteFence") >= Long.MAX_VALUE - 1) throw eventUnavailable(ring, epoch, version);
             // Capture replacement and context closure both write this root, including when claim IDs differ.
             Document expected = new Document("_id", chain.get("_id")).append("cacheIncarnation", scope.cacheIncarnation())
@@ -974,6 +976,15 @@ public final class MongoSrsModelStore implements SrsModelStore {
             }
         }
         return new ModelReference(model, control.fence(), range);
+    }
+
+    Document reserveRetentionRevision(ClientSession session, String chain, long revision, WorkloadClaimFence fence) {
+        return new MongoSrsChainStore(client, database, scope).reserveRetentionRevision(session, chain, revision, fence);
+    }
+
+    void requireRetentionRing(Document root, String table, String ring) {
+        var head = contexts.head(root, table);
+        if (head == null || !ring.equals(head.get("ringName"))) throw claimFenced();
     }
 
     private EventModelRange range(ClientSession session, SrsModel model, MongoSrsModelContexts.Context control, MongoSrsReadFacts facts) {

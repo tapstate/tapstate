@@ -352,6 +352,15 @@ final class ThreeLayerStorePort implements StorePort {
     @Override public ClusterMembershipStore clusterMembership() { active(); return bound.cache().clusterMembership(business()); }
     @Override public SrsLogStore srsLog() { active(); return bound.cache().srs(business(), this::active).log(); }
 
+    @Override public Optional<SrsLogDetails> srsLogDetails(String sourceId, String captureId, String table, int days) {
+        active();
+        return configuration.capturePreparations().readForSource(business(), sourceId, captureId).flatMap(preparation -> {
+            var stores = metadataStores();
+            if (!stores.chains().serves(preparation.chainId(), captureId, table)) return Optional.empty();
+            return stores.log().details(io.tapstate.runtime.srs.SrsRingbuffer.ringName(preparation.chainId(), table), days);
+        });
+    }
+
     @Override public int endTransactionsLeftOpenBy(String processId) {
         Objects.requireNonNull(processId, "processId");
         // Rollback of a departed boot must remain possible while business readiness is unavailable.

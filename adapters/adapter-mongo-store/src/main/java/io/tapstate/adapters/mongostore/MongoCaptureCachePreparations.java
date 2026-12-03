@@ -237,6 +237,7 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
 
     @Override public CaptureCacheState createFirst(FirstCaptureCreation invocation) {
         var original=MongoCaptureStatePreparations.consumeFirst(invocation,targetFingerprint);
+        if (original.sourceOwned()) return createFirstForSource(original);
         var preparation=original.preparation();var request=original.request();String ringRetention=original.retention();requireScope(preparation);
         if(preparation.replacement())throw history(preparation);
         return checkpointTransaction(request.pipeline(), original::requireActive,session -> {
@@ -271,19 +272,43 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
                 throw history(preparation);
             }
             requireNoPriorFacts(session, preparation, birth == null || !shared ? Set.copyOf(SHARED_HISTORY) : birth.populated());
-            var initial=new WorkloadClaimFence(key,request.originalNode().owner(),1,0,request.originalNode().topologyRevision());
-            var row=new Document("_id",MongoWorkloadClaimStore.id(key)).append("clusterId",key.clusterId()).append("resourceType",key.type().name()).append("resourceId",key.resourceId())
-                    .append("ownerNodeId",initial.owner().nodeId()).append("ownerBootId",initial.owner().bootId()).append("claimGeneration",1L).append("executionGeneration",0L)
-                    .append("topologyRevision",initial.topologyRevision()).append("leaseUntil",now).append("capturePreparation",MongoCapturePreparationFacts.row(preparation));
-            if(preparation.mode()==CapturePreparation.Mode.SHARED_SRS)row.append("fencedChainWrites",1L);
-            SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).insertOne(session,row);
-            var claim = captureFence(session, preparation, row);
-            if (preparation.mode() != CapturePreparation.Mode.SHARED_SRS)
-                return new CaptureCacheState(preparation, claim, Optional.empty());
-            var root = MongoSrsChainStore.initialRow(scope, preparation.chainId(), ringRetention, initial);
-            SystemCollections.SRS_CHAINS.on(database).insertOne(session, root);
-            return new CaptureCacheState(preparation, claim, Optional.of(chainState(session, preparation, root)));
+            return insertBirth(session, preparation, request.originalNode(), now, ringRetention);
         });
+    }
+
+    private CaptureCacheState createFirstForSource(FirstCaptureCreation original) {
+        var preparation = original.preparation();
+        requireScope(preparation);
+        if (preparation.replacement() || preparation.mode() != CapturePreparation.Mode.SHARED_SRS) throw history(preparation);
+        return transaction(original::requireActive, session -> {
+            var key = new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.CAPTURE, preparation.captureId());
+            var row = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)
+                    .find(session, new Document("_id", MongoWorkloadClaimStore.id(key))).first();
+            if (row != null) return loadInSession(session, preparation);
+            requireNoPriorFacts(session, preparation, Set.copyOf(SHARED_HISTORY));
+            MongoSrsLogStore.requireEmptyPhysicalNamespace(session, database, preparation.chainId());
+            new MongoCacheBusinessIdentity(database, scope).admitClaim(session);
+            Date now = MongoCachePipelinePreparations.proveNode(session, database, scope, original.originalNode());
+            return insertBirth(session, preparation, original.originalNode(), now, original.retention());
+        });
+    }
+
+    private CaptureCacheState insertBirth(ClientSession session, CapturePreparation preparation, WorkloadClaimFence node,
+            Date now, String ringRetention) {
+        var key = new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.CAPTURE, preparation.captureId());
+        var first = new WorkloadClaimFence(key, node.owner(), 1, 0, node.topologyRevision());
+        var row = new Document("_id", MongoWorkloadClaimStore.id(key)).append("clusterId", key.clusterId())
+                .append("resourceType", key.type().name()).append("resourceId", key.resourceId())
+                .append("ownerNodeId", first.owner().nodeId()).append("ownerBootId", first.owner().bootId())
+                .append("claimGeneration", 1L).append("executionGeneration", 0L).append("topologyRevision", first.topologyRevision())
+                .append("leaseUntil", now).append("capturePreparation", MongoCapturePreparationFacts.row(preparation));
+        if (preparation.mode() == CapturePreparation.Mode.SHARED_SRS) row.append("fencedChainWrites", 1L);
+        SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).insertOne(session, row);
+        var claim = captureFence(session, preparation, row);
+        if (preparation.mode() != CapturePreparation.Mode.SHARED_SRS) return new CaptureCacheState(preparation, claim, Optional.empty());
+        var root = MongoSrsChainStore.initialRow(scope, preparation.chainId(), ringRetention, first);
+        SystemCollections.SRS_CHAINS.on(database).insertOne(session, root);
+        return new CaptureCacheState(preparation, claim, Optional.of(chainState(session, preparation, root)));
     }
     @Override public Control control(CapturePreparation original,String table){
         Objects.requireNonNull(original);requireScope(original);

@@ -6,7 +6,18 @@ import java.util.Optional;
 public interface CaptureStatePreparations {
     CaptureStatePreparations guardedBy(Runnable requireActive);
     Optional<CapturePreparation> read(CacheBusinessScope scope,String captureId);
+
+    /** Resolves a requested original shared capture strictly against a saved Source. */
+    default Optional<CapturePreparation> readForSource(CacheBusinessScope scope, String sourceId, String captureId) {
+        return Optional.empty();
+    }
     CaptureCreationResult issueFirstCreate(CapturePreparationRequest original);
+
+    /** Admits the independently enabled Source's original shared capture in the same CONFIG scope. */
+    default CaptureCreationResult issueForSource(CacheBusinessScope scope, String sourceId, String sourceHash,
+            String artifactHash, WorkloadClaimFence originalNode) {
+        throw new UnsupportedOperationException("Source-owned shared capture is not supported");
+    }
 
     /** The chain is a lookup hint; the store must prove it from the current Source before reuse. */
     default CaptureCreationResult issueForStartup(CapturePreparationRequest original, String canonicalChain) {

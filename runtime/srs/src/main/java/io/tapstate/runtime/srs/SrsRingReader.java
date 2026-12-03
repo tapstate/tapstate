@@ -141,7 +141,7 @@ public final class SrsRingReader {
         reader.cursor = switch (start) {
             case StartFrom.Earliest ignored -> nextSequence(bounds.trimmedThrough());
             case StartFrom.Latest ignored -> nextSequence(bounds.largestSequence());
-            case StartFrom.At at -> reader.firstDurableSeqAtOrAfter(at, retention, bounds);
+            case StartFrom.At at -> reader.firstDurableSeqAtOrAfter(at, bounds);
         };
         return reader;
     }
@@ -203,20 +203,21 @@ public final class SrsRingReader {
         }
     }
 
-    private long firstDurableSeqAtOrAfter(StartFrom.At at, String retention, SrsLogBounds bounds) {
+    private long firstDurableSeqAtOrAfter(StartFrom.At at, SrsLogBounds bounds) {
+        if (bounds.maxTrimmedEventTime() > 0 && bounds.maxTrimmedEventTime() >= at.epochMilli()) {
+            throw new TapstateException(CaptureError.SRS_TIME_START_TRIMMED, Map.of(
+                    "ring", ringName, "requested", at.instant().toString(),
+                    "retiredTime", Instant.ofEpochMilli(bounds.maxTrimmedEventTime()).toString()), null);
+        }
+        if (!bounds.trimmedTimeComplete()) {
+            throw timeStartUnproven(at);
+        }
         long first = nextSequence(bounds.trimmedThrough());
-        boolean oldest = true;
         while (first <= bounds.largestSequence()) {
             int size = (int) Math.min(256L, bounds.largestSequence() - first + 1L);
             SrsLogBatch batch = readDurable(first, size);
             for (Map.Entry<Long, SrsLogRecord> entry : batch.records().entrySet()) {
-                if (oldest && entry.getValue().ts() > at.epochMilli()) {
-                    throw new TapstateException(CaptureError.START_FROM_OUTSIDE_WINDOW, Map.of(
-                            "requested", at.instant().toString(),
-                            "earliest", Instant.ofEpochMilli(entry.getValue().ts()).toString(),
-                            "retention", retention == null ? "unset" : retention), null);
-                }
-                oldest = false;
+                if (entry.getValue().ts() <= 0) throw timeStartUnproven(at);
                 if (entry.getValue().ts() >= at.epochMilli()) {
                     return entry.getKey();
                 }
@@ -226,9 +227,19 @@ public final class SrsRingReader {
         return nextSequence(bounds.largestSequence());
     }
 
+    private TapstateException timeStartUnproven(StartFrom.At at) {
+        return new TapstateException(CaptureError.SRS_TIME_START_UNPROVEN,
+                Map.of("ring", ringName, "requested", at.instant().toString()), null);
+    }
+
     private void requireRetained(long sequence, SrsLogBounds bounds) {
-        if (sequence <= bounds.trimmedThrough()) {
-            throw gap(sequence, "the retained log was trimmed beyond this consumer's confirmed progress");
+        requireRetained(sequence, bounds.trimmedThrough());
+    }
+
+    private void requireRetained(long sequence, long trimmedThrough) {
+        if (sequence <= trimmedThrough) {
+            throw new TapstateException(CaptureError.SRS_RESUME_WINDOW_EXPIRED,
+                    Map.of("ring", ringName, "sequence", sequence, "trimmedThrough", trimmedThrough), null);
         }
     }
 
@@ -352,6 +363,9 @@ public final class SrsRingReader {
     private int drain(ObjLongConsumer<SrsItem> out, int max, long tail) {
         long sequence = cursor;
         long head = log == null || sequence > tail || max < 1 ? 0L : ring.headSequence();
+        if (log != null && sequence <= tail && max > 0 && sequence >= head) {
+            requireRetained(sequence, log.trimmedThrough(ringName));
+        }
         int emitted = 0;
         while (sequence <= tail && emitted < max) {
             if (log != null && sequence < head) {

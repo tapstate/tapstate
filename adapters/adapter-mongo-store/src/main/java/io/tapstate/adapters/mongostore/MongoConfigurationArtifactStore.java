@@ -673,9 +673,15 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         if (!"pipeline".equals(resource.kind())) stateMappings.requireNoRetainedIdentity(session, resource.id());
         if (observed != null) {
             requireUnmanaged(observed);
+            if ("source".equals(observed.getString("kind")) && resource instanceof SourceResource replacement
+                    && (!replacement.srsEnabled() || replacement.mode() == io.tapstate.core.model.SourceMode.SNAPSHOT)
+                    && decode(observed) instanceof SourceResource before && before.srsEnabled()) {
+                MongoSrsReplicaSettingsStore.refuseSourceShutdown(session, database, resource.id());
+            }
             if ("pipeline".equals(observed.getString("kind"))) {
                 pipelineMapping = stateMappings.requireActiveRow(session, resource.id());
                 if (!"pipeline".equals(resource.kind())) stateMappings.refuseRemoval(session, resource.id());
+                else requireSourceRouteEditStillAllowed(session, (PipelineResource) decode(observed), (PipelineResource) resource);
             }
         }
         if ("pipeline".equals(resource.kind()) && (observed == null || !"pipeline".equals(observed.getString("kind")))) {
@@ -698,6 +704,23 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         collection(resource.kind()).replaceOne(session, new Document("_id", resource.id()), encoded,
                 new ReplaceOptions().upsert(true));
         return pipelineMapping;
+    }
+
+    private void requireSourceRouteEditStillAllowed(ClientSession session, PipelineResource before, PipelineResource after) {
+        var previous = new HashMap<String, Boolean>();
+        for (var ref : before.sources()) if (ref instanceof io.tapstate.core.model.SourceRef.Spec spec && spec.srs() != null) {
+            previous.put(ref.binding(), spec.srs());
+        }
+        boolean changesRoute = after.sources().stream().anyMatch(ref -> ref instanceof io.tapstate.core.model.SourceRef.Spec spec
+                && spec.srs() != null && previous.containsKey(ref.binding()) && !spec.srs().equals(previous.get(ref.binding())));
+        if (!changesRoute) return;
+        // Start and Resume reserve the same CONFIG write revision before publishing their intent.
+        var intent = SystemCollections.PIPELINE_INTENTS.on(database).find(session, new Document("_id", after.id()))
+                .projection(new Document("targetState", 1).append("deleted", 1)).first();
+        if (intent != null && !Boolean.TRUE.equals(intent.get("deleted"))
+                && PipelineState.RUNNING.name().equals(intent.get("targetState"))) {
+            throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+        }
     }
 
     private <T> T transaction(java.util.function.Function<ClientSession, T> body,

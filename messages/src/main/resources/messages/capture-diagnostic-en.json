@@ -50,5 +50,29 @@
   "TS0350013": {
     "message": "The snapshot of chain `{chain}` reported no position for the change tail to resume from.",
     "solution": "This source cannot hand its full load over to an incremental tail; read it as snapshot only, or use a connector build that reports a stream position."
+  },
+  "TS0350014": {
+    "message": "Shared capture `{chain}` received a change for `{table}` without a positive source event time.",
+    "solution": "Check the connector event time configuration and resume the shared capture from its retained position."
+  },
+  "TS0350015": {
+    "message": "Change log `{ring}` cannot prove complete coverage for the requested start time `{requested}`.",
+    "solution": "Use a verified checkpoint, choose a fresh baseline, or read directly if the source can still provide that interval."
+  },
+  "TS0350016": {
+    "message": "Change log `{ring}` retired an event at `{retiredTime}` that is required for the requested start time `{requested}`.",
+    "solution": "Choose a start within the retained window or use a fresh baseline. The log cannot restore the retired events."
+  },
+  "TS0350017": {
+    "message": "Change log `{ring}` retired the required sequence {sequence}; the retired prefix ends at {trimmedThrough}.",
+    "solution": "Keep the last confirmed position for diagnosis. Restore the required log or stop and perform a full reload."
+  },
+  "TS0350018": {
+    "message": "Pipeline `{pipeline}` source node `{node}` for Source `{source}` must use shared reading for {operator}.",
+    "solution": "Set the source node to shared reading before publishing or starting the pipeline."
+  },
+  "TS0350019": {
+    "message": "Pipeline `{pipeline}` source node `{node}` needs shared logs from Source `{source}` for {operator}.",
+    "solution": "Enable shared logs for the Source in SRS Management, then retry the pipeline operation."
   }
 }

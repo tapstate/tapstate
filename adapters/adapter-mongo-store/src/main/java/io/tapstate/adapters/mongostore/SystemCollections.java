@@ -319,7 +319,11 @@ public enum SystemCollections {
     SRS_REPLICA_CONTROL("srs_replica_control", Database.CACHE, MongoSrsReplicaControlStore.class, Strategy.MIGRATED, 1,
             new IndexSpec(List.of("collection"), true, "srs_replica_control_collection"),
             new IndexSpec(List.of("_id.cacheIncarnation", "replayAnchor.chain", "replayAnchor.table"), false,
-                    "srs_replica_control_replay"));
+                    "srs_replica_control_replay")),
+    SRS_LOG_DAILY("srs_log_daily", Database.CACHE, MongoSrsLogStore.class, Strategy.MIGRATED, 1),
+    SRS_BATCH_CHECKPOINTS("srs_batch_checkpoints", Database.CACHE, MongoSrsBatchCheckpointStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("captureId", "tokenHash"), false, MongoSrsBatchCheckpointStore.TOKEN_INDEX)),
+    SRS_REPLICA_SETTINGS("srs_replica_settings", Database.CONFIG, MongoSrsReplicaSettingsStore.class, Strategy.MIGRATED, 1);
 
     /** What happens to a collection's documents as the product's shape moves on. */
     public enum Strategy {

@@ -114,3 +114,6 @@ alert_node_lifecycles | config | MongoAlertNodeLifecycleStore | migrated | 1 | a
 ai_provider_settings | config | MongoConfigurationAiProviderSettingsStore | migrated | 2 | -
 retry_settings | config | MongoRetrySettingsStore | migrated | 1 | -
 srs_replica_control | cache | MongoSrsReplicaControlStore | migrated | 1 | collection (unique), _id.cacheIncarnation+replayAnchor.chain+replayAnchor.table
+srs_log_daily | cache | MongoSrsLogStore | migrated | 1 | -
+srs_batch_checkpoints | cache | MongoSrsBatchCheckpointStore | migrated | 1 | captureId+tokenHash
+srs_replica_settings | config | MongoSrsReplicaSettingsStore | migrated | 1 | -

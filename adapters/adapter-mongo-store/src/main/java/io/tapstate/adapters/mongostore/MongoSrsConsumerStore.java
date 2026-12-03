@@ -841,7 +841,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                     .map(member -> new RetentionConsumer(member,
                             view.cursors().get(member.context().key().consumerId()).ringDoneThrough()))
                     .toList();
-            return new RetentionSnapshot(view.state(), consumers);
+            return new RetentionSnapshot(view.state(), consumers, MongoSrsChainStore.readRetentionPolicy(view.root()).orElse(null));
         });
     }
 
