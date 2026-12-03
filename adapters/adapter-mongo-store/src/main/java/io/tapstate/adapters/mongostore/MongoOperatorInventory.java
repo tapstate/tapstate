@@ -61,6 +61,10 @@ final class MongoOperatorInventory {
             Set<String> expected = new HashSet<>(FIELDS);
             if (!current) expected.add("retirement");
             if (current && root != null && root.containsKey("retirement")) throw MongoCachePipelineAccess.claimFenced();
+            if (current && root != null && root.containsKey(MongoLocalNestWrites.FIELD)) {
+                if (!MongoLocalNestWrites.valid(root.get(MongoLocalNestWrites.FIELD), scope)) throw unreadable(scope);
+                expected.add(MongoLocalNestWrites.FIELD);
+            }
             if (root == null || !root.keySet().equals(expected) || !MongoPipelinePreparationFacts.scope(scope).equals(root.get("_id"))
                     || !Integer.valueOf(1).equals(root.get("formatVersion")) || !(root.get("revision") instanceof Long revision)
                     || revision < 0 || revision == Long.MAX_VALUE || !(root.get("preparationId") instanceof String preparationId)
@@ -102,6 +106,7 @@ final class MongoOperatorInventory {
         var scope = original.request().originalScope(); Document root = require(session, database, scope);
         if (!original.previousPreparationId().equals(root.get("preparationId"))) throw unreadable(scope);
         Document marker = retirement(original); marker.append("contentHash", frozenHash(root, marker));
+        MongoLocalNestWrites.revoke(session, database, scope);
         if (SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).updateOne(session,
                 new Document("_id", root.get("_id")).append("preparationId", root.get("preparationId"))
                         .append("revision", root.get("revision")).append("retirement", new Document("$exists", false)),
@@ -129,6 +134,7 @@ final class MongoOperatorInventory {
                 .append("privateScopesCount",original.privateScopesCount()).append("claim",WorkloadClaimDocuments.stored(retired))
                 .append("checkpointEpoch",epoch).append("runtimeWriteFence",writeFence);
         String hash=frozenHash(root,marker);marker.append("contentHash",hash);
+        MongoLocalNestWrites.revoke(session, database, scope);
         if(SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).updateOne(session,new Document("_id",root.get("_id"))
                         .append("preparationId",root.get("preparationId")).append("revision",root.get("revision")).append("retirement",new Document("$exists",false)),
                 new Document("$set",new Document("retirement",marker))).getMatchedCount()!=1)throw unreadable(scope);

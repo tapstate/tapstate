@@ -244,7 +244,10 @@ public enum NestError implements TapstateErrorCode {
      * a row nothing points at any more kept for the life of the job, or an edit refused on a per-row
      * reference count that was never real.
      */
-    REFERENCE_TRACKING_REQUIRES_BEFORE_IMAGE(NestErrorDefinitions.REFERENCE_TRACKING_REQUIRES_BEFORE_IMAGE);
+    REFERENCE_TRACKING_REQUIRES_BEFORE_IMAGE(NestErrorDefinitions.REFERENCE_TRACKING_REQUIRES_BEFORE_IMAGE),
+
+    UNSUPPORTED_KEY_TYPE(NestErrorDefinitions.UNSUPPORTED_KEY_TYPE),
+    STATE_VALUE_NOT_SERIALIZABLE(NestErrorDefinitions.STATE_VALUE_NOT_SERIALIZABLE);
 
     private final ProductErrorDefinition definition;
 

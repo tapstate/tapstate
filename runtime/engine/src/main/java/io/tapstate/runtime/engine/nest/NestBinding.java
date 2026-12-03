@@ -253,6 +253,15 @@ public record NestBinding(
         return new MapNestStores(null,() -> NestStateGauge.NONE,Objects.requireNonNull(original,"original"),null);
     }
 
+    static NestStore<RootAssembly> assemblerStore(HazelcastInstance member, String namespace, NestStateGauge gauge) {
+        if (member == null) throw new IllegalStateException("assembler store is not bound to a member");
+        var map = member.<Object, RootAssembly>getMap(namespace);
+        var config = member.getConfig().findMapConfig(namespace).getMapStoreConfig();
+        var writer = config != null && NestStateMapStoreFactory.batchesRoots(config.getProperties())
+                ? NestStateMapStore.rootWriter(member, namespace, config.getProperties()) : null;
+        return new MapNestStore<>(map, gauge == NestStateGauge.NONE ? null : NestStateStats.of(member), gauge, writer);
+    }
+
     /** The factory behind {@link #onMap()}: coordinates while it travels, a live handle once it lands. */
     private static final class MapNestStores implements NestStores {
 
@@ -303,12 +312,19 @@ public record NestBinding(
 
         @Override
         public NestStore<ResolverState> forResolver(NestVertex vertex) {
-            return metered(mapOf(vertex));
+            var map = this.<ResolverState>mapOf(vertex);
+            var config = member.getConfig().findMapConfig(map.getName()).getMapStoreConfig();
+            var writer = original != null && config != null && config.isEnabled()
+                    ? NestStateMapStore.resolverWriter(member, map.getName(), config.getProperties()) : null;
+            var gauge = gauges.get();
+            return new MapNestStore<>(map, gauge == NestStateGauge.NONE ? null : NestStateStats.of(member),
+                    gauge, null, writer);
         }
 
         @Override
         public NestStore<RootAssembly> forAssembler(NestVertex vertex) {
-            return metered(mapOf(vertex));
+            String namespace = name(vertex.pathId(), NestMap.STATE, null, vertex.mapName());
+            return assemblerStore(member, namespace, gauges.get());
         }
 
         /**
