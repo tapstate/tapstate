@@ -1,0 +1,511 @@
+package io.tapstate.runtime.engine.nest;
+
+import static io.tapstate.runtime.engine.nest.NestFixtures.row;
+import static io.tapstate.runtime.engine.nest.NestTreeFixtures.embed;
+import static io.tapstate.runtime.engine.nest.NestTreeFixtures.nest;
+import static io.tapstate.runtime.engine.nest.NestTreeFixtures.tables;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.hazelcast.config.Config;
+import com.hazelcast.core.Hazelcast;
+import com.hazelcast.jet.core.Watermark;
+import com.hazelcast.jet.core.test.TestInbox;
+import com.hazelcast.jet.core.test.TestOutbox;
+import com.hazelcast.jet.core.test.TestProcessorContext;
+import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.SourceOrder;
+import io.tapstate.core.model.Embed;
+import io.tapstate.core.model.EmbedAs;
+import io.tapstate.runtime.engine.ChainAxes;
+import io.tapstate.runtime.engine.FrontierOrders;
+import io.tapstate.runtime.engine.ReplayFloor;
+import io.tapstate.runtime.engine.OperatorMapBinding;
+import io.tapstate.runtime.engine.OperatorMapBindings;
+import io.tapstate.runtime.engine.OperatorMapCapacity;
+import io.tapstate.runtime.engine.OperatorMapConfigurations;
+import io.tapstate.runtime.engine.OperatorMapCoordinates;
+import io.tapstate.runtime.engine.OperatorRunManifest;
+import io.tapstate.spi.store.KeyedStateStore;
+import io.tapstate.spi.store.PipelineIntentScope;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+class RootStateBatchTest {
+    @Test
+    void commitsAtSixteenDistinctKeysOrThirtyMilliseconds() {
+        var clock = new AtomicLong();
+        var commits = new ArrayList<List<Object>>();
+        var batch = new RootStateBatch(recording(commits), clock::get);
+
+        batch.add("first", new RootAssembly());
+        clock.set(29);
+        batch.beforeRead("other");
+        assertThat(commits).isEmpty();
+        clock.set(30);
+        batch.beforeRead("other");
+        assertThat(commits).containsExactly(List.of("first"));
+
+        for (int i = 0; i < 16; i++) batch.add(i, new RootAssembly());
+        assertThat(commits).hasSize(2);
+        assertThat(commits.getLast()).hasSize(16);
+        assertThat(batch.pending()).isFalse();
+    }
+
+    @Test
+    void commitsBeforeReadingAnAlreadyStagedRoot() {
+        var commits = new ArrayList<List<Object>>();
+        var batch = new RootStateBatch(recording(commits), () -> 0L);
+        batch.add("A", new RootAssembly());
+        batch.add("B", new RootAssembly());
+        batch.beforeRead("A");
+        assertThat(commits).containsExactly(List.of("A", "B"));
+        assertThat(batch.pending()).isFalse();
+    }
+
+    @Test
+    void theAssemblerUsesItsInjectedClockForTheRootBatchDeadline() throws Exception {
+        withBackedStore((topology, store, cold, counts) -> {
+            var outbox = new TestOutbox(32);
+            var clock = new AtomicLong();
+            var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc",
+                    ChainAxes.assign(List.of("policy")), Map.of(1, List.of("policy")), ReplayFloor.NONE,
+                    NestSettings.defaults(), clock::get, NestSendPolicy.within(50));
+            processor.init(outbox, new TestProcessorContext());
+            feed(processor, 0, Envelope.insert(1, "customer", row("customer_id", "C1"), null)
+                    .withOrder(NestFixtures.at(1)));
+            outbox.queue(0).clear();
+            cold.writes.clear();
+
+            clock.set(100);
+            feed(processor, 1, policy(2, "C1", "P1"));
+            // Let the system clock pass the batch deadline while the injected clock is still frozen.
+            Thread.sleep(50);
+            clock.set(129);
+            assertThat(processor.tryProcess()).isTrue();
+            assertThat(cold.writes).isEmpty();
+            assertThat(outbox.queue(0)).isEmpty();
+
+            clock.set(130);
+            assertThat(processor.tryProcess()).isTrue();
+            assertThat(cold.writes).containsExactly(1);
+            assertThat(outbox.queue(0)).hasSize(1);
+        });
+    }
+
+    @Test
+    void theAssemblerDoesNotEmitOrPublishHotStateWhenTheColdWriteFails() throws Exception {
+        withBackedStore((topology, store, cold, counts) -> {
+            var outbox = new TestOutbox(32);
+            var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc");
+            processor.init(outbox, new TestProcessorContext());
+            feed(processor, 0, Envelope.insert(1, "customer", row("customer_id", "C1"), null)
+                    .withOrder(NestFixtures.at(1)));
+            var key = NestKeys.valuesOf(row("customer_id", "C1"), List.of("customer_id"));
+            var drained = new ArrayList<Object>();
+            outbox.drainQueueAndReset(0, drained, false);
+            assertThat(drained).hasSize(1);
+
+            cold.reject = true;
+            var child = Envelope.insert(2, "policy",
+                    row("customer_id", "C1", "policy_id", "P1", "policy_no", "123"), null)
+                    .withOrder(NestFixtures.at(2));
+            assertThatThrownBy(() -> {
+                feed(processor, 1, child);
+                processor.completeEdge(1);
+            }).isInstanceOf(IllegalStateException.class).hasMessage("fixture refused the write");
+            drained.clear();
+            outbox.drainQueueAndReset(0, drained, false);
+            assertThat(drained).isEmpty();
+            assertThat(store.load(key).elements()).isZero();
+
+            cold.reject = false;
+            assertThat(processor.completeEdge(1)).isTrue();
+            outbox.drainQueueAndReset(0, drained, false);
+            assertThat(drained).hasSize(1);
+            assertThat(store.load(key).elements()).isEqualTo(1);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void expiringRootsCommitTogetherBeforeTheirDocumentsAndWatermark(boolean reject) throws Exception {
+        withBackedStore((topology, store, cold, counts) -> {
+            var outbox = new TestOutbox(2);
+            var clock = new AtomicLong();
+            var axes = ChainAxes.assign(List.of("policy"));
+            var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc", axes,
+                    Map.of(1, List.of("policy")), ReplayFloor.NONE, NestSettings.defaults(), clock::get,
+                    NestSendPolicy.within(50));
+            processor.init(outbox, new TestProcessorContext());
+            for (String root : List.of("C1", "C2")) {
+                feed(processor, 0, Envelope.insert(1, "customer", row("customer_id", root), null)
+                        .withOrder(NestFixtures.at(1)));
+            }
+            assertThat(outbox.queue(0)).hasSize(2);
+            outbox.queue(0).clear();
+
+            clock.set(1);
+            feed(processor, 1, policy(2, "C1", "P1"));
+            feed(processor, 1, policy(3, "C2", "P2"));
+            assertThat(processor.saveToSnapshot()).isTrue();
+            assertThat(outbox.queue(0)).isEmpty();
+            cold.writes.clear();
+
+            clock.set(50);
+            var watermark = new Watermark(FrontierOrders.pack("policy", NestFixtures.at(3)),
+                    axes.axisOf("policy"));
+            cold.reject = reject;
+            if (reject) {
+                assertThatThrownBy(() -> processor.tryProcessWatermark(1, watermark))
+                        .isInstanceOf(IllegalStateException.class).hasMessage("fixture refused the write");
+                assertThat(outbox.queue(0)).isEmpty();
+            } else {
+                assertThat(processor.tryProcessWatermark(1, watermark)).isFalse();
+                assertThat(outbox.queue(0)).hasSize(2).allMatch(Envelope.class::isInstance);
+                outbox.queue(0).clear();
+                assertThat(processor.tryProcessWatermark(1, watermark)).isTrue();
+                assertThat(outbox.queue(0)).containsExactly(watermark);
+            }
+            assertThat(cold.writes).containsExactly(2);
+        });
+    }
+
+    @Test
+    void independentCdcReadsRootsAndSharedReferencesTogetherButKeepsRepeatedRootsOrdered() throws Exception {
+        withBackedStore((unused, store, cold, counts) -> {
+            var tree = nest("customer", List.of("customer_id"),
+                    embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no")),
+                    new Embed("seg", Map.of("segment_cd", "segment_cd"), EmbedAs.OBJECT, "segment",
+                            List.of("segment_cd"), null, null, null, null));
+            var fixtures = tables();
+            var topology = NestTopology.compile("pipeline", "doc", tree,
+                    alias -> alias.equals("seg") ? new NestTable("segment", List.of("segment_cd")) : fixtures.apply(alias));
+            var lookup = new RecordingLookup();
+            var outbox = new TestOutbox(16);
+            var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc",
+                    null, null, ReplayFloor.NONE, NestSettings.defaults(), NestClock.SYSTEM,
+                    NestSendPolicy.everyChange(), null, (vertex, change) -> {},
+                    Map.of(topology.lookups().getFirst().mapName(), lookup));
+            processor.init(outbox, new TestProcessorContext());
+            for (String root : List.of("C1", "C2")) {
+                feed(processor, 0, Envelope.insert(1, "customer", row("customer_id", root, "segment_cd", "S"), null)
+                        .withOrder(NestFixtures.at(1)));
+            }
+            outbox.queue(0).clear();
+            lookup.queries.clear();
+            long before = counts.getAsLong();
+
+            var inbox = new TestInbox();
+            inbox.queue().addAll(List.of(policy(2, "C1", "P1"), policy(3, "C2", "P2"), policy(4, "C1", "P3")));
+            processor.process(1, inbox);
+            assertThat(processor.saveToSnapshot()).isTrue();
+
+            assertThat(inbox.isEmpty()).isTrue();
+            var docs = outbox.queue(0).stream().map(Envelope.class::cast).toList();
+            assertThat(docs.stream().map(e -> e.after().get("customer_id"))).containsExactly("C1", "C2", "C1");
+            assertThat(docs.stream().map(e -> ((List<?>) e.after().get("policies")).size())).containsExactly(1, 1, 2);
+            assertThat(lookup.queries).containsExactly(Set.of(List.of("S")), Set.of(List.of("S")));
+            // Three states saved across two writes and two map read calls.
+            assertThat(counts.getAsLong() - before).isEqualTo(5);
+        });
+    }
+
+    private static final class RecordingLookup implements NestStore<Map<String, Object>> {
+        private final List<Set<Object>> queries = new ArrayList<>();
+
+        @Override public Map<String, Object> load(Object key) { throw new AssertionError("lookup should use loadAll"); }
+        @Override public Map<Object, Map<String, Object>> loadAll(java.util.Collection<Object> keys) {
+            queries.add(Set.copyOf(keys));
+            return Map.of(List.of("S"), row("segment_cd", "S"));
+        }
+        @Override public void save(Object key, Map<String, Object> state) { throw new AssertionError("unexpected save"); }
+        @Override public void remove(Object key) { throw new AssertionError("unexpected delete"); }
+        @Override public long count() { return 1; }
+    }
+
+    private static Envelope policy(long seq, String root, String id) {
+        return Envelope.insert(seq, "policy",
+                row("customer_id", root, "policy_id", id, "policy_no", id), null)
+                .withOrder(NestFixtures.at(seq));
+    }
+
+    private static final NestTopology DEEP_SNAPSHOT = NestTopology.compile("pipeline", "doc",
+            nest("customer", List.of("customer_id"),
+                    embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_id"),
+                            embed("claim", "policy_id", "policy_id", EmbedAs.ARRAY, "claims", List.of("claim_id")))),
+            tables());
+    private static final SourceOrder SNAPSHOT = SourceOrder.snapshotRow(1);
+
+    @Test
+    void deepSnapshotChildrenAreSavedBeforeParentsInGroupsOfAtMostSixteen() throws Exception {
+        withBackedStore(DEEP_SNAPSHOT, (topology, store, cold, counts) -> {
+            var outbox = new TestOutbox(64);
+            var axes = ChainAxes.assign(List.of("customer", "policies"));
+            var processor = deepSnapshotProcessor(topology, store, outbox, axes, new AtomicLong());
+            int cascade = cascadeOrdinal(topology);
+            var children = new TestInbox();
+            var parents = new TestInbox();
+            var roots = new TestInbox();
+            for (int i = 0; i < 18; i++) {
+                children.add(snapshotCascade(i, true));
+                parents.add(snapshotCascade(i, false));
+                roots.add(snapshotRoot(i));
+            }
+            // A second arrival for an early key in this drain still belongs to its one settlement.
+            children.add(snapshotCascade(0, true));
+
+            processor.process(cascade, children);
+            assertThat(children).isEmpty();
+            assertThat(cold.writes).containsExactly(16, 2);
+            assertThat(outbox.queue(0)).isEmpty();
+
+            processor.process(cascade, parents);
+            assertThat(parents).isEmpty();
+            assertThat(cold.writes).containsExactly(16, 2, 16, 2);
+            assertThat(outbox.queue(0)).isEmpty();
+
+            processor.process(0, roots);
+            assertThat(roots).isEmpty();
+            assertThat(cold.writes).containsExactly(16, 2, 16, 2, 16, 2);
+            assertThat(outbox.queue(0)).hasSize(18);
+            for (int i = 0; i < 18; i++) {
+                var doc = (Envelope) outbox.queue(0).remove();
+                assertThat(doc.after().get("customer_id")).isEqualTo("C" + i);
+                assertThat(doc.after().get("policies")).isEqualTo(List.of(
+                        row("policy_id", "P" + i, "claims", List.of(row("claim_id", "K" + i)))));
+                var persisted = cold.lastCommittedRoot(List.of("C" + i));
+                assertThat(persisted.covered()).isEmpty();
+                assertThat(persisted.render(topology.slots())).contains(doc.after());
+            }
+        });
+    }
+
+    @Test
+    void failedDeepSnapshotCommitPublishesNothingAndReplayCanRunTheSameBatch() throws Exception {
+        withBackedStore(DEEP_SNAPSHOT, (topology, store, cold, counts) -> {
+            var outbox = new TestOutbox(8);
+            var axes = ChainAxes.assign(List.of("customer", "policies"));
+            var clock = new AtomicLong();
+            var processor = deepSnapshotProcessor(topology, store, outbox, axes, clock);
+            feed(processor, 0, snapshotRoot(1));
+            feed(processor, 0, snapshotRoot(2));
+            outbox.drainQueueAndReset(0, new ArrayList<>(), false);
+            clock.set(51);
+            var cascades = new TestInbox();
+            cascades.add(snapshotCascade(1, false));
+            cascades.add(snapshotCascade(2, false));
+            cold.writes.clear();
+            cold.reject = true;
+            int cascade = cascadeOrdinal(topology);
+
+            assertThatThrownBy(() -> processor.process(cascade, cascades))
+                    .isInstanceOf(IllegalStateException.class).hasMessage("fixture refused the write");
+            assertThat(cold.writes).containsExactly(2);
+            assertThat(outbox.queue(0)).isEmpty();
+
+            cold.reject = false;
+            var replay = deepSnapshotProcessor(topology, store, outbox, axes, clock);
+            var retried = new TestInbox();
+            retried.add(snapshotCascade(1, false));
+            retried.add(snapshotCascade(2, false));
+            replay.process(cascade, retried);
+            assertThat(retried).isEmpty();
+            assertThat(cold.writes).containsExactly(2, 2);
+            assertThat(outbox.queue(0)).hasSize(2).allMatch(Envelope.class::isInstance);
+            var watermark = new Watermark(FrontierOrders.pack("policies", SNAPSHOT), axes.axisOf("policies"));
+            assertThat(replay.tryProcessWatermark(cascade, watermark)).isTrue();
+            assertThat(outbox.queue(0)).endsWith(watermark);
+        });
+    }
+
+    @Test
+    void failedBatchAtTheDrainLimitIsNotRetriedByFinallyOrPublished() throws Exception {
+        withBackedStore(DEEP_SNAPSHOT, (topology, store, cold, counts) -> {
+            var outbox = new TestOutbox(16);
+            var axes = ChainAxes.assign(List.of("customer", "policies"));
+            var processor = deepSnapshotProcessor(topology, store, outbox, axes, new AtomicLong());
+            var inbox = new TestInbox();
+            for (int i = 0; i <= DrainFolding.MAX_KEYS_HELD; i++) inbox.add(snapshotRoot(i));
+            cold.rejectAt = 2;
+
+            assertThatThrownBy(() -> processor.process(0, inbox))
+                    .isInstanceOf(IllegalStateException.class).hasMessage("fixture refused the write");
+            assertThat(cold.writes).containsExactly(16, 16);
+            assertThat(inbox.size()).isEqualTo(1);
+            assertThat(outbox.queue(0)).isEmpty();
+            assertThat(store.load(List.of("C0")).rootPresent()).isTrue();
+            assertThat(store.load(List.of("C16"))).isNull();
+        });
+    }
+
+    @Test
+    void deepSnapshotWatermarkWaitsForBothCommittedOutputsWithoutRepeatingTheCommit() throws Exception {
+        withBackedStore(DEEP_SNAPSHOT, (topology, store, cold, counts) -> {
+            var outbox = new TestOutbox(1);
+            var axes = ChainAxes.assign(List.of("customer", "policies"));
+            var clock = new AtomicLong();
+            var processor = deepSnapshotProcessor(topology, store, outbox, axes, clock);
+            var emitted = new ArrayList<Object>();
+            for (int i : List.of(1, 2)) {
+                feed(processor, 0, snapshotRoot(i));
+                outbox.drainQueueAndReset(0, emitted, false);
+            }
+            emitted.clear();
+            cold.writes.clear();
+            clock.set(51);
+            var cascades = new TestInbox();
+            cascades.add(snapshotCascade(1, false));
+            cascades.add(snapshotCascade(2, false));
+            int cascade = cascadeOrdinal(topology);
+            processor.process(cascade, cascades);
+            assertThat(cascades).isEmpty();
+            assertThat(cold.writes).containsExactly(2);
+
+            var watermark = new Watermark(FrontierOrders.pack("policies", SNAPSHOT), axes.axisOf("policies"));
+            assertThat(processor.tryProcessWatermark(cascade, watermark)).isFalse();
+            outbox.drainQueueAndReset(0, emitted, false);
+            assertThat(processor.tryProcessWatermark(cascade, watermark)).isFalse();
+            outbox.drainQueueAndReset(0, emitted, false);
+            assertThat(emitted).hasSize(2).allMatch(Envelope.class::isInstance);
+            assertThat(processor.tryProcessWatermark(cascade, watermark)).isTrue();
+            assertThat(outbox.queue(0)).containsExactly(watermark);
+            assertThat(cold.writes).containsExactly(2);
+        });
+    }
+
+    private static int cascadeOrdinal(NestTopology topology) {
+        return topology.assembler().inbound().stream().filter(NestInbound::isCascade).findFirst().orElseThrow().ordinal();
+    }
+
+    private static AssemblerProcessor deepSnapshotProcessor(NestTopology topology, NestStore<RootAssembly> store,
+            TestOutbox outbox, ChainAxes axes, AtomicLong clock) throws Exception {
+        var processor = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc", axes,
+                Map.of(0, List.of("customer"), cascadeOrdinal(topology), List.of("policies")),
+                ReplayFloor.NONE, NestSettings.defaults(), clock::get, NestSendPolicy.within(50));
+        processor.init(outbox, new TestProcessorContext());
+        return processor;
+    }
+
+    private static Envelope snapshotRoot(int n) {
+        return Envelope.read(n, "customer", row("customer_id", "C" + n), null)
+                .withPosition(new ChainPosition(SNAPSHOT, null));
+    }
+
+    private static KeyedElement snapshotCascade(int n, boolean child) {
+        List<String> path = child ? List.of("policies", "claims") : List.of("policies");
+        List<Object> policy = List.of("P" + n);
+        var ref = new ElementRef(path, child ? policy : null, child ? List.of("K" + n) : policy,
+                child ? null : policy);
+        var fields = child ? row("claim_id", "K" + n) : row("policy_id", "P" + n);
+        var element = new NestElement(ref, fields, SNAPSHOT, Map.of("policies", new ChainPosition(SNAPSHOT, null)));
+        return new KeyedElement(List.of("C" + n), element, n);
+    }
+
+    @FunctionalInterface
+    private interface BackedStoreTest {
+        void run(NestTopology topology, NestStore<RootAssembly> store, RejectableStore cold,
+                java.util.function.LongSupplier counts) throws Exception;
+    }
+
+    private static void withBackedStore(BackedStoreTest test) throws Exception {
+        var topology = NestTopology.compile("pipeline", "doc", nest("customer", List.of("customer_id"),
+                embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies",
+                        List.of("policy_no"))), tables());
+        withBackedStore(topology, test);
+    }
+
+    private static void withBackedStore(NestTopology topology, BackedStoreTest test) throws Exception {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 1);
+        var placement = OperatorMapCoordinates.nest(scope, "cache", "step", List.of(),
+                OperatorMapCoordinates.NestMap.STATE, null);
+        var binding = new OperatorMapBinding(placement, "execution", "e".repeat(64));
+        var manifest = new OperatorRunManifest("pipeline", "execution", List.of(binding));
+        var cold = new RejectableStore();
+        var config = new Config();
+        config.setProperty("hazelcast.logging.type", "none");
+        config.setProperty("hazelcast.operation.thread.count", "2");
+        config.setProperty("hazelcast.operation.generic.thread.count", "2");
+        config.getNetworkConfig().setPort(0).setPortAutoIncrement(false);
+        config.getNetworkConfig().getInterfaces().setEnabled(true).addInterface("127.0.0.1");
+        config.getNetworkConfig().getJoin().getAutoDetectionConfig().setEnabled(false);
+        config.getNetworkConfig().getJoin().getMulticastConfig().setEnabled(false);
+        config.getJetConfig().setEnabled(false);
+
+        try (var registry = OperatorMapBindings.prepare(config, (bound, active) -> cold, true)) {
+            var member = Hazelcast.newHazelcastInstance(config);
+            try {
+                member.getConfig().addMapConfig(NestSettings.defaults().backedStateMaps());
+                OperatorMapConfigurations.install(member, manifest, List.of(new OperatorMapCapacity(placement, 1024)));
+                NestStateGauge gauge = (namespace, entries, accesses, backfills, millis, pending) -> {};
+                var store = NestBinding.onMap(manifest).forStep("pipeline", "step").bind(member, () -> gauge)
+                        .forAssembler(topology.assembler());
+                test.run(topology, store, cold, () -> NestStateStats.of(member).counted(binding.mapName()).accesses());
+            } finally {
+                member.shutdown();
+            }
+        }
+    }
+
+    private static void feed(AssemblerProcessor processor, int ordinal, Envelope event) {
+        var inbox = new TestInbox();
+        inbox.queue().add(event);
+        processor.process(ordinal, inbox);
+    }
+
+    private static NestStore<RootAssembly> recording(List<List<Object>> commits) {
+        return new NestStore<>() {
+            @Override public RootAssembly load(Object key) { throw new AssertionError("unexpected load"); }
+            @Override public void save(Object key, RootAssembly state) { throw new AssertionError("unexpected single write"); }
+            @Override public void saveAll(Map<Object, RootAssembly> states, Set<Object> firstFilings) {
+                commits.add(List.copyOf(states.keySet()));
+            }
+            @Override public void remove(Object key) { throw new AssertionError("unexpected delete"); }
+            @Override public long count() { throw new AssertionError("unexpected count"); }
+        };
+    }
+
+    private static final class RejectableStore implements KeyedStateStore {
+        private final HeapKeyedStateStore backing = new HeapKeyedStateStore();
+        private boolean reject;
+        private int rejectAt;
+        private final List<Integer> writes = new ArrayList<>();
+        private String lastNamespace;
+
+        @Override public Optional<byte[]> load(String ns, String key) { return backing.load(ns, key); }
+        @Override public void save(String ns, String key, byte[] value) {
+            checkWrite(1);
+            backing.save(ns, key, value);
+            lastNamespace = ns;
+        }
+        @Override public void saveAll(String ns, Map<String, byte[]> values) {
+            checkWrite(values.size());
+            values.forEach((key, value) -> backing.save(ns, key, value));
+            lastNamespace = ns;
+        }
+        RootAssembly lastCommittedRoot(Object key) throws Exception {
+            var encoded = backing.load(lastNamespace, NestStateKeys.nameOf(key)).orElseThrow();
+            try (var stream = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(encoded))) {
+                return (RootAssembly) stream.readObject();
+            }
+        }
+        private void checkWrite(int keys) {
+            writes.add(keys);
+            if (reject || writes.size() == rejectAt) throw new IllegalStateException("fixture refused the write");
+        }
+        @Override public Optional<byte[]> saveIfAbsent(String ns, String key, byte[] value) {
+            return backing.saveIfAbsent(ns, key, value);
+        }
+        @Override public void delete(String ns, String key) { backing.delete(ns, key); }
+        @Override public void dropNamespace(String ns) { backing.dropNamespace(ns); }
+        @Override public long count(String ns) { return backing.count(ns); }
+    }
+}

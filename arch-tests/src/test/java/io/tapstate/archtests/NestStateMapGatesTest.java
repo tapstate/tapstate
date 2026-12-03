@@ -45,6 +45,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * only what the drain just brought. The two store the same thing, so nothing but cost is at stake; the ban
  * is what keeps it to the one write where the arithmetic comes out that way.
  *
+ * <p>After a resolver batch commits, its entries are published separately. This updates the in-memory
+ * view without calling MapStore and repeating the durable transaction. The exception is limited to the
+ * one resolver batch method.
+ *
  * <p><b>Reach past one key.</b> Every edge into a nest vertex is partitioned by the key that vertex files
  * its state under, so the entry an event needs is on the member and the partition the event is already on.
  * A call that spans the map - listing it, sizing it, running over its entries - abandons that: it becomes
@@ -192,9 +196,15 @@ class NestStateMapGatesTest {
         assertThat(productionClasses.stream().flatMap(type -> type.getAccessesFromSelf().stream())
                 .filter(access -> access.getName().equals("saveAll")
                         && access.getTargetOwner().getName().equals(NEST + "NestStore"))
+                .map(access -> access.getOriginOwner().getName() + "." + access.getOrigin().getName()).toList())
+                .containsOnly(NEST + "LookupProcessor.fileRows", NEST + "ResolverProcessor.commitBatch",
+                        NEST + "NestStore.saveAllEncoded");
+        assertThat(productionClasses.stream().flatMap(type -> type.getAccessesFromSelf().stream())
+                .filter(access -> access.getName().equals("saveAllEncoded")
+                        && access.getTargetOwner().getName().equals(NEST + "NestStore"))
                 .map(access -> access.getOriginOwner().getName()).toList())
-                .isNotEmpty().containsOnly(NEST + "LookupProcessor", NEST + "AssemblerProcessor$RootWrites",
-                        NEST + "AssemblerProcessor$ChildWrites");
+                .containsOnly(NEST + "AssemblerProcessor", NEST + "AssemblerProcessor$RootWrites",
+                        NEST + "AssemblerProcessor$ChildWrites", NEST + "RootStateBatch");
         assertThat(productionClasses.stream().flatMap(type -> type.getAccessesFromSelf().stream())
                 .filter(access -> access.getName().equals("addAll")
                         && access.getTargetOwner().getName().equals(NEST + "NestStore"))
@@ -225,8 +235,12 @@ class NestStateMapGatesTest {
     @Test
     @DisplayName("state is carried to its key rather than put across the map")
     void noNestCodePutsStateAcrossTheMap() {
+        Predicate<JavaAccess<?>> publishesCommittedResolverBatch = access ->
+                targets(access, ProtectedMap.class) && access.getName().equals("putTransient")
+                        && access.getOriginOwner().getName().equals(THE_STORE_BEHIND_EVERY_NAMESPACE)
+                        && access.getOrigin().getName().equals("storeAndPublishResolverBatch");
         PUT_ACROSS_MECHANISMS.forEach((mechanism, detects) ->
-                assertThat(accesses(productionClasses, detects, NEST))
+                assertThat(accesses(productionClasses, detects.and(publishesCommittedResolverBatch.negate()), NEST))
                         .as("%s: a put serializes the whole assembled document on every write, where "
                                 + "carrying it to its own key serializes none of it. Measured as the pair "
                                 + "a level performs - read the state out, change it, write it back - on "
@@ -236,6 +250,9 @@ class NestStateMapGatesTest {
                                 + "instead and the two come out equal, which is the trap: that is a "
                                 + "carrier this operator does not use", mechanism)
                         .isEmpty());
+        assertThat(accesses(productionClasses, publishesCommittedResolverBatch, NEST))
+                .as("only an already-committed resolver batch is published without writing it again")
+                .hasSize(1);
     }
 
     @Test

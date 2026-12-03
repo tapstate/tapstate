@@ -137,6 +137,8 @@ class NotificationTest(unittest.TestCase):
 
     def prepare(self, folder, report, nightly, performance, now, previous):
         def query(_, path):
+            if path.startswith(("workflows/nightly-feature-test", "workflows/nightly-basic-test")):
+                return {"workflow_runs": []}
             if path.startswith("workflows/nightly"):
                 return {"workflow_runs": [nightly]}
             if path.startswith("workflows/pipeline-performance"):
@@ -215,6 +217,37 @@ class NotificationTest(unittest.TestCase):
             self.assertNotIn("**\u7591\u4f3c\u56de\u9000\u793a\u4f8b**", content)
             self.assertIn("No cases eligible for comparison.", actions_report.summary(unavailable, REPOSITORY))
 
+    def test_summary_averages_verified_repeat_rates_per_arm(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            nightly, performance, _ = scheduled(21)
+            snapshot, backlog, live = CASE_IDS[1], CASE_IDS[9], CASE_IDS[8]
+            report = raw_results(base, nightly, performance, {case: (100, 100) for case in (snapshot, backlog, live)},
+                                 self.cases, available=False)
+            report["case_context"][snapshot]["repeats"] = 3
+            rows = {case: [row for row in report["results"] if row["case_id"] == case]
+                    for case in (snapshot, backlog, live)}
+            rows[snapshot].append({**rows[snapshot][-1], "repeat": 3})
+            for row, duration in zip(rows[snapshot], (4672, 4920, 4843)):
+                row["snapshot_completion"] = {"status": "eligible", "completion_ms": duration,
+                                              "confirmed_target_writes": 10_000}
+            for repeat, row in enumerate(rows[backlog], 1):
+                row["paired_arms"] = {
+                    "first": {"status": "completed", "mode": "backlog-throughput",
+                              "backlog_completion": {"status": "eligible", "completion_ms": 2000,
+                                                     "confirmed_target_writes": 1000}},
+                    "second": {"status": "completed", "mode": "backlog-throughput",
+                               "backlog_completion": {"status": "eligible" if repeat == 1 else "insufficient",
+                                                      "completion_ms": 3000, "confirmed_target_writes": 600}},
+                }
+            report["results"] = [row for case_rows in rows.values() for row in case_rows]
+            summary = actions_report.summary(report, REPOSITORY)
+            self.assertIn("Avg sync rate (writes/s)", summary)
+            for case, expected in ((snapshot, "2,079.3"), (backlog, "first 500.0 · second 200.0 (1/2)"),
+                                   (live, "unavailable")):
+                line = next(line for line in summary.splitlines() if line.startswith(f"| {case}@"))
+                self.assertTrue(line.endswith(f"| {expected} |"), line)
+
     def test_manual_delivery_binds_the_selected_report_and_ignores_scheduled_state(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
@@ -228,7 +261,9 @@ class NotificationTest(unittest.TestCase):
                 actions_watch.prepare_test(output, REPOSITORY, performance["id"], None)
             lookup.assert_called_once_with(REPOSITORY, f"runs/{performance['id']}/attempts/1")
 
-            body = catalog.read_json(output / "card.json")["card"]["elements"]
+            card = catalog.read_json(output / "card.json")["card"]
+            self.assertEqual(f"{notifications.CARD_LABEL}\uff08\u6d4b\u8bd5\uff09", card["header"]["title"]["content"])
+            body = card["elements"]
             self.assertIn("\u624b\u52a8\u9a8c\u6536", body[0]["content"])
             self.assertIn("\u7591\u4f3c\u56de\u9000\u793a\u4f8b", body[0]["content"])
             self.assertEqual(f"https://github.com/{REPOSITORY}/actions/runs/{performance['id']}/attempts/1",
@@ -403,7 +438,7 @@ class NotificationTest(unittest.TestCase):
             for index, (expected_run, send) in enumerate(((old_run, True), (new_run, True), (new_run, False))):
                 output = base / f"observation-{index}"
                 with patch.object(actions_watch, "api", side_effect=[
-                    {"workflow_runs": [new_nightly, old_nightly]}, {"workflow_runs": [new_run, old_run]},
+                    {"workflow_runs": [new_nightly, old_nightly]}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": [new_run, old_run]},
                 ]), patch.object(actions_watch, "artifact", side_effect=lambda _, run, *args: reports[run["id"]]), \
                         patch.object(actions_watch, "latest_state", return_value=state):
                     actions_watch.prepare(output, REPOSITORY, "main", now=now)
@@ -429,7 +464,7 @@ class NotificationTest(unittest.TestCase):
             base = Path(directory)
             report = raw_results(base / "report", nightly, run, {CASE_IDS[4]: (130, 131)}, self.cases)
             with patch.object(actions_watch, "api", side_effect=[
-                {"workflow_runs": [nightly]}, {"workflow_runs": [run]},
+                {"workflow_runs": [nightly]}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": [run]},
             ]), patch.object(actions_watch, "artifact", return_value=report) as fetch, \
                     patch.object(actions_watch, "latest_state",
                                  return_value={"active": {}, "updated_at": now.isoformat()}):
@@ -468,6 +503,8 @@ class NotificationTest(unittest.TestCase):
                     }
 
                     def query(_, path):
+                        if path.startswith(("workflows/nightly-feature-test", "workflows/nightly-basic-test")):
+                            return {"workflow_runs": []}
                         if path.startswith("workflows/nightly"):
                             return {"workflow_runs": [nightly]}
                         if path.startswith("workflows/pipeline-performance"):
@@ -509,7 +546,7 @@ class NotificationTest(unittest.TestCase):
             with self.subTest(status=status, rerun_listed=rerun_listed, removed=removed, latest=after_download), \
                     tempfile.TemporaryDirectory() as directory:
                 output = Path(directory) / "health"
-                responses = [{"workflow_runs": [nightly]}, {"workflow_runs": [later if rerun_listed else original]}]
+                responses = [{"workflow_runs": [nightly]}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": [later if rerun_listed else original]}]
                 if rerun_listed:
                     responses.append(original)
                 responses.extend([{"artifacts": [archive]}, *after_download])
@@ -546,7 +583,7 @@ class NotificationTest(unittest.TestCase):
                                      {CASE_IDS[4]: (130, 132)}, self.cases, missing=missing)
                 output = root / f"health-{index}"
                 with patch.object(actions_watch, "api", side_effect=[
-                    {"workflow_runs": [nightly]}, {"workflow_runs": [run]},
+                    {"workflow_runs": [nightly]}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": [run]},
                 ]), patch.object(actions_watch, "artifact", return_value=result), \
                         patch.object(actions_watch, "latest_state", return_value=pending):
                     actions_watch.prepare(output, REPOSITORY, "main", now=now)
@@ -631,7 +668,7 @@ class NotificationTest(unittest.TestCase):
             )):
                 output = root / f"poll-{index}"
                 with patch.object(actions_watch, "api", side_effect=[
-                    {"workflow_runs": [newer_nightly, older_nightly]}, {"workflow_runs": [run]},
+                    {"workflow_runs": [newer_nightly, older_nightly]}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": [run]},
                 ]), patch.object(actions_watch, "artifact", return_value=late_report), \
                         patch.object(actions_watch, "latest_state", return_value=state):
                     actions_watch.prepare(output, REPOSITORY, "main", now=now + timedelta(minutes=10 * index))

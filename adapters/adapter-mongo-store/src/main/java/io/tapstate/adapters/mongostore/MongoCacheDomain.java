@@ -324,18 +324,18 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return List.copyOf(result);
     }
 
-    /** Prepares the newly introduced aggregate structure before admitting a retained business scope. */
-    public void prepareRetainedAggregateState(CacheBusinessScope expected, Runnable requireActive) {
+    /** Prepares newly introduced operator structures before admitting a retained business scope. */
+    public void prepareRetainedOperatorStructures(CacheBusinessScope expected, Runnable requireActive) {
         Runnable active = () -> { businessActive(); requireActive.run(); };
         var structure = new MongoCacheMetadataStructure(database, rateRetention);
         StoreIo.run(() -> {
             active.run();
-            if (structure.hasAggregateState()) return;
+            if (structure.hasRetainedOperatorStructures()) return;
             try (var session = client.startSession()) {
                 session.withTransaction(() -> {
                     active.run();
                     new MongoCacheBusinessIdentity(database, expected).admitMetadataWrite(session);
-                    structure.prepareRetainedAggregateStateInTransaction(session, expected, active);
+                    structure.prepareRetainedOperatorStructuresInTransaction(session, expected, active);
                     active.run();
                     return null;
                 }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.LOCAL)
@@ -546,7 +546,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         if (loadScope) loadBusinessScope(expected);
         active.run();
         Runnable verifyStructure = () -> {};
-        var lease = MongoSrsLease.selected();
+        var lease = MongoSrsLease.selected().withAppendFences(claimOperations.srsAppendFences);
         boolean batchRuntime = runtime && !"transaction".equals(System.getProperty(MongoSrsLease.VALIDATION_PROPERTY));
         java.util.function.BooleanSupplier relations = batchRuntime ? this::canBatchSrsControlSnapshot : () -> false;
         java.util.function.BooleanSupplier readiness = batchRuntime ? this::canBatchSrsControlReadiness : () -> false;

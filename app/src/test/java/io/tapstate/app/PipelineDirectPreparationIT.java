@@ -27,6 +27,7 @@ import org.testcontainers.utility.DockerImageName;
 import java.time.*;
 import java.util.*;
 import static org.assertj.core.api.Assertions.*;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.*;
 
 /** Native preparation and producer/writer recovery over separate replica sets; no registered connector, running Jet job or target I/O is exercised. */
@@ -69,18 +70,32 @@ class PipelineDirectPreparationIT {
                     var discovered=SourceModelSnapshot.capture(id,List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
                     var inputs=discovered.preparationInputs(scope,pipeline,pipeline,Map.of("input",f.source()));f.preparer(f.configuration,f.cache).prepare(scope,inputs);
                     var original=claims.advanceExecution(claims.readPipeline(scope).orElseThrow().claim(),1,Set.of(OWNER.nodeId())).orElseThrow();var claim=WorkloadClaimFence.from(original);
-                    var run=root.forRun(scope,claim,new ExecutionFence(scope,claim));run.startCapture(id,ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()),discovered);
+                    var run=root.forRun(scope,claim,new ExecutionFence(scope,claim));
+                    startRetainedReader(run, id, ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()), discovered);
                     var saved=run.captureBindings().logged().get("input");long expected=start.equals("earliest")?-1:start.equals("latest")?stores.log().bounds(SrsRingbuffer.ringName(saved.run().miningChainId(),"orders")).largestSequence():0;
                     assertThat(saved.recoveryAfter()).containsEntry("orders",expected);run.stopCapture(id,false);
                     physical.listener.get().onBatch(List.of(Envelope.insert(5,"orders",Map.of("id",3),null)),Optional.of(new SourcePosition("after-"+id)));
                     var next=WorkloadClaimFence.from(claims.advanceExecution(original,1,Set.of(OWNER.nodeId())).orElseThrow());
-                    var restart=root.forRun(scope,next,new ExecutionFence(scope,next));restart.startCapture(id,ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()),discovered);
+                    var restart=root.forRun(scope,next,new ExecutionFence(scope,next));
+                    startRetainedReader(restart, id, ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()), discovered);
                     assertThat(restart.captureBindings().logged().get("input").recoveryAfter()).isEqualTo(saved.recoveryAfter());restart.stopCapture(id,false);
                 }
                 first.stopCapture("flow",false);
             } finally {member.shutdown();}
         });
     }
+
+    private static void startRetainedReader(PipelineCaptureCoordinator run, String id,
+            ArtifactStore artifacts, SourceModelSnapshot models) {
+        // Convergence retries this signal when owner maintenance temporarily defers attachment.
+        await("shared capture readiness for " + id).pollInSameThread()
+                .pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(50)).atMost(Duration.ofSeconds(5))
+                .ignoreException(RingNotOpenYet.class).until(() -> {
+                    run.startCapture(id, artifacts, models);
+                    return true;
+                });
+    }
+
     @ParameterizedTest @ValueSource(strings={"complete","lost-d-reply","new-start"})
     void nativeSharedRecoveryFinalizesTheEndedOriginalAndResumesItsExactAppliedReceipt(String mode) {
         nativeSharedRecoveryCase(mode);

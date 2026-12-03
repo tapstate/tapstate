@@ -299,7 +299,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
             contexts.requireAnchor(session, chain, control);
             if (anchor == null || !control.id().equals(anchor.get("contextId")) || control.nextId() != null
                     || !fence.equals(control.fence()) || !model.ringName().equals(control.ring())) throw unavailable(model.key());
-            requireRing(session, model, false);
+            requireRing(session, model, false, fence);
             SrsModel previous = requirePublishedHead(session, control);
             if (existing != null) {
                 if (!decode(existing).equals(model)) throw conflict(model.key());
@@ -307,7 +307,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
                 return model;
             }
             if (model.key().modelVersion() != control.publishedVersion() + 1 || model.ddlSequence() <= previous.ddlSequence()) throw unavailable(model.key());
-            SrsLogBounds observed = requireRing(session, model, false);
+            SrsLogBounds observed = requireRing(session, model, false, fence);
             if (model.ddlSequence() <= observed.largestSequence()) throw unavailable(model.key());
             contexts.replace(session, control, contexts.advance(control, model, captured.getString("contentHash")));
         } else {
@@ -318,7 +318,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
                 if (!previous.ring().equals(model.ringName()) || previous.key().captureEpoch() >= model.key().captureEpoch()) throw unavailable(model.key());
             }
             if(previous==null){MongoStructureProof.invalidate(requireStructure);requireStructure.run();}
-            SrsLogBounds observed = requireRing(session, model, previous == null);
+            SrsLogBounds observed = requireRing(session, model, previous == null, fence);
             if (model.ddlSequence() <= observed.largestSequence()) throw unavailable(model.key());
             var initial = contexts.initial(model, fence, captured.getString("contentHash"));
             if (previous != null) contexts.replace(session, previous, contexts.close(previous, initial));
@@ -1020,7 +1020,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
                 Map.of("ring", ring, "epoch", String.valueOf(epoch), "version", String.valueOf(version)), null);
     }
 
-    private SrsLogBounds requireRing(ClientSession session, SrsModel model, boolean firstContext) {
+    private SrsLogBounds requireRing(ClientSession session, SrsModel model, boolean firstContext, WorkloadClaimFence fence) {
         Document retained = SystemCollections.SRS_MODELS.on(database).find(session, new Document("cacheIncarnation", scope.cacheIncarnation())
                 .append("ringName", model.ringName())).first();
         if (retained != null) {
@@ -1038,7 +1038,9 @@ public final class MongoSrsModelStore implements SrsModelStore {
         if (stored == null) {
             if (!firstContext || retained != null || SystemCollections.SRS_EVENTS.on(database).find(session,
                     MongoSrsLogStore.ringRange(model.ringName(), Long.MAX_VALUE)).limit(1).first() != null) throw unavailable(model.key());
-            bounds.insertOne(session, new Document(filter).append("largestSequence", -1L).append("trimmedThrough", -1L));
+            var initial = new Document(filter).append("largestSequence", -1L).append("trimmedThrough", -1L);
+            if (lease.ownsAppend(fence)) initial.append(MongoSrsAppendFences.FIELD, MongoSrsAppendFences.stamp(fence));
+            bounds.insertOne(session, initial);
             return new SrsLogBounds(-1L, -1L);
         } else {
             SrsLogBounds observed = requireBounds(stored);
@@ -1047,7 +1049,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
         }
     }
     private static SrsLogBounds requireBounds(Document stored) {
-        if (!stored.keySet().equals(Set.of("_id", "largestSequence", "trimmedThrough"))
+        if (!MongoSrsLogStore.validSplitBoundsShape(stored)
                 || !(stored.get("largestSequence") instanceof Long largest) || !(stored.get("trimmedThrough") instanceof Long trimmed)) throw unreadable();
         try { return new SrsLogBounds(largest, trimmed); }
         catch (IllegalArgumentException invalid) { throw unreadable(); }

@@ -13,6 +13,7 @@ import verdict
 WORKFLOW_ANOMALIES = {
     "missing-nightly": "Scheduled Nightly missing",
     "missing-handoff": "Performance handoff missing",
+    "missing-basic": "Nightly Basic handoff missing",
     "performance-expired": "Performance run exceeded its deadline",
     "performance-budget-cancelled": "Performance run cancelled at its budget boundary",
     "performance-start-unavailable": "Performance start time missing",
@@ -140,7 +141,9 @@ def card(health, updates, details_url):
     case_counts = report.get("case_counts", {})
     comparison_counts = report.get("comparison_counts", {})
     coverage = report.get("comparison_coverage", {})
-    scope = "\u624b\u52a8\u9a8c\u6536" if health.get("manual_test") else "\u5b9a\u65f6\u5168\u5957"
+    manual_test = health.get("manual_test")
+    scope = "\u624b\u52a8\u9a8c\u6536" if manual_test else "\u5b9a\u65f6\u5168\u5957"
+    title = f"{CARD_LABEL}\uff08\u6d4b\u8bd5\uff09" if manual_test else CARD_LABEL
     lines = [f"**{date}** · {scope} · {elapsed_label(health)}"]
     if report:
         outcomes = [f"\u8ba1\u5212 {len(report['selected_ids'])} \u9879", f"\u6210\u529f {case_counts.get('completed', 0)} \u9879",
@@ -189,7 +192,7 @@ def card(health, updates, details_url):
     return {
         "msg_type": "interactive",
         "card": {
-            "header": {"title": {"tag": "plain_text", "content": CARD_LABEL}},
+            "header": {"title": {"tag": "plain_text", "content": title}},
             "elements": [
                 {"tag": "markdown", "content": "\n".join(lines)},
                 {"tag": "action", "actions": [{"tag": "button", "type": "primary", "url": details_url,

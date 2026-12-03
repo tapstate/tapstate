@@ -143,7 +143,7 @@ class CloudDevReleaseGatesTest(unittest.TestCase):
                 with self.subTest(inputs=inputs, verdict=verdict):
                     results = simulate_release(self.workflow, inputs, {"approve": verdict})
                     self.assertEqual(verdict, results["approve"])
-                    for name in ("publish", "satellites", "cloud-ghcr", "roadmap", "write-back", "release-sonar"):
+                    for name in ("publish", "satellites", "cloud-ghcr", "write-back", "release-sonar"):
                         self.assertEqual("skipped", results[name], name)
                     self.assertEqual("success", results["cleanup"])
 

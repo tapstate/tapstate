@@ -7,9 +7,6 @@ run-name: >-
         || format('Full Nightly Test @ {0}', inputs.source-sha || github.sha)) || 'Nightly Test' }}
 
 on:
-  schedule:
-    # 18:00 Asia/Shanghai.
-    - cron: "0 10 * * *"
   workflow_dispatch:
     inputs:
       source-sha:

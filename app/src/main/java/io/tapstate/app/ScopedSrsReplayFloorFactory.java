@@ -1,9 +1,14 @@
 package io.tapstate.app;
 
 import com.hazelcast.core.HazelcastInstance;
+import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.SourceOrder;
 import io.tapstate.runtime.engine.ReplayFloor;
 import io.tapstate.runtime.engine.ReplayFloorFactory;
+import io.tapstate.spi.store.SrsConsumerProgress;
+import io.tapstate.spi.store.SrsConsumerRun;
 import java.util.*;
+import java.util.function.Function;
 
 /** Operator reclamation uses the same original consumer and table as its sink acknowledgement. */
 final class ScopedSrsReplayFloorFactory implements ReplayFloorFactory {
@@ -16,11 +21,11 @@ final class ScopedSrsReplayFloorFactory implements ReplayFloorFactory {
         if (!Collections.disjoint(sources.keySet(),direct.keySet())) throw new IllegalArgumentException("replay source kinds overlap");
     }
     @Override public ReplayFloor resolve(HazelcastInstance member) {
-        var bound = new HashMap<io.tapstate.spi.store.SrsConsumerRun,ScopedSrsConsumerAccess.Bound>();
+        var bound = new HashMap<SrsConsumerRun,ScopedSrsConsumerAccess.Bound>();
         sources.values().forEach(source -> bound.computeIfAbsent(source.run(),run -> ScopedSrsConsumerAccess.bind(member,run)));
         var privateBound = new HashMap<DirectSourceRun,ScopedDirectSinkAckFactory.Bound>();
         direct.values().forEach(source -> privateBound.computeIfAbsent(source.run(),run -> ScopedDirectSinkAckFactory.bind(member,run)));
-        return stream -> {
+        ReplayFloor directFloor = stream -> {
             var privateSource = direct.get(stream);
             if (privateSource != null) {
                 var cursor=privateBound.get(privateSource.run()).progress().cursor();
@@ -29,9 +34,36 @@ final class ScopedSrsReplayFloorFactory implements ReplayFloorFactory {
                 // A renamed baseline or empty source batch proves no new delivery on this table.
                 return Optional.of(delivered.order().compareTo(settled.order())<0?delivered.order():settled.order());
             }
-            var source = sources.get(stream); if (source == null) return Optional.empty();
-            var progress = bound.get(source.run()).progress();
-            return Optional.ofNullable(progress.cursor().sinkAckedByTable().get(source.table())).map(io.tapstate.core.event.ChainPosition::order);
+            return Optional.empty();
         };
+        return new ReplayFloor() {
+            @Override public Optional<SourceOrder> of(String stream) {
+                return floorOf(stream, run -> bound.get(run).progress(), directFloor);
+            }
+
+            @Override public ReplayFloor forReleaseSweep() {
+                // An older durable floor can defer reclamation until the next sweep.
+                var observed = new HashMap<SrsConsumerRun,SrsConsumerProgress>();
+                return stream -> floorOf(stream, run -> {
+                    var access = bound.get(run);
+                    var progress = observed.get(run);
+                    if (progress != null) {
+                        access.requireActive().run();
+                        return progress;
+                    }
+                    progress = access.progress();
+                    observed.put(run, progress);
+                    return progress;
+                }, directFloor);
+            }
+        };
+    }
+
+    private Optional<SourceOrder> floorOf(String stream, Function<SrsConsumerRun,SrsConsumerProgress> progress,
+                                          ReplayFloor directFloor) {
+        var source = sources.get(stream);
+        if (source == null) return directFloor.of(stream);
+        return Optional.ofNullable(progress.apply(source.run()).cursor().sinkAckedByTable().get(source.table()))
+                .map(ChainPosition::order);
     }
 }

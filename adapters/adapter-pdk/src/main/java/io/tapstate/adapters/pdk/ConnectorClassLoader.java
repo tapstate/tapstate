@@ -52,6 +52,9 @@ public final class ConnectorClassLoader implements AutoCloseable {
 
     /** Shared loaders and their use counts are guarded by this map. */
     private static final Map<ArtifactKey, ConnectorClassLoader> SHARED = new HashMap<>();
+    // Platform types keep parent-first precedence, including packages a connector might also bundle.
+    private static final Set<String> BOOT_MODULE_PACKAGES = ModuleLayer.boot().modules().stream()
+            .flatMap(module -> module.getPackages().stream()).collect(java.util.stream.Collectors.toUnmodifiableSet());
 
     private final URLClassLoader loader;
     private final boolean sharedLoader;
@@ -258,6 +261,21 @@ public final class ConnectorClassLoader implements AutoCloseable {
             if (!bundledLog4j && name.startsWith("org.apache.logging.log4j.")) {
                 // Thin connectors use the host facade as a whole; never mix in connector fallbacks.
                 return host.loadClass(name);
+            }
+            int separator = name.lastIndexOf('.');
+            String packageName = separator < 0 ? "" : name.substring(0, separator);
+            // The contract parent deliberately hides private dependencies; avoid its throwing miss for local classes.
+            if (!BOOT_MODULE_PACKAGES.contains(packageName)
+                    && SHARED_HOST_PREFIXES.stream().noneMatch(name::startsWith)) {
+                synchronized (getClassLoadingLock(name)) {
+                    Class<?> local = findLoadedClass(name);
+                    if (local == null) {
+                        try { local = findClass(name); }
+                        catch (ClassNotFoundException absent) { return super.loadClass(name, resolve); }
+                    }
+                    if (resolve) resolveClass(local);
+                    return local;
+                }
             }
             return super.loadClass(name, resolve);
         }

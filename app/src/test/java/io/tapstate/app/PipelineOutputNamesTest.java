@@ -21,6 +21,63 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PipelineOutputNamesTest {
     @Test
+    void artifactDetailSharesDiscoveredModelsAndRefreshesThemOnTheNextRequest() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: src
+                connector: mongodb
+                config: {uri: "mongodb://localhost/input"}
+                tables: ["/(orders|customers|addresses)/"]
+                """));
+        var orders = new io.tapstate.spi.store.SourceTable("orders",
+                List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of());
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(orders,
+                        new io.tapstate.spi.store.SourceTable("customers", orders.fields(), orders.primaryKey(), List.of()),
+                        new io.tapstate.spi.store.SourceTable("addresses", orders.fields(), orders.primaryKey(), List.of())))));
+        var pipeline = pipeline(store, """
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: {o: orders, c: customers, a: addresses}
+                    root:
+                      from: o
+                      key: [id]
+                      embed:
+                        - {from: c, on: {id: id}, as: object, path: customer}
+                        - {from: a, on: {id: id}, as: object, path: address}
+                serve:
+                  from: assembled
+                  sync: [{id: sink, source: target, rename: {prefix: out_}}]
+                """);
+        var resolver = new StoreBackedPipelineOutputNames(store, false);
+        var expected = resolver.resolve(pipeline);
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()),
+                new PipelineRepresentation(), null, resolver);
+        int artifactReads = ((InMemoryArtifactStore) store.artifacts()).reads().getOrDefault("src", 0);
+        int before = store.schemaStore().reads();
+        var first = service.get("p");
+        assertThat(first.outputTargets()).isEqualTo(expected);
+        assertThat(first.outputTargets().unresolved()).isEmpty();
+        assertThat(first.outputTargets().outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("out_orders");
+        assertThat(store.schemaStore().reads() - before).as("one discovery snapshot per detail projection").isEqualTo(1);
+        assertThat(((InMemoryArtifactStore) store.artifacts()).reads().getOrDefault("src", 0) - artifactReads)
+                .as("one typed summary and one generic lookup preserve their distinct identity semantics").isEqualTo(2);
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 1L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("order_items",
+                        orders.fields(), orders.primaryKey(), List.of())))));
+        before = store.schemaStore().reads();
+        var refreshed = service.get("p");
+        assertThat(refreshed.outputTargets().outputs()).isEmpty();
+        assertThat(refreshed.outputTargets().unresolved()).isNotEmpty();
+        assertThat(store.schemaStore().reads() - before).as("the next detail request refreshes discovery").isEqualTo(1);
+    }
+
+
+    @Test
     void artifactListSharesSourceModelsWithinItsPageAndRefreshesThemOnTheNextRequest() {
         var store = sources();
         var parser = new DslParser();

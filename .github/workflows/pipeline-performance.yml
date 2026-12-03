@@ -3,7 +3,7 @@ run-name: ${{ github.event_name == 'workflow_run' && format('Pipeline Performanc
 
 on:
   workflow_run:
-    workflows: [Nightly Test]
+    workflows: [Nightly Basic Test, Nightly Test]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -47,15 +47,40 @@ jobs:
           printf '%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
           exit 1
 
+  eligibility:
+    if: github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      eligible: ${{ steps.check.outputs.eligible }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYTHON'
+          import importlib.util, json, os
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location('chain', '.github/scripts/nightly_chain.py')
+          chain = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(chain)
+          event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          eligible = os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+          if os.environ['GITHUB_EVENT_NAME'] == 'workflow_run':
+              eligible = chain.performance_root(event, lambda run_id: chain.api(
+                  event['repository']['full_name'], f'actions/runs/{run_id}/attempts/1')) is not None
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('eligible=' + str(eligible).lower() + '\n')
+          PYTHON
+
   prepare:
-    if: >-
-      github.run_attempt == '1' &&
-      (github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'workflow_run' &&
-         github.event.workflow_run.event == 'schedule' &&
-         github.event.workflow_run.run_attempt == 1 &&
-         github.event.workflow_run.head_branch == github.event.repository.default_branch &&
-         github.event.workflow_run.head_repository.id == github.event.repository.id))
+    needs: eligibility
+    if: needs.eligibility.outputs.eligible == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -79,6 +104,8 @@ jobs:
         run: gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/performance-run.json"
       - name: Select and allocate formal cases
         id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 -B benchmarks/actions_run.py \
             --workloads benchmarks/cases/formal-workloads.json \
@@ -307,11 +334,27 @@ jobs:
             git rev-parse HEAD
           } > "$output/environment.txt" 2>&1
           budget_script=.github/scripts/performance-with-budget.sh
+          connector_ids=$(jq -er --argjson batch "$BATCH" '
+            [.batches[] | select(.index == $batch) | .entries[].case
+             | .source, (.workload_spec.scenario.additional_source_connectors // [])[]] | unique | .[]
+            ' "$RUNNER_TEMP/performance-inputs/manifest.json")
+          connector_args=()
+          while IFS= read -r connector; do
+            connector_args+=(--include-connector "$connector")
+          done <<< "$connector_ids"
           bash "$budget_script" "connector preparation" python3 -B deploy/cloud/prepare-test-inputs.py \
-            --mongodb-only --with-dummy --output "$RUNNER_TEMP/connectors" > "$output/connectors.log" 2>&1
+            --mongodb-only --with-dummy "${connector_args[@]}" --output "$RUNNER_TEMP/connectors" > "$output/connectors.log" 2>&1
           bash "$budget_script" "MongoDB image pull" docker pull mongo:7.0 > "$output/mongo-pull.log" 2>&1
           bash "$budget_script" "MongoDB image inspection" \
             docker image inspect mongo:7.0 --format '{{json .RepoDigests}}' > "$output/mongo-image.json"
+          for database in postgres:16 mysql:8.0; do
+            connector="${database%%:*}"
+            if grep -Fxq "$connector" <<< "$connector_ids"; then
+              bash "$budget_script" "$connector image pull" docker pull "$database" > "$output/$connector-pull.log" 2>&1
+              bash "$budget_script" "$connector image inspection" \
+                docker image inspect "$database" --format '{{json .RepoDigests}}' > "$output/$connector-image.json"
+            fi
+          done
           export MAVEN_ARGS="${MAVEN_ARGS:+$MAVEN_ARGS }-Dmaven.repo.local=$STORE/repository"
           bash "$budget_script" "application build" mvn -B -o -T 2 -pl app,e2e -am -DskipTests package > "$output/build.log" 2>&1
           mapfile -t boot_jars < <(find app/target -maxdepth 1 -type f -name 'app-*-boot.jar')

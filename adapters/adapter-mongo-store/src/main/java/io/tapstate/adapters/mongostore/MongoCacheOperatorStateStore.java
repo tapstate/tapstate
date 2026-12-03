@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import io.tapstate.spi.store.LeasedStateStore;
 import io.tapstate.spi.store.NestReleaseStore;
 import io.tapstate.spi.store.OperatorPlacement;
+import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.OrderedStateStore;
 import org.bson.Document;
 import org.bson.types.Binary;
@@ -30,10 +31,11 @@ import java.util.function.Function;
  * <p>By default the store validates once per lease. A lease is proved by one transaction that runs the
  * full validation (admission, state and target structure, inventory and placement, nest shape, prepared
  * claim) plus the liveness of the original claim, and that registers the placement before the first
- * write. Within a lease, every write is one transaction holding one compare-and-set on the live claim, a
- * check that the inventory has not gone back behind the revision the lease proved, and the payload; reads
- * leave transactions. A lease ends when the claim's own lease, as the store counted it at the proof, or the
- * configured maximum has run out, when the member's claim reading is lost ({@link #dropLease()}), and after
+ * write. A leased write checks that the inventory has not gone behind the proved revision and stores the
+ * payload in the same transaction as its fence. Process-owned NEST uses the placement fence. Other writes
+ * use the live claim as their fence. Reads leave transactions. A lease ends when the claim's own lease,
+ * as the store counted it at the proof, or the configured maximum has run out. It also ends when the
+ * member's claim reading is lost ({@link #dropLease()}) and after
  * any failed operation, so the next operation proves again and a lost claim fails closed for reads and
  * writes alike. A structure change made underneath a running lease is seen at the next proof.
  *
@@ -81,7 +83,8 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
      * One proved lease: until when it stands on this process's monotonic clock, whether it registered the
      * placement and proved the claim for writes, and the inventory it was proved under.
      */
-    private record Lease(long deadlineNanos, boolean writes, String preparationId, long inventoryRevision) {}
+    private record Lease(long deadlineNanos, boolean writes, String preparationId, long inventoryRevision,
+                         WorkloadClaimFence localNode) {}
 
     MongoCacheOperatorStateStore(MongoCachePipelineAccess access, OperatorPlacement placement) {
         this(access, placement, false);
@@ -179,10 +182,43 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         byte[] fixedKey = routingKey == null ? null : routingKey.clone();
         if (fixedKey != null && table != SystemCollections.CACHE_NEST_STATE) throw MongoCachePipelineAccess.fenced();
         write(session -> {
-            var value = row(id, captured);
-            if (fixedKey != null) value.append("pendingRelease", true).append("releaseKey", new Binary(fixedKey));
+            var value = releaseRow(id, captured, fixedKey);
             table.on(target).replaceOne(session, new Document("_id", id), value, new ReplaceOptions().upsert(true)); return null;
         });
+    }
+
+    @Override public boolean supportsReleaseBatches() {
+        return table == SystemCollections.CACHE_NEST_STATE;
+    }
+
+    @Override public void saveAllWithRelease(String namespace, Map<String, ReleaseWrite> writes) {
+        requireNamespace(namespace);
+        if (!supportsReleaseBatches()) throw MongoCachePipelineAccess.fenced();
+        if (writes.size() > MAX_WRITE_KEYS) throw new IllegalArgumentException("too many resolver state keys");
+        List<WriteModel<Document>> batch = new ArrayList<>(writes.size());
+        long bytes = 0;
+        for (var entry : writes.entrySet()) {
+            var id = id(entry.getKey());
+            var state = entry.getValue().state();
+            var route = entry.getValue().routingKey();
+            long weight = 2 * (addressBytes + 3L * entry.getKey().length()) + state.length
+                    + (route == null ? 0 : route.length + 64L);
+            if (!batch.isEmpty() && bytes + weight > BATCH_BYTES) {
+                writeBatch(batch);
+                batch.clear();
+                bytes = 0;
+            }
+            batch.add(new ReplaceOneModel<>(new Document("_id", id), releaseRow(id, state, route),
+                    new ReplaceOptions().upsert(true)));
+            bytes += weight;
+        }
+        writeBatch(batch);
+    }
+
+    private Document releaseRow(Document id, byte[] state, byte[] route) {
+        var value = row(id, state);
+        if (route != null) value.append("pendingRelease", true).append("releaseKey", new Binary(route));
+        return value;
     }
 
     @Override public List<PendingKey> pendingReleases(String namespace, String afterKey) {
@@ -245,7 +281,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
      * flight publishes only over the exact lease it started from, so any end at any point of that proof wins,
      * and no two ends can ever look like the same lease.
      */
-    private static Lease ended() { return new Lease(System.nanoTime(), false, null, 0L); }
+    private static Lease ended() { return new Lease(System.nanoTime(), false, null, 0L, null); }
 
     /**
      * Proves a lease now, as an explicit open: for a store holding a claim this registers its placement and
@@ -263,7 +299,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
 
     private <T> T write(Function<ClientSession, T> action) {
         if (validation == Validation.TRANSACTION) return transaction(true, action);
-        return leased(true, proved -> access.leasedWrite(committed, target, session -> {
+        return leased(true, proved -> access.leasedWrite(committed, target, proved.localNode(), session -> {
             requireProvedInventory(session, proved);
             return action.apply(session);
         }));
@@ -313,7 +349,14 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
             try {
                 proved = validated(writes, (session, inventory) -> {
                     long held = claimed && writes ? Math.min(maximum, TimeUnit.MILLISECONDS.toNanos(access.proveLease(session))) : maximum;
-                    return new Lease(startedAt + held, writes, inventory.getString("preparationId"), inventory.getLong("revision"));
+                    var local = claimed && writes && validation == Validation.EXECUTION ? access.originalLocalNode(session) : null;
+                    if (local != null) {
+                        new MongoCacheMetadataStructure(access.database, MongoRateHistoryStore.DEFAULT_RETENTION)
+                                .verifyFacet(SystemCollections.CACHE_NEST_WRITE_FENCES);
+                        MongoLocalNestWrites.publish(session, access.database, address,
+                                inventory.getString("preparationId"), access.originalClaim());
+                    }
+                    return new Lease(startedAt + held, writes, inventory.getString("preparationId"), inventory.getLong("revision"), local);
                 });
             } catch (RuntimeException failure) {
                 // A failed proof also ends a standing read lease, which an upgrade to a write would otherwise leave behind.
@@ -339,8 +382,14 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         var filter = new Document("_id", MongoPipelinePreparationFacts.scope(placement.scope()))
                 .append("preparationId", proved.preparationId()).append("revision", new Document("$gte", proved.inventoryRevision()))
                 .append("placements", MongoOperatorInventory.location(placement)).append("retirement", new Document("$exists", false));
-        if (SystemCollections.CACHE_OPERATOR_CLEANUP.on(access.database).find(session, filter).projection(new Document("_id", 1)).first() == null)
+        boolean prepared = SystemCollections.CACHE_OPERATOR_CLEANUP.on(access.database).find(session, filter)
+                .projection(new Document("_id", 1)).first() != null;
+        if (proved.localNode() != null) {
+            if (!prepared || !MongoLocalNestWrites.fence(session, access.database, address,
+                    proved.preparationId(), access.originalClaim())) throw MongoCachePipelineAccess.claimFenced();
+        } else if (!prepared) {
             throw access.unreadable("operator-inventory");
+        }
     }
 
     /** A fully validated call; what it finds wrong also ends the lease, so the next leased call proves again. */

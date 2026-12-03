@@ -3,6 +3,7 @@ package io.tapstate.runtime.engine;
 import com.hazelcast.config.MapConfig;
 import io.tapstate.runtime.engine.join.JoinMaps;
 import io.tapstate.runtime.engine.nest.NestSettings;
+import io.tapstate.runtime.engine.nest.NestStateMapStoreFactory;
 import io.tapstate.spi.store.OperatorPlacement;
 import java.io.Serializable;
 import java.util.Objects;
@@ -19,11 +20,16 @@ public record OperatorMapCapacity(OperatorPlacement placement,long entriesHeldIn
             NestSettings.defaults().withEntriesHeldInMemory(entriesHeldInMemory);
     }
     public MapConfig configuration(String splitBrainProtection) {
+        return configuration(splitBrainProtection, false);
+    }
+    MapConfig configuration(String splitBrainProtection, boolean batchRoots) {
         String pattern = OperatorMapBinding.configurationPattern(placement);
         MapConfig config = placement.resource() == OperatorPlacement.Resource.NEST_STATE
                 ? NestSettings.defaults().withEntriesHeldInMemory(entriesHeldInMemory).backedStateMaps(pattern,placement.database())
                 : JoinMaps.backedStateMaps(pattern,entriesHeldInMemory);
         config.getMapStoreConfig().getProperties().setProperty(OperatorMapBindings.SCOPED_PROPERTY,"true");
+        if (batchRoots && OperatorMapBindings.isRootNestState(placement))
+            config.getMapStoreConfig().getProperties().setProperty(NestStateMapStoreFactory.ROOT_BATCH_PROPERTY, "true");
         if (splitBrainProtection != null) config.setSplitBrainProtectionName(splitBrainProtection);
         return config;
     }

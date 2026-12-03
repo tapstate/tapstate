@@ -62,9 +62,18 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             .build();
     private static final int INVENTORY_ID_BATCH_SIZE = 64;
     private static final int INVENTORY_ID_BATCH_BYTES = 16 * 1024;
+    private static final int INVENTORY_INLINE_ROWS = 16;
 
     private static final String MATCHED_IDS = "matches";
     private static final String CONDITIONAL = "$cond";
+    private static final String SOURCE_KIND = "source";
+    private static final String PIPELINE_SLOT = "pipeline";
+    private static final String PROJECT_STAGE = "$project";
+    private static final String LOOKUP_STAGE = "$lookup";
+    private static final String VALUE_FIELD = "value";
+    private static final String LIMIT_STAGE = "$limit";
+    private static final String MATCH_STAGE = "$match";
+    private static final String IDENTITY_FIELD = "identity";
 
     private final MongoClient client;
     private final MongoDatabase database;
@@ -104,7 +113,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     }
 
     @Override public Optional<String> managedDefaultSourceId() {
-        return bindings.load().map(io.tapstate.spi.store.StorageBinding::defaultSourceId);
+        return bindings.managedDefaultSourceId();
     }
 
     List<String> artifactIdCollections() {
@@ -726,7 +735,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     @Override
     public Optional<Resource> get(String id) {
         Objects.requireNonNull(id, "id");
-        return readSnapshot(session -> Optional.ofNullable(find(session, id)).map(this::decode));
+        return readPointSnapshot(session -> Optional.ofNullable(findForRead(session, id)).map(this::decode));
     }
 
     @Override public Optional<io.tapstate.spi.store.SourceBindingSnapshot> sourceBinding(String id) {
@@ -1044,8 +1053,8 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
 
     @Override
     public ReadableInventory readableInventory() {
-        return readSnapshot(session -> {
-            List<Document> stored = documents(session);
+        return readInventorySnapshot(session -> {
+            List<Document> stored = documents(session, inventorySlices(session));
             Set<String> populated = new HashSet<>();
             Map<String, Resource> readable = new LinkedHashMap<>();
             for (Document document : stored) {
@@ -1066,6 +1075,53 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             }
             return new ReadableInventory(resources, Optional.empty(), Optional.empty(), exactLookupIds);
         });
+    }
+
+    private <T> T readPointSnapshot(java.util.function.Function<ClientSession, T> body) {
+        if (!MongoReadBudget.supportsSnapshotReads(client)) return readSnapshot(body);
+        return StoreIo.call(() -> {
+            try (var session = client.startSession(com.mongodb.ClientSessionOptions.builder().snapshot(true).build())) {
+                return body.apply(session);
+            } catch (com.mongodb.MongoException failure) {
+                if (!failure.hasErrorLabel(com.mongodb.MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)) throw failure;
+                // Restart the complete identity check with the original transaction retry protocol.
+                return readSnapshot(body);
+            }
+        });
+    }
+
+    private <T> T readInventorySnapshot(java.util.function.Function<ClientSession, T> body) {
+        if (!MongoReadBudget.supportsSnapshotReads(client)) return readSnapshot(body);
+        return StoreIo.call(() -> {
+            try (var session = client.startSession(com.mongodb.ClientSessionOptions.builder().snapshot(true).build())) {
+                return body.apply(session);
+            }
+        });
+    }
+
+    private Map<String, List<Document>> inventorySlices(ClientSession session) {
+        if (!MongoReadBudget.supportsSnapshotReads(client)) return Map.of();
+        // Five slices of at most seventeen 64 KiB documents stay below the BSON result limit.
+        // The extra row proves overflow even when a document cannot be captured inline.
+        var capture = List.of(new Document(LIMIT_STAGE, INVENTORY_INLINE_ROWS + 1),
+                new Document(PROJECT_STAGE, new Document("_id", 0).append(VALUE_FIELD, MongoStartConfigRead.boundedValue())));
+        var stages = new ArrayList<Document>();
+        stages.addAll(capture);
+        stages.add(new Document("$facet", new Document(SOURCE_KIND, List.of(new Document(LIMIT_STAGE, INVENTORY_INLINE_ROWS + 1)))));
+        for (var entry : collections.entrySet()) {
+            if (entry.getKey().equals(SOURCE_KIND)) continue;
+            stages.add(new Document(LOOKUP_STAGE, new Document("from", entry.getValue().getNamespace().getCollectionName())
+                    .append(PIPELINE_SLOT, capture).append("as", entry.getKey())));
+        }
+        var row = collection(SOURCE_KIND).aggregate(session, stages).first();
+        if (row == null) return Map.of();
+        var complete = new LinkedHashMap<String, List<Document>>();
+        for (String kind : collections.keySet()) {
+            var slice = row.getList(kind, Document.class);
+            if (slice.size() > INVENTORY_INLINE_ROWS || slice.stream().anyMatch(value -> !(value.get(VALUE_FIELD) instanceof Document))) continue;
+            complete.put(kind, slice.stream().map(value -> value.get(VALUE_FIELD, Document.class)).toList());
+        }
+        return complete;
     }
 
     private Optional<Resource> decodeReadable(Document stored) {
@@ -1197,6 +1253,48 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         });
     }
 
+    /** Empty namespaces can be excluded in one snapshot without borrowing another collection's collation. */
+    private Document findForRead(ClientSession session, String id) {
+        if (!MongoBindingReadFacts.supported(client)) return find(session, id);
+        var source = collection(SOURCE_KIND);
+        var stages = new ArrayList<Document>();
+        stages.add(new Document(MATCH_STAGE, new Document("_id", id)));
+        stages.add(new Document(LIMIT_STAGE, 1));
+        // Wrapping a near-limit BSON document would exceed the aggregate result limit.
+        stages.add(new Document(PROJECT_STAGE, new Document("_id", 0)
+                .append(VALUE_FIELD, MongoStartConfigRead.boundedValue())));
+        // A facet returns one envelope even when no Source matches the requested ID.
+        stages.add(new Document("$facet", new Document(SOURCE_KIND, List.of(new Document(LIMIT_STAGE, 1)))));
+        for (var entry : collections.entrySet()) {
+            if (entry.getKey().equals(SOURCE_KIND)) continue;
+            stages.add(MongoBindingReadFacts.occupancy(entry.getValue()));
+        }
+        var envelope = source.aggregate(session, stages).first();
+        if (envelope == null) return find(session, id);
+        Document found = capturedSource(session, id, envelope.getList(SOURCE_KIND, Document.class)).orElse(null);
+        for (var entry : collections.entrySet()) {
+            if (entry.getKey().equals(SOURCE_KIND)
+                    || envelope.getList(entry.getValue().getNamespace().getCollectionName(), Document.class).isEmpty()) continue;
+            // Populated kinds still evaluate their own ID predicate, including historical collations.
+            var candidate = entry.getValue().find(session, new Document("_id", id)).first();
+            if (candidate != null) {
+                requireKind(candidate, entry.getKey());
+                if (found != null) throw unreadable(id, IDENTITY_FIELD);
+                found = candidate;
+            }
+        }
+        return found;
+    }
+
+    private Optional<Document> capturedSource(ClientSession session, String id, List<Document> sources) {
+        if (sources.isEmpty()) return Optional.empty();
+        var source = collection(SOURCE_KIND);
+        var found = sources.getFirst().get(VALUE_FIELD) instanceof Document captured
+                ? captured : source.find(session, new Document("_id", id)).first();
+        if (found != null) requireKind(found, SOURCE_KIND);
+        return Optional.ofNullable(found);
+    }
+
     private Document find(ClientSession session, String id) {
         return find(session, id, collections.keySet());
     }
@@ -1215,8 +1313,19 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     }
 
     private List<Document> documents(ClientSession session) {
+        return documents(session, Map.of());
+    }
+
+    private List<Document> documents(ClientSession session, Map<String, List<Document>> captured) {
         List<Document> documents = new ArrayList<>();
-        for (var entry : collections.entrySet()) documents.addAll(read(session, entry.getValue(), entry.getKey()));
+        for (var entry : collections.entrySet()) {
+            var slice = captured.get(entry.getKey());
+            if (slice == null) documents.addAll(read(session, entry.getValue(), entry.getKey()));
+            else {
+                slice.forEach(document -> requireKind(document, entry.getKey()));
+                documents.addAll(slice);
+            }
+        }
         Set<String> ids = new HashSet<>();
         for (Document document : documents) {
             if (!ids.add(document.getString("_id"))) throw unreadable(document.getString("_id"), "identity");

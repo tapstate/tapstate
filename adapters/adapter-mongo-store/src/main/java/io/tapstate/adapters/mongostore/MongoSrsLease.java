@@ -33,19 +33,30 @@ final class MongoSrsLease {
     private final java.util.function.LongSupplier structuralGeneration;
     private final boolean leased;
     private final long maximumNanos;
+    private final MongoSrsAppendFences appendFences;
     private final AtomicReference<Lease> current = new AtomicReference<>(ended());
 
-    private MongoSrsLease(boolean leased, long maximumNanos) { this(leased,maximumNanos,()->Long.MAX_VALUE,()->0L); }
-    private MongoSrsLease(boolean leased,long maximumNanos,java.util.function.LongSupplier remaining,java.util.function.LongSupplier generation){
+    private MongoSrsLease(boolean leased, long maximumNanos) { this(leased,maximumNanos,()->Long.MAX_VALUE,()->0L,null); }
+    private MongoSrsLease(boolean leased,long maximumNanos,java.util.function.LongSupplier remaining,java.util.function.LongSupplier generation,
+            MongoSrsAppendFences appendFences){
         this.leased=leased;this.maximumNanos=maximumNanos;this.structuralRemaining=remaining;this.structuralGeneration=generation;
+        this.appendFences = appendFences;
     }
     static MongoSrsLease selected(Runnable structure){
         var selected=selected();
         return new MongoSrsLease(selected.leased,selected.maximumNanos,
                 structure instanceof MongoStructureProof.Check proof?proof::remainingNanos:()->Long.MAX_VALUE,
-                structure instanceof MongoStructureProof.Check proof?proof::generation:()->0L);
+                structure instanceof MongoStructureProof.Check proof?proof::generation:()->0L, null);
     }
-    MongoSrsLease fork(){return new MongoSrsLease(leased,maximumNanos,structuralRemaining,structuralGeneration);}
+    MongoSrsLease fork(){return withAppendFences(appendFences);}
+
+    MongoSrsLease withAppendFences(MongoSrsAppendFences fences) {
+        return new MongoSrsLease(leased, maximumNanos, structuralRemaining, structuralGeneration, fences);
+    }
+
+    boolean ownsAppend(WorkloadClaimFence fence) {
+        return appendFences != null && appendFences.owns(fence);
+    }
 
     /** The mode and bound the system properties select, read when a capture's stores are assembled. */
     static MongoSrsLease selected() {
