@@ -1,16 +1,33 @@
 package io.tapstate.app;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hazelcast.core.HazelcastInstance;
 import com.sun.net.httpserver.HttpServer;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.runtime.scheduler.ScopedPipelineStateStore;
 import io.tapstate.spi.store.ConnectionTestResult;
+import io.tapstate.spi.store.PipelineStoreViews;
 import io.tapstate.spi.store.PipelineIntentScope;
 import java.net.InetSocketAddress;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class CloudProductOutcomesTest {
@@ -30,11 +47,7 @@ class CloudProductOutcomesTest {
                 var body = json.readTree(wire);
                 int attempt = attempts.incrementAndGet();
                 int status = attempt == 1 ? 408 : 200;
-                var data = java.util.Map.of("source", "cluster", "type", body.path("type").asText(), "schemaVersion", 1,
-                        "id", "123456789012345678901234", "orgId", "123456789012345678901235",
-                        "dedupeKey", body.path("dedupeKey").asText(), "payload", java.util.Map.of("clusterId", "012345678901234567890123"));
-                var receipt = attempt == 3 ? java.util.Map.of("code", "error")
-                        : java.util.Map.of("code", "ok", "data", data);
+                var receipt = attempt == 3 ? Map.of("code", "error") : validReceipt(body);
                 var reply = json.writeValueAsBytes(receipt);
                 exchange.getResponseHeaders().add("Content-Type", "application/json");
                 exchange.sendResponseHeaders(status, reply.length);
@@ -99,7 +112,7 @@ class CloudProductOutcomesTest {
         var captured = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
         captured.start();
         log.addAppender(captured);
-        try (var outcomes = new CloudProductOutcomes(CloudRuntimeSettings.resolve(start(server)), 1)) {
+        try (var outcomes = new CloudProductOutcomes(CloudRuntimeSettings.resolve(start(server)), 1, Clock.systemUTC())) {
             outcomes.created();
             assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
             outcomes.created();
@@ -115,6 +128,75 @@ class CloudProductOutcomesTest {
             log.detachAppender(captured);
             server.stop(0);
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"400,1,1", "403,1,1", "408,2,3", "429,2,3", "503,2,3", "200,2,3"})
+    void terminalCheckpointReadsRespectTheDeliveryResult(int initialStatus, int initialAttempts, int totalAttempts) throws Exception {
+        var json = new ObjectMapper();
+        var requests = new CopyOnWriteArrayList<JsonNode>();
+        var accepting = new AtomicBoolean();
+        var processed = new Semaphore(0);
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/api/clusters/012345678901234567890123/events", exchange -> {
+            try (exchange) {
+                var body = json.readTree(exchange.getRequestBody());
+                boolean marker = "cluster.product.pipeline_created".equals(body.path("type").asText());
+                boolean accept = marker || accepting.get();
+                if (!marker) requests.add(body);
+                var reply = json.writeValueAsBytes(accept ? validReceipt(body) : Map.of("code", "unknown"));
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(accept ? 200 : initialStatus, reply.length);
+                exchange.getResponseBody().write(reply);
+                if (marker) processed.release();
+            }
+        });
+        var settings = CloudRuntimeSettings.resolve(start(server));
+        var scope = new PipelineIntentScope(settings.clusterId(), 1, "cache", "orders", 1);
+        var at = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        var now = new AtomicReference<>(at);
+        var clock = mock(Clock.class);
+        when(clock.instant()).thenAnswer(call -> now.get());
+        var states = new InMemoryStateStore();
+        states.create(scope.pipelineId(), StateJson.of(PipelineState.COMPLETED), at);
+        var views = mock(PipelineStoreViews.class);
+        when(views.pipelineStates(scope)).thenReturn(states);
+        var store = new ScopedPipelineStateStore(scope, () -> null, views, () -> {});
+        var member = mock(HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+        try (var outcomes = new CloudProductOutcomes(settings, 8, clock);
+             var publisher = new NativePipelineRunProgressPublisher(mock(), mock(), mock(), () -> {}, member, mock())
+                     .withOutcomes(outcomes)) {
+            publisher.observeTransitions(scope, store);
+            rereadCheckpoint(store, scope, outcomes, processed);
+            assertThat(requests).hasSize(initialAttempts);
+            accepting.set(true);
+            now.set(at.plusSeconds(29));
+            rereadCheckpoint(store, scope, outcomes, processed);
+            assertThat(requests).hasSize(initialAttempts);
+            now.set(at.plusSeconds(30));
+            rereadCheckpoint(store, scope, outcomes, processed);
+            assertThat(requests).hasSize(totalAttempts);
+            now.set(at.plusSeconds(3600));
+            rereadCheckpoint(store, scope, outcomes, processed);
+            assertThat(requests).hasSize(totalAttempts).containsOnly(requests.getFirst());
+            assertThat(requests.getFirst().path("dedupeKey").asText()).isNotBlank();
+            assertThat(Instant.parse(requests.getFirst().path("occurredAt").asText())).isEqualTo(at);
+        } finally { server.stop(0); }
+    }
+
+    private static void rereadCheckpoint(ScopedPipelineStateStore store, PipelineIntentScope scope,
+            CloudProductOutcomes outcomes, Semaphore processed) throws InterruptedException {
+        store.read(scope.pipelineId()).orElseThrow();
+        // The single sender handles this marker after it finishes any delivery triggered by the read.
+        outcomes.created();
+        assertThat(processed.tryAcquire(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    private static Map<String, Object> validReceipt(JsonNode body) {
+        return Map.of("code", "ok", "data", Map.of("source", "cluster", "type", body.path("type").asText(),
+                "schemaVersion", 1, "id", "123456789012345678901234", "orgId", "123456789012345678901235",
+                "dedupeKey", body.path("dedupeKey").asText(), "payload", Map.of("clusterId", "012345678901234567890123")));
     }
 
     private static CloudProperties start(HttpServer server) throws Exception {

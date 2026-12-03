@@ -9,6 +9,7 @@ import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.slf4j.LoggerFactory;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Instant;
 import java.util.Date;
 import java.util.Map;
@@ -27,19 +28,22 @@ import java.util.concurrent.TimeUnit;
 final class CloudProductOutcomes implements AutoCloseable {
     private static final org.slf4j.Logger LOG = LoggerFactory.getLogger(CloudProductOutcomes.class);
     private static final int HISTORY_LIMIT = 4096;
+    private enum Delivery { ACCEPTED, PERMANENTLY_REJECTED, RETRYABLE }
     private final CloudRuntimeSettings settings;
+    private final Clock clock;
     private final Set<String> inFlight = new HashSet<>();
-    // A confirmed occurrence stays suppressed until eviction. A failed one may retry on a later read.
+    // Accepted and permanently rejected keys stay suppressed until eviction. Transient failures have a retry deadline.
     private final LinkedHashMap<String, Instant> retryAfter = new LinkedHashMap<>(128, 0.75f, true);
     private final AtomicLong dropped = new AtomicLong();
     private final AtomicLong unconfirmed = new AtomicLong();
     private final ThreadPoolExecutor sender;
 
     CloudProductOutcomes(CloudRuntimeSettings settings) {
-        this(settings, 256);
+        this(settings, 256, Clock.systemUTC());
     }
 
-    CloudProductOutcomes(CloudRuntimeSettings settings, int capacity) {
+    CloudProductOutcomes(CloudRuntimeSettings settings, int capacity, Clock clock) {
+        this.clock = clock;
         this.settings = settings;
         sender = new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(capacity),
                 Thread.ofPlatform().daemon().name("cloud-product-outcomes").factory(), new ThreadPoolExecutor.AbortPolicy());
@@ -76,49 +80,51 @@ final class CloudProductOutcomes implements AutoCloseable {
         if (repeatable && !reserve(key)) return;
         try {
             sender.execute(() -> {
-                boolean accepted = false;
+                Delivery delivery = Delivery.RETRYABLE;
                 try {
                     var body = new ClusterEventRequest().type("cluster.product." + event)
                             .severity(ClusterEventRequest.SeverityEnum.INFO).occurredAt(Date.from(at)).dedupeKey(key).payload(params);
-                    accepted = deliver(body);
-                    if (!accepted) noteLoss(unconfirmed, "unconfirmed", event);
+                    delivery = deliver(body);
+                    if (delivery != Delivery.ACCEPTED) noteLoss(unconfirmed, "unconfirmed", event);
                 } finally {
-                    if (repeatable) finish(key, accepted);
+                    if (repeatable) finish(key, delivery);
                 }
             });
         } catch (RejectedExecutionException unavailable) {
-            if (repeatable) finish(key, false);
+            if (repeatable) finish(key, Delivery.RETRYABLE);
             noteLoss(dropped, "queue rejected", event);
         }
     }
 
     private synchronized boolean reserve(String key) {
         Instant after = retryAfter.get(key);
-        if (after != null && Instant.now().isBefore(after)) return false;
+        if (after != null && clock.instant().isBefore(after)) return false;
         return inFlight.add(key);
     }
 
-    private synchronized void finish(String key, boolean accepted) {
+    private synchronized void finish(String key, Delivery delivery) {
         inFlight.remove(key);
-        retryAfter.put(key, accepted ? Instant.MAX : Instant.now().plusSeconds(30));
+        retryAfter.put(key, delivery == Delivery.RETRYABLE ? clock.instant().plusSeconds(30) : Instant.MAX);
         if (retryAfter.size() > HISTORY_LIMIT) retryAfter.pollFirstEntry();
     }
 
-    private boolean deliver(ClusterEventRequest body) {
+    private Delivery deliver(ClusterEventRequest body) {
         for (int attempt = 0; attempt < 2 && !Thread.currentThread().isInterrupted(); attempt++) {
             try (var transport = HttpClients.custom().disableRedirectHandling().disableAutomaticRetries().build()) {
                 var client = new CloudAlertSdkChannel.BoundedApiClient(transport)
                         .setBasePath(settings.baseUrl().toString()).setConnectTimeout(3000).setReadTimeout(3000);
                 var receipt = new C2ClusterEventsApi(client).ingestClusterEvent(settings.clusterId(), body, "Bearer " + settings.token());
-                if (CloudAlertSdkChannel.eventReceiptMatches(receipt, body, settings.clusterId())) return true;
+                if (CloudAlertSdkChannel.eventReceiptMatches(receipt, body, settings.clusterId())) return Delivery.ACCEPTED;
             } catch (ApiException unavailable) {
                 int status = unavailable.getCode();
-                if (status > 0 && status < 500 && status != 408 && status != 429) break;
+                if (status > 0 && status < 500 && status != 408 && status != 429) {
+                    return status >= 400 ? Delivery.PERMANENTLY_REJECTED : Delivery.RETRYABLE;
+                }
             } catch (java.io.IOException unavailable) {
                 // Closing the transport can fail before a receipt is confirmed.
             }
         }
-        return false;
+        return Delivery.RETRYABLE;
     }
 
     private static void noteLoss(AtomicLong counter, String reason, String event) {
