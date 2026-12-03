@@ -3,6 +3,9 @@
 
 from pathlib import Path
 import runpy
+import copy
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -116,6 +119,62 @@ class CandidatePlacement(unittest.TestCase):
         row.update(assignment_source='manual', specified_by='Fixture', scope='Class', reason=None)
         with self.assertRaisesRegex(ValueError, 'Missing source or reason'):
             review_policy(policy, {'sha256': 'current'}, {key}, active=active)
+
+
+
+    def test_review_can_resolve_automatic_legacy_provenance(self):
+        key = ('app', 'example.CoreTest', '')
+        active = {key: {'nightly': 'feature', 'assignment_source': 'pending_review'}}
+        row = selector(key) | {'assignment_source': 'auto', 'nightly': 'basic', 'level': 'L3',
+                               'reason': 'Core promise.', 'rule_id': 'B-CORE', 'rule_revision': RULE_REVISION,
+                               'previous_assignment': {'nightly': 'feature', 'assignment_source': 'pending_review'},
+                               'provenance_review': {'assignment_source': 'auto', 'reviewed_by': 'Fixture reviewer',
+                                                     'reason': 'Original assignment followed the automatic rule.',
+                                                     'evidence': 'https://example.invalid/review/1',
+                                                     'baseline_policy_sha256': 'current', 'nightly': 'feature'}}
+        policy = {'schema': 2, 'status': 'review_only', 'rules_revision': RULE_REVISION,
+                  'baseline': {'policy_sha256': 'current'},
+                  'unlisted_tests': {'execution': 'inherit_baseline'}, 'assignments': [row]}
+        reviewed = review_policy(policy, {'sha256': 'current'}, {key}, active=active)
+        self.assertEqual(coverage_report({key}, reviewed, active)['blocked_provenance_moves'], [])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'Witness.java').write_text('class Witness {}')
+            facts = selector(key) | {'boundary': 'product', 'behavior': 'core', 'coverage_relation': 'gap',
+                                     'promise': 'Core promise.', 'evidence': [{'path': 'Witness.java', 'line': 1}]}
+            result = recommend(root, [facts], {key}, reviewed, active)['recommendations'][0]
+            self.assertEqual(result['recommended_stage'], 'basic')
+            self.assertEqual(result['assignment_source'], 'auto')
+        for field in ('reviewed_by', 'reason', 'evidence', 'baseline_policy_sha256', 'nightly'):
+            invalid = copy.deepcopy(policy)
+            invalid['assignments'][0]['provenance_review'][field] = ''
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                review_policy(invalid, {'sha256': 'current'}, {key}, active=active)
+        del row['provenance_review']
+        with self.assertRaises(ValueError):
+            review_policy(policy, {'sha256': 'current'}, {key}, active=active)
+        row['execution_disposition'] = 'preserve_baseline_pending_provenance'
+        row.update(assignment_source='manual', specified_by='Fixture', scope='Class')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'Witness.java').write_text('class Witness {}')
+            facts = selector(key) | {'boundary': 'product', 'behavior': 'core', 'coverage_relation': 'gap',
+                                     'promise': 'Core promise.', 'evidence': [{'path': 'Witness.java', 'line': 1}]}
+            result = recommend(root, [facts], {key}, {key: row}, active)['recommendations'][0]
+            self.assertEqual(result['disposition'], 'provenance_review_required')
+            self.assertEqual(result['effective_stage'], 'feature')
+            self.assertEqual(result['previous_candidate']['reason'], 'Core promise.')
+        row.pop('previous_assignment')
+        with self.assertRaisesRegex(ValueError, 'preservation disposition'):
+            review_policy(policy, {'sha256': 'current'}, {key}, active={key: {'nightly': 'feature', 'assignment_source': 'auto'}})
+
+    def test_candidate_argument_is_rejected_by_active_commands(self):
+        script = Path(__file__).with_name('test-classification.py')
+        for command in ('check', 'inspect'):
+            result = subprocess.run([sys.executable, str(script), command, '--candidate', '/missing.json'],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('--candidate is only used', result.stderr)
 
 
 if __name__ == '__main__':

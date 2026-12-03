@@ -4,6 +4,7 @@
 import importlib.util
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -13,6 +14,8 @@ sys.path.insert(0, str(HERE))
 spec = importlib.util.spec_from_file_location('triage_report', HERE / 'nightly-triage-report.py')
 report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
+OBJECT_TEXT = report.object_text
+INCLUDES_REPAIR = report.includes_repair
 REPOSITORY = 'example/project'
 SHA = 'a' * 40
 REPAIR = 'b' * 40
@@ -92,7 +95,7 @@ class ReportTests(unittest.TestCase):
     def test_different_runtime_mode_cannot_pass_original_scope(self):
         ref = self.add_run(2)
         self.add_case(2, mode='IN_PROCESS')
-        self.assertEqual('method_passed_execution_mode_unverified', self.acceptance(ref)['status'])
+        self.assertEqual('scope_mismatch', self.acceptance(ref)['status'])
 
     def test_feature_case_uses_feature_when_basic_is_newer(self):
         original = self.add_run(1)
@@ -177,9 +180,101 @@ class ReportTests(unittest.TestCase):
         self.db.execute("UPDATE test_case SET execution_mode = ''")
         self.assertEqual('method_passed_execution_mode_unverified', self.acceptance(ref)['status'])
         self.db.execute("UPDATE test_case SET execution_mode = 'IN_PROCESS'")
-        self.assertEqual('method_passed_execution_mode_unverified', self.acceptance(ref)['status'])
+        self.assertEqual('scope_mismatch', self.acceptance(ref)['status'])
         self.source_mock.return_value = 'class ScenarioIT { @Test void recovers(Path value) {} }'
         self.assertEqual('scope_mismatch', self.acceptance(ref)['status'])
+
+    def test_git_timeouts_are_unknown_evidence(self):
+        with patch.object(report.subprocess, 'run', side_effect=subprocess.TimeoutExpired('git', 30)):
+            self.assertIsNone(OBJECT_TEXT(HERE, SHA, 'app/Test.java'))
+            self.assertIsNone(INCLUDES_REPAIR(HERE, REPAIR, SHA))
+        ref = self.add_run(2)
+        self.add_case(2, mode='REAL_PROCESS')
+        self.source_mock.return_value = None
+        result = self.acceptance(ref)
+        self.assertEqual('identity_evidence_unavailable', result['status'])
+        self.assertEqual(['source_evidence_unavailable'], result['identity_evidence_gaps'])
+
+    def test_missing_default_branch_does_not_confirm_a_plan(self):
+        ref = self.add_run(2)
+        self.add_case(2, mode='REAL_PROCESS')
+        record = self.records[(REPOSITORY, '2', 1)]
+        record['repository'].pop('default_branch')
+        record['run'].pop('head_branch')
+        self.assertEqual('not_a_confirmed_planned_attempt', self.acceptance(ref)['status'])
+
+    def test_conflicting_mode_does_not_establish_original_failure(self):
+        original = self.add_run(1, conclusion='failure')
+        self.add_case(1, mode='IN_PROCESS', status='failure')
+        result = report.read_original(self.db, HERE, REPOSITORY,
+                                      {'original': original, 'selector': self.target})
+        self.assertEqual('missing_or_ambiguous_failure', result['status'])
+
+    def test_only_the_active_target_class_provider_binds_enum_order(self):
+        self.target.update(binding='tiers_enum', enum_source='Tiers.java')
+        ref = self.add_run(2)
+        self.add_case(2)
+        self.db.execute("UPDATE case_result SET raw_name = 'recovers[2]'")
+        self.db.execute("UPDATE test_case SET name = 'recovers[2]'")
+        old = '@ParameterizedTest @EnumSource(Tiers.class) void recovers(Tiers tier) {}'
+        current = '@ParameterizedTest @MethodSource("tiers") void recovers(Tiers tier) {}'
+        variants = ('class ScenarioIT { /* ' + old + ' */ ' + current + ' }',
+                    'class ScenarioIT { String stale = "' + old + '"; ' + current + ' }',
+                    'class OtherIT { ' + old + ' } class ScenarioIT { ' + current + ' }',
+                    'class ScenarioIT { class Nested { ' + old + ' } ' + current + ' }',
+                    'class ScenarioIT { @ValueSource(strings={"first"}) ' + old + ' }',
+                    'class ScenarioIT { @MethodSource("tiers") ' + old + ' }',
+                    'class ScenarioIT { @CustomCases ' + old + ' }')
+        for source in variants:
+            with self.subTest(source=source):
+                self.source_mock.side_effect = lambda repo, sha, path: (
+                    'enum Tiers { IN_PROCESS(InProcessServer::start), REAL_PROCESS(RealProcessServer::start); }'
+                    if path == 'Tiers.java' else source)
+                self.assertEqual('scope_mismatch', self.acceptance(ref)['status'])
+
+    def test_original_missing_module_requires_substantiated_job_pins(self):
+        ref = self.add_run(1, conclusion='failure')
+        self.add_case(1, mode='REAL_PROCESS', status='failure')
+        self.db.execute("UPDATE test_case SET module = ''")
+        ref.update(job_id='1', report_key='app/TEST-example.ScenarioIT.xml')
+        case = {'original': ref, 'selector': self.target}
+        self.assertEqual('missing_or_ambiguous_failure', report.read_original(
+            self.db, HERE, REPOSITORY, case)['status'])
+        ref['job_binding_evidence'] = {'url': 'https://github.com/wrong/repo/actions/runs/1/job/1',
+                                     'basis': 'Pinned report', 'module': 'app', 'report_key': ref['report_key']}
+        self.assertEqual('missing_or_ambiguous_failure', report.read_original(
+            self.db, HERE, REPOSITORY, case)['status'])
+        ref['job_binding_evidence']['url'] = f'https://github.com/{REPOSITORY}/actions/runs/1/job/1'
+        self.assertEqual('observed_failure', report.read_original(self.db, HERE, REPOSITORY, case)['status'])
+
+    def test_explicit_plan_must_follow_the_original(self):
+        original = self.add_run(3, conclusion='failure')
+        self.add_case(3, mode='REAL_PROCESS', status='failure')
+        before = self.add_run(2)
+        self.add_case(2, mode='REAL_PROCESS')
+        result = report.issue_report(self.db, HERE, {
+            'repository': REPOSITORY, 'issue': 'issue/1', 'repair_pr': 'pull/2', 'repair_merge_sha': REPAIR,
+            'cases': [{'selector': self.target, 'original': original, 'planned_runs': [before]}],
+        }, self.records)
+        self.assertEqual(0, result['planned_originals_passed'])
+        self.assertEqual('planned_attempt_not_after_original', result['cases'][0]['planned_acceptance'][0]['status'])
+        result = report.issue_report(self.db, HERE, {
+            'repository': REPOSITORY, 'issue': 'issue/1', 'repair_pr': 'pull/2', 'repair_merge_sha': REPAIR,
+            'cases': [{'selector': self.target, 'original': original,
+                       'planned_runs': [{'run': '99', 'attempt': 1}]}],
+        }, self.records)
+        self.assertEqual('missing_archive', result['cases'][0]['planned_acceptance'][0]['status'])
+
+    def test_method_pass_count_does_not_drop_when_mode_evidence_improves(self):
+        original = self.add_run(1, conclusion='failure')
+        after = self.add_run(2)
+        self.add_case(2, mode='REAL_PROCESS')
+        result = report.issue_report(self.db, HERE, {
+            'repository': REPOSITORY, 'issue': 'issue/1', 'repair_pr': 'pull/2', 'repair_merge_sha': REPAIR,
+            'cases': [{'selector': self.target, 'original': original, 'planned_runs': [after]}],
+        }, self.records)
+        self.assertEqual(0, result['planned_originals_passed'])
+        self.assertEqual(1, result['planned_methods_passed'])
 
     def test_temp_directory_injection_preserves_enum_invocation_identity(self):
         self.source_mock.side_effect = lambda repo, sha, path: (

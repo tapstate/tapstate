@@ -99,6 +99,42 @@ class CandidateScopeTest(unittest.TestCase):
             with self.subTest(plan=plan), self.assertRaises(ValueError):
                 candidate.baseline_evidence(self.root, inputs, plan)
 
+    def test_baseline_includes_tracked_tests_hidden_by_export_attributes(self):
+        self.put('.gitattributes', 'app/src/test/java/sample/OrdinaryTest.java export-ignore\n')
+        self.git('add', '.gitattributes')
+        self.git('commit', '-qm', 'Exclude a tracked test from archives')
+        sha = self.git('rev-parse', 'HEAD').strip()
+        baseline = self.plan | {'source_sha': sha}
+        self.assertEqual('source_rediscovered',
+                         candidate.baseline_evidence(self.root, {'source_read_sha': sha}, baseline)['status'])
+
+    def test_commented_benchmark_command_does_not_prove_discovery(self):
+        self.put('.github/workflows/ci.yml',
+                 f'jobs:\n  catalog-scripts:\n    steps:\n      - name: Documentation\n'
+                 f'        # run: {candidate.BENCHMARK_COMMAND}\n        run: echo documentation\n')
+        self.git('commit', '-qam', 'Record a commented benchmark command')
+        before = self.git('rev-parse', 'HEAD').strip()
+        self.put('benchmarks/src/test/test_example.py',
+                 'from unittest import TestCase\nclass Example(TestCase):\n def test_contract(self): pass\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Add a benchmark test')
+        sha = self.git('rev-parse', 'HEAD').strip()
+        inputs = {'merge_base': before, 'head': sha, 'source_read_sha': sha}
+        *_, suite_present = candidate.analyze(self.root, inputs, self.plan, 'java')
+        self.assertFalse(suite_present)
+
+    def test_changed_shared_python_input_preserves_benchmark_suite_fallback(self):
+        self.put('benchmarks/src/test/helpers.py', 'def fixture(): return 1\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Add a shared fixture')
+        before = self.git('rev-parse', 'HEAD').strip()
+        self.put('benchmarks/src/test/helpers.py', 'def fixture(): return 2\n')
+        self.git('commit', '-qam', 'Change the fixture only')
+        sha = self.git('rev-parse', 'HEAD').strip()
+        inputs = {'merge_base': before, 'head': sha, 'source_read_sha': sha}
+        _, _, _, fallbacks, _ = candidate.analyze(self.root, inputs, self.plan, 'java')
+        self.assertIn('benchmark_suite', {row['scope'] for row in fallbacks})
+
     def test_method_source_provider_and_changed_ordinary_method_are_both_selected(self):
         code = '''class ProviderTest {
  @ParameterizedTest @MethodSource("values") void matrix(int value) {}
@@ -241,6 +277,52 @@ class CandidateScopeTest(unittest.TestCase):
         methods, _, fallback = candidate.java_candidates('java', 'FixtureTest.java', code, {2})
         self.assertEqual(['changed'], methods)
         self.assertEqual('', fallback)
+
+    def test_custom_lifecycle_annotation_requires_conservative_fallback(self):
+        old = ('class FixtureTest {\n @Reset void setup() {}\n'
+               ' @Test void changed() {}\n @Test void other() {}\n}')
+        new = old.replace('@Reset', '@Deprecated')
+        for current, prior in ((old, None), (new, old)):
+            with self.subTest(prior=prior):
+                methods, _, fallback = candidate.java_candidates(
+                    'java', 'FixtureTest.java', current, {2, 3}, previous_code=prior, previous_lines={2, 3})
+                self.assertEqual([], methods)
+                self.assertTrue(fallback)
+
+    def test_unchanged_nested_helper_preserves_indirect_test(self):
+        code = ('class FixtureTest {\n static int seed() { return 3; }\n'
+                ' static class Helper { static int value() { return seed(); } }\n'
+                ' @Test void direct() { seed(); }\n @Test void indirect() { Helper.value(); }\n}')
+        methods, _, fallback = candidate.java_candidates('java', 'FixtureTest.java', code, {2, 4})
+        self.assertEqual([], methods)
+        self.assertTrue(fallback)
+
+    def test_replacing_a_previous_shared_field_requires_class_fallback(self):
+        before = ('class FixtureTest extends Parent {\n int value = 3;\n'
+                  ' @Test void indirect() { use(value); }\n}')
+        after = before.replace('int value = 3;', '@Test void added() {}')
+        methods, _, fallback = candidate.java_candidates(
+            'java', 'FixtureTest.java', after, {2}, previous_code=before, previous_lines={2})
+        self.assertEqual([], methods)
+        self.assertTrue(fallback)
+
+    def test_unreadable_or_malformed_inputs_still_emit_fallback(self):
+        for event, baseline in ((None, '{}'), ('{', '{}'), ('{}', None), ('{}', '{')):
+            with self.subTest(event=event, baseline=baseline):
+                for file, content in (('event.json', event), ('baseline.json', baseline)):
+                    if content is None:
+                        (self.root / file).unlink(missing_ok=True)
+                    else:
+                        self.put(file, content)
+                args = ['candidate', '--event-inputs', str(self.root / 'event.json'),
+                        '--baseline-plan', str(self.root / 'baseline.json')]
+                with patch('sys.argv', args), redirect_stdout(io.StringIO()) as output:
+                    candidate.main()
+                report = json.loads(output.getvalue())
+                self.assertEqual('unavailable', report['candidate_analysis']['status'])
+                self.assertEqual('baseline_unverified', report['comparison']['status'])
+                self.assertEqual('existing_required_ci', report['fallback_ranges'][0]['scope'])
+                self.assertEqual(baseline is not None, 'baseline_plan_sha256' in report)
 
     def test_report_distinguishes_analysis_failure_from_annotation_failure(self):
         self.put('event.json', '{}')

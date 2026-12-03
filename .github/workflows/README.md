@@ -350,6 +350,30 @@ placements. A row whose `previous_assignment.assignment_source` is
 records the new semantic rule while the prior placement stays effective until
 its provenance is reviewed. `check-candidate` reports proposed counts separately
 from `effective_nightly_counts` and lists `blocked_provenance_moves`.
+A maintainer can resolve a prior automatic assignment by adding a
+`provenance_review` object to the candidate row. Retain the original
+`previous_assignment` as audit evidence. Record `assignment_source: "auto"`,
+`nightly` matching the current baseline stage, `baseline_policy_sha256`
+matching the active policy digest, and nonblank `reviewed_by`, `reason`, and
+`evidence` identifying the review and its supporting record. Remove
+`execution_disposition` only after recording that review. The validator checks
+the binding and required fields. The PR reviewer verifies the reviewer's
+authority and the referenced evidence. An unresolved prior manual override
+continues through explicit manual placement review. The tool accepts automatic
+provenance resolution only, and leaves active execution under the active policy.
+For example, a reconciled candidate row can carry this review record:
+
+```json
+"provenance_review": {
+  "assignment_source": "auto",
+  "nightly": "feature",
+  "baseline_policy_sha256": "<active policy digest>",
+  "reviewed_by": "<maintainer>",
+  "reason": "<why the earlier assignment was automatic>",
+  "evidence": "<review record URL or repository location>"
+}
+```
+
 The runtime still reads
 [ci-test-classification.json](../ci-test-classification.json), which accepts
 `R-BASIC` and `R-FEATURE` reasons.

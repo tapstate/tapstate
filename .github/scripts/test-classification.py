@@ -21,6 +21,8 @@ def main():
     parser.add_argument('--candidate', type=Path, help='Review-only policy to inspect or use for recommendation.')
     parser.add_argument('--facts', type=Path, help='JSON code evidence for the recommend command.')
     args = parser.parse_args()
+    if args.candidate is not None and args.command not in ('recommend', 'check-candidate'):
+        parser.error('--candidate is only used by recommend and check-candidate.')
     if (args.command == 'recommend') != (args.facts is not None):
         parser.error('--facts is required for recommend and only used by that command.')
     root = args.root.resolve()

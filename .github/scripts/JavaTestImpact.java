@@ -29,6 +29,11 @@ class JavaTestImpact {
     private static final Set<String> LIFECYCLE = Set.of(
             "Before", "After", "BeforeClass", "AfterClass", "BeforeEach", "AfterEach", "BeforeAll", "AfterAll");
     private static final Set<String> SUITE_STRUCTURE = Set.of("Nested", "Suite", "RunWith", "TestInstance");
+    private static final Set<String> METHOD_METADATA = Set.of(
+            "Override", "Deprecated", "SuppressWarnings", "SafeVarargs",
+            "DisplayName", "Tag", "Tags", "Disabled",
+            "MethodSource", "EnumSource", "ValueSource", "CsvSource", "CsvFileSource",
+            "ArgumentsSource", "ArgumentsSources", "NullSource", "EmptySource", "NullAndEmptySource");
 
     record Method(String name, boolean test, boolean shared, Set<String> dependencies) {}
 
@@ -41,8 +46,8 @@ class JavaTestImpact {
         try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(System.in))) {
             for (var line : reader.lines().toList()) changed.add(Long.parseLong(line));
         }
-        if (args.length > 1 && previousLifecycleChanged(args[1], args[2])) {
-            System.out.println("fallback\tA previous lifecycle declaration requires the whole class.");
+        if (args.length > 1 && previousSharedDeclarationChanged(args[1], args[2])) {
+            System.out.println("fallback\tA previous shared declaration requires the whole class.");
             return;
         }
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
@@ -85,7 +90,7 @@ class JavaTestImpact {
                     providers.stream().filter(provider -> !declaredMethods.contains(provider))
                             .forEach(unresolvedProviders::add);
                     dependencies.addAll(providers);
-                    boolean shared = methodName.equals("<init>") || annotations.stream().anyMatch(LIFECYCLE::contains);
+                    boolean shared = needsClassScope(method, annotations);
                     methods.add(new Method(methodName, annotations.stream().anyMatch(TESTS::contains), shared, dependencies));
                     if (touched && shared) {
                         classFallback = true;
@@ -94,8 +99,10 @@ class JavaTestImpact {
                     }
                 } else if (member instanceof ClassTree nested) {
                     var annotations = annotationNames(nested.getModifiers().getAnnotations());
+                    var dependencies = references(nested);
+                    sharedDependencies.addAll(dependencies);
                     if (annotations.stream().anyMatch(SUITE_STRUCTURE::contains)) classFallback = true;
-                    if (touched || references(nested).stream().anyMatch(dirtyImports::contains)) {
+                    if (touched || dependencies.stream().anyMatch(dirtyImports::contains)) {
                         seeds.add(nested.getSimpleName().toString());
                     }
                 } else {
@@ -130,7 +137,7 @@ class JavaTestImpact {
                 return;
             }
             if (sharedDependencies.stream().anyMatch(impacted::contains)) {
-                System.out.println("fallback\tA changed dependency reaches a shared initializer.");
+                System.out.println("fallback\tA changed dependency reaches a shared initializer or nested helper.");
                 return;
             }
             System.out.println("seeds\t" + String.join(",", seeds));
@@ -139,7 +146,12 @@ class JavaTestImpact {
         }
     }
 
-    private static boolean previousLifecycleChanged(String path, String changedLines) throws Exception {
+    private static boolean needsClassScope(MethodTree method, Set<String> annotations) {
+        return method.getName().contentEquals("<init>") || annotations.stream().anyMatch(annotation ->
+                LIFECYCLE.contains(annotation) || (!TESTS.contains(annotation) && !METHOD_METADATA.contains(annotation)));
+    }
+
+    private static boolean previousSharedDeclarationChanged(String path, String changedLines) throws Exception {
         var changed = new TreeSet<Long>();
         if (!changedLines.isEmpty()) {
             for (String line : changedLines.split(",")) changed.add(Long.parseLong(line));
@@ -155,11 +167,11 @@ class JavaTestImpact {
                     .map(ClassTree.class::cast).toList();
             if (diagnostics.getDiagnostics().stream().anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR)
                     || classes.size() != 1) return true;
+            var unmatched = new TreeSet<>(changed);
             for (Tree member : classes.get(0).getMembers()) {
-                if (member instanceof MethodTree method
-                        && (method.getName().contentEquals("<init>")
-                            || annotationNames(method.getModifiers().getAnnotations()).stream().anyMatch(LIFECYCLE::contains))
-                        && consume(tree, positions, member, changed, new TreeSet<>(changed))) return true;
+                boolean shared = !(member instanceof MethodTree method)
+                        || needsClassScope(method, annotationNames(method.getModifiers().getAnnotations()));
+                if (shared && consume(tree, positions, member, changed, unmatched)) return true;
             }
             return false;
         }

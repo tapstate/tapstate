@@ -6,16 +6,16 @@ import ast
 from collections import Counter, deque
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import re
 import subprocess
 import tempfile
-import tarfile
 from types import SimpleNamespace
 
 
-RULE_REVISION = '2026-12-03-r3'
+RULE_REVISION = '2026-12-03-r4'
 JAVA_PROBE = Path(__file__).resolve().with_name('JavaTestImpact.java')
 CLASSIFICATION = JAVA_PROBE.parent.parent / 'ci-test-classification.candidate.json'
 BENCHMARK_COMMAND = 'python3 -B -m unittest discover -s benchmarks/src/test'
@@ -71,6 +71,36 @@ def resolve_inputs(root, event, baseline):
     }
 
 
+def materialize_tracked_sources(root, sha, snapshot, policy_paths):
+    sources = []
+    for entry in git(root, 'ls-tree', '-rz', sha).split('\0'):
+        if not entry:
+            continue
+        fields, path = entry.split('\t', 1)
+        if not (path == 'pom.xml' or path.endswith('/pom.xml') or '/src/test/java/' in path
+                or path.startswith('e2e/examples/') or path in policy_paths):
+            continue
+        mode, kind, oid = fields.split()
+        relative = Path(path)
+        if relative.is_absolute() or '..' in relative.parts or kind != 'blob' or mode not in {'100644', '100755'}:
+            raise ValueError(f'Unsupported baseline source path: {path}')
+        sources.append((oid, snapshot / relative))
+    result = subprocess.run(['git', '-C', str(root), 'cat-file', '--batch'],
+                            input=''.join(f'{oid}\n' for oid, _ in sources).encode('ascii'),
+                            capture_output=True, check=True, timeout=45)
+    with io.BytesIO(result.stdout) as blobs:
+        for oid, target in sources:
+            fields = blobs.readline().decode('ascii').split()
+            if len(fields) != 3 or fields[:2] != [oid, 'blob'] or not fields[2].isdigit():
+                raise ValueError('Git did not return the expected tracked baseline blob.')
+            length = int(fields[2])
+            content = blobs.read(length)
+            if len(content) != length or blobs.read(1) != b'\n':
+                raise ValueError('Git returned an incomplete tracked baseline blob.')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+
+
 def baseline_evidence(root, inputs, baseline):
     """Rediscover source independently using the trusted current shard reader."""
     spec = importlib.util.spec_from_file_location('candidate_shards', JAVA_PROBE.with_name('_ci-shards.py'))
@@ -89,24 +119,8 @@ def baseline_evidence(root, inputs, baseline):
         shards.require(shard['required_exec'] == shards.execs(shard['tests']), 'invalid baseline coverage manifest')
     with tempfile.TemporaryDirectory(prefix='pr-baseline-source-') as directory:
         snapshot = Path(directory).resolve()
-        archive_path = snapshot / 'source.tar'
-        paths = git(root, 'ls-tree', '-r', '--name-only', inputs['source_read_sha']).splitlines()
-        required_paths = [path for path in paths if path == 'pom.xml' or path.endswith('/pom.xml')
-                          or '/src/test/java/' in path or path.startswith('e2e/examples/')
-                          or path in (shards.FAST_TESTS_PATH, shards.FAST_LAYOUT_PATH)]
-        with archive_path.open('wb') as output:
-            subprocess.run(['git', '-C', str(root), 'archive', inputs['source_read_sha'], '--', *required_paths],
-                           stdout=output, stderr=subprocess.PIPE, check=True, timeout=45)
-        with tarfile.open(archive_path) as archive:
-            for member in archive:
-                target = snapshot / member.name
-                shards.require(not Path(member.name).is_absolute() and '..' not in Path(member.name).parts,
-                               'unsafe baseline source path')
-                if member.isdir():
-                    continue
-                shards.require(member.isfile(), 'unsupported linked baseline source')
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(archive.extractfile(member).read())
+        materialize_tracked_sources(root, inputs['source_read_sha'], snapshot,
+                                    {shards.FAST_TESTS_PATH, shards.FAST_LAYOUT_PATH})
         discovered = shards.fast_tests(snapshot, shards.discover(snapshot))
         shards.require(shards.cohort(discovered) == baseline['cohort_hash'],
                        'baseline differs from independently discovered fast selection')
@@ -276,6 +290,25 @@ def fixture_consumers(root, tested, path):
     return sorted(tests), not pending
 
 
+def has_benchmark_discovery(workflow):
+    # Recognize the direct run step in the checked-in catalog job. Other YAML
+    # forms are unknown until their execution can be established independently.
+    in_catalog = in_steps = False
+    direct_run = re.compile(
+        r"""(?:        |      - )run:[ \t]+(?P<quote>['"]?)"""
+        + re.escape(BENCHMARK_COMMAND) + r'(?P=quote)(?:[ \t]+#.*)?[ \t]*'
+    )
+    for line in workflow.splitlines():
+        if re.match(r'^  [^ #]', line):
+            in_catalog = line.rstrip() == '  catalog-scripts:'
+            in_steps = False
+        if in_catalog and re.match(r'^    [^ #]', line):
+            in_steps = line.rstrip() == '    steps:'
+        if in_steps and direct_run.fullmatch(line):
+            return True
+    return False
+
+
 def analyze(root, inputs, baseline, java):
     before, head, tested = (inputs[key] for key in ('merge_base', 'head', 'source_read_sha'))
     changed = changed_paths(root, before, head)
@@ -283,8 +316,11 @@ def analyze(root, inputs, baseline, java):
     candidates, gaps, fallbacks = [], [], []
     python_tests, python_production = {}, {}
     java_consumers = {}
-    suite_present = BENCHMARK_COMMAND in source(root, tested, '.github/workflows/ci.yml')
+    suite_present = has_benchmark_discovery(source(root, tested, '.github/workflows/ci.yml'))
+    benchmark_fallback = False
     for status, path in changed:
+        benchmark_fallback |= path.startswith('benchmarks/src/test/') or (
+            path.startswith('benchmarks/') and path.endswith('.py'))
         if status not in ('A', 'M') or path in merged_changes:
             gaps.append({'path': path, 'reason': 'Deletion or merge-adjusted source needs broader impact review.'})
             continue
@@ -403,7 +439,7 @@ def analyze(root, inputs, baseline, java):
             gaps.append({'path': path, 'changed_symbols': sorted(symbols),
                          'reason': 'Changed unittest matches do not prove coverage of all production consumers.',
                          'scope': 'benchmark_suite'})
-    if python_tests or python_production:
+    if benchmark_fallback:
         fallbacks.append({'scope': 'benchmark_suite', 'command': BENCHMARK_COMMAND,
                           'reason': 'Preserve the discovery suite if production or fixture impact is not fully bounded.'})
     if not changed:
@@ -484,14 +520,14 @@ def main():
     parser.add_argument('--benchmark-run-count', type=int, help='Optional historical discovery-suite count from its job report')
     parser.add_argument('--java', default='java', help='JDK launcher used only for syntax parsing')
     args = parser.parse_args()
-    event = json.loads(args.event_inputs.read_text())
-    baseline_content = args.baseline_plan.read_bytes()
-    baseline = json.loads(baseline_content)
-    report = {
-        'mode': 'report_only', 'rule_revision': RULE_REVISION,
-        'baseline_plan_sha256': hashlib.sha256(baseline_content).hexdigest(),
-    }
+    report = {'mode': 'report_only', 'rule_revision': RULE_REVISION}
     try:
+        baseline_content = args.baseline_plan.read_bytes()
+        report['baseline_plan_sha256'] = hashlib.sha256(baseline_content).hexdigest()
+        baseline = json.loads(baseline_content)
+        event = json.loads(args.event_inputs.read_text())
+        if not isinstance(event, dict) or not isinstance(baseline, dict):
+            raise ValueError('Event and baseline inputs must be JSON objects.')
         inputs = resolve_inputs(args.repo, event, baseline)
         report['inputs'] = inputs
         report['baseline_evidence'] = baseline_evidence(args.repo, inputs, baseline)

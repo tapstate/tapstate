@@ -50,6 +50,15 @@ def selector(key):
     return fields
 
 
+def unresolved_provenance(row, current):
+    if row.get('provenance_review') is not None:
+        return False
+    return (row.get('assignment_source') == 'pending_review'
+            or row.get('previous_assignment', {}).get('assignment_source') == 'pending_review'
+            or current is not None and current.get('assignment_source') == 'pending_review'
+            and row.get('assignment_source') == 'auto')
+
+
 def review_policy(policy, baseline, inventory, *, require_current_revision=True, active=None):
     require(policy.get('schema') == 2 and policy.get('status') == 'review_only',
             'Expected a review-only classification candidate.')
@@ -75,12 +84,26 @@ def review_policy(policy, baseline, inventory, *, require_current_revision=True,
             require(current is not None and row['nightly'] == current['nightly'],
                     f'Pending candidate must preserve its active stage: {key}')
         previous = row.get('previous_assignment', {})
-        if (previous.get('assignment_source') == 'pending_review'
-                or current and current.get('assignment_source') == 'pending_review' and source == 'auto'):
+        review = row.get('provenance_review')
+        if review is not None:
+            require(isinstance(review, dict) and current is not None
+                    and previous.get('assignment_source') == 'pending_review'
+                    and previous.get('nightly') == current['nightly']
+                    and review.get('assignment_source') == 'auto'
+                    and review.get('nightly') == current['nightly']
+                    and review.get('baseline_policy_sha256') == baseline['sha256']
+                    and all(isinstance(review.get(field), str) and review[field].strip()
+                            for field in ('reviewed_by', 'reason', 'evidence')),
+                    f'Invalid automatic provenance review: {key}')
+        pending = unresolved_provenance(row, current)
+        if pending and source != 'pending_review':
             require(current is not None and previous.get('assignment_source') == 'pending_review'
                     and previous.get('nightly') == current['nightly']
                     and row.get('execution_disposition') == 'preserve_baseline_pending_provenance',
                     f'Unresolved previous placement must retain baseline execution: {key}')
+        if 'execution_disposition' in row:
+            require(pending and row['execution_disposition'] == 'preserve_baseline_pending_provenance',
+                    f'Invalid preservation disposition without unresolved provenance: {key}')
         if source == 'auto':
             rule = row.get('rule_id')
             require(isinstance(rule, str) and rule.strip() and row.get('rule_revision') == revision
@@ -142,20 +165,20 @@ def recommend(root, facts, inventory, existing, active):
             'evidence': case['evidence'],
             'promise': case.get('promise'),
         }
+        if ((previous and unresolved_provenance(previous, active.get(key)))
+                or previous is None and key in active and active[key]['assignment_source'] == 'pending_review'):
+            layer, rule = suggest(case)
+            result.append(decision | {'disposition': 'provenance_review_required',
+                                      'assignment_source': 'pending_review', 'level': layer,
+                                      'effective_stage': active.get(key, {}).get('nightly'),
+                                      'rule_recommendation': ({'stage': RULES[rule], 'rule_id': rule,
+                                                               'assignment_source': 'auto'} if rule else None),
+                                      'reason': 'Preserve the recorded placement until its source is established.'})
+            continue
         if previous and previous['assignment_source'] == 'manual':
             result.append(decision | {'disposition': 'preserve_manual',
                                       'assignment_source': 'manual', 'recommended_stage': previous['nightly'],
                                       'level': LAYERS.get(case.get('boundary')), 'reason': previous['reason']})
-            continue
-        if (previous and (previous['assignment_source'] == 'pending_review'
-                          or previous.get('previous_assignment', {}).get('assignment_source') == 'pending_review')) or (
-                previous is None and key in active and active[key]['assignment_source'] == 'pending_review'):
-            layer, rule = suggest(case)
-            result.append(decision | {'disposition': 'provenance_review_required',
-                                      'assignment_source': 'pending_review', 'level': layer,
-                                      'rule_recommendation': ({'stage': RULES[rule], 'rule_id': rule,
-                                                               'assignment_source': 'auto'} if rule else None),
-                                      'reason': 'Preserve the recorded placement until its source is established.'})
             continue
         layer, rule = suggest(case)
         if not rule:
