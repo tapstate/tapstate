@@ -33,6 +33,10 @@ class JavaTestImpact {
     record Method(String name, boolean test, boolean shared, Set<String> dependencies) {}
 
     public static void main(String[] args) throws Exception {
+        if (args.length != 1 && args.length != 3) {
+            System.out.println("fallback\tProvide a current source alone or both a previous source and its changed lines.");
+            return;
+        }
         var changed = new TreeSet<Long>();
         try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(System.in))) {
             for (var line : reader.lines().toList()) changed.add(Long.parseLong(line));
@@ -59,6 +63,7 @@ class JavaTestImpact {
             var unmatched = new TreeSet<>(changed);
             var seeds = new TreeSet<String>();
             var methods = new ArrayList<Method>();
+            var sharedDependencies = new HashSet<String>();
             var dirtyImports = new TreeSet<String>();
             var unresolvedProviders = new ArrayList<String>();
             boolean classFallback = false;
@@ -93,8 +98,10 @@ class JavaTestImpact {
                     if (touched || references(nested).stream().anyMatch(dirtyImports::contains)) {
                         seeds.add(nested.getSimpleName().toString());
                     }
-                } else if (touched || references(member).stream().anyMatch(dirtyImports::contains)) {
-                    classFallback = true;
+                } else {
+                    var dependencies = references(member);
+                    sharedDependencies.addAll(dependencies);
+                    if (touched || dependencies.stream().anyMatch(dirtyImports::contains)) classFallback = true;
                 }
             }
             if (!unresolvedProviders.isEmpty()) {
@@ -120,6 +127,10 @@ class JavaTestImpact {
             } while (impacted.size() != previous);
             if (methods.stream().anyMatch(method -> method.shared() && impacted.contains(method.name()))) {
                 System.out.println("fallback\tA changed dependency reaches a lifecycle or constructor declaration.");
+                return;
+            }
+            if (sharedDependencies.stream().anyMatch(impacted::contains)) {
+                System.out.println("fallback\tA changed dependency reaches a shared initializer.");
                 return;
             }
             System.out.println("seeds\t" + String.join(",", seeds));

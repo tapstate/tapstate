@@ -137,9 +137,16 @@ def signature_matches(repo, sha, row, scope):
     if not source or not all(marker in source for marker in scope.get('fixture_markers', [])):
         return None
     method = re.escape(scope['method'].split('(')[0])
+    # TempDir is injected by JUnit; it does not consume a provider value or ordinal.
+    # Keep other resolver parameters unsupported until their binding is established.
+    injected = (r'@(?:org\.junit\.jupiter\.api\.io\.)?TempDir\b'
+                r'(?:\([^()]*\))?\s+(?:final\s+)?'
+                r'(?:java\.nio\.file\.Path|java\.io\.File|Path|File)\s+\w+')
+    injected_tail = rf'(?:\s*,\s*{injected})*'
     if binding == 'fixed_fixture':
         # An empty archive field alone does not establish a non-parameterized invocation.
-        declaration = rf'@Test\b(?:(?!\bvoid\b|@ParameterizedTest)[^{{}}])*\bvoid\s+{method}\s*\(\s*\)'
+        declaration = (rf'@Test\b(?:(?!\bvoid\b|@ParameterizedTest)[^{{}}])*\bvoid\s+'
+                       rf'{method}\s*\(\s*(?:{injected}{injected_tail})?\s*\)')
         if (row['raw_name'] == scope['method'] and not row['parameter_key']
                 and re.search(declaration, source)):
             return ('junit_execution_mode' if row['execution_mode'] == scope['execution_mode']
@@ -149,8 +156,8 @@ def signature_matches(repo, sha, row, scope):
     if binding == 'tiers_enum':
         ordinal = INVOCATION_INDEX.search(row['raw_name'])
         declaration = (
-            rf'@ParameterizedTest\s*@EnumSource\(Tiers\.class\)\s*'
-            rf'(?:public\s+)?void\s+{method}\s*\(\s*Tiers\s+\w+\s*\)'
+            rf'@ParameterizedTest\s*@EnumSource\s*\(\s*(?:value\s*=\s*)?Tiers\s*\.\s*class\s*\)\s*'
+            rf'(?:public\s+)?void\s+{method}\s*\(\s*Tiers\s+\w+{injected_tail}\s*\)'
         )
         enum_source = object_text(repo, sha, scope['enum_source'])
         if not ordinal or not re.search(declaration, source) or not enum_source:

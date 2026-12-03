@@ -220,6 +220,28 @@ class CandidateScopeTest(unittest.TestCase):
                 self.assertEqual([], methods)
                 self.assertIn(reason, fallback)
 
+    def test_changed_helper_reaching_untouched_field_initializer_keeps_whole_class(self):
+        code = ('class FixtureTest {\n private final int value = build();\n'
+                ' int build() { return 3; }\n @Test void direct() { build(); }\n'
+                ' @Test void indirect() { use(value); }\n}')
+        methods, _, fallback = candidate.java_candidates('java', 'FixtureTest.java', code, {3, 4})
+        self.assertEqual([], methods)
+        self.assertIn('shared initializer', fallback)
+
+    def test_previous_source_without_changed_lines_falls_back_without_crashing(self):
+        self.put('Before.java', 'class FixtureTest { @BeforeEach void setup() {} @Test void check() {} }')
+        self.put('After.java', 'class FixtureTest { @Deprecated void setup() {} @Test void check() {} }')
+        result = subprocess.run(['java', str(HERE / 'JavaTestImpact.java'), str(self.root / 'After.java'),
+                                 str(self.root / 'Before.java')], input='1\n', text=True, capture_output=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn('fallback\t', result.stdout)
+
+    def test_ordinary_method_edit_still_selects_only_its_test(self):
+        code = 'class FixtureTest {\n @Test void changed() {}\n @Test void other() {}\n}'
+        methods, _, fallback = candidate.java_candidates('java', 'FixtureTest.java', code, {2})
+        self.assertEqual(['changed'], methods)
+        self.assertEqual('', fallback)
+
     def test_report_distinguishes_analysis_failure_from_annotation_failure(self):
         self.put('event.json', '{}')
         self.put('baseline.json', json.dumps(self.plan))

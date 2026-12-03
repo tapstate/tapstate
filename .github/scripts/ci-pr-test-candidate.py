@@ -15,7 +15,7 @@ import tarfile
 from types import SimpleNamespace
 
 
-RULE_REVISION = '2026-12-03-r2'
+RULE_REVISION = '2026-12-03-r3'
 JAVA_PROBE = Path(__file__).resolve().with_name('JavaTestImpact.java')
 CLASSIFICATION = JAVA_PROBE.parent.parent / 'ci-test-classification.candidate.json'
 BENCHMARK_COMMAND = 'python3 -B -m unittest discover -s benchmarks/src/test'

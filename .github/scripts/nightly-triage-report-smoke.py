@@ -41,7 +41,7 @@ class ReportTests(unittest.TestCase):
                        'family': 'reactor', 'execution_mode': 'REAL_PROCESS', 'planned_lane': 'feature'}
         self.source = 'class ScenarioIT { @Test void recovers() {} void other() { RealProcessServer.start(); } }'
         self.source_patch = patch.object(report, 'object_text', return_value=self.source)
-        self.source_patch.start()
+        self.source_mock = self.source_patch.start()
         self.addCleanup(self.source_patch.stop)
         self.ancestry = patch.object(report, 'includes_repair', return_value=True)
         self.ancestry.start()
@@ -165,6 +165,60 @@ class ReportTests(unittest.TestCase):
         }, self.records)
         self.assertEqual({'pending_attribution': 1}, result['attribution_summary'])
         self.assertEqual(1, result['planned_originals_passed'])
+
+    def test_temp_directory_injection_preserves_fixed_invocation_identity(self):
+        self.source_mock.return_value = 'class ScenarioIT { @Test void recovers(@TempDir Path directory) {} }'
+        ref = self.add_run(2)
+        self.add_case(2, mode='REAL_PROCESS')
+        self.target['method'] = 'recovers(Path)'
+        self.db.execute("UPDATE case_result SET raw_name = 'recovers(Path)'")
+        self.db.execute("UPDATE test_case SET name = 'recovers(Path)'")
+        self.assertEqual('original_passed', self.acceptance(ref)['status'])
+        self.db.execute("UPDATE test_case SET execution_mode = ''")
+        self.assertEqual('method_passed_execution_mode_unverified', self.acceptance(ref)['status'])
+        self.db.execute("UPDATE test_case SET execution_mode = 'IN_PROCESS'")
+        self.assertEqual('method_passed_execution_mode_unverified', self.acceptance(ref)['status'])
+        self.source_mock.return_value = 'class ScenarioIT { @Test void recovers(Path value) {} }'
+        self.assertEqual('scope_mismatch', self.acceptance(ref)['status'])
+
+    def test_temp_directory_injection_preserves_enum_invocation_identity(self):
+        self.source_mock.side_effect = lambda repo, sha, path: (
+            'enum Tiers { IN_PROCESS(InProcessServer::start), REAL_PROCESS(RealProcessServer::start); }'
+            if path == 'Tiers.java' else
+            'class ScenarioIT { @ParameterizedTest @EnumSource(Tiers.class) '
+            'void recovers(Tiers tier, @TempDir Path temporary) {} }')
+        self.target.update(binding='tiers_enum', enum_source='Tiers.java')
+        ref = self.add_run(2)
+        self.add_case(2, mode='REAL_PROCESS')
+        self.db.execute("UPDATE case_result SET raw_name = 'recovers(Tiers, Path)[2]'")
+        self.db.execute("UPDATE test_case SET name = 'recovers(Tiers, Path)[2]'")
+        self.target['method'] = 'recovers(Tiers, Path)'
+        self.assertEqual('original_passed', self.acceptance(ref)['status'])
+        original_source = self.source_mock.side_effect
+        for provider in ('@EnumSource( value = Tiers.class )', '@EnumSource ( Tiers . class )'):
+            with self.subTest(provider=provider):
+                self.source_mock.side_effect = lambda repo, sha, path: original_source(repo, sha, path).replace(
+                    '@EnumSource(Tiers.class)', provider)
+                self.assertEqual('original_passed', self.acceptance(ref)['status'])
+        self.source_mock.side_effect = original_source
+        self.db.execute("UPDATE case_result SET raw_name = 'recovers(Tiers, Path)[1]'")
+        self.assertEqual('scope_mismatch', self.acceptance(ref)['status'])
+        self.db.execute("UPDATE case_result SET raw_name = 'recovers(Tiers, Path)[2]'")
+        self.db.execute("UPDATE test_case SET execution_mode = 'IN_PROCESS'")
+        self.assertEqual('scope_mismatch', self.acceptance(ref)['status'])
+        self.db.execute("UPDATE test_case SET execution_mode = 'REAL_PROCESS'")
+        for provider in ('@EnumSource(value=Tiers.class, names={"REAL_PROCESS"})',
+                         '@EnumSource(value=Tiers.class, mode=EnumSource.Mode.EXCLUDE, names={"IN_PROCESS"})',
+                         '@EnumSource(value=Tiers.class, from="REAL_PROCESS")',
+                         '@EnumSource(value=Tiers.class, to="REAL_PROCESS")',
+                         '@MethodSource("tiers")'):
+            with self.subTest(provider=provider):
+                self.source_mock.side_effect = lambda repo, sha, path: original_source(repo, sha, path).replace(
+                    '@EnumSource(Tiers.class)', provider)
+                self.assertEqual('scope_mismatch', self.acceptance(ref)['status'])
+        self.source_mock.side_effect = lambda repo, sha, path: original_source(repo, sha, path).replace(
+            '@TempDir Path temporary', 'String suppliedValue')
+        self.assertEqual('scope_mismatch', self.acceptance(ref)['status'])
 
 
 if __name__ == '__main__':
