@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run the scanner with a trusted configuration and an isolated fork build's data."""
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import subprocess
@@ -99,7 +100,11 @@ def scan(source, inputs, temporary):
     coverage = [path for path in files if path.name == "jacoco.xml"]
     if not production or not coverage:
         raise ValueError("Fork analysis requires Java sources and JaCoCo coverage")
+    # SonarQube 9.9 exposes this timestamp on the published PR snapshot.
+    scan_date = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
+    (temporary / "fork-sonar-expected-date.txt").write_text(scan_date)
     parameters = {
+        "sonar.projectDate": scan_date,
         "sonar.projectKey": "tapstate",
         "sonar.sources": path_list(production),
         "sonar.java.binaries": path_list(bytecode_roots(files, inputs, production, "classes")),
