@@ -5,11 +5,14 @@ import argparse
 import ast
 from collections import Counter
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import tarfile
+from types import SimpleNamespace
 
 
 RULE_REVISION = '2026-12-03-r1'
@@ -65,6 +68,55 @@ def resolve_inputs(root, event, baseline):
         'tested_checkout': checkout, 'tested_tree': tree, 'source_read_sha': read_sha,
         'checkout_evidence': checkout_evidence,
     }
+
+
+def baseline_evidence(root, inputs, baseline):
+    """Rediscover source independently using the trusted current shard reader."""
+    spec = importlib.util.spec_from_file_location('candidate_shards', JAVA_PROBE.with_name('_ci-shards.py'))
+    shards = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(shards)
+    expected = baseline['expected']
+    shards.require(baseline['schema'] == 1, 'unsupported baseline schema')
+    shards.require(baseline['cohort_hash'] == shards.cohort(expected), 'invalid baseline cohort hash')
+    shards.require(len({shards.key(test) for test in expected}) == len(expected), 'duplicate baseline selector')
+    actual = [test for shard in baseline['shards'] for test in shard['tests']]
+    shards.require(Counter(shards.key(test) for test in actual) == Counter(shards.key(test) for test in expected),
+                   'baseline shard union differs from expected selectors')
+    shards.require(len({shard['id'] for shard in baseline['shards']}) == len(baseline['shards']),
+                   'duplicate baseline shard ID')
+    for shard in baseline['shards']:
+        shards.require(shard['required_exec'] == shards.execs(shard['tests']), 'invalid baseline coverage manifest')
+    with tempfile.TemporaryDirectory(prefix='pr-baseline-source-') as directory:
+        snapshot = Path(directory).resolve()
+        archive_path = snapshot / 'source.tar'
+        paths = git(root, 'ls-tree', '-r', '--name-only', inputs['source_read_sha']).splitlines()
+        required_paths = [path for path in paths if path == 'pom.xml' or path.endswith('/pom.xml')
+                          or '/src/test/java/' in path or path.startswith('e2e/examples/')
+                          or path in (shards.FAST_TESTS_PATH, shards.FAST_LAYOUT_PATH)]
+        with archive_path.open('wb') as output:
+            subprocess.run(['git', '-C', str(root), 'archive', inputs['source_read_sha'], '--', *required_paths],
+                           stdout=output, stderr=subprocess.PIPE, check=True, timeout=45)
+        with tarfile.open(archive_path) as archive:
+            for member in archive:
+                target = snapshot / member.name
+                shards.require(not Path(member.name).is_absolute() and '..' not in Path(member.name).parts,
+                               'unsafe baseline source path')
+                if member.isdir():
+                    continue
+                shards.require(member.isfile(), 'unsupported linked baseline source')
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(archive.extractfile(member).read())
+        discovered = shards.fast_tests(snapshot, shards.discover(snapshot))
+        shards.require(shards.cohort(discovered) == baseline['cohort_hash'],
+                       'baseline differs from independently discovered fast selection')
+        shards.require(shards.cloud_input_metadata(discovered) == shards.cloud_input_metadata(expected)
+                       == shards.cloud_input_metadata(actual), 'baseline Cloud input metadata differs')
+        layout, binding = shards.layout_config(SimpleNamespace(), snapshot, shards.FAST_LAYOUT_PATH)
+        shards.require(baseline['layout'] == layout and baseline['layout_source'] == binding,
+                       'baseline layout binding differs from source')
+        shards.matrix(baseline)
+    return {'status': 'source_rediscovered', 'selectors': len(expected),
+            'source_read_sha': inputs['source_read_sha'], 'cohort_hash': baseline['cohort_hash']}
 
 
 def changed_paths(root, left, right):
@@ -175,7 +227,7 @@ def java_fixture_inputs(code):
     return inputs
 
 
-def referenced_java_tests(root, tested, path):
+def referenced_java_sources(root, tested, path):
     symbol = Path(path).stem
     if not re.fullmatch(r'[A-Za-z_$][\w$]*', symbol) or symbol in {'package-info', 'module-info'}:
         return []
@@ -186,7 +238,24 @@ def referenced_java_tests(root, tested, path):
             raise
         return []
     paths = [entry.removeprefix(tested + ':') for entry in found.split('\0') if entry]
-    return [test for test in paths if JAVA_TEST.fullmatch(Path(test).name)]
+    return [test for test in paths if test != path]
+
+
+def fixture_consumers(root, tested, path):
+    pending = [path]
+    seen = set()
+    tests = set()
+    while pending and len(seen) < 128:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for consumer in referenced_java_sources(root, tested, current):
+            if JAVA_TEST.fullmatch(Path(consumer).name):
+                tests.add(consumer)
+            elif consumer not in seen:
+                pending.append(consumer)
+    return sorted(tests), not pending
 
 
 def analyze(root, inputs, baseline, java):
@@ -255,9 +324,24 @@ def analyze(root, inputs, baseline, java):
                 python_production[path] = (symbols, callers_of(symbols, references))
         else:
             gaps.append({'path': path, 'reason': 'Production Java or a shared Java fixture needs dependency and boundary review.'})
-            if '/src/main/java/' in path:
-                for consumer in referenced_java_tests(root, tested, path):
+            if '/src/main/java/' in path or '/src/test/java/' in path:
+                consumers, complete = fixture_consumers(root, tested, path)
+                for consumer in consumers:
                     java_consumers.setdefault(consumer, []).append(path)
+                integration = [consumer for consumer in consumers if java_identity(
+                    consumer, source(root, tested, consumer))['kind'] == 'it']
+                fallbacks.append({
+                    'scope': 'affected_java_modules_and_connector_scenarios',
+                    'changed_path': path,
+                    'modules': sorted({consumer.partition('/src/test/java/')[0] for consumer in consumers}
+                                      | {path.partition('/src/')[0]}),
+                    'integration_sources': integration,
+                    'required_execution_contexts': ['existing_reactor', 'existing_real_connector_profiles'],
+                    'reason': 'Keep related module and connector coverage; existing fast CI may omit these scenarios.',
+                })
+                gaps.append({'path': path, 'scope': 'transitive_java_consumers',
+                             'reason': ('Lexical consumers were found; reflection and indirect production consumers remain unresolved.'
+                                        if complete else 'Consumer traversal reached its bound; module and connector fallback is required.')})
 
     if merged_changes:
         gaps.append({'paths': sorted(merged_changes), 'reason': 'The tested merge tree also carries base changes.'})
@@ -267,8 +351,8 @@ def analyze(root, inputs, baseline, java):
             continue
         code = source(root, tested, path)
         candidates.append(as_candidate(java_identity(path, code), path, 'P-BOUNDARY',
-                                       'The Java test source names a changed production type.')
-                          | {'matched_production_paths': production, 'required_inputs': java_fixture_inputs(code)})
+                                       'The Java test names a changed type or depends on a shared test fixture.')
+                          | {'matched_source_paths': production, 'required_inputs': java_fixture_inputs(code)})
     for path, symbols in python_tests.items():
         for method, references in sorted(symbols.items()):
             qualified = path.removesuffix('.py').replace('/', '.') + '.' + method
@@ -334,7 +418,7 @@ def compare(baseline, candidates, suite_present, benchmark_run_count):
             'command': BENCHMARK_COMMAND if suite_present else None,
             'historical_test_count': benchmark_run_count,
         },
-        'note': 'Baseline-only selectors remain in existing CI. Class-level overlap is not method-level equivalence.',
+        'note': 'Relations compare source selectors only; execution, coverage and semantic equivalence require independent evidence.',
     }
 
 
@@ -373,13 +457,18 @@ def main():
     try:
         inputs = resolve_inputs(args.repo, event, baseline)
         report['inputs'] = inputs
+        report['baseline_evidence'] = baseline_evidence(args.repo, inputs, baseline)
         candidates, changed, gaps, fallbacks, suite_present = analyze(args.repo, inputs, baseline, args.java)
         annotate_nightly(candidates, json.loads(classification))
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         candidates, changed, suite_present = [], [], False
+        report.setdefault('baseline_evidence', {'status': 'unverified', 'reason': str(error)})
         gaps = [{'reason': f'Candidate scope could not be established: {error}'}]
         fallbacks = [{'scope': 'existing_required_ci', 'reason': 'Input scope or provenance is unresolved.'}]
-    comparison = compare(baseline, candidates, suite_present, args.benchmark_run_count)
+    comparison = (compare(baseline, candidates, suite_present, args.benchmark_run_count)
+                  if report['baseline_evidence']['status'] == 'source_rediscovered'
+                  else {'status': 'baseline_unverified', 'candidate_comparison': [],
+                        'note': 'No trustworthy difference or fallback size can be inferred from this baseline.'})
     existing_selection_gaps = [
         {'path': item['candidate']['path'],
          'selector': {field: item['candidate'][field] for field in ('class', 'example', 'method')

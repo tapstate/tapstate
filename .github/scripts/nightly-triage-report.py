@@ -2,6 +2,7 @@
 """Read archived Nightly evidence and report failure routing and original-case acceptance."""
 
 import argparse
+import hashlib
 from collections import Counter
 import json
 from pathlib import Path
@@ -9,6 +10,8 @@ import re
 import sqlite3
 import subprocess
 from urllib.parse import quote
+
+import nightly_chain as chain
 
 
 CAUSE_ROUTES = {
@@ -20,7 +23,7 @@ SHA = re.compile(r'[a-f0-9]{40}')
 INVOCATION_INDEX = re.compile(r'\[(\d+)\]$')
 RUN_QUERY = """
     SELECT a.*, c.workflow, c.lane, c.root_run, c.parent_run, c.scheduled_root,
-           c.tested_sha, c.profile
+           c.tested_sha, c.profile, c.head_sha
     FROM run_attempt a LEFT JOIN run_context c ON c.attempt_id = a.id
     WHERE a.repository = ? AND a.run = ? AND a.attempt = ?
 """
@@ -63,23 +66,53 @@ def run_row(db, repository, reference):
 
 
 def tested_sha(run):
-    if run['tested_sha']:
-        return run['tested_sha'] if run['tested_sha'] == run['sha'] else ''
-    return run['sha']
+    value = run['tested_sha'] or run['sha']
+    return value if isinstance(value, str) and SHA.fullmatch(value) and value == run['sha'] else ''
 
 
-def planned_run(db, repository, run):
+def run_metadata_matches(repository, run, record):
+    if not record or record.get('repository', {}).get('full_name') != repository:
+        return False
+    metadata = record.get('run', {})
+    repo = record['repository']
+    expected_head = run.get('head_sha') or tested_sha(run)
+    return (str(metadata.get('id')) == run['run'] and metadata.get('run_attempt') == run['attempt']
+            and metadata.get('event') == run['event'] and metadata.get('head_sha') == expected_head
+            and metadata.get('status') == 'completed' and metadata.get('conclusion') == run['conclusion']
+            and metadata.get('head_branch') == repo.get('default_branch')
+            and repo.get('id') is not None and (metadata.get('head_repository') or {}).get('id') == repo['id'])
+
+
+def planned_lane(run):
+    return run.get('lane') or 'legacy'
+
+
+def planned_run(db, repository, run, run_records):
     if run['attempt'] != 1 or not run['completed_at'] or not tested_sha(run):
         return False
+    record = run_records.get((repository, run['run'], run['attempt']))
+    if not run_metadata_matches(repository, run, record):
+        return False
+    workflow = record['run'].get('path', '').split('@', 1)[0]
+    lane = planned_lane(run)
+    expected = f'.github/workflows/nightly-{lane}-test.yml' if lane != 'legacy' else '.github/workflows/nightly-test.yml'
+    if workflow != expected or run.get('workflow') and run['workflow'] != workflow:
+        return False
     if run['event'] == 'schedule':
-        return run['profile'] in (None, 'legacy', 'full') and (
-            run['lane'] is None or run['lane'] in ('legacy', 'feature') and run['scheduled_root'] == 1)
-    if not (run['event'] == 'workflow_run' and run['lane'] == 'basic' and run['profile'] == 'full'
+        return ((lane == 'legacy' and run['profile'] in (None, 'legacy', 'full'))
+                or (lane == 'feature' and run['profile'] == 'full' and run['scheduled_root'] == 1
+                    and chain.feature_root(record['run'], record['repository'])))
+    if not (run['event'] == 'workflow_run' and lane == 'basic' and run['profile'] == 'full'
             and run['scheduled_root'] == 1 and run['root_run'] and run['parent_run'] == run['root_run']):
         return False
     root = run_row(db, repository, {'run': run['root_run'], 'attempt': 1})
-    return bool(root and root['event'] == 'schedule' and root['lane'] == 'feature'
-                and root['profile'] == 'full' and root['scheduled_root'] == 1 and root['completed_at']
+    root_record = run_records.get((repository, str(run['root_run']), 1))
+    if not root_record:
+        return False
+    linked = chain.basic_root(record['run'], record['repository'],
+                              lambda number: root_record['run'] if str(number) == str(run['root_run']) else {})
+    return bool(root and linked and root['lane'] == 'feature'
+                and planned_run(db, repository, root, run_records)
                 and root['plan_date'] == run['plan_date'] and tested_sha(root) == tested_sha(run))
 
 
@@ -107,9 +140,10 @@ def signature_matches(repo, sha, row, scope):
     if binding == 'fixed_fixture':
         # An empty archive field alone does not establish a non-parameterized invocation.
         declaration = rf'@Test\b(?:(?!\bvoid\b|@ParameterizedTest)[^{{}}])*\bvoid\s+{method}\s*\(\s*\)'
-        if (row['raw_name'] == scope['method'] and not row['parameter_key'] and not row['execution_mode']
+        if (row['raw_name'] == scope['method'] and not row['parameter_key']
                 and re.search(declaration, source)):
-            return 'unparameterized_junit_and_fixed_fixture_source'
+            return ('junit_execution_mode' if row['execution_mode'] == scope['execution_mode']
+                    else 'fixed_fixture_execution_mode_unverified')
         return None
 
     if binding == 'tiers_enum':
@@ -160,7 +194,8 @@ def case_rows(db, repo, repository, run, target, ref):
             if row['github_job_id']:
                 url = f"https://github.com/{repository}/actions/runs/{run['run']}/job/{row['github_job_id']}"
             rows.append(row | {'identity_basis': basis, 'url': url,
-                               'module_basis': 'archive' if row['archived_module'] else 'pinned_job_and_report'})
+                               'module_basis': 'archive' if row['archived_module'] else 'pinned_job_and_report',
+                               'execution_mode_verified': basis != 'fixed_fixture_execution_mode_unverified'})
         else:
             similar.append(row)
     return rows, similar
@@ -176,18 +211,21 @@ def read_original(db, repo, repository, case):
     return {
         'run': run['run'], 'attempt': run['attempt'], 'tested_sha': tested_sha(run),
         'status': status, 'cases': rows, 'other_method_rows': len(similar),
+        'execution_mode_verified': len(rows) == 1 and rows[0]['execution_mode_verified'],
     }
 
 
-def read_acceptance(db, repo, repository, repair, target, reference):
+def read_acceptance(db, repo, repository, repair, target, reference, run_records):
     evidence = {'run': str(reference['run']), 'attempt': reference['attempt']}
     run = run_row(db, repository, reference)
     if run is None:
         return evidence | {'status': 'missing_archive'}
     sha = tested_sha(run)
     evidence |= {'tested_sha': sha, 'event': run['event'], 'run_conclusion': run['conclusion']}
-    if not planned_run(db, repository, run):
+    if not planned_run(db, repository, run, run_records):
         return evidence | {'status': 'not_a_confirmed_planned_attempt'}
+    if planned_lane(run) != 'legacy' and target.get('planned_lane') != planned_lane(run):
+        return evidence | {'status': 'planned_lane_mismatch_or_unresolved'}
     contains_fix = includes_repair(repo, repair, sha)
     if contains_fix is not True:
         return evidence | {'status': 'repair_not_in_tested_sha' if contains_fix is False else 'repair_ancestry_unknown'}
@@ -202,13 +240,15 @@ def read_acceptance(db, repo, repository, repair, target, reference):
     else:
         status = {'passed': 'original_passed', 'skipped': 'original_skipped',
                   'failure': 'original_failed', 'error': 'original_failed'}.get(rows[0]['status'], 'original_not_completed')
+        if status == 'original_passed' and not rows[0]['execution_mode_verified']:
+            status = 'method_passed_execution_mode_unverified'
     return evidence | {
         'status': status, 'contains_repair': True, 'cases': rows, 'other_method_rows': len(similar),
         'job_binding_evidence': reference.get('job_binding_evidence'),
     }
 
 
-def planned_references(db, repo, repository, repair, case):
+def planned_references(db, repo, repository, repair, case, run_records):
     if 'planned_runs' in case:
         return case['planned_runs']
     original = run_row(db, repository, case['original'])
@@ -217,7 +257,9 @@ def planned_references(db, repo, repository, repair, case):
     for row in db.execute(LATER_RUNS_QUERY, (repository, original['started_at'])):
         reference = dict(row)
         run = run_row(db, repository, reference)
-        if run and planned_run(db, repository, run) and includes_repair(repo, repair, tested_sha(run)) is True:
+        if (run and planned_run(db, repository, run, run_records)
+                and (planned_lane(run) == 'legacy' or case['selector'].get('planned_lane') == planned_lane(run))
+                and includes_repair(repo, repair, tested_sha(run)) is True):
             return [reference]
     return []
 
@@ -235,14 +277,14 @@ def route(findings, *, failure_observed=False, test_started=True):
     return {'category': category, 'suggested_owner': suggested_owner}
 
 
-def issue_report(db, repo, specification):
+def issue_report(db, repo, specification, run_records):
     repository, repair = specification['repository'], specification['repair_merge_sha']
     cases = []
     for case in specification['cases']:
         original = read_original(db, repo, repository, case)
         attribution = route(case.get('findings', []), failure_observed=original['status'] == 'observed_failure')
-        acceptance = [read_acceptance(db, repo, repository, repair, case['selector'], ref)
-                      for ref in planned_references(db, repo, repository, repair, case)]
+        acceptance = [read_acceptance(db, repo, repository, repair, case['selector'], ref, run_records)
+                      for ref in planned_references(db, repo, repository, repair, case, run_records)]
         gaps = list(case.get('evidence_gaps', []))
         reviews = list(case.get('manual_confirmation', []))
         if original['status'] != 'observed_failure':
@@ -250,6 +292,11 @@ def issue_report(db, repo, specification):
             for item in acceptance:
                 if item['status'] == 'original_passed':
                     item['status'] = 'matching_scope_passed_original_unverified'
+        elif not original['execution_mode_verified']:
+            gaps.append('The original invocation has no per-case execution-mode evidence.')
+            for item in acceptance:
+                if item['status'] == 'original_passed':
+                    item['status'] = 'method_passed_execution_mode_unverified'
         if not acceptance:
             gaps.append('No planned acceptance attempt is listed in the review scope.')
         for item in acceptance:
@@ -271,10 +318,14 @@ def issue_report(db, repo, specification):
     ]
     passed = sum(bool(case['planned_acceptance']) and all(
         attempt['status'] == 'original_passed' for attempt in case['planned_acceptance']) for case in cases)
+    methods_passed = sum(bool(case['planned_acceptance']) and all(
+        attempt['status'] in ('original_passed', 'method_passed_execution_mode_unverified')
+        for attempt in case['planned_acceptance']) for case in cases)
     return {
         'issue': specification['issue'], 'repair_merge_sha': repair, 'repair_pr': specification['repair_pr'],
         'attribution_summary': dict(Counter(case['attribution']['category'] for case in cases)),
-        'planned_originals_passed': passed, 'originals_in_scope': len(cases),
+        'attribution_basis': 'supplied_causal_findings',
+        'planned_originals_passed': passed, 'planned_methods_passed': methods_passed, 'originals_in_scope': len(cases),
         'cases': cases, 'preflight_observations': blockers,
         'note': 'Acceptance is method-scoped. Batch conclusion and original attribution remain independent.',
     }
@@ -285,13 +336,24 @@ def main():
     parser.add_argument('--repo', type=Path, default=Path.cwd(), help='Git repository containing the tested revisions')
     parser.add_argument('--archive', type=Path, required=True, help='Existing read-only Nightly SQLite evidence archive')
     parser.add_argument('--scope', type=Path, required=True, help='JSON issue scope and causal evidence with source links')
+    parser.add_argument('--run-records', type=Path, help='Archived repository and GitHub run API records for plan provenance')
     args = parser.parse_args()
     scope = json.loads(args.scope.read_text())
+    records_content = args.run_records.read_bytes() if args.run_records else b'[]'
+    records = json.loads(records_content)
+    run_records = {}
+    for record in records:
+        metadata = record['run']
+        key = (record['repository']['full_name'], str(metadata['id']), metadata['run_attempt'])
+        if key in run_records:
+            raise ValueError('Duplicate archived run identity.')
+        run_records[key] = record
     uri = 'file:' + quote(str(args.archive.resolve())) + '?mode=ro'
     with sqlite3.connect(uri, uri=True) as db:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA query_only=ON')
-        report = {'mode': 'report_only', 'issues': [issue_report(db, args.repo, issue) for issue in scope['issues']]}
+        report = {'mode': 'report_only', 'run_records_sha256': hashlib.sha256(records_content).hexdigest(),
+                  'issues': [issue_report(db, args.repo, issue, run_records) for issue in scope['issues']]}
         print(json.dumps(report, sort_keys=True, indent=2, ensure_ascii=False))
 
 

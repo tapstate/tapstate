@@ -1,6 +1,10 @@
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.ImportTree;
+import com.sun.source.tree.AnnotationTree;
+import com.sun.source.tree.AssignmentTree;
+import com.sun.source.tree.LiteralTree;
+import com.sun.source.tree.NewArrayTree;
 import com.sun.source.tree.MemberReferenceTree;
 import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodTree;
@@ -52,6 +56,10 @@ class JavaTestImpact {
             var seeds = new TreeSet<String>();
             var methods = new ArrayList<Method>();
             var dirtyImports = new TreeSet<String>();
+            var unresolvedProviders = new ArrayList<String>();
+            var declaredMethods = new HashSet<String>();
+            owner.getMembers().stream().filter(MethodTree.class::isInstance).map(MethodTree.class::cast)
+                    .forEach(method -> declaredMethods.add(method.getName().toString()));
             for (ImportTree imported : tree.getImports()) {
                 if (consume(tree, positions, imported, changed, unmatched)) {
                     dirtyImports.add(name(imported.getQualifiedIdentifier().toString()));
@@ -63,6 +71,10 @@ class JavaTestImpact {
                     var annotations = annotationNames(method.getModifiers().getAnnotations());
                     String methodName = method.getName().toString();
                     var dependencies = references(method);
+                    var providers = methodSources(method, unresolvedProviders);
+                    providers.stream().filter(provider -> !declaredMethods.contains(provider))
+                            .forEach(unresolvedProviders::add);
+                    dependencies.addAll(providers);
                     methods.add(new Method(methodName, annotations.stream().anyMatch(TESTS::contains), dependencies));
                     if (touched && (methodName.equals("<init>") || annotations.stream().anyMatch(LIFECYCLE::contains))) {
                         unmatched.addAll(changed);
@@ -78,6 +90,11 @@ class JavaTestImpact {
                 } else if (touched || references(member).stream().anyMatch(dirtyImports::contains)) {
                     unmatched.addAll(changed);
                 }
+            }
+            if (!unresolvedProviders.isEmpty()) {
+                System.out.println("fallback\tExternal or unresolved parameter providers require the whole class: "
+                        + String.join(",", unresolvedProviders));
+                return;
             }
             if (!unmatched.isEmpty() || dirtyImports.contains("*")
                     || annotationNames(owner.getModifiers().getAnnotations()).stream().anyMatch(SUITE_STRUCTURE::contains)) {
@@ -137,6 +154,39 @@ class JavaTestImpact {
             }
         }.scan(node, null);
         return names;
+    }
+
+    private static Set<String> methodSources(MethodTree method, List<String> unresolved) {
+        var providers = new HashSet<String>();
+        for (AnnotationTree annotation : method.getModifiers().getAnnotations()) {
+            String type = name(annotation.getAnnotationType().toString());
+            if (Set.of("ArgumentsSource", "ArgumentsSources", "FieldSource").contains(type)) {
+                unresolved.add(type);
+            }
+            if (!type.equals("MethodSource")) continue;
+            if (annotation.getArguments().isEmpty()) {
+                providers.add(method.getName().toString());
+                continue;
+            }
+            for (Tree argument : annotation.getArguments()) {
+                Tree value = argument instanceof AssignmentTree assignment ? assignment.getExpression() : argument;
+                List<? extends Tree> values = value instanceof NewArrayTree array
+                        ? array.getInitializers() : List.of(value);
+                if (values == null) {
+                    unresolved.add("MethodSource");
+                    continue;
+                }
+                for (Tree provider : values) {
+                    if (provider instanceof LiteralTree literal && literal.getValue() instanceof String source
+                            && source.matches("[A-Za-z_$][\\w$]*")) {
+                        providers.add(source);
+                    } else {
+                        unresolved.add(provider.toString());
+                    }
+                }
+            }
+        }
+        return providers;
     }
 
     private static String name(String qualified) {

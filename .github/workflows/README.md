@@ -306,25 +306,46 @@ policy of that environment must allow the selected Tapstate ref.
 
 ## Test placement
 
-Add new tests to the existing Maven reactor. Classify them during development by
-reading the tested behavior, fixtures, helper calls and assertions.
+Add new tests to the existing Maven reactor. Classify a new test or a material
+change to its behavior during development. Read the fixture, relevant product
+entry point and business assertion. Keep an existing assignment for a pure
+rename, updating the selector to the new path.
 
 | Stage | Purpose and selection |
 | --- | --- |
-| PR tests | Focused unit and architecture checks, plus essential integration smoke that needs feedback on every change at a reasonable cost. Keep the reviewed [fast selection](../ci-fast-integration.json). |
-| Nightly Basic Test | Classical Pipeline application scenarios and supporting basic capabilities: snapshot and CDC synchronization, representative transformations and target writes, shared capture, joins and document assembly, task start/stop and normal pause/resume. Common configuration, discovery and state guarantees also belong here. |
-| Nightly Feature Test | Extended integration contracts, compatibility/type matrices, injected failures, exceptional timing/concurrency, corruption recovery and capacity boundaries beyond the classical application scenarios. |
+| Nightly Basic Test | Review first for core workflow and architecture promises. Select a representative assertion that fills a gap or proves an existing promise more directly. This includes ordinary delivery and failure under which it must remain safe. |
+| Nightly Feature Test | Review next for functional behavior, module coordination, compatibility, concurrency or failure variants beyond the current representative coverage. |
+| PR tests | Cover the candidate change with the smallest discriminating case. Basic and Feature cases can also be selected. Today's execution keeps the reviewed [fast selection](../ci-fast-integration.json) and the default unit discovery. |
 
-An explicit assignment wins. For an unconfigured test, the development assistant
-first recommends a stage from the actual business purpose and code evidence;
-the developer may accept the default recommendation or adjust it. Record the
-accepted nightly assignment and reason in
-[ci-test-classification.json](../ci-test-classification.json). Use `R-BASIC` or
-`R-FEATURE` in the reason, with the scenario and relevant assertion. A name,
-Docker dependency, multiple sources or a Join does not decide the stage. Read
-helpers before suggesting a classification. Mark uncertainty for developer
-review instead of silently assigning Feature. Stability and execution cost are
-separate review considerations; moving a failing basic scenario cannot repair it.
+Record the test scope independently from placement. L0 is local logic or a
+static contract, L1 is one module, L2 is coordination, and L3 exercises the full
+product or a system recovery. Names and dependencies help locate the code.
+The assertion determines placement. Keep current `Test`, `IT`, and example names.
+
+For a review-only recommendation, put the inspected evidence in an array of
+objects in a JSON file and run:
+
+```sh
+python3 .github/scripts/test-classification.py recommend --facts /path/to/evidence.json
+python3 .github/scripts/test-classification.py check-candidate
+```
+
+Each record identifies the Maven `module`, test `class` and, when relevant,
+`example`. Add `boundary` (`local`, `static_architecture`, `module`,
+`collaboration`, or `product`), `behavior` (`core`, `architecture`,
+`functional_design`, `module_coordination`, or `localized_regression`), the
+`promise` asserted, and an `evidence` array of source `path` and `line` objects.
+For core and architecture cases, set `coverage_relation` to `gap`, `stronger`,
+or `variant` after comparing the actual assertion with existing coverage.
+The tool applies the placement rules to these supplied observations.
+
+Accepted automatic recommendations keep `auto` provenance. Preserve
+`manual` overrides with the person, scope and reason. Legacy assignments with
+unknown provenance and unresolved recommendations require review. Review
+changes in stage, scope or execution modes before reducing coverage.
+The candidate policy is review-only. The runtime still reads
+[ci-test-classification.json](../ci-test-classification.json), which accepts
+`R-BASIC` and `R-FEATURE` reasons.
 
 Unit and architecture tests retain automatic PR discovery and default nightly
 Basic placement; configuration can explicitly override their nightly assignment.
