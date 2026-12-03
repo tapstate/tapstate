@@ -38,6 +38,11 @@ def analysis_locks(ci_text, manual):
     assert re.search(r'^      group: sonarqube-\$\{\{ inputs.pr \}\}$', manual_lock, re.M)
     assert re.search(r'^      cancel-in-progress: false$', manual_lock, re.M)
     assert re.search(r'^      queue: max$', manual_lock, re.M), 'manual analysis must retain the same queue policy'
+    fork_scanner = block(manual, r'^  analyze-fork:\n', r'^  [\w-]+:')
+    fork_lock = block(fork_scanner, r'^    concurrency:\n', r'^    \S')
+    assert fork_lock == manual_lock, 'fork and same-repository analysis must share the same queue'
+    fork_build = block(manual, r'^  build-fork:\n', r'^  [\w-]+:')
+    assert 'concurrency:' not in fork_build, 'fork builds must not lock the server analysis queue'
     for name in ('shard-plan', 'test-shards', 'sonarqube'):
         body=block(ci_text,r'^  '+name+r':\n',r'^  [\w-]+:')
         assert 'sonarqube-' not in body, 'tests and outcome reporting must not acquire the analysis lock'
