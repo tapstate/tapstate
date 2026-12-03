@@ -1,0 +1,1615 @@
+{
+  "schema": 2,
+  "status": "review_only",
+  "rules_revision": "2026-12-03-r1",
+  "baseline": {
+    "commit": "3093cf9f620c895b95a6885122c40d32c70fd74e",
+    "policy_path": ".github/ci-test-classification.json",
+    "policy_sha256": "bd759c53d87b0284d65e4c2b4cb49ee7812628b0a4110d2e6773ca44662b61a9",
+    "rules_revision": "2026-12-02"
+  },
+  "assignment_sources": {
+    "auto": "A reviewed rule applies. Reviewer agreement does not change the source.",
+    "manual": "A maintainer explicitly overrides the rule. Record the maintainer, rationale, and scope.",
+    "pending_review": "A legacy explicit assignment has no recorded source. Preserve it until its provenance is established."
+  },
+  "unlisted_tests": {
+    "execution": "inherit_baseline",
+    "explicit_assignment_source": "pending_review",
+    "implicit_unit_assignment_source": "auto"
+  },
+  "assignments": [
+    {
+      "module": "adapters/adapter-mongo-store",
+      "class": "io.tapstate.adapters.mongostore.MongoDataVersionGateIT",
+      "nightly": "basic",
+      "level": "L1",
+      "assignment_source": "auto",
+      "rule_id": "B-ARCH",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Known stored data formats can start, while newer and unreadable formats are refused.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.AChangeIsWrittenOnlyOnceTheLoadsItCouldOvertakeHaveLandedTest",
+      "nightly": "basic",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Changes wait for older snapshot writes to finish on the same target table while an independent target continues.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "auto",
+        "basis": "implicit_unit_default"
+      }
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.FullAssemblyStartupIT",
+      "nightly": "basic",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The production assembly starts all roles in one JVM, serves health and leaves only declared store resources.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.StateDatabaseModeBoundaryIT",
+      "nightly": "basic",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "B-ARCH",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Cloud rejects authored store placement and on-premises placement survives a real store restart.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "arch-tests",
+      "class": "io.tapstate.archtests.CapturePositionContractGateTest",
+      "nightly": "basic",
+      "level": "L0",
+      "assignment_source": "auto",
+      "rule_id": "B-ARCH",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The public position definitions and start parameters satisfy the pinned capture contract.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "auto",
+        "basis": "implicit_unit_default"
+      }
+    },
+    {
+      "module": "arch-tests",
+      "class": "io.tapstate.archtests.FirstRunAuthorityRulesTest",
+      "nightly": "basic",
+      "level": "L0",
+      "assignment_source": "auto",
+      "rule_id": "B-ARCH",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The guided startup and up command respect their distinct authority and persisted state boundaries.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "auto",
+        "basis": "implicit_unit_default"
+      }
+    },
+    {
+      "module": "arch-tests",
+      "class": "io.tapstate.archtests.NestStateSerialFormGatesTest",
+      "nightly": "basic",
+      "level": "L0",
+      "assignment_source": "auto",
+      "rule_id": "B-ARCH",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Persisted Nest state retains the pinned serialization identity and shape.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "auto",
+        "basis": "implicit_unit_default"
+      }
+    },
+    {
+      "module": "arch-tests",
+      "class": "io.tapstate.archtests.PipelineViewBoundaryTest",
+      "nightly": "basic",
+      "level": "L0",
+      "assignment_source": "auto",
+      "rule_id": "B-ARCH",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The typed Pipeline projection cannot read the artifact store directly.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "auto",
+        "basis": "implicit_unit_default"
+      }
+    },
+    {
+      "module": "arch-tests",
+      "class": "io.tapstate.archtests.ProductionCapturePathCarriesNoMockPositionTest",
+      "nightly": "basic",
+      "level": "L0",
+      "assignment_source": "auto",
+      "rule_id": "B-ARCH",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Production capture cannot substitute a mock or literal checkpoint.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "auto",
+        "basis": "implicit_unit_default"
+      }
+    },
+    {
+      "module": "arch-tests",
+      "class": "io.tapstate.archtests.RingDependencyRulesTest",
+      "nightly": "basic",
+      "level": "L0",
+      "assignment_source": "auto",
+      "rule_id": "B-ARCH",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The layer dependency gates prevent core, SPI, surface and adapter dependency reversals.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "auto",
+        "basis": "implicit_unit_default"
+      }
+    },
+    {
+      "module": "arch-tests",
+      "class": "io.tapstate.archtests.SecurityBoundaryRulesTest",
+      "nightly": "basic",
+      "level": "L0",
+      "assignment_source": "auto",
+      "rule_id": "B-ARCH",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Authentication and registry-backed authorization go through their designated seams.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "auto",
+        "basis": "implicit_unit_default"
+      }
+    },
+    {
+      "module": "arch-tests",
+      "class": "io.tapstate.archtests.SingleWritePathRulesTest",
+      "nightly": "basic",
+      "level": "L0",
+      "assignment_source": "auto",
+      "rule_id": "B-ARCH",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Only the converge loop writes actual state, control owns desired intent, and only the migrator runs changesets.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "auto",
+        "basis": "implicit_unit_default"
+      }
+    },
+    {
+      "module": "arch-tests",
+      "class": "io.tapstate.archtests.SourceProjectionBoundaryTest",
+      "nightly": "basic",
+      "level": "L0",
+      "assignment_source": "auto",
+      "rule_id": "B-ARCH",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The typed Source projection cannot read the artifact store directly.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "auto",
+        "basis": "implicit_unit_default"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ARestartedServerKeepsCarryingIT",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A normal server restart still delivers new source changes.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.AResumeWithMissingRingHistoryFailsIT",
+      "nightly": "basic",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Missing recovery history produces RECOVERY_LOG_GAP before any later row reaches the target.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ASlowWriterKeepsTheDurablePositionBehindItUntilItWritesIT",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A confirmed newer write cannot advance the durable position past an older unconfirmed write.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.AWriteTheTargetHoldsButNeverConfirmedIsWrittenAgainIT",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "After member loss the replacement replays the unconfirmed write without rewriting the confirmed prefix.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.CaptureRunsOnOneMemberOnlyIT",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Multiple members and Pipelines keep one source reader, including when a reader stops.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ChangesDuringTheSnapshotSurviveARestartIT",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Inserts, updates, and deletes made during a partially delivered snapshot reach the target after a retained restart.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.DirectTailResumesAfterAPauseIT",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A direct reader resumes delivery, including the delete produced while paused.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.NestChildCdcMutatesTheArrayIT",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Real child inserts, updates and deletes change the Nest parent array in place.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PauseInSnapshotResumesAtTheUnfinishedTableIT",
+      "nightly": "basic",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A retained restart skips both confirmed tables and reads the unconfirmed table in full.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PipelineDraftAuthoringRoundTripIT",
+      "nightly": "basic",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The authored Pipeline graph and mode survive the HTTP write and read path.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-cdc-only-pipeline-carries-its-changes/spec.e2e.yml",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The CDC-only arm delivers the initial stream records and later inserts without a snapshot reader.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-declared-view-materializes-with-no-serve-block/spec.e2e.yml",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A declared managed view independently materializes and verifies all configured rows.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-deleted-customer-takes-its-orders-out-of-the-target/spec.e2e.yml",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Ordinary dimension deletion removes the appropriate Join rows and preserves other orders.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-real-change-stream-carries-rows-written-after-start/spec.e2e.yml",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The real snapshot reaches five rows before three CDC inserts bring the target to eight.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-real-mongo-collection-syncs-to-a-real-mongo-target/spec.e2e.yml",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A representative MongoDB-to-MongoDB Pipeline checks real source-to-target delivery.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-select-that-renames-and-computes-lands-exactly-that/spec.e2e.yml",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A representative SQL projection renames and computes fields, including an ordinary updated input row.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-sync-start-before-source-discovery-is-refused/spec.e2e.yml",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The ordinary start precondition returns the expected code and prevents target writes.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/an-aggregate-view-matches-a-group-by/spec.e2e.yml",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A normal materialized aggregate matches exact counts, sums and group membership.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/an-order-row-is-widened-by-its-customer-and-its-payment/spec.e2e.yml",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The representative Join updates existing orders when customer and payment changes arrive.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/default-selection-reaches-every-discovered-table/spec.e2e.yml",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Default source selection transfers both discovered tables and checks both target counts.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/one-row-with-a-list-becomes-one-row-per-element/spec.e2e.yml",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A normal Unwind produces four rows with the original order, customer and SKU association.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/real-mysql-rows-cross-to-a-real-mongo-target/spec.e2e.yml",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "MySQL snapshot transfers all three rows to MongoDB and checks a named target row.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/the-golden-path-two-engines-become-one-object/spec.e2e.yml",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A representative cross-source Nest assembles a target document and applies ordinary child insert and delete and parent update.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/two-engines-reach-one-target/spec.e2e.yml",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "MySQL orders and PostgreSQL shipments both copy to the one MongoDB target.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.RealMongoPipelineContinuesOnSurvivingMemberIT",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "After a member is killed the surviving member takes over MongoDB CDC and writes only the new change.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.RealMysqlToMongoSharedPositionIT",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A second Pipeline and normal restart preserve one capture and its identity while both real targets receive the expected rows.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.RestartKeepsThePositionIT",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Ordinary restart resumes without replaying the snapshot and explicit rerun reads it again.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SnapshotCompletionIsRecordedIT",
+      "nightly": "basic",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A drained snapshot commits its own table completion to the chain record.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.StopClearsEverythingButTheTargetIT",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Explicit clearing stop removes runtime state and preserves existing target data.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.TheSameTableFromTwoSourcesReachesOneViewIT",
+      "nightly": "basic",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "B-CORE",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Independent source snapshots and changes are materialized once and survive restart.",
+      "previous_assignment": {
+        "nightly": "basic",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.CloudConnectorSeedReadinessIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Cloud registers verified connector artifacts before readiness and refuses missing or invalid required artifacts.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.CloudExternalConfigStartupIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Cloud and on-premises entry points load their own external configuration and retain it across restart.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.NativeValidationCaptureAuthorityIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Validation may use the capture only after its execution is recorded and its lease is valid.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.NativeValidationFullJobIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A validation job distinguishes completion, cancellation, and failure and persists only complete results.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.NativeValidationSchedulerIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Only one member starts a due validation job and expired permits are sealed.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.OnPremInstallationBootstrapIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "On-premises preparation resumes a retained installation and refuses damaged inputs.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.PipelineRenewalCapacityIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The scheduler reserves capacity for recovery without starving ordinary lease renewals.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.SourceConfigEncryptionMutationIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Concurrent edits and transaction failures preserve the encrypted configuration and logical hashes.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.app.ADeferredStartOutlivesThePreviousFailedJobIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A deferred start submits a new job after a previous failure and reports the new job's own outcome.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.cli.AWorkbenchSessionReportsItsOwnFailureIT",
+      "nightly": "feature",
+      "level": "L1",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The Workbench restores its terminal before reporting the session failure.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ABoundedLoadKeepsItsMonitoringProgressIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Completed bounded-load progress remains visible when the active plan is removed.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ACdcOnlyPipelineDoesNotBorrowAnotherPipelinesSnapshotSeamIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A new CDC-only reader uses the shared durable checkpoint rather than another reader's snapshot boundary.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.AFilteredViewRemovesRowsThatStopMatchingIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A materialized filter retracts a row when a source change makes it stop matching.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.AHundredTablesShareTheSinksWritersIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A hundred-table load uses the fixed pool of target writers and preserves table batching.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ARevisedPipelineCanStillBePausedOrStoppedIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Changing the definition leaves the original execution controllable through pause and stop.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.AlertSourceFailureIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Source and target I/O faults reach the original alert scope and recovery of that path clears the alert.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.AnIndependentStartDoesNotWaitForAnotherObservationIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A second pipeline starts and delivers while the first pipeline's position observation is held.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.AnInitialLoadLargerThanTheHeapReachesTheTargetIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The target receives the full snapshot when it exceeds the runtime heap.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ArtifactApplyIfMatchIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A stale artifact version is refused without writing and the current version can be applied.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.BothPipelinesOnOneSourceConnectionDeliverIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A concurrent reader reuses the initializing capture and both readers deliver without losing the checkpoint.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.BoundedPipelinePreviewIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A bounded preview uses an unsaved graph, preserves mapped keys, and reports missing association keys.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.BrowserSessionsResumeAcrossIndependentClientsIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Independent clients can resume a valid session and revocation prevents subsequent access.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.CloudCatalogConfigLatencyIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Injected CONFIG latency still permits the catalog HTTP responses to meet their explicit response budget.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.CloudSignInLinkDiagnosticsIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A consumed sign-in link tells the user to start again with the correct diagnostic.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ColdViewsConnectorLoadingIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A cold Atlas connector resolves private dependencies and live View statistics update after an insert.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.DataBrowserQueryConfinementIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Query fields cannot change the authorized connection address or read target.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.FirstClearingStopIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Clearing after a rejected first start restores its prerequisites without treating old observations as cleanup proof.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.IndependentCdcRecoveryIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Independent capture channels retain their own confirmed positions and refuse missing recovery proof.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.JoinConformanceIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Incremental left, inner, and right join outputs agree with independent SQL on changing input.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.McpOnlineControlIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "An MCP session sees registry updates while draft permissions prevent secret reads and artifact writes.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.MigrationSurvivesAKillIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The prior store survives interrupted migration and incomplete changes do not become valid.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.NativeAuthenticationStoreOutageIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "An unavailable authentication store preserves scope and returns the expected error within the configured deadline.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.NestMigratesSubtreeOnAncestorReparentIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Reparenting an ancestor moves the existing subtree to its new parent.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.NestPendingLimitFailsTheJobIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Crossing a per-key pending limit stops the job with the expected diagnostic.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.NestRollupFieldsCdcIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Rollups remain correct through changes, moves, and restart, with overflow and inexact conversions refused.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.OldBinaryRefusesNewStoreIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A released old binary refuses to open a store migrated by the current binary.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.OnPremAiProviderSettingsIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Provider settings require authorization, credentials are write-only, and proposals do not silently edit drafts.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.OrdinaryResumeMetricsIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "An ordinary resume retains confirmed output counts and a fresh run resets them.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PatternSourceAdmissionIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Missing discovery rejects a pattern-table start before the runtime history is created.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PipelineBuilderAssistantProviderSettingsIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Cloud provider switching, authorization, streaming replies, and unsaved draft validation honor their contracts.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PipelineContinuesOnSurvivingMemberIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The surviving member takes over automatically and retains the prior snapshot completion state.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PipelineDraftCommitOutcomeIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "An uncertain publish reports that the commit might have applied.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PipelineLifecycleWithoutObservationIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The status interface still reports a running execution when its monitoring projection is missing.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PipelineLogContinuityIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Logs survive pause and resume and a recreated pipeline rejects its predecessor's log writers.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PipelineRunProgressIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Members expose consistent run progress across planning, target confirmation, and CDC.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PostgresKeyOnlyDeleteIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A key-only delete releases a unique target value for a later write.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PostgresSnapshotOnlySlotIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A completed PostgreSQL snapshot-only pipeline leaves no replication slot behind.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-changed-order-moves-between-the-groups-of-an-aggregate-view/spec.e2e.yml",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Changing an order's group updates the totals and counts of both affected groups.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-view-and-a-serve-block-each-receive-the-rows/spec.e2e.yml",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A configured View and a separate Serve target both receive the expected rows.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/an-upsert-refuses-a-dropped-unwind-locator/spec.e2e.yml",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Upsert rejects a missing Unwind locator and performs no target writes.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.RealMongoUnwindIdentityIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "MongoDB before images, updates, deletes, and runtime replay preserve the identity of expanded rows.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.RealMysqlToMongoDroppedColumnIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The write API receives the projected model when a source column is dropped.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.RealPdkSchemaConversionIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "MySQL and PostgreSQL field types remain correct after source changes and resume.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.SourceConfigKeyringClusterIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Multiple members keep the configuration keys across restarts and rotate only on valid acknowledgements.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ThreeLayerCacheReconstructionIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "After CACHE loss, verified rediscovery and a confirmed full reload reconstruct Join and Nest results.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ThreeLayerSharedCaptureIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Shared capture recovery affects only related readers and preserves the original model and stopped state.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ThreeMemberNetworkPartitionFailsClosedIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "A majority takes over, the minority stops, and neither side writes during an even split.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.TransportCredentialsSurviveSourceEditsAndAreRedactedIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Editing redacted source settings preserves transport credentials without exposing them.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.UpgradeFromPublishedImageIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "An upgraded store created by the released image reaches the state of a fresh installation.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ValidationHintsSettleWhileCaptureContinuesIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-COLLAB",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Validation hint admission completes for both batches while capture continues.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ViewsListOnlyShapeOutputsIT",
+      "nightly": "feature",
+      "level": "L2",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "The listed Unwind, Nest, and Join shapes agree with their actual output collections.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.WatchRedrawsIT",
+      "nightly": "feature",
+      "level": "L3",
+      "assignment_source": "auto",
+      "rule_id": "F-DESIGN",
+      "rule_revision": "2026-12-03-r1",
+      "reason": "Source edits refresh the visible terminal output in place.",
+      "previous_assignment": {
+        "nightly": "feature",
+        "assignment_source": "pending_review",
+        "basis": "legacy_explicit_assignment"
+      }
+    }
+  ]
+}
