@@ -111,7 +111,7 @@ jobs:
       - name: Build and collect coverage
         run: |
           set -euo pipefail
-          mvn -B verify dependency:copy-dependencies -DoutputDirectory=target/sonar-dependencies
+          mvn -B -Dapi.version=1.44 verify dependency:copy-dependencies -DoutputDirectory=target/sonar-dependencies
           mvn -B -N jacoco:merge@jacoco-merge-reactor
           mvn -B jacoco:report@jacoco-report-reactor
       - uses: actions/upload-artifact@v4
@@ -153,6 +153,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ needs.build-fork.outputs.inputs }}
+          merge-multiple: true
           path: ${{ runner.temp }}/fork-sonar-inputs
       - uses: actions/setup-java@v4
         with:
