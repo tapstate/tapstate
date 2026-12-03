@@ -146,7 +146,8 @@ def reconcile_assignment(api, path, owner, assigned):
                     human_claim = event["event"] == "assigned"
         if human_claim:
             return False
-        if bot_added and not conflict:
+        # Even our own event can appear before an overlapping human change.
+        if delay and bot_added and not conflict:
             return True
     # GitHub does not support a conditional removal. On conflict, allow the
     # audit trail time to catch up; never infer authorship from absence.

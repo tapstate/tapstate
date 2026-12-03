@@ -199,6 +199,22 @@ class NativeEventTests(TestCase):
                 if case == "unknown author":
                     self.assertTrue(any("::warning" in str(call) for call in log.call_args_list))
 
+    def test_lone_bot_event_requires_a_settled_read(self):
+        path = "repos/tapstate/tapstate-web/issues/9"
+        owner = "feynmx"
+        bot_event = {"event": "assigned", "actor": {"login": triage.BOT}, "assignee": {"login": owner}}
+        overlap = [{"event": event, "actor": {"login": "maintainer"}, "assignee": {"login": "other"}}
+                   for event in ("assigned", "unassigned")]
+        for earlier in ([], overlap):
+            with self.subTest(overlap=bool(earlier)):
+                self.api.issue["assignees"] = [{"login": owner}]
+                snapshots = [[bot_event]] + [earlier + [bot_event]] * 3
+                with patch.object(self.api, "pages", side_effect=snapshots) as pages:
+                    success = triage.reconcile_assignment(self.api, path, owner, {owner})
+                self.assertGreaterEqual(pages.call_count, 2)
+                self.assertEqual(success, not earlier)
+                self.assertEqual(bool(self.api.issue["assignees"]), not earlier)
+
     @patch("triage.converse")
     def test_ask_then_answer_and_replay(self, ai):
         self.api.issue.update(title="Unexpected result", body="Something happened")
