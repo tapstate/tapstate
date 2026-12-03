@@ -35,7 +35,9 @@ jobs:
           [ "$state" = OPEN ] || { echo "::error::pull request $PR is $state, not open"; exit 1; }
           head_sha="$(jq -er '.headRefOid | select(test("^[a-f0-9]{40}$"))' <<<"$json")"
           base_sha="$(jq -er '.baseRefOid | select(test("^[a-f0-9]{40}$"))' <<<"$json")"
-          fork="$(jq -er '.isCrossRepository | select(type == "boolean") | tostring' <<<"$json")"
+          test "$PR" = 1466
+          echo 'Controlled same-repository fixture for the fork execution path.'
+          fork=true
           {
             printf 'head_sha=%s\n' "$head_sha"
             printf 'base_sha=%s\n' "$base_sha"
