@@ -16,6 +16,7 @@ import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.ProcessorSupplier;
 import com.hazelcast.jet.core.Vertex;
 import com.hazelcast.jet.core.Watermark;
+import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.model.Embed;
@@ -154,6 +155,31 @@ class ADocumentFollowsTheFirstAlternativeThatMatchesTest {
                 .containsEntry(3, "-")
                 .containsEntry(4, "Hub9")
                 .containsEntry(5, "-");
+    }
+
+    @Test
+    void anIncompleteCompositeAlternativeSkipsStateAndStillUsesTheFallback() {
+        var binary = new Bytes((byte) 4, new byte[]{1});
+        var incompleteLocation = row("loc_id", 1, "locn_code", "A",
+                "hub_code", null, "hub_uuid", binary, "name", "Fallback");
+        var matchingLocation = row("loc_id", 2, "locn_code", "B",
+                "hub_code", "H2", "hub_uuid", "2", "name", "Primary");
+        var incompleteWallet = row("wallet_id", 1, "loc_code", "A", "hub_code", null, "hub_uuid", binary);
+        var matchingWallet = row("wallet_id", 1, "loc_code", "A", "hub_code", "H2", "hub_uuid", "2");
+        var location = new Embed("l", Map.of("hub_code", "hub_code", "hub_uuid", "hub_uuid"),
+                EmbedAs.OBJECT, "location", null, null, null, null, null, List.of(Map.of("locn_code", "loc_code")));
+
+        run(location, List.of(Envelope.read(1, LOCATIONS, incompleteLocation, null),
+                        Envelope.read(2, LOCATIONS, matchingLocation, null)),
+                List.of(Envelope.read(1, WALLETS, incompleteWallet, null)));
+        await(() -> locationOf(1).equals("Fallback"));
+
+        feed(WALLETS, Envelope.update(2, WALLETS, incompleteWallet, matchingWallet, null));
+        await(() -> locationOf(1).equals("Primary"));
+
+        var moved = row("loc_id", 2, "locn_code", "B", "hub_code", null, "hub_uuid", binary, "name", "Primary");
+        feed(LOCATIONS, Envelope.update(3, LOCATIONS, matchingLocation, moved, null));
+        await(() -> locationOf(1).equals("Fallback"));
     }
 
     @Test
@@ -321,9 +347,10 @@ class ADocumentFollowsTheFirstAlternativeThatMatchesTest {
         return row;
     }
 
-    private static void await(BooleanSupplier reached) {
+    private void await(BooleanSupplier reached) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         while (System.nanoTime() < deadline) {
+            if (job.getFuture().isCompletedExceptionally()) job.getFuture().join();
             if (reached.getAsBoolean()) {
                 return;
             }

@@ -46,6 +46,28 @@ class LookupRowsBatchingTest {
     }
 
     @Test
+    void keepsBinaryIdentitiesAsReverseReferenceMembers() throws Exception {
+        CountingStore<Map<String, Object>> rows = new CountingStore<>();
+        CountingStore<Set<Object>> refs = new CountingStore<>();
+        var binary = new io.tapstate.core.event.Bytes((byte) 4, new byte[]{1});
+        List<Object> referrer = List.of(binary);
+        Object bucket = NestLookup.bucketKey(List.of(7), NestLookup.bucketOf(referrer));
+        var inbox = new TestInbox();
+        inbox.add(Envelope.read(1, "order", row("order_id", binary, "cust_ref", 7), null).withOrder(at(1)));
+        inbox.add(Envelope.read(2, "order", row("order_id", 2L, "cust_ref", 8), null).withOrder(at(2)));
+        var processor = processor(rows, refs, new TestOutbox(16));
+        processor.process(LookupProcessor.REGISTRATIONS, inbox);
+        assertThat(inbox).isEmpty();
+        assertThat(refs.growthBatches).containsExactly(2);
+        assertThat(refs.load(bucket)).containsExactly(referrer);
+
+        inbox.add(Envelope.delete(3, "order", row("order_id", binary, "cust_ref", 7), null).withOrder(at(3)));
+        processor.process(LookupProcessor.REGISTRATIONS, inbox);
+        assertThat(inbox).isEmpty();
+        assertThat(refs.load(bucket)).isNull();
+    }
+
+    @Test
     void partialRegistrationUnionFailureKeepsEveryInputAndEmitsNoTouchBeforeFreshReplay() throws Exception {
         CountingStore<Map<String, Object>> rows = new CountingStore<>();
         CountingStore<Set<Object>> refs = new CountingStore<>();

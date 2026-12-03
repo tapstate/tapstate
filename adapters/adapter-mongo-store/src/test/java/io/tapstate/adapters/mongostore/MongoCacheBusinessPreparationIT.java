@@ -91,7 +91,7 @@ class MongoCacheBusinessPreparationIT {
             var schema = f.schemas();
 
             assertThatThrownBy(() -> f.domain.verifyBusinessReady(scope)).isInstanceOf(TapstateException.class);
-            f.domain.prepareRetainedAggregateState(scope, ACTIVE);
+            f.domain.prepareRetainedOperatorStructures(scope, ACTIVE);
             f.domain.verifyBusinessReady(scope);
 
             assertThat(f.names()).containsAll(before).hasSize(before.size() + 1);
@@ -99,7 +99,7 @@ class MongoCacheBusinessPreparationIT {
             assertThat(table.listIndexes().into(new ArrayList<>()))
                     .extracting(index -> index.getString("name")).containsExactlyInAnyOrder("_id_", "operator_placement");
             var ready = f.root();
-            f.domain.prepareRetainedAggregateState(scope, ACTIVE);
+            f.domain.prepareRetainedOperatorStructures(scope, ACTIVE);
             assertThat(f.root()).isEqualTo(ready);
             assertThat(f.schemas()).isEqualTo(schema);
         });
@@ -117,10 +117,29 @@ class MongoCacheBusinessPreparationIT {
                             .append("placements", List.of(new Document("resource", "AGGREGATE_STATE"))));
             var root = f.root();
 
-            assertThatThrownBy(() -> f.domain.prepareRetainedAggregateState(scope, ACTIVE))
+            assertThatThrownBy(() -> f.domain.prepareRetainedOperatorStructures(scope, ACTIVE))
                     .isInstanceOf(TapstateException.class);
             assertThat(f.names()).doesNotContain(table.collectionName());
             assertThat(f.root()).isEqualTo(root);
+        });
+    }
+
+    @Test void retainedStartupAddsTheEmptyNestFenceCollection() {
+        withCache(StorageBinding.Mode.OP, Duration.ofDays(15), f -> {
+            var scope = f.domain.prepareInitialBusiness(f.preparation, ACTIVE);
+            var fences = SystemCollections.CACHE_NEST_WRITE_FENCES.on(f.database);
+            fences.drop();
+            var before = f.names();
+            var schema = f.schemas();
+
+            f.domain.prepareRetainedOperatorStructures(scope, ACTIVE);
+            f.domain.verifyBusinessReady(scope);
+
+            assertThat(f.names()).containsAll(before).hasSize(before.size() + 1);
+            assertThat(fences.countDocuments()).isZero();
+            assertThat(fences.listIndexes().into(new ArrayList<>()))
+                    .extracting(index -> index.getString("name")).containsExactlyInAnyOrder("_id_", "nest_fence_scope");
+            assertThat(f.schemas()).isEqualTo(schema);
         });
     }
 
@@ -132,7 +151,7 @@ class MongoCacheBusinessPreparationIT {
             var before = f.names();
             var root = f.root();
 
-            assertThatThrownBy(() -> f.domain.prepareRetainedAggregateState(scope, ACTIVE))
+            assertThatThrownBy(() -> f.domain.prepareRetainedOperatorStructures(scope, ACTIVE))
                     .isInstanceOf(TapstateException.class);
             assertThat(f.names()).containsExactlyInAnyOrderElementsOf(before);
             assertThat(f.root()).isEqualTo(root);
