@@ -29,7 +29,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def issue_number(body):
+def issue_number(body, *, required=True):
     links = []
     fence = ""
     for line in body.splitlines():
@@ -41,6 +41,8 @@ def issue_number(body):
                 fence = ""
         elif not fence and line.startswith("Performance issue:"):
             links.append(ISSUE.fullmatch(line.strip()))
+    if not links and not required:
+        return None
     require(len(links) == 1 and links[0], "Supply one explicit Tapstate performance issue link on the PR.")
     return int(links[0][1])
 
