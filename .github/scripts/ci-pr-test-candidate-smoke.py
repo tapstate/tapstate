@@ -2,12 +2,15 @@
 """Exercise candidate selection boundaries with independent Git and Java fixtures."""
 
 import copy
+from contextlib import redirect_stdout
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 HERE = Path(__file__).resolve().parent
@@ -119,9 +122,10 @@ class CandidateScopeTest(unittest.TestCase):
     def test_class_external_fixture_keeps_nightly_consumer_and_connector_fallback(self):
         fixture = 'app/src/test/java/sample/SharedMySql.java'
         self.put(fixture, 'package sample; class SharedMySql { int value = 1; }')
-        self.put('app/src/test/java/sample/Bridge.java', 'package sample; class Bridge { SharedMySql source; }')
+        self.put('app/src/test/java/sample/BridgeTest.java',
+                 'package sample; class BridgeTest { SharedMySql source; @Test void check() {} }')
         consumer = 'app/src/test/java/sample/RecoveryIT.java'
-        self.put(consumer, 'package sample; @RequiresDocker class RecoveryIT { Bridge fixture; @Test void recover() {} }')
+        self.put(consumer, 'package sample; @RequiresDocker class RecoveryIT { BridgeTest fixture; @Test void recover() {} }')
         self.git('add', '.')
         self.git('commit', '-qm', 'Add shared fixture and Nightly consumer')
         before = self.git('rev-parse', 'HEAD').strip()
@@ -131,7 +135,7 @@ class CandidateScopeTest(unittest.TestCase):
         after = self.git('rev-parse', 'HEAD').strip()
         inputs = {'merge_base': before, 'head': after, 'source_read_sha': after}
         selected, _, gaps, fallbacks, _ = candidate.analyze(self.root, inputs, self.plan, 'java')
-        self.assertEqual(['sample.RecoveryIT'], [test['class'] for test in selected])
+        self.assertEqual(['sample.BridgeTest', 'sample.RecoveryIT'], [test['class'] for test in selected])
         fallback = next(item for item in fallbacks if item['scope'] == 'affected_java_modules_and_connector_scenarios')
         self.assertIn(consumer, fallback['integration_sources'])
         self.assertIn('existing_real_connector_profiles', fallback['required_execution_contexts'])
@@ -171,6 +175,82 @@ class CandidateScopeTest(unittest.TestCase):
         by_consumer = [test for test in selected if test['class'] == 'sample.ConsumerTest']
         self.assertEqual([None], [test.get('method') for test in by_consumer])
         self.assertEqual([production], by_consumer[0]['matched_source_paths'])
+
+    def test_package_identity_ignores_comments(self):
+        path = 'app/src/test/java/sample/RecoveryIT.java'
+        code = '/*\npackage misleading;\n*/\npackage sample; class RecoveryIT {}'
+        self.assertEqual('sample.RecoveryIT', candidate.java_identity(path, code)['class'])
+        self.assertIsNone(candidate.java_identity(path, 'package sample class RecoveryIT {}'))
+
+    def test_baseline_class_overlaps_a_single_example(self):
+        baseline_class = {'module': 'e2e', 'kind': 'it', 'class': 'sample.PublishedExamplesIT'}
+        example = baseline_class | {'example': 'examples/sample/spec.e2e.yml'}
+        report = candidate.compare({'expected': [baseline_class]}, [example], False, None)
+        self.assertEqual({'covered_by_existing_class': 1}, report['candidate_relations'])
+        self.assertEqual(0, report['baseline_reactor_selectors_outside_candidate_count'])
+        inverse = candidate.compare({'expected': [example]}, [baseline_class], False, None)
+        self.assertEqual({'broader_than_existing_example_selection': 1}, inverse['candidate_relations'])
+        self.assertEqual(0, inverse['baseline_reactor_selectors_outside_candidate_count'])
+
+    def test_removed_lifecycle_role_forces_whole_class_in_git_diff(self):
+        path = 'app/src/test/java/sample/SetupTest.java'
+        before_source = ('package sample;\nclass SetupTest {\n @BeforeEach void seed() {}\n'
+                         ' @Test void changed() { int value = 1; }\n @Test void unaffectedLine() {}\n}')
+        self.put(path, before_source)
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Add lifecycle fixture')
+        before = self.git('rev-parse', 'HEAD').strip()
+        self.put(path, before_source.replace('@BeforeEach', '@Deprecated').replace('value = 1', 'value = 2'))
+        self.git('commit', '-qam', 'Remove lifecycle role')
+        after = self.git('rev-parse', 'HEAD').strip()
+        inputs = {'merge_base': before, 'head': after, 'source_read_sha': after}
+        selected, *_ = candidate.analyze(self.root, inputs, self.plan, 'java')
+        self.assertEqual([('sample.SetupTest', None)], [(row['class'], row.get('method')) for row in selected])
+
+    def test_shared_field_or_indirect_lifecycle_keeps_whole_class(self):
+        for code, dirty, reason in (
+            ('class FixtureTest {\n int value = 3; @Test void changed() {}\n @Test void reads() { use(value); }\n}',
+             {2}, 'whole class'),
+            ('class FixtureTest {\n int value; @BeforeEach void setup() { value = seed(); }\n'
+             ' int seed() { return 3; }\n @Test void direct() { seed(); }\n @Test void indirect() { use(value); }\n}',
+             {3}, 'lifecycle or constructor'),
+        ):
+            with self.subTest(code=code):
+                methods, _, fallback = candidate.java_candidates('java', 'FixtureTest.java', code, dirty)
+                self.assertEqual([], methods)
+                self.assertIn(reason, fallback)
+
+    def test_report_distinguishes_analysis_failure_from_annotation_failure(self):
+        self.put('event.json', '{}')
+        self.put('baseline.json', json.dumps(self.plan))
+        args = ['candidate', '--event-inputs', str(self.root / 'event.json'),
+                '--baseline-plan', str(self.root / 'baseline.json'),
+                '--classification', str(self.root / 'classification.json')]
+        selection = self.plan['expected'][0] | {'path': 'app/src/test/java/demo/OrdinaryTest.java'}
+        with patch('sys.argv', args), patch.object(candidate, 'resolve_inputs', return_value={}), \
+                patch.object(candidate, 'baseline_evidence', return_value={'status': 'source_rediscovered'}):
+            for classification in (None, 'malformed', '{"assignments":[{}]}'):
+                if classification is not None:
+                    self.put('classification.json', classification)
+                with patch.object(candidate, 'analyze', return_value=([selection], [], [], [], False)), \
+                        redirect_stdout(io.StringIO()) as output:
+                    candidate.main()
+                report = json.loads(output.getvalue())
+                self.assertEqual('unavailable', report['nightly_annotation']['status'])
+                self.assertEqual([selection], report['candidate_plan']['selectors'])
+                self.assertEqual({'same_selector': 1}, report['comparison']['candidate_relations'])
+            with patch.object(candidate, 'analyze', side_effect=OSError('Unavailable tree')), \
+                    redirect_stdout(io.StringIO()) as output:
+                candidate.main()
+            failed = json.loads(output.getvalue())
+            self.assertEqual('source_rediscovered', failed['baseline_evidence']['status'])
+            self.assertEqual('candidate_analysis_unavailable', failed['comparison']['status'])
+            self.assertNotIn('baseline_reactor_selectors_outside_candidate_count', failed['comparison'])
+            with patch.object(candidate, 'analyze', return_value=([], [], [], [], False)), \
+                    redirect_stdout(io.StringIO()) as output:
+                candidate.main()
+            self.assertEqual(len(self.plan['expected']), json.loads(output.getvalue())['comparison']
+                             ['baseline_reactor_selectors_outside_candidate_count'])
 
 
 if __name__ == '__main__':

@@ -343,9 +343,32 @@ Accepted automatic recommendations keep `auto` provenance. Preserve
 `manual` overrides with the person, scope and reason. Legacy assignments with
 unknown provenance and unresolved recommendations require review. Review
 changes in stage, scope or execution modes before reducing coverage.
-The candidate policy is review-only. The runtime still reads
+The candidate policy is review-only. Its `nightly` values record proposed
+placements. A row whose `previous_assignment.assignment_source` is
+`pending_review` must retain `execution_disposition` as
+`preserve_baseline_pending_provenance`. Its proposed `auto` recommendation
+records the new semantic rule while the prior placement stays effective until
+its provenance is reviewed. `check-candidate` reports proposed counts separately
+from `effective_nightly_counts` and lists `blocked_provenance_moves`.
+The runtime still reads
 [ci-test-classification.json](../ci-test-classification.json), which accepts
 `R-BASIC` and `R-FEATURE` reasons.
+
+If the active policy changes, reconcile the candidate against that exact policy
+before running either candidate command. Compare each candidate's selector and
+`previous_assignment` with the updated active entry and review its rationale,
+provenance and required execution modes. Preserve explicit manual overrides and
+keep unresolved prior placements effective. After that comparison, update the
+candidate's `baseline` commit, policy digest and rule revision to the active
+policy. Updating only the digest does not establish that reconciliation. The
+`check` command prints the active digest and rule revision. Use a separate
+reconciled candidate file while reviewing the change:
+
+```sh
+python3 .github/scripts/test-classification.py check
+python3 .github/scripts/test-classification.py recommend --facts /path/to/evidence.json --candidate /path/to/reconciled.json
+python3 .github/scripts/test-classification.py check-candidate --candidate /path/to/reconciled.json
+```
 
 Unit and architecture tests retain automatic PR discovery and default nightly
 Basic placement; configuration can explicitly override their nightly assignment.

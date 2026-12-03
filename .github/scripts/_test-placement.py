@@ -50,7 +50,7 @@ def selector(key):
     return fields
 
 
-def review_policy(policy, baseline, inventory, *, require_current_revision=True):
+def review_policy(policy, baseline, inventory, *, require_current_revision=True, active=None):
     require(policy.get('schema') == 2 and policy.get('status') == 'review_only',
             'Expected a review-only classification candidate.')
     revision = policy.get('rules_revision')
@@ -68,7 +68,19 @@ def review_policy(policy, baseline, inventory, *, require_current_revision=True)
         require(row.get('nightly') in {'basic', 'feature'}, f'Invalid Nightly candidate: {key}')
         require(row.get('level') in LAYERS.values(), f'Invalid test layer: {key}')
         source = row.get('assignment_source')
-        require(source in SOURCES and str(row.get('reason', '')).strip(), f'Missing source or reason: {key}')
+        require(source in SOURCES and isinstance(row.get('reason'), str) and row['reason'].strip(),
+                f'Missing source or reason: {key}')
+        current = (active or {}).get(key)
+        if source == 'pending_review':
+            require(current is not None and row['nightly'] == current['nightly'],
+                    f'Pending candidate must preserve its active stage: {key}')
+        previous = row.get('previous_assignment', {})
+        if (previous.get('assignment_source') == 'pending_review'
+                or current and current.get('assignment_source') == 'pending_review' and source == 'auto'):
+            require(current is not None and previous.get('assignment_source') == 'pending_review'
+                    and previous.get('nightly') == current['nightly']
+                    and row.get('execution_disposition') == 'preserve_baseline_pending_provenance',
+                    f'Unresolved previous placement must retain baseline execution: {key}')
         if source == 'auto':
             rule = row.get('rule_id')
             require(isinstance(rule, str) and rule.strip() and row.get('rule_revision') == revision
@@ -89,6 +101,8 @@ def validate_evidence(root, evidence):
         line = location.get('line')
         valid_path = not path.is_absolute() and '..' not in path.parts and (root / path).is_file()
         require(valid_path and type(line) is int and line > 0, f'Invalid evidence location: {location}')
+        require(line <= len((root / path).read_text(encoding='utf-8').splitlines()),
+                f'Invalid evidence location: {location}')
 
 
 def suggest(case):
@@ -131,12 +145,16 @@ def recommend(root, facts, inventory, existing, active):
         if previous and previous['assignment_source'] == 'manual':
             result.append(decision | {'disposition': 'preserve_manual',
                                       'assignment_source': 'manual', 'recommended_stage': previous['nightly'],
-                                      'level': previous['level'], 'reason': previous['reason']})
+                                      'level': LAYERS.get(case.get('boundary')), 'reason': previous['reason']})
             continue
-        if (previous and previous['assignment_source'] == 'pending_review') or (
+        if (previous and (previous['assignment_source'] == 'pending_review'
+                          or previous.get('previous_assignment', {}).get('assignment_source') == 'pending_review')) or (
                 previous is None and key in active and active[key]['assignment_source'] == 'pending_review'):
+            layer, rule = suggest(case)
             result.append(decision | {'disposition': 'provenance_review_required',
-                                      'assignment_source': 'pending_review',
+                                      'assignment_source': 'pending_review', 'level': layer,
+                                      'rule_recommendation': ({'stage': RULES[rule], 'rule_id': rule,
+                                                               'assignment_source': 'auto'} if rule else None),
                                       'reason': 'Preserve the recorded placement until its source is established.'})
             continue
         layer, rule = suggest(case)
@@ -156,8 +174,11 @@ def coverage_report(inventory, candidates, active):
     preserved = Counter()
     projected = Counter()
     layers = {'basic': Counter(), 'feature': Counter()}
+    effective = Counter()
+    blocked = []
     for key in sorted(inventory):
         current = active.get(key)
+        effective[current['nightly'] if current else 'unassigned'] += 1
         proposed = candidates.get(key)
         if proposed is None:
             stage = current['nightly'] if current else 'unassigned'
@@ -167,7 +188,10 @@ def coverage_report(inventory, candidates, active):
         projected[proposed['nightly']] += 1
         layers[proposed['nightly']][proposed['level']] += 1
         if current is None or proposed['nightly'] != current['nightly']:
-            changes.append(selector(key) | {'active': current, 'candidate': proposed['nightly']})
+            move = selector(key) | {'active': current, 'candidate': proposed['nightly']}
+            changes.append(move)
+            if proposed.get('execution_disposition') == 'preserve_baseline_pending_provenance':
+                blocked.append(move)
     return {
         'mode': 'report_only',
         'rules_revision': RULE_REVISION,
@@ -176,5 +200,7 @@ def coverage_report(inventory, candidates, active):
         'candidate_sources': dict(Counter(row['assignment_source'] for row in candidates.values())),
         'existing_without_candidate': dict(preserved),
         'projected_nightly_counts': dict(projected),
+        'effective_nightly_counts': dict(effective),
+        'blocked_provenance_moves': blocked,
         'proposed_moves': changes,
     }

@@ -43,7 +43,7 @@ def main():
             elif test['kind'] == 'unit':
                 active[key] = {'nightly': 'basic', 'assignment_source': 'auto'}
         candidates = placement.review_policy(placement.read_json(candidate_path), binding, inventory,
-                                             require_current_revision=args.command == 'check-candidate')
+                                             require_current_revision=args.command == 'check-candidate', active=active)
         if args.command == 'recommend':
             result = placement.recommend(root, placement.read_json(args.facts), inventory, candidates, active)
         else:

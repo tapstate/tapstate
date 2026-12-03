@@ -30,12 +30,16 @@ class JavaTestImpact {
             "Before", "After", "BeforeClass", "AfterClass", "BeforeEach", "AfterEach", "BeforeAll", "AfterAll");
     private static final Set<String> SUITE_STRUCTURE = Set.of("Nested", "Suite", "RunWith", "TestInstance");
 
-    record Method(String name, boolean test, Set<String> dependencies) {}
+    record Method(String name, boolean test, boolean shared, Set<String> dependencies) {}
 
     public static void main(String[] args) throws Exception {
         var changed = new TreeSet<Long>();
         try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(System.in))) {
             for (var line : reader.lines().toList()) changed.add(Long.parseLong(line));
+        }
+        if (args.length > 1 && previousLifecycleChanged(args[1], args[2])) {
+            System.out.println("fallback\tA previous lifecycle declaration requires the whole class.");
+            return;
         }
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
         var compiler = ToolProvider.getSystemJavaCompiler();
@@ -57,6 +61,7 @@ class JavaTestImpact {
             var methods = new ArrayList<Method>();
             var dirtyImports = new TreeSet<String>();
             var unresolvedProviders = new ArrayList<String>();
+            boolean classFallback = false;
             var declaredMethods = new HashSet<String>();
             owner.getMembers().stream().filter(MethodTree.class::isInstance).map(MethodTree.class::cast)
                     .forEach(method -> declaredMethods.add(method.getName().toString()));
@@ -75,20 +80,21 @@ class JavaTestImpact {
                     providers.stream().filter(provider -> !declaredMethods.contains(provider))
                             .forEach(unresolvedProviders::add);
                     dependencies.addAll(providers);
-                    methods.add(new Method(methodName, annotations.stream().anyMatch(TESTS::contains), dependencies));
-                    if (touched && (methodName.equals("<init>") || annotations.stream().anyMatch(LIFECYCLE::contains))) {
-                        unmatched.addAll(changed);
+                    boolean shared = methodName.equals("<init>") || annotations.stream().anyMatch(LIFECYCLE::contains);
+                    methods.add(new Method(methodName, annotations.stream().anyMatch(TESTS::contains), shared, dependencies));
+                    if (touched && shared) {
+                        classFallback = true;
                     } else if (touched) {
                         seeds.add(methodName);
                     }
                 } else if (member instanceof ClassTree nested) {
                     var annotations = annotationNames(nested.getModifiers().getAnnotations());
-                    if (annotations.stream().anyMatch(SUITE_STRUCTURE::contains)) unmatched.addAll(changed);
+                    if (annotations.stream().anyMatch(SUITE_STRUCTURE::contains)) classFallback = true;
                     if (touched || references(nested).stream().anyMatch(dirtyImports::contains)) {
                         seeds.add(nested.getSimpleName().toString());
                     }
                 } else if (touched || references(member).stream().anyMatch(dirtyImports::contains)) {
-                    unmatched.addAll(changed);
+                    classFallback = true;
                 }
             }
             if (!unresolvedProviders.isEmpty()) {
@@ -96,7 +102,7 @@ class JavaTestImpact {
                         + String.join(",", unresolvedProviders));
                 return;
             }
-            if (!unmatched.isEmpty() || dirtyImports.contains("*")
+            if (classFallback || !unmatched.isEmpty() || dirtyImports.contains("*")
                     || annotationNames(owner.getModifiers().getAnnotations()).stream().anyMatch(SUITE_STRUCTURE::contains)) {
                 System.out.println("fallback\tA shared declaration, lifecycle, or unresolved source line requires the whole class.");
                 return;
@@ -112,9 +118,39 @@ class JavaTestImpact {
                     if (method.dependencies().stream().anyMatch(impacted::contains)) impacted.add(method.name());
                 }
             } while (impacted.size() != previous);
+            if (methods.stream().anyMatch(method -> method.shared() && impacted.contains(method.name()))) {
+                System.out.println("fallback\tA changed dependency reaches a lifecycle or constructor declaration.");
+                return;
+            }
             System.out.println("seeds\t" + String.join(",", seeds));
             methods.stream().filter(Method::test).map(Method::name).distinct().sorted()
                     .forEach(method -> System.out.println("test\t" + method + "\t" + impacted.contains(method)));
+        }
+    }
+
+    private static boolean previousLifecycleChanged(String path, String changedLines) throws Exception {
+        var changed = new TreeSet<Long>();
+        if (!changedLines.isEmpty()) {
+            for (String line : changedLines.split(",")) changed.add(Long.parseLong(line));
+        }
+        var diagnostics = new DiagnosticCollector<JavaFileObject>();
+        var compiler = ToolProvider.getSystemJavaCompiler();
+        try (var files = compiler.getStandardFileManager(diagnostics, null, java.nio.charset.StandardCharsets.UTF_8)) {
+            var parser = (JavacTask) compiler.getTask(null, files, diagnostics,
+                    List.of("-proc:none"), null, files.getJavaFileObjects(path));
+            var tree = parser.parse().iterator().next();
+            var positions = Trees.instance(parser).getSourcePositions();
+            var classes = tree.getTypeDecls().stream().filter(ClassTree.class::isInstance)
+                    .map(ClassTree.class::cast).toList();
+            if (diagnostics.getDiagnostics().stream().anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR)
+                    || classes.size() != 1) return true;
+            for (Tree member : classes.get(0).getMembers()) {
+                if (member instanceof MethodTree method
+                        && (method.getName().contentEquals("<init>")
+                            || annotationNames(method.getModifiers().getAnnotations()).stream().anyMatch(LIFECYCLE::contains))
+                        && consume(tree, positions, member, changed, new TreeSet<>(changed))) return true;
+            }
+            return false;
         }
     }
 

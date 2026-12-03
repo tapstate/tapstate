@@ -3,7 +3,7 @@
 
 import argparse
 import ast
-from collections import Counter
+from collections import Counter, deque
 import hashlib
 import importlib.util
 import json
@@ -15,15 +15,16 @@ import tarfile
 from types import SimpleNamespace
 
 
-RULE_REVISION = '2026-12-03-r1'
+RULE_REVISION = '2026-12-03-r2'
 JAVA_PROBE = Path(__file__).resolve().with_name('JavaTestImpact.java')
 CLASSIFICATION = JAVA_PROBE.parent.parent / 'ci-test-classification.candidate.json'
 BENCHMARK_COMMAND = 'python3 -B -m unittest discover -s benchmarks/src/test'
 SHA = re.compile(r'[0-9a-f]{40}')
-HUNK = re.compile(r'^@@ -[0-9,]+ \+(\d+)(?:,(\d+))? @@', re.M)
+HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@', re.M)
 JAVA_TEST = re.compile(r'(?:Test.*|.*(?:Tests?|TestCase|IT|ITCase)|IT.*)\.java')
 BENCHMARK_TEST = re.compile(r'benchmarks/src/test/(?:[^/]+/)*test_[^/]+\.py')
-PACKAGE = re.compile(r'^\s*package\s+([\w.]+)\s*;', re.M)
+PACKAGE = re.compile(r'^\s*package\s+([\w$]+(?:\s*\.\s*[\w$]+)*)\s*;')
+JAVA_COMMENTS = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/')
 
 
 def git(root, *args):
@@ -129,22 +130,32 @@ def changed_paths(root, left, right):
 def line_changes(root, left, right, path):
     patch = git(root, '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv',
                 '--unified=0', left, right, '--', path)
-    lines = set()
+    lines, previous_lines = set(), set()
     deletion_only = False
     for match in HUNK.finditer(patch):
-        start, count = int(match[1]), int(match[2] or 1)
+        previous_start, previous_count = int(match[1]), int(match[2] or 1)
+        start, count = int(match[3]), int(match[4] or 1)
         deletion_only |= count == 0
         lines.update(range(start, start + count))
-    return lines, deletion_only
+        previous_lines.update(range(previous_start, previous_start + previous_count))
+    return lines, previous_lines, deletion_only
+
+
+def java_test_kind(path):
+    name = Path(path).stem
+    return 'it' if name.startswith('IT') or name.endswith(('IT', 'ITCase')) else 'unit'
 
 
 def java_identity(path, code):
     module, _, _ = path.partition('/src/test/java/')
     name = Path(path).stem
-    package = PACKAGE.search(code)
-    classname = f'{package[1]}.{name}' if package else name
-    kind = 'it' if name.startswith('IT') or name.endswith(('IT', 'ITCase')) else 'unit'
-    return {'module': module, 'kind': kind, 'class': classname}
+    declaration = JAVA_COMMENTS.sub(' ', code).lstrip()
+    package = PACKAGE.match(declaration)
+    if package:
+        name = re.sub(r'\s+', '', package[1]) + '.' + name
+    elif re.match(r'package\b', declaration):
+        return None
+    return {'module': module, 'kind': java_test_kind(path), 'class': name}
 
 
 def selector_key(test):
@@ -158,11 +169,17 @@ def as_candidate(test, path, rule, reason):
     }
 
 
-def java_candidates(java, path, code, lines):
+def java_candidates(java, path, code, lines, *, previous_code=None, previous_lines=()):
     with tempfile.TemporaryDirectory(prefix='pr-test-impact-') as tmp:
         java_source = Path(tmp, Path(path).name)
         java_source.write_text(code, encoding='utf-8')
-        result = subprocess.run([java, str(JAVA_PROBE), str(java_source)], text=True, check=True,
+        command = [java, str(JAVA_PROBE), str(java_source)]
+        if previous_code is not None:
+            previous_source = Path(tmp, 'previous', java_source.name)
+            previous_source.parent.mkdir()
+            previous_source.write_text(previous_code, encoding='utf-8')
+            command += [str(previous_source), ','.join(str(line) for line in sorted(previous_lines))]
+        result = subprocess.run(command, text=True, check=True,
                                 input=''.join(f'{line}\n' for line in sorted(lines)),
                                 capture_output=True, timeout=45)
     seeds = []
@@ -242,19 +259,20 @@ def referenced_java_sources(root, tested, path):
 
 
 def fixture_consumers(root, tested, path):
-    pending = [path]
-    seen = set()
+    pending = deque([path])
+    seen = {path}
     tests = set()
-    while pending and len(seen) < 128:
-        current = pending.pop()
-        if current in seen:
-            continue
-        seen.add(current)
+    searched = 0
+    while pending and searched < 128:
+        current = pending.popleft()
+        searched += 1
         for consumer in referenced_java_sources(root, tested, current):
+            if consumer in seen:
+                continue
+            seen.add(consumer)
+            pending.append(consumer)
             if JAVA_TEST.fullmatch(Path(consumer).name):
                 tests.add(consumer)
-            elif consumer not in seen:
-                pending.append(consumer)
     return sorted(tests), not pending
 
 
@@ -290,8 +308,7 @@ def analyze(root, inputs, baseline, java):
         else:
             consumers, complete = [], True
         if is_java_source and (consumers or not complete or not is_java_test):
-            integration = [consumer for consumer in consumers if java_identity(
-                consumer, source(root, tested, consumer))['kind'] == 'it']
+            integration = [consumer for consumer in consumers if java_test_kind(consumer) == 'it']
             fallbacks.append({
                 'scope': 'affected_java_modules_and_connector_scenarios',
                 'changed_path': path,
@@ -305,14 +322,20 @@ def analyze(root, inputs, baseline, java):
                          'reason': ('Reflection and indirect consumers cannot be established by lexical matching.'
                                     if complete else 'Consumer traversal reached its bound; module and connector fallback is required.')})
         code = source(root, tested, path)
-        lines, deletion_only = line_changes(root, before, head, path)
+        lines, previous_lines, deletion_only = line_changes(root, before, head, path)
         if is_java_test:
             identity = java_identity(path, code)
+            if identity is None:
+                gaps.append({'path': path, 'reason': 'The Java package declaration could not be resolved.'})
+                continue
             methods, seeds = [], []
             reason = 'A new file or deletion-only hunk requires the whole class.'
             if lines and not deletion_only and status == 'M':
                 try:
-                    methods, seeds, reason = java_candidates(java, path, code, lines)
+                    methods, seeds, reason = java_candidates(
+                        java, path, code, lines, previous_code=source(root, before, path),
+                        previous_lines=previous_lines,
+                    )
                 except (OSError, subprocess.SubprocessError, IndexError):
                     reason = 'The Java source parser was unavailable or could not resolve this file.'
             if methods:
@@ -353,7 +376,11 @@ def analyze(root, inputs, baseline, java):
     candidates = [test for test in candidates if test['path'] not in java_consumers]
     for path, dependencies in sorted(java_consumers.items()):
         code = source(root, tested, path)
-        candidates.append(as_candidate(java_identity(path, code), path, 'P-BOUNDARY',
+        identity = java_identity(path, code)
+        if identity is None:
+            gaps.append({'path': path, 'reason': 'The Java package declaration could not be resolved.'})
+            continue
+        candidates.append(as_candidate(identity, path, 'P-BOUNDARY',
                                        'The Java test names a changed type or depends on a shared test fixture.')
                           | {'matched_source_paths': dependencies, 'required_inputs': java_fixture_inputs(code)})
     for path, symbols in python_tests.items():
@@ -388,7 +415,13 @@ def analyze(root, inputs, baseline, java):
 
 def compare(baseline, candidates, suite_present, benchmark_run_count):
     expected = {selector_key(test): test for test in baseline['expected']}
-    exact = {selector_key(test) for test in candidates}
+    exact = {selector_key(test) for test in candidates if test['kind'] != 'python'}
+
+    def contains(scope, selected):
+        return scope[:3] == selected[:3] and all(
+            not wide or wide == narrow for wide, narrow in zip(scope[3:], selected[3:])
+        )
+
     differences = []
     for test in candidates:
         key = selector_key(test)
@@ -396,20 +429,21 @@ def compare(baseline, candidates, suite_present, benchmark_run_count):
             relation = 'inside_existing_benchmark_discovery' if suite_present else 'baseline_python_scope_unknown'
         elif key in expected:
             relation = 'same_selector'
-        elif key[:-1] + ('',) in expected or key[:3] + ('', '') in expected:
+        elif any(contains(old, key) for old in expected):
             relation = 'covered_by_existing_class'
-        elif 'method' not in test and any(old[:4] == key[:4] for old in expected):
+        elif any(old[-1] and contains(key, old) for old in expected):
             relation = 'broader_than_existing_method_selection'
+        elif any(contains(key, old) for old in expected):
+            relation = 'broader_than_existing_example_selection'
         else:
             relation = 'missing_from_existing_reactor_plan'
         differences.append({'candidate': test, 'relation': relation})
 
-    def overlaps(old):
-        key = selector_key(old)
-        return key in exact or key[:-1] + ('',) in exact or (
-            not key[-1] and any(new[:4] == key[:4] for new in exact))
-
-    outside = [expected[key] for key in sorted(expected) if not overlaps(expected[key])]
+    outside = [expected[old] for old in sorted(expected) if not any(
+        old[:3] == new[:3] and all(not left or not right or left == right
+                                 for left, right in zip(old[3:], new[3:]))
+        for new in exact
+    )]
     return {
         'candidate_relations': dict(Counter(item['relation'] for item in differences)),
         'candidate_comparison': differences,
@@ -427,15 +461,17 @@ def compare(baseline, candidates, suite_present, benchmark_run_count):
 
 def annotate_nightly(candidates, classification):
     by_case = {
-        (row['module'], row['class'], row.get('example')): row
+        (row['module'], row['class'], row.get('example')): {
+            field: row[field] for field in ('nightly', 'level', 'assignment_source')
+        } | {
+            field: row[field] for field in ('execution_disposition', 'previous_assignment') if field in row
+        }
         for row in classification['assignments']
     }
     for test in candidates:
         row = by_case.get((test['module'], test['class'], test.get('example')))
         if row:
-            test['reviewed_nightly_candidate'] = {
-                field: row[field] for field in ('nightly', 'level', 'assignment_source')
-            }
+            test['reviewed_nightly_candidate'] = row
 
 
 def main():
@@ -451,36 +487,48 @@ def main():
     event = json.loads(args.event_inputs.read_text())
     baseline_content = args.baseline_plan.read_bytes()
     baseline = json.loads(baseline_content)
-    classification = args.classification.read_bytes()
     report = {
         'mode': 'report_only', 'rule_revision': RULE_REVISION,
         'baseline_plan_sha256': hashlib.sha256(baseline_content).hexdigest(),
-        'classification_sha256': hashlib.sha256(classification).hexdigest(),
     }
     try:
         inputs = resolve_inputs(args.repo, event, baseline)
         report['inputs'] = inputs
         report['baseline_evidence'] = baseline_evidence(args.repo, inputs, baseline)
         candidates, changed, gaps, fallbacks, suite_present = analyze(args.repo, inputs, baseline, args.java)
-        annotate_nightly(candidates, json.loads(classification))
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        report['candidate_analysis'] = {'status': 'unavailable', 'reason': str(error)}
         candidates, changed, suite_present = [], [], False
         report.setdefault('baseline_evidence', {'status': 'unverified', 'reason': str(error)})
         gaps = [{'reason': f'Candidate scope could not be established: {error}'}]
         fallbacks = [{'scope': 'existing_required_ci', 'reason': 'Input scope or provenance is unresolved.'}]
-    comparison = (compare(baseline, candidates, suite_present, args.benchmark_run_count)
-                  if report['baseline_evidence']['status'] == 'source_rediscovered'
-                  else {'status': 'baseline_unverified', 'candidate_comparison': [],
-                        'note': 'No trustworthy difference or fallback size can be inferred from this baseline.'})
+        comparison = {
+            'status': ('candidate_analysis_unavailable' if report['baseline_evidence']['status'] == 'source_rediscovered'
+                       else 'baseline_unverified'),
+            'candidate_comparison': [],
+            'note': 'The baseline and candidate scope must both be established before comparison.',
+        }
+    else:
+        report['candidate_analysis'] = {'status': 'complete'}
+        try:
+            classification = args.classification.read_bytes()
+            report['classification_sha256'] = hashlib.sha256(classification).hexdigest()
+            annotate_nightly(candidates, json.loads(classification))
+        except (ValueError, KeyError, TypeError, OSError) as error:
+            report['nightly_annotation'] = {'status': 'unavailable', 'reason': str(error)}
+        else:
+            report['nightly_annotation'] = {'status': 'complete'}
+        comparison = compare(baseline, candidates, suite_present, args.benchmark_run_count)
     existing_selection_gaps = [
         {'path': item['candidate']['path'],
          'selector': {field: item['candidate'][field] for field in ('class', 'example', 'method')
                       if field in item['candidate']},
-         'reason': ('The existing reactor plan selects only specific methods of the affected class.'
-                    if item['relation'] == 'broader_than_existing_method_selection'
+         'reason': ('The existing reactor plan selects only part of the affected class.'
+                    if item['relation'].startswith('broader_than_')
                     else 'A source-matched selector is missing from the existing reactor plan.')}
         for item in comparison['candidate_comparison']
-        if item['relation'] in {'missing_from_existing_reactor_plan', 'broader_than_existing_method_selection'}
+        if (item['relation'] == 'missing_from_existing_reactor_plan'
+            or item['relation'].startswith('broader_than_'))
     ]
     report.update(
         changed_paths=[{'status': status, 'path': path} for status, path in changed],
