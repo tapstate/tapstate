@@ -30,9 +30,30 @@ final class NestKeys {
         return valuesOf(row, fields, null);
     }
 
-    /** Only request-private preview maps may equate integral decimals with INT64 keys. */
+    /** Normalize a tuple used for matching or stored inside a state value. */
     static List<Object> valuesOf(Map<String, Object> row, List<String> fields, String namespace) {
-        boolean preview = namespace != null && namespace.startsWith(NestMaps.NAMESPACE_PREFIX + ".preview_");
+        return valuesOf(row, fields, namespace, null, null);
+    }
+
+    /** Build a map or routing key that must have a durable name outside request-private preview maps. */
+    static List<Object> stateKeyOf(Map<String, Object> row, List<String> fields, String namespace,
+            String source, String purpose) {
+        return valuesOf(row, fields, namespace, source, purpose);
+    }
+
+    /** An incomplete alternative still has a routing tuple, but will not address durable state. */
+    static List<Object> stateKeyOf(Map<String, Object> row, List<String> fields, String namespace,
+            String source, String purpose, boolean skipIncomplete) {
+        if (!skipIncomplete) return stateKeyOf(row, fields, namespace, source, purpose);
+        List<Object> key = valuesOf(row, fields, namespace);
+        if (!key.contains(null)) requireStateKey(key, fields, namespace, source, purpose);
+        return key;
+    }
+
+    private static List<Object> valuesOf(Map<String, Object> row, List<String> fields, String namespace,
+            String source, String purpose) {
+        boolean preview = isPreview(namespace);
+        boolean durable = purpose != null && namespace != null && !preview;
         List<Object> values = new ArrayList<>(fields.size());
         for (String field : fields) {
             // Unwrapped: a value a connector converted travels in a carrier, and the other side of the
@@ -40,9 +61,32 @@ final class NestKeys {
             // it, so a key built from one matches nothing and nothing reports it: the join runs, the rows
             // arrive, and the document simply never fills in. Two carriers do compare by their parts, so
             // it is the mixed pairing this is here for, not the matched one.
-            values.add(normalized(ConvertedValue.unwrap(row.get(field)), preview));
+            Object value = normalized(ConvertedValue.unwrap(row.get(field)), preview);
+            if (durable) requireStateKeyValue(value, source, field, purpose);
+            values.add(value);
         }
         return Collections.unmodifiableList(values);
+    }
+
+    /** Validate an already matched tuple just before it is used to address state. */
+    static void requireStateKey(List<Object> key, List<String> fields, String namespace,
+            String source, String purpose) {
+        if (namespace == null || isPreview(namespace)) return;
+        for (int i = 0; i < key.size(); i++) requireStateKeyValue(key.get(i), source, fields.get(i), purpose);
+    }
+
+    private static boolean isPreview(String namespace) {
+        return namespace != null && namespace.startsWith(NestMaps.NAMESPACE_PREFIX + ".preview_");
+    }
+
+    private static void requireStateKeyValue(Object value, String source, String field, String purpose) {
+        if (!NestStateKeys.supportsValue(value)) {
+            throw new TapstateException(NestError.UNSUPPORTED_KEY_TYPE,
+                    Map.of("source", source, "field", field, "purpose", purpose,
+                            "actual", value.getClass().getName(),
+                            "supported", "string, boolean, byte, short, int, long, float, double, BigInteger, BigDecimal, "
+                                    + "LocalDate, LocalTime, LocalDateTime, Instant, null"), null);
+        }
     }
 
     /**
