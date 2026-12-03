@@ -92,10 +92,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         // Older checkpoints cannot be accepted by the Measurement Protocol reporting window.
         if (checkpoint.touchTime().isBefore(Instant.now().minus(java.time.Duration.ofHours(72)))) return;
         switch (StateJson.parse(checkpoint.stateJson())) {
-            case COMPLETED -> {
-                outcomes.pipeline("pipeline_activated", pipeline, 0, checkpoint.touchTime());
-                outcomes.pipeline("task_run_success", pipeline, checkpoint.epoch(), checkpoint.touchTime());
-            }
+            case COMPLETED -> outcomes.pipeline("task_run_success", pipeline, checkpoint.epoch(), checkpoint.touchTime());
             case FAILED -> outcomes.pipeline("task_run_failed", pipeline, checkpoint.epoch(), checkpoint.touchTime());
             default -> { }
         }
@@ -120,7 +117,7 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         offer(key, reached, engineStage ? 4 : 0,
                 () -> update(event.intent(), event.claim(), event.startRevision(),
                         engineStage ? Execution.REQUIRE_BOUND : Execution.KEEP, event::applyTo, false,
-                        engineStage && reached ? event.at() : null));
+                        event.stage() == PipelineRunStage.ENGINE_RUNNING && reached ? event.at() : null));
     }
 
     @Override public void bind(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long startRevision,

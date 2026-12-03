@@ -52,6 +52,9 @@ final class AtlasRuntime implements AutoCloseable {
     private final Map<String, Object> rejectedRunTimes = new ConcurrentHashMap<>();
     private final Map<String, Object> acceptedRunTimes = new ConcurrentHashMap<>();
     private volatile boolean rejectSuccessfulRuns;
+    private final AtomicInteger activationRequests = new AtomicInteger();
+
+    int activationRequests() { return activationRequests.get(); }
 
     void rejectSuccessfulRuns(boolean reject) { rejectSuccessfulRuns = reject; }
     boolean sawRejectedRun() { return !rejectedRunTimes.isEmpty(); }
@@ -104,6 +107,7 @@ final class AtlasRuntime implements AutoCloseable {
             }
             var body = (Map<?, ?>) JsonReader.parse(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             if (body.get("type") instanceof String type && body.get("dedupeKey") instanceof String key) {
+                if ("cluster.product.pipeline_activated".equals(type)) activationRequests.incrementAndGet();
                 if ("cluster.product.task_run_success".equals(type)) {
                     if (rejectSuccessfulRuns) {
                         rejectedRunTimes.put(key, body.get("occurredAt"));

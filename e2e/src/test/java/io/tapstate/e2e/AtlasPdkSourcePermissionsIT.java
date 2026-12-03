@@ -173,6 +173,7 @@ class AtlasPdkSourcePermissionsIT {
                 }
             }
             if (mode == AtlasRuntime.Mode.CLOUD) {
+                int liveActivations = runtime.activationRequests();
                 runtime.rejectSuccessfulRuns(false);
                 try (var replacement = runtime.launch(Tiers.IN_PROCESS)) {
                     var expected = List.of("pipeline_created", "pipeline_activated", "task_run_failed", "task_run_success");
@@ -180,6 +181,7 @@ class AtlasPdkSourcePermissionsIT {
                             () -> runtime.replayedRejectedRun() && expected.stream().allMatch(name -> runtime.productEventCount(name) == 1),
                             () -> expected.stream().map(name -> name + "=" + runtime.productEventCount(name)).toList().toString());
                 }
+                assertThat(runtime.activationRequests()).as("terminal replay sends only the run result").isEqualTo(liveActivations);
             }
             runtime.assertAuthenticationBoundary();
         }

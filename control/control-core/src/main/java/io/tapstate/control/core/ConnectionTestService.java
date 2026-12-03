@@ -6,6 +6,8 @@ import io.tapstate.spi.store.ConnectionConfig;
 import io.tapstate.spi.store.ConnectionTestResult;
 import io.tapstate.spi.store.ConnectionTestResultStore;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.UnaryOperator;
@@ -61,7 +63,11 @@ public final class ConnectionTestService {
     private final Observer observer;
     private final UnaryOperator<String> testText;
     private final Function<TapstateException, Map<String, Object>> describeRefusal;
-    private record Flight(ConnectionConfig connection, java.util.concurrent.CompletableFuture<ConnectionTestReport> report) {}
+    private record Flight(ConnectionConfig connection, CompletableFuture<ConnectionTestResult> result, AtomicBoolean counted) {
+        private Flight(ConnectionConfig connection) {
+            this(connection, new CompletableFuture<>(), new AtomicBoolean());
+        }
+    }
     private Flight defaultFlight;
 
     public ConnectionTestService(
@@ -107,34 +113,54 @@ public final class ConnectionTestService {
      */
     public ConnectionTestReport test(
             String connectionId, String connectorId, Map<String, Object> settings, String principal) {
-        SourceConnectionResolver.ResolvedConnection resolved =
-                sourceConnections.resolveWithSecrets(connectionId, connectorId, settings);
-        ConnectionConfig config = resolved.config();
-        if (!observer.manages(config)) return execute(resolved, principal);
+        return test(connectionId, connectorId, settings, principal, false);
+    }
+
+    /** The explicit connection-test verb counts a published result once, including when it joins an internal probe. */
+    public ConnectionTestReport testDataSource(String connectionId, String connectorId, Map<String, Object> settings, String principal) {
+        return test(connectionId, connectorId, settings, principal, true);
+    }
+
+    private ConnectionTestReport test(String connectionId, String connectorId, Map<String, Object> settings,
+            String principal, boolean userRequested) {
+        var resolved = sourceConnections.resolveWithSecrets(connectionId, connectorId, settings);
+        var config = resolved.config();
+        if (!observer.manages(config)) {
+            var result = execute(resolved, principal);
+            if (userRequested) publishedResult.accept(result);
+            return ConnectionTestReport.from(result);
+        }
         Flight captured;
         boolean owner;
         synchronized (this) {
             owner = defaultFlight == null;
-            if (owner) defaultFlight = new Flight(config, new java.util.concurrent.CompletableFuture<>());
+            if (owner) defaultFlight = new Flight(config);
             captured = defaultFlight;
             if (!captured.connection().equals(config)) throw new TapstateException(ControlError.MALFORMED_REQUEST,
                     Map.of("reason", "another connection test is using different settings"), null);
         }
-        if (!owner) {
-            try { return captured.report().join(); }
-            catch (java.util.concurrent.CompletionException failed) {
-                if (failed.getCause() instanceof RuntimeException runtime) throw runtime;
-                if (failed.getCause() instanceof Error error) throw error;
-                throw failed;
+        if (owner) {
+            try {
+                captured.result().complete(execute(resolved, principal));
+            } catch (RuntimeException | Error failure) {
+                captured.result().completeExceptionally(failure);
+                throw failure;
+            } finally {
+                synchronized (this) { if (defaultFlight == captured) defaultFlight = null; }
             }
         }
         try {
-            var report = execute(resolved, principal); captured.report().complete(report); return report;
-        } catch (RuntimeException | Error failure) { captured.report().completeExceptionally(failure); throw failure; }
-        finally { synchronized (this) { if (defaultFlight == captured) defaultFlight = null; } }
+            var result = captured.result().join();
+            if (userRequested && captured.counted().compareAndSet(false, true)) publishedResult.accept(result);
+            return ConnectionTestReport.from(result);
+        } catch (java.util.concurrent.CompletionException failed) {
+            if (failed.getCause() instanceof RuntimeException runtime) throw runtime;
+            if (failed.getCause() instanceof Error error) throw error;
+            throw failed;
+        }
     }
 
-    private ConnectionTestReport execute(SourceConnectionResolver.ResolvedConnection resolved, String principal) {
+    private ConnectionTestResult execute(SourceConnectionResolver.ResolvedConnection resolved, String principal) {
         ConnectionConfig config = resolved.config();
         List<String> secretValues = resolved.secretValues();
         try (var attempt = observer.begin(config)) {
@@ -150,9 +176,7 @@ public final class ConnectionTestService {
                         ConnectionTestResult result = deadline.isPresent() ? probe.probeDefault(config, deadline.getAsLong()) : probe.probe(config);
                         ConnectionTestResult safeResult = ConnectionTestResultRedactor.redact(
                                 result, secretValues, testText, resolved.sourceId());
-                        var published = attempt.publish(safeResult, publication);
-                        publishedResult.accept(published);
-                        return ConnectionTestReport.from(published);
+                        return attempt.publish(safeResult, publication);
                     });
         } catch (TapstateException failure) {
             TapstateException safe = ConnectionTestResultRedactor.redact(failure, secretValues);
