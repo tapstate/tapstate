@@ -5,28 +5,30 @@ on:
   issue_comment:
     types: [created]
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
-  notify:
+  triage:
     if: >-
-      github.repository_owner == 'tapstate' && !github.event.issue.pull_request &&
+      github.repository == 'tapstate/tapstate' && !github.event.issue.pull_request &&
       (github.event_name == 'issues' ||
        (github.event.comment.user.type == 'User' &&
         contains(github.event.comment.body, '@tapstate-triage')))
+    concurrency:
+      group: issue-triage-${{ github.event.issue.number }}
+      queue: max
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 5
     steps:
-      - name: Send issue event
-        env:
-          GH_TOKEN: ${{ secrets.TRIAGE_DISPATCH_TOKEN }}
-          DESTINATION: ${{ secrets.TRIAGE_WORKFLOW_REPO }}
-          REPO: ${{ github.event.repository.name }}
-          NUMBER: ${{ github.event.issue.number }}
-          COMMENT_ID: ${{ github.event.comment.id }}
-        run: |
-          : "${GH_TOKEN:?Missing triage dispatch credential}" "${DESTINATION:?Missing triage destination}"
-          # A failed response can follow a successful dispatch. Check the destination run before replay.
-          gh api --silent --method POST "repos/$DESTINATION/actions/workflows/tapstate-triage.yml/dispatches" \
-            -f ref=main -f 'inputs[mode]=issue' -f "inputs[repo]=$REPO" \
-            -f "inputs[number]=$NUMBER" -f "inputs[comment_id]=$COMMENT_ID"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /.github/actions/issue-triage/
+      - uses: ./.github/actions/issue-triage
+        with:
+          app-client-id: ${{ vars.TRIAGE_APP_CLIENT_ID }}
+          app-private-key: ${{ secrets.TRIAGE_APP_PRIVATE_KEY }}
+          bedrock-key: ${{ secrets.TRIAGE_BEDROCK_KEY }}
+          milestone-config: ${{ vars.TRIAGE_MILESTONE_CONFIG }}

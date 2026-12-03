@@ -82,6 +82,7 @@ U+FE0F  VARIATION SELECTOR-16                    Emoji presentation selector.
 # --- Emoji ---
 U+1F916 ROBOT FACE                               Appears only inside the pattern that rejects agent footers; the check has to name the character it forbids.
 U+1F30A WATER WAVE                               Terminal UI overview tab icon.
+U+1F41B BUG                                      Bug report form names and issue title prefixes.
 U+1F4A1 ELECTRIC LIGHT BULB                       Terminal UI onboarding icon.
 U+1F4BB PERSONAL COMPUTER                         Terminal UI workspace icon.
 U+1F4C2 OPEN FILE FOLDER                          Terminal UI tab icon.
