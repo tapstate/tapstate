@@ -328,7 +328,8 @@ fi
 # the server healthy so the wait ends. curl stays real, so the gate's install.sh fetch still works.
 run_phase_fakes() {
   run_prepare Linux x86_64 glibc "${RUN_REUSE:-}"   # prepare a dir (installs the stub CLI); RUN_REUSE re-runs one
-  RUN="$DEMO"
+  # The installer writes paths using PWD, which collapses repeated separators from mktemp.
+  RUN="$(cd "$DEMO" && pwd)" || return
   RUN_PW="quickstart-smoke-password"
   cat > "$RUN/tapstate" <<'CLI'
 #!/bin/sh
@@ -348,6 +349,13 @@ case " $* " in
     exit 2 ;;
   *" connectors -o json "*)
     printf 'connectors -o json\n' >> .cli-stdin
+    case "${FAKE_GATEWAY:-}" in
+      detached|stalled)
+        if [ ! -e .gateway-ready ]; then
+          printf '%s\n' 'error: TS0330018' >&2
+          exit 1
+        fi ;;
+    esac
     if [ "${FAKE_CATALOG_UNAVAILABLE:-no}" = yes ] ||
        { [ "${FAKE_BUSINESS_READINESS:-}" = delayed ] && [ ! -e .business-ready ]; }; then
       printf '%s\n' 'error: control.storage-unavailable' >&2
@@ -380,6 +388,35 @@ JAVA
   cat > "$shim/docker" <<'DOCK'
 #!/bin/sh
 case "$*" in
+  'compose ps -q browser-gateway')
+    [ -z "${FAKE_GATEWAY:-}" ] || echo gateway-id
+    exit 0 ;;
+  'compose ps -q server') echo server-id; exit 0 ;;
+  'inspect --format {{.HostConfig.NetworkMode}} gateway-id')
+    if [ "${FAKE_GATEWAY:-}" = independent ]; then
+      echo demo_default
+    else
+      echo container:server-id
+    fi
+    exit 0 ;;
+  'exec server-id readlink /proc/1/ns/net') echo 'net:[100]'; exit 0 ;;
+  'exec gateway-id readlink /proc/1/ns/net')
+    case "${FAKE_GATEWAY:-}" in
+      detached|stalled|independent) echo 'net:[200]' ;;
+      *) echo 'net:[100]' ;;
+    esac
+    exit 0 ;;
+  'compose restart --no-deps browser-gateway')
+    printf '%s\n' restart >> .gateway-calls
+    [ "${FAKE_BUSINESS_READINESS:-}" != delayed ] || [ -e .business-ready ]
+    exit $? ;;
+  *"http://127.0.0.1:18080/healthz"*)
+    printf '%s\n' health >> .gateway-calls
+    if [ "${FAKE_GATEWAY:-}" = detached ] && [ "$(cat .gateway-calls)" = "$(printf 'restart\nhealth\nhealth')" ]; then
+      touch .gateway-ready
+      exit 0
+    fi
+    exit 1 ;;
   *"/auth/storage-entry"*)
     entry="${FAKE_INITIAL_ENTRY:-SETUP_REQUIRED}"
     [ ! -f .storage-committed ] || entry=FIRST_ADMIN_REQUIRED
@@ -452,6 +489,7 @@ DOCK
     FAKE_CLI_OUT="${FAKE_CLI_OUT:-}" \
     FAKE_CLI_STATUS="${FAKE_CLI_STATUS:-0}" \
     FAKE_BUSINESS_READINESS="${FAKE_BUSINESS_READINESS:-}" FAKE_CATALOG_UNAVAILABLE="${FAKE_CATALOG_UNAVAILABLE:-no}" \
+    FAKE_GATEWAY="${FAKE_GATEWAY:-}" \
     FAKE_AGENT_TOKEN="${FAKE_AGENT_TOKEN-tsk_fake_agent_token}" FAKE_TOKEN_ACCEPTED="${FAKE_TOKEN_ACCEPTED:-no}" \
     FAKE_JAVA_MAJOR="${FAKE_JAVA_MAJOR:-17}" JAVA_HOME='' \
     TAPSTATE_QUICKSTART_POLL_SECONDS=0 \
@@ -508,8 +546,44 @@ business_readiness_cases() {
   fi
 }
 
+browser_gateway_cases() {
+  FAKE_INITIAL_ENTRY=LOGIN FAKE_BUSINESS_READINESS=delayed FAKE_GATEWAY=detached run_phase_fakes
+  if [ "$RUN_RC" -eq 0 ] && [ -f "$RUN/.gateway-calls" ] \
+     && [ "$(cat "$RUN/.gateway-calls")" = "$(printf 'restart\nhealth\nhealth')" ] \
+     && [ "$(grep -c '^connectors -o json$' "$RUN/.cli-stdin")" -eq 1 ]; then
+    ok "restarts the detached browser gateway once and waits for the proxy before querying the catalog"
+  else
+    bad "the detached browser gateway did not recover before the catalog query (rc=$RUN_RC): $RUN_OUT"
+  fi
+
+  for gateway in '' healthy independent; do
+    FAKE_INITIAL_ENTRY=LOGIN FAKE_GATEWAY="$gateway" run_phase_fakes
+    if [ "$RUN_RC" -eq 0 ] && [ ! -e "$RUN/.gateway-calls" ]; then
+      ok "skips gateway recovery on a re-run in the ${gateway:-missing} gateway case"
+    else
+      bad "unexpected recovery for the ${gateway:-missing} gateway configuration (rc=$RUN_RC): $RUN_OUT"
+    fi
+  done
+
+  FAKE_INITIAL_ENTRY=LOGIN FAKE_GATEWAY=stalled run_phase_fakes
+  if [ "$RUN_RC" -ne 0 ] && [ -f "$RUN/.gateway-calls" ] \
+     && [ "$(cat "$RUN/.gateway-calls")" = "$(printf 'restart\nhealth\nhealth\nhealth\nhealth\nhealth')" ] \
+     && [ "$(grep -c '^connectors -o json$' "$RUN/.cli-stdin")" -eq 1 ] \
+     && printf '%s\n' "$RUN_OUT" | grep -Fxq 'error: TS0330018'; then
+    ok "bounds the gateway health wait and lets the CLI report a remaining connection failure"
+  else
+    bad "the gateway health wait did not preserve the CLI failure (rc=$RUN_RC): $RUN_OUT"
+  fi
+}
+
 if [ "${1:-}" = --business-readiness ]; then
   business_readiness_cases
+  [ "$FAIL" -eq 0 ]
+  exit $?
+fi
+
+if [ "${1:-}" = --browser-gateway ]; then
+  browser_gateway_cases
   [ "$FAIL" -eq 0 ]
   exit $?
 fi
@@ -811,6 +885,7 @@ fi
 # exact diagnostic is benign; another failed verb in the session must still stop it.
 running_rerun_case
 business_readiness_cases
+browser_gateway_cases
 for refusal in 'error: connector.not-registered' \
                'error: TS0280001
   Cannot start a pipeline in state FAILED.' \
