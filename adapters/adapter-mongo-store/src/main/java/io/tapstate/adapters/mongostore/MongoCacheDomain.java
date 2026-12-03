@@ -345,6 +345,44 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         });
     }
 
+    /** Explicit preparation for a retained business database before admitting replica work. */
+    public void prepareSrsReplicaControls(CacheBusinessScope expected, Runnable requireActive) {
+        Runnable active = () -> { businessActive(); requireActive.run(); };
+        var structure = new MongoCacheMetadataStructure(database, rateRetention);
+        StoreIo.run(() -> {
+            active.run();
+            if (!structure.hasSrsReplicaControls()) {
+                try (var session = client.startSession()) {
+                    session.withTransaction(() -> {
+                        active.run();
+                        new MongoCacheBusinessIdentity(database, expected).admitMetadataWrite(session);
+                        structure.prepareSrsReplicaControlsInTransaction(session, active);
+                        return null;
+                    }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.LOCAL)
+                            .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());
+                }
+            }
+            loadBusinessScope(expected);
+            structure.verifyFacet(SystemCollections.SRS_REPLICA_CONTROL);
+        });
+    }
+
+    public io.tapstate.spi.store.SrsReplicaControlStore srsReplicaControls(CacheBusinessScope expected, Runnable requireActive) {
+        return replicaTables(expected, requireActive);
+    }
+
+    public io.tapstate.spi.store.SrsReplicaLookup srsReplicaLookup(CacheBusinessScope expected, Runnable requireActive) {
+        return replicaTables(expected, requireActive);
+    }
+
+    private MongoSrsReplicaControlStore replicaTables(CacheBusinessScope expected, Runnable requireActive) {
+        Runnable active = () -> { businessActive(); requireActive.run(); };
+        active.run();
+        loadBusinessScope(expected);
+        new MongoCacheMetadataStructure(database, rateRetention).verifyFacet(SystemCollections.SRS_REPLICA_CONTROL);
+        return new MongoSrsReplicaControlStore(client, database, expected, active);
+    }
+
     /** Admission validates retained business structures and configured indexes without repairing them. */
     public void verifyBusinessReady(CacheBusinessScope expected) {
         loadBusinessScope(expected);

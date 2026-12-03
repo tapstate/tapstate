@@ -1,0 +1,254 @@
+package io.tapstate.runtime.srs;
+
+import io.tapstate.core.event.Bytes;
+import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+
+/** Builds target envelopes only from explicit row-image and selected-key evidence. */
+public final class SrsReplicaRows {
+    public enum Image { COMPLETE, ASSIGNMENTS, UNKNOWN }
+    public enum KeyChange { UNCHANGED, CHANGED, UNKNOWN }
+    public enum Reason {
+        UPDATE_KEY_UNPROVEN, UPDATE_OLD_KEY_MISSING, DELETE_KEY_MISSING,
+        INSERT_AFTER_INCOMPLETE, UPDATE_AFTER_INCOMPLETE, DELTA_SEMANTICS_UNPROVEN,
+        PREDECESSOR_UNAVAILABLE, KEYLESS_BEFORE_INCOMPLETE, KEYLESS_AFTER_INCOMPLETE,
+        VALUE_UNSUPPORTED, FIELD_COLLISION, EVENT_UNSUPPORTED
+    }
+
+    /** The row must be the confirmed immediate predecessor in this replica generation. */
+    public record Predecessor(long generation, long sequence, Map<String, Object> row) {
+        public Predecessor {
+            if (generation < 1 || sequence < -1) throw new IllegalArgumentException("invalid replica predecessor");
+            row = immutable(Objects.requireNonNull(row, "row"));
+        }
+    }
+
+    /** Evidence is supplied by the selected capture mode and the bound replica replay cursor. */
+    public record Evidence(long generation, long sequence, Image before, Image after,
+            KeyChange keyChange, Predecessor predecessor) {
+        public Evidence {
+            if (generation < 1 || sequence < 0) throw new IllegalArgumentException("invalid replica event position");
+            Objects.requireNonNull(before, "before");
+            Objects.requireNonNull(after, "after");
+            Objects.requireNonNull(keyChange, "keyChange");
+        }
+
+        public static Evidence complete(long generation, long sequence) {
+            return new Evidence(generation, sequence, Image.COMPLETE, Image.COMPLETE, KeyChange.UNKNOWN, null);
+        }
+    }
+
+    /** The runtime boundary maps each reason to its registered table diagnostic. */
+    public static final class Failure extends RuntimeException {
+        private final Reason reason;
+        private final List<String> fields;
+
+        private Failure(Reason reason, List<String> fields, Throwable cause) {
+            super(reason.name(), cause);
+            this.reason = reason;
+            this.fields = List.copyOf(fields);
+        }
+
+        public Reason reason() { return reason; }
+        public List<String> fields() { return fields; }
+    }
+
+    private final String target;
+    private final List<String> keyFields;
+    private final String identityField;
+    private final String preservedField;
+    private final boolean directIdentity;
+
+    /** Empty key fields select a full-row digest; selected fields retain their declared order. */
+    public SrsReplicaRows(String target, List<String> keyFields, String identityField, String preservedField) {
+        if (target == null || target.isBlank() || identityField == null || identityField.isBlank()
+                || preservedField == null || preservedField.isBlank() || identityField.equals(preservedField)) {
+            throw new IllegalArgumentException("replica projection requires distinct identity and preserved fields");
+        }
+        this.target = target;
+        this.keyFields = List.copyOf(keyFields);
+        if (this.keyFields.stream().anyMatch(field -> field == null || field.isBlank())
+                || new LinkedHashSet<>(this.keyFields).size() != this.keyFields.size()) {
+            throw new IllegalArgumentException("invalid replica key fields");
+        }
+        this.identityField = identityField;
+        this.preservedField = preservedField;
+        directIdentity = this.keyFields.equals(List.of(identityField));
+    }
+
+    public List<String> keyFields() { return keyFields; }
+    public String identityField() { return identityField; }
+
+    /** Uses the same store-local field escape for rows, indexes and lookup predicates. */
+    public String lookupField(String logical) {
+        if (!directIdentity && logical.equals(identityField)) return preservedField;
+        if (!directIdentity && logical.startsWith(identityField + ".")) {
+            return preservedField + logical.substring(identityField.length());
+        }
+        return logical;
+    }
+
+    /** A successful full-table scan supplies complete rows by its capture contract. */
+    public Envelope snapshot(Envelope event) {
+        if (event.op() != Op.READ || event.after() == null) throw failure(Reason.INSERT_AFTER_INCOMPLETE);
+        return upsert(event, event.after(), identity(event.after(), Reason.INSERT_AFTER_INCOMPLETE), Set.of());
+    }
+
+    /** The returned order is the order in which the target must confirm the operations. */
+    public List<Envelope> replay(Envelope event, Evidence evidence) {
+        Objects.requireNonNull(event, "event");
+        Objects.requireNonNull(evidence, "evidence");
+        if (!event.removed().isEmpty()) throw failure(Reason.DELTA_SEMANTICS_UNPROVEN);
+        return switch (event.op()) {
+            case INSERT -> List.of(insert(event, evidence));
+            case DELETE -> List.of(delete(event, evidence));
+            case UPDATE -> update(event, evidence);
+            case READ, DDL -> throw failure(Reason.EVENT_UNSUPPORTED);
+        };
+    }
+
+    /** Hides the physical identity and reverses only the assessed store-local field escape. */
+    public Map<String, Object> restore(Map<String, Object> stored) {
+        Objects.requireNonNull(stored, "stored");
+        if (directIdentity) return immutable(stored);
+        Map<String, Object> row = new LinkedHashMap<>(stored);
+        row.remove(identityField);
+        if (row.containsKey(preservedField)) row.put(identityField, row.remove(preservedField));
+        return immutable(row);
+    }
+
+    private Envelope insert(Envelope event, Evidence evidence) {
+        requireComplete(event.after(), evidence.after(), keyless() ? Reason.KEYLESS_AFTER_INCOMPLETE : Reason.INSERT_AFTER_INCOMPLETE);
+        return upsert(event, event.after(), identity(event.after(), Reason.INSERT_AFTER_INCOMPLETE), Set.of());
+    }
+
+    private Envelope delete(Envelope event, Evidence evidence) {
+        if (keyless()) requireComplete(event.before(), evidence.before(), Reason.KEYLESS_BEFORE_INCOMPLETE);
+        return remove(event, identity(event.before(), Reason.DELETE_KEY_MISSING));
+    }
+
+    private List<Envelope> update(Envelope event, Evidence evidence) {
+        if (keyless()) {
+            requireComplete(event.before(), evidence.before(), Reason.KEYLESS_BEFORE_INCOMPLETE);
+            requireComplete(event.after(), evidence.after(), Reason.KEYLESS_AFTER_INCOMPLETE);
+        }
+        Object oldIdentity = oldIdentity(event, evidence);
+        Map<String, Object> after = after(event, evidence, oldIdentity);
+        Object newIdentity = identity(after, Reason.UPDATE_AFTER_INCOMPLETE);
+        if (evidence.keyChange() == KeyChange.UNCHANGED && !sameIdentity(oldIdentity, newIdentity)) {
+            throw failure(Reason.UPDATE_KEY_UNPROVEN);
+        }
+        Map<String, Object> prior = evidence.before() == Image.COMPLETE ? event.before()
+                : evidence.predecessor() == null ? null : verifiedPredecessor(evidence, oldIdentity);
+        Set<String> removed = removedFields(prior, after);
+        Envelope next = upsert(event, after, newIdentity, removed);
+        if (!sameIdentity(oldIdentity, newIdentity)) return List.of(remove(event, oldIdentity), next);
+        // Preserve an ordered UPDATE on the PDK write path, including repeated updates in one batch.
+        var key = new LinkedHashMap<String, Object>();
+        key.put(identityField, oldIdentity);
+        return List.of(new Envelope(Op.UPDATE, next.ts(), next.src(), key, next.after(), next.schema(),
+                next.positions(), next.removed()));
+    }
+
+    private Object oldIdentity(Envelope event, Evidence evidence) {
+        if (keyless()) return identity(event.before(), Reason.KEYLESS_BEFORE_INCOMPLETE);
+        if (hasKey(event.before())) return identity(event.before(), Reason.UPDATE_OLD_KEY_MISSING);
+        if (evidence.keyChange() == KeyChange.UNCHANGED && hasKey(event.after())) {
+            return identity(event.after(), Reason.UPDATE_KEY_UNPROVEN);
+        }
+        throw failure(evidence.keyChange() == KeyChange.CHANGED ? Reason.UPDATE_OLD_KEY_MISSING : Reason.UPDATE_KEY_UNPROVEN);
+    }
+
+    private Map<String, Object> after(Envelope event, Evidence evidence, Object oldIdentity) {
+        if (event.after() == null) throw failure(Reason.UPDATE_AFTER_INCOMPLETE);
+        if (evidence.after() == Image.COMPLETE) return event.after();
+        if (evidence.after() != Image.ASSIGNMENTS || keyless() || evidence.keyChange() != KeyChange.UNCHANGED) {
+            throw failure(Reason.DELTA_SEMANTICS_UNPROVEN);
+        }
+        if (!hasKey(event.after())) throw failure(Reason.UPDATE_AFTER_INCOMPLETE);
+        Map<String, Object> predecessor = evidence.before() == Image.COMPLETE && event.before() != null
+                ? event.before() : verifiedPredecessor(evidence, oldIdentity);
+        Map<String, Object> merged = new LinkedHashMap<>(predecessor);
+        merged.putAll(event.after());
+        return immutable(merged);
+    }
+
+    private Map<String, Object> verifiedPredecessor(Evidence evidence, Object oldIdentity) {
+        Predecessor previous = evidence.predecessor();
+        if (previous == null || previous.generation() != evidence.generation() || previous.sequence() != evidence.sequence() - 1
+                || !sameIdentity(identity(previous.row(), Reason.PREDECESSOR_UNAVAILABLE), oldIdentity)) {
+            throw failure(Reason.PREDECESSOR_UNAVAILABLE);
+        }
+        return previous.row();
+    }
+
+    private Object identity(Map<String, Object> row, Reason missing) {
+        if (row == null || !keyless() && !hasKey(row)) throw failure(missing);
+        try {
+            if (keyless()) return new Bytes((byte) 0, RowKeyV1.digest(row));
+            Map<String, Object> selected = new LinkedHashMap<>();
+            for (String field : keyFields) selected.put(field, row.get(field));
+            RowKeyV1.encode(selected);
+            return keyFields.size() == 1 ? row.get(keyFields.getFirst()) : immutable(selected);
+        } catch (RowKeyV1.UnsupportedValueException unsupported) {
+            throw new Failure(Reason.VALUE_UNSUPPORTED, List.of(unsupported.path(), unsupported.logicalType()), unsupported);
+        }
+    }
+
+    private Envelope upsert(Envelope event, Map<String, Object> row, Object key, Set<String> removed) {
+        Map<String, Object> projected = new LinkedHashMap<>(row);
+        if (!directIdentity) {
+            if (projected.containsKey(preservedField)) throw new Failure(Reason.FIELD_COLLISION, List.of(preservedField), null);
+            if (projected.containsKey(identityField)) projected.put(preservedField, projected.remove(identityField));
+            projected.put(identityField, key);
+        }
+        Set<String> projectedRemoved = new LinkedHashSet<>();
+        for (String field : removed) projectedRemoved.add(field.equals(identityField) && !directIdentity ? preservedField : field);
+        return new Envelope(Op.INSERT, event.ts(), target, null, projected, event.schema(), event.positions(), projectedRemoved);
+    }
+
+    private Envelope remove(Envelope event, Object key) {
+        Map<String, Object> before = new LinkedHashMap<>();
+        before.put(identityField, key);
+        return new Envelope(Op.DELETE, event.ts(), target, before, null, event.schema(), event.positions());
+    }
+
+    private Set<String> removedFields(Map<String, Object> before, Map<String, Object> after) {
+        if (before == null) return Set.of();
+        Set<String> removed = new LinkedHashSet<>(before.keySet());
+        removed.removeAll(after.keySet());
+        return removed;
+    }
+
+    private boolean hasKey(Map<String, Object> row) {
+        return row != null && keyFields.stream().allMatch(row::containsKey);
+    }
+
+    private boolean keyless() { return keyFields.isEmpty(); }
+
+    private Failure failure(Reason reason) { return new Failure(reason, keyFields, null); }
+
+    private void requireComplete(Map<String, Object> row, Image image, Reason reason) {
+        if (row == null || image != Image.COMPLETE) throw failure(reason);
+    }
+
+    private static boolean sameIdentity(Object left, Object right) {
+        Map<String, Object> leftRow = new LinkedHashMap<>();
+        leftRow.put("key", left);
+        Map<String, Object> rightRow = new LinkedHashMap<>();
+        rightRow.put("key", right);
+        return Arrays.equals(RowKeyV1.encode(leftRow), RowKeyV1.encode(rightRow));
+    }
+
+    private static Map<String, Object> immutable(Map<String, Object> row) {
+        return Collections.unmodifiableMap(new LinkedHashMap<>(row));
+    }
+}

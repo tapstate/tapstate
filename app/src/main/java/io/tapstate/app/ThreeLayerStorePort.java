@@ -24,6 +24,19 @@ final class ThreeLayerStorePort implements StorePort {
     private synchronized SrsStores metadataStores(){
         active();if(metadataStores==null)metadataStores=bound.cache().srs(business(),this::active);return metadataStores;
     }
+
+    NativeSrsReplicaTable replicaTables(com.hazelcast.core.HazelcastInstance member,
+            io.tapstate.adapters.pdk.PdkCapturePort source, io.tapstate.adapters.pdk.PdkSinkPort target) {
+        active();
+        var scope = business();
+        return new NativeSrsReplicaTable(member, bound.cache().runtimeSrs(scope, this::active),
+                bound.cache().srsReplicaControls(scope, this::active), source, target);
+    }
+
+    SrsReplicaLookup replicaLookup() {
+        active();
+        return bound.cache().srsReplicaLookup(business(), this::active);
+    }
     private record Control(PipelineIntentScope scope, WorkloadClaimFence claim, Runnable active,
             MongoConfigurationDomain.AuthoringModels models) {}
 

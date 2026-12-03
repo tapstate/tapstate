@@ -315,7 +315,11 @@ public enum SystemCollections {
     ALERT_NODE_LIFECYCLES("alert_node_lifecycles", Database.CONFIG, MongoAlertNodeLifecycleStore.class, Strategy.MIGRATED, 1,
             new IndexSpec(List.of("authorityId","clusterId","phase","nodeId","bootId"), false, "alert_query_node_lifecycle")),
     CONFIG_AI_PROVIDER_SETTINGS("ai_provider_settings", Database.CONFIG, MongoConfigurationAiProviderSettingsStore.class, Strategy.MIGRATED, 2),
-    CONFIG_RETRY_SETTINGS("retry_settings", Database.CONFIG, MongoRetrySettingsStore.class, Strategy.MIGRATED, 1);
+    CONFIG_RETRY_SETTINGS("retry_settings", Database.CONFIG, MongoRetrySettingsStore.class, Strategy.MIGRATED, 1),
+    SRS_REPLICA_CONTROL("srs_replica_control", Database.CACHE, MongoSrsReplicaControlStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("collection"), true, "srs_replica_control_collection"),
+            new IndexSpec(List.of("_id.cacheIncarnation", "replayAnchor.chain", "replayAnchor.table"), false,
+                    "srs_replica_control_replay"));
 
     /** What happens to a collection's documents as the product's shape moves on. */
     public enum Strategy {
@@ -399,6 +403,15 @@ public enum SystemCollections {
 
     /** The GridFS suffixes, in the order the driver creates them. */
     private static final List<String> GRIDFS_SUFFIXES = List.of(".files", ".chunks");
+    public static final String SRS_REPLICA_ROWS_RESOURCE_ID = "mongo.cache.srs_replica_rows";
+    public static final String SRS_REPLICA_ROWS_NAMESPACE = "sr_*";
+
+    static MongoCollection<Document> replicaRowsOn(MongoDatabase database, io.tapstate.spi.store.SrsReplicaControl mapping) {
+        if (!io.tapstate.spi.store.SrsReplicaId.isShortName(mapping.collection())) {
+            throw new IllegalArgumentException("replica collection is outside its registered namespace");
+        }
+        return database.getCollection(mapping.collection());
+    }
 
     private final String collectionName;
     private final Database database;

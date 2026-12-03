@@ -30,6 +30,128 @@ class MongoCacheSrsStoresIT {
             SystemCollections.SRS_MODEL_CONTEXTS,SystemCollections.SRS_EVENTS,SystemCollections.SRS_LOG_BOUNDS,
             SystemCollections.SRS_CONSUMERS,SystemCollections.CACHE_SRS_CONSUMER_OFFSETS,SystemCollections.CACHE_WORKLOAD_CLAIMS);
 
+    @Test void replicaMappingAndPendingWriteSurviveReopeningTheStore() {
+        withFixture(f -> {
+            f.domain.prepareSrsReplicaControls(f.scope, ACTIVE);
+            var first = f.domain.srsReplicaControls(f.scope, ACTIVE);
+            var id = new SrsReplicaId(f.scope, "first-source", CHAIN, "sales", "", "orders");
+            var other = new SrsReplicaId(f.scope, "second-source", CHAIN, "sales", "", "orders");
+            var anchor = new SrsTableCheckpoint(new SrsModelKey(CHAIN, "orders", f.scope.cacheIncarnation(), 1, 0), -1);
+            var reserved = first.reserveFirst(id, 1);
+            var unrelated = first.reserveFirst(other, 1);
+            assertThat(unrelated.collection()).isNotEqualTo(reserved.collection());
+
+            var running = reserved.startBuild("original-job", 1, anchor);
+            assertThat(first.replace(reserved, running)).isTrue();
+            var write = new SrsReplicaControl.Write("snapshot-batch", -1);
+            var pending = running.beginWrite("original-job", write);
+            assertThat(first.replace(running, pending)).isTrue();
+
+            var reopened = f.domain.srsReplicaControls(f.scope, ACTIVE);
+            assertThat(reopened.load(id)).contains(pending);
+            assertThat(reopened.reserveFirst(id, 1)).isEqualTo(pending);
+            assertThat(reopened.replace(running, running.release("original-job"))).isFalse();
+            assertThat(reopened.replace(running, pending)).isTrue();
+            assertThat(reopened.load(other)).contains(unrelated);
+            assertThat(f.database.listCollectionNames()).doesNotContain(reserved.collection(), unrelated.collection());
+        });
+    }
+
+    @Test void cacheRetirementCannotCommitBetweenReplicaAdmissionAndWriteIntent() {
+        withFixture(f -> {
+            var store = f.domain.srsReplicaControls(f.scope, ACTIVE);
+            var id = new SrsReplicaId(f.scope, "source", CHAIN, "sales", "", "orders");
+            var anchor = new SrsTableCheckpoint(new SrsModelKey(CHAIN, "orders", f.scope.cacheIncarnation(), 1, 0), -1);
+            var reserved = store.reserveFirst(id, 1);
+            var running = reserved.startBuild("job", 1, anchor);
+            assertThat(store.replace(reserved, running)).isTrue();
+            var pending = running.beginWrite("job", new SrsReplicaControl.Write("write", -1));
+            var attempted = new AtomicBoolean();
+            var retiredBeforeIntent = new AtomicBoolean();
+            var timed = f.database.withTimeout(1, java.util.concurrent.TimeUnit.SECONDS);
+            MongoCommandObservation.COLLECTIONS.set((command, collection) -> {
+                if (!"find".equals(command) || !"srs_replica_control".equals(collection)
+                        || !attempted.compareAndSet(false, true)) return;
+                try {
+                    retiredBeforeIntent.set(SystemCollections.CACHE_IDENTITY.on(timed)
+                            .updateOne(new Document("_id", "cluster"),
+                                    new Document("$set", new Document("businessPhase", "RETIRED")))
+                            .getModifiedCount() == 1);
+                } catch (com.mongodb.MongoOperationTimeoutException writesCompete) {
+                    // Retirement must wait while the replica holds CACHE admission in this transaction.
+                }
+            });
+            try {
+                assertThat(store.replace(running, pending)).isTrue();
+            } finally {
+                MongoCommandObservation.COLLECTIONS.remove();
+            }
+            assertThat(attempted).isTrue();
+            assertThat(retiredBeforeIntent).as("retirement cannot overtake a replica admission transaction").isFalse();
+        });
+    }
+
+    @Test void replicaLookupUsesOriginalGenerationAndAllIndexedMatches() {
+        withFixture(f -> {
+            var store = f.domain.srsReplicaControls(f.scope, ACTIVE);
+            var lookup = f.domain.srsReplicaLookup(f.scope, ACTIVE);
+            var id = new SrsReplicaId(f.scope, "source", CHAIN, "sales", "", "orders");
+            var point = new SrsTableCheckpoint(new SrsModelKey(CHAIN, "orders", f.scope.cacheIncarnation(), 1, 0), -1);
+            var reserved = store.reserveFirst(id, 1);
+            var building = reserved.startBuild("job", 1, point);
+            assertThat(store.replace(reserved, building)).isTrue();
+            var catchingUp = building.finishScan("job", point);
+            assertThat(store.replace(building, catchingUp)).isTrue();
+            var physical = f.database.getCollection(reserved.collection());
+            physical.createIndex(new Document("category", 1));
+            physical.insertMany(List.of(new Document("_id", "a").append("category", 10),
+                    new Document("_id", "b").append("category", 10), new Document("_id", "c").append("category", 20)));
+            var ready = catchingUp.publishReady("job");
+            assertThat(store.replace(catchingUp, ready)).isTrue();
+
+            var found = lookup.matching(id, 1, 1, -1, List.of("category"), List.of(Map.of("category", 10)));
+            assertThat(found.orElseThrow()).extracting(row -> row.get("_id")).containsExactlyInAnyOrder("a", "b");
+            assertThat(lookup.matching(id, 2, 1, -1, List.of("_id"), List.of(Map.of("_id", "a")))).isEmpty();
+            assertThat(lookup.matching(id, 1, 1, -1, List.of("_id"), List.of(Map.of("_id", "missing"))))
+                    .contains(List.of());
+            physical.drop();
+            assertThat(lookup.matching(id, 1, 1, -1, List.of("_id"), List.of(Map.of("_id", "a")))).isEmpty();
+        });
+    }
+
+    @Test void replicaBuildKeepsUnreadLogUntilItsDurableAcknowledgementAdvances() {
+        withFixture(f -> {
+            var stores = f.domain.srs(f.scope, ACTIVE);
+            var model = f.model();
+            stores.chains().prepare(CHAIN, "retention", f.capture);
+            stores.chains().requestTables(CHAIN, Set.of("orders"), f.capture);
+            assertThat(stores.chains().openEpoch(CHAIN, 0, f.capture)).hasValue(1);
+            stores.models().publish(model, f.capture);
+            assertThat(stores.chains().publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+            stores.log().store(RING, 0, new SrsLogRecord("first", Op.INSERT, 1, null, Map.of("id", 1), 0, f.capture, 1));
+            stores.log().store(RING, 1, new SrsLogRecord("second", Op.INSERT, 2, null, Map.of("id", 2), 0, f.capture, 1));
+            var controls = f.domain.srsReplicaControls(f.scope, ACTIVE);
+            var replica = new SrsReplicaId(f.scope, "source", "capture", "sales", "", "orders");
+            var reserved = controls.reserveFirst(replica, 1);
+            var building = reserved.startBuild("job", 1, new SrsTableCheckpoint(model.key(), -1));
+            assertThat(controls.beginBuild(reserved, building)).isTrue();
+            stores.log().trim(RING, 1, f.capture);
+            assertThat(stores.log().load(RING, 0)).isPresent();
+
+            var chasing = building.finishScan("job", new SrsTableCheckpoint(model.key(), 1));
+            assertThat(controls.replace(building, chasing)).isTrue();
+            var write = new SrsReplicaControl.Write("first-replay", 0);
+            var pending = chasing.beginWrite("job", write);
+            assertThat(controls.replace(chasing, pending)).isTrue();
+            assertThat(controls.replace(pending, pending.confirmWrite("job", write))).isTrue();
+            stores.log().trim(RING, 1, f.capture);
+
+            assertThat(stores.log().bounds(RING).trimmedThrough()).isZero();
+            assertThat(stores.log().load(RING, 0)).isEmpty();
+            assertThat(stores.log().load(RING, 1)).isPresent();
+        });
+    }
+
     @Test void admittedReadersDoNotRepeatTheBusinessIndexAudit() {
         withFixture(f -> {
             var prepared = f.pipeline();

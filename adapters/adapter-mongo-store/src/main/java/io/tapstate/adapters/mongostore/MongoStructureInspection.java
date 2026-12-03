@@ -40,6 +40,15 @@ public final class MongoStructureInspection {
 
     private MongoStructureInspection() {}
 
+    static boolean replicaNamespaceExists(com.mongodb.client.MongoCollection<Document> table) {
+        try {
+            return table.listIndexes().first() != null;
+        } catch (com.mongodb.MongoCommandException failure) {
+            if (failure.getErrorCode() == 26) return false;
+            throw failure;
+        }
+    }
+
     static List<Namespace> namespaces(Collection<SystemCollections> selected, Collection<SystemCollections> required,
             Duration retention) {
         var result = new ArrayList<Namespace>();

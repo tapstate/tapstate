@@ -1,0 +1,281 @@
+package io.tapstate.adapters.mongostore;
+
+import com.mongodb.ErrorCategory;
+import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.WriteConcern;
+import com.mongodb.client.ClientSession;
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.CacheBusinessScope;
+import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.SrsModelKey;
+import io.tapstate.spi.store.SrsReplicaControl;
+import io.tapstate.spi.store.SrsReplicaControlStore;
+import io.tapstate.spi.store.SrsReplicaId;
+import io.tapstate.spi.store.SrsReplicaLookup;
+import io.tapstate.spi.store.SrsTableCheckpoint;
+import org.bson.Document;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.function.Function;
+
+/** The mapping and write authority compete on the same original table record. */
+final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsReplicaLookup {
+    private static final String ID = "_id";
+    private static final String COLLECTION = "collection";
+    private static final String REVISION = "revision";
+    private static final TransactionOptions TRANSACTION = TransactionOptions.builder()
+            .readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
+    private static final Set<String> FIELDS = Set.of(ID, "formatVersion", COLLECTION, REVISION, "generation",
+            "keyVersion", "phase", "writer", "write", "replayAnchor", "catchUpThrough", "acknowledgedThrough");
+    private final MongoClient client;
+    private final MongoDatabase database;
+    private final CacheBusinessScope scope;
+    private final Runnable requireActive;
+    private final MongoCollection<Document> controls;
+
+    MongoSrsReplicaControlStore(MongoClient client, MongoDatabase database, CacheBusinessScope scope,
+            Runnable requireActive) {
+        this.client = Objects.requireNonNull(client, "client");
+        this.database = Objects.requireNonNull(database, "database");
+        this.scope = Objects.requireNonNull(scope, "scope");
+        this.requireActive = Objects.requireNonNull(requireActive, "requireActive");
+        controls = SystemCollections.SRS_REPLICA_CONTROL.on(database);
+    }
+
+    @Override
+    public Optional<SrsReplicaControl> load(SrsReplicaId id) {
+        return StoreIo.call(() -> transact(id, false, session -> Optional.ofNullable(load(session, id))));
+    }
+
+    @Override
+    public Optional<List<Map<String, Object>>> matching(SrsReplicaId id, long generation, long keyVersion,
+            long requiredSequence, List<String> indexFields, List<Map<String, Object>> equalities) {
+        List<String> fields = List.copyOf(indexFields);
+        Set<String> fieldSet = Set.copyOf(fields);
+        if (fields.isEmpty() || fields.size() != fieldSet.size()
+                || fields.stream().anyMatch(field -> field.isBlank() || field.indexOf('$') >= 0)) {
+            throw new IllegalArgumentException("replica lookup requires an exact index field list");
+        }
+        var filters = equalities.stream().map(values -> {
+            if (!fieldSet.equals(values.keySet())) throw new IllegalArgumentException("replica lookup is not an index equality");
+            var filter = new Document();
+            for (String field : fields) {
+                Object value = values.get(field);
+                var test = new Document("$eq", SrsReplicaBson.queryValue(value));
+                if (value == null) test.append("$exists", true);
+                filter.append(field, test);
+            }
+            return filter;
+        }).toList();
+        return StoreIo.call(() -> transact(id, false, session -> {
+            SrsReplicaControl held = load(session, id);
+            if (held == null || !held.canRead(generation, keyVersion, requiredSequence)) return Optional.empty();
+            if (filters.isEmpty()) return Optional.of(List.of());
+            var index = new Document();
+            fields.forEach(field -> index.append(field, 1));
+            var query = filters.size() == 1 ? filters.getFirst() : new Document("$or", filters);
+            // The hint prevents a missing lookup index from silently changing this into a collection scan.
+            var table = SystemCollections.replicaRowsOn(database, held);
+            var rows = table.find(session, query).hint(index)
+                    .map(SrsReplicaBson::row).into(new java.util.ArrayList<>());
+            if (rows.isEmpty() && !MongoStructureInspection.replicaNamespaceExists(table)) return Optional.empty();
+            return Optional.of(List.copyOf(rows));
+        }));
+    }
+
+    @Override
+    public SrsReplicaControl reserveFirst(SrsReplicaId id, long keyVersion) {
+        return StoreIo.call(() -> {
+            for (int attempt = 0; attempt < Integer.MAX_VALUE; attempt++) {
+                String candidate = id.shortName(attempt);
+                try {
+                    SrsReplicaControl result = transact(id, true, session -> {
+                        SrsReplicaControl original = load(session, id);
+                        if (original != null) return original;
+                        if (controls.find(session, new Document(COLLECTION, candidate)).projection(new Document(ID, 1)).first() != null) {
+                            return null;
+                        }
+                        // A namespace without its originating mapping grants no authority to write or clear.
+                        if (!MongoCollectionMetadata.matching(database, List.of(candidate)).isEmpty()) {
+                            throw unreadable(id, COLLECTION, null);
+                        }
+                        SrsReplicaControl allocated = SrsReplicaControl.reserved(id, candidate, keyVersion);
+                        controls.insertOne(session, document(allocated));
+                        return allocated;
+                    });
+                    if (result != null) return result;
+                } catch (MongoException race) {
+                    if (ErrorCategory.fromErrorCode(race.getCode()) != ErrorCategory.DUPLICATE_KEY) throw race;
+                    // A concurrent first reservation either owns this identity or consumed this short name.
+                    var original = transact(id, false, session -> load(session, id));
+                    if (original != null) return original;
+                }
+            }
+            throw unreadable(id, COLLECTION, null);
+        });
+    }
+
+    @Override
+    public boolean replace(SrsReplicaControl original, SrsReplicaControl replacement) {
+        return replace(original, replacement, false);
+    }
+
+    @Override
+    public boolean beginBuild(SrsReplicaControl original, SrsReplicaControl replacement) {
+        if (replacement.generation() != original.generation() + 1 || replacement.replayAnchor() == null) {
+            throw new IllegalArgumentException("replica build must install its next generation and replay anchor");
+        }
+        return replace(original, replacement, true);
+    }
+
+    private boolean replace(SrsReplicaControl original, SrsReplicaControl replacement, boolean protectAnchor) {
+        if (!original.id().equals(replacement.id()) || !original.collection().equals(replacement.collection())
+                || replacement.revision() != original.revision() + 1) {
+            throw new IllegalArgumentException("replica replacement must be the next revision of the same mapping");
+        }
+        return StoreIo.call(() -> transact(original.id(), true, session -> {
+            SrsReplicaControl held = load(session, original.id());
+            if (replacement.equals(held)) return true;
+            if (!original.equals(held)) return false;
+            if (protectAnchor) protectAnchor(session, replacement);
+            return controls.replaceOne(session, new Document(ID, id(original.id())).append(REVISION, original.revision()),
+                    document(replacement)).getModifiedCount() == 1;
+        }));
+    }
+
+    private void protectAnchor(ClientSession session, SrsReplicaControl replica) {
+        SrsTableCheckpoint anchor = replica.replayAnchor();
+        var chains = new MongoSrsChainStore(client, database, scope);
+        var root = chains.reserveSnapshotPin(session, anchor.model().miningChainId());
+        if (root == null || !replica.id().captureBinding().equals(root.getString("captureId"))) {
+            throw unreadable(replica.id(), "captureBinding", null);
+        }
+        MongoSrsRecoveryControls.requireOrdinary(root);
+        var model = new MongoSrsModelStore(client, database, scope).requireSnapshotReference(session, anchor.model());
+        var bounds = SystemCollections.SRS_LOG_BOUNDS.on(database)
+                .find(session, new Document(ID, MongoSrsLogStore.boundsId(model.ringName()))).first();
+        if (bounds == null) {
+            if (anchor.sequence() != -1) throw unreadable(replica.id(), "replayAnchor", null);
+        } else {
+            var held = MongoSrsLogStore.decodeSplitBounds(bounds);
+            if (anchor.sequence() < held.trimmedThrough() || anchor.sequence() > held.largestSequence()) {
+                throw unreadable(replica.id(), "replayAnchor", null);
+            }
+        }
+    }
+
+    static long limitOrdinaryTrim(ClientSession session, MongoDatabase database, CacheBusinessScope scope,
+            SrsModelKey table, long requested) {
+        var query = anchors(scope, table.miningChainId()).append("replayAnchor.table", table.table());
+        long safe = requested;
+        try (var rows = SystemCollections.SRS_REPLICA_CONTROL.on(database).find(session, query)
+                .projection(new Document("replayAnchor.sequence", 1).append("acknowledgedThrough", 1)).iterator()) {
+            while (rows.hasNext() && safe >= 0) {
+                var row = rows.next();
+                long replayFrom = row.get("replayAnchor", Document.class).getLong("sequence");
+                safe = Math.min(safe, Math.max(replayFrom, row.getLong("acknowledgedThrough")));
+            }
+        }
+        return safe;
+    }
+
+    static Set<SrsModelKey> buildingModels(ClientSession session, MongoDatabase database, CacheBusinessScope scope,
+            String chain) {
+        var protectedKeys = new java.util.HashSet<SrsModelKey>();
+        try (var rows = SystemCollections.SRS_REPLICA_CONTROL.on(database)
+                .find(session, anchors(scope, chain).append("phase", new Document("$ne", "READY")))
+                .projection(new Document("replayAnchor", 1)).iterator()) {
+            while (rows.hasNext()) protectedKeys.add(checkpoint(rows.next().get("replayAnchor", Document.class)).model());
+        }
+        return protectedKeys;
+    }
+
+    private static Document anchors(CacheBusinessScope scope, String chain) {
+        return new Document("_id.cacheIncarnation", scope.cacheIncarnation()).append("replayAnchor.chain", chain);
+    }
+
+    private <T> T transact(SrsReplicaId replica, boolean mutate, Function<ClientSession, T> action) {
+        if (!scope.equals(replica.scope())) throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+        requireActive.run();
+        try (var session = client.startSession()) {
+            T result = session.withTransaction(() -> {
+                requireActive.run();
+                var identity = new MongoCacheBusinessIdentity(database, scope);
+                // A replica authorization must serialize with CACHE retirement, not merely observe READY.
+                if (mutate) identity.admitMetadataWrite(session);
+                else identity.requireReady(session);
+                return action.apply(session);
+            }, TRANSACTION);
+            requireActive.run();
+            return result;
+        }
+    }
+
+    private SrsReplicaControl load(ClientSession session, SrsReplicaId replica) {
+        Document key = id(replica);
+        Document row = controls.find(session, new Document(ID, key)).first();
+        if (row == null) return null;
+        try {
+            if (!row.keySet().equals(FIELDS) || !Integer.valueOf(1).equals(row.get("formatVersion"))
+                    || !key.equals(row.get(ID))) throw unreadable(replica, "control", null);
+            var write = row.get("write", Document.class);
+            var anchor = row.get("replayAnchor", Document.class);
+            return new SrsReplicaControl(replica, row.getString(COLLECTION), row.getLong(REVISION),
+                    row.getLong("generation"), row.getLong("keyVersion"),
+                    SrsReplicaControl.Phase.valueOf(row.getString("phase")), row.getString("writer"),
+                    write == null ? null : new SrsReplicaControl.Write(write.getString("operation"), write.getLong("through")),
+                    anchor == null ? null : checkpoint(anchor), row.getLong("catchUpThrough"),
+                    row.getLong("acknowledgedThrough"));
+        } catch (IllegalArgumentException | ClassCastException | NullPointerException bad) {
+            throw unreadable(replica, "control", bad);
+        }
+    }
+
+    private static Document document(SrsReplicaControl value) {
+        var pending = value.pendingWrite();
+        var anchor = value.replayAnchor();
+        return new Document(ID, id(value.id())).append("formatVersion", 1)
+                .append(COLLECTION, value.collection()).append(REVISION, value.revision())
+                .append("generation", value.generation()).append("keyVersion", value.keyVersion())
+                .append("phase", value.phase().name()).append("writer", value.writer())
+                .append("write", pending == null ? null : new Document("operation", pending.operation())
+                        .append("through", pending.through()))
+                .append("replayAnchor", anchor == null ? null : checkpoint(anchor))
+                .append("catchUpThrough", value.catchUpThrough()).append("acknowledgedThrough", value.acknowledgedThrough());
+    }
+
+    private static Document id(SrsReplicaId replica) {
+        return new Document("clusterId", replica.scope().clusterId())
+                .append("cacheIncarnation", replica.scope().cacheIncarnation())
+                .append("sourceId", replica.sourceId()).append("database", replica.database())
+                .append("schema", replica.schema()).append("table", replica.table())
+                .append("captureBinding", replica.captureBinding());
+    }
+
+    private static Document checkpoint(SrsTableCheckpoint checkpoint) {
+        SrsModelKey model = checkpoint.model();
+        return new Document("chain", model.miningChainId()).append("table", model.table())
+                .append("cacheIncarnation", model.cacheIncarnation()).append("epoch", model.captureEpoch())
+                .append("modelVersion", model.modelVersion()).append("sequence", checkpoint.sequence());
+    }
+
+    private static SrsTableCheckpoint checkpoint(Document row) {
+        return new SrsTableCheckpoint(new SrsModelKey(row.getString("chain"), row.getString("table"),
+                row.getString("cacheIncarnation"), row.getLong("epoch"), row.getLong("modelVersion")),
+                row.getLong("sequence"));
+    }
+
+    private static TapstateException unreadable(SrsReplicaId replica, String field, Throwable cause) {
+        return new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                Map.of("id", replica.sourceId() + "/" + replica.table(), "field", field), cause);
+    }
+}

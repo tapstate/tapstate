@@ -1,6 +1,23 @@
 {
   "schemaVersion": 1,
   "recoveryProfiles": {
+    "srs-replica-rows": {
+      "goal": "Resume or rebuild each replica independently at its original collection name.",
+      "entry": "Verify the original mapping, generation and target ACK. Continue from the first unconfirmed sequence if contents and replay are valid. Otherwise clear the original collection through PDK after old writes have ended, then rescan and replay.",
+      "prerequisites": [
+        "The full identity, short name and writer authority must be provable before access.",
+        "Rebuilding requires the source table and a continuous retained replay range that covers the scan boundary.",
+        "Do not clear or allocate a replacement when original ownership or a late write is unresolved."
+      ]
+    },
+    "srs-replica-control": {
+      "goal": "Restore the exact replica mapping and effective authority and keep unrelated replicas available.",
+      "entry": "Read the current control record and its corresponding durable target ACK. Rebuild in the same collection only after proving ownership and ending older writes.",
+      "prerequisites": [
+        "The control record belongs to the original CACHE instance and resolved Source, capture binding and table.",
+        "Resume requires the corresponding confirmed target progress and source or log evidence."
+      ]
+    },
     "cache-pipeline-run-progress-v1": {
       "goal": "Retain the current or most recent run within the same CACHE across member replacement and process restart. Recover only provable display facts after CACHE replacement.",
       "entry": "Read the admitted current Start intent and current engine and destination-confirmation evidence. Republish when the active runtime observes those facts. Absent projection and earlier event times remain unknown.",
@@ -1448,6 +1465,14 @@
     }
   },
   "consistencyProfiles": {
+    "srs-replica-rows": {
+      "atomicDomain": "CACHE",
+      "fencing": "An authorized Jet replica writer uses PDK. The PDK commit and durable CACHE acknowledgement are separate. Advance the continuous ACK only after all writes for the batch or key move are confirmed. Serve reads only for the effective generation and sufficient applied position."
+    },
+    "srs-replica-control": {
+      "atomicDomain": "CACHE",
+      "fencing": "Reserve the unique short name before opening the physical table. Conditionally commit generation changes and writer handoff in CACHE against identity, current authority and the final durable ACK. Do not carry CONFIG or a PDK write inside that transaction."
+    },
     "cache-pipeline-run-progress-v1": {
       "atomicDomain": "CACHE",
       "fencing": "One document per cluster and Pipeline in the original CACHE. Its scope and Start revision identify the run. Mutate within the CACHE transaction that checks the current physical state and touches the original live command or execution claim. Same-run versions advance monotonically. CONFIG Start truth is read independently and rechecked around the CACHE read. Ignore mismatched projections. Pipeline retirement removes the original scoped document."
@@ -1766,6 +1791,56 @@
     }
   },
   "resources": [
+    {
+      "id": "mongo.cache.srs_replica_rows",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "sr_*"
+      ],
+      "responsibility": "Store the complete current rows for one Source, resolved capture binding and qualified table in a fixed short collection.",
+      "writers": [
+        "io.tapstate.runtime.srs.SrsReplicaJob"
+      ],
+      "readers": [
+        "io.tapstate.runtime.srs.SrsReplicaLookup"
+      ],
+      "recovery": "srs-replica-rows",
+      "consistency": "srs-replica-rows",
+      "growth": "One collection per replica named with sr_ and 26 lowercase Base32 characters. Capacity scales with complete rows, row identities and indexes for declared lookups. Rebuild reuses the same collection.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.srs_replica_control",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "srs_replica_control"
+      ],
+      "responsibility": "Persist the original short name, generation, build readiness and writer authority for each CACHE replica.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoSrsReplicaControlStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoSrsReplicaControlStore"
+      ],
+      "recovery": "srs-replica-control",
+      "consistency": "srs-replica-control",
+      "growth": "One bounded control record per replica including its original mapping and current scan, readiness and handoff facts. A retry or generation change does not create another mapping or keep per-attempt history.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsChainStoreIT.java"
+      ]
+    },
   {
     "id": "mongo.cache.pipeline_run_progress",
     "resourceVersion": 1,

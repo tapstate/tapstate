@@ -121,6 +121,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
             if (!fence.key().resourceId().equals(chain.get("captureId"))) throw claimFenced();
             var checkpoint = state.checkpoint();
             var protectedKeys = new java.util.HashSet<>(pinned);
+            protectedKeys.addAll(MongoSrsReplicaControlStore.buildingModels(session, database, scope, chainId));
             if(state.pendingFreshFull()!=null)protectedKeys.addAll(state.pendingFreshFull().models().values());
             if(checkpoint!=null)checkpoint.tables().values().forEach(value -> protectedKeys.add(value.model()));
             long deleted=0;
@@ -925,8 +926,9 @@ public final class MongoSrsModelStore implements SrsModelStore {
 
     long confirmedTrimCut(ClientSession session,SrsModelKey identity,long requested) {
         requireScope(identity);
+        long replicaCut = MongoSrsReplicaControlStore.limitOrdinaryTrim(session, database, scope, identity, requested);
         return new MongoSrsConsumerStore(client,database,scope,requireActive,null)
-                .limitTrimToConfirmed(session,identity.miningChainId(),identity.table(),requested);
+                .limitTrimToConfirmed(session,identity.miningChainId(),identity.table(),replicaCut);
     }
 
     EventModelRange requireEvent(ClientSession session, String ring, SrsLogRecord event, boolean writing) {

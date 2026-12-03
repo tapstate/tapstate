@@ -113,3 +113,4 @@ alert_test_quotas | config | MongoAlertNotificationStore | migrated | 2 | _id.au
 alert_node_lifecycles | config | MongoAlertNodeLifecycleStore | migrated | 1 | authorityId+clusterId+phase+nodeId+bootId
 ai_provider_settings | config | MongoConfigurationAiProviderSettingsStore | migrated | 2 | -
 retry_settings | config | MongoRetrySettingsStore | migrated | 1 | -
+srs_replica_control | cache | MongoSrsReplicaControlStore | migrated | 1 | collection (unique), _id.cacheIncarnation+replayAnchor.chain+replayAnchor.table

@@ -66,7 +66,17 @@ final class MongoCacheMetadataStructure {
     void prepareBusinessInTransaction(ClientSession session, Runnable requireActive) {
         var tables = new java.util.ArrayList<>(BUSINESS_TABLES);
         tables.add(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS);
+        tables.add(SystemCollections.SRS_REPLICA_CONTROL);
         prepareInTransaction(session, requireActive, tables);
+    }
+
+    boolean hasSrsReplicaControls() {
+        return !collections(Set.of(SystemCollections.SRS_REPLICA_CONTROL.collectionName())).isEmpty();
+    }
+
+    void prepareSrsReplicaControlsInTransaction(ClientSession session, Runnable requireActive) {
+        var control = SystemCollections.SRS_REPLICA_CONTROL;
+        prepareInTransaction(session, requireActive, List.of(control));
     }
 
     boolean hasPipelineRunProgress() {

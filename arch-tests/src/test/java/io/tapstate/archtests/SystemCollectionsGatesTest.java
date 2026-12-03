@@ -63,6 +63,7 @@ class SystemCollectionsGatesTest {
         }
         Set<String> expectedResources = new HashSet<>(
                 Arrays.stream(SystemCollections.values()).map(SystemCollections::resourceId).toList());
+        expectedResources.add(SystemCollections.SRS_REPLICA_ROWS_RESOURCE_ID);
         expectedResources.addAll(Set.of("local.installation", "local.connector-cache", "local.connector-support-snapshot", "local.connector-install-record", "local.connector-installed-artifact", "local.op-controller-preferences",
                 "temporary.connector-registration", "temporary.connector-trust", "temporary.connector-download", "temporary.validation-sort",
                 "user.cli-context", "user.cli-auth", "user.workspace", "user.local-stack", "user.alias-links", "build.catalog"));
@@ -278,6 +279,16 @@ class SystemCollectionsGatesTest {
                 assertThat(consistency.path("atomicDomain").asText()).isEqualTo(database);
         }
         Set<String> mongo = new HashSet<>();
+        String replicaRowsId = SystemCollections.SRS_REPLICA_ROWS_RESOURCE_ID;
+        JsonNode replicaRows = rows.get(replicaRowsId);
+        assertThat(replicaRows).as("closed replica row namespace").isNotNull();
+        assertThat(replicaRows.path("database").asText()).isEqualTo("CACHE");
+        assertThat(replicaRows.path("layer").asText()).isEqualTo("CACHE");
+        assertThat(replicaRows.path("kind").asText()).isEqualTo("COLLECTION");
+        assertThat(requiredTexts(replicaRows, "physicalNames")).containsExactly(SystemCollections.SRS_REPLICA_ROWS_NAMESPACE);
+        assertThat(requiredTexts(replicaRows, "writers")).contains("io.tapstate.runtime.srs.SrsReplicaJob");
+        assertThat(requiredTexts(replicaRows, "readers")).contains("io.tapstate.runtime.srs.SrsReplicaLookup");
+        mongo.add(replicaRowsId);
         for (SystemCollections declaration : SystemCollections.values()) {
             mongo.add(declaration.resourceId());
             JsonNode row = rows.get(declaration.resourceId());
@@ -292,6 +303,9 @@ class SystemCollectionsGatesTest {
             assertThat(row.path("layer").asText()).isEqualTo(layer);
             assertThat(requiredTexts(row, "physicalNames")).containsExactlyElementsOf(declaration.physicalNames());
             assertThat(requiredTexts(row, "writers")).contains(declaration.owner().getName());
+            if (declaration.database() == SystemCollections.Database.CACHE) {
+                assertThat(declaration.physicalNames()).noneMatch(io.tapstate.spi.store.SrsReplicaId::isShortName);
+            }
         }
         assertThat(rows.values().stream()
                 .filter(row -> Set.of("COLLECTION", "GRIDFS_BUCKET").contains(row.path("kind").asText()))
