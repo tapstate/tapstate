@@ -218,7 +218,9 @@ class CloudProductOutcomesTest {
         }
     }
 
-    @Test void warnsOnOverflowAndDrainsAcceptedWorkOnClose() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void overflowAndShutdownRespectTheRemainingDrainTime(boolean interrupted) throws Exception {
         var entered = new java.util.concurrent.CountDownLatch(1);
         var release = new java.util.concurrent.CountDownLatch(1);
         var attempts = new AtomicInteger();
@@ -247,10 +249,20 @@ class CloudProductOutcomesTest {
             outcomes.created();
             assertThat(captured.list).extracting(ch.qos.logback.classic.spi.ILoggingEvent::getFormattedMessage)
                     .contains("Cloud product outcome queue rejected (1 total, latest event pipeline_created)");
-            var closer = Thread.startVirtualThread(outcomes::close);
+            var interruptedAfterClose = new AtomicBoolean();
+            var closer = Thread.startVirtualThread(() -> {
+                if (interrupted) Thread.currentThread().interrupt();
+                outcomes.close();
+                interruptedAfterClose.set(Thread.currentThread().isInterrupted());
+            });
+            if (interrupted) {
+                // An interrupted close must finish before the blocked peer is released.
+                assertThat(closer.join(Duration.ofSeconds(2))).isTrue();
+            }
             release.countDown();
-            assertThat(closer.join(java.time.Duration.ofSeconds(12))).isTrue();
-            assertThat(attempts.get()).isEqualTo(2);
+            assertThat(closer.join(Duration.ofSeconds(10))).isTrue();
+            assertThat(interruptedAfterClose.get()).isEqualTo(interrupted);
+            assertThat(attempts.get()).isEqualTo(interrupted ? 1 : 2);
         } finally {
             release.countDown();
             log.detachAppender(captured);
