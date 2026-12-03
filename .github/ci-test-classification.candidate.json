@@ -3,9 +3,9 @@
   "status": "review_only",
   "rules_revision": "2026-12-03-r1",
   "baseline": {
-    "commit": "3093cf9f620c895b95a6885122c40d32c70fd74e",
+    "commit": "e181c2ebe4595f75da5f77e1e46f7bf9894d515a",
     "policy_path": ".github/ci-test-classification.json",
-    "policy_sha256": "bd759c53d87b0284d65e4c2b4cb49ee7812628b0a4110d2e6773ca44662b61a9",
+    "policy_sha256": "102c698262682e0eca2ca4684a7457574de1cf642b34e04b5be282517336f49f",
     "rules_revision": "2026-12-02"
   },
   "assignment_sources": {
@@ -1602,7 +1602,7 @@
       "assignment_source": "auto",
       "rule_id": "F-COLLAB",
       "rule_revision": "2026-12-03-r1",
-      "reason": "Shared capture recovery affects only related readers and preserves the original model and stopped state.",
+      "reason": "Shared capture recovery affects only related readers and preserves the original model and stopped state. The overlapping origin-publication case also verifies first delivery for the waiting reader.",
       "previous_assignment": {
         "nightly": "feature",
         "assignment_source": "pending_review",
