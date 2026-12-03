@@ -109,6 +109,7 @@ def scan(source, inputs, temporary):
         "sonar.pullrequest.base": os.environ["BASE_REF"],
         "sonar.scm.revision": os.environ["HEAD_SHA"],
         "sonar.working.directory": str(temporary / "fork-sonar-work"),
+        "sonar.scanner.metadataFilePath": str(temporary / "fork-sonar-task.txt"),
     }
     libraries = [path for path in files if path.suffix == ".jar"]
     if libraries:

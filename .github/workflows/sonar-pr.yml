@@ -200,4 +200,14 @@ jobs:
           HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
           SONAR_USER_HOME: ${{ runner.temp }}/fork-sonar-home
         run: |
+          set -euo pipefail
+          python3 trusted/.github/scripts/sonar-fork-receipt.py before "$RUNNER_TEMP"
           python3 trusted/.github/scripts/sonar-fork-scan.py source "$RUNNER_TEMP/fork-sonar-inputs" "$RUNNER_TEMP"
+          python3 trusted/.github/scripts/sonar-fork-receipt.py after "$RUNNER_TEMP"
+      - name: Publish fork scan receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: fork-sonar-receipt-${{ inputs.pr }}-${{ needs.resolve.outputs.head_sha }}
+          path: ${{ runner.temp }}/fork-sonar-receipt.json
+          if-no-files-found: error
+          retention-days: 7
