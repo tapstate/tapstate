@@ -138,23 +138,39 @@ def java_code(source):
     return re.sub(token, lambda match: re.sub(r'[^\n]', ' ', match[0]), source, flags=re.S)
 
 
-def active_declaration(source, classname, declaration, *, single_provider=False):
+def class_code(source, classname):
     code = java_code(source)
     simple = classname.rsplit('.', 1)[-1]
     # Nested classes need an explicit nesting resolver; never borrow their members.
     if '$' in simple:
-        return False
+        return None
     classes = list(re.finditer(rf'\bclass\s+{re.escape(simple)}\b[^{{;]*\{{', code))
     if len(classes) != 1:
-        return False
+        return None
     start = classes[0].end()
     depth, end = 1, start
     while end < len(code) and depth:
         depth += (code[end] == '{') - (code[end] == '}')
         end += 1
     if depth:
+        return None
+    return code[start:end - 1]
+
+
+def member_prefix(body, offset):
+    member_start, braces, parentheses = 0, 0, 0
+    for index, char in enumerate(body[:offset]):
+        braces += (char == '{') - (char == '}')
+        parentheses += (char == '(') - (char == ')')
+        if not braces and not parentheses and char in ';}':
+            member_start = index + 1
+    return body[member_start:offset]
+
+
+def active_declaration(source, classname, declaration, *, single_provider=False):
+    body = class_code(source, classname)
+    if body is None:
         return False
-    body = code[start:end - 1]
     matches = []
     for match in re.finditer(declaration, body):
         prefix = body[:match.start()]
@@ -163,19 +179,138 @@ def active_declaration(source, classname, declaration, *, single_provider=False)
         if single_provider:
             # Include annotations before ParameterizedTest in the same member.
             # Array-valued annotation arguments are not member boundaries.
-            member_start, braces, parentheses = 0, 0, 0
-            for index, char in enumerate(prefix):
-                braces += (char == '{') - (char == '}')
-                parentheses += (char == '(') - (char == ')')
-                if not braces and not parentheses and char in ';}':
-                    member_start = index + 1
-            preceding = re.findall(r'@([\w.]+)', prefix[member_start:])
+            preceding = re.findall(r'@([\w.]+)', member_prefix(body, match.start()))
             harmless = {'DisplayName', 'Tag', 'Tags', 'Timeout', 'Execution', 'Disabled',
                         'Order', 'ResourceLock', 'ResourceLocks'}
             if any(name.rsplit('.', 1)[-1] not in harmless for name in preceding):
                 continue
         matches.append(match)
     return len(matches) == 1
+
+
+def eager_code(code):
+    # Only the immediate lexical layer supplies proof. Nested bodies and deferred
+    # expressions are opaque, irrespective of the callback or class name.
+    visible = list(code)
+    index = 0
+    while index < len(code):
+        start, end = index, index
+        if code[index] == '{':
+            depth, end = 1, index + 1
+            while end < len(code) and depth:
+                depth += (code[end] == '{') - (code[end] == '}')
+                end += 1
+        elif code.startswith('->', index):
+            index += 2
+            start = index
+            while index < len(code) and code[index].isspace():
+                index += 1
+            if index < len(code) and code[index] == '{':
+                continue
+            depth, end = 0, index
+            while end < len(code):
+                char = code[end]
+                if not depth and char in ',;)':
+                    break
+                depth += (char in '([') - (char in ')]')
+                end += 1
+        else:
+            reference = re.match(r'[\w.$]+\s*::\s*[\w$]+', code[index:])
+            if reference:
+                end = index + reference.end()
+        if end > start:
+            visible[start:end] = ' ' * (end - start)
+            index = end
+        else:
+            index += 1
+    visible = ''.join(visible)
+    # Unparsed reference qualifiers may contain generics or arrays. Discard their
+    # complete immediate-layer statement, preserving separate eager statements.
+    visible = re.sub(r'[^;]*(?:;|$)',
+                     lambda statement: ' ' * len(statement[0]) if '::' in statement[0] else statement[0], visible)
+    branch = re.search(r'\b(?:if|switch|for|while|do|catch)\s*(?:\(|\{)|\?', visible)
+    return visible[:branch.start()] if branch else visible
+
+
+def fixture_connected(source, scope):
+    markers = scope.get('fixture_markers', [])
+    if not markers:
+        return True
+    body = class_code(source, scope['class'])
+    if body is None:
+        return False
+    members, setup = {}, []
+    declaration = r'\b(\w+)\s*\((?:[^(){};]|\([^(){};]*\))*\)\s*(?:throws\s+[\w\s.,]+)?\{'
+    for match in re.finditer(declaration, body):
+        prefix = body[:match.start()]
+        if prefix.count('{') != prefix.count('}'):
+            continue
+        header = member_prefix(body, match.start())
+        return_type = re.search(r'\b([\w.<>?\[\]]+)\s+$', header)
+        if not return_type or return_type[1] == 'new':
+            continue
+        end, depth = match.end(), 1
+        while end < len(body) and depth:
+            depth += (body[end] == '{') - (body[end] == '}')
+            end += 1
+        if depth:
+            continue
+        name = match[1]
+        members.setdefault(name, []).append(body[match.end():end - 1])
+        if re.search(r'@(?:org\.junit\.jupiter\.api\.)?Before(?:Each|All)\b', header):
+            setup.append(name)
+    pending = [scope['method'].split('(')[0], *setup]
+    visited, connected = set(), []
+    while pending:
+        name = pending.pop()
+        if name in visited:
+            continue
+        visited.add(name)
+        candidates = members.get(name, [])
+        if len(candidates) != 1:
+            continue
+        code = eager_code(candidates[0])
+        connected.append(code)
+        # Only unique same-class calls are established here. External, inherited,
+        # overloaded and dynamically dispatched helpers need separate evidence.
+        pending.extend(called for called in re.findall(r'(?<![\w.$])(?:this\.)?(\w+)\s*\(', code)
+                       if called in members)
+    def contains_marker(code, marker):
+        if marker and re.fullmatch(r'[\w$]+', marker):
+            # A declaration/type mention is not fixture use. Bare type markers
+            # require an immediate constructor or static invocation here.
+            token = re.escape(marker)
+            return bool(re.search(rf'\bnew\s+(?:[\w$]+\.)*{token}\s*(?:<[^<>]*>)?\s*\('
+                                  rf'|(?<![\w$]){token}\s*\.\s*[\w$]+\s*\(', code))
+        left = r'(?<![\w$])' if marker and re.match(r'[\w$]', marker[0]) else ''
+        right = r'(?![\w$])' if marker and re.match(r'[\w$]', marker[-1]) else ''
+        return bool(marker and re.search(left + re.escape(marker) + right, code))
+    return all(any(contains_marker(code, marker) for code in connected) for marker in markers)
+
+
+def enum_provider_matches(source, source_path, classname, enum_source, enum_path):
+    code, provider = java_code(source), java_code(enum_source)
+    package = re.search(r'\bpackage\s+([\w.]+)\s*;', code)
+    enum_package = re.search(r'\bpackage\s+([\w.]+)\s*;', provider)
+    package = package[1] if package else ''
+    enum_package = enum_package[1] if enum_package else ''
+    qualified = f'{enum_package}.Tiers' if enum_package else 'Tiers'
+    declaration = re.search(rf'\bclass\s+{re.escape(classname.rsplit(".", 1)[-1])}\b([^{{;]*)\{{', code)
+    if not declaration or re.search(r'\b(?:extends|implements)\b', declaration[1]):
+        return False
+    if re.search(r'\b(?:class|enum|record|interface)\s+Tiers\b', code):
+        return False
+    expected_suffix = qualified.replace('.', '/') + '.java'
+    root, separator, _ = source_path.partition('/src/test/java/')
+    if not separator or enum_path != root + separator + expected_suffix:
+        return False
+    imports = re.findall(r'\bimport\s+(?:static\s+)?([\w.*]+)\s*;', code)
+    explicit = [name for name in imports if name.rsplit('.', 1)[-1] == 'Tiers']
+    if explicit:
+        return len(explicit) == 1 and explicit[0] == qualified
+    # Same-package types precede on-demand imports. A foreign wildcard alone
+    # does not establish the provider's source identity.
+    return package == enum_package
 
 
 def job_binding_matches(repository, run, target, reference, *, missing_module=False):
@@ -201,8 +336,6 @@ def signature_matches(repo, sha, row, scope):
     source = object_text(repo, sha, scope['source'])
     if source is None:
         return 'source_evidence_unavailable'
-    if not all(marker in source for marker in scope.get('fixture_markers', [])):
-        return None
     method = re.escape(scope['method'].split('(')[0])
     # TempDir is injected by JUnit; it does not consume a provider value or ordinal.
     # Keep other resolver parameters unsupported until their binding is established.
@@ -218,6 +351,8 @@ def signature_matches(repo, sha, row, scope):
                 and active_declaration(source, scope['class'], declaration)):
             if row['execution_mode'] and row['execution_mode'] != scope['execution_mode']:
                 return None
+            if not fixture_connected(source, scope):
+                return 'fixture_identity_unverified'
             return ('junit_execution_mode' if row['execution_mode'] == scope['execution_mode']
                     else 'fixed_fixture_execution_mode_unverified')
         return None
@@ -234,6 +369,10 @@ def signature_matches(repo, sha, row, scope):
         if not ordinal or not active_declaration(source, scope['class'], declaration,
                                                  single_provider=True) or not enum_source:
             return None
+        if row['execution_mode'] and row['execution_mode'] != scope['execution_mode']:
+            return None
+        if not enum_provider_matches(source, scope['source'], scope['class'], enum_source, scope['enum_source']):
+            return 'enum_provider_identity_unverified'
         match = re.search(
             r'enum\s+Tiers\s*\{\s*(?:/\*.*?\*/\s*)?((?:\w+\s*\([^();]*\)\s*,?\s*)+);',
             java_code(enum_source), re.S,
@@ -245,7 +384,8 @@ def signature_matches(repo, sha, row, scope):
         if 0 <= index < len(modes) and modes[index] == scope['execution_mode']:
             if row['execution_mode'] and row['execution_mode'] != modes[index]:
                 return None
-            return 'junit_invocation_index_and_enum_order_at_tested_sha'
+            return ('junit_invocation_index_and_enum_order_at_tested_sha'
+                    if fixture_connected(source, scope) else 'fixture_identity_unverified')
     return None
 
 
@@ -273,12 +413,18 @@ def case_rows(db, repo, repository, run, target, ref):
             similar.append(row | {'identity_gap': basis})
             continue
         if basis:
+            identity_verified = basis not in ('fixture_identity_unverified', 'enum_provider_identity_unverified')
             url = f"https://github.com/{repository}/actions/runs/{run['run']}/attempts/{run['attempt']}"
             if row['github_job_id']:
                 url = f"https://github.com/{repository}/actions/runs/{run['run']}/job/{row['github_job_id']}"
             rows.append(row | {'identity_basis': basis, 'url': url,
                                'module_basis': 'archive' if row['archived_module'] else 'pinned_job_and_report',
-                               'execution_mode_verified': basis != 'fixed_fixture_execution_mode_unverified'})
+                               'scope_identity_verified': identity_verified,
+                               'identity_gap': None if identity_verified else basis,
+                               'execution_mode_verified': (row['execution_mode'] == target['execution_mode']
+                                                           if target['binding'] == 'fixed_fixture'
+                                                           or basis == 'enum_provider_identity_unverified'
+                                                           else True)})
         else:
             similar.append(row)
     return rows, similar
@@ -291,10 +437,14 @@ def read_original(db, repo, repository, case):
     rows, similar = case_rows(db, repo, repository, run, case['selector'], case['original'])
     failing = [row for row in rows if row['status'] in ('failure', 'error')]
     status = 'observed_failure' if len(rows) == len(failing) == 1 else 'missing_or_ambiguous_failure'
+    if status == 'observed_failure' and not rows[0]['scope_identity_verified']:
+        status = 'observed_failure_identity_unverified'
     return {
         'run': run['run'], 'attempt': run['attempt'], 'tested_sha': tested_sha(run),
         'status': status, 'cases': rows, 'other_method_rows': len(similar),
-        'identity_evidence_gaps': sorted({row['identity_gap'] for row in similar if row.get('identity_gap')}),
+        'identity_evidence_gaps': sorted({row['identity_gap'] for row in rows + similar if row.get('identity_gap')}),
+        'causal_observation_verified': (len(rows) == len(failing) == 1
+                                        and rows[0]['identity_basis'] != 'enum_provider_identity_unverified'),
         'execution_mode_verified': len(rows) == 1 and rows[0]['execution_mode_verified'],
     }
 
@@ -318,18 +468,24 @@ def read_acceptance(db, repo, repository, repair, target, reference, run_records
     if reference.get('job_id') and not job_binding_matches(repository, run, target, reference):
         return evidence | {'status': 'missing_job_binding_evidence'}
     if len(rows) > 1:
-        status = 'ambiguous_original_invocation'
+        status = ('method_passed_identity_unverified'
+                  if all(row['status'] == 'passed' and not row['scope_identity_verified'] for row in rows)
+                  else 'ambiguous_original_invocation')
     elif not rows:
         status = ('identity_evidence_unavailable' if any(row.get('identity_gap') for row in similar)
                   else 'scope_mismatch' if similar else 'original_invocation_missing')
     else:
         status = {'passed': 'original_passed', 'skipped': 'original_skipped',
                   'failure': 'original_failed', 'error': 'original_failed'}.get(rows[0]['status'], 'original_not_completed')
-        if status == 'original_passed' and not rows[0]['execution_mode_verified']:
-            status = 'method_passed_execution_mode_unverified'
+        verdict = {'passed': 'passed', 'skipped': 'skipped', 'failure': 'failed', 'error': 'failed'}.get(
+            rows[0]['status'], 'not_completed')
+        if not rows[0]['scope_identity_verified']:
+            status = f'method_{verdict}_identity_unverified'
+        elif not rows[0]['execution_mode_verified']:
+            status = f'method_{verdict}_execution_mode_unverified'
     return evidence | {
         'status': status, 'contains_repair': True, 'cases': rows, 'other_method_rows': len(similar),
-        'identity_evidence_gaps': sorted({row['identity_gap'] for row in similar if row.get('identity_gap')}),
+        'identity_evidence_gaps': sorted({row['identity_gap'] for row in rows + similar if row.get('identity_gap')}),
         'job_binding_evidence': reference.get('job_binding_evidence'),
     }
 
@@ -368,7 +524,7 @@ def issue_report(db, repo, specification, run_records):
     cases = []
     for case in specification['cases']:
         original = read_original(db, repo, repository, case)
-        attribution = route(case.get('findings', []), failure_observed=original['status'] == 'observed_failure')
+        attribution = route(case.get('findings', []), failure_observed=original.get('causal_observation_verified', False))
         acceptance = [read_acceptance(db, repo, repository, repair, case['selector'], ref, run_records)
                       for ref in planned_references(db, repo, repository, repair, case, run_records)]
         original_run = run_row(db, repository, case['original'])
@@ -385,11 +541,13 @@ def issue_report(db, repo, specification, run_records):
                     for gap in original.get('identity_evidence_gaps', []))
         reviews = list(case.get('manual_confirmation', []))
         if original['status'] != 'observed_failure':
-            gaps.append('The original failure is missing or its invocation cannot be resolved.')
+            gaps.append('The original method failure is observed, but its fixture identity is unverified.'
+                        if original.get('causal_observation_verified')
+                        else 'The original failure is missing or its invocation cannot be resolved.')
             for item in acceptance:
                 if item['status'] == 'original_passed':
                     item['status'] = 'matching_scope_passed_original_unverified'
-        elif not original['execution_mode_verified']:
+        if original.get('cases') and not original['execution_mode_verified']:
             gaps.append('The original invocation has no per-case execution-mode evidence.')
             for item in acceptance:
                 if item['status'] == 'original_passed':
@@ -417,7 +575,7 @@ def issue_report(db, repo, specification, run_records):
         attempt['status'] == 'original_passed' for attempt in case['planned_acceptance']) for case in cases)
     methods_passed = sum(bool(case['planned_acceptance']) and all(
         attempt['status'] in ('original_passed', 'method_passed_execution_mode_unverified',
-                              'matching_scope_passed_original_unverified')
+                              'matching_scope_passed_original_unverified', 'method_passed_identity_unverified')
         for attempt in case['planned_acceptance']) for case in cases)
     return {
         'issue': specification['issue'], 'repair_merge_sha': repair, 'repair_pr': specification['repair_pr'],

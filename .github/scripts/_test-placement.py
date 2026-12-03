@@ -17,6 +17,7 @@ LAYERS = {
 SOURCES = {'auto', 'manual', 'pending_review'}
 RULES = {'B-CORE': 'basic', 'B-ARCH': 'basic', 'F-DESIGN': 'feature',
          'F-COLLAB': 'feature', 'P-CHANGE': 'pr-ci'}
+COLLABORATION_LAYERS = {'L2', 'L3'}
 
 
 def require(condition, reason):
@@ -109,6 +110,8 @@ def review_policy(policy, baseline, inventory, *, require_current_revision=True,
             require(isinstance(rule, str) and rule.strip() and row.get('rule_revision') == revision
                     and (revision != RULE_REVISION or RULES.get(rule) == row['nightly']),
                     f'Automatic rule does not match candidate placement: {key}')
+            if revision == RULE_REVISION and rule == 'F-COLLAB':
+                require(row['level'] in COLLABORATION_LAYERS, f'F-COLLAB requires L2 or L3: {key}')
         elif source == 'manual':
             require(isinstance(row.get('specified_by'), str) and row['specified_by'].strip()
                     and isinstance(row.get('scope'), str) and row['scope'].strip(),
@@ -137,11 +140,11 @@ def suggest(case):
         if case.get('coverage_relation') in ('gap', 'stronger'):
             return layer, 'B-CORE' if role == 'core' else 'B-ARCH'
         if case.get('coverage_relation') == 'variant':
-            return layer, 'F-COLLAB' if layer in ('L2', 'L3') else 'F-DESIGN'
+            return layer, 'F-COLLAB' if layer in COLLABORATION_LAYERS else 'F-DESIGN'
         return layer, None
     if role == 'functional_design':
         return layer, 'F-DESIGN'
-    if role == 'module_coordination' and layer in ('L2', 'L3'):
+    if role == 'module_coordination' and layer in COLLABORATION_LAYERS:
         return layer, 'F-COLLAB'
     if role == 'localized_regression' and layer in ('L0', 'L1'):
         return layer, 'P-CHANGE'

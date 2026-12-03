@@ -15,7 +15,7 @@ import tempfile
 from types import SimpleNamespace
 
 
-RULE_REVISION = '2026-12-03-r5'
+RULE_REVISION = '2026-12-03-r6'
 JAVA_PROBE = Path(__file__).resolve().with_name('JavaTestImpact.java')
 CLASSIFICATION = JAVA_PROBE.parent.parent / 'ci-test-classification.candidate.json'
 BENCHMARK_COMMAND = 'python3 -B -m unittest discover -s benchmarks/src/test'
@@ -175,6 +175,10 @@ def java_test_kind(path):
 
 
 def java_identity(path, code):
+    # Unicode translation precedes Java tokenization, including comment parsing.
+    # The textual identity reader cannot safely establish that translation.
+    if re.search(r'\\u+[0-9a-fA-F]{4}', code):
+        return None
     module, _, _ = path.partition('/src/test/java/')
     name = Path(path).stem
     declaration = JAVA_COMMENTS.sub(' ', code).lstrip()
@@ -195,6 +199,16 @@ def as_candidate(test, path, rule, reason):
         'path': path, 'assignment_source': 'auto', 'rule_id': rule,
         'rule_revision': RULE_REVISION, 'reason': reason,
     }
+
+
+def unresolved_java_identity(path, gaps, fallbacks):
+    reason = 'The Java package declaration could not be resolved.'
+    gaps.append({'path': path, 'reason': reason})
+    fallbacks.append({'scope': 'affected_java_modules_and_connector_scenarios',
+                      'changed_path': path, 'modules': [path.partition('/src/')[0]],
+                      'module_scope': 'known_source_module',
+                      'required_execution_contexts': ['existing_reactor', 'existing_real_connector_profiles'],
+                      'reason': reason + ' Retain module coverage even when no valid class selector can be emitted.'})
 
 
 def java_candidates(java, path, code, lines, *, previous_code=None, previous_lines=()):
@@ -277,7 +291,8 @@ def referenced_java_sources(root, tested, path):
     if not re.fullmatch(r'[A-Za-z_$][\w$]*', symbol) or symbol in {'package-info', 'module-info'}:
         return []
     try:
-        found = git(root, 'grep', '-l', '-z', '-w', '-F', '-e', symbol, tested, '--', ':(glob)**/src/test/java/**/*.java')
+        found = git(root, 'grep', '-l', '-z', '-w', '-F', '-e', symbol, tested, '--',
+                    ':(glob)**/src/test/java/**/*.java', ':(glob)**/src/main/java/**/*.java')
     except subprocess.CalledProcessError as error:
         if error.returncode != 1:
             raise
@@ -299,28 +314,83 @@ def fixture_consumers(root, tested, path):
                 continue
             seen.add(consumer)
             pending.append(consumer)
-            if JAVA_TEST.fullmatch(Path(consumer).name):
+            if '/src/test/java/' in consumer and JAVA_TEST.fullmatch(Path(consumer).name):
                 tests.add(consumer)
     return sorted(tests), not pending
 
 
-def has_benchmark_discovery(workflow):
+def has_benchmark_discovery(workflow, *, pr_fast_reactor=False):
     # Recognize the direct run step in the checked-in catalog job. Other YAML
     # forms are unknown until their execution can be established independently.
     in_catalog = in_steps = False
+    job_enabled = True
+    global_root, job_root = True, None
+    top_level = ''
+    steps = []
+    current = None
+
+    def enabled(expression):
+        expression = expression.strip()
+        if expression.startswith('${{') and expression.endswith('}}'):
+            expression = expression[3:-2].strip()
+        return expression == 'true' or (pr_fast_reactor and expression in {
+            '!inputs.release-sonar', "needs.shard-plan.outputs.docs-only != 'true'"})
+
+    def workspace_root(value):
+        value = value.strip()
+        if len(value) > 1 and value[0] in "'\"" and value[-1] == value[0]:
+            value = value[1:-1]
+        return value in {'.', '${{ github.workspace }}'}
+
     direct_run = re.compile(
         r"""(?:        |      - )run:[ \t]+(?P<quote>['"]?)"""
         + re.escape(BENCHMARK_COMMAND) + r'(?P=quote)(?:[ \t]+#.*)?[ \t]*'
     )
     for line in workflow.splitlines():
-        if re.match(r'^  [^ #]', line):
+        section = re.match(r'^([\w-]+):', line)
+        if section:
+            top_level = section[1]
+            in_catalog = in_steps = False
+        directory = re.fullmatch(r'\s+working-directory:[ \t]*(.*)', line)
+        if directory and top_level == 'defaults':
+            # An outer default can change the meaning of the relative suite path.
+            global_root = workspace_root(directory[1])
+        if top_level == 'jobs' and re.match(r'^  [^ #]', line):
             in_catalog = line.rstrip() == '  catalog-scripts:'
             in_steps = False
         if in_catalog and re.match(r'^    [^ #]', line):
             in_steps = line.rstrip() == '    steps:'
-        if in_steps and direct_run.fullmatch(line):
-            return True
-    return False
+            if line.startswith('    if:'):
+                job_enabled &= enabled(line.partition('if:')[2])
+        if in_steps and line.startswith('      - '):
+            current = {'run': False, 'enabled': True, 'root': None}
+            steps.append(current)
+        if in_steps and current is not None:
+            condition = re.fullmatch(r'(?:        |      - )if:[ \t]*(.*)', line)
+            if condition:
+                current['enabled'] &= enabled(condition[1])
+            current['run'] |= bool(direct_run.fullmatch(line))
+            if directory:
+                current['root'] = workspace_root(directory[1])
+        elif in_catalog and directory:
+            job_root = workspace_root(directory[1])
+    default_root = global_root if job_root is None else job_root
+    return job_enabled and any(step['run'] and step['enabled']
+                               and (default_root if step['root'] is None else step['root']) for step in steps)
+
+
+def benchmark_discoverable(root, tested, path):
+    parent = Path(path).parent
+    boundary = Path('benchmarks/src/test')
+    while parent != boundary:
+        if boundary not in parent.parents:
+            return False
+        try:
+            source(root, tested, (parent / '__init__.py').as_posix())
+        except subprocess.CalledProcessError:
+            return False
+        parent = parent.parent
+    return True
 
 
 def analyze(root, inputs, baseline, java):
@@ -330,7 +400,9 @@ def analyze(root, inputs, baseline, java):
     candidates, gaps, fallbacks = [], [], []
     python_tests, python_production = {}, {}
     java_consumers = {}
-    suite_present = has_benchmark_discovery(source(root, tested, '.github/workflows/ci.yml'))
+    suite_present = has_benchmark_discovery(source(root, tested, '.github/workflows/ci.yml'),
+                                           pr_fast_reactor=bool(inputs.get('number'))
+                                           and baseline.get('selection') == 'fast-reactor')
     benchmark_fallback = False
     for status, path in changed:
         benchmark_fallback |= path.startswith('benchmarks/src/test/') or (
@@ -365,6 +437,8 @@ def analyze(root, inputs, baseline, java):
                 'modules': sorted({consumer.partition('/src/test/java/')[0] for consumer in consumers}
                                   | {path.partition('/src/')[0]}),
                 'integration_sources': integration,
+                'module_scope': 'unknown',
+                'unresolved_scope': 'all_java_modules_and_connector_scenarios',
                 'required_execution_contexts': ['existing_reactor', 'existing_real_connector_profiles'],
                 'reason': 'Keep related module and connector coverage; existing fast CI may omit these scenarios.',
             })
@@ -376,7 +450,7 @@ def analyze(root, inputs, baseline, java):
         if is_java_test:
             identity = java_identity(path, code)
             if identity is None:
-                gaps.append({'path': path, 'reason': 'The Java package declaration could not be resolved.'})
+                unresolved_java_identity(path, gaps, fallbacks)
                 continue
             methods, seeds = [], []
             reason = 'A new file or deletion-only hunk requires the whole class.'
@@ -428,7 +502,7 @@ def analyze(root, inputs, baseline, java):
         code = source(root, tested, path)
         identity = java_identity(path, code)
         if identity is None:
-            gaps.append({'path': path, 'reason': 'The Java package declaration could not be resolved.'})
+            unresolved_java_identity(path, gaps, fallbacks)
             continue
         candidates.append(as_candidate(identity, path, 'P-BOUNDARY',
                                        'The Java test names a changed type or depends on a shared test fixture.')
@@ -447,7 +521,11 @@ def analyze(root, inputs, baseline, java):
             candidate = {'module': 'benchmarks', 'kind': 'python', 'class': qualified.rsplit('.', 1)[0],
                          'method': qualified.rsplit('.', 1)[1]}
             candidates.append(as_candidate(candidate, path, 'P-CHANGE', 'The unittest method overlaps changed lines.')
-                              | {'matched_production_symbols': matched})
+                              | {'matched_production_symbols': matched,
+                                 'benchmark_discoverable': benchmark_discoverable(root, tested, path)})
+            if not candidates[-1]['benchmark_discoverable']:
+                gaps.append({'path': path, 'scope': 'benchmark_suite',
+                             'reason': 'The test has a parent directory without a tracked package initializer; discovery membership is unknown.'})
     for path, (symbols, _) in python_production.items():
         if symbols:
             gaps.append({'path': path, 'changed_symbols': sorted(symbols),
@@ -476,7 +554,9 @@ def compare(baseline, candidates, suite_present, benchmark_run_count):
     for test in candidates:
         key = selector_key(test)
         if test['kind'] == 'python':
-            relation = 'inside_existing_benchmark_discovery' if suite_present else 'baseline_python_scope_unknown'
+            relation = ('inside_existing_benchmark_discovery'
+                        if suite_present and test.get('benchmark_discoverable') is True
+                        else 'baseline_python_scope_unknown')
         elif key in expected:
             relation = 'same_selector'
         elif any(contains(old, key) for old in expected):

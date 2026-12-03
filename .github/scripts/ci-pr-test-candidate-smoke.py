@@ -268,6 +268,144 @@ class CandidateScopeTest(unittest.TestCase):
         self.assertEqual('sample.RecoveryIT', candidate.java_identity(path, code)['class'])
         self.assertIsNone(candidate.java_identity(path, 'package sample class RecoveryIT {}'))
 
+    def test_unicode_escaped_package_identity_is_unknown(self):
+        path = 'app/src/test/java/sample/RecoveryIT.java'
+        self.assertIsNone(candidate.java_identity(path, r'pack\u0061ge sample; class RecoveryIT {}'))
+        self.assertEqual('RecoveryIT', candidate.java_identity(path, 'class RecoveryIT {}')['class'])
+        self.put(path, r'pack\u0061ge sample; class RecoveryIT { @Test void recover() {} }')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Add escaped package integration test')
+        after = self.git('rev-parse', 'HEAD').strip()
+        selected, _, gaps, fallbacks, _ = candidate.analyze(
+            self.root, {'merge_base': self.sha, 'head': after, 'source_read_sha': after}, self.plan, 'java')
+        self.assertEqual([], selected)
+        self.assertTrue(gaps)
+        fallback = next(row for row in fallbacks if row.get('changed_path') == path)
+        self.assertEqual(['app'], fallback['modules'])
+        self.assertIn('existing_real_connector_profiles', fallback['required_execution_contexts'])
+
+    def test_production_intermediary_reaches_cross_module_test(self):
+        path = 'core/src/main/java/sample/Value.java'
+        self.put(path, 'package sample; class Value { int value = 1; }')
+        self.put('service/src/main/java/sample/Facade.java', 'package sample; class Facade { Value value; }')
+        self.put('service/src/test/java/sample/FacadeIT.java',
+                 'package sample; class FacadeIT { Facade facade; @Test void check() {} }')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Add production intermediary')
+        before = self.git('rev-parse', 'HEAD').strip()
+        self.put(path, (self.root / path).read_text().replace('value = 1', 'value = 2'))
+        self.git('commit', '-qam', 'Change production input')
+        after = self.git('rev-parse', 'HEAD').strip()
+        selected, _, _, fallbacks, _ = candidate.analyze(
+            self.root, {'merge_base': before, 'head': after, 'source_read_sha': after}, self.plan, 'java')
+        self.assertIn('sample.FacadeIT', [test['class'] for test in selected])
+        fallback = next(row for row in fallbacks if row.get('changed_path') == path)
+        self.assertIn('service', fallback['modules'])
+        self.assertEqual('unknown', fallback['module_scope'])
+        self.assertEqual('all_java_modules_and_connector_scenarios', fallback['unresolved_scope'])
+
+    def test_benchmark_step_condition_must_be_proven_enabled(self):
+        for condition, expected in (('', True), ('true', True), ('${{ true }}', True),
+                                    ('${{ false }}', False), ('false', False), ('success()', False)):
+            with self.subTest(condition=condition):
+                gate = f'        if: {condition}\n' if condition else ''
+                workflow = ('jobs:\n  catalog-scripts:\n    steps:\n      - name: Benchmark\n'
+                            + gate + f'        run: {candidate.BENCHMARK_COMMAND}\n')
+                self.assertEqual(expected, candidate.has_benchmark_discovery(workflow))
+
+    def test_benchmark_job_and_step_conditions_require_receipt_context(self):
+        for job_guard in ('false', '${{ false }}', 'some.unknown', '${{ !inputs.release-sonar }}'):
+            workflow = ('jobs:\n  catalog-scripts:\n'
+                        f'    if: {job_guard}\n    steps:\n      - name: Benchmark\n'
+                        "        if: needs.shard-plan.outputs.docs-only != 'true'\n"
+                        f'        run: {candidate.BENCHMARK_COMMAND}\n')
+            with self.subTest(job_guard=job_guard):
+                self.assertFalse(candidate.has_benchmark_discovery(workflow))
+                self.assertEqual(job_guard == '${{ !inputs.release-sonar }}',
+                                 candidate.has_benchmark_discovery(workflow, pr_fast_reactor=True))
+
+    def test_benchmark_working_directory_must_resolve_to_workspace(self):
+        for directory, expected in (('.', True), ('${{ github.workspace }}', True), ('other', False)):
+            for location in ('step', 'job', 'global'):
+                with self.subTest(directory=directory, location=location):
+                    outer = f'defaults:\n  run:\n    working-directory: {directory}\n' if location == 'global' else ''
+                    job = f'    defaults:\n      run:\n        working-directory: {directory}\n' if location == 'job' else ''
+                    step = f'        working-directory: {directory}\n' if location == 'step' else ''
+                    workflow = (outer + 'jobs:\n  catalog-scripts:\n' + job
+                                + '    steps:\n      - name: Benchmark\n' + step
+                                + f'        run: {candidate.BENCHMARK_COMMAND}\n')
+                    self.assertEqual(expected, candidate.has_benchmark_discovery(workflow))
+        workflow = ('jobs:\n  unrelated:\n    steps:\n      - run: echo other\n'
+                    '        working-directory: other\n  catalog-scripts:\n    steps:\n'
+                    f'      - run: {candidate.BENCHMARK_COMMAND}\n')
+        self.assertTrue(candidate.has_benchmark_discovery(workflow))
+        self.assertFalse(candidate.has_benchmark_discovery(
+            workflow + 'defaults:\n  run:\n    working-directory: other\n'))
+        outer = 'defaults:\n  run:\n    working-directory: other\njobs:\n  catalog-scripts:\n'
+        run = f'        run: {candidate.BENCHMARK_COMMAND}\n'
+        for job, step, expected in (
+            ('', '        working-directory: "."\n', True),
+            ("    defaults:\n      run:\n        working-directory: '.'\n", '', True),
+            ('    defaults:\n      run:\n        working-directory: .\n',
+             '        working-directory: elsewhere\n', False),
+        ):
+            with self.subTest(job=job, step=step):
+                self.assertEqual(expected, candidate.has_benchmark_discovery(
+                    outer + job + '    steps:\n      - name: Benchmark\n' + step + run))
+
+    def test_benchmark_discovery_requires_package_ancestors(self):
+        workflow = ('jobs:\n  catalog-scripts:\n    steps:\n'
+                    f'      - run: {candidate.BENCHMARK_COMMAND}\n')
+        self.put('.github/workflows/ci.yml', workflow)
+        self.git('commit', '-qam', 'Enable benchmark discovery')
+        before = self.git('rev-parse', 'HEAD').strip()
+        path = 'benchmarks/src/test/sub/test_example.py'
+        self.put(path, 'from unittest import TestCase\nclass Example(TestCase):\n def test_contract(self): pass\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Add nested test without package')
+        for packaged in (False, True):
+            if packaged:
+                self.put('benchmarks/src/test/sub/__init__.py', '')
+                self.git('add', '.')
+                self.git('commit', '-qm', 'Make nested test discoverable')
+            after = self.git('rev-parse', 'HEAD').strip()
+            selected, _, _, _, present = candidate.analyze(
+                self.root, {'merge_base': before, 'head': after, 'source_read_sha': after}, self.plan, 'java')
+            report = candidate.compare(self.plan, selected, present, None)
+            expected = 'inside_existing_benchmark_discovery' if packaged else 'baseline_python_scope_unknown'
+            self.assertEqual({expected: 1}, report['candidate_relations'])
+
+    def test_changed_previous_import_binding_requires_whole_class(self):
+        old = ('import static a.A.value;\nimport static b.B.*;\nclass BindingTest {\n'
+               ' @Test void unchanged() { value(); }\n @Test void changed() { int count = 1; }\n}')
+        new = old.replace('a.A.value', 'a.A.other').replace('count = 1', 'count = 2')
+        methods, _, fallback = candidate.java_candidates(
+            'java', 'BindingTest.java', new, {1, 5}, previous_code=old, previous_lines={1, 5})
+        self.assertEqual([], methods)
+        self.assertTrue(fallback)
+
+    def test_previous_helper_binding_controls_whole_class_in_git_diff(self):
+        path = 'app/src/test/java/sample/BindingTest.java'
+        original = ('package sample;\nclass BindingTest extends BaseTest {\n'
+                    ' int value() { return 1; }\n @Test void changed() { verify(1); }\n'
+                    ' @Test void usesHelper() { verify(value()); }\n @Test void unrelated() { verify(3); }\n}\n')
+        self.put(path, original)
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Add a test with a local helper override')
+        before = self.git('rev-parse', 'HEAD').strip()
+        for message, text, methods in (
+            ('Change only the helper body', original.replace('return 1', 'return 2'), ['usesHelper']),
+            ('Remove the helper override and change an adjacent test',
+             original.replace(' int value() { return 1; }\n', '').replace('verify(1)', 'verify(2)'), [None]),
+        ):
+            with self.subTest(message=message):
+                self.put(path, text)
+                self.git('commit', '-qam', message)
+                after = self.git('rev-parse', 'HEAD').strip()
+                inputs = {'merge_base': before, 'head': after, 'source_read_sha': after}
+                candidates, *_ = candidate.analyze(self.root, inputs, self.plan, 'java')
+                self.assertEqual(methods, [row.get('method') for row in candidates if row['class'] == 'sample.BindingTest'])
+
     def test_baseline_class_overlaps_a_single_example(self):
         baseline_class = {'module': 'e2e', 'kind': 'it', 'class': 'sample.PublishedExamplesIT'}
         example = baseline_class | {'example': 'examples/sample/spec.e2e.yml'}

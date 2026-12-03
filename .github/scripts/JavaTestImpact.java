@@ -46,10 +46,6 @@ class JavaTestImpact {
         try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(System.in))) {
             for (var line : reader.lines().toList()) changed.add(Long.parseLong(line));
         }
-        if (args.length > 1 && previousSharedDeclarationChanged(args[1], args[2])) {
-            System.out.println("fallback\tA previous shared declaration requires the whole class.");
-            return;
-        }
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
         var compiler = ToolProvider.getSystemJavaCompiler();
         try (var files = compiler.getStandardFileManager(diagnostics, null, java.nio.charset.StandardCharsets.UTF_8)) {
@@ -65,6 +61,10 @@ class JavaTestImpact {
                 return;
             }
             var owner = classes.get(0);
+            if (args.length > 1 && previousClassBindingChanged(args[1], args[2], owner)) {
+                System.out.println("fallback\tA previous shared declaration or binding requires the whole class.");
+                return;
+            }
             var unmatched = new TreeSet<>(changed);
             var seeds = new TreeSet<String>();
             var methods = new ArrayList<Method>();
@@ -151,11 +151,20 @@ class JavaTestImpact {
                 LIFECYCLE.contains(annotation) || (!TESTS.contains(annotation) && !METHOD_METADATA.contains(annotation)));
     }
 
-    private static boolean previousSharedDeclarationChanged(String path, String changedLines) throws Exception {
+    private static String methodBinding(MethodTree method) {
+        var parameters = method.getParameters().stream().map(parameter -> parameter.getType().toString()).toList();
+        return method.getModifiers().getFlags() + " " + method.getTypeParameters() + " "
+                + method.getReturnType() + " " + method.getName() + parameters;
+    }
+
+    private static boolean previousClassBindingChanged(String path, String changedLines, ClassTree current) throws Exception {
         var changed = new TreeSet<Long>();
         if (!changedLines.isEmpty()) {
             for (String line : changedLines.split(",")) changed.add(Long.parseLong(line));
         }
+        var currentBindings = new HashSet<String>();
+        current.getMembers().stream().filter(MethodTree.class::isInstance).map(MethodTree.class::cast)
+                .forEach(method -> currentBindings.add(methodBinding(method)));
         var diagnostics = new DiagnosticCollector<JavaFileObject>();
         var compiler = ToolProvider.getSystemJavaCompiler();
         try (var files = compiler.getStandardFileManager(diagnostics, null, java.nio.charset.StandardCharsets.UTF_8)) {
@@ -168,10 +177,15 @@ class JavaTestImpact {
             if (diagnostics.getDiagnostics().stream().anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR)
                     || classes.size() != 1) return true;
             var unmatched = new TreeSet<>(changed);
+            // Import removal can rebind unchanged references to another import.
+            for (ImportTree imported : tree.getImports()) {
+                if (consume(tree, positions, imported, changed, unmatched)) return true;
+            }
             for (Tree member : classes.get(0).getMembers()) {
-                boolean shared = !(member instanceof MethodTree method)
-                        || needsClassScope(method, annotationNames(method.getModifiers().getAnnotations()));
-                if (shared && consume(tree, positions, member, changed, unmatched)) return true;
+                if (!consume(tree, positions, member, changed, unmatched)) continue;
+                if (!(member instanceof MethodTree method)
+                        || needsClassScope(method, annotationNames(method.getModifiers().getAnnotations()))
+                        || !currentBindings.contains(methodBinding(method))) return true;
             }
             return false;
         }

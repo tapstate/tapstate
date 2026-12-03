@@ -93,6 +93,31 @@ class CandidatePlacement(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Invalid evidence'):
                 placement['validate_evidence'](root, [{'path': 'Witness.java', 'line': 2}])
 
+    def test_current_collaboration_rule_requires_cross_module_scope(self):
+        key = ('app', 'example.ProbeTest', '')
+        row = selector(key) | {'assignment_source': 'auto', 'nightly': 'feature',
+                               'level': 'L0', 'reason': 'Local design assertion.',
+                               'rule_id': 'F-COLLAB', 'rule_revision': RULE_REVISION}
+        policy = {'schema': 2, 'status': 'review_only', 'rules_revision': RULE_REVISION,
+                  'baseline': {'policy_sha256': 'current'},
+                  'unlisted_tests': {'execution': 'inherit_baseline'}, 'assignments': [row]}
+        for level in ('L0', 'L1'):
+            with self.subTest(level=level):
+                row['level'] = level
+                with self.assertRaisesRegex(ValueError, 'F-COLLAB requires L2 or L3'):
+                    review_policy(policy, {'sha256': 'current'}, {key})
+        for level in ('L2', 'L3'):
+            with self.subTest(level=level):
+                row['level'] = level
+                review_policy(policy, {'sha256': 'current'}, {key})
+        row.update(level='L0', rule_id='F-DESIGN')
+        review_policy(policy, {'sha256': 'current'}, {key})
+        row.update(assignment_source='manual', specified_by='Fixture', scope='Class')
+        review_policy(policy, {'sha256': 'current'}, {key})
+        policy['rules_revision'] = 'earlier-revision'
+        row.update(assignment_source='auto', rule_id='F-COLLAB', rule_revision='earlier-revision')
+        review_policy(policy, {'sha256': 'current'}, {key}, require_current_revision=False)
+
     def test_pending_stage_and_reason_require_baseline_and_text(self):
         key = ('app', 'example.Test', '')
         active = {key: {'nightly': 'feature'}}
