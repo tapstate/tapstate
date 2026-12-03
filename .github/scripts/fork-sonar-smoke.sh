@@ -59,7 +59,7 @@ check "and it is not a pull_request_target" \
 # Exercise the boundary with a real checkout and a recording scanner.
 python3 - "$here" <<'PYTEST'
 from pathlib import Path
-import json, os, re, subprocess, sys, tempfile
+import json, os, re, runpy, subprocess, sys, tempfile
 
 here = Path(sys.argv[1])
 workflow = (here / '../workflows/sonar-pr.yml').read_text()
@@ -149,6 +149,29 @@ with tempfile.TemporaryDirectory() as temporary:
     (inputs / 'module/target/classes/Example.class').unlink()
     result = subprocess.run(command, env=environment, capture_output=True, text=True)
     assert result.returncode and 'Missing classes' in result.stderr and not record.exists()
+
+    receipt = runpy.run_path(str(here / 'sonar-fork-receipt.py'))['record']
+    analysis_date = ['old-date']
+    def sonar_api(endpoint, **parameters):
+        if endpoint == 'api/project_pull_requests/list':
+            assert parameters == {'project': 'tapstate'}
+            return {'pullRequests': [{'key': '17', 'analysisDate': analysis_date[0]}]}
+        assert endpoint == 'api/ce/task' and parameters == {'id': 'task-17'}
+        return {'task': {'status': 'SUCCESS', 'analysisId': 'analysis-17'}}
+
+    receipt(sonar_api, work, 'before', '17', head)
+    (work / 'fork-sonar-task.txt').write_text('ceTaskId=task-17\n')
+    try:
+        receipt(sonar_api, work, 'after', '17', head)
+    except ValueError as error:
+        assert 'did not publish a new analysis' in str(error)
+    else:
+        raise AssertionError('unchanged Sonar analysis accepted')
+    analysis_date[0] = 'new-date'
+    receipt(sonar_api, work, 'after', '17', head)
+    issued = json.loads((work / 'fork-sonar-receipt.json').read_text())
+    assert issued == {'project': 'tapstate', 'pr': 17, 'head': head, 'task': 'task-17',
+                      'analysis': 'analysis-17', 'analysis_date': 'new-date'}
 PYTEST
 check "fork scanning uses only trusted configuration and admitted inputs" "$?"
 
