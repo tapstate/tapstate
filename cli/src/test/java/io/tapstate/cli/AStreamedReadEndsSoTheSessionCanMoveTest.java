@@ -12,6 +12,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Base64;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -67,6 +68,53 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
                 }
             } finally {
                 stopped.set(true);
+                watch.cancel(true);
+            }
+        }
+    }
+
+    @Test
+    void cancellationBeforeUpgradeHandoffNeverDeliversTheFirstFrame() throws Exception {
+        var canCancel = new CountDownLatch(1);
+        var delivered = new CountDownLatch(1);
+        var checks = new AtomicInteger();
+        try (var caller = Executors.newVirtualThreadPerTaskExecutor();
+                var client = new HttpControlPlaneClient();
+                var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            server.setSoTimeout(5000);
+            URI address = URI.create("http://127.0.0.1:" + server.getLocalPort());
+            Future<String> watch = caller.submit(() -> client.watchStatus(address, "tok", "pl1",
+                    (a, b, c, d) -> delivered.countDown(), () -> {
+                        if (checks.incrementAndGet() == 1) {
+                            return false;
+                        }
+                        try {
+                            return canCancel.await(3, TimeUnit.SECONDS);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            return true;
+                        }
+                    }));
+            try (Socket peer = server.accept()) {
+                peer.setSoTimeout(5000);
+                String key = ClosingWebsocketServer.readKey(peer.getInputStream());
+                assertThat(key).isNotBlank();
+                var out = peer.getOutputStream();
+                byte[] frame = "{\"pipelineId\":\"pl1\",\"state\":\"FAILED\"}".getBytes(StandardCharsets.UTF_8);
+                out.write(ClosingWebsocketServer.upgradeResponse(key));
+                out.write(0x81);
+                out.write(frame.length);
+                out.write(frame);
+                out.flush();
+
+                assertThat(delivered.await(1, TimeUnit.SECONDS))
+                        .as("the listener has not taken ownership of the upgrade").isFalse();
+                canCancel.countDown();
+                assertThat(watch.get(2, TimeUnit.SECONDS)).isNull();
+                assertThat(peer.getInputStream().read()).isEqualTo(-1);
+                assertThat(delivered.getCount()).isEqualTo(1);
+            } finally {
+                canCancel.countDown();
                 watch.cancel(true);
             }
         }

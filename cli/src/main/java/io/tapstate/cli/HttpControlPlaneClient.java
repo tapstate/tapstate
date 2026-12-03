@@ -2422,6 +2422,9 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
         if (ws == null) {
             return null;
         }
+        // Accept the upgrade before opening receive demand. The peer can send its first frame with
+        // the upgrade response, while this thread can still abandon the attempt.
+        ws.request(1);
         awaitClosedOrStop(closed, stop, ws, liveness);
         ws.abort();
         if (refusal.get() != null) {
@@ -2567,9 +2570,7 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
             opened.set(socket);
             if (abandoned) {
                 socket.abort();
-                return;
             }
-            socket.request(1);
         }
 
         @Override
