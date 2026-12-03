@@ -376,6 +376,7 @@ class CloudProductOutcomesTest {
             now.set(at.plusSeconds(30));
             driver.reconcile();
             awaitSender(outcomes, processed);
+            assertThat(requests).hasSize(3).containsOnly(requests.getFirst());
             now.set(at.plusSeconds(3600));
             receipts.activate(scope, now.get());
             driver.reconcile();
