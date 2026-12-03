@@ -40,10 +40,9 @@ class CurrentUserController {
         Runnable active=()->{};
         if (AuthenticatedCaller.isCloudSession()) {
             var provider=contexts==null?null:contexts.getIfAvailable();
-            var original=provider==null?null:provider.current();
+            var original=provider==null?null:provider.currentActive();
             if(provider!=null&&original==null)throw CloudAuthenticationService.unavailable();
             if(original!=null)active=original.requireActive();
-            active.run();
             CloudAuthenticationService service = original==null?cloud.getIfAvailable():original.service();
             if (service != null) {
                 email = CloudSessionCookies.read(request)

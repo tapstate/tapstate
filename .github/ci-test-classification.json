@@ -2356,6 +2356,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.CloudCatalogConfigLatencyIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Injects latency into CONFIG commands and checks the full HTTP responses against a one-second budget."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.CloudConfigurationWriteConcernIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aFreshCloudRuntimeWithExplicitWriteConcernReachesTheStorageSetupEntry, aReplacementCloudRuntimeResumesTheOriginalAlertPreparation"
@@ -2371,6 +2377,12 @@
       "class": "io.tapstate.e2e.CloudSignInLinkDiagnosticsIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aConsumedSignInLinkDirectsTheUserToStartAgain"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ColdViewsConnectorLoadingIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Exercises first use of a cold Atlas connector, checks private dependency loading and verifies live View statistics after an insert."
     },
     {
       "module": "e2e",

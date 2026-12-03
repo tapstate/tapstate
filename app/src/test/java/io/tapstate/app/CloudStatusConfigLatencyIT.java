@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -91,7 +92,11 @@ class CloudStatusConfigLatencyIT {
                     // Control lifecycle/member availability without starting Hazelcast or a connector.
                     var business = mock(NativeBusinessContext.class);
                     when(business.available()).thenReturn(true);
-                    when(business.applicationDataVerification()).thenAnswer(ignored -> verification.snapshot());
+                    when(business.applicationDataVerification(any())).thenAnswer(invocation -> {
+                        var storage = invocation.<io.tapstate.adapters.mongostore.MongoConfigurationDomain.StorageStatusRead>getArgument(0);
+                        return storage.setup().binding().filter(bound.binding()::equals).isPresent()
+                                ? verification.snapshot(storage.defaultSource()) : DefaultSourceVerification.Verification.unknown();
+                    });
                     return business;
                 });
                 assertThat(root.phase()).isEqualTo(StorageRoot.Phase.BUSINESS_READY);

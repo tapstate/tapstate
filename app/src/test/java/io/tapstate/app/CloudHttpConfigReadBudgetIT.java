@@ -96,7 +96,11 @@ class CloudHttpConfigReadBudgetIT {
                     });
                     var business = mock(NativeBusinessContext.class);
                     when(business.available()).thenReturn(true);
-                    when(business.applicationDataVerification()).thenAnswer(ignored -> check.snapshot());
+                    when(business.applicationDataVerification(any())).thenAnswer(invocation -> {
+                        var storage = invocation.<io.tapstate.adapters.mongostore.MongoConfigurationDomain.StorageStatusRead>getArgument(0);
+                        return storage.setup().binding().filter(bound.binding()::equals).isPresent()
+                                ? check.snapshot(storage.defaultSource()) : DefaultSourceVerification.Verification.unknown();
+                    });
                     return business;
                 });
                 seed.get().run();
@@ -119,10 +123,10 @@ class CloudHttpConfigReadBudgetIT {
                             finally { drain(root); after = delay(raw, 0); }
                             if (millis > 0) assertThat(after - before).isPositive();
                             if (path.equals("/api/storage/status") && millis > 0)
-                                assertThat(after - before).as("all CONFIG read commands, including aggregate, are bounded").isLessThanOrEqualTo(64);
+                                assertThat(after - before).as("all CONFIG read commands, including aggregate, are bounded").isLessThanOrEqualTo(18);
                             System.out.printf("HTTP_READ_BUDGET path=%s repeat=%d delayMs=%d elapsedMs=%d delayHits=%d bytes=%d commands=%s%n",
                                     path, repeat, millis, sample.elapsedMs(), after - before, sample.observed().bytes(), sample.observed().commands());
-                            int budget = path.equals("/api/storage/status") ? 185 : path.equals("/api/auth/me") ? 75 : 110;
+                            int budget = path.equals("/api/storage/status") ? 30 : 28;
                             assertThat(sample.observed().started()).as(path + " driver command budget").isLessThanOrEqualTo(budget);
                             assertThat(sample.observed().commands().getOrDefault("find", 0)).isPositive();
                             samples.add(new Sample(path, millis, sample.elapsedMs(), sample.observed()));

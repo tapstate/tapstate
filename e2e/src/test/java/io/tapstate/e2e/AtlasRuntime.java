@@ -220,8 +220,12 @@ final class AtlasRuntime implements AutoCloseable {
     }
 
     void assertAuthenticationBoundary() {
-        assertThat(exchanges.get()).as("a Cloud restart reuses its local session without another exchange")
-                .isEqualTo(mode == Mode.CLOUD ? 1 : 0);
+        assertAuthenticationBoundary(mode == Mode.CLOUD ? 1 : 0);
+    }
+
+    void assertAuthenticationBoundary(int expectedExchanges) {
+        assertThat(exchanges.get()).as("only explicit Cloud code exchanges contact the exchange endpoint")
+                .isEqualTo(expectedExchanges);
         if (mode == Mode.ON_PREM) {
             assertThat(requests.get()).as("on-prem does not contact the Cloud provider").isZero();
         }

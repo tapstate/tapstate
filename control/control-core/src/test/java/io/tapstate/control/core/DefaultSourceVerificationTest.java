@@ -62,6 +62,17 @@ class DefaultSourceVerificationTest {
         void test(ConnectionTestResult.Outcome outcome) { service(ignored -> result(outcome)).test("views", "mongodb", current.get().config(), "admin"); }
     }
 
+    @Test void statusUsesTheAuditedSourceAndRejectsAReportForAnotherConfiguration() {
+        var f = new Fixture();
+        f.test(ConnectionTestResult.Outcome.PASSED);
+        var auditedSource = f.current.getAndSet(null);
+        var verification = f.verification;
+        assertThat(verification.snapshot(Optional.of(auditedSource)).status()).isEqualTo(DefaultSourceVerification.Status.PASSED);
+        assertThat(verification.snapshot(Optional.of(source("mongodb://other.invalid/db"))).status())
+                .isEqualTo(DefaultSourceVerification.Status.UNKNOWN);
+        assertThat(verification.snapshot(Optional.empty()).status()).isEqualTo(DefaultSourceVerification.Status.UNKNOWN);
+    }
+
     @Test void reportVisibilityTracksAllTerminalStatesAndSuppressesInflightOrUnknownResults() {
         var f = new Fixture();
         assertThat(f.verification.canReadReport("other")).isTrue();
