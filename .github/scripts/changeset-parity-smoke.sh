@@ -150,7 +150,7 @@ else
     echo "FAIL - release.yml does not call changeset-parity.sh"
     failures=$((failures + 1))
 fi
-if grep -B4 'changeset-parity.sh' "$wf" | grep -q "inputs.bump == 'patch'"; then
+if grep -B4 'changeset-parity.sh' "$wf" | grep -Fq "steps.sha.outputs.bump == 'patch'"; then
     echo "ok   - and only when the bump is a patch"
 else
     echo "FAIL - release.yml runs changeset-parity.sh without gating it on a patch bump"
