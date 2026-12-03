@@ -2437,38 +2437,55 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
             BooleanSupplier stop, StreamListener listener) throws ExecutionException, TimeoutException {
         WebSocket socket = null;
         try {
-            while (!stop.getAsBoolean()) {
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) throw new TimeoutException();
-                try {
-                    WebSocket completed = upgrade.get(Math.min(remaining, STOP_POLL.toNanos()), TimeUnit.NANOSECONDS);
-                    if (!Thread.currentThread().isInterrupted() && !stop.getAsBoolean()) {
-                        socket = completed;
-                    }
-                    return socket;
-                } catch (TimeoutException stillUpgrading) {
-                    // Recheck cancellation and the deadline before waiting again.
-                }
-            }
+            socket = waitForUpgrade(upgrade, deadline, stop);
+            return socket;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
+            return null;
         } finally {
             if (socket == null) {
                 listener.abandon();
-                // The HTTP timeout can end at the response headers. Cancel any exchange still
-                // waiting for the response body at the full upgrade deadline.
-                long remaining = deadline - System.nanoTime();
-                if (!upgrade.isDone()) {
-                    if (remaining <= 0) {
-                        upgrade.cancel(true);
-                    } else {
-                        CompletableFuture.delayedExecutor(remaining, TimeUnit.NANOSECONDS)
-                                .execute(() -> upgrade.cancel(true));
-                    }
-                }
+                cancelUnfinishedUpgrade(upgrade, deadline);
+            }
+        }
+    }
+
+    private static WebSocket waitForUpgrade(CompletableFuture<WebSocket> upgrade, long deadline,
+            BooleanSupplier stop) throws ExecutionException, InterruptedException, TimeoutException {
+        while (!stop.getAsBoolean()) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                throw new TimeoutException();
+            }
+            WebSocket socket = pollUpgrade(upgrade, Math.min(remaining, STOP_POLL.toNanos()));
+            if (socket != null) {
+                return Thread.currentThread().isInterrupted() || stop.getAsBoolean() ? null : socket;
             }
         }
         return null;
+    }
+
+    private static WebSocket pollUpgrade(CompletableFuture<WebSocket> upgrade, long nanos)
+            throws InterruptedException, ExecutionException {
+        try {
+            return upgrade.get(nanos, TimeUnit.NANOSECONDS);
+        } catch (TimeoutException stillUpgrading) {
+            return null;
+        }
+    }
+
+    private static void cancelUnfinishedUpgrade(CompletableFuture<WebSocket> upgrade, long deadline) {
+        if (upgrade.isDone()) {
+            return;
+        }
+        // The HTTP timeout can end at the headers. Bound the response body too.
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) {
+            upgrade.cancel(true);
+        } else {
+            CompletableFuture.delayedExecutor(remaining, TimeUnit.NANOSECONDS)
+                    .execute(() -> upgrade.cancel(true));
+        }
     }
 
     /** The {@code ws(s)} endpoint for {@code path} against an {@code http(s)} base, tolerating a trailing slash. */
@@ -2530,7 +2547,7 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
         private final StreamLiveness liveness;
 
         private volatile boolean abandoned;
-        private volatile WebSocket opened;
+        private final AtomicReference<WebSocket> opened = new AtomicReference<>();
 
         StreamListener(Consumer<String> onFrame, CountDownLatch closed, AtomicReference<String> refusal, StreamLiveness liveness) {
             this.onFrame = onFrame;
@@ -2541,13 +2558,13 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
 
         void abandon() {
             abandoned = true;
-            WebSocket socket = opened;
+            WebSocket socket = opened.get();
             if (socket != null) socket.abort();
         }
 
         @Override
         public void onOpen(WebSocket socket) {
-            opened = socket;
+            opened.set(socket);
             if (abandoned) {
                 socket.abort();
                 return;
@@ -2566,8 +2583,14 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
         public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
             if (abandoned) {
                 webSocket.abort();
-                return null;
+            } else {
+                receiveText(data, last);
+                webSocket.request(1);
             }
+            return null;
+        }
+
+        private void receiveText(CharSequence data, boolean last) {
             partial.append(data);
             if (last) {
                 String frame = partial.toString();
@@ -2580,8 +2603,6 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                     // A malformed frame is dropped, never crashes the stream.
                 }
             }
-            webSocket.request(1);
-            return null;
         }
 
         @Override
