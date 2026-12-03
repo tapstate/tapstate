@@ -39,20 +39,15 @@ def wait_for_analysis(api, task_id):
     raise ValueError("Timed out waiting for the Sonar processing task")
 
 
-def record(api, directory, phase, pr, head):
-    previous = directory / "fork-sonar-previous-date.json"
-    if phase == "before":
-        previous.write_text(json.dumps(analysis_date(api, pr)))
-        return
-    if phase != "after":
-        raise ValueError("Expected the before or after phase")
+def record(api, directory, pr, head):
     metadata = dict(line.split("=", 1) for line in
                     (directory / "fork-sonar-task.txt").read_text().splitlines() if "=" in line)
     task = metadata["ceTaskId"]
     analysis = wait_for_analysis(api, task)
     published = analysis_date(api, pr)
-    if not published or published == json.loads(previous.read_text()):
-        raise ValueError("Sonar did not publish a new analysis for this pull request")
+    expected = (directory / "fork-sonar-expected-date.txt").read_text()
+    if published != expected:
+        raise ValueError("The published PR analysis date does not match this scan")
     receipt = {"project": "tapstate", "pr": int(pr), "head": head, "task": task,
                "analysis": analysis, "analysis_date": published}
     (directory / "fork-sonar-receipt.json").write_text(json.dumps(receipt) + "\n")
@@ -60,6 +55,6 @@ def record(api, directory, phase, pr, head):
 
 if __name__ == "__main__":
     try:
-        record(sonar_api, Path(sys.argv[2]), sys.argv[1], os.environ["PR"], os.environ["HEAD_SHA"])
+        record(sonar_api, Path(sys.argv[1]), os.environ["PR"], os.environ["HEAD_SHA"])
     except (KeyError, OSError, ValueError) as error:
         sys.exit(f"Fork Sonar receipt failed: {error}")

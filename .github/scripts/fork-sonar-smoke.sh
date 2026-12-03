@@ -135,6 +135,7 @@ with tempfile.TemporaryDirectory() as temporary:
     args = json.loads(record.read_text())
     assert 'sonar.projectKey=tapstate' in args and 'sonar.pullrequest.key=17' in args
     assert 'sonar.scm.revision=' + 'a' * 40 in args
+    assert 'sonar.projectDate=' + (work / 'fork-sonar-expected-date.txt').read_text() in args
     assert 'sonar.sources=module/src/main/java' in args
     assert 'sonar.java.test.binaries=' + str(inputs / 'module/target/test-classes') in args
     assert 'sonar.coverage.jacoco.xmlReportPaths=' + str(inputs / 'module/target/site/jacoco/jacoco.xml') in args
@@ -159,16 +160,16 @@ with tempfile.TemporaryDirectory() as temporary:
         assert endpoint == 'api/ce/task' and parameters == {'id': 'task-17'}
         return {'task': {'status': 'SUCCESS', 'analysisId': 'analysis-17'}}
 
-    receipt(sonar_api, work, 'before', '17', head)
+    (work / 'fork-sonar-expected-date.txt').write_text('new-date')
     (work / 'fork-sonar-task.txt').write_text('ceTaskId=task-17\n')
     try:
-        receipt(sonar_api, work, 'after', '17', head)
+        receipt(sonar_api, work, '17', head)
     except ValueError as error:
-        assert 'did not publish a new analysis' in str(error)
+        assert 'does not match this scan' in str(error)
     else:
-        raise AssertionError('unchanged Sonar analysis accepted')
+        raise AssertionError('unrelated Sonar analysis accepted')
     analysis_date[0] = 'new-date'
-    receipt(sonar_api, work, 'after', '17', head)
+    receipt(sonar_api, work, '17', head)
     issued = json.loads((work / 'fork-sonar-receipt.json').read_text())
     assert issued == {'project': 'tapstate', 'pr': 17, 'head': head, 'task': 'task-17',
                       'analysis': 'analysis-17', 'analysis_date': 'new-date'}
