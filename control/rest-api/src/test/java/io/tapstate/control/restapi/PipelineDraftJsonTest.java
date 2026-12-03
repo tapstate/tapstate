@@ -14,6 +14,22 @@ class PipelineDraftJsonTest {
     private final ObjectMapper json = new ObjectMapper();
 
     @Test
+    void roundTripsASoftDeleteColumnBesideExistingFieldNames() {
+        Map<String, Object> authored = Map.of("id", "mark-deleted", "type", "map",
+                "fields", Map.of("softDelete", "$flag"), "softDelete", "is_deleted");
+        Map<String, Object> body = Map.of("pipelineId", "orders", "mode", "wizard",
+                "wizard", Map.of("related", List.of(), "transforms", List.of(authored)));
+
+        PipelineDraft draft = PipelineDraftJson.read(json, body, "orders", 1, "author");
+        assertThat(draft.wizard().transforms().getFirst())
+                .isEqualTo(new PipelineDraft.Transform("mark-deleted", "map", Map.of("softDelete", "$flag"),
+                        "is_deleted"));
+
+        Map<?, ?> wire = (Map<?, ?>) PipelineDraftJson.write(json, draft).get("wizard");
+        assertThat(wire.get("transforms")).isEqualTo(List.of(authored));
+    }
+
+    @Test
     void readsAndWritesRollupFieldsOnALowerCaseRollupRelation() {
         Map<String, Object> rollup = Map.of("item_count", Map.of("count", true));
         Map<String, Object> body = Map.of(

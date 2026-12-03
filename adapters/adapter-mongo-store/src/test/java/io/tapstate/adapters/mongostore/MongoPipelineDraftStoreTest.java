@@ -268,6 +268,21 @@ class MongoPipelineDraftStoreTest {
     }
 
     @Test
+    void preservesWizardSoftDeleteColumnsInLegacyAndEncryptedDraftBodies() {
+        var marker = new PipelineDraft.Transform("mark-deleted", "map", Map.of(), "is_deleted");
+        var existing = new PipelineDraft.Transform("map-label", "map", Map.of("softDelete", "$flag"));
+        var wizard = new PipelineDraft.Wizard(null, List.of(), List.of(marker, existing), null);
+        var draft = new PipelineDraft("orders", PipelineDraft.CURRENT_SCHEMA_VERSION, 1, PipelineDraft.Mode.WIZARD,
+                "Orders", null, null, wizard, null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+        Document stored = MongoPipelineDraftStore.toDocument(draft);
+        List<Document> storedTransforms = stored.get("wizard", Document.class).getList("transforms", Document.class);
+        assertThat(storedTransforms.get(0)).containsEntry("softDelete", "is_deleted");
+        assertThat(storedTransforms.get(1)).doesNotContainKey("softDelete");
+        assertThat(MongoPipelineDraftStore.fromDocument(stored)).isEqualTo(draft);
+        assertThat(new EncryptedDraftCodec(mock(SourceConfigCipherProvider.class)).capture(draft)).isEqualTo(draft);
+    }
+
+    @Test
     void roundTripsRollupFieldsOnWizardRelations() {
         Map<String, Object> rollup = new LinkedHashMap<>();
         rollup.put("item_count", Map.of("count", true));
