@@ -1887,6 +1887,40 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @Test void retainedPlanningWaitsOnlyForTheSameReservedFirstOrigin() {
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofSeconds(10), "mongodb")) {
+            var captureId = SourceCaptureIdentity.sharedCapture(SHARED_CHAIN);
+            var prepared = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, SHARED_CHAIN, captureId,
+                    SourceCaptureIdentity.physical(f.source.connector(), f.source.config()), UUID.randomUUID().toString());
+            var pass = mock(PipelineConvergencePass.class);
+            when(pass.scope()).thenReturn(SCOPE);
+            var guarded = mock(CaptureStatePreparations.class);
+            when(f.configuration.guardedBy(any())).thenReturn(guarded);
+            when(f.configuration.read(BUSINESS, captureId)).thenReturn(Optional.of(prepared));
+            when(guarded.read(BUSINESS, captureId)).thenReturn(Optional.of(prepared));
+            var artifacts = f.snapshot();
+            var discovered = f.models();
+            Runnable inspect = () -> f.coordinator.retainedPlanningModels(pass, artifacts, discovered, guard -> false);
+
+            assertThatThrownBy(inspect::run).isInstanceOf(PipelineConnectorExecutions.OriginPending.class);
+
+            when(guarded.read(BUSINESS, captureId)).thenReturn(Optional.empty());
+            assertThatThrownBy(inspect::run).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(IoError.NOTE_SCOPE_UNAVAILABLE));
+
+            var owner = PipelineConnectorExecutions.chainOwner(SCOPE, SHARED_CHAIN);
+            when(f.notes.open(owner)).thenReturn(new RequiredNoteScope(owner, 2));
+            when(guarded.read(BUSINESS, captureId)).thenReturn(Optional.of(prepared));
+            assertThatThrownBy(inspect::run).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(IoError.NOTE_SCOPE_UNAVAILABLE));
+
+            var originalFailure = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+            when(f.configuration.inspectSharedOrigin(eq(BUSINESS), eq("input"), anyString(), anyString(), anyString()))
+                    .thenThrow(originalFailure);
+            assertThatThrownBy(inspect::run).isSameAs(originalFailure);
+        }
+    }
+
     @Test void retainedPlanningUsesOnlyThisConsumersExactPinAndNeverReplacesItsTargetInputsWithNewSamples() {
         try(var f=new Fixture(List.of("input"),8,ReadMode.SNAPSHOT_AND_CDC,Duration.ofSeconds(10),"mongodb")) {
             var observed=new SourceTable("orders",List.of(new SourceField("new-sample","STRING(20480)")),List.of(),List.of());

@@ -206,12 +206,19 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             throw refused();
         requirePlanningPreparation(original, grandfathered ? original.canonicalChainId() : canonical,
                 io.tapstate.core.model.PipelineSourceConfig.effective(reference, source));
-        var notes = stores.notes().guardedBy(() -> { active(); pass.requirePipeline(scope.pipelineId()); });
+        var notes = stores.notes().guardedBy(guard);
         var token = notes.open(PipelineConnectorExecutions.chainOwner(scope, original.canonicalChainId()));
         var origin = held == null && !grandfathered ? stores.configuration().inspectSharedOrigin(stores.scope(), reference.binding(),
                 io.tapstate.core.model.canonical.CanonicalHash.of(source), pipeline.id(),
                 io.tapstate.core.model.canonical.CanonicalHash.of(StoredArtifacts.requirePipeline(artifacts, pipeline.id())))
-                .orElseThrow(() -> new TapstateException(IoError.NOTE_SCOPE_UNAVAILABLE, Map.of(), null)) : notes.origin(token);
+                .orElseThrow(() -> {
+                    // An empty inspection can also mean no retained preparation. Recheck the exact reservation.
+                    if (original.canonicalChainId().equals(canonical)
+                            && PipelineConnectorExecutions.initialOriginCanBePending(token, original)
+                            && configured.guardedBy(guard).read(stores.scope(), original.captureId()).filter(original::equals).isPresent()
+                            && notes.open(token.owner()).equals(token)) return new PipelineConnectorExecutions.OriginPending(original);
+                    return PipelineConnectorExecutions.noteScopeUnavailable();
+                }) : notes.origin(token);
         if (held != null && !held.sha256().equals(origin.artifactHash())) throw refused();
         var artifact = connectors.resolveRetained(notes, token, origin);
         if (!origin.artifactHash().equals(artifact.contentHash())

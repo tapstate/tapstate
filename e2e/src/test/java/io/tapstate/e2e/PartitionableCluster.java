@@ -226,6 +226,10 @@ final class PartitionableCluster implements AutoCloseable {
         return planes.get(requireKnown(nodeId));
     }
 
+    RealProcessServer process(String nodeId) {
+        return servers.get(requireKnown(nodeId));
+    }
+
     /** The link in front of one member -- what it carried, from whom, and what a cut severs. */
     CuttableLink linkTo(String nodeId) {
         return links.get(requireKnown(nodeId));

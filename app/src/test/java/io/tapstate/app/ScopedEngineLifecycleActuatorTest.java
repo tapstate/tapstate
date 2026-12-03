@@ -94,6 +94,9 @@ class ScopedEngineLifecycleActuatorTest {
                 .thenCallRealMethod();
     }
     private ScopedEngineLifecycleActuator.Ports ports() {
+        return ports(null);
+    }
+    private ScopedEngineLifecycleActuator.Ports ports(PipelineConnectorExecutions executions) {
         return new ScopedEngineLifecycleActuator.Ports((original,capacities,members,guard) -> {
             events.add("operators"); prepared.add(original); assertThat(members).containsExactly("node");
             onPrepare.run(); guard.run();
@@ -103,7 +106,7 @@ class ScopedEngineLifecycleActuatorTest {
             @Override public void forget(io.tapstate.core.lifecycle.ExecutionPlan expected) {
                 assertThat(expected.pipelineId()).isEqualTo(original.pipelineId()); forgottenPlans.add(original);
             }
-        });
+        }, ignored -> false, executions);
     }
     private ScopedEngineLifecycleActuator actuator() {
         return new ScopedEngineLifecycleActuator(pass,engine,dags,captures,ownership,"cache",ConnectorReadiness.NONE,Clock.systemUTC(),ports(),submissions);
@@ -117,6 +120,42 @@ class ScopedEngineLifecycleActuatorTest {
     }
     private static OperatorRunManifest manifest(long execution) { return new OperatorRunManifest("p",new ExecutionFence(SCOPE,claim(execution)),List.of()); }
     private static TapstateException fenced() { return new TapstateException(IoError.WORKLOAD_CLAIM_FENCED,Map.of(),null); }
+
+    @Test void aPendingPlanningOriginDefersBeforeTakingAnExecutionAndRetriesTheSameStart() {
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        var executions = mock(PipelineConnectorExecutions.class);
+        var pending = new PipelineConnectorExecutions.OriginPending(mock(CapturePreparation.class));
+        when(dags.prepareStart(pass, "cache")).thenThrow(pending).thenReturn(preparation);
+        when(executions.waitForPlanningOrigin(eq(pass.intent()), eq(pending), any()))
+                .thenReturn(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("shared-capture")));
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(executions), submissions);
+
+        actor.start("p");
+        assertThat(pass.claim()).isEqualTo(claim(1));
+        assertThat(prepared).isEmpty();
+        verify(ownership, never()).beginExecution(eq(SCOPE), any());
+        verify(ownership, never()).startRefusedBeforeItsRun(eq(SCOPE), any());
+        verify(engine, never()).submitRun(eq("p"), any(), anyMap(), any(), any(OperatorRunManifest.class));
+
+        actor.start("p");
+        assertThat(pass.claim()).isEqualTo(claim(2));
+        verify(engine).submitRun(eq("p"), any(), anyMap(), any(), any(OperatorRunManifest.class));
+    }
+
+    @Test void aPendingPlanningOriginStillRefusesAStartWithACarryingJob() {
+        var executions = mock(PipelineConnectorExecutions.class);
+        when(dags.prepareStart(pass, "cache"))
+                .thenThrow(new PipelineConnectorExecutions.OriginPending(mock(CapturePreparation.class)));
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(executions), submissions);
+
+        assertThatThrownBy(() -> actor.start("p")).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(IoError.NOTE_SCOPE_UNAVAILABLE));
+        verify(executions, never()).waitForPlanningOrigin(any(), any(), any());
+        verify(previous, never()).cancel();
+        verify(ownership).startRefusedBeforeItsRun(SCOPE, claim(1));
+    }
 
     @Test void anExplicitStartAfterAJoinRetiresTheOldRunBeforeAdvancingItsPassToTheNewTopology() {
         var oldGuard = pass.guardOriginal(claim(1));

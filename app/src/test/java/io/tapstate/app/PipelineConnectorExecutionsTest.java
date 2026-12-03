@@ -478,6 +478,28 @@ class PipelineConnectorExecutionsTest {
         verify(f.bindings, never()).prepare(any(), any());
     }
 
+    @Test
+    void planningOriginUsesTheExistingWaitAndFencesAReplacedOrStoppedStart() {
+        var f = new Fixture();
+        var pending = new PipelineConnectorExecutions.OriginPending(retainPreFixCapture(f, SOURCE));
+        var next = intent(SCOPE, START.intentRevision() + 1, PipelineState.RUNNING);
+        var stopped = intent(SCOPE, next.intentRevision() + 1, PipelineState.STOPPED);
+        when(f.intents.loadForActuation(SCOPE.pipelineId()))
+                .thenReturn(Optional.of(START), Optional.of(next), Optional.of(next), Optional.of(stopped));
+
+        assertThat(f.executions.waitForPlanningOrigin(START, pending, ACTIVE)).isInstanceOf(RingNotOpenYet.class);
+        assertThat(f.executions.waitForPlanningOrigin(START, pending, ACTIVE)).isInstanceOfSatisfying(
+                TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        assertThat(f.executions.waitForPlanningOrigin(next, pending, ACTIVE)).isInstanceOf(RingNotOpenYet.class);
+        assertThat(f.executions.waitForPlanningOrigin(next, pending, ACTIVE)).isInstanceOfSatisfying(
+                TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+
+        var expired = new Fixture(Duration.ZERO);
+        when(expired.intents.loadForActuation(SCOPE.pipelineId())).thenReturn(Optional.of(START));
+        assertThat(expired.executions.waitForPlanningOrigin(START, pending, ACTIVE)).isInstanceOfSatisfying(
+                TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(IoError.NOTE_SCOPE_UNAVAILABLE));
+    }
+
     private static PipelineConnectorExecutions.Node preImageSource(Map<String, Object> nodeConfig) {
         return new PipelineConnectorExecutions.Node(SOURCE.id(), SOURCE.purpose(), CONNECTOR,
                 Map.of("database", "orders", "preImage", true), "mcn-requested", nodeConfig, null, CHAIN);
