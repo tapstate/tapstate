@@ -3282,6 +3282,13 @@
     {
       "module": "e2e",
       "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-root-read-by-its-source-id-lands-in-that-sources-table/spec.e2e.yml",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Extended combination, boundary or failure contract. - cdc: { sd_rooms.sd_archived_rooms: { delete: { where: { id: 2 } } } }"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/a-row-keeps-its-sequence-across-the-crossing/spec.e2e.yml",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended combination, boundary or failure contract. - assert: { doc: { tgt_file.orders: { where: { id: 1 }, expect: { seq: 1 } } } }"
