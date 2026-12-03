@@ -1,0 +1,32 @@
+name: Issue triage
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: >-
+      github.repository_owner == 'tapstate' && !github.event.issue.pull_request &&
+      (github.event_name == 'issues' ||
+       (github.event.comment.user.type == 'User' &&
+        contains(github.event.comment.body, '@tapstate-triage')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send issue event
+        env:
+          GH_TOKEN: ${{ secrets.TRIAGE_DISPATCH_TOKEN }}
+          DESTINATION: ${{ secrets.TRIAGE_WORKFLOW_REPO }}
+          REPO: ${{ github.event.repository.name }}
+          NUMBER: ${{ github.event.issue.number }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+        run: |
+          : "${GH_TOKEN:?Missing triage dispatch credential}" "${DESTINATION:?Missing triage destination}"
+          # A failed response can follow a successful dispatch. Check the destination run before replay.
+          gh api --silent --method POST "repos/$DESTINATION/actions/workflows/tapstate-triage.yml/dispatches" \
+            -f ref=main -f 'inputs[mode]=issue' -f "inputs[repo]=$REPO" \
+            -f "inputs[number]=$NUMBER" -f "inputs[comment_id]=$COMMENT_ID"
