@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -87,8 +88,11 @@ def labels_of(issue):
 
 
 def can_route(issue):
-    # Generated cross-repository pointers may be created without their label.
-    if "tracking" in labels_of(issue) or issue["title"].casefold().endswith(" (tracking)"):
+    # Execution issues reserve a workstream for an explicit claim. Its marker
+    # is present even when finalize or milestone-sync has not applied labels.
+    if labels_of(issue) & {"execution", "tracking"} or "<!-- tapstate-workstream:" in (issue["body"] or ""):
+        return False
+    if issue["title"].casefold().endswith(" (tracking)"):
         return False
     return issue["state"] == "open" and not issue["assignees"] and "pull_request" not in issue
 
@@ -114,15 +118,43 @@ def assign_component_owner(api, path, assessed_issue, assessment, report):
     assigned = {user["login"] for user in updated["assignees"]}
     if owner not in assigned:
         raise RuntimeError("GitHub did not confirm the component owner assignment")
-    # History was clear before the write. A human can both assign and remove
-    # someone in that interval, leaving the POST response with just our owner.
-    changes = [e for e in api.pages(path + "/events") if e["event"] in ("assigned", "unassigned")]
-    if assigned != {owner} or any(e["actor"]["login"] != BOT for e in changes):
-        last_owner_change = next((e for e in reversed(changes) if e["assignee"]["login"] == owner), None)
-        if last_owner_change and last_owner_change["event"] == "assigned" and last_owner_change["actor"]["login"] == BOT:
-            api.request(path + "/assignees", "DELETE", {"assignees": [owner]})
-        return
-    print(f"{path} component={component} assignee={owner}")
+    if reconcile_assignment(api, path, owner, assigned):
+        print(f"{path} component={component} assignee={owner}")
+
+
+def reconcile_assignment(api, path, owner, assigned):
+    conflict = assigned != {owner}
+    for delay in (0, 1, 2, 4):
+        if delay:
+            time.sleep(delay)
+            latest = api.request(path)
+            if f'{latest["repository_url"]}/issues/{latest["number"]}' != "https://api.github.com/" + path:
+                return False
+            assigned = {user["login"] for user in latest["assignees"]}
+            if owner not in assigned:
+                return False
+        events = [e for e in api.pages(path + "/events") if e["event"] in ("assigned", "unassigned")]
+        conflict = conflict or assigned != {owner}
+        bot_added = False
+        human_claim = False
+        for event in events:
+            by_bot = (event.get("actor") or {}).get("login") == BOT
+            conflict = conflict or not by_bot
+            if (event.get("assignee") or {}).get("login") == owner:
+                bot_added = by_bot and event["event"] == "assigned"
+                if not by_bot:
+                    human_claim = event["event"] == "assigned"
+        if human_claim:
+            return False
+        if bot_added and not conflict:
+            return True
+    # GitHub does not support a conditional removal. On conflict, allow the
+    # audit trail time to catch up; never infer authorship from absence.
+    if conflict and bot_added:
+        api.request(path + "/assignees", "DELETE", {"assignees": [owner]})
+    else:
+        print(f"::warning::{path}: cannot verify who assigned {owner}; check the issue's assignees manually.")
+    return False
 
 
 def classify_type(issue, suggested):

@@ -65,6 +65,9 @@ class Thread(Repo):
 class NativeEventTests(TestCase):
     def setUp(self):
         self.api = Thread()
+        sleeper = patch("time.sleep")
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
 
     def run_event(self, comment=None):
         triage.issue_event(self.api, "tapstate-web", 9, "Week 12", comment)
@@ -103,6 +106,8 @@ class NativeEventTests(TestCase):
         ai.return_value = dict(label="bug", evidence="Save fails", needs_info=False, reply="Thanks.",
                                component="tapstate", component_evidence="Save fails")
         for override in ({"labels": [{"name": "tracking"}]}, {"title": "Save fails (tracking)"},
+                         {"labels": [{"name": "execution"}]},
+                         {"body": "Reserved for implementation.\n\n<!-- tapstate-workstream:cluster-restart -->"},
                          {"assignees": [{"login": "human"}]}):
             with self.subTest(override=override):
                 self.api = Thread()
@@ -158,6 +163,41 @@ class NativeEventTests(TestCase):
         self.assertEqual(self.api.issue["assignees"], [])
         self.run_event()
         self.assertEqual(self.api.issue["assignees"], [])
+
+    @patch("triage.converse")
+    def test_delayed_assignment_history(self, ai):
+        ai.return_value = dict(label="bug", evidence="Save fails", needs_info=False, reply="",
+                               component="web", component_evidence="Save fails")
+        for case in ("delayed bot", "delayed human reclaim", "unknown author"):
+            with self.subTest(case=case):
+                self.api = Thread()
+                request, pages = self.api.request, self.api.pages
+                post_reads = 0
+                def interleave(path, method="GET", data=None):
+                    if method == "POST" and path.endswith("/assignees"):
+                        self.api.issue["assignees"] = [{"login": "human"}]
+                        self.api.history.append({"event": "assigned", "actor": {"login": "maintainer"},
+                                                 "assignee": {"login": "human"}})
+                    return request(path, method, data)
+                def visible_events(path):
+                    nonlocal post_reads
+                    if path.endswith("/events") and self.api.issue["assignees"]:
+                        post_reads += 1
+                        if case == "unknown author" or (case == "delayed bot" and post_reads == 1):
+                            return self.api.history[:1]
+                        if case == "delayed human reclaim" and post_reads >= 2:
+                            return self.api.history + [
+                                {"event": event, "actor": {"login": "maintainer"}, "assignee": {"login": "feynmx"}}
+                                for event in ("unassigned", "assigned")]
+                    return pages(path)
+                self.api.request, self.api.pages = interleave, visible_events
+                with patch("builtins.print") as log:
+                    self.run_event()
+                wanted = ["human"] if case == "delayed bot" else ["human", "feynmx"]
+                self.assertEqual([user["login"] for user in self.api.issue["assignees"]], wanted)
+                self.assertGreaterEqual(post_reads, 2)
+                if case == "unknown author":
+                    self.assertTrue(any("::warning" in str(call) for call in log.call_args_list))
 
     @patch("triage.converse")
     def test_ask_then_answer_and_replay(self, ai):
