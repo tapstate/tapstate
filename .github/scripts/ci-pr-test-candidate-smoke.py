@@ -75,6 +75,56 @@ class CandidateScopeTest(unittest.TestCase):
         keys = sorted(tuple(test[field] for field in ('module', 'kind', 'class')) for test in tests)
         return candidate.hashlib.sha256(json.dumps(keys).encode()).hexdigest()
 
+    def test_pr_checkout_binds_advanced_base_and_receipt_parents(self):
+        self.git('checkout', '-qb', 'pr')
+        self.put('pr.txt', 'The PR change.\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'PR change')
+        head = self.git('rev-parse', 'HEAD').strip()
+        self.git('checkout', '-qb', 'advanced-base', self.sha)
+        self.put('base.txt', 'A concurrent base change.\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'Advance the base')
+        advanced = self.git('rev-parse', 'HEAD').strip()
+        self.git('merge', '--no-ff', '-qm', 'Checkout merge', 'pr')
+        checkout = self.git('rev-parse', 'HEAD').strip()
+        tree = self.git('rev-parse', 'HEAD^{tree}').strip()
+        event = {'event': 'pull_request', 'event_payload_complete': True,
+                 'pull_request': {'number': 1, 'base_sha': self.sha, 'head_sha': head},
+                 'checkout_sha': checkout, 'checkout_tree': tree, 'checkout_parents': [advanced, head]}
+        baseline = self.plan | {'source_sha': checkout}
+        for receipt in (event, {key: value for key, value in event.items() if key != 'checkout_parents'}):
+            with self.subTest(receipt=receipt):
+                inputs = candidate.resolve_inputs(self.root, receipt, baseline)
+                self.assertEqual((self.sha, self.sha, advanced, checkout),
+                                 tuple(inputs[key] for key in ('base', 'merge_base', 'checkout_base', 'source_read_sha')))
+        with self.assertRaisesRegex(ValueError, 'parents differ from the event receipt'):
+            candidate.resolve_inputs(self.root, event | {'checkout_parents': [self.sha, head]}, baseline)
+        with self.assertRaisesRegex(ValueError, 'tree differs from the event receipt'):
+            candidate.resolve_inputs(self.root, event | {'checkout_tree': '0' * 40}, baseline)
+        wrong_head = dict(event['pull_request'], head_sha=advanced)
+        with self.assertRaisesRegex(ValueError, 'neither PR head nor the PR merge checkout'):
+            candidate.resolve_inputs(self.root, event | {'pull_request': wrong_head}, baseline)
+
+    def test_archived_checkout_accepts_advanced_parent_only_with_head_tree(self):
+        self.git('commit', '--allow-empty', '-qm', 'Advance the original base')
+        advanced = self.git('rev-parse', 'HEAD').strip()
+        head = self.sha
+        tree = self.git('rev-parse', f'{head}^{{tree}}').strip()
+        checkout = '0' * 40
+        event = {'event': 'pull_request', 'event_payload_complete': True,
+                 'pull_request': {'number': 1, 'base_sha': self.sha, 'head_sha': head},
+                 'checkout_sha': checkout, 'checkout_tree': tree, 'checkout_parents': [advanced, head]}
+        baseline = self.plan | {'source_sha': checkout}
+        inputs = candidate.resolve_inputs(self.root, event, baseline)
+        self.assertEqual(advanced, inputs['checkout_base'])
+        self.assertEqual(head, inputs['source_read_sha'])
+        self.assertEqual('archived_checkout_tree_equals_head_tree', inputs['checkout_evidence'])
+        for invalid in ({'checkout_parents': None}, {'checkout_parents': [head, advanced]},
+                        {'checkout_parents': ['invalid', head]}, {'checkout_tree': '1' * 40}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                candidate.resolve_inputs(self.root, event | invalid, baseline)
+
     def test_baseline_rejects_tampered_cohort_duplicates_missing_source_and_union(self):
         inputs = {'source_read_sha': self.sha}
         self.assertEqual('source_rediscovered', candidate.baseline_evidence(self.root, inputs, self.plan)['status'])

@@ -15,7 +15,7 @@ import tempfile
 from types import SimpleNamespace
 
 
-RULE_REVISION = '2026-12-03-r4'
+RULE_REVISION = '2026-12-03-r5'
 JAVA_PROBE = Path(__file__).resolve().with_name('JavaTestImpact.java')
 CLASSIFICATION = JAVA_PROBE.parent.parent / 'ci-test-classification.candidate.json'
 BENCHMARK_COMMAND = 'python3 -B -m unittest discover -s benchmarks/src/test'
@@ -36,6 +36,12 @@ def source(root, sha, path):
     return git(root, 'show', f'{sha}:{path}')
 
 
+def is_pr_merge(parents, head):
+    return (isinstance(parents, list) and len(parents) == 2
+            and isinstance(parents[0], str) and SHA.fullmatch(parents[0]) is not None
+            and parents[1] == head)
+
+
 def resolve_inputs(root, event, baseline):
     if event.get('event') != 'pull_request' or event.get('event_payload_complete') is not True:
         raise ValueError('A complete pull-request event receipt is required.')
@@ -50,22 +56,30 @@ def resolve_inputs(root, event, baseline):
     merge_bases = git(root, 'merge-base', '--all', base, head).split()
     if len(merge_bases) != 1:
         raise ValueError('A unique PR merge base is required.')
+    recorded_parents = event.get('checkout_parents')
     try:
-        parents = git(root, 'show', '-s', '--format=%P', checkout).split()
+        headers = git(root, 'cat-file', 'commit', checkout).split('\n\n', 1)[0]
     except subprocess.CalledProcessError:
-        if event.get('checkout_parents') != [base, head] or git(root, 'rev-parse', f'{head}^{{tree}}').strip() != tree:
+        if not is_pr_merge(recorded_parents, head):
+            raise ValueError('Archived checkout has no verified merge parents for the PR head.') from None
+        if git(root, 'rev-parse', f'{head}^{{tree}}').strip() != tree:
             raise ValueError('Archived checkout cannot be read and its tree differs from PR head.') from None
+        parents = recorded_parents
         read_sha = head
         checkout_evidence = 'archived_checkout_tree_equals_head_tree'
     else:
-        if checkout != head and parents != [base, head]:
+        parents = [line[7:] for line in headers.splitlines() if line.startswith('parent ')]
+        if checkout != head and not is_pr_merge(parents, head):
             raise ValueError('The tested commit is neither PR head nor the PR merge checkout.')
+        if 'checkout_parents' in event and parents != recorded_parents:
+            raise ValueError('Checkout parents differ from the event receipt.')
         if git(root, 'rev-parse', f'{checkout}^{{tree}}').strip() != tree:
             raise ValueError('Checkout tree differs from the event receipt.')
         read_sha = checkout
         checkout_evidence = 'checkout_commit'
     return {
         'number': pr['number'], 'base': base, 'head': head, 'merge_base': merge_bases[0],
+        'checkout_base': parents[0] if checkout != head else None,
         'tested_checkout': checkout, 'tested_tree': tree, 'source_read_sha': read_sha,
         'checkout_evidence': checkout_evidence,
     }

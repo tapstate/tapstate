@@ -1055,6 +1055,12 @@ jobs:
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: |
           python3 .github/scripts/test-classification.py check
+          python3 .github/scripts/test-placement-candidate-smoke.py
+          python3 .github/scripts/ci-pr-test-candidate-smoke.py
+          python3 .github/scripts/nightly-triage-report-smoke.py
+          python3 -m py_compile .github/scripts/test-classification.py .github/scripts/_test-placement.py
+          python3 -m py_compile .github/scripts/ci-pr-test-candidate.py .github/scripts/nightly-triage-report.py
+          python3 -m py_compile .github/scripts/test-placement-candidate-smoke.py .github/scripts/ci-pr-test-candidate-smoke.py .github/scripts/nightly-triage-report-smoke.py
           python3 .github/scripts/nightly-tests.py
           python3 .github/scripts/connector-witness-coverage-test.py
           bash .github/scripts/connector-witnesses-smoke.sh
