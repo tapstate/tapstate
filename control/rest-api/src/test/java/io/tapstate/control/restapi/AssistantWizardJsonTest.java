@@ -85,7 +85,7 @@ class AssistantWizardJsonTest {
         var candidate = List.of(Map.of("id", "mark-deleted", "type", "map", "config", Map.of("map", map)));
         var cleared = Map.of("id", "mark-deleted", "type", "map", "fields", Map.of());
 
-        for (String disabled : java.util.Arrays.asList(null, "", "  ")) {
+        for (String disabled : java.util.Arrays.asList(null, "", "  ", "\u00A0\uFEFF")) {
             map.put("softDelete", disabled);
             assertThat(AssistantWizardJson.writeTransforms(candidate)).containsExactly(cleared);
         }

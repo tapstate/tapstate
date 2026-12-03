@@ -269,9 +269,8 @@ final class AssistantWizardJson {
         return "map".equals(type) ? withSoftDelete(wire, config.get(SOFT_DELETE)) : wire;
     }
     private static Map<String, Object> withSoftDelete(Map<String, Object> value, Object raw) {
-        if (raw == null) return value;
-        if (!(raw instanceof String marker)) throw new IllegalArgumentException("softDelete must be a string");
-        if (marker.isBlank()) return value;
+        String marker = PipelineDraftJson.mapSoftDeleteColumn(raw);
+        if (marker == null) return value;
         var result = new LinkedHashMap<>(value);
         result.put(SOFT_DELETE, marker);
         return result;
