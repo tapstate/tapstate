@@ -274,6 +274,9 @@ class StorageAuthenticationTest {
         var bound = mock(StorageRuntime.Bound.class);
         var scope = new CacheAuthScope("cluster", 1, StorageBinding.Mode.CLOUD, "incarnation", 1);
         var preparation = new CachePreparation("operation", scope);
+        var currentSetup = new StorageSetupScope("cluster", "installation", "operation", 7);
+        when(configuration.requestAuthenticationSetup(eq(preparation), any(MongoReadBudget.class)))
+                .thenReturn(Optional.of(currentSetup));
         when(bound.preparation()).thenReturn(preparation); when(bound.cache()).thenReturn(cache);
         var sessions = mock(CloudSessionStore.class);
         when(cache.cloudSessions(scope)).thenReturn(sessions);
@@ -290,24 +293,30 @@ class StorageAuthenticationTest {
             var proof = authentication.credentials().authenticateContext(cookie).orElseThrow();
             assertThat(proof.organizationId()).contains("organization");
             assertThat(proof.storageScope()).contains(scope);
+            assertThat(proof.setupScope()).contains(currentSetup);
             verify(sessions, times(1)).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
             var budgets = org.mockito.ArgumentCaptor.forClass(io.tapstate.adapters.mongostore.MongoReadBudget.class);
             verify(cache, times(1)).cloudSessions(eq(scope), budgets.capture());
             assertThat(budgets.getAllValues()).hasSize(1);
-            verify(configuration, times(1)).requireRequestAuthenticationPublished(eq(preparation), any(io.tapstate.adapters.mongostore.MongoReadBudget.class));
+            verify(configuration, times(1)).requestAuthenticationSetup(eq(preparation), any(io.tapstate.adapters.mongostore.MongoReadBudget.class));
             var evidence = proof.evidence().orElseThrow();
             assertThat(evidence.type()).isEqualTo(CredentialType.CLOUD_SESSION);
             assertThat(evidence.configurationTokenBinding()).isEmpty();
             clearInvocations(configuration, cache, sessions);
             evidence.requireLocallyActive().run();
             verifyNoInteractions(configuration, cache, sessions);
+            var caller = StorageControlAccess.ordinary(StorageBinding.Mode.CLOUD,
+                    () -> { throw new AssertionError("validated setup scope must be reused"); },
+                    TapstatePrincipal.cloudSession(proof.token()), proof);
+            assertThat(caller.setup()).isEqualTo(currentSetup);
+            verify(sessions).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
             when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any()))
                     .thenThrow(new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "timeout"), null));
             assertThatThrownBy(proof.requireActive()::run).isInstanceOfSatisfying(TapstateException.class,
                     failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
             when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any())).thenReturn(Optional.empty());
             doThrow(StorageRuntime.unavailable()).when(configuration)
-                    .requireRequestAuthenticationPublished(eq(preparation), any(io.tapstate.adapters.mongostore.MongoReadBudget.class));
+                    .requestAuthenticationSetup(eq(preparation), any(io.tapstate.adapters.mongostore.MongoReadBudget.class));
             assertThatThrownBy(proof.requireActive()::run).isInstanceOfSatisfying(TapstateException.class,
                     failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
         }

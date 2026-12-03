@@ -1116,24 +1116,69 @@ final class StorageRoot implements AutoCloseable {
     StorageControlDispatcher.Snapshot snapshotProjection(StorageControlAccess caller) {
         requireOpen();
         // No intermediate value leaves the enclosing credential boundary.
-        var configuration = runtime.requireConfiguration(); var status = configuration.setupStates().load();
-        var preparation = configuration.bindings().cachePreparation();
+        var configuration = runtime.requireConfiguration();
         boolean admitted = phase == Phase.BUSINESS_READY && runtime.businessStarted();
-        var health = new EnumMap<StorageSetupService.Layer,StorageControlDispatcher.Health>(StorageSetupService.Layer.class);
+        var storage = configuration.storageStatusRead(admitted);
+        var status = storage.setup().status();
+        var preparation = storage.setup().cachePreparation();
+        var health = new EnumMap<StorageSetupService.Layer, StorageControlDispatcher.Health>(StorageSetupService.Layer.class);
         health.put(StorageSetupService.Layer.CONFIG, StorageControlDispatcher.Health.AVAILABLE);
-        health.put(StorageSetupService.Layer.CACHE, switch (phase) {
+        health.put(StorageSetupService.Layer.CACHE, cacheHealth(admitted));
+        var masterVerification = admitted && runtime.business().orElse(null) instanceof NativeBusinessContext businessOwner
+                ? businessOwner.applicationDataVerification(storage) : DefaultSourceVerification.Verification.unknown();
+        health.put(StorageSetupService.Layer.MASTER, masterHealth(masterVerification));
+        boolean formalRecovery = preparation.map(value -> value.authScope().authGeneration() > 1).orElse(false);
+        boolean awaitingRebuild = !admitted && formalRecovery && phase == Phase.AUTH_READY;
+        var business = statusBusinessPhase(storage.setup(), admitted, awaitingRebuild);
+        var pending = storage.recovery();
+        var actions = statusActions(caller, admitted, masterVerification);
+        if (!runtime.cleanupRequired())
+            addStorageActions(actions, storage, admitted, formalRecovery || admitted);
+        long revision = storage.configurationRevision();
+        requireOpen();
+        return new StorageControlDispatcher.Snapshot(mode(), status.scope().clusterId(), pending.map(StorageRecoveryCommands.Plan::operationId)
+                .orElseGet(() -> awaitingRebuild ? preparation.orElseThrow().operationId() : status.scope().operationId()),
+                status.scope().generation(), status.bindingVersion(), preparation.map(value -> value.authScope().authGeneration()).orElse(0L),
+                revision, status.phase().name(), business, health,
+                actions, false, masterVerification,
+                cloud.cloud() && !formalRecovery && pending.isEmpty()
+                        ? initializationProgress.snapshot(status.scope()).orElse(null) : null);
+    }
+
+    private StorageControlDispatcher.Health cacheHealth(boolean admitted) {
+        return switch (phase) {
             case BUSINESS_READY -> admitted ? StorageControlDispatcher.Health.AVAILABLE : StorageControlDispatcher.Health.AUTH_READY;
             case AUTH_READY -> StorageControlDispatcher.Health.AUTH_READY;
             case CACHE_UNAVAILABLE -> StorageControlDispatcher.Health.UNAVAILABLE;
             default -> StorageControlDispatcher.Health.UNKNOWN;
-        });
-        var masterVerification = admitted && runtime.business().orElse(null) instanceof NativeBusinessContext businessOwner
-                ? businessOwner.applicationDataVerification() : DefaultSourceVerification.Verification.unknown();
-        health.put(StorageSetupService.Layer.MASTER, switch (masterVerification.status()) {
+        };
+    }
+
+    private static StorageControlDispatcher.Health masterHealth(DefaultSourceVerification.Verification masterVerification) {
+        return switch (masterVerification.status()) {
             case PASSED -> StorageControlDispatcher.Health.AVAILABLE;
             case FAILED -> StorageControlDispatcher.Health.UNAVAILABLE;
             default -> StorageControlDispatcher.Health.UNKNOWN;
-        });
+        };
+    }
+
+    private StorageControlDispatcher.BusinessPhase statusBusinessPhase(StorageSetupStateStore.View setup,
+            boolean admitted, boolean awaitingRebuild) {
+        var preparation = setup.cachePreparation();
+        var business = activationPhase(setup, admitted);
+        if (runtime.cleanupRequired()) business = StorageControlDispatcher.BusinessPhase.CLEANUP_REQUIRED;
+        if (awaitingRebuild) business = recoveryQueued ? StorageControlDispatcher.BusinessPhase.RECOVERING
+                : StorageControlDispatcher.BusinessPhase.AWAITING_REBUILD_CONFIRMATION;
+        var failure = recoveryFailure;
+        if (recoveryFailed && failure != null && preparation.filter(value -> value.authScope().equals(failure.operation().originalScope())).isPresent())
+            business = StorageControlDispatcher.BusinessPhase.UNAVAILABLE;
+        if (runtime.cleanupRequired()) business = StorageControlDispatcher.BusinessPhase.CLEANUP_REQUIRED;
+        return business;
+    }
+
+    private StorageControlDispatcher.BusinessPhase activationPhase(StorageSetupStateStore.View setup, boolean admitted) {
+        var status = setup.status();
+        var preparation = setup.cachePreparation();
         var business = switch (phase) {
             case BUSINESS_READY -> admitted ? StorageControlDispatcher.BusinessPhase.READY : StorageControlDispatcher.BusinessPhase.AUTH_READY;
             case AUTH_READY -> StorageControlDispatcher.BusinessPhase.AUTH_READY;
@@ -1147,50 +1192,39 @@ final class StorageRoot implements AutoCloseable {
                 && activation.binding().setup().operationId().equals(status.scope().operationId())
                 && preparation.filter(activation.preparation()::equals).isPresent())
             business = StorageControlDispatcher.BusinessPhase.UNAVAILABLE;
-        if (runtime.cleanupRequired()) business = StorageControlDispatcher.BusinessPhase.CLEANUP_REQUIRED;
-        boolean awaitingRebuild = !admitted && preparation.map(value -> value.authScope().authGeneration() > 1).orElse(false)
-                && phase == Phase.AUTH_READY;
-        if (awaitingRebuild) business = recoveryQueued ? StorageControlDispatcher.BusinessPhase.RECOVERING
-                : StorageControlDispatcher.BusinessPhase.AWAITING_REBUILD_CONFIRMATION;
-        var failure = recoveryFailure;
-        if (recoveryFailed && failure!=null && preparation.filter(value -> value.authScope().equals(failure.operation().originalScope())).isPresent())
-            business = StorageControlDispatcher.BusinessPhase.UNAVAILABLE;
-        if (runtime.cleanupRequired()) business = StorageControlDispatcher.BusinessPhase.CLEANUP_REQUIRED;
-        boolean formalRecovery = preparation.map(value -> value.authScope().authGeneration() > 1).orElse(false);
-        boolean recoveryAvailable=formalRecovery || admitted;
-        var pending = recoveryAvailable ? configuration.recoveryCommands().current(preparation.orElseThrow().authScope())
-                : Optional.<StorageRecoveryCommands.Plan>empty();
+        return business;
+    }
+
+    private List<String> statusActions(StorageControlAccess caller, boolean admitted,
+            DefaultSourceVerification.Verification masterVerification) {
         var actions = new ArrayList<>(List.of("storage.status", "storage.setup.status"));
         if (admitted && caller.canTestConnections() && masterVerification.status() != DefaultSourceVerification.Status.CHECKING
-                && (!(runtime.businessForLiveness().orElse(null) instanceof NativeBusinessContext nativeOwner) || nativeOwner.canTestDefaultSource()))
+                && (!(runtime.businessForLiveness().orElse(null) instanceof NativeBusinessContext nativeOwner) || nativeOwner.canTestDefaultSource(masterVerification)))
             actions.add("connection.test");
         if (caller.cacheScope().isPresent()) {
             actions.addAll(List.of("configuration.export", "configuration.import.status"));
             if (admitted) actions.addAll(List.of("configuration.import.preflight", "configuration.import.commit"));
         }
-        if (!runtime.cleanupRequired()) {
-            if (recoveryAvailable) {
-                actions.add("storage.recovery.status");
-                if (status.phase() == StorageSetupStateStore.Phase.COMPLETE || mode() == StorageBinding.Mode.CLOUD) {
-                    actions.add("storage.recovery.plan");
-                    if (pending.filter(plan -> plan.originalScope().equals(preparation.orElseThrow().authScope())).isPresent())
-                        actions.add("storage.recovery.confirm");
-                }
-            } else if (!admitted && status.bindingVersion() > 0 && !initialActivationPending()) {
-                actions.add("storage.setup.activate");
-            } else if (mode() == StorageBinding.Mode.CLOUD && status.bindingVersion() == 0) {
-                actions.add("storage.test"); actions.add("storage.setup.commit");
+        return actions;
+    }
+
+    private void addStorageActions(List<String> actions, MongoConfigurationDomain.StorageStatusRead storage,
+            boolean admitted, boolean recoveryAvailable) {
+        var status = storage.setup().status();
+        var preparation = storage.setup().cachePreparation();
+        var pending = storage.recovery();
+        if (recoveryAvailable) {
+            actions.add("storage.recovery.status");
+            if (status.phase() == StorageSetupStateStore.Phase.COMPLETE || mode() == StorageBinding.Mode.CLOUD) {
+                actions.add("storage.recovery.plan");
+                if (pending.filter(plan -> plan.originalScope().equals(preparation.orElseThrow().authScope())).isPresent())
+                    actions.add("storage.recovery.confirm");
             }
+        } else if (!admitted && status.bindingVersion() > 0 && !initialActivationPending()) {
+            actions.add("storage.setup.activate");
+        } else if (mode() == StorageBinding.Mode.CLOUD && status.bindingVersion() == 0) {
+            actions.add("storage.test"); actions.add("storage.setup.commit");
         }
-        long revision = configuration.configurationRevision();
-        requireOpen();
-        return new StorageControlDispatcher.Snapshot(mode(), status.scope().clusterId(), pending.map(StorageRecoveryCommands.Plan::operationId)
-                .orElseGet(() -> awaitingRebuild ? preparation.orElseThrow().operationId() : status.scope().operationId()),
-                status.scope().generation(), status.bindingVersion(), preparation.map(value -> value.authScope().authGeneration()).orElse(0L),
-                revision, status.phase().name(), business, health,
-                actions, false, masterVerification,
-                cloud.cloud() && !formalRecovery && pending.isEmpty()
-                        ? initializationProgress.snapshot(status.scope()).orElse(null) : null);
     }
 
     private void requireOpen() { if (closeRequested || closed) throw StorageRuntime.unavailable(); installationActive.run(); }

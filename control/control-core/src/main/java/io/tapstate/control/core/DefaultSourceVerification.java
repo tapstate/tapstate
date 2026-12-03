@@ -95,8 +95,18 @@ public final class DefaultSourceVerification implements ConnectionTestService.Ob
 
     /** Reads never execute a connector or grant storage, authentication or Pipeline admission. */
     public Verification snapshot() {
+        return snapshot(currentSource);
+    }
+
+    /** Reuses a Source already validated by the caller's enclosing storage snapshot. */
+    public Verification snapshot(Optional<SourceResource> verifiedSource) {
+        Objects.requireNonNull(verifiedSource, "verifiedSource");
+        return snapshot(() -> verifiedSource);
+    }
+
+    private Verification snapshot(Supplier<Optional<SourceResource>> source) {
         try {
-            var target = target().orElse(null);
+            var target = target(source).orElse(null);
             if (target == null) return Verification.unknown();
             var attempt = results.findDefaultAttempt(target.id()).orElse(null);
             if (attempt == null || !attempt.sourceHash().equals(target.sourceHash()) || !attempt.connectorId().equals(target.connector())
@@ -116,7 +126,8 @@ public final class DefaultSourceVerification implements ConnectionTestService.Ob
         var state = snapshot().status();
         return state == Status.PASSED || state == Status.FAILED || state == Status.EXPIRED;
     }
-    private Optional<Target> target() {
+    private Optional<Target> target() { return target(currentSource); }
+    private static Optional<Target> target(Supplier<Optional<SourceResource>> currentSource) {
         try {
             return currentSource.get().map(source -> new Target(source.id(), source.connector(), CanonicalHash.of(source),
                     connectionHash(new ConnectionConfig(source.id(), source.connector(), source.config()))));

@@ -87,7 +87,14 @@ class StorageRootConfiguration {
         return CredentialAuthenticator.scopedRequests(root::authenticateCredentials);
     }
     @Bean LocalAuthenticationContext.Provider localAuthenticationContexts(StorageRoot root) { return root::localAuthentication; }
-    @Bean ManagedAuthenticationContext.Provider managedAuthenticationContexts(StorageRoot root) { return root::managedAuthentication; }
+    @Bean ManagedAuthenticationContext.Provider managedAuthenticationContexts(StorageRoot root) {
+        return new ManagedAuthenticationContext.Provider() {
+            @Override public ManagedAuthenticationContext current() { return root.managedAuthentication(); }
+
+            // StorageRoot verifies publication while selecting the owner and checks for replacement before returning.
+            @Override public ManagedAuthenticationContext currentActive() { return current(); }
+        };
+    }
     @Bean ClusterIdentityService clusterIdentityService(StorageRoot root) {
         return new ClusterIdentityService(new ClusterIdentityStore() {
             @Override public java.util.Optional<ClusterIdentity> find() { return root.runtime().requireConfiguration().clusterIdentity().find(); }

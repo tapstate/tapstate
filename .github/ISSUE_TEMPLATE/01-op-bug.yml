@@ -1,0 +1,55 @@
+name: "🐛 Report an OP or self-hosted bug"
+description: Report a problem with Tapstate running on your own infrastructure.
+title: "🐛 [OP] "
+labels: ["needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues before opening a report. You can write in any language.
+        Remove credentials and private data from commands, configuration, and logs.
+  - type: input
+    id: server-version
+    attributes:
+      label: Tapstate server version
+      description: Enter the server version, image tag, or commit. Enter "Unknown" if you cannot check.
+    validations:
+      required: true
+  - type: input
+    id: deployment
+    attributes:
+      label: Deployment environment
+      description: Include the deployment method and any relevant OS or infrastructure version.
+      placeholder: e.g. Docker Compose on Ubuntu 24.04
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where did you see the problem?
+      options:
+        - Web console
+        - CLI
+        - API
+        - Installation or upgrades
+        - Runtime or connectors
+        - Other or unsure
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Describe what you expected and what actually happened. Include the exact error message if you saw one.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: List the shortest steps you tried. For CLI issues, include the exact command and a minimal `.tap.yml` if it is relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Logs and other details
+      description: Paste relevant logs as text. If you used the CLI, include the output of `tapstate version`, which shows the CLI and connected server versions.

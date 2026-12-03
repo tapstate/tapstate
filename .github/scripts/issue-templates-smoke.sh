@@ -19,19 +19,20 @@ check() { if [ "$2" = 0 ]; then printf '  ok    %s\n' "$1"; passed=$((passed+1))
 
 echo "issue template cases"
 
-for t in intake proposal; do
+for t in 01-op-bug 02-cloud-bug intake proposal; do
   check "the $t template exists" "$([ -f "$tpl/$t.yml" ] && echo 0 || echo 1)"
-  # Both lanes, not just the bug one: both are somebody outside asking, and the triage list keys on
-  # this label. A lane without it is invisible to the only thing that surfaces untriaged reports.
+  # All public forms must reach the intake queue.
   check "the $t lane is labelled needs-triage" \
-    "$(grep -q 'needs-triage' "$tpl/$t.yml" && echo 0 || echo 1)"
+    "$(grep -Eq '^labels:.*needs-triage' "$tpl/$t.yml" && echo 0 || echo 1)"
 done
 
 # One command, both numbers. A form that named the flag instead would ask for the CLI's version
 # alone, and a reporter has no way to know that is only half of what is running -- so the answer
 # would arrive confident and wrong, which is worse for triage than an empty field.
-check "the intake form asks for both versions with one command" \
-  "$(grep -q 'tapstate version`' "$tpl/intake.yml" && ! grep -q 'tapstate --version' "$tpl/intake.yml" && echo 0 || echo 1)"
+for t in 01-op-bug 02-cloud-bug; do
+  check "the $t form asks CLI users for both versions with one command" \
+    "$(grep -q 'tapstate version`' "$tpl/$t.yml" && ! grep -q 'tapstate --version' "$tpl/$t.yml" && echo 0 || echo 1)"
+done
 
 check "blank issues stay off" \
   "$(grep -q 'blank_issues_enabled: false' "$tpl/config.yml" && echo 0 || echo 1)"

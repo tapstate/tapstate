@@ -3,7 +3,7 @@ run-name: ${{ github.event_name == 'workflow_run' && format('Pipeline Performanc
 
 on:
   workflow_run:
-    workflows: [Nightly Test]
+    workflows: [Nightly Basic Test, Nightly Test]
     types: [completed]
   workflow_dispatch:
     inputs:
@@ -47,15 +47,40 @@ jobs:
           printf '%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
           exit 1
 
+  eligibility:
+    if: github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      eligible: ${{ steps.check.outputs.eligible }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYTHON'
+          import importlib.util, json, os
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location('chain', '.github/scripts/nightly_chain.py')
+          chain = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(chain)
+          event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          eligible = os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+          if os.environ['GITHUB_EVENT_NAME'] == 'workflow_run':
+              eligible = chain.performance_root(event, lambda run_id: chain.api(
+                  event['repository']['full_name'], f'actions/runs/{run_id}/attempts/1')) is not None
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('eligible=' + str(eligible).lower() + '\n')
+          PYTHON
+
   prepare:
-    if: >-
-      github.run_attempt == '1' &&
-      (github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'workflow_run' &&
-         github.event.workflow_run.event == 'schedule' &&
-         github.event.workflow_run.run_attempt == 1 &&
-         github.event.workflow_run.head_branch == github.event.repository.default_branch &&
-         github.event.workflow_run.head_repository.id == github.event.repository.id))
+    needs: eligibility
+    if: needs.eligibility.outputs.eligible == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -79,6 +104,8 @@ jobs:
         run: gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/performance-run.json"
       - name: Select and allocate formal cases
         id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 -B benchmarks/actions_run.py \
             --workloads benchmarks/cases/formal-workloads.json \

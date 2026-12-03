@@ -1,6 +1,7 @@
 """Identify missing, queued and expired scheduled performance runs."""
 
 from datetime import timedelta
+import re
 
 from actions_run import BUDGET_SECONDS, timestamp
 
@@ -33,7 +34,7 @@ def select_observation(observed, settled_slots):
     previous_marker = settled_slots.get(previous["due_at"])
     run = previous["performance"]
     if not run:
-        if (previous["status"] == "missing-handoff"
+        if (previous["status"] in {"missing-handoff", "missing-basic"}
                 and previous_marker != observation_marker(previous)):
             return previous
         return current
@@ -47,13 +48,13 @@ def select_observation(observed, settled_slots):
     return current
 
 
-def observations(now, nightly_attempts, performance_runs, reports):
+def observations(now, nightly_attempts, performance_runs, reports, basic_runs=None):
     due = scheduled_due(now)
-    return [assess_slot(now, slot, nightly_attempts, performance_runs, reports)
+    return [assess_slot(now, slot, nightly_attempts, performance_runs, reports, basic_runs)
             for slot in (due, due - timedelta(days=1))]
 
 
-def assess_slot(now, due, nightly_attempts, performance_runs, reports):
+def assess_slot(now, due, nightly_attempts, performance_runs, reports, basic_runs=None):
     next_slot = due + timedelta(days=1)
     expected = [
         run for run in nightly_attempts
@@ -65,6 +66,20 @@ def assess_slot(now, due, nightly_attempts, performance_runs, reports):
     nightly = min(expected, key=lambda run: timestamp(run["created_at"]))
     if nightly["status"] != "completed":
         return outcome(due, "nightly-running", nightly=nightly)
+    if nightly.get('path', '').split('@', 1)[0] == '.github/workflows/nightly-feature-test.yml':
+        root = nightly
+        expected_title = f"Full Nightly Basic Test @ {root['head_sha']} | Feature {root['id']}/1"
+        basics = [run for run in basic_runs or [] if run.get('display_title') == expected_title
+                  and run.get('event') == 'workflow_run' and run.get('run_attempt') == 1
+                  and run.get('path', '').split('@', 1)[0] == '.github/workflows/nightly-basic-test.yml'
+                  and run.get('head_branch') == root.get('head_branch')
+                  and (run.get('head_repository') or {}).get('id') == (root.get('head_repository') or {}).get('id')]
+        if not basics:
+            available_at = timestamp(root['updated_at']) + HANDOFF_GRACE
+            return outcome(due, 'awaiting-basic' if now < available_at else 'missing-basic', nightly=root)
+        nightly = min(basics, key=lambda run: timestamp(run['created_at']))
+        if nightly['status'] != 'completed':
+            return outcome(due, 'basic-running', nightly=root)
     title = f"Pipeline Performance | Nightly {nightly['id']}/1"
     matching = [
         run for run in performance_runs

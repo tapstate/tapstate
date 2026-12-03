@@ -570,6 +570,30 @@ await_entry() {
     die "the installation did not reach $* (last state: ${entry:-unavailable}). $recovery"
 }
 
+recover_browser_gateway() {
+    gateway_id="$(docker compose ps -q browser-gateway 2>/dev/null)" || return 0
+    [ -n "$gateway_id" ] || return 0
+    server_id="$(docker compose ps -q server 2>/dev/null)" || return 0
+    [ -n "$server_id" ] || return 0
+    gateway_mode="$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$gateway_id" 2>/dev/null)" || return 0
+    [ "$gateway_mode" = "container:$server_id" ] || return 0
+
+    # Starting a killed server can leave its running gateway in the old network namespace.
+    server_net="$(docker exec "$server_id" readlink /proc/1/ns/net 2>/dev/null)" || return 0
+    gateway_net="$(docker exec "$gateway_id" readlink /proc/1/ns/net 2>/dev/null)" || return 0
+    [ "$server_net" != "$gateway_net" ] || return 0
+    docker compose restart --no-deps browser-gateway || return 0
+
+    # Wait for nginx to proxy requests in the new namespace. The CLI still checks the host endpoint.
+    gateway_attempt=1
+    until docker exec "$server_id" curl --noproxy 127.0.0.1 -fsS --max-time 2 \
+        http://127.0.0.1:18080/healthz >/dev/null 2>&1; do
+        [ "$gateway_attempt" -lt 5 ] || break
+        gateway_attempt=$((gateway_attempt + 1))
+        sleep "$poll"
+    done
+}
+
 setup_post() {
     # The product's installation listener is reachable only inside the server container.
     response="$(docker compose exec -T server curl -sS --max-time 90 -w '\n%{http_code}' \
@@ -755,6 +779,8 @@ main() {
             || die "could not create the first administrator"
         await_entry LOGIN
     fi
+
+    recover_browser_gateway
 
     # Verify the image's registrations before applying the sources. A support-list entry alone
     # doesn't provide an installed connector.
