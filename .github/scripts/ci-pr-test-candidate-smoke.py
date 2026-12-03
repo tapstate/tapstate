@@ -372,8 +372,37 @@ class CandidateScopeTest(unittest.TestCase):
             selected, _, _, _, present = candidate.analyze(
                 self.root, {'merge_base': before, 'head': after, 'source_read_sha': after}, self.plan, 'java')
             report = candidate.compare(self.plan, selected, present, None)
-            expected = 'inside_existing_benchmark_discovery' if packaged else 'baseline_python_scope_unknown'
-            self.assertEqual({expected: 1}, report['candidate_relations'])
+            self.assertEqual(packaged, selected[0]['benchmark_package_path_present'])
+            self.assertEqual({'baseline_python_scope_unknown': 1}, report['candidate_relations'])
+            self.assertTrue(report['baseline_benchmark_suite']['defined'])
+
+    def test_configured_benchmark_discovery_does_not_prove_method_membership(self):
+        workflow = ('jobs:\n  catalog-scripts:\n    steps:\n'
+                    f'      - run: {candidate.BENCHMARK_COMMAND}\n')
+        self.put('.github/workflows/ci.yml', workflow)
+        self.git('commit', '-qam', 'Enable benchmark discovery')
+        before = self.git('rev-parse', 'HEAD').strip()
+        path = 'benchmarks/src/test/test_example.py'
+        test = ('import unittest\nclass Example(unittest.TestCase):\n'
+                '    def test_contract(self):\n        self.assertTrue(True)\n')
+        for hook, count in (('', 1), ('\ndef load_tests(loader, tests, pattern):\n    return unittest.TestSuite()\n', 0)):
+            with self.subTest(discovered_count=count):
+                self.put(path, test + hook)
+                self.git('add', path)
+                self.git('commit', '-qm', 'Set the benchmark collection behavior')
+                after = self.git('rev-parse', 'HEAD').strip()
+                command = ['python3', '-B', '-c', 'import unittest; '
+                           'print(unittest.defaultTestLoader.discover("benchmarks/src/test").countTestCases())']
+                self.assertEqual(count, int(subprocess.check_output(command, cwd=self.root, text=True)))
+                inputs = {'merge_base': before, 'head': after, 'source_read_sha': after}
+                selected, _, gaps, fallbacks, present = candidate.analyze(self.root, inputs, self.plan, 'java')
+                report = candidate.compare(self.plan, selected, present, count)
+                self.assertEqual(['test_contract'], [entry['method'] for entry in selected])
+                self.assertEqual({'baseline_python_scope_unknown': 1}, report['candidate_relations'])
+                self.assertEqual(count, report['baseline_benchmark_suite']['historical_test_count'])
+                self.assertEqual('unverified', report['baseline_benchmark_suite']['per_candidate_membership'])
+                self.assertIn('benchmark_suite', {item['scope'] for item in fallbacks})
+                self.assertTrue(any(item.get('path') == path and 'per-case' in item['reason'] for item in gaps))
 
     def test_changed_previous_import_binding_requires_whole_class(self):
         old = ('import static a.A.value;\nimport static b.B.*;\nclass BindingTest {\n'

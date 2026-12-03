@@ -192,36 +192,27 @@ class ReportTests(unittest.TestCase):
         self.source_mock.return_value = 'class ScenarioIT { @Test void recovers(Path value) {} }'
         self.assertEqual('scope_mismatch', self.acceptance(ref)['status'])
 
-    def test_fixture_identity_requires_a_connection_to_the_selected_test(self):
+    def test_static_fixture_association_does_not_prove_execution(self):
         self.target['fixture_markers'] = ['OriginalFixture']
         ref = self.add_run(2)
         self.add_case(2, mode='REAL_PROCESS')
-        for setup in ('@Test void recovers() { new OriginalFixture(); }',
+        for setup in ('@Test void recovers() { boolean started = false && OriginalFixture.start(); new ReplacementFixture(); }',
+                      '@Test void recovers() { boolean started = true && OriginalFixture.start(); }',
+                      '@Test void recovers() { new OriginalFixture(); }',
                       '@Test void recovers() { prepare(); } void prepare() { new OriginalFixture(); }',
                       '@BeforeEach void prepare() { new OriginalFixture(); } @Test void recovers() {}'):
             with self.subTest(setup=setup):
                 self.source_mock.return_value = 'class ScenarioIT { ' + setup + ' }'
-                self.assertEqual('original_passed', self.acceptance(ref)['status'])
-        for setup in ('@Test void recovers() { new ReplacementFixture(); } '
-                      '@Test void other() { new OriginalFixture(); }',
-                      '@Test void recovers() { /* OriginalFixture */ }',
-                      '@Test void recovers() { String unused = "OriginalFixture"; }',
-                      '@Test void recovers() { new ReplacementOriginalFixture(); }',
-                      '@Test void recovers() {} void unused() { new OriginalFixture(); }',
-                      '@Test void recovers() { other.prepare(); } void prepare() { new OriginalFixture(); }',
-                      '@Test void recovers() { prepare(); } void prepare() { new OriginalFixture(); } '
-                      'void prepare(int unused) { new ReplacementFixture(); }',
-                      '@Test void recovers() { if (false) { new OriginalFixture(); } }',
-                      '@Test void recovers() { if (false) prepare(); } void prepare() { new OriginalFixture(); }',
-                      '@Test void recovers() { prepare(false); } '
-                      'void prepare(boolean old) { if (old) { new OriginalFixture(); } }'):
-            with self.subTest(setup=setup):
-                self.source_mock.return_value = 'class ScenarioIT { ' + setup + ' }'
                 result = self.acceptance(ref)
                 self.assertEqual('method_passed_identity_unverified', result['status'])
-                self.assertEqual(['fixture_identity_unverified'], result['identity_evidence_gaps'])
+                self.assertTrue(result['cases'][0]['execution_mode_verified'])
+                self.assertEqual(['fixture_execution_unverified'], result['identity_evidence_gaps'])
         self.db.execute("UPDATE case_result SET status = 'failure'")
-        self.assertEqual('method_failed_identity_unverified', self.acceptance(ref)['status'])
+        result = self.acceptance(ref)
+        self.assertEqual('method_failed_identity_unverified', result['status'])
+        self.assertTrue(result['cases'][0]['execution_mode_verified'])
+        self.target.pop('fixture_markers')
+        self.assertEqual('original_failed', self.acceptance(ref)['status'])
 
     def test_unverified_fixture_keeps_method_observation_separate_from_attribution(self):
         self.target['fixture_markers'] = ['OriginalFixture']
@@ -265,31 +256,34 @@ class ReportTests(unittest.TestCase):
             '@ParameterizedTest @EnumSource(Tiers.class) void recovers(Tiers tier) {} }')
         self.assertEqual('method_passed_identity_unverified', self.acceptance(ref)['status'])
 
-    def test_deferred_bodies_do_not_supply_fixture_proof(self):
+    def test_verified_enum_mode_does_not_supply_fixture_execution(self):
+        self.target.update(binding='tiers_enum', enum_source='app/src/test/java/Tiers.java')
+        self.source_mock.side_effect = lambda repo, sha, path: (
+            'enum Tiers { IN_PROCESS(InProcessServer::start), REAL_PROCESS(RealProcessServer::start); }'
+            if path == self.target['enum_source'] else
+            'class ScenarioIT { @ParameterizedTest @EnumSource(Tiers.class) '
+            'void recovers(Tiers tier) { new OriginalFixture(); } }')
+        ref = self.add_run(2)
+        self.add_case(2)
+        self.db.execute("UPDATE case_result SET raw_name = 'recovers[2]'")
+        self.db.execute("UPDATE test_case SET name = 'recovers[2]'")
+        self.assertEqual('original_passed', self.acceptance(ref)['status'])
         self.target['fixture_markers'] = ['OriginalFixture']
+        result = self.acceptance(ref)
+        self.assertEqual('method_passed_identity_unverified', result['status'])
+        self.assertTrue(result['cases'][0]['execution_mode_verified'])
+        self.assertEqual(['fixture_execution_unverified'], result['identity_evidence_gaps'])
+
+    def test_published_mode_marker_does_not_supply_fixture_execution(self):
+        self.target.update(binding='published_markers', parameter_key='example:orders')
         ref = self.add_run(2)
         self.add_case(2, mode='REAL_PROCESS')
-        for deferred in ('Runnable unused = () -> { new OriginalFixture(); };',
-                         'Supplier<Object> unused = () -> new OriginalFixture();',
-                         'class Unused { void create() { new OriginalFixture(); } }',
-                         'Runnable unused = new Runnable() { public void run() { new OriginalFixture(); } };',
-                         'Supplier<Object> unused = OriginalFixture::new;',
-                         'Supplier<Object> unused = OriginalFixture<String>::new;',
-                         'IntFunction<Object> unused = OriginalFixture[]::new;',
-                         'Supplier<OriginalFixture> unused = () -> new ReplacementFixture();',
-                         'class OriginalFixture { void create() { new ReplacementFixture(); } }',
-                         'OriginalFixture unused;'):
-            with self.subTest(deferred=deferred):
-                self.source_mock.return_value = ('class ScenarioIT { @Test void recovers() { '
-                                                 + deferred + ' new ReplacementFixture(); } }')
-                self.assertEqual('method_passed_identity_unverified', self.acceptance(ref)['status'])
-                self.source_mock.return_value = ('class ScenarioIT { @Test void recovers() { '
-                                                 + deferred.replace('OriginalFixture', 'ReplacementFixture')
-                                                 + ' new OriginalFixture(); } }')
-                self.assertEqual('original_passed', self.acceptance(ref)['status'])
-        self.target['fixture_markers'] = ['withFixture(f ->']
-        self.source_mock.return_value = 'class ScenarioIT { @Test void recovers() { withFixture(f -> {}); } }'
+        self.db.execute("UPDATE test_case SET parameter_key = 'example:orders'")
         self.assertEqual('original_passed', self.acceptance(ref)['status'])
+        self.target['fixture_markers'] = ['OriginalFixture']
+        result = self.acceptance(ref)
+        self.assertEqual('method_passed_identity_unverified', result['status'])
+        self.assertTrue(result['cases'][0]['execution_mode_verified'])
 
     def test_inherited_provider_resolution_is_unknown(self):
         self.target.update(binding='tiers_enum', enum_source='app/src/test/java/oldfixture/Tiers.java')

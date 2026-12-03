@@ -15,7 +15,7 @@ import tempfile
 from types import SimpleNamespace
 
 
-RULE_REVISION = '2026-12-03-r6'
+RULE_REVISION = '2026-12-03-r7'
 JAVA_PROBE = Path(__file__).resolve().with_name('JavaTestImpact.java')
 CLASSIFICATION = JAVA_PROBE.parent.parent / 'ci-test-classification.candidate.json'
 BENCHMARK_COMMAND = 'python3 -B -m unittest discover -s benchmarks/src/test'
@@ -379,7 +379,7 @@ def has_benchmark_discovery(workflow, *, pr_fast_reactor=False):
                                and (default_root if step['root'] is None else step['root']) for step in steps)
 
 
-def benchmark_discoverable(root, tested, path):
+def benchmark_package_path_present(root, tested, path):
     parent = Path(path).parent
     boundary = Path('benchmarks/src/test')
     while parent != boundary:
@@ -508,6 +508,12 @@ def analyze(root, inputs, baseline, java):
                                        'The Java test names a changed type or depends on a shared test fixture.')
                           | {'matched_source_paths': dependencies, 'required_inputs': java_fixture_inputs(code)})
     for path, symbols in python_tests.items():
+        package_path_present = benchmark_package_path_present(root, tested, path)
+        if any('.' in name for name in symbols):
+            gaps.append({'path': path, 'scope': 'benchmark_suite',
+                         'reason': ('The configured suite and package path do not prove per-case discovery or execution.'
+                                    if package_path_present else
+                                    'A parent package initializer is missing and no per-case evidence establishes discovery.')})
         for method, references in sorted(symbols.items()):
             qualified = path.removesuffix('.py').replace('/', '.') + '.' + method
             if '.' not in method:
@@ -522,10 +528,7 @@ def analyze(root, inputs, baseline, java):
                          'method': qualified.rsplit('.', 1)[1]}
             candidates.append(as_candidate(candidate, path, 'P-CHANGE', 'The unittest method overlaps changed lines.')
                               | {'matched_production_symbols': matched,
-                                 'benchmark_discoverable': benchmark_discoverable(root, tested, path)})
-            if not candidates[-1]['benchmark_discoverable']:
-                gaps.append({'path': path, 'scope': 'benchmark_suite',
-                             'reason': 'The test has a parent directory without a tracked package initializer; discovery membership is unknown.'})
+                                 'benchmark_package_path_present': package_path_present})
     for path, (symbols, _) in python_production.items():
         if symbols:
             gaps.append({'path': path, 'changed_symbols': sorted(symbols),
@@ -554,9 +557,7 @@ def compare(baseline, candidates, suite_present, benchmark_run_count):
     for test in candidates:
         key = selector_key(test)
         if test['kind'] == 'python':
-            relation = ('inside_existing_benchmark_discovery'
-                        if suite_present and test.get('benchmark_discoverable') is True
-                        else 'baseline_python_scope_unknown')
+            relation = 'baseline_python_scope_unknown'
         elif key in expected:
             relation = 'same_selector'
         elif any(contains(old, key) for old in expected):
@@ -584,6 +585,7 @@ def compare(baseline, candidates, suite_present, benchmark_run_count):
             'defined': suite_present,
             'command': BENCHMARK_COMMAND if suite_present else None,
             'historical_test_count': benchmark_run_count,
+            'per_candidate_membership': 'unverified',
         },
         'note': 'Relations compare source selectors only; execution, coverage and semantic equivalence require independent evidence.',
     }

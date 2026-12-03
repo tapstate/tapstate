@@ -188,106 +188,6 @@ def active_declaration(source, classname, declaration, *, single_provider=False)
     return len(matches) == 1
 
 
-def eager_code(code):
-    # Only the immediate lexical layer supplies proof. Nested bodies and deferred
-    # expressions are opaque, irrespective of the callback or class name.
-    visible = list(code)
-    index = 0
-    while index < len(code):
-        start, end = index, index
-        if code[index] == '{':
-            depth, end = 1, index + 1
-            while end < len(code) and depth:
-                depth += (code[end] == '{') - (code[end] == '}')
-                end += 1
-        elif code.startswith('->', index):
-            index += 2
-            start = index
-            while index < len(code) and code[index].isspace():
-                index += 1
-            if index < len(code) and code[index] == '{':
-                continue
-            depth, end = 0, index
-            while end < len(code):
-                char = code[end]
-                if not depth and char in ',;)':
-                    break
-                depth += (char in '([') - (char in ')]')
-                end += 1
-        else:
-            reference = re.match(r'[\w.$]+\s*::\s*[\w$]+', code[index:])
-            if reference:
-                end = index + reference.end()
-        if end > start:
-            visible[start:end] = ' ' * (end - start)
-            index = end
-        else:
-            index += 1
-    visible = ''.join(visible)
-    # Unparsed reference qualifiers may contain generics or arrays. Discard their
-    # complete immediate-layer statement, preserving separate eager statements.
-    visible = re.sub(r'[^;]*(?:;|$)',
-                     lambda statement: ' ' * len(statement[0]) if '::' in statement[0] else statement[0], visible)
-    branch = re.search(r'\b(?:if|switch|for|while|do|catch)\s*(?:\(|\{)|\?', visible)
-    return visible[:branch.start()] if branch else visible
-
-
-def fixture_connected(source, scope):
-    markers = scope.get('fixture_markers', [])
-    if not markers:
-        return True
-    body = class_code(source, scope['class'])
-    if body is None:
-        return False
-    members, setup = {}, []
-    declaration = r'\b(\w+)\s*\((?:[^(){};]|\([^(){};]*\))*\)\s*(?:throws\s+[\w\s.,]+)?\{'
-    for match in re.finditer(declaration, body):
-        prefix = body[:match.start()]
-        if prefix.count('{') != prefix.count('}'):
-            continue
-        header = member_prefix(body, match.start())
-        return_type = re.search(r'\b([\w.<>?\[\]]+)\s+$', header)
-        if not return_type or return_type[1] == 'new':
-            continue
-        end, depth = match.end(), 1
-        while end < len(body) and depth:
-            depth += (body[end] == '{') - (body[end] == '}')
-            end += 1
-        if depth:
-            continue
-        name = match[1]
-        members.setdefault(name, []).append(body[match.end():end - 1])
-        if re.search(r'@(?:org\.junit\.jupiter\.api\.)?Before(?:Each|All)\b', header):
-            setup.append(name)
-    pending = [scope['method'].split('(')[0], *setup]
-    visited, connected = set(), []
-    while pending:
-        name = pending.pop()
-        if name in visited:
-            continue
-        visited.add(name)
-        candidates = members.get(name, [])
-        if len(candidates) != 1:
-            continue
-        code = eager_code(candidates[0])
-        connected.append(code)
-        # Only unique same-class calls are established here. External, inherited,
-        # overloaded and dynamically dispatched helpers need separate evidence.
-        pending.extend(called for called in re.findall(r'(?<![\w.$])(?:this\.)?(\w+)\s*\(', code)
-                       if called in members)
-    def contains_marker(code, marker):
-        if marker and re.fullmatch(r'[\w$]+', marker):
-            # A declaration/type mention is not fixture use. Bare type markers
-            # require an immediate constructor or static invocation here.
-            token = re.escape(marker)
-            return bool(re.search(rf'\bnew\s+(?:[\w$]+\.)*{token}\s*(?:<[^<>]*>)?\s*\('
-                                  rf'|(?<![\w$]){token}\s*\.\s*[\w$]+\s*\(', code))
-        left = r'(?<![\w$])' if marker and re.match(r'[\w$]', marker[0]) else ''
-        right = r'(?![\w$])' if marker and re.match(r'[\w$]', marker[-1]) else ''
-        return bool(marker and re.search(left + re.escape(marker) + right, code))
-    return all(any(contains_marker(code, marker) for code in connected) for marker in markers)
-
-
 def enum_provider_matches(source, source_path, classname, enum_source, enum_path):
     code, provider = java_code(source), java_code(enum_source)
     package = re.search(r'\bpackage\s+([\w.]+)\s*;', code)
@@ -328,10 +228,14 @@ def signature_matches(repo, sha, row, scope):
     if not row['semantic_known'] or job_family(row['job_key']) != scope['family']:
         return None
     binding = scope['binding']
+    # Fixture markers declare required execution evidence. The archive currently
+    # carries method, parameter and mode facts, but no per-case fixture receipt.
+    # Source association cannot substitute for that missing runtime evidence.
     if binding == 'published_markers':
-        return 'junit_parameters_and_execution_marker' if (
-            row['parameter_key'] == scope['parameter_key'] and row['execution_mode'] == scope['execution_mode']
-        ) else None
+        if row['parameter_key'] != scope['parameter_key'] or row['execution_mode'] != scope['execution_mode']:
+            return None
+        return ('fixture_execution_unverified' if scope.get('fixture_markers')
+                else 'junit_parameters_and_execution_marker')
 
     source = object_text(repo, sha, scope['source'])
     if source is None:
@@ -351,8 +255,8 @@ def signature_matches(repo, sha, row, scope):
                 and active_declaration(source, scope['class'], declaration)):
             if row['execution_mode'] and row['execution_mode'] != scope['execution_mode']:
                 return None
-            if not fixture_connected(source, scope):
-                return 'fixture_identity_unverified'
+            if scope.get('fixture_markers'):
+                return 'fixture_execution_unverified'
             return ('junit_execution_mode' if row['execution_mode'] == scope['execution_mode']
                     else 'fixed_fixture_execution_mode_unverified')
         return None
@@ -385,7 +289,7 @@ def signature_matches(repo, sha, row, scope):
             if row['execution_mode'] and row['execution_mode'] != modes[index]:
                 return None
             return ('junit_invocation_index_and_enum_order_at_tested_sha'
-                    if fixture_connected(source, scope) else 'fixture_identity_unverified')
+                    if not scope.get('fixture_markers') else 'fixture_execution_unverified')
     return None
 
 
@@ -413,7 +317,7 @@ def case_rows(db, repo, repository, run, target, ref):
             similar.append(row | {'identity_gap': basis})
             continue
         if basis:
-            identity_verified = basis not in ('fixture_identity_unverified', 'enum_provider_identity_unverified')
+            identity_verified = basis not in ('fixture_execution_unverified', 'enum_provider_identity_unverified')
             url = f"https://github.com/{repository}/actions/runs/{run['run']}/attempts/{run['attempt']}"
             if row['github_job_id']:
                 url = f"https://github.com/{repository}/actions/runs/{run['run']}/job/{row['github_job_id']}"
@@ -541,7 +445,7 @@ def issue_report(db, repo, specification, run_records):
                     for gap in original.get('identity_evidence_gaps', []))
         reviews = list(case.get('manual_confirmation', []))
         if original['status'] != 'observed_failure':
-            gaps.append('The original method failure is observed, but its fixture identity is unverified.'
+            gaps.append('The original method failure is observed, but required fixture execution is unverified.'
                         if original.get('causal_observation_verified')
                         else 'The original failure is missing or its invocation cannot be resolved.')
             for item in acceptance:
