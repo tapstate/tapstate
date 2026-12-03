@@ -71,6 +71,13 @@ class AtlasPdkSourcePermissionsIT {
                 .withStartupTimeout(Duration.ofSeconds(90));
     }
 
+    private static ServerHandle launchWithProductEvents(AtlasRuntime runtime, AtlasRuntime.Mode mode) {
+        List<String> sources = mode == AtlasRuntime.Mode.CLOUD
+                ? List.of("--spring.main.sources=" + io.tapstate.app.LoopbackProductEventsFixture.class.getName())
+                : List.of();
+        return runtime.launch(Tiers.IN_PROCESS, sources);
+    }
+
     @BeforeAll
     static void initializeCheckedReplicaSet() throws Exception {
         RealConnectorGate.require(CONNECTOR);
@@ -92,7 +99,7 @@ class AtlasPdkSourcePermissionsIT {
         String id = "atlas_wrong_user";
         try (var prepared = mode == AtlasRuntime.Mode.CLOUD ? PreparedNativeStore.createCloud() : PreparedNativeStore.create();
              var runtime = new AtlasRuntime(mode, prepared);
-             var server = runtime.launch(Tiers.IN_PROCESS)) {
+             var server = launchWithProductEvents(runtime, mode)) {
             var control = runtime.control(server, true);
             runtime.register(control, CONNECTOR);
             assertThat(control.testConnection("atlas_valid_user", CONNECTOR, settings(uri("root", "admin")))
@@ -138,7 +145,7 @@ class AtlasPdkSourcePermissionsIT {
                      ? PreparedNativeStore.create() : PreparedNativeStore.createCloud();
              AtlasRuntime runtime = new AtlasRuntime(mode, prepared)) {
             runtime.rejectSuccessfulRuns(true);
-            try (ServerHandle server = runtime.launch(Tiers.IN_PROCESS)) {
+            try (ServerHandle server = launchWithProductEvents(runtime, mode)) {
                 ControlPlane control = runtime.control(server, true);
                 runtime.register(control, CONNECTOR);
                 control.apply(workspace(source, target, pipeline, fixture.sourceUri(), targetUri, "snapshot_only"));
@@ -175,7 +182,7 @@ class AtlasPdkSourcePermissionsIT {
             if (mode == AtlasRuntime.Mode.CLOUD) {
                 int liveActivations = runtime.activationRequests();
                 runtime.rejectSuccessfulRuns(false);
-                try (var replacement = runtime.launch(Tiers.IN_PROCESS)) {
+                try (var replacement = launchWithProductEvents(runtime, mode)) {
                     var expected = List.of("pipeline_created", "pipeline_activated", "task_run_failed", "task_run_success");
                     Await.until("replacement replays the original checkpoint key and time exactly once", TIMEOUT,
                             () -> runtime.replayedRejectedRun() && expected.stream().allMatch(name -> runtime.productEventCount(name) == 1),

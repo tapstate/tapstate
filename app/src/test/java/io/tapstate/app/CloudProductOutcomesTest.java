@@ -11,6 +11,7 @@ import io.tapstate.spi.store.ConnectionTestResult;
 import io.tapstate.spi.store.PipelineStoreViews;
 import io.tapstate.spi.store.PipelineIntentScope;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
@@ -27,10 +28,38 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class CloudProductOutcomesTest {
+    @ParameterizedTest
+    @CsvSource({"127.0.0.1,false", "localhost,false", "control-plane.invalid,false",
+            "localhost,true", "control-plane.invalid,true"})
+    void rejectsPlaintextBeforeLookingUpTheCredentialOrSubmittingWork(String host, boolean fixture) throws Exception {
+        var requests = new AtomicInteger();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                requests.incrementAndGet();
+                exchange.sendResponseHeaders(403, -1);
+            }
+        });
+        server.start();
+        var settings = mock(CloudRuntimeSettings.class);
+        when(settings.baseUrl()).thenReturn(URI.create("http://" + host + ":" + server.getAddress().getPort()));
+        // A regression must fail locally before an SDK call can send a credential.
+        when(settings.token()).thenThrow(new AssertionError("unexpected credential lookup"));
+        try (var outcomes = fixture ? CloudProductOutcomes.loopbackFixture(settings, 8, Clock.systemUTC())
+                : new CloudProductOutcomes(settings)) {
+            outcomes.created();
+        } finally { server.stop(0); }
+        verify(settings, never()).token();
+        verify(settings, never()).clusterId();
+        assertThat(requests.get()).isZero();
+    }
+
     @Test void sendsSixOutcomesWithOriginalTimesAndReusesTheOccurrenceOnRetry() throws Exception {
         var received = new LinkedBlockingQueue<String>();
         var json = new ObjectMapper();
@@ -56,7 +85,7 @@ class CloudProductOutcomesTest {
         });
         var settings = start(server);
         var time = Instant.parse("2026-01-01T00:00:00Z");
-        try (var outcomes = new CloudProductOutcomes(CloudRuntimeSettings.resolve(settings))) {
+        try (var outcomes = CloudProductOutcomes.loopbackFixture(CloudRuntimeSettings.resolve(settings), 256, Clock.systemUTC())) {
             for (var outcome : ConnectionTestResult.Outcome.values()) {
                 outcomes.connection(new ConnectionTestResult("private-source", "private-custom-connector",
                         outcome, List.of(), time.toEpochMilli()));
@@ -112,7 +141,7 @@ class CloudProductOutcomesTest {
         var captured = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
         captured.start();
         log.addAppender(captured);
-        try (var outcomes = new CloudProductOutcomes(CloudRuntimeSettings.resolve(start(server)), 1, Clock.systemUTC())) {
+        try (var outcomes = CloudProductOutcomes.loopbackFixture(CloudRuntimeSettings.resolve(start(server)), 1, Clock.systemUTC())) {
             outcomes.created();
             assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
             outcomes.created();
@@ -164,7 +193,7 @@ class CloudProductOutcomesTest {
         var store = new ScopedPipelineStateStore(scope, () -> null, views, () -> {});
         var member = mock(HazelcastInstance.class);
         when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
-        try (var outcomes = new CloudProductOutcomes(settings, 8, clock);
+        try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 8, clock);
              var publisher = new NativePipelineRunProgressPublisher(mock(), mock(), mock(), () -> {}, member, mock())
                      .withOutcomes(outcomes)) {
             publisher.observeTransitions(scope, store);

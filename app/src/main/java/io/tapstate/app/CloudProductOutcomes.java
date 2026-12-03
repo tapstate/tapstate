@@ -31,6 +31,7 @@ final class CloudProductOutcomes implements AutoCloseable {
     private enum Delivery { ACCEPTED, PERMANENTLY_REJECTED, RETRYABLE }
     private final CloudRuntimeSettings settings;
     private final Clock clock;
+    private final boolean transportAllowed;
     private final Set<String> inFlight = new HashSet<>();
     // Accepted and permanently rejected keys stay suppressed until eviction. Transient failures have a retry deadline.
     private final LinkedHashMap<String, Instant> retryAfter = new LinkedHashMap<>(128, 0.75f, true);
@@ -39,10 +40,16 @@ final class CloudProductOutcomes implements AutoCloseable {
     private final ThreadPoolExecutor sender;
 
     CloudProductOutcomes(CloudRuntimeSettings settings) {
-        this(settings, 256, Clock.systemUTC());
+        this(settings, 256, Clock.systemUTC(), false);
     }
 
-    CloudProductOutcomes(CloudRuntimeSettings settings, int capacity, Clock clock) {
+    static CloudProductOutcomes loopbackFixture(CloudRuntimeSettings settings, int capacity, Clock clock) {
+        return new CloudProductOutcomes(settings, capacity, clock, true);
+    }
+
+    private CloudProductOutcomes(CloudRuntimeSettings settings, int capacity, Clock clock, boolean loopbackFixture) {
+        transportAllowed = CloudRuntimeSettings.permitsCredentialTransport(settings.baseUrl(), loopbackFixture);
+        if (!transportAllowed) LOG.warn("Cloud product events disabled: the control plane endpoint must use HTTPS");
         this.clock = clock;
         this.settings = settings;
         sender = new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(capacity),
@@ -75,6 +82,7 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     private void submit(String event, String occurrence, Instant at, Map<String, Object> params, boolean repeatable) {
+        if (!transportAllowed) return;
         String key = UUID.nameUUIDFromBytes((settings.clusterId() + "/" + event + "/" + occurrence)
                 .getBytes(StandardCharsets.UTF_8)).toString();
         if (repeatable && !reserve(key)) return;

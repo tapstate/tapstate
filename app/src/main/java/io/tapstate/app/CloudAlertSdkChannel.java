@@ -75,7 +75,7 @@ final class CloudAlertSdkChannel implements NotificationChannel {
         if (!binding.scope().clusterId().matches(OBJECT_ID_PATTERN)
                 || origin.getHost() == null || origin.getRawUserInfo() != null || origin.getRawQuery() != null || origin.getRawFragment() != null
                 || !(origin.getPath().isEmpty() || origin.getPath().equals("/"))
-                || !("https".equalsIgnoreCase(origin.getScheme()) || (localFixture && "http".equalsIgnoreCase(origin.getScheme()) && origin.getHost().equals("127.0.0.1")))
+                || !CloudRuntimeSettings.permitsCredentialTransport(origin, localFixture)
                 || token == null || token.isBlank() || token.length() > 4096 || token.codePoints().anyMatch(Character::isISOControl)
                 || trustedAddresses == null || trustedAddresses.length == 0 || trustedAddresses.length > 8
                 || timeout == null || timeout.isZero() || timeout.isNegative() || timeout.compareTo(Duration.ofSeconds(30)) > 0
