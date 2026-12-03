@@ -73,16 +73,18 @@ scanner = job('analyze-fork')
 assert "needs.resolve.outputs.fork == 'true'" in builder
 assert "needs.resolve.outputs.fork == 'true'" in scanner
 assert 'secrets.' not in builder and 'cache:' not in builder
-assert 'mvn -B verify' in builder and 'jacoco:report@jacoco-report-reactor' in builder
+assert 'mvn -B -Dapi.version=1.44 verify' in builder and 'jacoco:report@jacoco-report-reactor' in builder
 assert 'mvn ' not in scanner and 'secrets.SONAR_TOKEN' in scanner
 assert 'github.workflow_sha' in scanner
 assert 'needs.resolve.outputs.head_sha' in builder and 'needs.resolve.outputs.head_sha' in scanner
 assert 'needs.build-fork.outputs.inputs' in scanner
+assert 'merge-multiple: true' in scanner, 'ID downloads must unpack directly into the input directory'
 
 with tempfile.TemporaryDirectory() as temporary:
     work = Path(temporary).resolve()
     source, inputs = work / 'source', work / 'inputs'
     for path in (
+        source / 'benchmarks/src/main/java/StandaloneBenchmark.java',
         source / 'module/src/main/java/Example.java',
         source / 'module/src/test/java/ExampleTest.java',
         source / 'sonar-project.properties',
@@ -93,6 +95,8 @@ with tempfile.TemporaryDirectory() as temporary:
     ):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('fixture')
+    (source / 'pom.xml').write_text('<project><modules><module>module</module></modules></project>')
+    (source / 'module/pom.xml').write_text('<project/>')
     subprocess.run(['git', 'init', '-q'], cwd=source, check=True)
     subprocess.run(['git', 'add', '.'], cwd=source, check=True)
     subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
@@ -135,6 +139,9 @@ with tempfile.TemporaryDirectory() as temporary:
     assert 'sonar.java.test.binaries=' + str(inputs / 'module/target/test-classes') in args
     assert 'sonar.coverage.jacoco.xmlReportPaths=' + str(inputs / 'module/target/site/jacoco/jacoco.xml') in args
     record.unlink()
+    result = subprocess.run(command, env=dict(environment, HEAD_REF='feature/${placeholder}'),
+                            capture_output=True, text=True)
+    assert result.returncode and 'Property interpolation' in result.stderr and not record.exists()
     (inputs / 'sonar-project.properties').write_text('fixture')
     result = subprocess.run(command, env=environment, capture_output=True, text=True)
     assert result.returncode and 'Unexpected scanner input' in result.stderr and not record.exists()

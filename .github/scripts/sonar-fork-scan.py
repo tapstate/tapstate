@@ -5,9 +5,32 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 
-def source_roots(source, kind):
+def reactor_modules(source):
+    # Read only the reactor module paths. Maven configuration is never evaluated
+    # on the scanner runner.
+    pending = [Path(".")]
+    modules = set()
+    while pending:
+        module = pending.pop()
+        if module in modules:
+            continue
+        pom = source / module / "pom.xml"
+        if pom.resolve(strict=True) != pom:
+            raise ValueError(f"Symbolic link in reactor path: {module}")
+        children = ET.parse(pom).findall("./{*}modules/{*}module")
+        for element in children:
+            child = Path((element.text or "").strip())
+            if child == Path(".") or child.is_absolute() or ".." in child.parts:
+                raise ValueError(f"Invalid reactor module path in {module}")
+            pending.append(module / child)
+        modules.add(module)
+    return modules
+
+
+def source_roots(source, modules, kind):
     marker = f"src/{kind}/java/"
     entries = subprocess.check_output(
         ["git", "ls-files", "--stage", "-z", "--", f":(glob)**/{marker}**"],
@@ -18,11 +41,13 @@ def source_roots(source, kind):
         if not entry:
             continue
         metadata, name = entry.split("\t", 1)
+        module = Path(name[:name.index(marker)])
+        if module not in modules:
+            continue
         if metadata.startswith("120000 "):
             raise ValueError(f"Symbolic link in Java source tree: {name}")
         if name.endswith(".java"):
-            module = name[:name.index(marker)]
-            roots.add(Path(module) / marker)
+            roots.add(module / marker)
     return sorted(roots)
 
 
@@ -68,8 +93,9 @@ def scan(source, inputs, temporary):
     if not os.environ.get("SONAR_TOKEN") or not os.environ.get("SONAR_HOST_URL"):
         raise ValueError("Configure SONAR_TOKEN and SONAR_HOST_URL for fork analysis")
     files = artifact_files(inputs)
-    production = source_roots(source, "main")
-    tests = source_roots(source, "test")
+    modules = reactor_modules(source)
+    production = source_roots(source, modules, "main")
+    tests = source_roots(source, modules, "test")
     coverage = [path for path in files if path.name == "jacoco.xml"]
     if not production or not coverage:
         raise ValueError("Fork analysis requires Java sources and JaCoCo coverage")
@@ -98,6 +124,9 @@ def scan(source, inputs, temporary):
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=temporary,
                                      suffix=".properties") as settings:
         for name, value in parameters.items():
+            # SonarScanner expands property placeholders before analysis.
+            if "${" in value:
+                raise ValueError(f"Property interpolation is not allowed in {name}")
             escaped = value.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
             settings.write(f"{name}={escaped}\n")
         settings.flush()
@@ -109,5 +138,5 @@ def scan(source, inputs, temporary):
 if __name__ == "__main__":
     try:
         scan(*(Path(value).resolve(strict=True) for value in sys.argv[1:]))
-    except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (KeyError, OSError, ValueError, ET.ParseError, subprocess.CalledProcessError) as error:
         sys.exit(f"Fork Sonar analysis failed: {error}")
