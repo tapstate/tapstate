@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import com.sun.jdi.LongValue;
 import com.sun.jdi.ObjectReference;
 import com.sun.jdi.StringReference;
 import com.sun.jdi.VirtualMachine;
@@ -50,15 +51,20 @@ class ThreeLayerSharedCaptureIT {
     @Test @Timeout(300)
     void everyMemberEndsTheOriginalSharedTenuresWithoutResettingTheUnrelatedReaderOrLosingAQuietTable() throws Exception {
         // Exercise owner replacement with complete old keys in the shared capture.
-        multiMemberSharedRecovery(false, true);
+        multiMemberSharedRecovery(false, true, false);
     }
 
     @Test @Timeout(300)
     void completedMultiMemberSharedRecoveryStillExposesTheStoppedReaders() throws Exception {
-        multiMemberSharedRecovery(true, false);
+        multiMemberSharedRecovery(true, false, false);
     }
 
-    private void multiMemberSharedRecovery(boolean stopAfterRecovery, boolean preImage) throws Exception {
+    @Test @Timeout(180)
+    void aReaderStartsWhenItsSharedOriginPublishesBeforeThePlanningDeadline() throws Exception {
+        multiMemberSharedRecovery(false, true, true);
+    }
+
+    private void multiMemberSharedRecovery(boolean stopAfterRecovery, boolean preImage, boolean checkOriginDeadline) throws Exception {
         String suffix=UUID.randomUUID().toString().replace("-","");String clusterId="shared-members-"+suffix;
         String configDb="members_cfg_"+suffix,cacheDb="members_cache_"+suffix,configUri=CONFIG.getReplicaSetUrl(configDb);
         String sourceUri=DATA.getReplicaSetUrl("members_source_"+suffix),secondUri=DATA.getReplicaSetUrl("members_second_"+suffix);
@@ -71,7 +77,8 @@ class ThreeLayerSharedCaptureIT {
                 var cluster=PartitionableCluster.startPrepared(configUri,clusterId,nodes,NativeMongoStorageFixture.USER,NativeMongoStorageFixture.PASSWORD,
                         List.of("--tapstate.hz.jet.cooperative-thread-count=2","--SDK_STATUS_SENDER_ENABLED=false",
                                 "--logging.level.io.tapstate.app.HazelcastOperatorReadiness=DEBUG","--logging.level.io.tapstate.app.PipelineActuationOwnership=DEBUG",
-                                "--tapstate.connectors.seed-dir="+work.resolve("no-member-seeds")))) {
+                                "--tapstate.connectors.seed-dir="+work.resolve("no-member-seeds")),
+                        checkOriginDeadline ? List.of("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0") : List.of())) {
             for(String node:nodes) {
                 Await.until(node+" to admit the original native business storage",BOUND,
                         () -> "READY".equals(cluster.member(node).storageStatus().get("businessPhase")),() -> String.valueOf(cluster.member(node).storageStatus()));
@@ -92,15 +99,16 @@ class ThreeLayerSharedCaptureIT {
             control.apply(resources);control.discoverSchema("input","mongodb",sourceSettings(sourceUri, preImage));
             control.discoverSchema("second","mongodb",sourceSettings(secondUri, preImage));
             control.lifecycle("reader_c",LifecycleVerb.START);awaitRows(mongo,second,c,"items",BOUND);
-            boolean overlap = preImage && Boolean.getBoolean("tapstate.e2e.probe.pending-shared-origin");
+            boolean overlap = checkOriginDeadline || preImage && Boolean.getBoolean("tapstate.e2e.probe.pending-shared-origin");
             if (overlap) {
-                startDuringOriginPublication(cluster, nodes, control, configClient.getDatabase(configDb));
+                startDuringOriginPublication(cluster, nodes, control, configClient.getDatabase(configDb), checkOriginDeadline);
             } else {
                 control.lifecycle("reader_a", LifecycleVerb.START);
             }
             awaitRows(mongo,source,a,BOUND);awaitRows(mongo,source,a,"quiet",BOUND);awaitRows(mongo,second,a,"items",BOUND);
             if (!overlap) control.lifecycle("reader_b",LifecycleVerb.START);
             awaitRows(mongo,source,b,BOUND);awaitRows(mongo,source,b,"quiet",BOUND);
+            if (checkOriginDeadline) return;
             var cache=cacheClient.getDatabase(cacheDb);var config=configClient.getDatabase(configDb);
             String canonical=membership(cache,"reader_b","input").get("_id",Document.class).getString("chain");
             String keptChain=membership(cache,"reader_c","second").get("_id",Document.class).getString("chain");
@@ -849,7 +857,7 @@ class ThreeLayerSharedCaptureIT {
     }
 
     private static void startDuringOriginPublication(PartitionableCluster cluster, List<String> nodes,
-            ControlPlane control, MongoDatabase config) throws Exception {
+            ControlPlane control, MongoDatabase config, boolean atDeadline) throws Exception {
         var pending = new Document("ownerKind", "CHAIN").append("generation", 1L).append("originGeneration", 0L);
         var scopes = config.getCollection("pdk_note_scopes");
         assertThat(scopes.countDocuments(pending)).isZero();
@@ -871,24 +879,34 @@ class ThreeLayerSharedCaptureIT {
                 for (var debugger : debuggers) {
                     EventSet events = debugger.eventQueue().remove(50);
                     if (events == null) continue;
-                    try {
-                        for (var event : events) {
-                            if (!(event instanceof BreakpointEvent hit)) continue;
-                            var token = (ObjectReference) hit.thread().frame(0).getArgumentValues().getFirst();
-                            var owner = objectField(token, "owner");
-                            var namespace = ((StringReference) objectField(owner, "namespace")).value();
-                            var selector = new Document(pending).append("_id.namespace", namespace);
-                            if (scopes.find(selector).first() == null) continue;
-                            debuggers.forEach(vm -> vm.eventRequestManager().breakpointRequests().forEach(EventRequest::disable));
-                            String publisher = nodes.get(debuggers.indexOf(debugger));
-                            System.out.println("probe: held the origin publisher on " + publisher + " at " + namespace);
-                            String peer = nodes.stream().filter(node -> !node.equals(publisher)).findFirst().orElseThrow();
-                            startReaderOnAnotherMember(debugger, cluster.member(peer));
-                            return;
+                    for (var event : events) {
+                        if (!(event instanceof BreakpointEvent hit)) continue;
+                        var token = (ObjectReference) hit.thread().frame(0).getArgumentValues().getFirst();
+                        var owner = objectField(token, "owner");
+                        var namespace = ((StringReference) objectField(owner, "namespace")).value();
+                        var selector = new Document(pending).append("_id.namespace", namespace);
+                        if (scopes.find(selector).first() == null) continue;
+                        debuggers.forEach(vm -> vm.eventRequestManager().breakpointRequests().forEach(EventRequest::disable));
+                        String publisher = nodes.get(debuggers.indexOf(debugger));
+                        System.out.println("probe: held the origin publisher on " + publisher + " at " + namespace);
+                        String peer = nodes.stream().filter(node -> !node.equals(publisher)).findFirst().orElseThrow();
+                        var reader = cluster.member(peer);
+                        if (atDeadline) {
+                            startReaderAtOriginDeadline(debuggers, debugger, events, reader, scopes, namespace);
+                            Await.until("reader_a to start after its original origin wait expired", BOUND, () -> {
+                                assertThat(reader.failureCode("reader_a")).isEmpty();
+                                return reader.state("reader_a").filter(PipelineState.RUNNING::equals).isPresent();
+                            }, () -> reader.state("reader_a").toString());
+                        } else {
+                            try {
+                                startReaderOnAnotherMember(debugger, reader);
+                            } finally {
+                                events.resume();
+                            }
                         }
-                    } finally {
-                        events.resume();
+                        return;
                     }
+                    events.resume();
                 }
             }
             throw new AssertionError("The fixture did not observe a reserved input origin about to be published");
@@ -898,11 +916,7 @@ class ThreeLayerSharedCaptureIT {
     }
 
     private static void startReaderOnAnotherMember(VirtualMachine publisher, ControlPlane peer) throws Exception {
-        var preparer = publisher.classesByName("io.tapstate.app.PipelineFirstStatePreparer").getFirst();
-        var location = preparer.methodsByName("prepareDeferred").getFirst().location();
-        var request = publisher.eventRequestManager().createBreakpointRequest(location);
-        request.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
-        request.enable();
+        var request = breakpoint(publisher, "PipelineFirstStatePreparer", "prepareDeferred");
         var contenders = new ArrayList<EventSet>();
         try {
             peer.lifecycle("reader_a", LifecycleVerb.START);
@@ -930,6 +944,79 @@ class ThreeLayerSharedCaptureIT {
             request.disable();
             contenders.forEach(EventSet::resume);
         }
+    }
+
+    private static void startReaderAtOriginDeadline(List<VirtualMachine> debuggers, VirtualMachine publisher,
+            EventSet publication, ControlPlane peer, MongoCollection<Document> scopes, String namespace) throws Exception {
+        var local = breakpoint(publisher, "PipelineFirstStatePreparer", "prepareDeferred");
+        var remote = debuggers.stream().filter(vm -> vm != publisher)
+                .map(vm -> breakpoint(vm, "PipelineConnectorExecutions", "waitForPlanningOrigin")).toList();
+        var contenders = new ArrayList<EventSet>();
+        try {
+            peer.lifecycle("reader_a", LifecycleVerb.START);
+            long setupDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            long firstWait = 0;
+            VirtualMachine reader = null;
+            while (System.nanoTime() < setupDeadline) {
+                for (var vm : debuggers) {
+                    var events = vm.eventQueue().remove(50);
+                    if (events == null) continue;
+                    try {
+                        for (var event : events) {
+                            if (!(event instanceof BreakpointEvent hit)
+                                    || (!hit.request().equals(local) && !remote.contains(hit.request()))) continue;
+                            var frame = hit.thread().frame(0);
+                            var argument = (ObjectReference) frame.getArgumentValues().getFirst();
+                            var intent = vm == publisher ? objectField(argument, "intent") : argument;
+                            var pipeline = (StringReference) objectField(objectField(intent, "scope"), "pipelineId");
+                            if (!"reader_a".equals(pipeline.value())) continue;
+                            if (hit.request().equals(local)) {
+                                contenders.add(events);
+                                break;
+                            }
+                            var pending = (ObjectReference) frame.getArgumentValues().get(1);
+                            var chain = (StringReference) objectField(objectField(pending, "preparation"), "canonicalChainId");
+                            if (!namespace.equals("pdk.chain." + chain.value())) continue;
+                            long observed = System.nanoTime();
+                            if (reader == null) {
+                                reader = vm;
+                                firstWait = observed;
+                            } else if (vm == reader) {
+                                var executions = frame.thisObject();
+                                long budget = ((LongValue) executions.getValue(
+                                        executions.referenceType().fieldByName("captureWaitNanos"))).value();
+                                remote.forEach(EventRequest::disable);
+                                publication.resume();
+                                var published = new Document("_id.namespace", namespace).append("originGeneration", 1L);
+                                Await.until("the held publisher to commit the matching origin", Duration.ofSeconds(10),
+                                        () -> scopes.find(published).first() != null, published::toJson);
+                                // Wait registration happened between the first breakpoint and this retry.
+                                assertThat(System.nanoTime() - firstWait).as("elapsed at publication").isLessThan(budget);
+                                Await.until("the reader's original wait to expire", Duration.ofNanos(budget).plusSeconds(2),
+                                        () -> System.nanoTime() - observed >= budget, () -> "reader_a still held");
+                                return;
+                            }
+                        }
+                    } finally {
+                        if (!contenders.contains(events)) events.resume();
+                    }
+                }
+                assertThat(peer.failureCode("reader_a")).isEmpty();
+            }
+            throw new AssertionError("The fixture did not observe two planning waits for reader_a's matching origin");
+        } finally {
+            local.disable();
+            remote.forEach(EventRequest::disable);
+            contenders.forEach(EventSet::resume);
+        }
+    }
+
+    private static EventRequest breakpoint(VirtualMachine debugger, String type, String method) {
+        var location = debugger.classesByName("io.tapstate.app." + type).getFirst().methodsByName(method).getFirst().location();
+        var request = debugger.eventRequestManager().createBreakpointRequest(location);
+        request.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
+        request.enable();
+        return request;
     }
 
     private static ObjectReference objectField(ObjectReference object, String field) {

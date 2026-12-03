@@ -481,7 +481,8 @@ class PipelineConnectorExecutionsTest {
     @Test
     void planningOriginUsesTheExistingWaitAndFencesAReplacedOrStoppedStart() {
         var f = new Fixture();
-        var pending = new PipelineConnectorExecutions.OriginPending(retainPreFixCapture(f, SOURCE));
+        var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, CHAIN), 1);
+        var pending = new PipelineConnectorExecutions.OriginPending(retainPreFixCapture(f, SOURCE), token);
         var next = intent(SCOPE, START.intentRevision() + 1, PipelineState.RUNNING);
         var stopped = intent(SCOPE, next.intentRevision() + 1, PipelineState.STOPPED);
         when(f.intents.loadForActuation(SCOPE.pipelineId()))

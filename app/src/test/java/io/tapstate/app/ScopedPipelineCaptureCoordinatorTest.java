@@ -1921,6 +1921,59 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @Test void planningCanRetryWhenTheOriginPublishedBetweenTheEmptyReadAndExpiryDecision() {
+        try (var f = new Fixture(List.of("input"), 8, ReadMode.SNAPSHOT_AND_CDC, Duration.ofSeconds(10), "mongodb")) {
+            var captureId = SourceCaptureIdentity.sharedCapture(SHARED_CHAIN);
+            var prepared = new CapturePreparation(BUSINESS, CapturePreparation.Mode.SHARED_SRS, SHARED_CHAIN, captureId,
+                    SourceCaptureIdentity.physical(f.source.connector(), f.source.config()), UUID.randomUUID().toString());
+            when(f.configuration.guardedBy(any())).thenReturn(f.configuration);
+            when(f.configuration.read(BUSINESS, captureId)).thenReturn(Optional.of(prepared));
+
+            var pass = mock(PipelineConvergencePass.class);
+            when(pass.scope()).thenReturn(SCOPE);
+            var intent = mock(PipelineIntentSnapshot.class);
+            when(intent.scope()).thenReturn(SCOPE);
+            var intentStore = mock(PipelineIntentStore.class);
+            when(intentStore.guardedBy(any())).thenReturn(intentStore);
+            var elapsed = new AtomicLong();
+            var captureWait = Duration.ofSeconds(30);
+            var executions = new PipelineConnectorExecutions(intentStore, f.configuration, f.notes, f.sources,
+                    f.connectors, ignored -> false, captureWait, elapsed::get);
+            var token = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, SHARED_CHAIN), 1);
+            var origin = ConnectorNoteOrigin.capture("mongodb", "a".repeat(64), f.source.config());
+            var published = new AtomicReference<RequiredNoteOrigin>();
+            when(f.configuration.inspectSharedOrigin(eq(BUSINESS), eq("input"), anyString(), anyString(), anyString()))
+                    .thenAnswer(call -> Optional.ofNullable(published.get()));
+            when(f.notes.originIfPresent(token)).thenAnswer(call -> Optional.ofNullable(published.get()));
+            when(f.connectors.resolveRetained(f.notes, token, origin)).thenCallRealMethod();
+            var srs = f.sources.srs(BUSINESS, () -> {});
+            when(srs.consumers().find(f.streamingContext.key())).thenReturn(Optional.empty());
+
+            var artifacts = f.snapshot();
+            var discovered = f.models();
+            Runnable plan = () -> f.coordinator.retainedPlanningModels(pass, artifacts, discovered, guard -> false);
+            Runnable converge = () -> {
+                try {
+                    plan.run();
+                } catch (PipelineConnectorExecutions.OriginPending pending) {
+                    throw executions.waitForPlanningOrigin(intent, pending, () -> {});
+                }
+            };
+            when(intentStore.loadForActuation(SCOPE.pipelineId())).thenReturn(Optional.of(intent));
+            assertThatThrownBy(converge::run).isInstanceOf(RingNotOpenYet.class);
+
+            elapsed.set(captureWait.toNanos() - 1);
+            when(intentStore.loadForActuation(SCOPE.pipelineId())).thenAnswer(call -> {
+                published.set(origin);
+                elapsed.incrementAndGet();
+                return Optional.of(intent);
+            });
+            assertThatThrownBy(converge::run).isInstanceOf(RingNotOpenYet.class);
+            plan.run();
+            verify(f.connectors).resolveRetained(f.notes, token, origin);
+        }
+    }
+
     @Test void retainedPlanningUsesOnlyThisConsumersExactPinAndNeverReplacesItsTargetInputsWithNewSamples() {
         try(var f=new Fixture(List.of("input"),8,ReadMode.SNAPSHOT_AND_CDC,Duration.ofSeconds(10),"mongodb")) {
             var observed=new SourceTable("orders",List.of(new SourceField("new-sample","STRING(20480)")),List.of(),List.of());

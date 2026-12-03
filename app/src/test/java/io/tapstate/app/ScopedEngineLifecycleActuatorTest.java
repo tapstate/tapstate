@@ -124,7 +124,7 @@ class ScopedEngineLifecycleActuatorTest {
     @Test void aPendingPlanningOriginDefersBeforeTakingAnExecutionAndRetriesTheSameStart() {
         when(engine.captureRun("p")).thenReturn(Optional.empty());
         var executions = mock(PipelineConnectorExecutions.class);
-        var pending = new PipelineConnectorExecutions.OriginPending(mock(CapturePreparation.class));
+        var pending = new PipelineConnectorExecutions.OriginPending(mock(CapturePreparation.class), mock(RequiredNoteScope.class));
         when(dags.prepareStart(pass, "cache")).thenThrow(pending).thenReturn(preparation);
         when(executions.waitForPlanningOrigin(eq(pass.intent()), eq(pending), any()))
                 .thenReturn(new RingNotOpenYet(new io.tapstate.runtime.srs.CaptureId("shared-capture")));
@@ -146,7 +146,7 @@ class ScopedEngineLifecycleActuatorTest {
     @Test void aPendingPlanningOriginStillRefusesAStartWithACarryingJob() {
         var executions = mock(PipelineConnectorExecutions.class);
         when(dags.prepareStart(pass, "cache"))
-                .thenThrow(new PipelineConnectorExecutions.OriginPending(mock(CapturePreparation.class)));
+                .thenThrow(new PipelineConnectorExecutions.OriginPending(mock(CapturePreparation.class), mock(RequiredNoteScope.class)));
         var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
                 ConnectorReadiness.NONE, Clock.systemUTC(), ports(executions), submissions);
 

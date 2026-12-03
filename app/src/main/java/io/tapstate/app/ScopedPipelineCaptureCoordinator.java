@@ -216,7 +216,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     if (original.canonicalChainId().equals(canonical)
                             && PipelineConnectorExecutions.initialOriginCanBePending(token, original)
                             && configured.guardedBy(guard).read(stores.scope(), original.captureId()).filter(original::equals).isPresent()
-                            && notes.open(token.owner()).equals(token)) return new PipelineConnectorExecutions.OriginPending(original);
+                            && notes.open(token.owner()).equals(token)) return new PipelineConnectorExecutions.OriginPending(original, token);
                     return PipelineConnectorExecutions.noteScopeUnavailable();
                 }) : notes.origin(token);
         if (held != null && !held.sha256().equals(origin.artifactHash())) throw refused();
