@@ -341,6 +341,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                     + "Each relation is a nested Builder relation node with id, source, table, type (flatten, sub_array, or sub_doc), primaryKey (child key fields), arrayKey (the array identity fields), conditions (one childKey/parentKey pair per join key), transforms, and children. "
                     + "Use type sub_array for one-to-many relationships; put the complete composite relationship in conditions, pairing every child field with its parent field. Put further related tables in children under their actual parent relation. "
                     + "For a map transform, config.map.fields is an array of {id, outputField, ruleType, value}; use ruleType rename and value $<sourceField> to copy a source field, and set passthroughUnlisted to true to keep every other field. "
+                    + "Preserve config.map.softDelete exactly when present, including when fields is empty, unless the user asks to change or remove it. Remove the property to clear the soft-delete marker. "
                     + "For a union transform, config.union.from is an array of additional source-qualified table references such as sourceId.table. Use only tables in the supplied schema inventory and do not repeat an input already present in currentWizard. "
                     + "For a root-table row filter, add a filter step to root.transforms with a valid expression using the named field and value. "
                     + "Use only the supplied PostgreSQL and MySQL source/table/field inventory. Never invent a missing field, value, table, or destination. "
@@ -386,6 +387,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                 List.of("id", "outputField", "ruleType", "value"));
         Map<String, Object> mapConfig = schemaObject(Map.of(
                 "fields", schemaArray(mapRule),
+                "softDelete", Map.of(JSON_TYPE, JSON_STRING, JSON_DESCRIPTION, "Optional soft-delete marker column."),
                 "passthroughUnlisted", Map.of(JSON_TYPE, "boolean", JSON_DESCRIPTION, "Set true to preserve source fields without an explicit mapping rule.")),
                 List.of("fields", "passthroughUnlisted"));
         Map<String, Object> unionConfig = schemaObject(Map.of(

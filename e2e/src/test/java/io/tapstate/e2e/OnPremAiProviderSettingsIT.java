@@ -4,6 +4,8 @@ import com.sun.net.httpserver.HttpServer;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.control.core.AiProviderClient;
+import io.tapstate.control.core.AiProviderSettings;
 import io.tapstate.control.core.OpenAiCompatibleClient;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
@@ -22,10 +24,13 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -67,6 +72,104 @@ class OnPremAiProviderSettingsIT {
 
     private record ReplyExample(String request, String reply, String explanation) { }
 
+    @Test void assistantRewriteKeepsAMarkerOnlyMapThroughDraftPublication() throws Exception {
+        AiProviderClient provider = new AiProviderClient() {
+            @Override public void check(AiProviderSettings settings) { }
+
+            @Override public Optional<Map<String, Object>> propose(AiProviderSettings settings,
+                    List<Map<String, String>> messages, Map<String, Object> context, Consumer<String> text) {
+                Map<String, Object> candidate = new LinkedHashMap<>();
+                ((Map<?, ?>) context.get("currentWizard")).forEach((key, value) -> candidate.put((String) key, value));
+                candidate.put("destinationTable", "orders_archive");
+                return Optional.of(candidate);
+            }
+        };
+        try (var storage = PreparedNativeStore.create();
+                var configuration = MongoConfigurationDomain.open(
+                        new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)), storage.clusterId());
+                var cache = MongoCacheDomain.connect(configuration.bindings().load().orElseThrow().cache(),
+                        Duration.ofSeconds(5), "assistant-soft-delete");
+                var server = InProcessServer.startPrepared(storage, List.of(), provider)) {
+            seedOrderSources(configuration, cache);
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            var root = Map.of("id", "root", "sourceId", "orders_src", "table", "orders",
+                    "key", List.of("id"), "preTransforms", List.of());
+            var markerOnly = Map.of("id", "mark-deleted", "type", "map", "fields", Map.of(), "softDelete", "is_deleted");
+            control.createPipelineDraft("orders", orderDraft(root, "orders", markerOnly));
+            control.sourceRequest("PUT", "/api/ai-provider-settings",
+                    Map.of("providerId", "openai-compatible", "model", "test-model", "apiKey", "test-key"), null, 204);
+
+            String endpoint = "/api/pipelines/orders/draft";
+            String stream = control.sourceRequest("POST", endpoint + ":assistant", Map.of("revision", 1,
+                    "messages", List.of(Map.of("role", "user", "text", "Rename the destination to orders_archive"))), null, 200).body();
+            var proposal = stream.lines().filter(line -> line.startsWith("data: {"))
+                    .map(line -> (Map<?, ?>) JsonReader.parse(line.substring("data: ".length())))
+                    .filter(event -> "data-proposal".equals(event.get("type"))).findFirst().orElseThrow(() -> new AssertionError(stream));
+            var candidate = (Map<?, ?>) ((Map<?, ?>) proposal.get("data")).get("candidateWizard");
+            assertThat(candidate.get("destinationTable")).isEqualTo("orders_archive");
+
+            var validated = validateCandidate(control, endpoint, 1, candidate);
+            var validatedCandidate = (Map<?, ?>) validated.get("candidateWizard");
+            var mapConfig = assistantMapConfig(validatedCandidate);
+            assertThat(mapConfig.get("fields")).isEqualTo(List.of());
+            assertThat(mapConfig.get("softDelete")).isEqualTo("is_deleted");
+            assertThat(((Map<?, ?>) validated.get("diff")).get("after")).asString().contains("soft_delete: is_deleted");
+
+            var savedMap = Map.of("id", "mark-deleted", "type", "map", "fields", Map.of(),
+                    "softDelete", mapConfig.get("softDelete"));
+            control.sourceRequest("PUT", endpoint, orderDraft(root, validatedCandidate.get("destinationTable"), savedMap), "\"1\"", 200);
+            assertThat(((Map<?, ?>) control.pipelineDraft("orders").orElseThrow().get("wizard")).get("transforms"))
+                    .isEqualTo(List.of(markerOnly));
+            control.sourceRequest("POST", endpoint + ":publish", Map.of("revision", 2), null, 200);
+            assertThat(control.artifact("orders").orElseThrow().canonicalForm()).contains("orders_archive", "soft_delete: is_deleted");
+
+            // This proposal is a complete replacement. Removing the key is an explicit edit.
+            assistantMapConfig(validatedCandidate).remove("softDelete");
+            var cleared = validateCandidate(control, endpoint, 2, validatedCandidate);
+            var clearedCandidate = (Map<?, ?>) cleared.get("candidateWizard");
+            assertThat(assistantMapConfig(clearedCandidate).containsKey("softDelete")).isFalse();
+            assertThat(((Map<?, ?>) cleared.get("diff")).get("after")).asString().doesNotContain("soft_delete:");
+
+            var clearedMap = Map.of("id", "mark-deleted", "type", "map", "fields", Map.of());
+            control.sourceRequest("PUT", endpoint, orderDraft(root, clearedCandidate.get("destinationTable"), clearedMap), "\"2\"", 200);
+            var clearedWireMap = new LinkedHashMap<String, Object>(clearedMap);
+            clearedWireMap.put("softDelete", null);
+            assertThat(((Map<?, ?>) control.pipelineDraft("orders").orElseThrow().get("wizard")).get("transforms"))
+                    .isEqualTo(List.of(clearedWireMap));
+            control.sourceRequest("POST", endpoint + ":publish", Map.of("revision", 3), null, 200);
+            assertThat(control.artifact("orders").orElseThrow().canonicalForm()).doesNotContain("soft_delete:");
+        }
+    }
+
+    private static Map<String, Object> orderDraft(Map<String, ?> root, Object table, Map<String, ?> transform) {
+        return Map.of("pipelineId", "orders", "mode", "wizard", "wizard", Map.of("root", root,
+                "related", List.of(), "transforms", List.of(transform), "output", Map.of("kind", "atlas",
+                        "config", Map.of("sourceId", "destination", "table", table, "writeMode", "upsert"))));
+    }
+
+    private static Map<?, ?> validateCandidate(ControlPlane control, String endpoint, int revision, Map<?, ?> candidate) {
+        String response = control.sourceRequest("POST", endpoint + ":assistant-validate",
+                Map.of("revision", revision, "candidateWizard", candidate), null, 200).body();
+        var result = (Map<?, ?>) JsonReader.parse(response);
+        assertThat(result.get("valid")).as(response).isEqualTo(true);
+        return result;
+    }
+
+    private static Map<?, ?> assistantMapConfig(Map<?, ?> candidate) {
+        var step = (Map<?, ?>) ((List<?>) candidate.get("transforms")).getFirst();
+        return (Map<?, ?>) ((Map<?, ?>) step.get("config")).get("map");
+    }
+
+    private static void seedOrderSources(MongoConfigurationDomain configuration, MongoCacheDomain cache) {
+        configuration.artifacts().save(new SourceResource("orders_src", null, "mysql", Map.of(), SourceMode.CDC, null, null, null));
+        configuration.artifacts().save(new SourceResource("destination", null, "mongodb", Map.of(), null, null, null, null));
+        var orderFields = List.of(new SourceField("id", "integer"));
+        cache.schemas(configuration.bindings().cachePreparation().orElseThrow().businessScope(), () -> {})
+                .save(new DiscoveredSourceModel("orders_src", "mysql", 1,
+                        new SourceModel(List.of(new SourceTable("orders", orderFields, List.of("id"), List.of())))));
+    }
+
     @Test void forwardsReplyLanguageGuidanceAndKeepsTheProposalReviewable() throws Exception {
         String reportedRequest = "I would like to create an enriched order table";
         var examples = List.of(
@@ -98,12 +201,7 @@ class OnPremAiProviderSettingsIT {
                 var cache = MongoCacheDomain.connect(configuration.bindings().load().orElseThrow().cache(),
                         Duration.ofSeconds(5), "assistant-reply-language");
                 var client = HttpClient.newHttpClient()) {
-            configuration.artifacts().save(new SourceResource("orders_src", null, "mysql", Map.of(), SourceMode.CDC, null, null, null));
-            configuration.artifacts().save(new SourceResource("destination", null, "mongodb", Map.of(), null, null, null, null));
-            var orderFields = List.of(new SourceField("id", "integer"));
-            cache.schemas(configuration.bindings().cachePreparation().orElseThrow().businessScope(), () -> {})
-                    .save(new DiscoveredSourceModel("orders_src", "mysql", 1,
-                            new SourceModel(List.of(new SourceTable("orders", orderFields, List.of("id"), List.of())))));
+            seedOrderSources(configuration, cache);
 
             var endpoint = URI.create("http://127.0.0.1:" + upstream.getAddress().getPort() + "/v1");
             var constructor = OpenAiCompatibleClient.class.getDeclaredConstructor(Function.class);

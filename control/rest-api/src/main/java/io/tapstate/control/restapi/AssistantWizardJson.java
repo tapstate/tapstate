@@ -29,6 +29,7 @@ final class AssistantWizardJson {
     private static final String CONDITIONS = "conditions";
     private static final String CHILD_KEY = "childKey";
     private static final String FIELDS = "fields";
+    private static final String SOFT_DELETE = "softDelete";
     private AssistantWizardJson() { }
     static void validateViewShape(Map<String, Object> view) {
         requireList(view, "relations");
@@ -228,7 +229,9 @@ final class AssistantWizardJson {
         String type = text(step.get("type"));
         Map<String, Object> fields = object(step.get(FIELDS));
         Map<String, Object> config = "map".equals(type)
-                ? Map.of(FIELDS, readMapRules(step.get("id"), fields), "passthroughUnlisted", true) : fields;
+                ? withSoftDelete(Map.of(FIELDS, readMapRules(step.get("id"), fields), "passthroughUnlisted", true),
+                        step.get(SOFT_DELETE))
+                : fields;
         return Map.of("id", text(step.get("id")), "name", type, "type", type, "enabled", true,
                 CONFIG, Map.of(type, config));
     }
@@ -261,7 +264,17 @@ final class AssistantWizardJson {
         String type = text(step.get("type"));
         if (!List.of("filter", "map", "unwind", "js", "union").contains(type)) throw new IllegalArgumentException("unsupported transform kind");
         Map<String, Object> config = object(object(step.get(CONFIG)).get(type));
-        return Map.of("id", candidateId(step.get("id")), "type", type, FIELDS, writeTransformFields(type, config));
+        var wire = Map.<String, Object>of("id", candidateId(step.get("id")), "type", type,
+                FIELDS, writeTransformFields(type, config));
+        return "map".equals(type) ? withSoftDelete(wire, config.get(SOFT_DELETE)) : wire;
+    }
+    private static Map<String, Object> withSoftDelete(Map<String, Object> value, Object raw) {
+        if (raw == null) return value;
+        if (!(raw instanceof String marker)) throw new IllegalArgumentException("softDelete must be a string");
+        if (marker.isBlank()) return value;
+        var result = new LinkedHashMap<>(value);
+        result.put(SOFT_DELETE, marker);
+        return result;
     }
     private static String candidateId(Object value) {
         String id = text(value);

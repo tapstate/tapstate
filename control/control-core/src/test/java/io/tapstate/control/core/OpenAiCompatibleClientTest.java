@@ -392,7 +392,10 @@ class OpenAiCompatibleClientTest {
             assertThat(((Map<?, ?>) inputsSchema.get("items")).get("type")).isEqualTo("string");
             assertThat(unionSchema.get("required")).isEqualTo(List.of("from"));
             Map<?, ?> mapSchema = (Map<?, ?>) ((Map<?, ?>) configSchema.get("properties")).get("map");
-            Map<?, ?> fieldsSchema = (Map<?, ?>) ((Map<?, ?>) mapSchema.get("properties")).get("fields");
+            Map<?, ?> mapProperties = (Map<?, ?>) mapSchema.get("properties");
+            assertThat(((Map<?, ?>) mapProperties.get("softDelete")).get("type")).isEqualTo("string");
+            assertThat(mapSchema.get("required")).isEqualTo(List.of("fields", "passthroughUnlisted"));
+            Map<?, ?> fieldsSchema = (Map<?, ?>) mapProperties.get("fields");
             Map<?, ?> ruleSchema = (Map<?, ?>) ((Map<?, ?>) fieldsSchema.get("items")).get("properties");
             assertThat(((List<?>) ((Map<?, ?>) ruleSchema.get("ruleType")).get("enum")).toString())
                     .contains("delete", "rename", "compute", "literal");
@@ -400,6 +403,8 @@ class OpenAiCompatibleClientTest {
                     .map(item -> (Map<?, ?>) item).filter(item -> "system".equals(item.get("role")))
                     .map(item -> (String) item.get("content")).findFirst().orElseThrow();
             assertThat(systemPrompt).contains("passthroughUnlisted", "ruleType", "$<sourceField>");
+            assertThat(systemPrompt).contains("Preserve config.map.softDelete exactly when present",
+                    "Remove the property to clear the soft-delete marker");
             assertThat(systemPrompt).contains("language of the latest user request",
                     "unless the user explicitly requests another reply language", identifierGuidance);
             assertThat(systemPrompt).contains("Bundled DSL semantics", "CEL boolean predicate",
