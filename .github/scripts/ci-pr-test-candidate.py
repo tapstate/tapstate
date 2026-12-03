@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""Compare a read-only PR test candidate with the existing CI shard plan."""
+
+import argparse
+import ast
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+
+RULE_REVISION = '2026-12-03-r1'
+JAVA_PROBE = Path(__file__).resolve().with_name('JavaTestImpact.java')
+CLASSIFICATION = JAVA_PROBE.parent.parent / 'ci-test-classification.candidate.json'
+BENCHMARK_COMMAND = 'python3 -B -m unittest discover -s benchmarks/src/test'
+SHA = re.compile(r'[0-9a-f]{40}')
+HUNK = re.compile(r'^@@ -[0-9,]+ \+(\d+)(?:,(\d+))? @@', re.M)
+JAVA_TEST = re.compile(r'(?:Test.*|.*(?:Tests?|TestCase|IT|ITCase)|IT.*)\.java')
+BENCHMARK_TEST = re.compile(r'benchmarks/src/test/(?:[^/]+/)*test_[^/]+\.py')
+PACKAGE = re.compile(r'^\s*package\s+([\w.]+)\s*;', re.M)
+
+
+def git(root, *args):
+    return subprocess.check_output(
+        ['git', '-C', str(root), *args], text=True, stderr=subprocess.PIPE, timeout=30)
+
+
+def source(root, sha, path):
+    return git(root, 'show', f'{sha}:{path}')
+
+
+def resolve_inputs(root, event, baseline):
+    if event.get('event') != 'pull_request' or event.get('event_payload_complete') is not True:
+        raise ValueError('A complete pull-request event receipt is required.')
+    pr = event['pull_request']
+    base, head = pr['base_sha'], pr['head_sha']
+    checkout, tree = event['checkout_sha'], event['checkout_tree']
+    if not all(isinstance(value, str) and SHA.fullmatch(value) for value in (base, head, checkout, tree)):
+        raise ValueError('Expected full hexadecimal PR, checkout, and tree identities.')
+    if baseline['source_sha'] != checkout or baseline['selection'] != 'fast-reactor':
+        raise ValueError('Baseline must be the fast-reactor plan for this exact checkout.')
+
+    merge_bases = git(root, 'merge-base', '--all', base, head).split()
+    if len(merge_bases) != 1:
+        raise ValueError('A unique PR merge base is required.')
+    try:
+        parents = git(root, 'show', '-s', '--format=%P', checkout).split()
+    except subprocess.CalledProcessError:
+        if event.get('checkout_parents') != [base, head] or git(root, 'rev-parse', f'{head}^{{tree}}').strip() != tree:
+            raise ValueError('Archived checkout cannot be read and its tree differs from PR head.') from None
+        read_sha = head
+        checkout_evidence = 'archived_checkout_tree_equals_head_tree'
+    else:
+        if checkout != head and parents != [base, head]:
+            raise ValueError('The tested commit is neither PR head nor the PR merge checkout.')
+        if git(root, 'rev-parse', f'{checkout}^{{tree}}').strip() != tree:
+            raise ValueError('Checkout tree differs from the event receipt.')
+        read_sha = checkout
+        checkout_evidence = 'checkout_commit'
+    return {
+        'number': pr['number'], 'base': base, 'head': head, 'merge_base': merge_bases[0],
+        'tested_checkout': checkout, 'tested_tree': tree, 'source_read_sha': read_sha,
+        'checkout_evidence': checkout_evidence,
+    }
+
+
+def changed_paths(root, left, right):
+    tokens = git(root, 'diff', '--no-renames', '--name-status', '-z', left, right, '--').split('\0')
+    if len(tokens) % 2 != 1 or tokens[-1]:
+        raise ValueError('Unexpected Git path list.')
+    return list(zip(tokens[0:-1:2], tokens[1:-1:2]))
+
+
+def line_changes(root, left, right, path):
+    patch = git(root, '--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv',
+                '--unified=0', left, right, '--', path)
+    lines = set()
+    deletion_only = False
+    for match in HUNK.finditer(patch):
+        start, count = int(match[1]), int(match[2] or 1)
+        deletion_only |= count == 0
+        lines.update(range(start, start + count))
+    return lines, deletion_only
+
+
+def java_identity(path, code):
+    module, _, _ = path.partition('/src/test/java/')
+    name = Path(path).stem
+    package = PACKAGE.search(code)
+    classname = f'{package[1]}.{name}' if package else name
+    kind = 'it' if name.startswith('IT') or name.endswith(('IT', 'ITCase')) else 'unit'
+    return {'module': module, 'kind': kind, 'class': classname}
+
+
+def selector_key(test):
+    return tuple(test.get(field, '') for field in ('module', 'kind', 'class', 'example', 'method'))
+
+
+def as_candidate(test, path, rule, reason):
+    return test | {
+        'path': path, 'assignment_source': 'auto', 'rule_id': rule,
+        'rule_revision': RULE_REVISION, 'reason': reason,
+    }
+
+
+def java_candidates(java, path, code, lines):
+    with tempfile.TemporaryDirectory(prefix='pr-test-impact-') as tmp:
+        java_source = Path(tmp, Path(path).name)
+        java_source.write_text(code, encoding='utf-8')
+        result = subprocess.run([java, str(JAVA_PROBE), str(java_source)], text=True, check=True,
+                                input=''.join(f'{line}\n' for line in sorted(lines)),
+                                capture_output=True, timeout=45)
+    seeds = []
+    methods = []
+    for row in result.stdout.splitlines():
+        fields = row.split('\t')
+        if fields[0] == 'fallback':
+            return [], [], fields[1]
+        if fields[0] == 'seeds':
+            seeds = fields[1].split(',') if fields[1] else []
+        elif fields[0] == 'test' and fields[2] == 'true':
+            methods.append(fields[1])
+    reason = '' if methods else 'No supported test method could be tied to the changed Java source.'
+    return methods, seeds, reason
+
+
+def python_symbols(code, lines, *, tests=False):
+    module = ast.parse(code)
+    functions = []
+    for node in module.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions.append((node.name, node))
+        elif tests and isinstance(node, ast.ClassDef) and any(
+                (isinstance(base, ast.Name) and base.id == 'TestCase')
+                or (isinstance(base, ast.Attribute) and base.attr == 'TestCase') for base in node.bases):
+            for method in node.body:
+                if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) and method.name.startswith('test'):
+                    functions.append((f'{node.name}.{method.name}', method))
+    covered = set()
+    impacted = set()
+    references = {}
+    for name, node in functions:
+        first = min([node.lineno, *(decorator.lineno for decorator in node.decorator_list)])
+        intersection = {line for line in lines if first <= line <= node.end_lineno}
+        if intersection:
+            covered.update(intersection)
+            impacted.add(name)
+        references[name] = {
+            child.id if isinstance(child, ast.Name) else child.attr
+            for child in ast.walk(node) if isinstance(child, (ast.Name, ast.Attribute))
+        }
+    # A boundary outside an identified function may affect every owner in the suite.
+    unresolved = lines - covered
+    return impacted, references, unresolved
+
+
+def callers_of(symbols, references):
+    affected = set(symbols)
+    while True:
+        callers = {name for name, used in references.items() if used & affected}
+        if callers <= affected:
+            return affected
+        affected.update(callers)
+
+
+def java_fixture_inputs(code):
+    inputs = []
+    if '@RequiresDocker' in code:
+        inputs.append('docker')
+    if '@RequiresCloudReleaseInputs' in code or 'CloudConnectorTestInputs.' in code:
+        inputs.append('cloud_release_connector_inputs')
+    return inputs
+
+
+def referenced_java_tests(root, tested, path):
+    symbol = Path(path).stem
+    if not re.fullmatch(r'[A-Za-z_$][\w$]*', symbol) or symbol in {'package-info', 'module-info'}:
+        return []
+    try:
+        found = git(root, 'grep', '-l', '-z', '-w', '-F', '-e', symbol, tested, '--', ':(glob)**/src/test/java/**/*.java')
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 1:
+            raise
+        return []
+    paths = [entry.removeprefix(tested + ':') for entry in found.split('\0') if entry]
+    return [test for test in paths if JAVA_TEST.fullmatch(Path(test).name)]
+
+
+def analyze(root, inputs, baseline, java):
+    before, head, tested = (inputs[key] for key in ('merge_base', 'head', 'source_read_sha'))
+    changed = changed_paths(root, before, head)
+    merged_changes = set(path for _, path in changed_paths(root, head, tested)) if head != tested else set()
+    candidates, gaps, fallbacks = [], [], []
+    python_tests, python_production = {}, {}
+    java_consumers = {}
+    suite_present = BENCHMARK_COMMAND in source(root, tested, '.github/workflows/ci.yml')
+    for status, path in changed:
+        if status not in ('A', 'M') or path in merged_changes:
+            gaps.append({'path': path, 'reason': 'Deletion or merge-adjusted source needs broader impact review.'})
+            continue
+        if path.startswith('e2e/examples/') and path.endswith('.e2e.yml'):
+            identity = {'module': 'e2e', 'kind': 'it', 'class': 'io.tapstate.e2e.PublishedExamplesIT',
+                        'example': path.removeprefix('e2e/')}
+            candidates.append(as_candidate(identity, path, 'P-BOUNDARY', 'The published scenario itself changed.')
+                              | {'required_execution_modes': ['IN_PROCESS', 'REAL_PROCESS']})
+            gaps.append({'path': path, 'reason': 'Retain the scenario execution modes and existing connector prerequisites.'})
+            continue
+        if not (path.endswith('.java') or path.startswith('benchmarks/') and path.endswith('.py')):
+            gaps.append({'path': path, 'reason': 'No source impact rule for this change.'})
+            continue
+
+        code = source(root, tested, path)
+        lines, deletion_only = line_changes(root, before, head, path)
+        if '/src/test/java/' in path and JAVA_TEST.fullmatch(Path(path).name):
+            identity = java_identity(path, code)
+            methods, seeds = [], []
+            reason = 'A new file or deletion-only hunk requires the whole class.'
+            if lines and not deletion_only and status == 'M':
+                try:
+                    methods, seeds, reason = java_candidates(java, path, code, lines)
+                except (OSError, subprocess.SubprocessError, IndexError):
+                    reason = 'The Java source parser was unavailable or could not resolve this file.'
+            if methods:
+                for method in methods:
+                    if method in seeds:
+                        rule, because = 'P-CHANGE', 'The supported test method overlaps changed source lines.'
+                    else:
+                        rule, because = 'P-FIXTURE', 'The test references a changed declaration through local dependencies.'
+                    candidates.append(as_candidate(identity | {'method': method}, path, rule, because)
+                                      | {'matched_declarations': seeds, 'required_inputs': java_fixture_inputs(code)})
+                fallbacks.append({'scope': 'java_class', 'selector': identity,
+                                  'reason': 'Use the whole class if method discovery or fixture scope cannot be confirmed.'})
+            else:
+                candidates.append(as_candidate(identity, path, 'P-FALLBACK', reason)
+                                  | {'required_inputs': java_fixture_inputs(code)})
+                gaps.append({'path': path, 'reason': reason, 'scope': 'java_class'})
+        elif path.startswith('benchmarks/') and path.endswith('.py'):
+            test_file = BENCHMARK_TEST.fullmatch(path)
+            try:
+                symbols, references, unresolved = python_symbols(code, lines, tests=bool(test_file))
+            except SyntaxError:
+                symbols, references, unresolved = set(), {}, lines
+            if not suite_present or deletion_only or unresolved or not symbols:
+                gaps.append({'path': path, 'reason': 'Python coverage cannot be narrowed to changed functions.',
+                             'scope': 'benchmark_suite'})
+            if test_file:
+                python_tests[path] = {method: references[method] for method in symbols}
+            elif path.startswith('benchmarks/src/test/'):
+                gaps.append({'path': path, 'reason': 'Shared Python test input needs suite-level coverage.',
+                             'scope': 'benchmark_suite'})
+            else:
+                python_production[path] = (symbols, callers_of(symbols, references))
+        else:
+            gaps.append({'path': path, 'reason': 'Production Java or a shared Java fixture needs dependency and boundary review.'})
+            if '/src/main/java/' in path:
+                for consumer in referenced_java_tests(root, tested, path):
+                    java_consumers.setdefault(consumer, []).append(path)
+
+    if merged_changes:
+        gaps.append({'paths': sorted(merged_changes), 'reason': 'The tested merge tree also carries base changes.'})
+    changed_test_paths = {test['path'] for test in candidates}
+    for path, production in sorted(java_consumers.items()):
+        if path in changed_test_paths:
+            continue
+        code = source(root, tested, path)
+        candidates.append(as_candidate(java_identity(path, code), path, 'P-BOUNDARY',
+                                       'The Java test source names a changed production type.')
+                          | {'matched_production_paths': production, 'required_inputs': java_fixture_inputs(code)})
+    for path, symbols in python_tests.items():
+        for method, references in sorted(symbols.items()):
+            qualified = path.removesuffix('.py').replace('/', '.') + '.' + method
+            if '.' not in method:
+                gaps.append({'path': path, 'reason': 'Module-level test execution is not mapped to unittest discovery.',
+                             'scope': 'benchmark_suite'})
+                continue
+            matched = {
+                item: {'changed_symbols': sorted(symbols), 'referenced_symbols': sorted(callers & references)}
+                for item, (symbols, callers) in python_production.items() if callers & references
+            }
+            candidate = {'module': 'benchmarks', 'kind': 'python', 'class': qualified.rsplit('.', 1)[0],
+                         'method': qualified.rsplit('.', 1)[1]}
+            candidates.append(as_candidate(candidate, path, 'P-CHANGE', 'The unittest method overlaps changed lines.')
+                              | {'matched_production_symbols': matched})
+    for path, (symbols, _) in python_production.items():
+        if symbols:
+            gaps.append({'path': path, 'changed_symbols': sorted(symbols),
+                         'reason': 'Changed unittest matches do not prove coverage of all production consumers.',
+                         'scope': 'benchmark_suite'})
+    if python_tests or python_production:
+        fallbacks.append({'scope': 'benchmark_suite', 'command': BENCHMARK_COMMAND,
+                          'reason': 'Preserve the discovery suite if production or fixture impact is not fully bounded.'})
+    if not changed:
+        gaps.append({'reason': 'No changed paths were available for candidate selection.'})
+    fallbacks.append({'scope': 'existing_required_ci', 'reactor_selectors': len(baseline['expected']),
+                      'reason': 'Retain existing CI when impact or independent coverage is uncertain.'})
+    return candidates, changed, gaps, fallbacks, suite_present
+
+
+def compare(baseline, candidates, suite_present, benchmark_run_count):
+    expected = {selector_key(test): test for test in baseline['expected']}
+    exact = {selector_key(test) for test in candidates}
+    differences = []
+    for test in candidates:
+        key = selector_key(test)
+        if test['kind'] == 'python':
+            relation = 'inside_existing_benchmark_discovery' if suite_present else 'baseline_python_scope_unknown'
+        elif key in expected:
+            relation = 'same_selector'
+        elif key[:-1] + ('',) in expected or key[:3] + ('', '') in expected:
+            relation = 'covered_by_existing_class'
+        elif 'method' not in test and any(old[:4] == key[:4] for old in expected):
+            relation = 'broader_than_existing_method_selection'
+        else:
+            relation = 'missing_from_existing_reactor_plan'
+        differences.append({'candidate': test, 'relation': relation})
+
+    def overlaps(old):
+        key = selector_key(old)
+        return key in exact or key[:-1] + ('',) in exact or (
+            not key[-1] and any(new[:4] == key[:4] for new in exact))
+
+    outside = [expected[key] for key in sorted(expected) if not overlaps(expected[key])]
+    return {
+        'candidate_relations': dict(Counter(item['relation'] for item in differences)),
+        'candidate_comparison': differences,
+        'baseline_reactor_selectors': len(expected),
+        'baseline_reactor_selectors_outside_candidate_count': len(outside),
+        'baseline_reactor_selectors_outside_candidate_scope': outside,
+        'baseline_benchmark_suite': {
+            'defined': suite_present,
+            'command': BENCHMARK_COMMAND if suite_present else None,
+            'historical_test_count': benchmark_run_count,
+        },
+        'note': 'Baseline-only selectors remain in existing CI. Class-level overlap is not method-level equivalence.',
+    }
+
+
+def annotate_nightly(candidates, classification):
+    by_case = {
+        (row['module'], row['class'], row.get('example')): row
+        for row in classification['assignments']
+    }
+    for test in candidates:
+        row = by_case.get((test['module'], test['class'], test.get('example')))
+        if row:
+            test['reviewed_nightly_candidate'] = {
+                field: row[field] for field in ('nightly', 'level', 'assignment_source')
+            }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--repo', type=Path, default=Path.cwd())
+    parser.add_argument('--event-inputs', type=Path, required=True, help='CI event-input receipt')
+    parser.add_argument('--baseline-plan', type=Path, required=True, help='Existing fast-reactor shards.json')
+    parser.add_argument('--classification', type=Path, default=CLASSIFICATION,
+                        help='Reviewed Nightly candidate used only to annotate matches')
+    parser.add_argument('--benchmark-run-count', type=int, help='Optional historical discovery-suite count from its job report')
+    parser.add_argument('--java', default='java', help='JDK launcher used only for syntax parsing')
+    args = parser.parse_args()
+    event = json.loads(args.event_inputs.read_text())
+    baseline_content = args.baseline_plan.read_bytes()
+    baseline = json.loads(baseline_content)
+    classification = args.classification.read_bytes()
+    report = {
+        'mode': 'report_only', 'rule_revision': RULE_REVISION,
+        'baseline_plan_sha256': hashlib.sha256(baseline_content).hexdigest(),
+        'classification_sha256': hashlib.sha256(classification).hexdigest(),
+    }
+    try:
+        inputs = resolve_inputs(args.repo, event, baseline)
+        report['inputs'] = inputs
+        candidates, changed, gaps, fallbacks, suite_present = analyze(args.repo, inputs, baseline, args.java)
+        annotate_nightly(candidates, json.loads(classification))
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        candidates, changed, suite_present = [], [], False
+        gaps = [{'reason': f'Candidate scope could not be established: {error}'}]
+        fallbacks = [{'scope': 'existing_required_ci', 'reason': 'Input scope or provenance is unresolved.'}]
+    comparison = compare(baseline, candidates, suite_present, args.benchmark_run_count)
+    existing_selection_gaps = [
+        {'path': item['candidate']['path'],
+         'selector': {field: item['candidate'][field] for field in ('class', 'example', 'method')
+                      if field in item['candidate']},
+         'reason': 'A source-matched selector is missing from the existing reactor plan.'}
+        for item in comparison['candidate_comparison'] if item['relation'] == 'missing_from_existing_reactor_plan'
+    ]
+    report.update(
+        changed_paths=[{'status': status, 'path': path} for status, path in changed],
+        candidate_plan={'selectors': sorted(candidates, key=selector_key), 'eligible_for_execution': False},
+        comparison=comparison,
+        coverage_gaps={'existing_selection': existing_selection_gaps, 'unresolved_candidate_scope': gaps},
+        fallback_ranges=fallbacks,
+        execution='unchanged',
+    )
+    print(json.dumps(report, indent=2, sort_keys=True))
+
+
+if __name__ == '__main__':
+    main()
