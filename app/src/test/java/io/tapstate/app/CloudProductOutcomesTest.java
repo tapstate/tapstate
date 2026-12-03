@@ -13,10 +13,13 @@ import io.tapstate.spi.store.PipelineIntentScope;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -27,6 +30,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -117,6 +121,101 @@ class CloudProductOutcomesTest {
                 previousEvent = event;
             }
         } finally { server.stop(0); }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"data_source_connection_success,503,true,3", "data_source_connection_failed,429,true,3",
+            "pipeline_created,200,true,3", "pipeline_created,503,false,3", "pipeline_created,403,false,1"})
+    void oneShotDeliveryKeepsTheOriginalRequestAcrossABoundedRetry(String event, int status,
+            boolean recover, int expected) throws Exception {
+        var json = new ObjectMapper();
+        var requests = new CopyOnWriteArrayList<JsonNode>();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/api/clusters/012345678901234567890123/events", exchange -> {
+            try (exchange) {
+                var body = json.readTree(exchange.getRequestBody());
+                requests.add(body);
+                boolean accepted = recover && requests.size() == 3;
+                var reply = json.writeValueAsBytes(accepted ? validReceipt(body) : Map.of("code", "unknown"));
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(accepted ? 200 : status, reply.length);
+                exchange.getResponseBody().write(reply);
+            }
+        });
+        var settings = CloudRuntimeSettings.resolve(start(server));
+        var log = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(CloudProductOutcomes.class);
+        var captured = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+        captured.start();
+        log.addAppender(captured);
+        try {
+            try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 2, Clock.systemUTC())) {
+                if (event.equals("pipeline_created")) outcomes.created();
+                else outcomes.connection(new ConnectionTestResult("source", "mongodb",
+                        event.endsWith("success") ? ConnectionTestResult.Outcome.PASSED : ConnectionTestResult.Outcome.FAILED,
+                        List.of(), Instant.now().toEpochMilli()));
+            }
+            assertThat(requests).hasSize(expected).containsOnly(requests.getFirst());
+            assertThat(requests.getFirst().path("type").asText()).isEqualTo("cluster.product." + event);
+            assertThat(requests.getFirst().path("dedupeKey").asText()).isNotBlank();
+            assertThat(requests.getFirst().path("occurredAt").asText()).isNotBlank();
+            assertThat(captured.list.stream().filter(entry -> entry.getFormattedMessage().contains("outcome unconfirmed")).count())
+                    .as("only a matching receipt confirms delivery").isEqualTo(recover ? 0L : 1L);
+        } finally {
+            log.detachAppender(captured);
+            server.stop(0);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void shutdownBoundsSlowReceiptsAndDrainsQueuedWorkWhileTimeRemains(boolean recover) throws Exception {
+        var json = new ObjectMapper();
+        var requests = new CopyOnWriteArrayList<JsonNode>();
+        var entered = new CountDownLatch(1);
+        var released = new CountDownLatch(1);
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        try (var peers = Executors.newVirtualThreadPerTaskExecutor()) {
+            server.setExecutor(peers);
+            server.createContext("/v1/api/clusters/012345678901234567890123/events", exchange -> {
+                try (exchange) {
+                    var body = json.readTree(exchange.getRequestBody());
+                    requests.add(body);
+                    exchange.getResponseHeaders().add("Content-Type", "application/json");
+                    exchange.sendResponseHeaders(200, 0);
+                    entered.countDown();
+                    if (recover && requests.size() >= 3) {
+                        exchange.getResponseBody().write(json.writeValueAsBytes(validReceipt(body)));
+                    } else {
+                        // Regular body bytes keep a socket read timeout from bounding the whole receipt.
+                        do {
+                            exchange.getResponseBody().write(' ');
+                            exchange.getResponseBody().flush();
+                        } while (!released.await(100, TimeUnit.MILLISECONDS));
+                    }
+                } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            });
+            var settings = CloudRuntimeSettings.resolve(start(server));
+            try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 8, Clock.systemUTC())) {
+                outcomes.created();
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                int queued = recover ? 1 : 8;
+                for (int i = 0; i < queued; i++) outcomes.created();
+                var closer = Thread.startVirtualThread(outcomes::close);
+                assertThat(closer.join(Duration.ofSeconds(10))).as("sender must fit within container grace").isTrue();
+                var keys = requests.stream().map(body -> body.path("dedupeKey").asText()).toList();
+                if (recover) {
+                    assertThat(requests).hasSize(4);
+                    assertThat(requests.subList(0, 3)).containsOnly(requests.getFirst());
+                    assertThat(keys.get(3)).isNotEqualTo(keys.getFirst());
+                } else {
+                    assertThat(keys.stream().distinct().count()).as("bounded drain leaves excess work unsent")
+                            .isBetween(1L, 2L);
+                }
+            } finally {
+                released.countDown();
+                server.stop(0);
+            }
+        }
     }
 
     @Test void warnsOnOverflowAndDrainsAcceptedWorkOnClose() throws Exception {

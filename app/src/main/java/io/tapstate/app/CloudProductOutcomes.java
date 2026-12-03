@@ -5,11 +5,14 @@ import io.tapstate.cloud.sdk.api.C2ClusterEventsApi;
 import io.tapstate.cloud.sdk.model.ClusterEventRequest;
 import io.tapstate.spi.store.ConnectionTestResult;
 import io.tapstate.spi.store.PipelineIntentScope;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.core5.io.CloseMode;
 import org.slf4j.LoggerFactory;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
 import java.util.Map;
@@ -17,7 +20,10 @@ import java.util.Locale;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -28,6 +34,13 @@ import java.util.concurrent.TimeUnit;
 final class CloudProductOutcomes implements AutoCloseable {
     private static final org.slf4j.Logger LOG = LoggerFactory.getLogger(CloudProductOutcomes.class);
     private static final int HISTORY_LIMIT = 4096;
+    private static final int CHECKPOINT_ATTEMPTS = 2;
+    private static final int ONE_SHOT_ATTEMPTS = CHECKPOINT_ATTEMPTS + 1;
+    private static final Duration ATTEMPT_TIMEOUT = Duration.ofSeconds(2);
+    private static final Duration ONE_SHOT_BACKOFF = Duration.ofSeconds(1);
+    private static final Duration DELIVERY_TIMEOUT = ATTEMPT_TIMEOUT.multipliedBy(ONE_SHOT_ATTEMPTS).plus(ONE_SHOT_BACKOFF);
+    private static final Duration DRAIN_TIMEOUT = DELIVERY_TIMEOUT.plusSeconds(1);
+
     private enum Delivery { ACCEPTED, PERMANENTLY_REJECTED, RETRYABLE }
     private final CloudRuntimeSettings settings;
     private final Clock clock;
@@ -38,6 +51,9 @@ final class CloudProductOutcomes implements AutoCloseable {
     private final AtomicLong dropped = new AtomicLong();
     private final AtomicLong unconfirmed = new AtomicLong();
     private final ThreadPoolExecutor sender;
+    // The sender owns one SDK call at a time. A stalled resolver cannot create additional I/O workers.
+    private final ThreadPoolExecutor transportWorker = worker("cloud-product-transport", 1);
+    private volatile CloseableHttpClient activeTransport;
 
     CloudProductOutcomes(CloudRuntimeSettings settings) {
         this(settings, 256, Clock.systemUTC(), false);
@@ -52,8 +68,12 @@ final class CloudProductOutcomes implements AutoCloseable {
         if (!transportAllowed) LOG.warn("Cloud product events disabled: the control plane endpoint must use HTTPS");
         this.clock = clock;
         this.settings = settings;
-        sender = new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(capacity),
-                Thread.ofPlatform().daemon().name("cloud-product-outcomes").factory(), new ThreadPoolExecutor.AbortPolicy());
+        sender = worker("cloud-product-outcomes", capacity);
+    }
+
+    private static ThreadPoolExecutor worker(String name, int capacity) {
+        return new ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(capacity),
+                Thread.ofPlatform().daemon().name(name).factory(), new ThreadPoolExecutor.AbortPolicy());
     }
 
     void connection(ConnectionTestResult result) {
@@ -92,7 +112,7 @@ final class CloudProductOutcomes implements AutoCloseable {
                 try {
                     var body = new ClusterEventRequest().type("cluster.product." + event)
                             .severity(ClusterEventRequest.SeverityEnum.INFO).occurredAt(Date.from(at)).dedupeKey(key).payload(params);
-                    delivery = deliver(body);
+                    delivery = deliver(body, repeatable);
                     if (delivery != Delivery.ACCEPTED) noteLoss(unconfirmed, "unconfirmed", event);
                 } finally {
                     if (repeatable) finish(key, delivery);
@@ -116,23 +136,62 @@ final class CloudProductOutcomes implements AutoCloseable {
         if (retryAfter.size() > HISTORY_LIMIT) retryAfter.pollFirstEntry();
     }
 
-    private Delivery deliver(ClusterEventRequest body) {
-        for (int attempt = 0; attempt < 2 && !Thread.currentThread().isInterrupted(); attempt++) {
-            try (var transport = HttpClients.custom().disableRedirectHandling().disableAutomaticRetries().build()) {
-                var client = new CloudAlertSdkChannel.BoundedApiClient(transport)
-                        .setBasePath(settings.baseUrl().toString()).setConnectTimeout(3000).setReadTimeout(3000);
-                var receipt = new C2ClusterEventsApi(client).ingestClusterEvent(settings.clusterId(), body, "Bearer " + settings.token());
-                if (CloudAlertSdkChannel.eventReceiptMatches(receipt, body, settings.clusterId())) return Delivery.ACCEPTED;
-            } catch (ApiException unavailable) {
-                int status = unavailable.getCode();
-                if (status > 0 && status < 500 && status != 408 && status != 429) {
-                    return status >= 400 ? Delivery.PERMANENTLY_REJECTED : Delivery.RETRYABLE;
+    private Delivery deliver(ClusterEventRequest body, boolean repeatable) {
+        long deadline = System.nanoTime() + DELIVERY_TIMEOUT.toNanos();
+        int attempts = repeatable ? CHECKPOINT_ATTEMPTS : ONE_SHOT_ATTEMPTS;
+        for (int attempt = 0; attempt < attempts && !Thread.currentThread().isInterrupted(); attempt++) {
+            try {
+                // Checkpoint reads can try again later. A one-shot observation has no replay source.
+                if (attempt == CHECKPOINT_ATTEMPTS) {
+                    if (deadline - System.nanoTime() <= ONE_SHOT_BACKOFF.toNanos()) break;
+                    TimeUnit.NANOSECONDS.sleep(ONE_SHOT_BACKOFF.toNanos());
                 }
-            } catch (java.io.IOException unavailable) {
-                // Closing the transport can fail before a receipt is confirmed.
+                long now = System.nanoTime();
+                long remaining = deadline - now;
+                if (remaining <= 0) break;
+                if (confirmed(body, now + Math.min(remaining, ATTEMPT_TIMEOUT.toNanos()))) return Delivery.ACCEPTED;
+            } catch (ExecutionException failure) {
+                if (failure.getCause() instanceof ApiException unavailable) {
+                    int status = unavailable.getCode();
+                    if (status > 0 && status < 500 && status != 408 && status != 429) {
+                        return status >= 400 ? Delivery.PERMANENTLY_REJECTED : Delivery.RETRYABLE;
+                    }
+                } else if (failure.getCause() instanceof Error error) {
+                    throw error;
+                }
+            } catch (TimeoutException unknownReceipt) {
+                // The server may already have accepted the original occurrence.
+            } catch (InterruptedException stopping) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (RejectedExecutionException stopping) {
+                break;
             }
         }
         return Delivery.RETRYABLE;
+    }
+
+    private boolean confirmed(ClusterEventRequest body, long deadline)
+            throws ExecutionException, InterruptedException, TimeoutException {
+        var transport = HttpClients.custom().disableRedirectHandling().disableAutomaticRetries().build();
+        activeTransport = transport;
+        var request = new FutureTask<>(() -> {
+            if (deadline - System.nanoTime() <= 0) return false;
+            int millis = (int) ATTEMPT_TIMEOUT.toMillis();
+            var client = new CloudAlertSdkChannel.BoundedApiClient(transport)
+                    .setBasePath(settings.baseUrl().toString()).setConnectTimeout(millis).setReadTimeout(millis);
+            var receipt = new C2ClusterEventsApi(client).ingestClusterEvent(settings.clusterId(), body, "Bearer " + settings.token());
+            return CloudAlertSdkChannel.eventReceiptMatches(receipt, body, settings.clusterId());
+        });
+        try {
+            transportWorker.execute(request);
+            return request.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        } finally {
+            request.cancel(true);
+            transport.close(CloseMode.IMMEDIATE);
+            transportWorker.remove(request);
+            activeTransport = null;
+        }
     }
 
     private static void noteLoss(AtomicLong counter, String reason, String event) {
@@ -145,11 +204,15 @@ final class CloudProductOutcomes implements AutoCloseable {
     @Override public void close() {
         sender.shutdown();
         try {
-            if (sender.awaitTermination(10, TimeUnit.SECONDS)) return;
+            sender.awaitTermination(DRAIN_TIMEOUT.toNanos(), TimeUnit.NANOSECONDS);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
+        } finally {
+            int discarded = sender.shutdownNow().size();
+            transportWorker.shutdownNow();
+            var active = activeTransport;
+            if (active != null) active.close(CloseMode.IMMEDIATE);
+            if (discarded > 0) LOG.warn("Cloud product sender stopped with {} queued outcomes", discarded);
         }
-        int discarded = sender.shutdownNow().size();
-        if (discarded > 0) LOG.warn("Cloud product sender stopped with {} queued outcomes", discarded);
     }
 }
