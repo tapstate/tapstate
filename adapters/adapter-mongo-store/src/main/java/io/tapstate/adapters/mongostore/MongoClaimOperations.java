@@ -41,6 +41,7 @@ final class MongoClaimOperations {
     private static final java.util.concurrent.atomic.AtomicLong NEXT_DIAGNOSTIC = new java.util.concurrent.atomic.AtomicLong();
     private final MongoClient client;
     final MongoStructureProof structures = new MongoStructureProof();
+    final MongoSrsAppendFences srsAppendFences = new MongoSrsAppendFences();
     private final ThreadPoolExecutor workers = new ThreadPoolExecutor(4, 4, 100, TimeUnit.MILLISECONDS,
             new LinkedBlockingQueue<>(), action -> {
                 var thread = new Thread(action, "mongo-claim-io");

@@ -5,6 +5,13 @@ import io.tapstate.core.event.ConvertedValue;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -20,6 +27,44 @@ import static org.assertj.core.api.Assertions.assertThat;
  * arrived in.
  */
 class NestKeysTest {
+
+    @Test
+    void temporalKeysKeepTheirTypesAndNanosecondsInCompositeNames() {
+        var date = LocalDate.parse("2026-11-30");
+        var time = LocalTime.parse("12:34:56.123456789");
+        var dateTime = date.atTime(time);
+        var instant = Instant.parse("2026-11-30T12:34:56.123456789Z");
+        var key = NestKeys.valuesOf(Map.of("tenant", 7L, "day", date, "time", time, "local", dateTime, "at", instant),
+                List.of("tenant", "day", "time", "local", "at"), "nest.live.node.$root");
+        assertThat(key).containsExactly(7L, date, time, dateTime, instant);
+        assertThat(NestStateKeys.nameOf(key))
+                .isEqualTo("[7,\"2026-11-30\",\"12:34:56.123456789\",\"2026-11-30T12:34:56.123456789\",\"2026-11-30T12:34:56.123456789Z\"]~lDTLI");
+        for (Object temporal : List.of(date, time, dateTime, instant)) {
+            assertThat(NestStateKeys.nameOf(temporal)).isNotEqualTo(NestStateKeys.nameOf(temporal.toString()));
+        }
+        assertThat(NestStateKeys.nameOf(time)).isNotEqualTo(NestStateKeys.nameOf(time.plusNanos(1)));
+        assertThat(NestStateKeys.nameOf(dateTime)).isNotEqualTo(NestStateKeys.nameOf(dateTime.plusNanos(1)));
+        assertThat(NestStateKeys.nameOf(instant)).isNotEqualTo(NestStateKeys.nameOf(instant.plusNanos(1)));
+    }
+
+    @Test
+    void aConvertedInstantMatchesTheSameInstantRegardlessOfSourceOffset() {
+        var local = OffsetDateTime.parse("2026-11-30T08:00:00.000000001+08:00").toInstant();
+        var utc = Instant.parse("2026-11-30T00:00:00.000000001Z");
+        var carried = NestKeys.valuesOf(Map.of("at", new ConvertedValue(local, "timestamp with time zone")),
+                List.of("at"), "nest.live.node.$root");
+        var plain = NestKeys.valuesOf(Map.of("at", utc), List.of("at"), "nest.live.node.$root");
+        assertThat(carried).isEqualTo(plain);
+        assertThat(NestStateKeys.nameOf(carried)).isEqualTo(NestStateKeys.nameOf(plain));
+    }
+
+    @Test
+    void theTenExistingKeyTypesKeepTheirColdNames() {
+        var key = Arrays.asList(null, "tenant", true, (byte) 1, (short) 2, 3, 4L, 5.0f, 6.0d,
+                new BigInteger("9223372036854775808"), new BigDecimal("7.25"));
+        assertThat(NestStateKeys.nameOf(key))
+                .isEqualTo("[null,\"tenant\",true,1,2,3,4,5.0,6.0,9223372036854775808,7.25]~nsbyhilfdgm");
+    }
 
     @Test
     void aKeyBuiltFromACarriedValueMatchesOneBuiltFromThePlainValue() {
@@ -46,6 +91,13 @@ class NestKeysTest {
         // key routes to, so an identity hash sends the two sides of one join to two places.
         assertThat(NestKeys.valuesOf(left, List.of("uid")).hashCode())
                 .isEqualTo(NestKeys.valuesOf(right, List.of("uid")).hashCode());
+    }
+
+    @Test
+    void aRequestPrivatePreviewMayStillMatchOnBinaryKeys() {
+        var bytes = new Bytes((byte) 4, new byte[]{1, 2, 3});
+        assertThat(NestKeys.valuesOf(Map.of("uid", new ConvertedValue(bytes, "BINARY")),
+                List.of("uid"), "nest..preview_run")).containsExactly(bytes);
     }
 
     @Test
