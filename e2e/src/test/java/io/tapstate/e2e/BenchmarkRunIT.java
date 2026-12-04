@@ -1045,6 +1045,7 @@ class BenchmarkRunIT {
                 control.lifecycle(PIPELINE, LifecycleVerb.START);
                 waitFor(entry, "Join resumed", () -> control.state(PIPELINE).filter(PipelineState.RUNNING::equals).isPresent());
                 recordLifecycleResume(control, operators, observations.getLast(), previousPositions);
+                if (evidence.pressure != null) evidence.pressure.observeRestart(number(entry, "warmup_seconds"));
             }
             operatorLive(entry, prepared, control, source, target, operators, evidence, null, null, null, Map.of());
             var warmup = evidence.result.get("warmup");

@@ -66,18 +66,22 @@ def assess(window, load, limit):
 
 
 def checks(row, entry, limits, environment):
-    expected = entry["case"]["workload_spec"]["scenario"]["parameters"].get("same_jvm_cycles_per_repeat", 1)
+    cycles = entry["case"]["workload_spec"]["scenario"]["parameters"].get("same_jvm_cycles_per_repeat", 1)
+    expected = [(1, "measurement")]
+    for cycle in range(2, cycles + 1):
+        expected.extend([(cycle, "restart"), (cycle, "measurement")])
     result = []
     for name, arm in row.get("paired_arms", {"single": row}).items():
         windows = arm.get("pressure_windows", [])
-        if len(windows) != expected:
+        if [w.get("phase") for w in windows] != [phase for _, phase in expected]:
             result.append({"arm": name, "status": "incomplete-window"})
             continue
         limit = limits.get(key(row, arm, name))
         if limit and limit["conditions"] != conditions(row, arm, environment):
             limit = None
-        for cycle, window in enumerate(windows, 1):
-            result.append({"arm": name, "cycle": cycle, **assess(window, entry, limit)})
+        for (cycle, phase), window in zip(expected, windows):
+            load = dict(entry, measurement_seconds=entry["warmup_seconds"]) if phase == "restart" else entry
+            result.append({"arm": name, "cycle": cycle, "phase": phase, **assess(window, load, limit)})
     return result
 
 
@@ -97,7 +101,10 @@ def propose(report):
                 raise ValueError(f"Mixed conditions or duplicate repeat: {identity}")
             group["repeats"].add(row["repeat"])
             for w in arm["pressure_windows"]:
-                if assess(w, arm["effective_load"], None)["status"] != "awaiting-reference":
+                load = arm["effective_load"]
+                if w.get("phase") == "restart":
+                    load = dict(load, measurement_seconds=load["warmup_seconds"])
+                if assess(w, load, None)["status"] != "awaiting-reference":
                     raise ValueError(f"Unqualified source or frontier: {identity}")
                 group["windows"].append([s for s in w["samples"] if s["scored"]])
     limits = {}

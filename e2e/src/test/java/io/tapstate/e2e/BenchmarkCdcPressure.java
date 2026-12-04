@@ -22,6 +22,7 @@ final class BenchmarkCdcPressure implements MongoWorkloadGenerator.PressureObser
     private IntConsumer release;
     private long releaseAt;
     private long eligibilityStart;
+    private int restartSeconds;
 
     BenchmarkCdcPressure(BenchmarkRunIT.Evidence evidence, Supplier<RelationalNestWindow.Frontiers> frontiers,
             int rate, int seconds) {
@@ -37,10 +38,15 @@ final class BenchmarkCdcPressure implements MongoWorkloadGenerator.PressureObser
         eligibilityStart = throttled ? releaseAt : 0;
     }
 
+    void observeRestart(int warmupSeconds) {
+        restartSeconds = warmupSeconds;
+    }
+
     @Override
     public void begin(String phase) {
         samples = null;
-        if (phase.equals("warmup")) return;
+        boolean restarting = phase.equals("warmup") && restartSeconds > 0;
+        if (phase.equals("warmup") && !restarting) return;
         if (!phase.equals("catch-up")) {
             origin = frontiers.get().persistedByTable();
             seeded = 0;
@@ -48,7 +54,9 @@ final class BenchmarkCdcPressure implements MongoWorkloadGenerator.PressureObser
         seeding = phase.equals("backlog");
         if (seeding) return;
         samples = new ArrayList<>();
-        windows.add(Map.of("rate", rate, "seconds", seconds, "samples", samples));
+        windows.add(Map.of("rate", rate, "seconds", restarting ? restartSeconds : seconds,
+                "phase", restarting ? "restart" : "measurement", "samples", samples));
+        restartSeconds = 0;
     }
 
     @Override

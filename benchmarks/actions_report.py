@@ -425,7 +425,7 @@ def summary(result, repository):
                       "| Case | Repeat | Arm / cycle | Offered/s | Actual/s | Seconds | Peak lag | Result |",
                       "|---|---:|---|---:|---:|---:|---:|---|"])
         for row, check in pressure_rows:
-            lines.append(table(row["case_id"], row["repeat"], f"{check['arm']} / {check.get('cycle', '-')}",
+            lines.append(table(row["case_id"], row["repeat"], f"{check['arm']} / {check.get('cycle', '-')} {check.get('phase', '')}",
                                check.get("offered_per_second", "-"), round(check.get("achieved_per_second", 0), 2),
                                check.get("seconds", "-"), check.get("peak_lag", "-"), check["status"]))
         lines.extend(["", "</details>"])
