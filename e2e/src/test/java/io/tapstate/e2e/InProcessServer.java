@@ -4,6 +4,7 @@ import io.tapstate.app.Bootstrap;
 import io.tapstate.app.IsolatedConnectionDiagnostics;
 import io.tapstate.app.ObservationWorkerFixture;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
+import io.tapstate.spi.store.PipelineIntentStore;
 import io.tapstate.testsupport.MongoRenewedTopology;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
@@ -315,8 +316,35 @@ final class InProcessServer implements ServerHandle {
         });
     }
 
+    /** Fails only the worker's CONFIG release after it has committed the CACHE checkpoint. */
+    AutoCloseable interruptStopBeforePermitRelease() throws ReflectiveOperationException {
+        return replaceScopedPort("intents", original -> interruptedPermitRelease((PipelineIntentStore) original));
+    }
+
+    private static PipelineIntentStore interruptedPermitRelease(PipelineIntentStore original) {
+        return (PipelineIntentStore) java.lang.reflect.Proxy.newProxyInstance(PipelineIntentStore.class.getClassLoader(),
+                new Class<?>[]{PipelineIntentStore.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("releaseStopCompletion")) {
+                        throw new IllegalStateException("Stop interrupted before releasing its completion permit");
+                    }
+                    try {
+                        Object result = method.invoke(original, args);
+                        return method.getName().equals("guardedBy")
+                                ? interruptedPermitRelease((PipelineIntentStore) result) : result;
+                    } catch (java.lang.reflect.InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
+    }
+
     @SuppressWarnings("unchecked")
     private AutoCloseable beforeActuation(String pipeline, String operation, Consumer<LifecycleActuator> before)
+            throws ReflectiveOperationException {
+        return replaceScopedPort("actuators", original ->
+                observedActuators((Function<Object, LifecycleActuator>) original, pipeline, operation, before));
+    }
+
+    private AutoCloseable replaceScopedPort(String port, Function<Object, ?> replacement)
             throws ReflectiveOperationException {
         Object driver = convergenceDriver();
         awaitPublishingIdle(driver);
@@ -332,9 +360,7 @@ final class InProcessServer implements ServerHandle {
             var accessor = component.getAccessor();
             accessor.setAccessible(true);
             Object value = accessor.invoke(original);
-            arguments[index] = "actuators".equals(component.getName())
-                    ? observedActuators((Function<Object, LifecycleActuator>) value, pipeline, operation, before)
-                    : value;
+            arguments[index] = port.equals(component.getName()) ? replacement.apply(value) : value;
         }
         var constructor = original.getClass().getDeclaredConstructor(types);
         constructor.setAccessible(true);

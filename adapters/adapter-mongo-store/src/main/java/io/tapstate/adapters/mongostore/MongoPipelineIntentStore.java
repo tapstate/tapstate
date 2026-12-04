@@ -161,9 +161,17 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database).find(session, new Document("_id", "config")).first();
             if (schema == null || !(schema.get("installedVersion") instanceof Integer version)
                     || version != MongoStopReservation.CONFIG_VERSION) throw fenced();
-            return intents.updateOne(session, withoutStopPermit(original.scope().pipelineId(), original.intentRevision()),
+            var scope = original.scope();
+            if (intents.updateOne(session, withoutStopPermit(scope.pipelineId(), original.intentRevision()),
                     new Document("$set", new Document(MongoStopReservation.PERMIT, MongoStopReservation.encodePermit(permit))))
-                    .getMatchedCount() == 1;
+                    .getMatchedCount() != 1) return false;
+            // Serialize the permit grant with retirement admission on the same active mapping.
+            var mapping = new Document("_id", scope.pipelineId()).append("stateGeneration", scope.stateGeneration())
+                    .append("phase", PipelineStateMapping.Phase.ACTIVE.name())
+                    .append("noteWriteFence", new Document("$lt", Long.MAX_VALUE - 1));
+            if (mappings.updateOne(session, mapping, new Document("$inc", new Document("noteWriteFence", 1L)))
+                    .getMatchedCount() != 1) throw fenced();
+            return true;
         });
     }
 
@@ -1067,6 +1075,12 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         if(!(row.get("intentRevision") instanceof Long revision) || revision<1 || revision>=Long.MAX_VALUE-1
                 || !row.equals(header(old,revision,true)))throw unreadable();
         if(table.replaceOne(session,new Document("_id",old.pipelineId()).append("intentRevision",revision),header(next,revision+1,true)).getMatchedCount()!=1)throw fenced();
+    }
+
+    void requireRetirementAdmission(ClientSession session, String pipelineId, PipelineIntentSnapshot expected) {
+        var row = intents.find(session, new Document("_id", pipelineId)).first();
+        requireNoStopPermit(row);
+        if (expected != null && (row == null || !expected.equals(decodeCurrent(session, row)))) throw fenced();
     }
 
     void retire(ClientSession session,PipelineIntentScope original) {

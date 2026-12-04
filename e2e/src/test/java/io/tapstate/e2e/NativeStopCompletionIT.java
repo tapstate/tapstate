@@ -11,6 +11,9 @@ import com.sun.jdi.VirtualMachine;
 import com.sun.jdi.event.BreakpointEvent;
 import com.sun.jdi.event.EventSet;
 import com.sun.jdi.request.EventRequest;
+import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.common.IoErrorDefinitions;
+import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.RequiresDocker;
@@ -38,6 +41,46 @@ class NativeStopCompletionIT {
     private static final String TABLE = "orders";
     private static final String PROCESSOR = "io.tapstate.runtime.srs.SrsSourceProcessor";
     private static final Duration READY = Duration.ofMinutes(2);
+
+    @Test void deleteWaitsForStopRecoveryAfterTheCheckpointCommits(@TempDir Path directory) throws Exception {
+        try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage);
+                var config = MongoClients.create(storage.configurationUri()); var cache = MongoClients.create(storage.cacheUri())) {
+            var running = RunningPipeline.started(server, directory, storage);
+            var control = running.control();
+            String pipeline = running.pipelineId();
+            var artifact = control.artifact(pipeline).orElseThrow();
+            var configDb = config.getDatabase(storage.configurationDatabase());
+            var mappings = SystemCollections.OPERATOR_GENERATIONS.on(configDb);
+            var intents = SystemCollections.PIPELINE_INTENTS.on(configDb);
+            var checkpoints = SystemCollections.CACHE_PIPELINE_STATE.on(cache.getDatabase(storage.cacheDatabase()));
+            var key = new Document("_id", pipeline);
+            assertThat(server.stopPublishingObservations()).isOne();
+
+            try (var interrupted = server.interruptStopBeforePermitRelease()) {
+                control.stop(pipeline, false);
+                assertThat(server.publishObservationsOnce()).isOne();
+                Await.until("CACHE to commit Stop with the CONFIG permit still held", READY,
+                        () -> "STOPPED".equals(checkpoints.find(key).first().getString("stateJson"))
+                                && intents.find(key).first().containsKey("stopCompletionPermit"),
+                        () -> String.valueOf(checkpoints.find(key).first()));
+
+                var refusal = control.sourceRequest("DELETE", "/api/artifacts/" + pipeline, null,
+                        "\"" + artifact.contentHash() + "\"", 500);
+                var error = (Map<?, ?>) JsonReader.parse(refusal.body());
+                assertThat(error.get("code")).isEqualTo(IoErrorDefinitions.PIPELINE_INTENT_FENCED.code());
+                assertThat(mappings.find(key).first()).containsEntry("phase", "ACTIVE");
+                assertThat(control.artifact(pipeline)).contains(artifact);
+            }
+
+            assertThat(server.publishObservationsOnce()).isOne();
+            Await.until("Stop recovery to release the permit and retire the reservation", READY,
+                    () -> !intents.find(key).first().containsKey("stopCompletionPermit")
+                            && !checkpoints.find(key).first().containsKey("stopReservation"),
+                    () -> String.valueOf(checkpoints.find(key).first()));
+            control.deleteArtifact(pipeline, artifact.contentHash());
+            assertThat(control.artifact(pipeline)).isEmpty();
+        }
+    }
 
     @Test void aHeldSourceCloseLeavesTheActualStatePendingWhileAnotherPipelineMoves(@TempDir Path directory)
             throws Exception {
