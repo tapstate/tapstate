@@ -29,7 +29,7 @@ def missing_batch_reason(folder, job):
     if (folder / "expired.txt").is_file():
         return "batch expired before measurement"
     failed_steps = job.get("failed_steps", [])
-    if failed_steps and failed_steps[0] not in {"Build and measure the fixed batch", "Upload batch evidence"}:
+    if failed_steps and failed_steps[0] not in {"Build and measure the fixed batch", "Measure the fixed batch", "Upload batch evidence"}:
         return f"batch setup failed ({failed_steps[0]})"
     if "Upload batch evidence" in failed_steps:
         return "batch evidence upload failed"
