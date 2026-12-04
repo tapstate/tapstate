@@ -9,6 +9,7 @@ import io.tapstate.spi.sink.OnFullLoad;
 import io.tapstate.spi.store.KeyedStateStore;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import io.tapstate.spi.sink.SinkWriter;
+import io.tapstate.spi.sink.SinkWriteNotApplied;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapdata.pdk.apis.functions.connector.target.CreateIndexFunction;
 import io.tapstate.spi.sink.WriteMode;
@@ -210,6 +211,13 @@ final class PdkSinkWriter implements SinkWriter {
         return connector;
     }
 
+    private boolean replicaWriteEvidence;
+
+    PdkSinkWriter withReplicaWriteEvidence() {
+        replicaWriteEvidence = connector.verifiedMongoArtifact();
+        return this;
+    }
+
     private io.tapstate.spi.capture.SourceOperationObserver operationObserver=io.tapstate.spi.capture.SourceOperationObserver.NONE;
     PdkSinkWriter withOperationObserver(io.tapstate.spi.capture.SourceOperationObserver observer){operationObserver=java.util.Objects.requireNonNull(observer);preparation.withOperationObserver(observer);return this;}
     private void operation(String table,Throwable failure){
@@ -391,6 +399,10 @@ final class PdkSinkWriter implements SinkWriter {
                 if (outcome.failure != null) throw outcome.failure;
             } catch (Throwable failure) {
                 operation(table.getId(), failure);
+                if (replicaWriteEvidence && rowsByTable.size() == 1 && rows.size() == 1 && !outcome.reported
+                        && MongoNoWriteEvidence.isSettledRejection(rows.getFirst(), failure)) {
+                    throw new SinkWriteNotApplied(writeFailed(connector.connectorId(), failure));
+                }
                 throw failure;
             }
             operation(table.getId(), null);

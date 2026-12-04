@@ -95,7 +95,7 @@ final class NativeSrsReplicaTable {
                 requireExistingTarget.run();
             }
             // Rebuild preparation itself performs the clear, so writer opening must follow it.
-            SinkWriter sink = new DeferredWriter(() -> target.openPrepared(
+            SinkWriter sink = new DeferredWriter(() -> target.openPreparedReplica(
                     config(output, physical.model(), OnFullLoad.APPEND, false), targets));
             var ring = new SrsRingbuffer(member.getRingbuffer(SrsRingbuffer.ringName(input.miningChain(), input.stream())));
             return new SrsReplicaTableRun(controls, held, held.writer(), sink,

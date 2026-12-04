@@ -3,6 +3,7 @@ package io.tapstate.runtime.srs;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.spi.sink.SinkWriter;
+import io.tapstate.spi.sink.SinkWriteNotApplied;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsReplicaControl;
 import io.tapstate.spi.store.SrsReplicaControlStore;
@@ -12,6 +13,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -90,11 +92,24 @@ public final class SrsReplicaWriter {
                 }
             }));
         }
-        return landed.thenApply(ignored -> {
+        return landed.whenComplete((ignored, failure) -> {
+            // A receipt for one sink call says nothing about any earlier call in this intent.
+            if (groups.size() == 1 && provedNotApplied(failure)
+                    && !store.replace(pending, pending.rejectWrite(owner, operation))) {
+                throw fenced();
+            }
+        }).thenApply(ignored -> {
             var receipt = new CompletionReceipt(pending, List.copyOf(groups));
             completed.set(receipt);
             return acknowledge(receipt);
         });
+    }
+
+    private static boolean provedNotApplied(Throwable failure) {
+        while (failure instanceof CompletionException && failure.getCause() != null) {
+            failure = failure.getCause();
+        }
+        return failure instanceof SinkWriteNotApplied;
     }
 
     private SrsReplicaControl acknowledge(CompletionReceipt receipt) {

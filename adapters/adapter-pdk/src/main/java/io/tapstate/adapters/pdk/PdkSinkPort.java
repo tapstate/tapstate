@@ -139,6 +139,10 @@ public final class PdkSinkPort implements SinkPort {
      * sink on this member share one, started by the first of them and stopped by the last.
      */
     public SinkWriter openPrepared(SinkConfig config, Map<String, TargetTable> targets) {
+        return preparedWriter(config, targets);
+    }
+
+    private PdkSinkWriter preparedWriter(SinkConfig config, Map<String, TargetTable> targets) {
         requireInputs(config);requireActive();
         requireDeferredSupport(config, targets);
         if(preparations!=null) {
@@ -164,6 +168,11 @@ public final class PdkSinkPort implements SinkPort {
             letGo.run();
             throw t;
         }
+    }
+
+    /** Replica writers may settle an intent with a proven negative connector receipt. */
+    public SinkWriter openPreparedReplica(SinkConfig config, Map<String, TargetTable> targets) {
+        return preparedWriter(config, targets).withReplicaWriteEvidence();
     }
 
     /** A writer over {@code connector}, which the writers of its sink share; closing it runs {@code letGo}. */
@@ -325,7 +334,7 @@ public final class PdkSinkPort implements SinkPort {
         }
     }
 
-    private SinkWriter open(SinkConfig config, ConnectorRef ref, Map<String, TargetTable> targets,
+    private PdkSinkWriter open(SinkConfig config, ConnectorRef ref, Map<String, TargetTable> targets,
             boolean preparedAhead, ConfiguredDrive drive) {
         PdkConnector connector = PdkConnector.open(config.connectorId(), ref, config.settings(), config.node(),
                 stateStore, null, drive.scopes(), purpose);

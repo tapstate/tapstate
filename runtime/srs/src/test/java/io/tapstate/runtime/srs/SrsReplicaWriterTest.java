@@ -4,6 +4,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.spi.sink.SinkWriter;
+import io.tapstate.spi.sink.SinkWriteNotApplied;
 import io.tapstate.spi.sink.WriteResult;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.SrsModelKey;
@@ -68,6 +69,40 @@ class SrsReplicaWriterTest {
         assertThat(store.current.acknowledgedThrough()).isEqualTo(4);
         assertThat(store.current.pendingWrite()).isNotNull();
         assertThatThrownBy(() -> store.current.release(OWNER)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void settledNoWriteReleasesOnlyTheExactIntentWithoutAdvancingTheAck() {
+        var store = new Control(catchingUp());
+        var target = new Target(store);
+        var writer = new SrsReplicaWriter(store, target, OWNER);
+        var insert = Envelope.insert(1, "orders", Map.of("key", "new"), null);
+        var completion = writer.replay(store.current, 5, List.of(List.of(insert))).toCompletableFuture();
+        target.replies.getFirst().completeExceptionally(rejected());
+        assertThatThrownBy(completion::join).hasCauseInstanceOf(SinkWriteNotApplied.class);
+        assertThat(store.current.acknowledgedThrough()).isEqualTo(4);
+        assertThat(store.current.pendingWrite()).isNull();
+        assertThat(store.current.writer()).isEqualTo(OWNER);
+    }
+
+    @Test
+    void rejectionOfOneSinkCallCannotClearAnIntentWithEarlierWrites() {
+        var store = new Control(catchingUp());
+        var target = new Target(store);
+        var writer = new SrsReplicaWriter(store, target, OWNER);
+        var delete = Envelope.delete(1, "orders", Map.of("key", "old"), null);
+        var insert = Envelope.insert(1, "orders", Map.of("key", "new"), null);
+        var completion = writer.replay(store.current, 5, List.of(List.of(delete, insert))).toCompletableFuture();
+        target.replies.getFirst().complete(new WriteResult(1));
+        target.replies.getLast().completeExceptionally(rejected());
+        assertThatThrownBy(completion::join).hasCauseInstanceOf(SinkWriteNotApplied.class);
+        assertThat(store.current.acknowledgedThrough()).isEqualTo(4);
+        assertThat(store.current.pendingWrite()).isNotNull();
+    }
+
+    private static SinkWriteNotApplied rejected() {
+        return new SinkWriteNotApplied(new TapstateException(CaptureError.SRS_NOT_RECOVERABLE,
+                Map.of("chain", "capture"), null));
     }
 
     @Test

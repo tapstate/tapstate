@@ -33,6 +33,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     private final Map<SrsReplicaId, SrsReplicaJob> running = new HashMap<>();
     private final Map<String, SrsReplicaJob> jobs = new HashMap<>();
     private final Map<SrsReplicaId, String> homes = new HashMap<>();
+    private final Map<SrsReplicaId, io.tapstate.core.lifecycle.ObservationFailure> placementFailures = new HashMap<>();
     private final Map<SrsReplicaId, CompletableFuture<SrsReplicaControl>> handoffs = new HashMap<>();
 
     NativeSrsReplicaCoordinator(MongoConfigurationDomain configuration, StorageRuntime.Bound bound, ThreeLayerStorePort port,
@@ -91,28 +92,29 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
             try {
                 requireSource.run();
                 requireImageAdmission(setting.identity(), setting.rowKey());
-                var record = Objects.requireNonNull(held.get(id));
+                var record = held.get(id);
+                if (record == null) continue;
                 homes.put(id, record.placement().homeJob());
                 var home = slots.computeIfAbsent(record.placement().homeJob(), unused -> new LinkedHashMap<>());
                 home.put(id, null);
                 var previous = running.get(id);
                 boolean live = previous != null && !previous.job().getFuture().isDone();
-                if (!live && record.phase() == SrsReplicaControl.Phase.BUILDING
-                        && record.writer() != null && record.pendingWrite() == null) {
-                    // Revoke the old scan before rebuilding the same collection. A competing write intent wins the same CAS.
+                boolean replayPhase = record.phase() == SrsReplicaControl.Phase.CATCHING_UP
+                        || record.phase() == SrsReplicaControl.Phase.READY;
+                boolean expired = replayPhase && (!live || previous.failure(id.table()).isPresent())
+                        && record.nextSequence() <= runtimeStores.log().bounds(
+                                io.tapstate.runtime.srs.SrsRingbuffer.ringName(capture.chainId(), id.table())).trimmedThrough();
+                boolean replace = record.keyVersion() != setting.keyVersion() || expired;
+                boolean canFencePrevious = !live && record.writer() != null && record.pendingWrite() == null
+                        && !record.handoffPending();
+                if (canFencePrevious && (record.phase() == SrsReplicaControl.Phase.BUILDING || replace && replayPhase)) {
+                    // A competing write intent and the revocation both use the same control CAS.
                     requireSource.run();
                     var drained = record.release(record.writer());
                     if (!controls.replace(record, drained)) continue;
                     record = drained;
                 }
-                boolean expired = (record.phase() == SrsReplicaControl.Phase.CATCHING_UP
-                        || record.phase() == SrsReplicaControl.Phase.READY) && (!live || previous.failure(id.table()).isPresent())
-                        && record.nextSequence() <= runtimeStores.log().bounds(
-                                io.tapstate.runtime.srs.SrsRingbuffer.ringName(capture.chainId(), id.table())).trimmedThrough();
-                boolean replace = record.keyVersion() != setting.keyVersion() || expired;
-                boolean recoverWriter = !live && !replace && record.writer() != null && record.pendingWrite() == null
-                        && !record.handoffPending() && (record.phase() == SrsReplicaControl.Phase.READY
-                                || record.phase() == SrsReplicaControl.Phase.CATCHING_UP);
+                boolean recoverWriter = canFencePrevious && !replace && replayPhase;
                 if (!record.handoffPending() && record.writer() != null && !recoverWriter) {
                     if (live && replace) previous.pause(id.table());
                     else if (live && record.placement().rebuilding() && record.phase() == SrsReplicaControl.Phase.READY) {
@@ -162,13 +164,23 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         slots.forEach((logicalJob, tables) -> admitSlots(nativeTable, logicalJob, tables));
     }
 
-    private static boolean placeNewTables(SrsReplicaControlStore controls, Map<SrsReplicaId, SrsReplicaControl> held,
+    private boolean placeNewTables(SrsReplicaControlStore controls, Map<SrsReplicaId, SrsReplicaControl> held,
             List<SrsReplicaSettingsStore.Settings> enabled, List<SrsReplicaId> ids, String sourceJob, boolean firstPlacement) {
         var placements = new LinkedHashMap<SrsReplicaControl, SrsReplicaControl>();
         for (int index = 0; index < ids.size(); index++) {
             var id = ids.get(index);
             var record = held.get(id);
-            if (record == null) record = controls.reserveFirst(id, enabled.get(index).keyVersion());
+            if (record == null) {
+                try {
+                    record = controls.reserveFirst(id, enabled.get(index).keyVersion());
+                } catch (TapstateException unproved) {
+                    if (unproved.code() != IoError.DOCUMENT_UNREADABLE || !"collection".equals(unproved.args().get("field")))
+                        throw unproved;
+                    placementFailures.computeIfAbsent(id, ignored -> PipelineFailures.of(id.sourceId(), unproved, Map.of("truncated", true)));
+                    continue;
+                }
+            }
+            placementFailures.remove(id);
             if (record.placement() != null) {
                 held.put(id, record);
                 continue;
@@ -262,6 +274,8 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     }
 
     synchronized io.tapstate.core.lifecycle.ObservationFailure failure(SrsReplicaId id) {
+        var placementFailure = placementFailures.get(id);
+        if (placementFailure != null) return placementFailure;
         var job = running.get(id);
         if (job == null) return null;
         return job.failure(id.table()).map(cause -> {
@@ -277,6 +291,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     synchronized void stopCapture(String capture) { stopWhere(id -> id.captureBinding().equals(capture)); }
 
     private void stopWhere(java.util.function.Predicate<SrsReplicaId> filter) {
+        placementFailures.keySet().removeIf(filter);
         var stopped = new HashSet<>(running.keySet());
         stopped.addAll(homes.keySet());
         var unusedHomes = new HashSet<String>();

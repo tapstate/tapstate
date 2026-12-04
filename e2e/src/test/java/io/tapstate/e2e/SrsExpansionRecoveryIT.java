@@ -30,12 +30,17 @@ class SrsExpansionRecoveryIT {
     private static final String NEW_TABLE = "customers";
 
     private enum Interruption {
-        BEFORE_PUBLICATION, BEFORE_FIRST_NEW_EVENT, AFTER_DURABLE_PROGRESS
+        BEFORE_PUBLICATION, BEFORE_PUBLICATION_TIMEOUT, BEFORE_FIRST_NEW_EVENT, AFTER_DURABLE_PROGRESS
     }
 
     @Test
     void unpublishedExpansionRestoresTheOriginalReaders() throws Exception {
         sourceFailure(Interruption.BEFORE_PUBLICATION);
+    }
+
+    @Test
+    void unpublishedExpansionTimesOutAndRestoresTheOriginalReaders() throws Exception {
+        sourceFailure(Interruption.BEFORE_PUBLICATION_TIMEOUT);
     }
 
     @ParameterizedTest(name = "{0}")
@@ -62,6 +67,7 @@ class SrsExpansionRecoveryIT {
                 var cache = MongoClients.create(storage.cacheUri());
                 var documents = StoreDocuments.nativeSrsAt(storage.cacheUri())) {
             String sourceUri = sourceDb.getReplicaSetUrl(INPUT_DB);
+            boolean openingTimeout = interruption == Interruption.BEFORE_PUBLICATION_TIMEOUT;
             String input = sourceUri + (sourceUri.contains("?") ? "&" : "?") + "appName=" + APP;
             String outputDb = "srs_expansion_" + interruption.name().toLowerCase(java.util.Locale.ROOT);
             String output = SharedMongo.replicaSetUrl(outputDb);
@@ -93,8 +99,8 @@ class SrsExpansionRecoveryIT {
                 long epoch = documents.chain(chain).getLong("epoch");
                 for (String table : ORIGINAL) confirmed.put(table, sequence(documents, chain, table));
 
-                if (interruption == Interruption.BEFORE_PUBLICATION) {
-                    long beforeFailure = armFailure(admin, "listCollections", 2);
+                if (interruption == Interruption.BEFORE_PUBLICATION || openingTimeout) {
+                    long beforeFailure = armFailure(admin, "listCollections", openingTimeout ? 50 : 2);
                     try {
                         definitions.put(SOURCE + ".tap.yml", source(input, EXPANDED));
                         control.apply(definitions);
@@ -112,7 +118,12 @@ class SrsExpansionRecoveryIT {
                     var status = control.srsDetails(SOURCE, "");
                     assertThat(status).containsEntry("logState", "RUNNING");
                     assertThat(status.get("failure")).as("original MongoDB opening failure").isNotNull();
-                    assertThat(status.get("failure").toString()).contains("TS0060024", "BadValue");
+                    if (openingTimeout) {
+                        assertThat(status.get("failure").toString()).contains("TS0060024")
+                                .contains("MongoExecutionTimeoutException");
+                    } else {
+                        assertThat(status.get("failure").toString()).contains("TS0060024", "BadValue");
+                    }
                     assertThat(documents.miningChainIds()).containsExactly(chain);
                     assertThat(documents.chain(chain)).containsEntry("captureId", capture)
                             .containsEntry("requestedTables", ORIGINAL);

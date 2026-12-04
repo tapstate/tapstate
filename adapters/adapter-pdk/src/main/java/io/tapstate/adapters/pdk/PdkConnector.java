@@ -72,15 +72,17 @@ final class PdkConnector implements AutoCloseable {
     private final Runnable driveGuard;
     private final String specification;
     private final boolean sharedMongoUpdateEvidence;
+    private final boolean verifiedMongoArtifact;
     private PdkRuntimeDiagnostic runtimeDiagnostic;
 
     private PdkConnector(String connectorId, ConnectorClassLoader.SharedUse loaderUse, TapConnector connector,
                          ConnectorFunctions functions, TapConnectorContext context,
                          TapCodecsRegistry codecs, String stateNamespace, String pipelineId, long logStateGeneration,
                          Runnable closeNotes, Runnable driveGuard, ConnectorTrustMaterial trust,
-                         String specification, boolean sharedMongoUpdateEvidence) {
+                         String specification, boolean sharedCapture, boolean verifiedMongoArtifact) {
         this.specification=specification;
-        this.sharedMongoUpdateEvidence = sharedMongoUpdateEvidence;
+        this.verifiedMongoArtifact = verifiedMongoArtifact;
+        this.sharedMongoUpdateEvidence = sharedCapture && verifiedMongoArtifact;
         this.trust = trust;
         this.connectorId = connectorId;
         this.loaderUse = loaderUse;
@@ -323,7 +325,7 @@ final class PdkConnector implements AutoCloseable {
             PdkConnector result = new PdkConnector(
                     connectorId, loaderUse, connector, functions, context, codecs, stateNamespace, pipelineId, logGeneration,
                     () -> notesActive.set(false), driveGuard, material, ref.spec(),
-                    notes != null && MongoUpdateEvidence.isVerifiedArtifact(connectorId, ref));
+                    notes != null, MongoUpdateEvidence.isVerifiedArtifact(connectorId, ref));
             result.runtimeDiagnostic = PdkRuntimeDiagnostic.bind(connectorId, ref, settings, node, purpose);
             try {
                 result.requireActive();
@@ -347,6 +349,10 @@ final class PdkConnector implements AutoCloseable {
 
     boolean sharedMongoUpdateEvidence() {
         return sharedMongoUpdateEvidence;
+    }
+
+    boolean verifiedMongoArtifact() {
+        return verifiedMongoArtifact;
     }
 
     /**

@@ -128,6 +128,13 @@ public record SrsReplicaControl(SrsReplicaId id, String collection, long revisio
                 write.through() < 0 ? acknowledgedThrough : write.through());
     }
 
+    /** Settle the exact pending call after the sink has proved it ended without writing rows. */
+    public SrsReplicaControl rejectWrite(String currentWriter, Write write) {
+        requireOwner(currentWriter);
+        if (write == null || !write.equals(pendingWrite)) throw new IllegalStateException("wrong replica rejection receipt");
+        return next(phase, writer, null, catchUpThrough, acknowledgedThrough);
+    }
+
     public SrsReplicaControl finishScan(String currentWriter, SrsTableCheckpoint durableTarget) {
         requireDrained(currentWriter);
         if (phase != Phase.BUILDING || !sameRing(replayAnchor.model(), durableTarget.model())
