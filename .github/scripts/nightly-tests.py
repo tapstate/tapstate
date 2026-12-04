@@ -335,6 +335,22 @@ class DailyDispatchTest(unittest.TestCase):
 
 
 class SourceIdentityTest(unittest.TestCase):
+    def test_batch_pins_the_source_and_records_both_lanes(self):
+        pinned = 'a' * 40
+        event = {'repository': {'default_branch': 'main'},
+                 'inputs': {'source-sha': 'b' * 40, 'reactor-only': 'true'}}
+        for lane in ('basic', 'feature'):
+            with self.subTest(lane=lane):
+                environment = dict(NIGHTLY_LANE=lane, NIGHTLY_BATCH_SOURCE=pinned,
+                    GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REPOSITORY='o/r',
+                    GITHUB_RUN_ID='10', GITHUB_RUN_ATTEMPT='1', GITHUB_REF='refs/heads/main',
+                    GITHUB_SHA='b'*40, GITHUB_WORKFLOW_SHA='c'*40,
+                    GITHUB_WORKFLOW_REF='o/r/.github/workflows/nightly-batch.yml@refs/heads/main')
+                self.assertEqual({'source-sha': pinned}, source.test_inputs(event, environment))
+                record = source.source_record(event, environment, {'eligible': 'true', 'sha': pinned})
+                self.assertEqual((lane, pinned, 'full', '.github/workflows/nightly-batch.yml'),
+                                 (record['lane'], record['tested_sha'], record['profile'], record['workflow']))
+
     def test_non_default_manual_source_is_partial_for_both_suites(self):
         event = {'repository': {'default_branch': 'trunk'}}
         for lane in ('basic', 'feature'):

@@ -1,0 +1,69 @@
+name: Nightly Test Batch
+run-name: Nightly Test Batch (${{ inputs.scope }}) @ ${{ inputs.source-sha || github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Suites to execute
+        type: choice
+        options: [both, basic, feature]
+        default: both
+      source-sha:
+        description: Exact default-branch commit, or the current revision when empty
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.pin.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Pin the source for all selected suites
+        id: pin
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
+          echo "sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+
+  basic:
+    if: inputs.scope == 'both' || inputs.scope == 'basic'
+    needs: source
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/nightly-basic-test.yml
+    with:
+      batch-source: ${{ needs.source.outputs.sha }}
+    secrets:
+      ENTERPRISE_CONNECTORS_READ_TOKEN: ${{ secrets.ENTERPRISE_CONNECTORS_READ_TOKEN }}
+      TAPSTATE_ATLAS_TEST_URI: ${{ secrets.TAPSTATE_ATLAS_TEST_URI }}
+      TAPSTATE_ATLAS_STANDARD_URI: ${{ secrets.TAPSTATE_ATLAS_STANDARD_URI }}
+
+  feature:
+    if: inputs.scope == 'both' || inputs.scope == 'feature'
+    needs: source
+    permissions:
+      actions: read
+      contents: write
+    uses: ./.github/workflows/nightly-feature-test.yml
+    with:
+      batch-source: ${{ needs.source.outputs.sha }}
+    secrets:
+      ENTERPRISE_CONNECTORS_READ_TOKEN: ${{ secrets.ENTERPRISE_CONNECTORS_READ_TOKEN }}
+      TAPSTATE_ATLAS_TEST_URI: ${{ secrets.TAPSTATE_ATLAS_TEST_URI }}
+      TAPSTATE_ATLAS_STANDARD_URI: ${{ secrets.TAPSTATE_ATLAS_STANDARD_URI }}
+      RELEASE_SATELLITE_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
+      CLOUD_ARTIFACT_KEY: ${{ secrets.CLOUD_ARTIFACT_KEY }}

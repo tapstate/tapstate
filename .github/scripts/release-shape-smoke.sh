@@ -455,8 +455,9 @@ triggers() {
 feature="$here/../workflows/nightly-feature-test.yml"
 basic="$here/../workflows/nightly-basic-test.yml"
 if [ "$(triggers "$nightly")" = workflow_dispatch ] &&
-   [ "$(triggers "$feature")" = workflow_dispatch ] &&
-   [ "$(triggers "$basic")" = $'workflow_dispatch\nworkflow_run' ] &&
+   [ "$(triggers "$feature")" = $'workflow_call\nworkflow_dispatch' ] &&
+   [ "$(triggers "$basic")" = $'workflow_call\nworkflow_dispatch\nworkflow_run' ] &&
+   [ "$(triggers "$here/../workflows/nightly-batch.yml")" = workflow_dispatch ] &&
    grep -qF -- 'nightly-dispatch.py' "$here/../workflows/pipeline-performance-health.yml"; then
   ok "Nightly is dispatched by health reconciliation or manually"
 else
@@ -546,6 +547,12 @@ for suite in "$basic" "$feature"; do
   else
     bad "$(basename "$suite") restricts the full dispatch title to the default branch" "a diagnostic run can appear to have the complete release profile"
   fi
+done
+workflow="$here/../workflows/nightly-batch.yml"
+for lane in basic feature; do
+  has "Batch starts $lane without waiting for the other suite" "$lane" '^    needs: source$'
+  has "Batch gives $lane the same pinned source" "$lane" 'batch-source:.*needs[.]source[.]outputs[.]sha'
+  has "Batch delegates $lane to its existing suite" "$lane" "uses: .*nightly-$lane-test[.]yml"
 done
 workflow="$here/../workflows/pipeline-performance.yml"
 # shellcheck disable=SC2016  # Match the workflow expression literally.

@@ -7,8 +7,15 @@ import subprocess
 import nightly_chain as chain
 
 
+def test_inputs(event, environment):
+    pinned = environment.get('NIGHTLY_BATCH_SOURCE')
+    if pinned:
+        return {'source-sha': pinned}
+    return event.get('inputs') or {}
+
+
 def source_record(event, environment, result):
-    inputs = event.get('inputs') or {}
+    inputs = test_inputs(event, environment)
     default_ref = f"refs/heads/{event['repository']['default_branch']}"
     partial = (environment['GITHUB_REF'] != default_ref
                or str(inputs.get('reactor-only', 'false')).lower() == 'true'
@@ -26,7 +33,9 @@ def source_record(event, environment, result):
         slot = chain.dispatched_slot(parent, event['repository'])
     else:
         slot = inputs.get('daily-slot') if lane == 'feature' else None
-    if slot:
+    if environment.get('NIGHTLY_BATCH_SOURCE'):
+        record['workflow'] = environment['GITHUB_WORKFLOW_REF'].split('@', 1)[0].split('/', 2)[-1]
+    elif slot:
         record['daily_slot'] = slot
     return record
 
@@ -34,10 +43,10 @@ def source_record(event, environment, result):
 
 def main():
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
-    inputs = event.get('inputs') or {}
+    inputs = test_inputs(event, os.environ)
     lane = os.environ['NIGHTLY_LANE']
     source = inputs.get('source-sha') or os.environ['GITHUB_SHA']
-    if os.environ['GITHUB_EVENT_NAME'] == 'workflow_run':
+    if not os.environ.get('NIGHTLY_BATCH_SOURCE') and os.environ['GITHUB_EVENT_NAME'] == 'workflow_run':
         parent = event['workflow_run']
         if lane != 'basic' or not chain.feature_root(parent, event['repository']):
             result = {'eligible': 'false', 'sha': source}
