@@ -97,6 +97,14 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 home.put(id, null);
                 var previous = running.get(id);
                 boolean live = previous != null && !previous.job().getFuture().isDone();
+                if (!live && record.phase() == SrsReplicaControl.Phase.BUILDING
+                        && record.writer() != null && record.pendingWrite() == null) {
+                    // Revoke the old scan before rebuilding the same collection. A competing write intent wins the same CAS.
+                    requireSource.run();
+                    var drained = record.release(record.writer());
+                    if (!controls.replace(record, drained)) continue;
+                    record = drained;
+                }
                 boolean expired = (record.phase() == SrsReplicaControl.Phase.CATCHING_UP
                         || record.phase() == SrsReplicaControl.Phase.READY) && (!live || previous.failure(id.table()).isPresent())
                         && record.nextSequence() <= runtimeStores.log().bounds(
