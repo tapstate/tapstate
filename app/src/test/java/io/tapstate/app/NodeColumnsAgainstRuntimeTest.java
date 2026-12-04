@@ -1,5 +1,7 @@
 package io.tapstate.app;
 
+import io.tapstate.core.dsl.NodeColumns;
+
 import io.tapstate.adapters.transform.MapSpec;
 import io.tapstate.adapters.transform.StatelessTransforms;
 import io.tapstate.core.common.TapstateType;

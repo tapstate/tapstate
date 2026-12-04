@@ -33,6 +33,39 @@ class StoreBackedDagSourceScopedModelTest {
     private static final WorkloadClaimFence ORIGINAL = new WorkloadClaimFence(
             new WorkloadClaimKey("cluster-a", WorkloadClaimType.PIPELINE_ACTUATION, "p"), new WorkloadOwner("node-a", "boot-a"), 3, 0, 1);
 
+    @Test
+    void publicationUsesCapturedModelsAndLeavesOnlyTheMissingBranchUnresolved() {
+        var f = fixture(false);
+        var pending = new SourceResource("pending", null, "mysql", Map.of("host", "h"),
+                io.tapstate.core.model.SourceMode.CDC, List.of(io.tapstate.core.model.TableRef.literal("pending_orders")), null, null);
+        var old = f.pipeline;
+        var transforms = new ArrayList<>(old.transforms());
+        transforms.add(io.tapstate.core.model.Step.inline("waiting",
+                io.tapstate.core.model.FromClause.list(io.tapstate.core.model.FromRef.literal("pending.pending_orders")),
+                new io.tapstate.core.model.TransformBody.Filter("true"), null));
+        var pipeline = new PipelineResource("p", null,
+                List.of(io.tapstate.core.model.SourceRef.bare("src"), io.tapstate.core.model.SourceRef.bare("pending")),
+                transforms, null, old.serve(), null, null);
+        var definitions = new java.util.LinkedHashMap<String, io.tapstate.core.model.Resource>();
+        f.store.artifacts().list().forEach(resource -> definitions.put(resource.id(), resource));
+        definitions.put("p", pipeline);
+        definitions.put("pending", pending);
+        var captured = new io.tapstate.control.core.SchemaDerivation.PublishedInputs(definitions,
+                Map.of("src", f.store.schemas().get("src"), "pending", Optional.empty()), Optional.empty());
+        var guarded = mock(StorePort.class, org.mockito.AdditionalAnswers.delegatesTo(f.store));
+        org.mockito.Mockito.doThrow(new AssertionError("publication must use captured source models")).when(guarded).schemas();
+        var source = new StoreBackedDagSource(guarded, f.source.sinkWriterBinder());
+
+        source.recordPublishedModels("p", captured, f.views.models);
+
+        assertThat(f.views.models.latest("p", "original_step")).get()
+                .satisfies(model -> assertThat(model.schema()).containsOnlyKeys("id", "customer_ref"));
+        assertThat(f.views.models.latest("p", "waiting")).isEmpty();
+        assertThat(f.views.models.latest("p", "pending.pending_orders")).isEmpty();
+        assertThat(f.store.derivedSchemas().latest("p", "original_step")).isEmpty();
+        org.mockito.Mockito.verify(guarded, org.mockito.Mockito.never()).schemas();
+    }
+
     @Test void actualSourceJoinStepRecordsAndPinsUseOnlyTheAdvancedOriginalPass() {
         var f = fixture(true); var pass = f.pass(() -> {});
         f.store.derivedSchemas().record("p", "widen", Map.of("legacy_only", "INT"), "legacy", "legacy", "legacy");

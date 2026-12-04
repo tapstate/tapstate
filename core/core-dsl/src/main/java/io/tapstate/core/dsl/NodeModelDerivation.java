@@ -1,0 +1,497 @@
+package io.tapstate.core.dsl;
+
+import io.tapstate.core.model.FromClause;
+import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.Step;
+import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.model.ViewBlock;
+import io.tapstate.core.sql.JoinPlan;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
+
+/** Derives static node models from a captured logical graph and caller-supplied source models. */
+public final class NodeModelDerivation {
+    private NodeModelDerivation() { }
+
+    /** A resolved source-table vertex. A null model means that vertex has no captured model. */
+    public record SourceNode(String key, String binding, String sourceId, String table, String stream, NodeColumns model) {
+        public SourceNode {
+            Objects.requireNonNull(key, "key");
+            Objects.requireNonNull(binding, "binding");
+            Objects.requireNonNull(sourceId, "sourceId");
+            Objects.requireNonNull(table, "table");
+            Objects.requireNonNull(stream, "stream");
+        }
+    }
+
+    public enum DiagnosticKind {
+        MISSING_SOURCE_MODEL,
+        UNRESOLVED_PRODUCER,
+        INCOMPLETE_REGEX,
+        UNKNOWN_OUTPUT
+    }
+
+    /** A diagnostic stays attached to the graph branch that encountered it. */
+    public record Diagnostic(String nodeId, String reference, DiagnosticKind kind,
+            String detail, String originNode, String predecessorNode) { }
+
+    public enum ResolutionFailureKind {
+        SOURCE_TABLE_NOT_DISCOVERED,
+        SOURCE_TABLE_AMBIGUOUS,
+        FROM_REGEX_INVALID,
+        FROM_REGEX_EMPTY
+    }
+
+    /** A structural reference error for the app boundary to translate to its coded error contract. */
+    public record ResolutionFailure(ResolutionFailureKind kind, String reference,
+            String sourceId, String table, List<String> sources, String detail) {
+        public ResolutionFailure {
+            sources = List.copyOf(sources);
+        }
+    }
+
+    /** Both the node's own answer and the model carried forward for existing runtime behavior. */
+    public record NodeDerivation(NodeColumns output, NodeColumns authoredOutput,
+            Map<String, NodeColumns> inputs, Object authored, boolean inherited,
+            List<Diagnostic> diagnostics) {
+        public NodeDerivation {
+            inputs = immutableMap(inputs);
+            diagnostics = boundedDiagnostics(diagnostics);
+        }
+    }
+
+    public record Result(Map<String, NodeDerivation> nodes,
+            Map<String, Map<String, NodeColumns>> resolvedInputs,
+            Map<String, List<Diagnostic>> unresolvedBranches,
+            List<ResolutionFailure> resolutionFailures) {
+        public Result {
+            nodes = immutableMap(nodes);
+            Map<String, Map<String, NodeColumns>> copiedInputs = new LinkedHashMap<>();
+            resolvedInputs.forEach((node, inputs) -> copiedInputs.put(node, immutableMap(inputs)));
+            resolvedInputs = Collections.unmodifiableMap(copiedInputs);
+            Map<String, List<Diagnostic>> copied = new LinkedHashMap<>();
+            unresolvedBranches.forEach((node, diagnostics) -> copied.put(node, boundedDiagnostics(diagnostics)));
+            unresolvedBranches = Collections.unmodifiableMap(copied);
+            resolutionFailures = List.copyOf(resolutionFailures);
+        }
+
+        /** Compatibility view of every resolved node's carried/runtime model. */
+        public Map<String, NodeColumns> models() {
+            Map<String, NodeColumns> result = new LinkedHashMap<>();
+            nodes.forEach((id, node) -> result.put(id, node.output()));
+            return Collections.unmodifiableMap(result);
+        }
+    }
+
+    /**
+     * Derives transform and inline-view models. Source models are snapshots: absent models leave only
+     * their dependent branches unresolved. This method has no store, connector, or runtime dependency.
+     */
+    public static Result derive(PipelineResource pipeline, List<SourceNode> sourceNodes,
+            Set<String> sourceIds, Map<String, JoinPlan> compiledJoins, boolean incompleteSources) {
+        Objects.requireNonNull(pipeline, "pipeline");
+        Objects.requireNonNull(sourceNodes, "sourceNodes");
+        Objects.requireNonNull(sourceIds, "sourceIds");
+        Objects.requireNonNull(compiledJoins, "compiledJoins");
+
+        ReferenceGraph graph = references(pipeline, sourceNodes, sourceIds);
+        Map<String, SourceNode> vertices = graph.vertices();
+        Map<String, List<String>> keysBySource = graph.keysBySource();
+        Map<String, List<String>> keysByTable = graph.keysByTable();
+        Map<String, List<String>> keysByBinding = graph.keysByBinding();
+        Set<String> declaredSourceIds = graph.sourceIds();
+        Set<String> stepIds = graph.stepIds();
+
+        Map<String, NodeDerivation> derived = new LinkedHashMap<>();
+        Map<String, Map<String, NodeColumns>> resolvedInputs = new LinkedHashMap<>();
+        Map<String, List<Diagnostic>> unresolved = new LinkedHashMap<>();
+        List<ResolutionFailure> failures = new ArrayList<>();
+        for (Map.Entry<String, JoinPlan> join : compiledJoins.entrySet()) {
+            Step step = stepOf(pipeline, join.getKey());
+            if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join) {
+                NodeColumns output = NodeColumns.of(inline.body(), Map.of(), join.getValue());
+                derived.put(join.getKey(), new NodeDerivation(output, output, Map.of(), inline.body(), false, List.of()));
+            }
+        }
+
+        List<Step.Inline> steps = new ArrayList<>();
+        if (pipeline.transforms() != null) {
+            for (Step step : pipeline.transforms()) {
+                if (step instanceof Step.Inline inline) steps.add(inline);
+            }
+        }
+        boolean progressed;
+        do {
+            progressed = false;
+            for (Step.Inline step : steps) {
+                if (step.body() instanceof TransformBody.Join) {
+                    InputResolution joinInputs = inputs(step.id(), refsOf(step.from()), vertices, keysBySource,
+                            keysByTable, keysByBinding, declaredSourceIds, stepIds, derived,
+                            incompleteSources, failures);
+                    if (joinInputs.complete()) {
+                        resolvedInputs.put(step.id(), joinInputs.inputs());
+                        unresolved.remove(step.id());
+                    } else if (!joinInputs.diagnostics().isEmpty()) {
+                        unresolved.put(step.id(), joinInputs.diagnostics());
+                    }
+                    continue;
+                }
+                if (derived.containsKey(step.id())) continue;
+                InputResolution resolved = inputs(step.id(), refsOf(step.from()), vertices, keysBySource,
+                        keysByTable, keysByBinding, declaredSourceIds, stepIds, derived,
+                        incompleteSources, failures);
+                if (!resolved.complete()) {
+                    if (!resolved.diagnostics().isEmpty()) unresolved.put(step.id(), resolved.diagnostics());
+                    continue;
+                }
+                unresolved.remove(step.id());
+                resolvedInputs.put(step.id(), resolved.inputs());
+                if (step.body() instanceof TransformBody.Nest nest
+                        && !resolved.inputs().containsKey(nest.root().from())) {
+                    unresolved.put(step.id(), List.of(diagnostic(step.id(), nest.root().from(),
+                            DiagnosticKind.UNRESOLVED_PRODUCER, "nest root is not among the resolved inputs", step.id(), null)));
+                    continue;
+                }
+                NodeColumns authored = NodeColumns.of(step.id(), step.body(), resolved.inputs(), null);
+                boolean inherited = !authored.known();
+                NodeColumns output = inherited ? NodeColumns.merged(resolved.inputs().values()) : authored;
+                List<Diagnostic> diagnostics = new ArrayList<>(resolved.diagnostics());
+                boolean inheritedUncertainty = resolved.diagnostics().stream()
+                        .anyMatch(diagnostic -> diagnostic.kind() == DiagnosticKind.UNKNOWN_OUTPUT);
+                if (inherited && (step.body() instanceof TransformBody.Js || !inheritedUncertainty)) {
+                    diagnostics.add(diagnostic(step.id(), null, DiagnosticKind.UNKNOWN_OUTPUT,
+                            authored.unknownBecause(), step.id(), null));
+                }
+                derived.put(step.id(), new NodeDerivation(output, authored, resolved.inputs(), step.body(), inherited, diagnostics));
+                progressed = true;
+            }
+        } while (progressed);
+
+        if (pipeline.view() instanceof ViewBlock.Inline view) {
+            InputResolution resolved = inputs(view.id(), List.of(view.from()), vertices, keysBySource,
+                    keysByTable, keysByBinding, declaredSourceIds, stepIds, derived,
+                    incompleteSources, failures);
+            if (resolved.complete()) {
+                NodeColumns output = NodeColumns.of(view, NodeColumns.merged(resolved.inputs().values()));
+                derived.put(view.id(), new NodeDerivation(output, output, resolved.inputs(), view, false, resolved.diagnostics()));
+                resolvedInputs.put(view.id(), resolved.inputs());
+            } else if (!resolved.diagnostics().isEmpty()) {
+                unresolved.put(view.id(), resolved.diagnostics());
+            }
+        }
+        return new Result(derived, resolvedInputs, unresolved, distinctFailures(failures));
+    }
+
+    /** Models reaching a terminal, restricted to one physical row stream. */
+    public record StreamResult(Map<String, NodeColumns> inputs, List<ResolutionFailure> resolutionFailures) {
+        public StreamResult {
+            inputs = immutableMap(inputs);
+            resolutionFailures = List.copyOf(resolutionFailures);
+        }
+    }
+
+    /**
+     * Preserves each table's own shape through streaming fan-in. An assembly starts its own stream,
+     * so its supplied output model replaces the consumed source streams at that boundary.
+     */
+    public static StreamResult streamInputs(PipelineResource pipeline, List<SourceNode> sourceNodes,
+            Set<String> sourceIds, String stream, NodeColumns origin, FromClause terminal) {
+        var derivation = new StreamDerivation(pipeline, references(pipeline, sourceNodes, sourceIds), stream, origin);
+        return new StreamResult(derivation.inputs(terminal), distinctFailures(derivation.failures));
+    }
+
+    private static ReferenceGraph references(PipelineResource pipeline, List<SourceNode> sources, Set<String> sourceIds) {
+        Map<String, SourceNode> vertices = new LinkedHashMap<>();
+        Map<String, List<String>> keysBySource = new LinkedHashMap<>();
+        Map<String, List<String>> keysByTable = new LinkedHashMap<>();
+        for (SourceNode source : sources) {
+            if (vertices.putIfAbsent(source.key(), source) != null) {
+                throw new IllegalArgumentException("duplicate captured source vertex: " + source.key());
+            }
+            keysBySource.computeIfAbsent(source.sourceId(), ignored -> new ArrayList<>()).add(source.key());
+            keysByTable.computeIfAbsent(source.table(), ignored -> new ArrayList<>()).add(source.key());
+        }
+        Set<String> declared = new LinkedHashSet<>(sourceIds);
+        pipeline.sources().forEach(source -> {
+            declared.add(source.id());
+            declared.add(source.binding());
+        });
+        return new ReferenceGraph(vertices, keysBySource, keysByTable, sourceKeysByBinding(sources), declared, stepIds(pipeline));
+    }
+
+    private record ReferenceGraph(Map<String, SourceNode> vertices, Map<String, List<String>> keysBySource,
+            Map<String, List<String>> keysByTable, Map<String, List<String>> keysByBinding,
+            Set<String> sourceIds, Set<String> stepIds) {
+        List<String> upstreams(FromRef reference, List<ResolutionFailure> failures) {
+            return NodeModelDerivation.upstreams(reference, vertices, keysBySource, keysByTable,
+                    keysByBinding, stepIds, failures);
+        }
+    }
+
+    private static final class StreamDerivation {
+        private final PipelineResource pipeline;
+        private final ReferenceGraph graph;
+        private final String stream;
+        private final NodeColumns origin;
+        private final Set<String> visiting = new HashSet<>();
+        private final Map<String, NodeColumns> completed = new HashMap<>();
+        private final List<ResolutionFailure> failures = new ArrayList<>();
+
+        private StreamDerivation(PipelineResource pipeline, ReferenceGraph graph, String stream, NodeColumns origin) {
+            this.pipeline = pipeline;
+            this.graph = graph;
+            this.stream = stream;
+            this.origin = origin;
+        }
+
+        private NodeColumns at(FromRef from) {
+            if (from instanceof FromRef.Literal literal && pipeline.view() instanceof ViewBlock.Inline view
+                    && view.id().equals(literal.ref())) {
+                NodeColumns upstream = at(view.from());
+                return upstream == null ? null : NodeColumns.of(view, upstream);
+            }
+            List<NodeColumns> reached = new ArrayList<>();
+            for (String key : graph.upstreams(from, failures)) {
+                NodeColumns columns = atKey(key);
+                if (columns != null) reached.add(columns);
+            }
+            return reached.isEmpty() ? null : NodeColumns.merged(reached);
+        }
+
+        private NodeColumns atKey(String key) {
+            if (completed.containsKey(key)) return completed.get(key);
+            if (!visiting.add(key)) return null;
+            try {
+                NodeColumns columns = resolve(key);
+                completed.put(key, columns);
+                return columns;
+            } finally {
+                visiting.remove(key);
+            }
+        }
+
+        private NodeColumns resolve(String key) {
+            SourceNode source = graph.vertices().get(key);
+            if (source != null) return source.stream().equals(stream) ? origin : null;
+            if (!(stepOf(pipeline, key) instanceof Step.Inline inline)) return null;
+            if (inline.body() instanceof TransformBody.Nest || inline.body() instanceof TransformBody.Join
+                    || inline.body() instanceof TransformBody.Aggregate) {
+                return inline.id().equals(stream) ? origin : null;
+            }
+            Map<String, NodeColumns> upstream = inputs(inline.from());
+            return upstream.isEmpty() ? null : NodeColumns.of(inline.id(), inline.body(), upstream, null);
+        }
+
+        private Map<String, NodeColumns> inputs(FromClause from) {
+            Map<String, NodeColumns> inputs = new LinkedHashMap<>();
+            for (FromRef ref : refsOf(from)) {
+                NodeColumns columns = at(ref);
+                if (columns != null) inputs.put(Integer.toString(inputs.size()), columns);
+            }
+            return inputs;
+        }
+    }
+
+    /** Resolved source ids and aliases remain bound to their own source vertices. */
+    private static Map<String, List<String>> sourceKeysByBinding(List<SourceNode> vertices) {
+        Map<String, List<String>> keys = new LinkedHashMap<>();
+        for (SourceNode source : vertices) {
+            keys.computeIfAbsent(source.binding(), ignored -> new ArrayList<>()).add(source.key());
+        }
+        return keys;
+    }
+
+    private static InputResolution inputs(String nodeId, List<FromRef> refs,
+            Map<String, SourceNode> vertices, Map<String, List<String>> keysBySource,
+            Map<String, List<String>> keysByTable, Map<String, List<String>> keysByBinding,
+            Set<String> sourceIds, Set<String> stepIds, Map<String, NodeDerivation> derived,
+            boolean incompleteSources, List<ResolutionFailure> failures) {
+        Map<String, NodeColumns> inputs = new LinkedHashMap<>();
+        List<Diagnostic> diagnostics = new ArrayList<>();
+        boolean complete = true;
+        for (FromRef ref : refs) {
+            if (incompleteSources && ref instanceof FromRef.Regex regex) {
+                diagnostics.add(diagnostic(nodeId, regex.pattern(), DiagnosticKind.INCOMPLETE_REGEX,
+                        "the source universe is incomplete", nodeId, null));
+                complete = false;
+                continue;
+            }
+            List<String> upstreams = upstreams(ref, vertices, keysBySource, keysByTable, keysByBinding,
+                    stepIds, failures);
+            if (upstreams.isEmpty()) {
+                diagnostics.add(diagnostic(nodeId, referenceOf(ref), DiagnosticKind.UNRESOLVED_PRODUCER,
+                        "reference resolved to no upstream model", referenceOf(ref), null));
+                complete = false;
+                continue;
+            }
+            List<NodeColumns> reached = new ArrayList<>();
+            for (String key : upstreams) {
+                SourceNode source = vertices.get(key);
+                if (source != null) {
+                    if (source.model() == null) {
+                        diagnostics.add(diagnostic(nodeId, referenceOf(ref), DiagnosticKind.MISSING_SOURCE_MODEL,
+                                "source " + source.sourceId() + " table " + source.table() + " has no captured model",
+                                source.key(), source.key()));
+                        complete = false;
+                    } else {
+                        reached.add(source.model());
+                        if (!source.model().known()) {
+                            diagnostics.add(diagnostic(nodeId, referenceOf(ref), DiagnosticKind.UNKNOWN_OUTPUT,
+                                    source.model().unknownBecause(), source.key(), source.key()));
+                        }
+                    }
+                    continue;
+                }
+                NodeDerivation upstream = derived.get(key);
+                if (upstream == null) {
+                    diagnostics.add(diagnostic(nodeId, referenceOf(ref), DiagnosticKind.UNRESOLVED_PRODUCER,
+                            "upstream " + key + " has no derived model", key,
+                            stepIds.contains(key) ? key : null));
+                    String sourceId = key.contains(".") ? key.substring(0, key.indexOf('.')) : key;
+                    if (sourceIds.contains(sourceId)) {
+                        diagnostics.add(diagnostic(nodeId, referenceOf(ref), DiagnosticKind.MISSING_SOURCE_MODEL,
+                                "source " + sourceId + " has no resolved table model", sourceId, sourceId));
+                    }
+                    complete = false;
+                    continue;
+                }
+                reached.add(upstream.output());
+                for (Diagnostic prior : upstream.diagnostics()) {
+                    diagnostics.add(diagnostic(nodeId, prior.reference(), prior.kind(), prior.detail(),
+                            prior.originNode(), key));
+                }
+            }
+            if (!reached.isEmpty()) inputs.put(referenceOf(ref), NodeColumns.merged(reached));
+            else complete = false;
+        }
+        return new InputResolution(complete && !inputs.isEmpty(), inputs, diagnostics);
+    }
+
+    private static List<String> upstreams(FromRef ref, Map<String, SourceNode> vertices,
+            Map<String, List<String>> keysBySource, Map<String, List<String>> keysByTable,
+            Map<String, List<String>> keysByBinding, Set<String> stepIds,
+            List<ResolutionFailure> failures) {
+        if (ref instanceof FromRef.Literal literal) {
+            String name = literal.ref();
+            List<String> sourceKeys = keysByBinding.get(name);
+            if (sourceKeys == null) sourceKeys = keysBySource.get(name);
+            if (sourceKeys != null) return List.copyOf(sourceKeys);
+            if (vertices.containsKey(name)) return List.of(name);
+            int dot = name.indexOf('.');
+            if (dot > 0) {
+                String sourceId = name.substring(0, dot);
+                String table = name.substring(dot + 1);
+                if (keysByBinding.containsKey(sourceId) || keysBySource.containsKey(sourceId)) {
+                    List<String> qualified = keysByBinding.getOrDefault(sourceId,
+                            keysBySource.getOrDefault(sourceId, List.of()));
+                    List<String> matches = qualified.stream().filter(key -> vertices.get(key).table().equals(table)).toList();
+                    if (matches.isEmpty()) {
+                        failures.add(new ResolutionFailure(ResolutionFailureKind.SOURCE_TABLE_NOT_DISCOVERED,
+                                name, sourceId, table, List.of(), null));
+                    }
+                    return matches;
+                }
+            }
+            List<String> tableKeys = keysByTable.get(name);
+            if (tableKeys != null) {
+                List<String> owners = tableKeys.stream().map(key -> vertices.get(key).binding()).distinct().toList();
+                if (owners.size() > 1) {
+                    failures.add(new ResolutionFailure(ResolutionFailureKind.SOURCE_TABLE_AMBIGUOUS,
+                            name, null, name, owners, null));
+                    return List.of();
+                }
+                return List.of(tableKeys.getFirst());
+            }
+            return List.of(name);
+        }
+        FromRef.Regex regex = (FromRef.Regex) ref;
+        final Pattern pattern;
+        try {
+            pattern = Pattern.compile(regex.pattern());
+        } catch (PatternSyntaxException exception) {
+            failures.add(new ResolutionFailure(ResolutionFailureKind.FROM_REGEX_INVALID,
+                    regex.pattern(), null, null, List.of(), exception.getDescription()));
+            return List.of();
+        }
+        LinkedHashSet<String> matches = new LinkedHashSet<>();
+        for (SourceNode vertex : vertices.values()) {
+            if (pattern.matcher(vertex.table()).matches()
+                    || pattern.matcher(vertex.key()).matches()
+                    || pattern.matcher(vertex.sourceId()).matches()
+                    || pattern.matcher(vertex.sourceId() + "." + vertex.table()).matches()) {
+                matches.add(vertex.key());
+            }
+        }
+        for (String stepId : stepIds) if (pattern.matcher(stepId).matches()) matches.add(stepId);
+        if (matches.isEmpty()) {
+            failures.add(new ResolutionFailure(ResolutionFailureKind.FROM_REGEX_EMPTY,
+                    regex.pattern(), null, null, List.of(), null));
+        }
+        return List.copyOf(matches);
+    }
+
+    private static List<FromRef> refsOf(FromClause from) {
+        return switch (from) {
+            case FromClause.Flow flow -> flow.refs();
+            case FromClause.Aliases aliases -> List.copyOf(aliases.aliases().values());
+        };
+    }
+
+    private static String referenceOf(FromRef ref) {
+        return switch (ref) {
+            case FromRef.Literal literal -> literal.ref();
+            case FromRef.Regex regex -> regex.pattern();
+        };
+    }
+
+    private static Set<String> stepIds(PipelineResource pipeline) {
+        if (pipeline.transforms() == null) return Set.of();
+        return pipeline.transforms().stream().map(Step::id)
+                .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+    }
+
+    private static Step stepOf(PipelineResource pipeline, String id) {
+        if (pipeline.transforms() == null) return null;
+        return pipeline.transforms().stream().filter(step -> step.id().equals(id)).findFirst().orElse(null);
+    }
+
+    private static Diagnostic diagnostic(String node, String reference, DiagnosticKind kind,
+            String detail, String originNode, String predecessorNode) {
+        return new Diagnostic(node, reference, kind, detail, originNode, predecessorNode);
+    }
+
+    private static List<Diagnostic> boundedDiagnostics(List<Diagnostic> diagnostics) {
+        Map<DiagnosticOrigin, Diagnostic> bounded = new LinkedHashMap<>();
+        for (Diagnostic diagnostic : diagnostics) {
+            DiagnosticOrigin origin = new DiagnosticOrigin(diagnostic.reference(), diagnostic.kind(),
+                    diagnostic.detail(), diagnostic.originNode());
+            bounded.putIfAbsent(origin, diagnostic);
+        }
+        return List.copyOf(bounded.values());
+    }
+
+    private static List<ResolutionFailure> distinctFailures(List<ResolutionFailure> failures) {
+        return List.copyOf(new LinkedHashSet<>(failures));
+    }
+
+    private static <T> Map<String, T> immutableMap(Map<String, T> source) {
+        return Collections.unmodifiableMap(new LinkedHashMap<>(source));
+    }
+
+    private record InputResolution(boolean complete, Map<String, NodeColumns> inputs,
+            List<Diagnostic> diagnostics) { }
+
+    private record DiagnosticOrigin(String reference, DiagnosticKind kind, String detail, String originNode) { }
+}
