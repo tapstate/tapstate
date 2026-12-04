@@ -1546,6 +1546,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.cli.AReplStreamCanBeCancelledDuringUpgradeIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A loopback peer withholds its WebSocket upgrade response; REPL cancellation returns successfully within one second with one attach, no failure diagnostic, and continued command dispatch."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.cli.AWorkbenchSessionReportsItsOwnFailureIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. theCliProcessReportsTheDiagnosticAfterRestoringItsTerminal"
