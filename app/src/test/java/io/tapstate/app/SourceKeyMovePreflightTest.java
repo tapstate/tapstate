@@ -200,6 +200,69 @@ class SourceKeyMovePreflightTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"false,false,true", "true,false,true", "false,true,true", "true,true,true", "false,true,false"})
+    void aRealMapProjectsBothImagesBeforeTheOriginalSourceIntervalCanBeArmed(
+            boolean computed, boolean missingOldField, boolean explicitKey) throws Exception {
+        var fixture = new Fixture();
+        TRANSFORMS.set(0);
+        TRANSFORMED_WRITES.clear();
+        INTERVALS_AT_WRITE.clear();
+        transformedWrite = new CountDownLatch(1);
+        var position = new ChainPosition(new SourceOrder(1, 7), null);
+        var before = missingOldField
+                ? Map.<String, Object>of("version", 1L, "tenant", "A")
+                : Map.<String, Object>of("version", 1L, "id", 10L, "tenant", "A");
+        var after = Map.<String, Object>of("version", 2L, "id", 10L, "tenant", "A");
+        var input = Envelope.update(7, "orders", before, after, null).withPosition(position);
+        var projection = new TransformBody.MapProjection(Map.of("external_id", computed
+                ? FieldRule.computed("after.id + 100") : FieldRule.rename("id")));
+        var step = Step.inline("map", FromClause.list(FromRef.literal("input")), projection, null);
+        var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")),
+                List.of(step), null, new ServeBlock.Inline(null, FromClause.list(FromRef.literal("map")),
+                        List.of(new SyncElement("s", "target", null, null, null)), null, null), null, null);
+        var source = fixture.source(List.of("version"), List.of(input));
+        var bindings = new DagBindings(key -> source, current -> {
+            var factory = StoreBackedDagSource.transformPort(current, List.of());
+            return () -> {
+                var port = factory.get();
+                return event -> {
+                    TRANSFORMS.incrementAndGet();
+                    return port.transform(event);
+                };
+            };
+        }, element -> new ObservingTargetFactory(), ref -> List.of(((FromRef.Literal) ref).ref()));
+        var prior = shape(false, true);
+        var shape = new ExecutionShape(2, prior.nodes(), Map.of(), Map.of("serve.s", Map.of(
+                "orders", new SinkTarget("orders", List.of("tenant", "external_id"), explicitKey))));
+        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, null, null, shape));
+        try {
+            if (missingOldField && explicitKey) {
+                assertThatThrownBy(() -> job.getFuture().get(20, TimeUnit.SECONDS))
+                        .hasStackTraceContaining(computed ? "TS0450001" : "TS0440012");
+                assertThat(fixture.pending.get()).as("an incomplete old output cannot arm recovery").isNull();
+                assertThat(TRANSFORMED_WRITES).isEmpty();
+            } else {
+                assertThat(transformedWrite.await(20, TimeUnit.SECONDS)).isTrue();
+                assertThat(TRANSFORMED_WRITES).singleElement().satisfies(row -> {
+                    assertThat(row.before()).containsEntry("version", 1L).containsEntry("tenant", "A");
+                    if (missingOldField) {
+                        assertThat(row.before()).doesNotContainKey("external_id");
+                    } else {
+                        assertThat(row.before()).containsEntry("external_id", computed ? 110L : 10L);
+                    }
+                    assertThat(row.after()).containsEntry("external_id", computed ? 110L : 10L)
+                            .containsEntry("version", 2L).containsEntry("tenant", "A");
+                    assertThat(row.position()).isEqualTo(position);
+                });
+                assertThat(INTERVALS_AT_WRITE).hasSize(1);
+            }
+            assertThat(TRANSFORMS.get()).as("preflight and delivery reuse one real Map result").isEqualTo(1);
+        } finally {
+            if (!job.getFuture().isDone()) job.cancel();
+        }
+    }
+
     @Test
     void aSecondSerialExpansionStartsOnlyAfterTheOriginalIntervalIsArmed() throws Exception {
         var fixture = new Fixture();

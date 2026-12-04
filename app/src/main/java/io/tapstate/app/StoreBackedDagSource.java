@@ -1100,7 +1100,8 @@ final class StoreBackedDagSource implements DagSource {
                 Map<String, SinkTarget> lands = new LinkedHashMap<>();
                 TargetModelResolver.syncTargets(targets, serveStreams, element, sourceIdByTable)
                         .forEach((stream, table) ->
-                                lands.put(stream, new SinkTarget(table.name(), keyColumnsOf(table))));
+                                lands.put(stream, new SinkTarget(table.name(), keyColumnsOf(table),
+                                        element.matchFieldsForTable(table.name()).isPresent())));
                 sinks.add(new ExecutionShapes.Sink(
                         PipelineDagBuilder.serveVertex(element, index), element.execution(), lands));
             }

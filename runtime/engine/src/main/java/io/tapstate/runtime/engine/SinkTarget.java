@@ -14,8 +14,17 @@ import java.util.Objects;
  * be applied on one writer in the order they were read. A table with no key has nothing to tell its rows
  * apart by, so all of them go to one writer and that table is written serially - while the other tables of
  * the same sink are not held to it.
+ *
+ * <p>An explicitly selected match key requires every update to carry the complete previous key.
+ * This execution property is rebuilt from the effective selection for each physical target table.
  */
-public record SinkTarget(String table, List<String> keyColumns) implements Serializable {
+public record SinkTarget(String table, List<String> keyColumns, boolean requireCompleteBefore)
+        implements Serializable {
+
+    /** Inferred-key targets retain their existing partial-image routing behavior. */
+    public SinkTarget(String table, List<String> keyColumns) {
+        this(table, keyColumns, false);
+    }
 
     public SinkTarget {
         Objects.requireNonNull(table, "table");

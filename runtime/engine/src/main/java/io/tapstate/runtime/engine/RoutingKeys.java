@@ -60,7 +60,7 @@ final class RoutingKeys {
             throw new IllegalStateException("stream '" + stream + "' reached node '" + node
                     + "' with no key to route it by");
         }
-        return lane(stream, rowKey(node, stream, columns, event, true));
+        return lane(stream, rowKey(node, stream, columns, event, true, false));
     }
 
     /**
@@ -92,7 +92,8 @@ final class RoutingKeys {
             return lane(target.table(), "");
         }
         boolean byTable = orderChangesByTable && event.op() != Op.READ;
-        String key = rowKey(node, event.src(), target.keyColumns(), event, !byTable);
+        String key = rowKey(node, event.src(), target.keyColumns(), event, !byTable,
+                target.requireCompleteBefore());
         return lane(target.table(), byTable ? "" : key);
     }
 
@@ -101,18 +102,22 @@ final class RoutingKeys {
      * removal, its earlier one. A missing key ends the run with a code, as does a key move on a row-partitioned edge.
      */
     private static String rowKey(String node, String stream, List<String> columns, Envelope event,
-            boolean rejectKeyChange) {
+            boolean rejectKeyChange, boolean requireCompleteBefore) {
         Map<String, Object> image = event.op() == Op.DELETE ? event.before() : event.after();
         JoinKey key = keyFrom(image, columns);
         if (key == null) {
             throw new TapstateException(EngineError.ROUTING_KEY_MISSING,
                     Map.of("node", node, "stream", stream, "columns", String.join(", ", columns)), null);
         }
-        if (rejectKeyChange && event.op() == Op.UPDATE) {
+        if (event.op() == Op.UPDATE && (rejectKeyChange || requireCompleteBefore)) {
             // Only where the earlier image carries the whole key can a move be told from no move at all: a
             // change whose earlier image is partial or absent says nothing about its old key.
             JoinKey earlier = keyFrom(event.before(), columns);
-            if (earlier != null && !earlier.name().equals(key.name())) {
+            if (earlier == null && requireCompleteBefore) {
+                throw new TapstateException(EngineError.ROUTING_KEY_MISSING,
+                        Map.of("node", node, "stream", stream, "columns", String.join(", ", columns)), null);
+            }
+            if (rejectKeyChange && earlier != null && !earlier.name().equals(key.name())) {
                 throw new TapstateException(EngineError.KEY_CHANGE_ON_PARALLEL_NODE,
                         Map.of("node", node, "stream", stream), null);
             }
