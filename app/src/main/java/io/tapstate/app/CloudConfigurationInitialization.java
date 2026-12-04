@@ -10,7 +10,11 @@ import io.tapstate.spi.store.StorageSetupStateStore;
 import io.tapstate.spi.store.IoError;
 import java.util.Objects;
 
-/** One process owns its original platform creation permission; a response or database failure cannot mint another. */
+/**
+ * One process owns its original platform creation permission; a response or database failure cannot mint another.
+ * A creation that failed before anything reached the store keeps that permission usable for the same
+ * operation, because preparation is idempotent per operation and refuses any other installation's state.
+ */
 final class CloudConfigurationInitialization implements AutoCloseable {
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(CloudConfigurationInitialization.class);
     private static final java.util.regex.Pattern DRIVER_DETAIL = java.util.regex.Pattern.compile(
@@ -22,6 +26,7 @@ final class CloudConfigurationInitialization implements AutoCloseable {
     private final String hash;
     private CloudSdkBridge.ConfigurationInitialization authorization;
     private boolean creationInvoked;
+    private boolean creationUnattempted;
     private boolean closed;
 
     CloudConfigurationInitialization(MongoConnectionSettings connection, CloudRuntimeSettings cloud, CloudSdkBridge bridge, BootId boot) {
@@ -43,13 +48,21 @@ final class CloudConfigurationInitialization implements AutoCloseable {
             if (authorization == null) { stage = "claim"; authorization = bridge.claimConfiguration(bootId, hash); }
             active();
             MongoConfigurationDomain created;
-            if (authorization.creationGranted() && !creationInvoked) {
+            if (authorization.creationGranted() && (!creationInvoked || creationUnattempted)) {
                 stage = "alert-scope";
                 var alertScope = bridge.alertScope().orElseThrow(StorageRuntime::unavailable);
                 stage = "prepare";
-                creationInvoked = true;
-                created = MongoConfigurationBootstrap.prepareWithAlerts(connection, cloud.clusterId(), installationId(cloud), authorization.operationId(), 1,
-                        alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED);
+                creationInvoked = true; creationUnattempted = false;
+                try {
+                    created = MongoConfigurationBootstrap.prepareWithAlerts(connection, cloud.clusterId(), installationId(cloud), authorization.operationId(), 1,
+                            alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED);
+                } catch (TapstateException failedBeforeWriting) {
+                    // Store access rejected or unreachable before any write could land, so the grant is
+                    // still unused and the same operation may try again. A refusal keeps the resume path.
+                    creationUnattempted = failedBeforeWriting.code() == IoError.STORE_UNAUTHORIZED
+                            || failedBeforeWriting.code() == IoError.STORE_UNAVAILABLE;
+                    throw failedBeforeWriting;
+                }
             } else {
                 stage = "resume";
                 created = MongoConfigurationBootstrap.resume(connection, cloud.clusterId(), installationId(cloud), authorization.operationId(), 1);
