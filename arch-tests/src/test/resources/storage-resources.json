@@ -3542,15 +3542,15 @@
     },
     {
       "id": "mongo.cache.srs_events",
-      "resourceVersion": 1,
-      "proposalVersion": 3,
+      "resourceVersion": 2,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_events"
       ],
-      "responsibility": "Durable ordered shared source events with validated source event time and table-prefix retention.",
+      "responsibility": "Durable ordered shared source events with validated source event time, optional proven update assignments and removals, and table-prefix retention.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsLogStore"
       ],
@@ -3559,10 +3559,11 @@
       ],
       "recovery": "srs-log-retention",
       "consistency": "srs-log-retention",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing (ring, seq) identity and ts field remain. Hard expiry uses source event time and trims in bounded table-prefix slices. No new per-event retention, deduplication or statistics field.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing (ring, seq) identity and ts field remain. Hard expiry uses source event time and trims in bounded table-prefix slices. Verified updates may carry two small lists of field names, committed with their original row images. Legacy records have no update evidence. Replay only interprets the lists for the same retained record and valid replica predecessor. Readers lacking this evidence stop before applying that update. No new identity, query, retention field or index.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java",
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/SrsReplicaCatchUpRecoveryIT.java"
       ]
     },
     {

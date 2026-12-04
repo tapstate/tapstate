@@ -141,6 +141,129 @@ class SrsReplicaCatchUpRecoveryIT {
         }
     }
 
+
+    @Test
+    void discoveredMongoKeyReplaysAssignmentsAndPreservesUntouchedFieldsAfterRestart() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        try (var f = new SrsLogJobRecoveryIT.Fixture()) {
+            int id = 23;
+            String chain;
+            long firstUpdate;
+            long lastUpdate;
+            Document cut;
+            try (var process = f.debuggableProcess()) {
+                var control = f.configure(process);
+                chain = f.warm(control);
+                var input = f.source.getCollection(A);
+                input.insertOne(row(id, "initial").append("oid", id).append("nullable", "supplied")
+                        .append("untouched", "keep").append("rank", 1).append("retired", "remove-me")
+                        .append("nested", new Document("retired", "also-remove").append("keep", "keep")));
+                Await.until("the original Copy to deliver the row before opening the replica", WAIT,
+                        () -> f.target.getCollection(A).countDocuments(new Document("oid", id)) == 1,
+                        () -> control.failure(SrsLogJobRecoveryIT.pipeline(A)).toString());
+                String capture = f.documents.chain(chain).getString("captureId");
+                enable(control, A, capture);
+                var ready = Await.answered("the discovered-key replica to finish its original snapshot", WAIT, () -> {
+                    var candidate = replicaControl(f, A);
+                    return candidate == null || !"READY".equals(candidate.getString("phase"))
+                            ? java.util.Optional.empty() : java.util.Optional.of(candidate);
+                });
+                String collection = ready.getString("collection");
+                var rows = f.cache.getCollection(collection);
+                assertThat(rows.find(new Document("_id", id)).first()).containsEntry("untouched", "keep");
+
+                assertThat(input.updateOne(new Document("_id", id),
+                        new Document("$set", new Document("name", "confirmed"))).getModifiedCount()).isOne();
+                firstUpdate = loggedUpdate(f, chain, id, "name", "confirmed");
+                var firstResult = Await.answered("the replica to process the ordinary assignment before restart", WAIT, () -> {
+                    var status = control.srsDetails(SOURCE, suffix(A, capture));
+                    boolean applied = replicaControl(f, A).getLong("acknowledgedThrough") == firstUpdate;
+                    return applied || "FAILED".equals(status.get("state"))
+                            ? java.util.Optional.of(status) : java.util.Optional.empty();
+                });
+                var stored = f.events.find(new Document("_id.ring", SrsRingbuffer.ringName(chain, A))
+                        .append("_id.seq", firstUpdate)).first();
+                assertThat(firstResult).as("replica result for durable event %s", stored)
+                        .containsEntry("state", "READY");
+                assertThat(replicaControl(f, A).getLong("acknowledgedThrough")).isEqualTo(firstUpdate);
+                assertThat(rows.find(new Document("_id", id)).first()).containsEntry("name", "confirmed");
+
+                var vm = process.attachDebugger();
+                var point = arm(vm, "replay", null);
+                var held = await(vm, point, System.nanoTime() + WAIT.toNanos()).events();
+                try {
+                    point.disable();
+                    assertThat(input.updateOne(new Document("_id", id),
+                            new Document("$set", new Document("nullable", null))).getModifiedCount()).isOne();
+                    long nullUpdate = loggedUpdate(f, chain, id, "nullable", new Document("$type", 10));
+                    assertThat(input.updateOne(new Document("_id", id),
+                            new Document("$set", new Document("rank", 2))).getModifiedCount()).isOne();
+                    long rankUpdate = loggedUpdate(f, chain, id, "rank", 2);
+                    assertThat(input.updateOne(new Document("_id", id), new Document("$unset",
+                            new Document("retired", "").append("nested.retired", ""))).getModifiedCount()).isOne();
+                    var removal = Await.answered("both removed paths to enter the durable log", WAIT,
+                            () -> java.util.Optional.ofNullable(f.events.find(new Document("_id.ring", SrsRingbuffer.ringName(chain, A))
+                                    .append("op", "u").append("after._id", id)
+                                    .append("rowDelta.unset", new Document("$all", List.of("retired", "nested.retired")))).first()));
+                    lastUpdate = SrsLogJobRecoveryIT.logSequence(removal);
+                    assertThat(nullUpdate).isEqualTo(firstUpdate + 1);
+                    assertThat(rankUpdate).isEqualTo(nullUpdate + 1);
+                    assertThat(lastUpdate).isEqualTo(rankUpdate + 1);
+                    Await.until("the source checkpoint to cover the queued assignments and removal", WAIT,
+                            () -> SrsLogJobRecoveryIT.frontier(f.checkpoint(chain), A) >= lastUpdate,
+                            () -> f.checkpoint(chain).toJson());
+                    cut = replicaControl(f, A);
+                    assertThat(cut.getLong("acknowledgedThrough")).isEqualTo(firstUpdate);
+                    assertThat(cut.get("write")).isNull();
+                    process.kill();
+                } finally {
+                    if (process.isAlive()) held.resume();
+                }
+            }
+
+            assertThat(replicaControl(f, A)).isEqualTo(cut);
+            assertThat(cut.getLong("acknowledgedThrough")).isEqualTo(firstUpdate);
+            try (var process = (RealProcessServer) Tiers.REAL_PROCESS.launch(f.storage)) {
+                var control = new ControlPlane(process.baseUrl());
+                f.storage.loginAndAwaitBusiness(control);
+                String collection = cut.getString("collection");
+                var replica = f.cache.getCollection(collection);
+                Await.until("the original replica to confirm the queued updates after restart", WAIT, () -> {
+                    var now = replicaControl(f, A);
+                    return "READY".equals(now.getString("phase")) && now.getLong("acknowledgedThrough") == lastUpdate;
+                }, () -> replicaControl(f, A) + " " + control.srsDetails(SOURCE,
+                        suffix(A, f.documents.chain(chain).getString("captureId"))));
+                assertThat(replicaControl(f, A)).containsEntry("collection", collection)
+                        .containsEntry("generation", cut.getLong("generation"));
+                assertThat(Files.readString(process.output())).doesNotContain("Snapshot read started for table " + A);
+                assertThat(replica.find().sort(new Document("_id", 1))
+                        .map(SrsReplicaCatchUpRecoveryIT::assignmentRow).into(new ArrayList<>()))
+                        .containsExactlyElementsOf(f.source.getCollection(A).find().sort(new Document("_id", 1))
+                                .map(SrsReplicaCatchUpRecoveryIT::assignmentRow).into(new ArrayList<>()));
+                assertThat(replica.find(new Document("_id", id)).first())
+                        .containsEntry("nullable", null).containsEntry("untouched", "keep").doesNotContainKey("retired")
+                        .containsEntry("nested", new Document("keep", "keep"));
+            }
+        }
+    }
+
+    private static long loggedUpdate(SrsLogJobRecoveryIT.Fixture f, String chain, int id, String field, Object value) {
+        var filter = new Document("_id.ring", SrsRingbuffer.ringName(chain, A))
+                .append("op", "u").append("after._id", id).append("after." + field, value);
+        var event = Await.answered("the assignment of " + field + " to enter the durable log", WAIT,
+                () -> java.util.Optional.ofNullable(f.events.find(filter).first()));
+        return SrsLogJobRecoveryIT.logSequence(event);
+    }
+
+    private static org.assertj.core.groups.Tuple assignmentRow(Document row) {
+        var rank = row.get("rank", Number.class);
+        return org.assertj.core.groups.Tuple.tuple(row.get("_id", Number.class).longValue(),
+                row.get("oid", Number.class).longValue(), row.get("name"), row.containsKey("nullable"),
+                row.get("nullable"), row.get("untouched"), rank == null ? null : rank.longValue(),
+                row.containsKey("retired"), row.get("retired"), row.get("nested"));
+    }
+
     private record Hit(EventSet events, ThreadReference thread) {}
 
     private static Hit await(VirtualMachine vm, BreakpointRequest point, long deadline) throws InterruptedException {
@@ -171,7 +294,11 @@ class SrsReplicaCatchUpRecoveryIT {
     }
 
     private static Document control(SrsLogJobRecoveryIT.Fixture f) {
-        return f.cache.getCollection("srs_replica_control").find(new Document("_id.sourceId", SOURCE).append("_id.table", D)).first();
+        return replicaControl(f, D);
+    }
+
+    private static Document replicaControl(SrsLogJobRecoveryIT.Fixture f, String table) {
+        return f.cache.getCollection("srs_replica_control").find(new Document("_id.sourceId", SOURCE).append("_id.table", table)).first();
     }
 
     private static String suffix(String table, String capture) { return "/replicas/" + table + "?capture=" + capture; }

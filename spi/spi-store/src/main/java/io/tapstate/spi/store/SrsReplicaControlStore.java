@@ -1,5 +1,6 @@
 package io.tapstate.spi.store;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -11,6 +12,11 @@ public interface SrsReplicaControlStore {
         var result = new java.util.HashMap<SrsReplicaId, SrsReplicaControl>();
         for (var id : ids) load(id).ifPresent(control -> result.put(id, control));
         return java.util.Map.copyOf(result);
+    }
+
+    /** Indexed presence for a bounded replay batch at the current writer's acknowledged position. */
+    default List<Object> precedingKeys(SrsReplicaControl expected, List<Object> ids) {
+        return List.of();
     }
 
     /** For a proved first build only. Recovery requires the original mapping via load. */

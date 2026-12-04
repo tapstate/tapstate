@@ -18,12 +18,18 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
 /** One table's bounded scan and durable-log replay under an already acquired replica writer. */
 public final class SrsReplicaTableRun implements AutoCloseable {
+    public record ReplayEvent(SrsItem item, long sequence) { }
+
+    @FunctionalInterface
+    public interface ReplayBatch {
+        List<List<Envelope>> project(SrsReplicaControl control, List<ReplayEvent> events);
+    }
+
     private final SrsReplicaControlStore store;
     private final String owner;
     private final SinkWriter sink;
@@ -35,7 +41,7 @@ public final class SrsReplicaTableRun implements AutoCloseable {
     private final SrsLogStore log;
     private final SrsEventModelVerifier eventModels;
     private final UnaryOperator<Envelope> snapshotRows;
-    private final BiFunction<SrsItem, Long, List<Envelope>> replayRows;
+    private final ReplayBatch replayRows;
     private final int batchSize;
     private SrsReplicaControl control;
     private CaptureBatch snapshot;
@@ -54,7 +60,7 @@ public final class SrsReplicaTableRun implements AutoCloseable {
             SinkWriter sink, Supplier<CaptureBatch> snapshots, Runnable clear,
             Supplier<SrsTableCheckpoint> durableTarget, SrsRingbuffer ring, SrsLogStore log,
             SrsEventModelVerifier eventModels, UnaryOperator<Envelope> snapshotRows,
-            BiFunction<SrsItem, Long, List<Envelope>> replayRows, int batchSize) {
+            ReplayBatch replayRows, int batchSize) {
         this.store = Objects.requireNonNull(store, "store");
         control = Objects.requireNonNull(owned, "owned");
         this.owner = Objects.requireNonNull(owner, "owner");
@@ -171,18 +177,18 @@ public final class SrsReplicaTableRun implements AutoCloseable {
                 reader = SrsRingReader.resumingAfter(ring, control.acknowledgedThrough(), null,
                         ignored -> {}, name, log);
             }
-            var batch = new ArrayList<List<Envelope>>(batchSize);
+            var batch = new ArrayList<ReplayEvent>(batchSize);
             try {
                 reader.fill(eventModels, (item, sequence) -> {
                     if (sequence != control.nextSequence() + batch.size()) throw unavailable();
-                    batch.add(List.copyOf(replayRows.apply(item, sequence)));
+                    batch.add(new ReplayEvent(item, sequence));
                 }, batchSize);
+                if (!batch.isEmpty()) pendingReplay = List.copyOf(replayRows.project(control, batch));
             } catch (RuntimeException failure) {
                 reader = null;
                 throw failure;
             }
             if (batch.isEmpty()) return CompletableFuture.completedFuture(publishIfCaughtUp());
-            pendingReplay = List.copyOf(batch);
         }
         return writes.replay(control, control.nextSequence(), pendingReplay).thenApply(next -> {
             synchronized (this) {

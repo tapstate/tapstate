@@ -14,6 +14,7 @@ import com.mongodb.client.model.WriteModel;
 import com.mongodb.client.result.UpdateResult;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.RowDelta;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsLogBatch;
 import io.tapstate.spi.store.SrsLogBounds;
@@ -895,6 +896,11 @@ public final class MongoSrsLogStore implements SrsLogStore {
         if (record.after() != null) {
             document.append("after", RowImages.toDocument(record.after()));
         }
+        if (record.rowDelta() != null) {
+            var delta = record.rowDelta();
+            document.append("rowDelta", new Document("key", delta.stableKey())
+                    .append("set", delta.assignments()).append("unset", delta.removals()));
+        }
         return document;
     }
 
@@ -908,11 +914,17 @@ public final class MongoSrsLogStore implements SrsLogStore {
                     rowImage(document, "after"),
                     document.getLong("schemaVer"),
                     readFence(document.get("captureFence", Document.class)),
-                    document.containsKey("epoch") ? document.getLong("epoch") : 0L);
+                    document.containsKey("epoch") ? document.getLong("epoch") : 0L,
+                    readRowDelta(document.get("rowDelta", Document.class)));
         } catch (RuntimeException e) {
             throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
                     Map.of("id", String.valueOf(document.get("_id")), "field", "record"), e);
         }
+    }
+
+    private static RowDelta readRowDelta(Document document) {
+        return document == null ? null : new RowDelta(document.getString("key"),
+                document.getList("set", String.class), document.getList("unset", String.class));
     }
 
     private static Map<String, Object> rowImage(Document document, String field) {

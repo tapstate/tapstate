@@ -221,7 +221,10 @@ class SrsReplicaTableRunTest {
                 target.rows.clear();
             }, () -> new SrsTableCheckpoint(MODEL, catchUpThrough), new SrsRingbuffer(backing), log,
                     SrsEventModelVerifier.NONE, value -> value,
-                    (item, sequence) -> List.of(new Envelope(item.op(), item.ts(), "orders", item.before(), item.after(), null)), 1);
+                    (control, events) -> events.stream().map(event -> {
+                        var item = event.item();
+                        return List.of(new Envelope(item.op(), item.ts(), "orders", item.before(), item.after(), null));
+                    }).toList(), 1);
         }
     }
 

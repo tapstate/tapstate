@@ -3,6 +3,7 @@ package io.tapstate.runtime.srs;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.RowDelta;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -123,6 +124,26 @@ public final class SrsReplicaRows {
         row.remove(identityField);
         if (row.containsKey(preservedField)) row.put(identityField, row.remove(preservedField));
         return immutable(row);
+    }
+
+    public boolean acceptsDelta(RowDelta delta) {
+        return delta != null && directIdentity && identityField.equals(delta.stableKey());
+    }
+
+    /** The checked predecessor exists at this sequence. The sink applies the sparse operations
+     * without replacing any other part of that row. */
+    public Envelope replayDelta(Envelope event, RowDelta delta, boolean predecessorExists) {
+        if (!acceptsDelta(delta) || event.op() != Op.UPDATE) throw failure(Reason.DELTA_SEMANTICS_UNPROVEN);
+        Object key = identity(event.after(), Reason.UPDATE_KEY_UNPROVEN);
+        if (!predecessorExists) throw failure(Reason.PREDECESSOR_UNAVAILABLE);
+        var assignment = new LinkedHashMap<String, Object>();
+        assignment.put(identityField, key);
+        for (String field : delta.assignments()) {
+            if (!event.after().containsKey(field)) throw failure(Reason.UPDATE_AFTER_INCOMPLETE);
+            assignment.put(field, event.after().get(field));
+        }
+        return new Envelope(Op.UPDATE, event.ts(), target, Map.of(identityField, key), assignment, null,
+                event.positions(), new LinkedHashSet<>(delta.removals()));
     }
 
     private Envelope insert(Envelope event, Evidence evidence) {

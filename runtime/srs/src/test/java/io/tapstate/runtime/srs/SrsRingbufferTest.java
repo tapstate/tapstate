@@ -64,6 +64,24 @@ class SrsRingbufferTest {
         return new SrsItem(new SourcePosition(token), Op.INSERT, 1L, null, Map.of("id", 1), 0L);
     }
 
+    @Test
+    void optionalUpdateEvidenceSurvivesTheHotWireAlongsideLegacyEvents() throws Exception {
+        var backing = hz.<SrsItem>getRingbuffer("srs.delta-proof");
+        var before = Map.<String, Object>of("_id", 7L);
+        var after = new java.util.LinkedHashMap<String, Object>();
+        after.put("_id", 7L);
+        after.put("value", null);
+        var delta = new io.tapstate.core.event.RowDelta("_id",
+                java.util.List.of("value"), java.util.List.of("retired"));
+        var item = new SrsItem(null, Op.UPDATE, 1, before, after, 0, null, 1, delta);
+
+        long original = backing.add(insert("old"));
+        long changed = backing.add(item);
+
+        assertThat(backing.readOne(original).rowDelta()).isNull();
+        assertThat(backing.readOne(changed)).isEqualTo(item);
+    }
+
     /**
      * A member the cluster has not qualified refuses the ring, and this class says so in its own terms.
      *

@@ -46,7 +46,8 @@ public record Envelope(
         Map<String, Object> after,
         Map<String, Object> schema,
         Map<String, ChainPosition> positions,
-        Set<String> removed) {
+        Set<String> removed,
+        RowDelta rowDelta) {
 
     public Envelope {
         Objects.requireNonNull(op, "op");
@@ -56,6 +57,11 @@ public record Envelope(
         schema = copyOrNull(schema);
         positions = positions == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(positions));
         removed = removed == null ? Set.of() : Collections.unmodifiableSet(new LinkedHashSet<>(removed));
+    }
+
+    public Envelope(Op op, long ts, String src, Map<String, Object> before, Map<String, Object> after,
+            Map<String, Object> schema, Map<String, ChainPosition> positions, Set<String> removed) {
+        this(op, ts, src, before, after, schema, positions, removed, null);
     }
 
     /** An envelope saying nothing was dropped, which is every producer that only ever adds fields. */
@@ -85,7 +91,7 @@ public record Envelope(
 
     /** A copy covering {@code positions}, every other slot unchanged — how the runtime carries them on. */
     public Envelope withPositions(Map<String, ChainPosition> positions) {
-        return new Envelope(op, ts, src, before, after, schema, positions, removed);
+        return new Envelope(op, ts, src, before, after, schema, positions, removed, rowDelta);
     }
 
     /**
@@ -103,7 +109,11 @@ public record Envelope(
      * written whole.
      */
     public Envelope withRemoved(Set<String> removed) {
-        return new Envelope(op, ts, src, before, after, schema, positions, removed);
+        return new Envelope(op, ts, src, before, after, schema, positions, removed, rowDelta);
+    }
+
+    public Envelope withRowDelta(RowDelta evidence) {
+        return new Envelope(op, ts, src, before, after, schema, positions, removed, evidence);
     }
 
     /**

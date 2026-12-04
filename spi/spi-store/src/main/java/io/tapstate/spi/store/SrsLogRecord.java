@@ -1,6 +1,7 @@
 package io.tapstate.spi.store;
 
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.RowDelta;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -34,7 +35,13 @@ public record SrsLogRecord(
         Map<String, Object> after,
         long schemaVer,
         WorkloadClaimFence captureFence,
-        long epoch) {
+        long epoch,
+        RowDelta rowDelta) {
+
+    public SrsLogRecord(String srcToken, Op op, long ts, Map<String, Object> before,
+            Map<String, Object> after, long schemaVer, WorkloadClaimFence captureFence, long epoch) {
+        this(srcToken, op, ts, before, after, schemaVer, captureFence, epoch, null);
+    }
 
     public SrsLogRecord(
             String srcToken,

@@ -283,7 +283,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
                     Map.of("chain", opened.miningChainId(), "table", event.src()), null);
             SourcePosition token = i == events.size() - 1 ? position.orElse(null) : null;
             selected.computeIfAbsent(event.src(), ignored -> new ArrayList<>()).add(new SrsItem(token, event.op(), event.ts(),
-                    event.before(), event.after(), model.key().modelVersion(), fence, opened.epoch()));
+                    event.before(), event.after(), model.key().modelVersion(), fence, opened.epoch(), event.rowDelta()));
         }
         // Validate every table and model before admitting the first share of this source batch.
         for (var entry : selected.entrySet()) {

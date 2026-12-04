@@ -6,6 +6,7 @@ import io.tapstate.adapters.pdk.PdkSinkPort;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.runtime.srs.CaptureError;
+import io.tapstate.runtime.srs.RowKeyV1;
 import io.tapstate.runtime.srs.SrsEventModelVerifier;
 import io.tapstate.runtime.srs.SrsItem;
 import io.tapstate.runtime.srs.SrsReplicaJob;
@@ -25,6 +26,9 @@ import io.tapstate.spi.store.SrsReplicaId;
 import io.tapstate.spi.store.SrsStores;
 import io.tapstate.spi.store.SrsTableCheckpoint;
 
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -94,22 +98,56 @@ final class NativeSrsReplicaTable {
             SinkWriter sink = new DeferredWriter(() -> target.openPrepared(
                     config(output, physical.model(), OnFullLoad.APPEND, false), targets));
             var ring = new SrsRingbuffer(member.getRingbuffer(SrsRingbuffer.ringName(input.miningChain(), input.stream())));
-            long generation = held.generation();
             return new SrsReplicaTableRun(controls, held, held.writer(), sink,
                     () -> source.snapshotOnly(input.capture().forStreams(List.of(input.stream()))),
                     () -> target.prepare(config(output, physical.model(), OnFullLoad.CLEAR, true), targets),
                     () -> requireCheckpoint(held.id(), input), ring, srs.log(), eventModels, physical.rows()::snapshot,
-                    (item, sequence) -> {
-                        var row = new Envelope(item.op(), item.ts(), input.stream(), item.before(), item.after(), null);
-                        try {
-                            return physical.rows().replay(row, evidence.forEvent(item, generation, sequence));
-                        } catch (SrsReplicaRows.Failure invalid) {
-                            throw new TapstateException(io.tapstate.spi.store.IoError.SRS_REPLICA_EVENT_UNPROVEN,
-                                    Map.of("source", held.id().sourceId(), "table", input.stream(),
-                                            "sequence", sequence, "reason", invalid.reason().name()), invalid);
-                        }
-                    }, batchSize);
+                    (current, batch) -> replayBatch(current, input, physical.rows(), evidence, batch), batchSize);
         };
+    }
+
+    private List<List<Envelope>> replayBatch(SrsReplicaControl current, ReplicaSource input, SrsReplicaRows rows,
+            ReplayEvidence evidence, List<SrsReplicaTableRun.ReplayEvent> events) {
+        String identity = rows.identityField();
+        var requested = events.stream().map(SrsReplicaTableRun.ReplayEvent::item)
+                .filter(item -> rows.acceptsDelta(item.rowDelta()) && item.after() != null)
+                .map(item -> item.after().get(identity)).filter(Objects::nonNull).distinct().toList();
+        var present = new HashSet<String>();
+        if (!requested.isEmpty()) {
+            controls.precedingKeys(current, requested).forEach(key -> present.add(batchKey(key)));
+        }
+        var resolved = new ArrayList<List<Envelope>>(events.size());
+        for (var event : events) {
+            var item = event.item();
+            var row = new Envelope(item.op(), item.ts(), input.stream(), item.before(), item.after(), null);
+            try {
+                if (rows.acceptsDelta(item.rowDelta())) {
+                    Object key = item.after() == null ? null : item.after().get(identity);
+                    resolved.add(List.of(rows.replayDelta(row, item.rowDelta(), key != null && present.contains(batchKey(key)))));
+                    continue;
+                }
+                var writes = rows.replay(row, evidence.forEvent(item, current.generation(), event.sequence()));
+                if (!requested.isEmpty()) {
+                    for (var write : writes) {
+                        if (write.op() == io.tapstate.core.event.Op.DELETE) {
+                            present.remove(batchKey(write.before().get(identity)));
+                        } else {
+                            present.add(batchKey(write.after().get(identity)));
+                        }
+                    }
+                }
+                resolved.add(writes);
+            } catch (SrsReplicaRows.Failure invalid) {
+                throw new TapstateException(io.tapstate.spi.store.IoError.SRS_REPLICA_EVENT_UNPROVEN,
+                        Map.of("source", current.id().sourceId(), "table", input.stream(),
+                                "sequence", event.sequence(), "reason", invalid.reason().name()), invalid);
+            }
+        }
+        return resolved;
+    }
+
+    private static String batchKey(Object id) {
+        return HexFormat.of().formatHex(RowKeyV1.encode(Map.of("key", id)));
     }
 
     /** Read the existing source checkpoint, including its durable per-table position, in the original binding. */

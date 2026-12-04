@@ -139,12 +139,23 @@ class SrsReplicaRuntimeQualificationIT {
             Await.until("both rapid updates durably logged", WAIT,
                     () -> persisted.countDocuments(updates) == 2, () -> "updates " + persisted.countDocuments(updates));
             var events = persisted.find(updates).sort(new Document("_id", 1)).into(new java.util.ArrayList<>());
-            assertThat(events.getFirst().get("after", Document.class)).containsEntry("name", "first-update").doesNotContainKey("stage");
+            assertThat(events.getFirst().get("after", Document.class)).containsEntry("name", "first-update");
+            assertThat(events.getFirst().get("rowDelta", Document.class).getList("set", String.class)).containsExactly("name");
             assertThat(events.getLast().get("after", Document.class)).containsEntry("stage", "second-update");
             var before = events.getFirst().get("before", Document.class);
             if (before != null) assertThat(before).doesNotContainKeys("name", "stage");
 
-            var failed = Await.answered("unproven replica update diagnosed", WAIT, () -> {
+            long appliedAssignments = SrsLogJobRecoveryIT.logSequence(events.getLast());
+            Await.until("both verified assignments to advance the replica", WAIT,
+                    () -> applied(control.srsDetails(SOURCE, suffix(ORDERS, capture))) == appliedAssignments,
+                    () -> control.srsDetails(SOURCE, suffix(ORDERS, capture)).toString());
+            assertThat(appliedAssignments).isEqualTo(beforeUpdates + 2);
+            assertThat(replicaRows.find(new Document("_id", 2)).first())
+                    .containsEntry("name", "first-update").containsEntry("stage", "second-update");
+
+            assertThat(orders.replaceOne(new Document("_id", 2),
+                    row(2, "replacement").append("stage", "second-update")).getModifiedCount()).isOne();
+            var failed = Await.answered("an unproved full replacement is diagnosed", WAIT, () -> {
                 var replica = control.srsDetails(SOURCE, suffix(ORDERS, capture));
                 return "FAILED".equals(replica.get("state")) ? java.util.Optional.of(replica) : java.util.Optional.empty();
             });
@@ -152,21 +163,21 @@ class SrsReplicaRuntimeQualificationIT {
             assertThat(diagnostic.get("code")).isEqualTo("TS0480057");
             var parameters = (Map<?, ?>) diagnostic.get("params");
             assertThat(parameters.get("table")).isEqualTo(ORDERS);
-            assertThat(parameters.get("sequence")).isEqualTo(String.valueOf(beforeUpdates + 1));
-            assertThat(applied(failed)).isEqualTo(beforeUpdates);
+            assertThat(parameters.get("sequence")).isEqualTo(String.valueOf(appliedAssignments + 1));
+            assertThat(applied(failed)).isEqualTo(appliedAssignments);
 
-            Await.until("independent Copy to catch up with both update events", WAIT, () -> {
+            Await.until("independent Copy to catch up with the replacement", WAIT, () -> {
                 var row = targetOrders.find(new Document("oid", 2)).first();
-                return row != null && "first-update".equals(row.getString("name"))
+                return row != null && "replacement".equals(row.getString("name"))
                         && "second-update".equals(row.getString("stage"));
             }, () -> String.valueOf(targetOrders.find(new Document("oid", 2)).first()));
 
-            long lastUpdate = SrsLogJobRecoveryIT.logSequence(events.getLast());
+            long lastUpdate = appliedAssignments + 1;
             var durableThroughUpdate = new Document("captureId", capture).append("checkpoint.tables",
                     new Document("$elemMatch", new Document("table", ORDERS)
                             .append("sequence", new Document("$gte", lastUpdate))));
             var chains = SystemCollections.SRS_CHAINS.on(cacheDatabase);
-            Await.until("the source checkpoint to cover both updates before the fresh snapshot", WAIT,
+            Await.until("the source checkpoint to cover the replacement before the fresh snapshot", WAIT,
                     () -> chains.countDocuments(durableThroughUpdate) == 1,
                     () -> String.valueOf(chains.find(new Document("captureId", capture)).first()));
 
@@ -181,7 +192,7 @@ class SrsReplicaRuntimeQualificationIT {
                 var row = replicaRows.find(new Document("_id", 2)).first();
                 return "READY".equals(rebuilt.get("state")) && collection.equals(rebuilt.get("collection"))
                         && !failed.get("generation").equals(rebuilt.get("generation"))
-                        && row != null && "first-update".equals(row.getString("name"))
+                        && row != null && "replacement".equals(row.getString("name"))
                         && "second-update".equals(row.getString("stage"));
             }, () -> control.srsDetails(SOURCE, suffix(ORDERS, capture)) + " CACHE control "
                     + SystemCollections.SRS_REPLICA_CONTROL.on(cacheDatabase).find(
@@ -330,7 +341,7 @@ class SrsReplicaRuntimeQualificationIT {
     }
 
     @Test
-    void pinnedPreImageModeRefusesAnAfterImageThatContainsALaterUpdate() throws Exception {
+    void pinnedPreImageModeAppliesOnlyTheFieldsAssignedByTheOriginalEvent() throws Exception {
         DockerGate.require();
         RealConnectorGate.require("mongodb");
         String name = "srs_preimage_" + java.util.UUID.randomUUID().toString().substring(0, 8);
@@ -367,7 +378,6 @@ class SrsReplicaRuntimeQualificationIT {
             Await.until("the discovered-key replica to finish its scan", WAIT,
                     () -> "READY".equals(control.srsDetails(SOURCE, suffix(ORDERS, capture)).get("state")),
                     () -> control.srsDetails(SOURCE, suffix(ORDERS, capture)).toString());
-            long before = applied(control.srsDetails(SOURCE, suffix(ORDERS, capture)));
 
             var updateFilter = List.of(new Document("$match", new Document("operationType", "update")));
             try (var changes = orders.watch(updateFilter)
@@ -411,12 +421,16 @@ class SrsReplicaRuntimeQualificationIT {
             var first = stored.getFirst();
             assertThat(first.get("before", Document.class)).containsEntry("name", "before").containsEntry("stage", "initial");
             assertThat(first.get("after", Document.class)).containsEntry("name", "first").containsEntry("stage", "later");
-            var failure = Await.answered("the replica to refuse the unproved first update", WAIT, () -> {
-                var state = control.srsDetails(SOURCE, suffix(ORDERS, capture));
-                return "FAILED".equals(state.get("state")) ? java.util.Optional.of(state) : java.util.Optional.empty();
-            });
-            assertThat(((Map<?, ?>) failure.get("failure")).get("code")).isEqualTo("TS0480057");
-            assertThat(applied(failure)).isEqualTo(before);
+            assertThat(first.get("rowDelta", Document.class).getList("set", String.class)).containsExactly("name");
+            assertThat(stored.getLast().get("rowDelta", Document.class).getList("set", String.class)).containsExactly("stage");
+            long last = SrsLogJobRecoveryIT.logSequence(stored.getLast());
+            Await.until("the replica to durably confirm both exact assignments", WAIT,
+                    () -> applied(control.srsDetails(SOURCE, suffix(ORDERS, capture))) == last,
+                    () -> control.srsDetails(SOURCE, suffix(ORDERS, capture)).toString());
+            var status = control.srsDetails(SOURCE, suffix(ORDERS, capture));
+            assertThat(status).containsEntry("state", "READY");
+            assertThat(cache.getDatabase(storage.cacheDatabase()).getCollection((String) status.get("collection"))
+                    .find(new Document("_id", 1)).first()).containsEntry("name", "first").containsEntry("stage", "later");
             Await.until("ordinary Copy to catch up with the final source row", WAIT, () -> {
                 var row = targets.find(new Document("oid", 1)).first();
                 return row != null && "first".equals(row.getString("name")) && "later".equals(row.getString("stage"));
@@ -426,7 +440,7 @@ class SrsReplicaRuntimeQualificationIT {
 
 
     @Test
-    void pinnedDeltaModeLosesTheDistinctionBetweenTheSameAssignmentWithAndWithoutRemoval() {
+    void pinnedDeltaModePersistsReportedRemovalsAndExplicitNull() {
         String databaseName = "srs_delta_" + java.util.UUID.randomUUID().toString().substring(0, 8);
         String input = SharedMongo.replicaSetUrl(databaseName);
         String output = SharedMongo.replicaSetUrl(databaseName + "_out");
@@ -509,6 +523,12 @@ class SrsReplicaRuntimeQualificationIT {
             assertThat(stored.get(0).get("before")).isEqualTo(stored.get(1).get("before"));
             assertThat(stored.get(0).get("before")).isEqualTo(stored.get(3).get("before"));
             assertThat(stored.get(2).get("after", Document.class)).containsEntry("optional", null);
+            var simple = stored.get(0).get("rowDelta", Document.class);
+            assertThat(simple.getList("set", String.class)).containsExactly("name");
+            assertThat(simple.getList("unset", String.class)).isEmpty();
+            assertThat(stored.get(1).get("rowDelta", Document.class).getList("unset", String.class)).containsExactly("optional");
+            assertThat(stored.get(2).get("rowDelta", Document.class).getList("set", String.class)).containsExactly("optional");
+            assertThat(stored.get(3).get("rowDelta", Document.class)).isEqualTo(simple);
             assertThat(orders.find(new Document("_id", 1)).first()).containsEntry("optional", "keep");
             assertThat(orders.find(new Document("_id", 2)).first()).doesNotContainKey("optional");
             assertThat(orders.find(new Document("_id", 3)).first()).containsEntry("optional", null);

@@ -112,6 +112,25 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
     }
 
     @Override
+    public List<Object> precedingKeys(SrsReplicaControl expected, List<Object> ids) {
+        if (ids.isEmpty()) return List.of();
+        var id = expected.id();
+        var keys = ids.stream().map(SrsReplicaBson::queryValue).toList();
+        return StoreIo.call(() -> transact(id, false, session -> {
+            var current = load(session, id);
+            if (!expected.equals(current) || current.writer() == null || current.pendingWrite() != null
+                    || current.phase() != SrsReplicaControl.Phase.READY
+                            && current.phase() != SrsReplicaControl.Phase.CATCHING_UP) {
+                throw unreadable(id, "replayPredecessor", null);
+            }
+            return List.copyOf(SystemCollections.replicaRowsOn(database, current)
+                    .find(session, new Document(ID, new Document("$in", keys))).hint(new Document(ID, 1))
+                    .projection(new Document(ID, 1)).map(doc -> SrsReplicaBson.row(doc).get(ID))
+                    .into(new java.util.ArrayList<>()));
+        }));
+    }
+
+    @Override
     public SrsReplicaControl reserveFirst(SrsReplicaId id, long keyVersion) {
         return StoreIo.call(() -> {
             for (int attempt = 0; attempt < Integer.MAX_VALUE; attempt++) {
