@@ -57,7 +57,7 @@ def claim(repo, repository, run_id, now):
         try:
             chain.write_api(repo, 'git/refs', {'ref': chain.claim_ref(slot), 'sha': tag['sha']})
         except subprocess.CalledProcessError as error:
-            if not chain.has_http_status(error, 422):
+            if not (chain.has_http_status(error, 409) or chain.has_http_status(error, 422)):
                 raise
         except subprocess.TimeoutExpired:
             pass

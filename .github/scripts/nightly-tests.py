@@ -293,7 +293,8 @@ class DailyDispatchTest(unittest.TestCase):
                                                'return_run_details': True})
 
     def test_claim_receipt_decides_race_and_lost_write_response(self):
-        failures = [subprocess.CalledProcessError(1, 'gh', stderr='Conflict (HTTP 422)'),
+        failures = [subprocess.CalledProcessError(1, 'gh', stderr='Conflict (HTTP 409)'),
+                    subprocess.CalledProcessError(1, 'gh', stderr='Reference already exists (HTTP 422)'),
                     subprocess.TimeoutExpired('gh', 30)]
         for owner in (10, 11):
             for failure in failures:
