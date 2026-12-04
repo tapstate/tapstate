@@ -196,6 +196,7 @@ class SrsReplicaRuntimeQualificationIT {
         try (var storage = PreparedNativeStore.create();
                 var input = MongoClients.create(inputUri);
                 var output = MongoClients.create(outputUri);
+                var cache = MongoClients.create(storage.cacheUri());
                 var server = Tiers.IN_PROCESS.launch(storage)) {
             var orders = input.getDatabase(inputDatabase).getCollection(ORDERS);
             var items = input.getDatabase(inputDatabase).getCollection(ITEMS);
@@ -251,6 +252,35 @@ class SrsReplicaRuntimeQualificationIT {
             control.lifecycle(PIPELINE, LifecycleVerb.RESUME);
             Await.until("aggregate result after catch-up", WAIT, () -> group(target.find(european).first(), 3, 14),
                     () -> control.failure(PIPELINE) + " target " + target.find(european).first());
+
+            var status = control.srsDetails(SOURCE, suffix(ORDERS, capture));
+            String collection = (String) status.get("collection");
+            var rows = cache.getDatabase(storage.cacheDatabase()).getCollection(collection);
+            Await.until("the replica to apply the same three source rows", WAIT, () -> rows.countDocuments() == 3,
+                    () -> control.srsDetails(SOURCE, suffix(ORDERS, capture)).toString());
+            long keyVersion = ((Number) status.get("keyVersion")).longValue();
+            String replicaPath = path(ORDERS, capture);
+            var disabled = Map.of("enabled", false, "expectedKeyVersion", keyVersion);
+            var activeBlock = control.sourceResponse("PUT", replicaPath, disabled, null);
+            assertThat(activeBlock.body()).contains("TS0480052", PIPELINE);
+            var retained = rows.find().into(new java.util.ArrayList<>());
+
+            control.stop(PIPELINE, false);
+            Await.until("the dependent to stop before replica disablement", WAIT,
+                    () -> control.state(PIPELINE).filter(PipelineState.STOPPED::equals).isPresent(),
+                    () -> control.state(PIPELINE).toString());
+            var disable = control.sourceResponse("PUT", replicaPath, disabled, null);
+            assertThat(disable.statusCode()).as(disable.body()).isEqualTo(200);
+            var disabledStatus = control.srsDetails(SOURCE, suffix(ORDERS, capture));
+            assertThat(disabledStatus).containsEntry("state", "DISABLED").containsEntry("collection", collection);
+            assertThat(rows.find().into(new java.util.ArrayList<>())).containsExactlyInAnyOrderElementsOf(retained);
+            var change = control.sourceResponse("PUT", replicaPath,
+                    Map.of("enabled", false, "expectedKeyVersion", keyVersion,
+                            "rowKey", Map.of("kind", "SELECTED", "fields", List.of("oid"))), null);
+            assertThat(change.body()).contains("TS0480052", PIPELINE);
+            var preserved = control.srsDetails(SOURCE, suffix(ORDERS, capture));
+            assertThat(preserved.get("rowKey")).isEqualTo(status.get("rowKey"));
+            assertThat(((Number) preserved.get("keyVersion")).longValue()).isEqualTo(keyVersion);
         }
     }
 
