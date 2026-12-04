@@ -62,6 +62,26 @@ class PipelineRepresentationTest {
     }
 
     @Test
+    void changesOnlyTheRequestedSourceReadModeAndProjectsItBackToTheEditor() {
+        var view = Map.<String, Object>of("from", "orders.orders", "primaryKey", "id");
+        var initial = new PipelineInput("p1", null, List.of(
+                Map.of("id", "crm", "alias", "orders", "nodeConfig", Map.of("preImage", true), "srs", true),
+                Map.of("id", "crm", "alias", "audit", "srs", false)), null, view, null, null, null);
+        var stored = representation.toModel(initial, null);
+        var replacement = new PipelineInput("p1", null, List.of(
+                Map.of("id", "crm", "alias", "orders", "srs", false),
+                Map.of("id", "crm", "alias", "audit")), null, view, null, null, null);
+
+        var updated = representation.toModel(replacement, stored);
+        assertThat(updated.sources()).containsExactly(
+                SourceRef.of("crm", false, Map.of("preImage", true), "orders"),
+                SourceRef.of("crm", false, Map.of(), "audit"));
+        var projected = representation.toView(updated, "hash", List.of(
+                PipelineSourceSummary.unresolved("crm"), PipelineSourceSummary.unresolved("crm")));
+        assertThat(projected.sources()).extracting(PipelineSourceSummary::srs).containsExactly(false, false);
+    }
+
+    @Test
     void replacingTheSourceBehindAnAliasDoesNotCopyItsOverrides() {
         Map<String, Object> view = Map.of("from", "input.orders", "primaryKey", "id");
         PipelineInput configured = new PipelineInput("p1", null,

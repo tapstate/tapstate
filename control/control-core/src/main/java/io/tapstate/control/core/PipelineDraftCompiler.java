@@ -81,7 +81,7 @@ public final class PipelineDraftCompiler {
             addUnionSources(related.preTransforms(), unionSources);
         }
         addUnionSources(wizard.transforms(), unionSources);
-        var bindings = sourceBindings(inputSources, unionSources, wizard.sourceNodeConfigs(), Map.of());
+        var bindings = sourceBindings(inputSources, unionSources, wizard.sourceNodeConfigs(), Map.of(), Map.of());
 
         LinkedHashMap<String, FromRef> aliases = new LinkedHashMap<>();
         List<Step> steps = new ArrayList<>();
@@ -338,7 +338,8 @@ public final class PipelineDraftCompiler {
     }
 
     private static Map<String, SourceRef> sourceBindings(Map<String, String> nodes, Set<String> otherSources,
-            Map<String, Map<String, Object>> configs, Map<String, String> existingAliases) {
+            Map<String, Map<String, Object>> configs, Map<String, String> existingAliases,
+            Map<String, Boolean> readModes) {
         if (!nodes.keySet().containsAll(configs.keySet())) {
             throw new IllegalArgumentException("sourceNodeConfigs must reference input nodes");
         }
@@ -347,7 +348,7 @@ public final class PipelineDraftCompiler {
         Set<String> occupied = new HashSet<>(otherSources);
         nodes.forEach((node, source) -> {
             if (!existingAliases.containsKey(node)
-                    && !requiresSourceAlias(source, uses, otherSources, configs.getOrDefault(node, Map.of()))) {
+                    && !requiresSourceAlias(source, uses, otherSources, configs.getOrDefault(node, Map.of()), readModes.get(node))) {
                 occupied.add(source);
             }
         });
@@ -359,18 +360,18 @@ public final class PipelineDraftCompiler {
         nodes.forEach((node, source) -> {
             String alias = existingAliases.get(node);
             var config = configs.getOrDefault(node, Map.of());
-            if (alias == null && requiresSourceAlias(source, uses, otherSources, config)) {
+            if (alias == null && requiresSourceAlias(source, uses, otherSources, config, readModes.get(node))) {
                 alias = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText(node);
                 while (!occupied.add(alias)) alias += "_";
             }
-            result.put(node, SourceRef.of(source, null, config, alias));
+            result.put(node, SourceRef.of(source, readModes.get(node), config, alias));
         });
         return result;
     }
 
     private static boolean requiresSourceAlias(String source, Map<String, Long> uses, Set<String> otherSources,
-            Map<String, Object> config) {
-        return !config.isEmpty() && (uses.get(source) > 1 || otherSources.contains(source));
+            Map<String, Object> config, Boolean srs) {
+        return (srs != null || !config.isEmpty()) && (uses.get(source) > 1 || otherSources.contains(source));
     }
 
     private static List<SourceRef> sourceRefs(Map<String, SourceRef> bindings, Set<String> otherSources) {
@@ -453,6 +454,21 @@ public final class PipelineDraftCompiler {
         return value;
     }
 
+    static Map<String, SourceRef> graphSourceBindings(PipelineDraft.Graph graph) {
+        Map<String, String> inputSources = new LinkedHashMap<>();
+        Map<String, String> existingAliases = new LinkedHashMap<>();
+        Map<String, Boolean> readModes = new LinkedHashMap<>();
+        for (PipelineDraft.Node node : graph.nodes()) {
+            if ("source".equals(node.type()) && node.sourceId() != null && !node.sourceId().isBlank()) {
+                inputSources.put(node.id(), node.sourceId());
+                String alias = optionalText(node.metadata(), "sourceAlias");
+                if (alias != null) existingAliases.put(node.id(), alias);
+                if (node.metadata().get("sourceSrs") instanceof Boolean mode) readModes.put(node.id(), mode);
+            }
+        }
+        return sourceBindings(inputSources, Set.of(), graph.sourceNodeConfigs(), existingAliases, readModes);
+    }
+
     private PipelineResource compileGraph(PipelineDraft draft) {
         PipelineDraft.Graph graph = Objects.requireNonNull(draft.graph(), "graph payload");
         if (graph.nodes().size() > MAX_GRAPH_NODES) {
@@ -461,20 +477,13 @@ public final class PipelineDraftCompiler {
         if (graph.edges().size() > MAX_GRAPH_EDGES) {
             throw new IllegalArgumentException("graph exceeds the maximum edge count of " + MAX_GRAPH_EDGES);
         }
-        Map<String, String> inputSources = new LinkedHashMap<>();
-        Map<String, String> existingAliases = new LinkedHashMap<>();
         Map<String, PipelineDraft.Node> nodes = new LinkedHashMap<>();
         for (PipelineDraft.Node node : graph.nodes()) {
             if (nodes.put(node.id(), node) != null) {
                 throw new IllegalArgumentException("duplicate graph node: " + node.id());
             }
-            if ("source".equals(node.type()) && node.sourceId() != null && !node.sourceId().isBlank()) {
-                inputSources.put(node.id(), node.sourceId());
-                String alias = optionalText(node.metadata(), "sourceAlias");
-                if (alias != null) existingAliases.put(node.id(), alias);
-            }
         }
-        var bindings = sourceBindings(inputSources, Set.of(), graph.sourceNodeConfigs(), existingAliases);
+        var bindings = graphSourceBindings(graph);
         Map<String, List<String>> inputs = new LinkedHashMap<>();
         for (PipelineDraft.Edge edge : graph.edges()) {
             if (!nodes.containsKey(edge.source()) || !nodes.containsKey(edge.target())) {

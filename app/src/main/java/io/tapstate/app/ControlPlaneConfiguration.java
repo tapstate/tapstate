@@ -1060,9 +1060,9 @@ class ControlPlaneConfiguration {
             ApplyService applyService,
             ArtifactQueryService artifactQueryService,
             PipelineRepresentation representation,
-            PipelineViewService pipelineViewService) {
-        return new PipelineProjectionService(
-                applyService, artifactQueryService, representation, pipelineViewService);
+            PipelineViewService pipelineViewService, StorePort storePort, AuditGate auditGate, Clock clock) {
+        return new PipelineProjectionService(applyService, artifactQueryService, representation, pipelineViewService,
+                new DraftSyncingDefinitionWriter(applyService, storePort.drafts(), auditGate, clock));
     }
 
     @Bean

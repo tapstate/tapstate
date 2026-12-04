@@ -13,7 +13,8 @@ public interface SrsManagementViews {
 
     record Source(String id, String capture, boolean logsEnabled, LogState logState, String retention, long enabledReplicas,
             io.tapstate.core.lifecycle.ObservationFailure failure) {}
-    record Table(String table, boolean included, ReplicaState replicaState, Long appliedThrough, Long lastDurableTime) {}
+    record Table(String table, boolean included, ReplicaState replicaState, Long appliedThrough, Long lastDurableTime,
+            Long catchUpThrough, boolean rebuildOnEnable, io.tapstate.core.lifecycle.ObservationFailure failure) {}
     record Replica(String table, String capture, ReplicaState state, SrsReplicaSettingsStore.RowKey rowKey,
             Long keyVersion, Long appliedThrough, Long catchUpThrough, boolean rebuildOnEnable, String collection,
             DataBrowserTableInfo statistics, int dependents, List<String> actions,

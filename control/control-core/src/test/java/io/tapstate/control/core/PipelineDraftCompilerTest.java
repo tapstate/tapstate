@@ -828,6 +828,28 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void preservesExplicitReadModesForEachGraphSourceBinding() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("direct", "source", "crm", "orders", Map.of(),
+                        Map.of("sourceAlias", "orders_input", "sourceSrs", false)),
+                new PipelineDraft.Node("shared", "source", "crm", "customers", Map.of(),
+                        Map.of("sourceAlias", "customers_input", "sourceSrs", true)),
+                new PipelineDraft.Node("default", "source", "audit", "events", Map.of(), Map.of()),
+                new PipelineDraft.Node("union", "union", null, null, Map.of(), Map.of()),
+                new PipelineDraft.Node("target", "view", null, null, Map.of("primaryKey", "id"), Map.of())),
+                List.of(new PipelineDraft.Edge("direct-union", "direct", "union"),
+                        new PipelineDraft.Edge("shared-union", "shared", "union"),
+                        new PipelineDraft.Edge("default-union", "default", "union"),
+                        new PipelineDraft.Edge("union-target", "union", "target")),
+                new PipelineDraft.Viewport(0, 0, 1));
+
+        assertThat(compiler.compile(dagDraft(graph)).sources()).containsExactly(
+                SourceRef.of("crm", false, Map.of(), "orders_input"),
+                SourceRef.of("crm", true, Map.of(), "customers_input"),
+                SourceRef.bare("audit"));
+    }
+
+    @Test
     void acceptsAnExplicitBindingEqualToThePhysicalSourceIdAfterAReplacement() {
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("source", "source", "input_orders", "orders", Map.of(),

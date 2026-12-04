@@ -81,8 +81,11 @@ final class NativeSrsManagement implements SrsManagementViews {
         for (var id : identities) {
             var wanted = settings.get(id);
             var held = controls.get(physical(id));
-            result.add(new Table(id.table(), serving.contains(id.table()), replicaState(wanted, held),
-                    acknowledged(held), times.get(rings.getOrDefault(id.table(), ""))));
+            var failure = wanted != null && wanted.enabled() && replicas != null ? replicas.failure(physical(id)) : null;
+            var state = failure == null ? replicaState(wanted, held) : ReplicaState.FAILED;
+            boolean rebuild = wanted != null && held != null && wanted.keyVersion() != held.keyVersion();
+            result.add(new Table(id.table(), serving.contains(id.table()), state, acknowledged(held),
+                    times.get(rings.getOrDefault(id.table(), "")), held == null ? null : held.catchUpThrough(), rebuild, failure));
         }
         return List.copyOf(result);
     }
