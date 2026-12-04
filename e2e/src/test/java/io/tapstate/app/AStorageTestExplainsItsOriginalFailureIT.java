@@ -67,6 +67,7 @@ class AStorageTestExplainsItsOriginalFailureIT {
                 var setup = InstallationCommand.authorize(files, new MongoProperties(), Clock.systemUTC());
                 try (var context = new SpringApplicationBuilder(Bootstrap.class).run(
                         "--spring.config.location=optional:classpath:/application.properties",
+                        "--spring.main.web-application-type=servlet",
                         "--tapstate.installation.require-credential=true", "--tapstate.installation.directory=" + files.directory(),
                         "--tapstate.control.auth.jwt-secret=storage-evidence-e2e-signing-key",
                         "--tapstate.connectors.plugins-dir=" + work.resolve("plugins"),
@@ -74,6 +75,7 @@ class AStorageTestExplainsItsOriginalFailureIT {
                         "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2",
                         "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR")) {
                     String management = files.stage().managementUrl();
+                    assertThat(management).startsWith("http://127.0.0.1:");
                     var client = RestClient.builder().baseUrl(management).defaultHeader("Origin", management)
                             .defaultHeader(OnPremInstallation.CAPABILITY_HEADER, setup.token()).build();
                     Logger logger = (Logger) LoggerFactory.getLogger(StorageSetupService.class);
@@ -110,9 +112,15 @@ class AStorageTestExplainsItsOriginalFailureIT {
                             assertThat(admin.getDatabase(DATABASE).listCollectionNames().into(new java.util.ArrayList<>())).isEmpty();
                         }
                         var passed = client.post().uri("/api/storage/test").body(Map.of("operationId", setup.scope().operationId(),
-                                "generation", setup.scope().generation(), "candidate", candidate(mongo, uri(mongo, "writer", PASSWORD, DATABASE)), "layer", "CACHE"))
+                                "generation", setup.scope().generation(), "candidate", candidate(mongo, uri(mongo, "writer", PASSWORD, DATABASE)),
+                                "layer", "CACHE", "acceptCacheProfile", true))
                                 .retrieve().body(Map.class);
                         assertThat(passed).containsKey("testStamp");
+                        var profile = (Map<String, Object>) passed.get("cacheProfile");
+                        assertThat(profile.get("status")).isIn("PASSED", "SLOW");
+                        assertThat((Map<String, Object>) profile.get("ping")).containsEntry("samples", 5).containsKey("p50Ms");
+                        assertThat((Map<String, Object>) profile.get("write")).containsEntry("bsonBytes", 1024)
+                                .containsEntry("documentCount", 1).containsEntry("sample", "SYNTHETIC_BSON");
                         assertThat(admin.getDatabase(DATABASE).listCollectionNames().into(new java.util.ArrayList<>())).isEmpty();
                         assertThat(files.configurationUri()).isEmpty();
                     } finally { logger.detachAppender(events); events.stop(); logger.setLevel(previous); }
