@@ -290,6 +290,85 @@ class SrsReplicaRuntimeQualificationIT {
                 tracked.size(), endpoints.size());
     }
 
+    @Test
+    void pinnedPreImageModeRefusesAnAfterImageThatContainsALaterUpdate() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        String name = "srs_preimage_" + java.util.UUID.randomUUID().toString().substring(0, 8);
+        String input = SharedMongo.replicaSetUrl(name);
+        String output = SharedMongo.replicaSetUrl(name + "_out");
+        try (var storage = PreparedNativeStore.create();
+                var source = MongoClients.create(input);
+                var target = MongoClients.create(output);
+                var cache = MongoClients.create(storage.cacheUri());
+                var server = Tiers.REAL_PROCESS.launch(storage)) {
+            var database = source.getDatabase(name);
+            database.runCommand(new Document("create", ORDERS)
+                    .append("changeStreamPreAndPostImages", new Document("enabled", true)));
+            var orders = database.getCollection(ORDERS);
+            orders.insertOne(row(1, "before").append("stage", "initial"));
+            database.getCollection(ITEMS).insertOne(row(1, "sibling"));
+            var targets = target.getDatabase(name + "_out").getCollection(ORDERS);
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+            var definitions = workspace(input, name, output, name + "_out");
+            definitions.computeIfPresent(SOURCE + ".tap.yml", (file, yaml) -> yaml.replace("preImage: false", "preImage: true"));
+            control.apply(definitions);
+            control.discoverSchema(SOURCE, "mongodb", Map.of("uri", input, "database", name, "preImage", true));
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            Await.until("the original Copy to finish its snapshot", WAIT, () -> targets.countDocuments() == 1,
+                    () -> control.failure(PIPELINE).toString());
+            String capture = (String) control.srsDetails(SOURCE, "").get("capture");
+            var enabled = control.sourceResponse("PUT", path(ORDERS, capture), Map.of("enabled", true), null);
+            assertThat(enabled.statusCode()).as(enabled.body()).isEqualTo(200);
+            var keyless = control.sourceResponse("PUT", path(ITEMS, capture),
+                    Map.of("enabled", true, "rowKey", Map.of("kind", "KEYLESS", "fields", List.of())), null);
+            assertThat(keyless.body()).contains("TS0480054");
+            Await.until("the discovered-key replica to finish its scan", WAIT,
+                    () -> "READY".equals(control.srsDetails(SOURCE, suffix(ORDERS, capture)).get("state")),
+                    () -> control.srsDetails(SOURCE, suffix(ORDERS, capture)).toString());
+            long before = applied(control.srsDetails(SOURCE, suffix(ORDERS, capture)));
+
+            try (var changes = orders.watch(List.of(new Document("$match", new Document("operationType", "update"))))
+                    .fullDocumentBeforeChange(com.mongodb.client.model.changestream.FullDocumentBeforeChange.REQUIRED).cursor();
+                    var session = source.startSession()) {
+                session.withTransaction(() -> {
+                    assertThat(orders.updateOne(session, new Document("_id", 1), new Document("$set", new Document("name", "first")))
+                            .getModifiedCount()).isOne();
+                    assertThat(orders.updateOne(session, new Document("_id", 1), new Document("$set", new Document("stage", "later")))
+                            .getModifiedCount()).isOne();
+                    return null;
+                });
+                var first = Await.answered("the server's first update", WAIT, () -> java.util.Optional.ofNullable(changes.tryNext()));
+                var second = Await.answered("the server's second update", WAIT, () -> java.util.Optional.ofNullable(changes.tryNext()));
+                assertThat(first.getUpdateDescription().getUpdatedFields().keySet()).containsExactly("name");
+                assertThat(first.getFullDocumentBeforeChange()).containsEntry("name", "before").containsEntry("stage", "initial");
+                assertThat(second.getUpdateDescription().getUpdatedFields().keySet()).containsExactly("stage");
+                assertThat(second.getFullDocumentBeforeChange()).containsEntry("name", "first").containsEntry("stage", "initial");
+            }
+
+            var events = SystemCollections.SRS_EVENTS.on(cache.getDatabase(storage.cacheDatabase()));
+            var updates = new Document("op", "u").append("after._id", 1);
+            Await.until("both pinned PDK updates to land in the durable log", WAIT,
+                    () -> events.countDocuments(updates) == 2, () -> String.valueOf(events.countDocuments(updates)));
+            var stored = events.find(updates).sort(new Document("_id.seq", 1)).into(new java.util.ArrayList<>());
+            var first = stored.getFirst();
+            assertThat(first.get("before", Document.class)).containsEntry("name", "before").containsEntry("stage", "initial");
+            assertThat(first.get("after", Document.class)).containsEntry("name", "first").containsEntry("stage", "later");
+            var failure = Await.answered("the replica to refuse the unproved first update", WAIT, () -> {
+                var state = control.srsDetails(SOURCE, suffix(ORDERS, capture));
+                return "FAILED".equals(state.get("state")) ? java.util.Optional.of(state) : java.util.Optional.empty();
+            });
+            assertThat(((Map<?, ?>) failure.get("failure")).get("code")).isEqualTo("TS0480057");
+            assertThat(applied(failure)).isEqualTo(before);
+            Await.until("ordinary Copy to catch up with the final source row", WAIT, () -> {
+                var row = targets.find(new Document("oid", 1)).first();
+                return row != null && "first".equals(row.getString("name")) && "later".equals(row.getString("stage"));
+            }, () -> String.valueOf(targets.find().first()));
+        }
+    }
+
     private static long applied(Map<String, Object> status) {
         return status.get("appliedThrough") instanceof Number position ? position.longValue() : -1;
     }
