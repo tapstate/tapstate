@@ -42,18 +42,7 @@ class APublishedModelAgreesWithTheStartedMapIT {
             storage.loginAndAwaitBusiness(control);
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(jar));
             control.discoverSchema("src", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
-            String pipelineText = """
-                            version: tapstate/v1
-                            kind: pipeline
-                            id: shared_model
-                            source: src
-                            settings: { read_mode: snapshot_only }
-                            transforms:
-                              - { id: mapped, from: orders, type: map, fields: { order_no: "$id" } }
-                            serve:
-                              from: mapped
-                              sync: [{ source: target }]
-                            """;
+            String pipelineText = Examples.read(Examples.ROOT.resolve("a-map-renames-an-order-key/pipeline.tap.yml"));
             control.apply(Map.of("source.tap.yml", connection("src", source, true),
                     "target.tap.yml", connection("target", target, false), "pipeline.tap.yml", pipelineText));
             var rows = SystemCollections.CACHE_DERIVED_SCHEMAS.on(client.getDatabase(storage.cacheDatabase()));

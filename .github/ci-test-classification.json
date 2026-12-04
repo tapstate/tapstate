@@ -3244,6 +3244,13 @@
     {
       "module": "e2e",
       "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-map-renames-an-order-key/spec.e2e.yml",
+      "nightly": "basic",
+      "reason": "R-BASIC: The shared Map graph renames the order key and writes the final field values without leaving the original id field."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/a-mongo-collection-lands-in-the-managed-store/spec.e2e.yml",
       "nightly": "basic",
       "reason": "R-BASIC: Classical Pipeline sync, merge, lifecycle or required diagnostic guarantee. - cdc: { src_store.orders: insert 3 }"
