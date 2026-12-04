@@ -1,0 +1,169 @@
+"""Send verified batch notifications with the official Feishu CLI and a local ledger."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+import nightly_delivery as delivery
+
+
+BATCH_WORKFLOW = '.github/workflows/nightly-batch.yml'
+ROUTES = {'basic': 'group', 'feature': 'owner', 'both': 'owner'}
+
+
+def invoke(args):
+    reply = subprocess.run(args, capture_output=True, text=True, timeout=60, check=True)
+    return json.loads(reply.stdout)
+
+
+def github_run(repo, run_id):
+    return invoke(['gh', 'api', f'repos/{repo}/actions/runs/{run_id}/attempts/1'])
+
+
+def validated_intents(repo, run_id, branch):
+    run = github_run(repo, run_id)
+    if (run.get('path', '').split('@', 1)[0] != BATCH_WORKFLOW
+            or run.get('head_branch') != branch or run.get('event') != 'workflow_dispatch'
+            or run.get('run_attempt') != 1
+            or (run.get('head_repository') or {}).get('full_name') != repo):
+        raise ValueError('Delivery source is not the first attempt of a default-branch Nightly batch')
+    listing = invoke(['gh', 'api', f'repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100'])
+    if listing['total_count'] > len(listing['artifacts']):
+        listing = {'artifacts': [item for page in invoke(
+            ['gh', 'api', '--paginate', '--slurp', f'repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100'])
+                                 for item in page['artifacts']]}
+    names = {item['name'] for item in listing['artifacts'] if not item['expired']}
+    with tempfile.TemporaryDirectory() as directory:
+        for lane in ROUTES:
+            name = f'nightly-delivery-{lane}-1'
+            if name not in names:
+                continue
+            target = Path(directory) / lane
+            subprocess.run(['gh', 'run', 'download', str(run_id), '--repo', repo, '--name',
+                            name, '--dir', str(target)], timeout=90, check=True)
+            for message in json.loads((target / 'notification.json').read_text()):
+                verify_message(message, lane, run_id)
+                yield message
+
+
+def verify_message(message, lane, run_id):
+    selected = {'basic', 'feature'} if lane == 'both' else {lane}
+    if (lane not in ROUTES or message['lane'] != lane or message['destination'] != ROUTES[lane]
+            or set(message['results']) != selected or delivery.digest(message['text']) != message['text_sha256']
+            or any(result['run_id'] != run_id or result['attempt'] != 1
+                   or result['lane'] != name or result['batch_id'] != message['batch_id']
+                   for name, result in message['results'].items())):
+        raise ValueError('Nightly delivery intent does not match its attempt and route')
+
+
+def lark(command, identity, arguments):
+    response = invoke([command, 'im', *arguments, '--as', identity, '--format', 'json'])
+    if response.get('ok') is not True or response.get('identity') != identity:
+        raise ValueError('Feishu command did not confirm the requested identity and success')
+    return response['data']
+
+
+def send(command, identity, message):
+    target = message['target']
+    flag = '--chat-id' if target['receive_id_type'] == 'chat_id' else '--user-id'
+    return lark(command, identity, ['+messages-send', flag, target['receive_id'], '--text', message['text']])
+
+
+def readback(command, identity, acknowledgement, expected_chat, message):
+    message_id = acknowledgement['message_id']
+    if acknowledgement['chat_id'] != expected_chat:
+        raise ValueError('Feishu send response belongs to a different chat')
+    data = lark(command, identity, ['+messages-mget', '--message-ids', message_id, '--no-reactions'])
+    matches = [item for item in data['messages'] if item['message_id'] == message_id]
+    if (len(matches) != 1 or matches[0].get('chat_id') != expected_chat
+            or delivery.digest(matches[0]['content']) != message['text_sha256']):
+        raise ValueError('Feishu readback does not match the intended chat and text')
+    return {'readback': True, 'message_id': message_id, 'target': message['target'],
+            'text_sha256': message['text_sha256']}
+
+
+def store(path, ledger):
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as output:
+        json.dump(ledger, output, indent=2, sort_keys=True)
+        output.flush()
+        os.fsync(output.fileno())
+        staged = Path(output.name)
+    staged.replace(path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def deliver_message(args, planned):
+    owner = planned['destination'] == 'owner'
+    chat = args.owner_chat if owner else args.group_chat
+    target_id = args.owner_open_id if owner else args.group_chat
+    if not chat or not target_id:
+        raise ValueError('The configured destination needs both a send identity and a verified chat ID')
+    ledger = json.loads(args.ledger.read_text()) if args.ledger.exists() else {}
+    message = {**planned, 'target': {**planned['target'], 'receive_id': target_id}}
+    key = message['key']
+    ledger = delivery.enqueue(ledger, [message])
+    entry = ledger[key]
+    if entry['state'] == 'sent-readback':
+        return
+    if entry['state'] in ('enqueued', 'failed'):
+        ledger = delivery.begin_send(ledger, key)
+        store(args.ledger, ledger)
+        acknowledgement = send(args.lark, args.as_identity, message)
+        ledger[key]['acknowledgement'] = acknowledgement
+        store(args.ledger, ledger)
+    acknowledgement = ledger[key].get('acknowledgement')
+    if acknowledgement is None:
+        raise ValueError(f'Ambiguous Feishu delivery {key} requires readback before retry')
+    receipt = readback(args.lark, args.as_identity, acknowledgement, chat, message)
+    ledger = delivery.confirm_readback(ledger, key, receipt)
+    store(args.ledger, ledger)
+    print(f"{message['batch_id']} {message['lane']}: verified {receipt['message_id']}")
+
+
+def dispatch(args, messages):
+    args.ledger.parent.mkdir(parents=True, exist_ok=True)
+    errors = []
+    with args.ledger.with_suffix('.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for planned in messages:
+            try:
+                deliver_message(args, planned)
+            except (KeyError, OSError, subprocess.SubprocessError, ValueError) as error:
+                errors.append(f"{planned['batch_id']} {planned['lane']}: {type(error).__name__}")
+    if errors:
+        raise ValueError('Nightly delivery requires attention: ' + ', '.join(errors))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--repo', required=True)
+    parser.add_argument('--branch', default='main')
+    parser.add_argument('--run', type=int, required=True)
+    parser.add_argument('--ledger', type=Path)
+    parser.add_argument('--lark', default='lark-cli')
+    parser.add_argument('--as-identity', choices=('user', 'bot'), default='user')
+    parser.add_argument('--group-chat')
+    parser.add_argument('--owner-open-id')
+    parser.add_argument('--owner-chat')
+    parser.add_argument('--send', action='store_true')
+    args = parser.parse_args()
+    if args.send and args.ledger is None:
+        parser.error('--send requires a persistent --ledger')
+    messages = list(validated_intents(args.repo, args.run, args.branch))
+    if args.send:
+        dispatch(args, messages)
+    else:
+        for message in messages:
+            print(f"{message['destination']}: {message['text']}")
+
+
+if __name__ == '__main__':
+    main()

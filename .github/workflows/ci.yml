@@ -953,6 +953,7 @@ jobs:
         run: |
           python3 deploy/cloud/stage-connectors-test.py
           python3 -B deploy/cloud/stage-published-connectors-test.py
+          python3 -B deploy/cloud/stage-published-connectors-cache-test.py
           python3 -B .github/scripts/connector-inputs-test.py
           PYTHONDONTWRITEBYTECODE=1 python3 deploy/cloud/prepare-test-inputs-test.py
       - name: Cloud image runtime helper cases
@@ -1074,6 +1075,7 @@ jobs:
           python3 -m py_compile .github/scripts/ci-pr-test-candidate.py .github/scripts/nightly-triage-report.py
           python3 -m py_compile .github/scripts/test-placement-candidate-smoke.py .github/scripts/ci-pr-test-candidate-smoke.py .github/scripts/nightly-triage-report-smoke.py
           python3 .github/scripts/nightly-tests.py
+          python3 .github/scripts/nightly-delivery-test.py
           python3 .github/scripts/connector-witness-coverage-test.py
           bash .github/scripts/connector-witnesses-smoke.sh
           bash .github/scripts/connector-cache-smoke.sh

@@ -228,9 +228,9 @@ def admit(repo, repository, run_id, inputs):
     return owner == ({'run': run_id}, sha)
 
 
-def basic_terminal(repo, repository, run_id):
+def suite_terminal(repo, repository, run_id, lane):
     run = chain.api(repo, f'actions/runs/{run_id}/attempts/1')
-    parts = re.fullmatch(r'Nightly Test Batch \((both|basic)\) @ ([a-f0-9]{40}) \| Daily (\d{4}-\d{2}-\d{2})/([1-9][0-9]*)',
+    parts = re.fullmatch(rf'Nightly Test Batch \((both|{lane})\) @ ([a-f0-9]{{40}}) \| Daily (\d{{4}}-\d{{2}}-\d{{2}})/([1-9][0-9]*)',
                          run.get('display_title', ''))
     if not parts or not run_matches(run, repository, parts[0]):
         return None
@@ -238,13 +238,18 @@ def basic_terminal(repo, repository, run_id):
     if record(repo, owner_name(slot, generation)) != ({'run': run_id}, sha):
         return None
     run_jobs = jobs(repo, run_id)
-    basic_jobs = [job for job in run_jobs if job['name'].startswith('basic / ')]
-    if ('basic' not in started_lanes(basic_jobs) or any(job['status'] != 'completed' for job in basic_jobs)):
+    suite_jobs = [job for job in run_jobs if job['name'].startswith(f'{lane} / ')]
+    if lane not in started_lanes(suite_jobs) or any(job['status'] != 'completed' for job in suite_jobs):
         return None
-    terminal = next((job for job in basic_jobs if job['name'] == 'basic / verify-full-basic'), None)
+    terminal = next((job for job in suite_jobs if job['name'] == f'{lane} / verify-full-{lane}'), None)
     if terminal is None:
         return None
-    return {**run, 'daily_slot': slot, 'tested_sha': sha, 'updated_at': terminal['completed_at']}
+    return {**run, 'daily_slot': slot, 'tested_sha': sha, 'suite_conclusion': terminal['conclusion'],
+            'updated_at': terminal['completed_at']}
+
+
+def basic_terminal(repo, repository, run_id):
+    return suite_terminal(repo, repository, run_id, 'basic')
 
 
 def track_batch(repo, repository, slot):

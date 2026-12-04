@@ -1,14 +1,24 @@
 """Offline counterexamples for independent Nightly reports and readback."""
 
 import copy
+import json
+from argparse import Namespace
 import importlib.util
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
 
 
-SPEC = importlib.util.spec_from_file_location('delivery', Path(__file__).with_name('nightly-delivery.py'))
+SPEC = importlib.util.spec_from_file_location('delivery', Path(__file__).with_name('nightly_delivery.py'))
 delivery = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(delivery)
+
+CONSUMER_SPEC = importlib.util.spec_from_file_location(
+    'consumer', Path(__file__).with_name('consume-nightly-delivery.py'))
+consumer = importlib.util.module_from_spec(CONSUMER_SPEC)
+CONSUMER_SPEC.loader.exec_module(consumer)
 
 
 class DeliveryFixture(unittest.TestCase):
@@ -151,6 +161,44 @@ class ReceiptTest(DeliveryFixture):
         ledger = delivery.confirm_readback(ledger, feature['key'], self.receipt(feature))
         self.assertEqual('unknown', ledger[messages[0]['key']]['state'])
         self.assertEqual('sent-readback', ledger[feature['key']]['state'])
+
+
+class TransportTest(DeliveryFixture):
+    def settings(self, directory):
+        return Namespace(ledger=Path(directory) / 'ledger.json', group_chat='oc_group',
+                         owner_chat='oc_owner', owner_open_id='ou_owner', lark='lark-cli',
+                         as_identity='user')
+
+    def test_ambiguous_group_send_does_not_block_private_delivery_or_repeat(self):
+        first, second = self.planned()
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.settings(directory)
+            reply = {'message_id': 'om_owner', 'chat_id': 'oc_owner'}
+            receipt = {'readback': True, 'message_id': 'om_owner',
+                       'target': {'receive_id_type': 'open_id', 'receive_id': 'ou_owner'},
+                       'text_sha256': second['text_sha256']}
+            with patch.object(consumer, 'send', side_effect=[subprocess.TimeoutExpired('send', 60), reply]) as send, \
+                    patch.object(consumer, 'readback', return_value=receipt):
+                with self.assertRaisesRegex(ValueError, 'basic: TimeoutExpired'):
+                    consumer.dispatch(args, [first, second])
+                with self.assertRaisesRegex(ValueError, 'basic: ValueError'):
+                    consumer.dispatch(args, [first, second])
+                self.assertEqual(2, send.call_count)
+            ledger = json.loads(args.ledger.read_text())
+            self.assertEqual('unknown', ledger[first['key']]['state'])
+            self.assertEqual('sent-readback', ledger[second['key']]['state'])
+
+    def test_readback_checks_real_chat_and_exact_content(self):
+        message = self.planned()[0]
+        acknowledgement = {'message_id': 'om_group', 'chat_id': 'oc_group'}
+        read = {'message_id': 'om_group', 'chat_id': 'oc_group', 'content': message['text']}
+        with patch.object(consumer, 'lark', return_value={'messages': [read]}):
+            self.assertEqual('om_group', consumer.readback('lark-cli', 'user', acknowledgement,
+                                                           'oc_group', message)['message_id'])
+        for invalid in (dict(read, chat_id='oc_other'), dict(read, content='wrong result')):
+            with patch.object(consumer, 'lark', return_value={'messages': [invalid]}), \
+                    self.assertRaises(ValueError):
+                consumer.readback('lark-cli', 'user', acknowledgement, 'oc_group', message)
 
 
 if __name__ == '__main__':

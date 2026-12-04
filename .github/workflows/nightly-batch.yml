@@ -73,7 +73,7 @@ jobs:
     if: inputs.scope == 'both' || inputs.scope == 'feature'
     needs: source
     permissions:
-      actions: read
+      actions: write
       contents: read
     uses: ./.github/workflows/nightly-feature-test.yml
     with:
@@ -100,3 +100,69 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B .github/scripts/nightly_batch_control.py performance
+
+  report-basic:
+    if: ${{ !cancelled() && inputs.daily-slot != '' && github.run_attempt == '1' && needs.source.result == 'success' }}
+    needs: [source, basic]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retain the independent Basic group report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+        run: python3 -B .github/scripts/nightly_notification_intent.py --route basic --output "$RUNNER_TEMP/notification.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nightly-delivery-basic-1
+          path: ${{ runner.temp }}/notification.json
+          if-no-files-found: ignore
+
+  report-feature:
+    if: ${{ !cancelled() && inputs.daily-slot != '' && github.run_attempt == '1' && needs.source.result == 'success' }}
+    needs: [source, feature]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retain the separate Feature owner report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+        run: python3 -B .github/scripts/nightly_notification_intent.py --route feature --output "$RUNNER_TEMP/notification.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nightly-delivery-feature-1
+          path: ${{ runner.temp }}/notification.json
+          if-no-files-found: ignore
+
+  report-combined:
+    if: ${{ !cancelled() && inputs.daily-slot == '' && inputs.scope == 'both' && github.run_attempt == '1' && needs.source.result == 'success' }}
+    needs: [source, basic, feature]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retain one combined report for a manual full run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+        run: python3 -B .github/scripts/nightly_notification_intent.py --route both --output "$RUNNER_TEMP/notification.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nightly-delivery-both-1
+          path: ${{ runner.temp }}/notification.json
+          if-no-files-found: ignore
