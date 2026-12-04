@@ -116,12 +116,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private Function<String, RetryPolicy> retryPolicies = operation -> RetrySettingsStore.DEFAULT.disabled();
     private record DirectRetryKey(PipelineIntentScope scope, String source) {}
     private record DirectRetry(ExecutionFence execution, CaptureReadRetry retry) {}
-    private record SourceLogFailure(String capture, io.tapstate.core.lifecycle.ObservationFailure failure) {}
+    record SourceLogFailure(String capture, io.tapstate.core.lifecycle.ObservationFailure failure, boolean stopped) {}
     private final Map<String, SourceLogFailure> sourceLogFailures = new ConcurrentHashMap<>();
 
-    io.tapstate.core.lifecycle.ObservationFailure logFailure(String source, String capture) {
+    SourceLogFailure logFailure(String source, String capture) {
         var failure = sourceLogFailures.get(source);
-        return failure != null && capture.equals(failure.capture()) ? failure.failure() : null;
+        return failure != null && capture.equals(failure.capture()) ? failure : null;
     }
     private final Map<DirectRetryKey, DirectRetry> directRetries = new ConcurrentHashMap<>();
 
@@ -2068,15 +2068,19 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             opened = current.chains().openServingEpoch(chainId, before.epoch(), requested, owner.fence)
                     .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
         } else {
-            before = current.chains().requestTables(chainId, requested, owner.fence);
-            long epoch = current.chains().openEpoch(chainId, before.epoch(), owner.fence)
+            var proposed = current.chains().requestTables(chainId, requested, owner.fence);
+            long epoch = current.chains().openEpoch(chainId, proposed.epoch(), owner.fence)
                     .orElseThrow(ScopedPipelineCaptureCoordinator::refused);
-            if (!current.chains().publishServingTables(chainId, epoch, before.requestedTables(), owner.fence)) throw refused();
+            if (!current.chains().publishServingTables(chainId, epoch, proposed.requestedTables(), owner.fence)) throw refused();
             opened = current.chains().load(chainId).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
         }
         owner.configured = configured.retained();
+        var expansionFailure = new AtomicReference<FailureFact>();
         try {
-            startPreparedTail(owner, opened, configured, openingFailure, recoverMismatch);
+            startPreparedTail(owner, opened, configured, fact -> {
+                expansionFailure.set(fact);
+                openingFailure.accept(fact);
+            }, recoverMismatch);
         } catch (TapstateException failure) {
             if (!replacingTail || owner.physical != null || Thread.holdsLock(this)) throw failure;
             var restored = current.chains().rollbackUnpublishedExpansion(before, opened, owner.fence);
@@ -2089,6 +2093,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 if (rollbackFailure != failure) failure.addSuppressed(rollbackFailure);
                 throw failure;
             }
+            var captured = expansionFailure.get();
+            recordSourceLogFailure(owner, captured == null ? new FailureFact(failure) : captured, false);
             LOG.warn("Could not expand SRS capture {}. The original subscription resumed [{}]",
                     owner.prepared.captureId(), failure.code().code());
             return null;
@@ -2555,13 +2561,17 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
-    private void markOwnerFailure(Owner owner, io.tapstate.core.common.FailureFact failure) {
+    private void recordSourceLogFailure(Owner owner, FailureFact failure, boolean stopped) {
         var fact = failure.publicFailure() == null && failure.diagnostic().isEmpty()
                 ? FailureFact.unavailable(failure.cause()) : failure;
         for (String source : owner.sourceDemand.keySet()) {
             var reported = PipelineFailures.of(source, fact.cause(), fact.diagnostic(), fact.publicFailure());
-            sourceLogFailures.put(source, new SourceLogFailure(owner.prepared.captureId(), reported));
+            sourceLogFailures.put(source, new SourceLogFailure(owner.prepared.captureId(), reported, stopped));
         }
+    }
+
+    private void markOwnerFailure(Owner owner, FailureFact failure) {
+        recordSourceLogFailure(owner, failure, true);
         synchronized (this) {
             for (var session : sessions.values()) {
                 if (session.sources.values().stream().anyMatch(source -> source.owner == owner))

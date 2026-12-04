@@ -53,10 +53,10 @@ final class NativeSrsManagement implements SrsManagementViews {
         var state = enabled ? capturing && chain.orElseThrow().checkpoint() != null ? LogState.RUNNING : LogState.STARTING
                 : capturing ? LogState.STOPPING : LogState.STOPPED;
         var failure = port.srsLogFailure(saved.id(), captureId);
-        if (enabled && failure != null) state = LogState.FAILED;
+        if (enabled && failure != null && failure.stopped()) state = LogState.FAILED;
         String retention = saved.srs() == null ? null : saved.srs().retention();
         return new Source(saved.id(), captureId, enabled, state, retention == null ? "7d" : retention,
-                configuration.srsReplicaSettings().countEnabled(saved.id(), captureId), failure);
+                configuration.srsReplicaSettings().countEnabled(saved.id(), captureId), failure == null ? null : failure.failure());
     }
 
     @Override public List<Table> tables(String source, String capture, int offset, int limit) {

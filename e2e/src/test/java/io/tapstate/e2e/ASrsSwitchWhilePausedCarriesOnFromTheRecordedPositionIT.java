@@ -381,6 +381,120 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
     }
 
     /** Opens the saved Source and starts a Pipeline with the requested initial read route. */
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named = "tapstate.e2e.srs-index-sample", matches = "true")
+    void externalMongoObserversMeasureLogAndTargetLatencyWithTheOriginalConnector() throws Exception {
+        String pipeline = "srs_index_sample";
+        String database = pipeline + "_src";
+        String output = pipeline + "_tgt";
+        String sourceUri = SharedMongo.replicaSetUrl(database);
+        String targetUri = SharedMongo.replicaSetUrl(output);
+        byte[] connector = ConnectorJars.bytesFor("mongodb");
+        assertThat(java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(connector)))
+                .isEqualTo("7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4");
+        try (var stateMongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
+                .withTmpFs(Map.of("/data/db", "rw,size=1g", "/data/configdb", "rw,size=16m"))
+                .withCommand("--replSet", "docker-rs", "--bind_ip_all", "--setParameter", "enableTestCommands=1")) {
+            stateMongo.start();
+            try (var storage = PreparedNativeStore.createOn(stateMongo);
+                    var source = MongoClients.create(sourceUri);
+                    var cache = MongoClients.create(storage.cacheUri());
+                    var target = MongoClients.create(targetUri);
+                    var documents = StoreDocuments.nativeSrsAt(storage.cacheUri());
+                    var server = Tiers.REAL_PROCESS.launch(storage)) {
+                seed(source, database);
+                var targetRows = target.getDatabase(output).getCollection(COLLECTION);
+                targetRows.drop();
+                var control = start(server, storage, pipeline, sourceUri, targetUri);
+                var sourceRows = source.getDatabase(database).getCollection(COLLECTION);
+                Await.until("the shared Copy to finish its baseline snapshot", TIMEOUT,
+                        () -> targetRows.countDocuments() == SEEDED_ROWS, () -> control.failure(pipeline).toString());
+                String chain = sharedCapture(documents);
+                var state = cache.getDatabase(storage.cacheDatabase());
+                var index = SystemCollections.SRS_BATCH_CHECKPOINTS.on(state);
+                var events = SystemCollections.SRS_EVENTS.on(state);
+                insert(source, database, 50, "warmup");
+                Await.until("the ordinary index to publish its warmup batch", TIMEOUT,
+                        () -> index.countDocuments(new Document("chain", chain).append("token", documents.sourceReadOffset(chain))) == 1
+                                && targetRows.countDocuments(new Document("oid", 50)) == 1,
+                        () -> control.srsDetails(SOURCE_ID, "").toString());
+                measureExternally(sourceRows, events, targetRows, "normal", 1000);
+                var admin = cache.getDatabase("admin");
+                long entered = ((Number) admin.runCommand(new Document("configureFailPoint", "failCommand")
+                        .append("mode", "alwaysOn").append("data", new Document("failCommands", List.of("update"))
+                                .append("errorCode", 2).append("namespace", index.getNamespace().getFullName()))).get("count")).longValue();
+                try {
+                    measureExternally(sourceRows, events, targetRows, "index-stalled", 2000);
+                    admin.runCommand(new Document("waitForFailPoint", "failCommand")
+                            .append("timesEntered", entered + 1).append("maxTimeMS", 5000));
+                    String newest = documents.sourceReadOffset(chain);
+                    assertThat(index.countDocuments(new Document("chain", chain).append("token", newest))).isZero();
+                } finally {
+                    admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+                }
+                String newest = documents.sourceReadOffset(chain);
+                Await.until("the latest checkpoint index entry to catch up", TIMEOUT,
+                        () -> index.countDocuments(new Document("chain", chain).append("token", newest)) == 1,
+                        () -> "last source checkpoint still has no index entry");
+                var sourceValues = sourceRows.find().map(row -> row.getString("name")).into(new java.util.ArrayList<>());
+                assertThat(targetRows.find().map(row -> row.getString("name")).into(new java.util.ArrayList<>()))
+                        .containsExactlyInAnyOrderElementsOf(sourceValues);
+            }
+        }
+    }
+
+    private static void measureExternally(com.mongodb.client.MongoCollection<Document> source,
+            com.mongodb.client.MongoCollection<Document> log, com.mongodb.client.MongoCollection<Document> target,
+            String label, int firstId) throws InterruptedException {
+        int count = 240;
+        var match = new Document("$match", new Document("fullDocument.name", label));
+        var logMatch = new Document("$match", new Document("fullDocument.after.name", label));
+        try (var sourceChanges = source.watch(List.of(match)).maxAwaitTime(200, java.util.concurrent.TimeUnit.MILLISECONDS).cursor();
+                var logChanges = log.watch(List.of(logMatch)).maxAwaitTime(200, java.util.concurrent.TimeUnit.MILLISECONDS).cursor();
+                var targetChanges = target.watch(List.of(match)).maxAwaitTime(200, java.util.concurrent.TimeUnit.MILLISECONDS).cursor()) {
+            long started = System.nanoTime();
+            for (int i = 0; i < count; i++) {
+                int id = firstId + i;
+                source.insertOne(new Document("_id", id).append("oid", id).append("name", label));
+                long remaining = started + (i + 1) * 50_000_000L - System.nanoTime();
+                if (remaining > 0) Thread.sleep(Duration.ofNanos(remaining));
+            }
+            var sourceTimes = observedWallTimes(sourceChanges, count, false);
+            var logTimes = observedWallTimes(logChanges, count, true);
+            var targetTimes = observedWallTimes(targetChanges, count, false);
+            assertThat(logTimes.keySet()).containsExactlyInAnyOrderElementsOf(sourceTimes.keySet());
+            assertThat(targetTimes.keySet()).containsExactlyInAnyOrderElementsOf(sourceTimes.keySet());
+            var logMillis = sourceTimes.keySet().stream().map(id -> logTimes.get(id) - sourceTimes.get(id)).sorted().toList();
+            var targetMillis = sourceTimes.keySet().stream().map(id -> targetTimes.get(id) - sourceTimes.get(id)).sorted().toList();
+            assertThat(logMillis.getFirst()).isNotNegative();
+            assertThat(targetMillis.getFirst()).isNotNegative();
+            int p99 = (int) Math.ceil(count * 0.99) - 1;
+            var commits = logTimes.values().stream().sorted().toList();
+            var emission = sourceTimes.values().stream().sorted().toList();
+            System.out.printf(Locale.ROOT,
+                    "SRS index sample %s n=%d source=%.2f/s log=%.2f/s log p99=%dms max=%dms target p99=%dms max=%dms%n",
+                    label, count, (count - 1) * 1000.0 / (emission.getLast() - emission.getFirst()),
+                    (count - 1) * 1000.0 / (commits.getLast() - commits.getFirst()),
+                    logMillis.get(p99), logMillis.getLast(), targetMillis.get(p99), targetMillis.getLast());
+        }
+    }
+
+    private static Map<Long, Long> observedWallTimes(
+            com.mongodb.client.MongoChangeStreamCursor<com.mongodb.client.model.changestream.ChangeStreamDocument<Document>> cursor,
+            int count, boolean logged) {
+        var times = new java.util.HashMap<Long, Long>();
+        long deadline = System.nanoTime() + TIMEOUT.toNanos();
+        while (times.size() < count && System.nanoTime() < deadline) {
+            var change = cursor.tryNext();
+            if (change == null) continue;
+            var full = change.getFullDocument();
+            var row = logged ? full.get("after", Document.class) : full;
+            assertThat(times.put(((Number) row.get("oid")).longValue(), change.getWallTime().getValue())).isNull();
+        }
+        assertThat(times).as("distinct MongoDB change stream observations").hasSize(count);
+        return times;
+    }
+
     private static ControlPlane start(
             ServerHandle server, PreparedNativeStore storage, String pipelineId, String sourceUri, String targetUri) {
         return start(server, storage, pipelineId, sourceUri, workspace(pipelineId, sourceUri, targetUri, true));

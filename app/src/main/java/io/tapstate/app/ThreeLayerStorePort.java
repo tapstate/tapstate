@@ -364,7 +364,7 @@ final class ThreeLayerStorePort implements StorePort {
     void attachSrsReplicas(NativeSrsReplicaCoordinator replicas) { srsReplicas = replicas; }
     void attachSrsCapture(ScopedPipelineCaptureCoordinator capture) { srsCapture = capture; }
 
-    ObservationFailure srsLogFailure(String source, String capture) {
+    ScopedPipelineCaptureCoordinator.SourceLogFailure srsLogFailure(String source, String capture) {
         var coordinator = srsCapture;
         return coordinator == null ? null : coordinator.logFailure(source, capture);
     }
@@ -380,7 +380,10 @@ final class ThreeLayerStorePort implements StorePort {
             var stores = metadataStores();
             if (!stores.chains().serves(preparation.chainId(), captureId, table)) return Optional.empty();
             return stores.log().details(io.tapstate.runtime.srs.SrsRingbuffer.ringName(preparation.chainId(), table), days);
-        }).map(details -> details.withFailure(srsLogFailure(sourceId, captureId)));
+        }).map(details -> {
+            var failure = srsLogFailure(sourceId, captureId);
+            return details.withFailure(failure == null ? null : failure.failure());
+        });
     }
 
     @Override public int endTransactionsLeftOpenBy(String processId) {

@@ -22,6 +22,8 @@ final class MongoSrsReplicaSettingsStore implements SrsReplicaSettingsStore {
     static final String SCHEMA_FIELD = "srsReplicaSettings";
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder()
             .readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
+    private static final TransactionOptions PREPARATION = TransactionOptions.builder()
+            .readConcern(ReadConcern.LOCAL).writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
     private final MongoClient client;
     private final MongoDatabase database;
     private final Runnable requireActive;
@@ -36,7 +38,8 @@ final class MongoSrsReplicaSettingsStore implements SrsReplicaSettingsStore {
     }
 
     void prepare() {
-        transaction(session -> {
+        // MongoDB requires local read concern for transactional collection creation.
+        transaction(PREPARATION, session -> {
             var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database);
             var id = new Document("_id", "config");
             var current = schema.find(session, id).first();
@@ -177,6 +180,10 @@ final class MongoSrsReplicaSettingsStore implements SrsReplicaSettingsStore {
     }
 
     private <T> T transaction(Function<ClientSession, T> operation) {
+        return transaction(TRANSACTION, operation);
+    }
+
+    private <T> T transaction(TransactionOptions options, Function<ClientSession, T> operation) {
         requireActive.run();
         return StoreIo.call(() -> {
             try (var session = client.startSession()) {
@@ -185,7 +192,7 @@ final class MongoSrsReplicaSettingsStore implements SrsReplicaSettingsStore {
                     T value = operation.apply(session);
                     requireActive.run();
                     return value;
-                }, TRANSACTION);
+                }, options);
             }
         });
     }
