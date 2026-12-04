@@ -53,16 +53,7 @@ final class CloudConfigurationInitialization implements AutoCloseable {
                 var alertScope = bridge.alertScope().orElseThrow(StorageRuntime::unavailable);
                 stage = "prepare";
                 creationInvoked = true; creationUnattempted = false;
-                try {
-                    created = MongoConfigurationBootstrap.prepareWithAlerts(connection, cloud.clusterId(), installationId(cloud), authorization.operationId(), 1,
-                            alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED);
-                } catch (TapstateException failedBeforeWriting) {
-                    // Store access rejected or unreachable before any write could land, so the grant is
-                    // still unused and the same operation may try again. A refusal keeps the resume path.
-                    creationUnattempted = failedBeforeWriting.code() == IoError.STORE_UNAUTHORIZED
-                            || failedBeforeWriting.code() == IoError.STORE_UNAVAILABLE;
-                    throw failedBeforeWriting;
-                }
+                created = createConfiguration(authorization, alertScope);
             } else {
                 stage = "resume";
                 created = MongoConfigurationBootstrap.resume(connection, cloud.clusterId(), installationId(cloud), authorization.operationId(), 1);
@@ -74,6 +65,23 @@ final class CloudConfigurationInitialization implements AutoCloseable {
                     stage, failure.code().code(), driverDetail(failure),
                     authorization == null ? "unknown" : Boolean.toString(authorization.creationGranted()), creationInvoked);
             throw failure;
+        }
+    }
+
+    /**
+     * Prepare the configuration under the process's own authorization, recording whether a failure
+     * could have written anything: an attempt rejected before it reached the store keeps the grant
+     * usable for the same operation, while a refusal leaves the resume path in charge.
+     */
+    private MongoConfigurationDomain createConfiguration(CloudSdkBridge.ConfigurationInitialization granted,
+                                                          io.tapstate.core.alerting.AlarmKey.Scope alertScope) {
+        try {
+            return MongoConfigurationBootstrap.prepareWithAlerts(connection, cloud.clusterId(), installationId(cloud), granted.operationId(), 1,
+                    alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED);
+        } catch (TapstateException failedBeforeWriting) {
+            creationUnattempted = failedBeforeWriting.code() == IoError.STORE_UNAUTHORIZED
+                    || failedBeforeWriting.code() == IoError.STORE_UNAVAILABLE;
+            throw failedBeforeWriting;
         }
     }
 
