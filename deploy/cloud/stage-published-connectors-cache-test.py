@@ -242,6 +242,18 @@ class CacheFillTest(unittest.TestCase):
                          {path.name for path in self.cache.glob("*.jar")})
         self.assertTrue(all(CACHE.verify_cached(entry, self.cache) for entry in self.fixture.selection))
 
+    def test_dispatch_response_can_precede_evaluation_of_the_run_name(self):
+        selection, run, download = self.hydrate_fixture()
+        queued = dict(run, status="queued", conclusion=None, display_title="Fill published connector cache")
+        with patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main"}), \
+                patch.object(CACHE, "api", side_effect=[
+                    {"default_branch": "main"}, {"workflow_run_id": 9}, queued, run]), \
+                patch.object(CACHE, "command", side_effect=download), \
+                patch.object(CACHE.time, "sleep") as wait:
+            CACHE.hydrate("owner/repo", 7, 1, "onprem", selection, self.cache)
+        wait.assert_called_once()
+        self.assertTrue(all(CACHE.verify_cached(entry, self.cache) for entry in self.fixture.selection))
+
     def test_hydrate_rejects_another_selection_or_corrupt_returned_bytes(self):
         for changed_receipt, changed_bytes in (({"version": "99.0"}, False), (None, True)):
             with self.subTest(changed_receipt=changed_receipt, changed_bytes=changed_bytes):

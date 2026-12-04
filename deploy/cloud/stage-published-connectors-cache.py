@@ -165,7 +165,13 @@ def hydrate(repo: str, parent: int, attempt: int, profile: str, selection: Path,
         if run_id is not None:
             run = api(repo, f"actions/runs/{run_id}")
             if (run.get("path", "").split("@", 1)[0] != WORKFLOW or run.get("head_branch") != branch
-                    or run.get("display_title") != title or run.get("event") != "workflow_dispatch"):
+                    or run.get("event") != "workflow_dispatch"):
+                raise ValueError("Connector fill response belongs to another run")
+            if run.get("display_title") != title:
+                if (run["status"] != "completed" and run.get("display_title") == "Fill published connector cache"
+                        and time.monotonic() < started + 30):
+                    time.sleep(5)
+                    continue
                 raise ValueError("Connector fill response belongs to another run")
             if run["status"] == "completed":
                 if run["conclusion"] != "success":
