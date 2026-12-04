@@ -185,6 +185,12 @@ final class ExecutionShapes {
             nodes.put(sink.vertex(), parallelism);
             if (parallelism.scope() == NodeParallelism.Scope.NATIVE) {
                 sinkTargets.put(sink.vertex(), sink.targets());
+            } else {
+                Map<String, SinkTarget> selected = new LinkedHashMap<>();
+                sink.targets().forEach((stream, target) -> {
+                    if (target != null && target.explicitMatchFields()) selected.put(stream, target);
+                });
+                if (!selected.isEmpty()) sinkTargets.put(sink.vertex(), selected);
             }
         }
         return new ExecutionShape(members, nodes, inputKeys, sinkTargets);

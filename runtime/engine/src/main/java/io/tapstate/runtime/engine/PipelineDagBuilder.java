@@ -9,6 +9,7 @@ import com.hazelcast.jet.core.ProcessorSupplier;
 import com.hazelcast.jet.core.Vertex;
 import io.tapstate.core.dsl.aggregate.AggregateDefinition;
 import io.tapstate.core.dsl.aggregate.AggregateStepSpec;
+import io.tapstate.core.event.Envelope;
 import io.tapstate.core.lifecycle.AwaitedLoad;
 import io.tapstate.core.model.BatchSpec;
 import io.tapstate.core.model.ExecutionSpec;
@@ -553,7 +554,8 @@ public final class PipelineDagBuilder {
             boolean severalPaths = chains != null && chains.anyOverSeveralPaths(sink.upstream());
             ProcessorMetaSupplier supplier = preparingTargets(sinkVertex(sink.name(), sink.writers(), sinkAck, axes,
                     assembled || severalPaths, chains == null ? null : chains.perOrdinal(sink.upstream()),
-                    chains == null ? Map.of() : chains.assembledOutputs(sink.upstream()), sink.batch()), sink);
+                    chains == null ? Map.of() : chains.assembledOutputs(sink.upstream()), sink.batch(),
+                    shape.sinkTargets().getOrDefault(sink.name(), Map.of())), sink);
             if (startsTheRun) {
                 supplier = WriterRunStart.of(supplier, sinkAck, roster);
                 startsTheRun = false;
@@ -595,6 +597,13 @@ public final class PipelineDagBuilder {
                     routes.add(RoutingKeys.forNode(destination, shape.inputKeysOf(destination)));
                 }
                 for (var sink : sinks) {
+                    if (destination.equals(sink.name()) && shape.sinkTargets().containsKey(destination)) {
+                        var selected = shape.sinkTargets().get(destination);
+                        routes.add(item -> {
+                            Envelope row = (Envelope) item;
+                            return RoutingKeys.selectedKeyChanges(destination, selected.get(row.src()), row);
+                        });
+                    }
                     if (!destination.equals(ROUTE_VERTEX_PREFIX + sink.name())) continue;
                     var tables = shape.sinkTargetsOf(sink.name());
                     if (coordinatesMoves(sink, rawSources, tables)) {
@@ -897,10 +906,10 @@ public final class PipelineDagBuilder {
     private static ProcessorMetaSupplier sinkVertex(String vertexName,
             SupplierEx<? extends SinkWriter> writerFactory,
             SinkAckFactory sinkAck, ChainAxes axes, boolean assembled, Map<Integer, List<String>> chainsByOrdinal,
-            Map<String, List<String>> assembledOutputs, BatchSpec batch) {
+            Map<String, List<String>> assembledOutputs, BatchSpec batch, Map<String, SinkTarget> selectedTargets) {
         if (sinkAck == null) {
             return SinkProcessor.metaSupplier(vertexName, writerFactory, batch.effectiveMaxRecords(),
-                    batch.effectiveMaxWaitMillis());
+                    batch.effectiveMaxWaitMillis(), selectedTargets);
         }
         SupplierEx<SinkFrontier> frontier = assembled
                 ? () -> new SettledFloor(axes, SettledFloor.DEFAULT_MAX_ENTRIES_PER_CHAIN)
@@ -909,7 +918,7 @@ public final class PipelineDagBuilder {
                 ? null
                 : () -> new LevelBounds(chainsByOrdinal, axes, LevelBounds.HOLDS_NOTHING);
         return SinkProcessor.metaSupplier(vertexName, writerFactory, sinkAck, frontier, edges,
-                batch.effectiveMaxRecords(), batch.effectiveMaxWaitMillis(), assembledOutputs);
+                batch.effectiveMaxRecords(), batch.effectiveMaxWaitMillis(), assembledOutputs, selectedTargets);
     }
 
     /**

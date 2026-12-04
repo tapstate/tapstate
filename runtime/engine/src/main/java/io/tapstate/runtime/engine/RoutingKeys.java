@@ -138,6 +138,25 @@ final class RoutingKeys {
         return false;
     }
 
+    /** A single writer needs complete match images even though it has no row-partitioned ingress. */
+    static boolean selectedKeyChanges(String node, SinkTarget target, Envelope row) {
+        if (target == null || !target.explicitMatchFields() || row.op() == Op.DDL) return false;
+        var last = row.op() == Op.DELETE ? row.before() : row.after();
+        boolean update = row.op() == Op.UPDATE;
+        boolean changed = false;
+        for (String column : target.keyColumns()) {
+            Object current = last == null ? null : ConvertedValue.unwrap(last.get(column));
+            Object previous = update && row.before() != null ? ConvertedValue.unwrap(row.before().get(column)) : null;
+            if (current == null || update && previous == null) {
+                throw new TapstateException(EngineError.ROUTING_KEY_MISSING,
+                        Map.of("node", node, "stream", row.src(), "columns", String.join(", ", target.keyColumns())), null);
+            }
+            if (update && !java.util.Objects.deepEquals(previous, current)) changed = true;
+        }
+        // Use the same tuple encoding as the parallel router only when the raw values differ.
+        return changed && changesKey(row, target.keyColumns());
+    }
+
     /** The key {@code columns} spell on {@code image}, or null where a column is absent or holds nothing. */
     private static JoinKey keyFrom(Map<String, Object> image, List<String> columns) {
         if (image == null) {

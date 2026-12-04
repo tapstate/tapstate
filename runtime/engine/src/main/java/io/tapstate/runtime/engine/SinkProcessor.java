@@ -35,6 +35,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
@@ -178,7 +179,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     private final Map<String, Long> waitingSince = new LinkedHashMap<>();
     private final Map<String, Long> oldestQueuedCdcByStream = new LinkedHashMap<>();
     private int queuedRows;
-    private Map<String, SinkTarget> nativeTargets = Map.of();
+    private Predicate<Envelope> keyMove = row -> false;
     private QueuedMove queuedMove;
     private boolean laneCoordination;
     private java.util.function.Consumer<SinkLaneAcks.Ticket> laneAcknowledgments;
@@ -328,11 +329,17 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
      */
     static ProcessorMetaSupplier metaSupplier(String vertexName, SupplierEx<? extends SinkWriter> writerFactory,
             int maxRecords, long maxWaitMillis) {
+        return metaSupplier(vertexName, writerFactory, maxRecords, maxWaitMillis, Map.of());
+    }
+
+    static ProcessorMetaSupplier metaSupplier(String vertexName, SupplierEx<? extends SinkWriter> writerFactory,
+            int maxRecords, long maxWaitMillis, Map<String, SinkTarget> selectedTargets) {
         Objects.requireNonNull(vertexName, "vertexName");
         Objects.requireNonNull(writerFactory, "writerFactory");
         SupplierEx<Processor> supplier = () -> new SinkProcessor(openWriter(writerFactory,0,0), null, null,
                 DEFAULT_MAX_IN_FLIGHT, maxRecords, FrontierGauge.none(), new JetDeliveryGauge(),
-                System::currentTimeMillis, null, true, null, maxWaitMillis, System::nanoTime);
+                System::currentTimeMillis, null, true, null, maxWaitMillis, System::nanoTime)
+                .withSerialMatchFields(vertexName, selectedTargets);
         return ProcessorMetaSupplier.forceTotalParallelismOne(ProcessorSupplier.of(supplier), vertexName);
     }
 
@@ -381,13 +388,21 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             SinkAckFactory sinkAckFactory, SupplierEx<SinkFrontier> frontierFactory,
             SupplierEx<LevelBounds> edgesFactory, int maxRecords, long maxWaitMillis,
             Map<String, List<String>> assembledOutputs) {
+        return metaSupplier(vertexName, writerFactory, sinkAckFactory, frontierFactory, edgesFactory,
+                maxRecords, maxWaitMillis, assembledOutputs, Map.of());
+    }
+
+    static ProcessorMetaSupplier metaSupplier(String vertexName, SupplierEx<? extends SinkWriter> writerFactory,
+            SinkAckFactory sinkAckFactory, SupplierEx<SinkFrontier> frontierFactory,
+            SupplierEx<LevelBounds> edgesFactory, int maxRecords, long maxWaitMillis,
+            Map<String, List<String>> assembledOutputs, Map<String, SinkTarget> selectedTargets) {
         Objects.requireNonNull(vertexName, "vertexName");
         Objects.requireNonNull(writerFactory, "writerFactory");
         Objects.requireNonNull(sinkAckFactory, "sinkAckFactory");
         Objects.requireNonNull(frontierFactory, "frontierFactory");
         return ProcessorMetaSupplier.forceTotalParallelismOne(
                 new AckSinkSupplier(writerFactory, sinkAckFactory, frontierFactory, edgesFactory, vertexName, true,
-                        maxRecords, maxWaitMillis, assembledOutputs, Map.of()),
+                        maxRecords, maxWaitMillis, assembledOutputs, selectedTargets),
                 vertexName);
     }
 
@@ -555,7 +570,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     }
 
     private void enqueue(Envelope row) {
-        if (nativeMove(row)) {
+        if (keyMove.test(row)) {
             // A bulk writer may reorder its input. Submit the native update by itself and
             // require its acceptance before an old-key replacement can enter the target.
             queuedMove = new QueuedMove(nextOrder++, row, null);
@@ -574,14 +589,17 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         queuedRows++;
     }
 
-    private boolean nativeMove(Envelope row) {
-        if (row.op() != io.tapstate.core.event.Op.UPDATE) return false;
-        var target = nativeTargets.get(row.src());
-        return target != null && RoutingKeys.changesKey(row, target.keyColumns());
+    SinkProcessor withNativeTargets(Map<String, SinkTarget> targets) {
+        keyMove = row -> {
+            if (row.op() != io.tapstate.core.event.Op.UPDATE) return false;
+            var target = targets.get(row.src());
+            return target != null && RoutingKeys.changesKey(row, target.keyColumns());
+        };
+        return this;
     }
 
-    SinkProcessor withNativeTargets(Map<String, SinkTarget> targets) {
-        nativeTargets = targets;
+    SinkProcessor withSerialMatchFields(String node, Map<String, SinkTarget> targets) {
+        if (!targets.isEmpty()) keyMove = row -> RoutingKeys.selectedKeyChanges(node, targets.get(row.src()), row);
         return this;
     }
 
@@ -1208,7 +1226,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         private final int maxRecords;
         private final long maxWaitMillis;
         private final Map<String, List<String>> assembledOutputs;
-        private final Map<String, SinkTarget> nativeTargets;
+        private final Map<String, SinkTarget> writeTargets;
         private final boolean laneCoordination;
         private transient SinkAck sinkAck;
         private transient int memberIndex;
@@ -1218,17 +1236,17 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
                 SinkAckFactory sinkAckFactory, SupplierEx<SinkFrontier> frontierFactory,
                 SupplierEx<LevelBounds> edgesFactory, String vertexName, boolean totalOne,
                 int maxRecords, long maxWaitMillis, Map<String, List<String>> assembledOutputs,
-                Map<String, SinkTarget> nativeTargets) {
+                Map<String, SinkTarget> writeTargets) {
             this(writerFactory, sinkAckFactory, frontierFactory, edgesFactory, vertexName, totalOne,
-                    maxRecords, maxWaitMillis, assembledOutputs, nativeTargets, false);
+                    maxRecords, maxWaitMillis, assembledOutputs, writeTargets, false);
         }
 
         AckSinkSupplier(SupplierEx<? extends SinkWriter> writerFactory,
                 SinkAckFactory sinkAckFactory, SupplierEx<SinkFrontier> frontierFactory,
                 SupplierEx<LevelBounds> edgesFactory, String vertexName, boolean totalOne,
                 int maxRecords, long maxWaitMillis, Map<String, List<String>> assembledOutputs,
-                Map<String, SinkTarget> nativeTargets, boolean laneCoordination) {
-            this.nativeTargets = Map.copyOf(nativeTargets);
+                Map<String, SinkTarget> writeTargets, boolean laneCoordination) {
+            this.writeTargets = Map.copyOf(writeTargets);
             this.laneCoordination = laneCoordination;
             this.writerFactory = writerFactory;
             this.sinkAckFactory = sinkAckFactory;
@@ -1266,8 +1284,10 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
                     DEFAULT_MAX_IN_FLIGHT, maxRecords, new JetFrontierGauge(),
                     new JetDeliveryGauge(), System::currentTimeMillis, vertexName, totalOne,
                     edgesFactory == null ? null : edgesFactory.get(), maxWaitMillis, System::nanoTime)
-                    .withNativeTargets(nativeTargets).withAssembledOutputs(assembledOutputs)
+                    .withAssembledOutputs(assembledOutputs)
                     .withCompletedSnapshotInputs(completedSnapshotInputs);
+                if (totalOne) processor.withSerialMatchFields(vertexName, writeTargets);
+                else processor.withNativeTargets(writeTargets);
                 return laneCoordination ? processor.withLaneCoordination() : processor;
             });
         }

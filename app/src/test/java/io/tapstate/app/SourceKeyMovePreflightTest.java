@@ -201,9 +201,11 @@ class SourceKeyMovePreflightTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"false,false,true", "true,false,true", "false,true,true", "true,true,true", "false,true,false"})
+    @CsvSource({"false,false,true,false", "true,false,true,false", "false,true,true,false",
+            "true,true,true,false", "false,true,false,false", "false,true,true,true", "false,false,true,true",
+            "false,true,false,true"})
     void aRealMapProjectsBothImagesBeforeTheOriginalSourceIntervalCanBeArmed(
-            boolean computed, boolean missingOldField, boolean explicitKey) throws Exception {
+            boolean computed, boolean missingOldField, boolean explicitKey, boolean singleWriter) throws Exception {
         var fixture = new Fixture();
         TRANSFORMS.set(0);
         TRANSFORMED_WRITES.clear();
@@ -233,7 +235,8 @@ class SourceKeyMovePreflightTest {
             };
         }, element -> new ObservingTargetFactory(), ref -> List.of(((FromRef.Literal) ref).ref()));
         var prior = shape(false, true);
-        var shape = new ExecutionShape(2, prior.nodes(), Map.of(), Map.of("serve.s", Map.of(
+        var nodes = singleWriter ? Map.of("map", prior.nodes().get("map")) : prior.nodes();
+        var shape = new ExecutionShape(2, nodes, Map.of(), Map.of("serve.s", Map.of(
                 "orders", new SinkTarget("orders", List.of("tenant", "external_id"), explicitKey))));
         var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, null, null, shape));
         try {

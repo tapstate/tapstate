@@ -23,6 +23,8 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A sink writes a stream's rows in batches that close on count or on time: at most {@code max_records} rows,
@@ -201,12 +203,15 @@ class ASinkBatchesByCountOrByTimeTest {
                 .containsExactly("orders=o1");
     }
 
-    @Test
-    void aNativeWriterMustConfirmTheMoveBeforeSubmittingOldKeyReuse() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aWriterMustConfirmTheMoveBeforeSubmittingOldKeyReuse(boolean singleWriter) throws Exception {
         var writer = new ManualWriter();
         var ack = new RecordingAck();
-        var sink = sink(writer, ack, new ContiguousPrefix(AXES), 32, 20)
-                .withNativeTargets(Map.of("orders", new SinkTarget("orders", List.of("id"))));
+        var sink = sink(writer, ack, new ContiguousPrefix(AXES), 32, 20);
+        var targets = Map.of("orders", new SinkTarget("orders", List.of("id"), singleWriter));
+        if (singleWriter) sink.withSerialMatchFields("copy", targets);
+        else sink.withNativeTargets(targets);
         var move = Envelope.update(2, "orders", Map.of("id", 1), Map.of("id", 2), null)
                 .withPosition(new ChainPosition(new SourceOrder(1, 2), "move"));
         var inbox = inbox(row("orders", 1), move, row("orders", 1));
@@ -234,6 +239,29 @@ class ASinkBatchesByCountOrByTimeTest {
         var after = Map.<String, Object>of("tenant", "t", "id", 4, "value", 2);
         sink.process(0, inbox(row("orders", 1), Envelope.update(2, "orders", before, after, null), row("orders", 3)));
         assertThat(writer.batches).containsExactly(List.of(1, 4, 3));
+    }
+
+    @Test
+    void aSingleWriterChecksEverySelectedRowBeforeWritingAndStillBatchesStableUpdates() throws Exception {
+        var writer = new RecordingWriter();
+        var sink = sink(writer, null, null, 3, 20).withSerialMatchFields("copy",
+                Map.of("orders", new SinkTarget("archive", List.of("tenant", "id"), true)));
+        var partial = Map.<String, Object>of("id", 4);
+        var before = Map.<String, Object>of("tenant", "t", "id", 4);
+        var after = Map.<String, Object>of("tenant", "t", "id", 4, "value", 2);
+        for (var invalid : List.of(Envelope.read(1, "orders", partial, null), Envelope.insert(2, "orders", partial, null),
+                Envelope.delete(3, "orders", partial, null), Envelope.update(4, "orders", partial, after, null),
+                Envelope.update(5, "orders", before, partial, null))) {
+            assertThatThrownBy(() -> sink.process(0, inbox(invalid)))
+                    .isInstanceOfSatisfying(TapstateException.class, e -> {
+                        assertThat(e.code()).isEqualTo(EngineError.ROUTING_KEY_MISSING);
+                        assertThat(e.args()).containsEntry("node", "copy").containsEntry("columns", "tenant, id");
+                    });
+        }
+        assertThat(writer.batches).isEmpty();
+        var stable = Envelope.update(6, "orders", before, after, null);
+        sink.process(0, inbox(stable, stable, stable));
+        assertThat(writer.batches).containsExactly(List.of(4, 4, 4));
     }
 
     @Test
