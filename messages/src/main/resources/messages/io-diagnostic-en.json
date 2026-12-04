@@ -194,5 +194,9 @@
   "TS0480048": {
     "message": "Pipeline '{pipeline}' is clearing state and currently uses resource '{id}'.",
     "solution": "Wait for the clearing Stop to complete, then retry the write."
+  },
+  "TS0480049": {
+    "message": "Tapstate cannot verify that the earlier shared CDC start for chain {chain} established a source checkpoint.",
+    "solution": "Keep the shared chain and its consumers' progress. Review the earliest pipeline startup logs for this source and ask your deployment administrator to verify the chain checkpoint and retained changes before resuming."
   }
 }

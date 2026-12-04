@@ -293,6 +293,32 @@ class MongoSrsChainStoreIT {
     }
 
     @Test
+    void firstStartupEpochRequiresTheCurrentCaptureClaimAndConsumerRevision() {
+        withBusiness(f -> {
+            var unopened = f.chains().prepare(CHAIN, "retention", f.fence());
+            var claims = new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()));
+            assertThat(claims.release(f.claim())).isTrue();
+            var replacement = claims.acquire(f.claim().key(), new WorkloadOwner("node-b", "boot-b"),
+                    2, Duration.ofSeconds(30)).claim();
+            var current = WorkloadClaimFence.from(replacement);
+            SystemCollections.SRS_CHAINS.on(f.database()).updateOne(new Document("_id", CHAIN),
+                    new Document("$inc", new Document("consumerRevision", 1L)));
+            var before = root(f);
+            var tables = Set.of(ORDERS);
+            assertThatThrownBy(() -> f.chains().openServingEpochForStartup(CHAIN, 0,
+                    unopened.consumerRevision() + 1, tables, f.fence()))
+                    .satisfies(failure -> code(failure, IoError.WORKLOAD_CLAIM_FENCED));
+            assertThat(f.chains().openServingEpochForStartup(CHAIN, 0, unopened.consumerRevision(), tables, current)).isEmpty();
+            assertThat(root(f)).isEqualTo(before);
+            var opened = f.chains().openServingEpochForStartup(CHAIN, 0, unopened.consumerRevision() + 1, tables, current)
+                    .orElseThrow();
+            assertThat(opened.epoch()).isOne();
+            assertThat(opened.servingTables()).containsExactly(ORDERS);
+            assertThat(opened.checkpoint()).isNull();
+        });
+    }
+
+    @Test
     void startupEpochBatchesCheckpointProofAndFencesConsumedTopologyRevision() {
         withBusiness(f -> {
             prepare(f, Set.of(ORDERS));

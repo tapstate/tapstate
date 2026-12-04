@@ -192,7 +192,10 @@ public enum IoError implements TapstateErrorCode {
     CLEARING_PIPELINE_INPUT_CONFLICT(IoErrorDefinitions.CLEARING_PIPELINE_INPUT_CONFLICT),
 
     /** A Start that carried a completed clear no longer matches the applied definition. */
-    CLEARED_PIPELINE_START_VERSION_CONFLICT(IoErrorDefinitions.CLEARED_PIPELINE_START_VERSION_CONFLICT);
+    CLEARED_PIPELINE_START_VERSION_CONFLICT(IoErrorDefinitions.CLEARED_PIPELINE_START_VERSION_CONFLICT),
+
+    /** An earlier shared capture opening left no checkpoint that proves a safe restart. */
+    SHARED_CDC_START_CHECKPOINT_UNPROVEN(IoErrorDefinitions.SHARED_CDC_START_CHECKPOINT_UNPROVEN);
 
     private final ProductErrorDefinition definition;
 

@@ -21,12 +21,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /** One original native capture session: actual models precede its events and complete checkpoints. */
 public final class SrsCaptureWriter implements AutoCloseable {
     private final CacheBusinessScope scope;
-    private final SrsChainState opened;
+    // The first stream's preflight installs the committed epoch before callbacks are admitted.
+    private volatile SrsChainState opened;
+    private Supplier<SrsChainState> publishFirstEpoch;
+    private final Set<String> streams;
     private final WorkloadClaimFence fence;
     private final SrsChainStore chains;
     private final SrsModelStore models;
@@ -60,17 +65,27 @@ public final class SrsCaptureWriter implements AutoCloseable {
     SrsCaptureWriter(CacheBusinessScope scope, SrsChainState opened, WorkloadClaimFence originalCapture,
             SrsStores stores, HazelcastInstance member, Runnable requireActive, boolean priorCacheHistory,
             boolean batchCheckpoints) {
+        this(scope, opened, originalCapture, stores, member, requireActive, priorCacheHistory,
+                batchCheckpoints, opened.servingTables(), null);
+    }
+
+    SrsCaptureWriter(CacheBusinessScope scope, SrsChainState opened, WorkloadClaimFence originalCapture,
+            SrsStores stores, HazelcastInstance member, Runnable requireActive, boolean priorCacheHistory,
+            boolean batchCheckpoints, Set<String> streams, Supplier<SrsChainState> publishFirstEpoch) {
         this.batchCheckpoints = batchCheckpoints;
         this.scope = Objects.requireNonNull(scope, "scope");
         this.opened = Objects.requireNonNull(opened, "opened");
+        this.streams = Set.copyOf(streams);
+        this.publishFirstEpoch = publishFirstEpoch;
         this.fence = Objects.requireNonNull(originalCapture, "originalCapture");
         this.member = Objects.requireNonNull(member, "member");
         this.guard = Objects.requireNonNull(requireActive, "requireActive");
         this.positionEditsRestricted = priorCacheHistory || opened.pendingFreshFull() != null
                 || opened.checkpoint() != null && opened.checkpoint().positionEditsRestricted();
         Objects.requireNonNull(stores, "stores");
-        if (opened.epoch() < 1 || opened.servingTables().isEmpty()
-                || !opened.servingTables().containsAll(opened.requestedTables())
+        if (streams.isEmpty() || !streams.containsAll(opened.requestedTables())
+                || (publishFirstEpoch == null ? opened.epoch() < 1
+                        : opened.epoch() != 0 || opened.resumeToken() != null || !opened.servingTables().isEmpty())
                 || fence.key().type() != WorkloadClaimType.CAPTURE
                 || !scope.clusterId().equals(fence.key().clusterId())
                 || !opened.captureId().equals(fence.key().resourceId())) throw unproven();
@@ -89,7 +104,24 @@ public final class SrsCaptureWriter implements AutoCloseable {
     }
 
     public synchronized void prepare(Map<String, SourceTable> actualTables, SourceModelComparison comparison) {
+        if (opened.epoch() == 0) {
+            requireActive();
+            if (!actualTables.keySet().equals(streams)) throw unproven();
+            var committed = publishFirstEpoch.get();
+            if (committed.epoch() != 1 || committed.resumeToken() != null
+                    || !committed.miningChainId().equals(opened.miningChainId())
+                    || !committed.captureId().equals(opened.captureId())
+                    || !committed.servingTables().equals(streams)) throw unproven();
+            opened = committed;
+            publishFirstEpoch = null;
+        }
         prepareTables(actualTables, true, Objects.requireNonNull(comparison, "comparison"));
+    }
+
+    SrsChainState opened() {
+        var committed = opened;
+        if (committed.epoch() == 0) throw unproven();
+        return committed;
     }
 
     /** Publishes only tables this snapshot session actually reads; it grants no CDC preparation receipt. */
@@ -209,7 +241,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
         Objects.requireNonNull(port, "port"); Objects.requireNonNull(config, "config");
         Objects.requireNonNull(start, "start"); Objects.requireNonNull(health, "health");
         requireActive();
-        if (!java.util.Set.copyOf(config.streams()).equals(opened.servingTables())) throw unproven();
+        if (!Set.copyOf(config.streams()).equals(streams)) throw unproven();
         if (opened.resumeToken() != null && (!(start instanceof CaptureStart.Resume resume)
                 || !opened.resumeToken().equals(resume.position().token()))) throw unproven();
         if (!started.compareAndSet(false, true)) throw unproven();

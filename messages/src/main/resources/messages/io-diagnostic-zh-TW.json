@@ -194,5 +194,9 @@
   "TS0480048": {
     "message": "Pipeline '{pipeline}' \u6b63\u5728\u6e05\u7406\u72c0\u614b\uff0c\u66ab\u6642\u7121\u6cd5\u4fee\u6539\u8cc7\u6e90 '{id}'\u3002",
     "solution": "\u7b49\u5f85\u6e05\u72c0\u614b Stop \u5b8c\u6210\u5f8c\u518d\u91cd\u8a66\u5beb\u5165\u3002"
+  },
+  "TS0480049": {
+    "message": "Tapstate cannot verify that the earlier shared CDC start for chain {chain} established a source checkpoint.",
+    "solution": "Keep the shared chain and its consumers' progress. Review the earliest pipeline startup logs for this source and ask your deployment administrator to verify the chain checkpoint and retained changes before resuming."
   }
 }
