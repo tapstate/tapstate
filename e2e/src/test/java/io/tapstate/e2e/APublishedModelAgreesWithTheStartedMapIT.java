@@ -66,10 +66,10 @@ class APublishedModelAgreesWithTheStartedMapIT {
 
             control.lifecycle(PIPELINE, LifecycleVerb.START);
             Path written = target.resolve("orders.csv");
+            Map<String, String> expectedRow = Map.of("order_no", "7", "amount", "70");
             Await.until("renamed row to reach its target", Duration.ofSeconds(90),
-                    () -> contents(written).contains("7,70") || contents(written).contains("70,7"),
+                    () -> expectedRow.equals(csvRow(contents(written))),
                     () -> "target=" + contents(written) + ", state=" + control.state(PIPELINE) + ", logs=" + control.logs(PIPELINE));
-            assertThat(Files.readAllLines(written).getFirst()).contains("order_no").doesNotContain("id");
             Document started = rows.find(new Document("_id", PIPELINE + ".mapped")).first();
             assertThat(started).isNotNull();
             assertThat(started.getList("versions", Document.class)).hasSize(1);
@@ -106,6 +106,20 @@ class APublishedModelAgreesWithTheStartedMapIT {
                 config: { uri: "%s" }
                 %s
                 """.formatted(id, directory, capture ? "mode: cdc\ntables: [orders]" : "");
+    }
+
+    private static Map<String, String> csvRow(String csv) {
+        List<String> lines = csv.lines().toList();
+        if (lines.size() != 2) return Map.of();
+        // This fixture's headers are plain identifiers and its row contains only unquoted numbers.
+        String[] headers = lines.getFirst().split(",", -1);
+        String[] cells = lines.getLast().split(",", -1);
+        if (headers.length != cells.length) return Map.of();
+        Map<String, String> row = new LinkedHashMap<>();
+        for (int i = 0; i < headers.length; i++) {
+            if (row.put(headers[i], cells[i]) != null) return Map.of();
+        }
+        return row;
     }
 
     private static String contents(Path file) {

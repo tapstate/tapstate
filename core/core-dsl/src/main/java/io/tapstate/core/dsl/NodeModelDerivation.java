@@ -107,24 +107,11 @@ public final class NodeModelDerivation {
         Objects.requireNonNull(compiledJoins, "compiledJoins");
 
         ReferenceGraph graph = references(pipeline, sourceNodes, sourceIds);
-        Map<String, SourceNode> vertices = graph.vertices();
-        Map<String, List<String>> keysBySource = graph.keysBySource();
-        Map<String, List<String>> keysByTable = graph.keysByTable();
-        Map<String, List<String>> keysByBinding = graph.keysByBinding();
-        Set<String> declaredSourceIds = graph.sourceIds();
-        Set<String> stepIds = graph.stepIds();
 
         Map<String, NodeDerivation> derived = new LinkedHashMap<>();
         Map<String, Map<String, NodeColumns>> resolvedInputs = new LinkedHashMap<>();
         Map<String, List<Diagnostic>> unresolved = new LinkedHashMap<>();
         List<ResolutionFailure> failures = new ArrayList<>();
-        for (Map.Entry<String, JoinPlan> join : compiledJoins.entrySet()) {
-            Step step = stepOf(pipeline, join.getKey());
-            if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join) {
-                NodeColumns output = NodeColumns.of(inline.body(), Map.of(), join.getValue());
-                derived.put(join.getKey(), new NodeDerivation(output, output, Map.of(), inline.body(), false, List.of()));
-            }
-        }
 
         List<Step.Inline> steps = new ArrayList<>();
         if (pipeline.transforms() != null) {
@@ -136,35 +123,24 @@ public final class NodeModelDerivation {
         do {
             progressed = false;
             for (Step.Inline step : steps) {
-                if (step.body() instanceof TransformBody.Join) {
-                    InputResolution joinInputs = inputs(step.id(), refsOf(step.from()), vertices, keysBySource,
-                            keysByTable, keysByBinding, declaredSourceIds, stepIds, derived,
-                            incompleteSources, failures);
-                    if (joinInputs.complete()) {
-                        resolvedInputs.put(step.id(), joinInputs.inputs());
-                        unresolved.remove(step.id());
-                    } else if (!joinInputs.diagnostics().isEmpty()) {
-                        unresolved.put(step.id(), joinInputs.diagnostics());
-                    }
-                    continue;
-                }
                 if (derived.containsKey(step.id())) continue;
-                InputResolution resolved = inputs(step.id(), refsOf(step.from()), vertices, keysBySource,
-                        keysByTable, keysByBinding, declaredSourceIds, stepIds, derived,
-                        incompleteSources, failures);
+                InputResolution resolved = inputs(step.id(), inputsOf(step.from()), graph, derived, incompleteSources, failures);
                 if (!resolved.complete()) {
                     if (!resolved.diagnostics().isEmpty()) unresolved.put(step.id(), resolved.diagnostics());
                     continue;
                 }
                 unresolved.remove(step.id());
                 resolvedInputs.put(step.id(), resolved.inputs());
+                JoinPlan join = compiledJoins.get(step.id());
+                // The publication pass also asks for join inputs before it has compiled plans.
+                if (step.body() instanceof TransformBody.Join && join == null) continue;
                 if (step.body() instanceof TransformBody.Nest nest
                         && !resolved.inputs().containsKey(nest.root().from())) {
                     unresolved.put(step.id(), List.of(diagnostic(step.id(), nest.root().from(),
                             DiagnosticKind.UNRESOLVED_PRODUCER, "nest root is not among the resolved inputs", step.id(), null)));
                     continue;
                 }
-                NodeColumns authored = NodeColumns.of(step.id(), step.body(), resolved.inputs(), null);
+                NodeColumns authored = NodeColumns.of(step.id(), step.body(), resolved.inputs(), join);
                 boolean inherited = !authored.known();
                 NodeColumns output = inherited ? NodeColumns.merged(resolved.inputs().values()) : authored;
                 List<Diagnostic> diagnostics = new ArrayList<>(resolved.diagnostics());
@@ -180,8 +156,7 @@ public final class NodeModelDerivation {
         } while (progressed);
 
         if (pipeline.view() instanceof ViewBlock.Inline view) {
-            InputResolution resolved = inputs(view.id(), List.of(view.from()), vertices, keysBySource,
-                    keysByTable, keysByBinding, declaredSourceIds, stepIds, derived,
+            InputResolution resolved = inputs(view.id(), List.of(flowInput(view.from())), graph, derived,
                     incompleteSources, failures);
             if (resolved.complete()) {
                 NodeColumns output = NodeColumns.of(view, NodeColumns.merged(resolved.inputs().values()));
@@ -236,7 +211,16 @@ public final class NodeModelDerivation {
             Set<String> sourceIds, Set<String> stepIds) {
         List<String> upstreams(FromRef reference, List<ResolutionFailure> failures) {
             return NodeModelDerivation.upstreams(reference, vertices, keysBySource, keysByTable,
-                    keysByBinding, stepIds, failures);
+                    keysByBinding, sourceIds, stepIds, failures);
+        }
+
+        String uncapturedQualifier(FromRef reference) {
+            if (!(reference instanceof FromRef.Literal literal)) return null;
+            int dot = literal.ref().indexOf('.');
+            if (dot <= 0) return null;
+            String qualifier = literal.ref().substring(0, dot);
+            return sourceIds.contains(qualifier) && !keysByBinding.containsKey(qualifier)
+                    && !keysBySource.containsKey(qualifier) ? qualifier : null;
         }
     }
 
@@ -296,8 +280,8 @@ public final class NodeModelDerivation {
 
         private Map<String, NodeColumns> inputs(FromClause from) {
             Map<String, NodeColumns> inputs = new LinkedHashMap<>();
-            for (FromRef ref : refsOf(from)) {
-                NodeColumns columns = at(ref);
+            for (InputRef input : inputsOf(from)) {
+                NodeColumns columns = at(input.reference());
                 if (columns != null) inputs.put(Integer.toString(inputs.size()), columns);
             }
             return inputs;
@@ -313,32 +297,36 @@ public final class NodeModelDerivation {
         return keys;
     }
 
-    private static InputResolution inputs(String nodeId, List<FromRef> refs,
-            Map<String, SourceNode> vertices, Map<String, List<String>> keysBySource,
-            Map<String, List<String>> keysByTable, Map<String, List<String>> keysByBinding,
-            Set<String> sourceIds, Set<String> stepIds, Map<String, NodeDerivation> derived,
+    private static InputResolution inputs(String nodeId, List<InputRef> refs,
+            ReferenceGraph graph, Map<String, NodeDerivation> derived,
             boolean incompleteSources, List<ResolutionFailure> failures) {
         Map<String, NodeColumns> inputs = new LinkedHashMap<>();
         List<Diagnostic> diagnostics = new ArrayList<>();
         boolean complete = true;
-        for (FromRef ref : refs) {
+        for (InputRef input : refs) {
+            FromRef ref = input.reference();
             if (incompleteSources && ref instanceof FromRef.Regex regex) {
                 diagnostics.add(diagnostic(nodeId, regex.pattern(), DiagnosticKind.INCOMPLETE_REGEX,
                         "the source universe is incomplete", nodeId, null));
                 complete = false;
                 continue;
             }
-            List<String> upstreams = upstreams(ref, vertices, keysBySource, keysByTable, keysByBinding,
-                    stepIds, failures);
+            List<String> upstreams = graph.upstreams(ref, failures);
             if (upstreams.isEmpty()) {
-                diagnostics.add(diagnostic(nodeId, referenceOf(ref), DiagnosticKind.UNRESOLVED_PRODUCER,
-                        "reference resolved to no upstream model", referenceOf(ref), null));
+                String missing = graph.uncapturedQualifier(ref);
+                if (missing != null) {
+                    diagnostics.add(diagnostic(nodeId, referenceOf(ref), DiagnosticKind.MISSING_SOURCE_MODEL,
+                            "source " + missing + " has no resolved table model", missing, missing));
+                } else {
+                    diagnostics.add(diagnostic(nodeId, referenceOf(ref), DiagnosticKind.UNRESOLVED_PRODUCER,
+                            "reference resolved to no upstream model", referenceOf(ref), null));
+                }
                 complete = false;
                 continue;
             }
             List<NodeColumns> reached = new ArrayList<>();
             for (String key : upstreams) {
-                SourceNode source = vertices.get(key);
+                SourceNode source = graph.vertices().get(key);
                 if (source != null) {
                     if (source.model() == null) {
                         diagnostics.add(diagnostic(nodeId, referenceOf(ref), DiagnosticKind.MISSING_SOURCE_MODEL,
@@ -358,9 +346,9 @@ public final class NodeModelDerivation {
                 if (upstream == null) {
                     diagnostics.add(diagnostic(nodeId, referenceOf(ref), DiagnosticKind.UNRESOLVED_PRODUCER,
                             "upstream " + key + " has no derived model", key,
-                            stepIds.contains(key) ? key : null));
+                            graph.stepIds().contains(key) ? key : null));
                     String sourceId = key.contains(".") ? key.substring(0, key.indexOf('.')) : key;
-                    if (sourceIds.contains(sourceId)) {
+                    if (graph.sourceIds().contains(sourceId)) {
                         diagnostics.add(diagnostic(nodeId, referenceOf(ref), DiagnosticKind.MISSING_SOURCE_MODEL,
                                 "source " + sourceId + " has no resolved table model", sourceId, sourceId));
                     }
@@ -373,7 +361,7 @@ public final class NodeModelDerivation {
                             prior.originNode(), key));
                 }
             }
-            if (!reached.isEmpty()) inputs.put(referenceOf(ref), NodeColumns.merged(reached));
+            if (!reached.isEmpty()) inputs.put(input.key(), NodeColumns.merged(reached));
             else complete = false;
         }
         return new InputResolution(complete && !inputs.isEmpty(), inputs, diagnostics);
@@ -381,14 +369,13 @@ public final class NodeModelDerivation {
 
     private static List<String> upstreams(FromRef ref, Map<String, SourceNode> vertices,
             Map<String, List<String>> keysBySource, Map<String, List<String>> keysByTable,
-            Map<String, List<String>> keysByBinding, Set<String> stepIds,
+            Map<String, List<String>> keysByBinding, Set<String> sourceIds, Set<String> stepIds,
             List<ResolutionFailure> failures) {
         if (ref instanceof FromRef.Literal literal) {
             String name = literal.ref();
             List<String> sourceKeys = keysByBinding.get(name);
             if (sourceKeys == null) sourceKeys = keysBySource.get(name);
             if (sourceKeys != null) return List.copyOf(sourceKeys);
-            if (vertices.containsKey(name)) return List.of(name);
             int dot = name.indexOf('.');
             if (dot > 0) {
                 String sourceId = name.substring(0, dot);
@@ -403,7 +390,10 @@ public final class NodeModelDerivation {
                     }
                     return matches;
                 }
+                // An uncaptured binding still owns its qualified references.
+                if (sourceIds.contains(sourceId)) return List.of();
             }
+            if (vertices.containsKey(name)) return List.of(name);
             List<String> tableKeys = keysByTable.get(name);
             if (tableKeys != null) {
                 List<String> owners = tableKeys.stream().map(key -> vertices.get(key).binding()).distinct().toList();
@@ -442,11 +432,19 @@ public final class NodeModelDerivation {
         return List.copyOf(matches);
     }
 
-    private static List<FromRef> refsOf(FromClause from) {
+    private record InputRef(String key, FromRef reference) { }
+
+    private static List<InputRef> inputsOf(FromClause from) {
         return switch (from) {
-            case FromClause.Flow flow -> flow.refs();
-            case FromClause.Aliases aliases -> List.copyOf(aliases.aliases().values());
+            case FromClause.Flow flow -> flow.refs().stream().map(NodeModelDerivation::flowInput).toList();
+            case FromClause.Aliases aliases -> aliases.aliases().entrySet().stream()
+                    .map(entry -> new InputRef(entry.getKey(), entry.getValue())).toList();
         };
+    }
+
+    private static InputRef flowInput(FromRef ref) {
+        String key = ref instanceof FromRef.Regex regex ? "/" + regex.pattern() + "/" : referenceOf(ref);
+        return new InputRef(key, ref);
     }
 
     private static String referenceOf(FromRef ref) {

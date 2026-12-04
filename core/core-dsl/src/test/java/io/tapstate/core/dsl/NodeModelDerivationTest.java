@@ -1,12 +1,18 @@
 package io.tapstate.core.dsl;
 
+import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.JoinEngine;
+import io.tapstate.core.model.NestRoot;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.sql.SourceColumn;
+import io.tapstate.core.sql.SourceTable;
+import io.tapstate.core.sql.SqlFrontEnd;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -175,7 +181,9 @@ class NodeModelDerivationTest {
         var graph = pipeline(List.of(SourceRef.bare("ready"), SourceRef.bare("pending")), List.of(
                 step("healthy", new TransformBody.Filter("true"), "ready.orders"),
                 step("waiting", new TransformBody.Filter("true"), "pending.orders")));
-        var result = derive(graph, List.of(source("ready", "ready", "orders", Map.of("id", "INT64 NOT NULL"))));
+        var unrelated = source("other", "ready", "pending.orders", Map.of("unrelated", "STRING NOT NULL"));
+        var sources = List.of(source("ready", "ready", "orders", Map.of("id", "INT64 NOT NULL")), unrelated);
+        var result = derive(graph, sources);
         assertThat(result.models()).containsOnlyKeys("healthy");
         assertThat(result.unresolvedBranches()).containsOnlyKeys("waiting");
         assertThat(result.unresolvedBranches().get("waiting")).anySatisfy(diagnostic -> {
@@ -184,6 +192,62 @@ class NodeModelDerivationTest {
             assertThat(diagnostic.predecessorNode()).isNotEqualTo(diagnostic.nodeId());
         });
         assertThat(result.resolutionFailures()).isEmpty();
+        assertThat(NodeModelDerivation.streamInputs(graph, sources, Set.of("ready", "pending"),
+                unrelated.stream(), unrelated.model(), FromClause.list(FromRef.literal("pending.orders")))
+                .inputs()).isEmpty();
+    }
+
+    @Test
+    void aCompiledJoinDoesNotExposeOutputUntilItsInputsResolve() {
+        String sql = "SELECT o.id AS order_id FROM o LEFT JOIN c ON o.id = c.id";
+        var idColumn = new SourceColumn("id", TapstateType.INT64, false);
+        var plan = SqlFrontEnd.derive(sql,
+                List.of(new SourceTable("o", List.of(idColumn)), new SourceTable("c", List.of(idColumn))));
+        var join = Step.inline("joined", FromClause.aliases(Map.of("o", FromRef.literal("orders"),
+                "c", FromRef.literal("customers"))), new TransformBody.Join(JoinEngine.BUILTIN, sql), null);
+        var graph = pipeline(List.of(SourceRef.bare("orders"), SourceRef.bare("customers")),
+                List.of(step("downstream", new TransformBody.Filter("true"), "joined"), join));
+        var orders = source("orders", "orders", "orders", Map.of("id", "INT64 NOT NULL"));
+        var missing = new NodeModelDerivation.SourceNode("customers", "customers", "customers", "customers", "customers", null);
+        var complete = source("customers", "customers", "customers", Map.of("id", "INT64 NOT NULL"));
+        Set<String> sourceIds = Set.copyOf(graph.sourceIds());
+
+        var partial = NodeModelDerivation.derive(graph, List.of(orders, missing), sourceIds, Map.of("joined", plan), false);
+        assertThat(partial.models()).isEmpty();
+        assertThat(partial.unresolvedBranches()).containsOnlyKeys("joined", "downstream");
+        assertThat(partial.unresolvedBranches().get("joined")).anySatisfy(diagnostic ->
+                assertThat(diagnostic.kind()).isEqualTo(NodeModelDerivation.DiagnosticKind.MISSING_SOURCE_MODEL));
+
+        var ready = NodeModelDerivation.derive(graph, List.of(orders, complete), sourceIds, Map.of("joined", plan), false);
+        assertThat(ready.unresolvedBranches()).isEmpty();
+        assertThat(ready.models()).containsOnlyKeys("joined", "downstream");
+        assertThat(ready.models().get("downstream").columns()).containsOnlyKeys("order_id");
+    }
+
+    @Test
+    void aUnionKeepsLiteralAndRegexInputsWithTheSameTextInEitherOrder() {
+        var literal = FromRef.literal("orders");
+        var regex = FromRef.regex("orders");
+        var graph = pipeline(List.of(SourceRef.bare("orders"), SourceRef.bare("warehouse")), List.of(
+                Step.inline("regex_first", FromClause.list(regex, literal), new TransformBody.Union(), null),
+                Step.inline("literal_first", FromClause.list(literal, regex), new TransformBody.Union(), null)));
+        var result = derive(graph, List.of(source("orders", "orders", "sales", Map.of("sale_id", "INT64 NOT NULL")),
+                source("warehouse", "warehouse", "orders", Map.of("warehouse_id", "INT64 NOT NULL"))));
+
+        assertThat(result.models().get("regex_first").columns()).containsOnlyKeys("sale_id", "warehouse_id");
+        assertThat(result.models().get("literal_first").columns()).isEqualTo(result.models().get("regex_first").columns());
+    }
+
+    @Test
+    void aNestDerivesTheRootModelUnderItsAuthoredAlias() {
+        var nest = Step.inline("nested", FromClause.aliases(Map.of("r", FromRef.literal("ready.orders"))),
+                new TransformBody.Nest(null, null, new NestRoot("r", List.of("id"), null, null, List.of())), null);
+        var graph = pipeline(List.of(SourceRef.bare("ready")), List.of(nest));
+        var result = derive(graph, List.of(source("ready", "ready", "orders", Map.of("id", "INT64 NOT NULL"))));
+
+        assertThat(result.unresolvedBranches()).isEmpty();
+        assertThat(result.nodes().get("nested").inputs()).containsOnlyKeys("r");
+        assertThat(result.models().get("nested").columns()).containsOnlyKeys("id");
     }
 
     private static NodeModelDerivation.Result derive(PipelineResource graph, List<NodeModelDerivation.SourceNode> sources) {
