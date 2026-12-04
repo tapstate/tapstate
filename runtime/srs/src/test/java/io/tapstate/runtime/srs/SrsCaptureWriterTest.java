@@ -185,15 +185,18 @@ class SrsCaptureWriterTest {
         }
     }
 
-    @Test void aPhysicalLogHasOneNamedJetJobAndUsesItsOriginalDurableWriter() {
+    @Test void aPhysicalLogReadBackAfterLostSubmissionHasOneNamedJobAndItsOriginalWriter() {
         var f = new Fixture();
         f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
         var callback = new AtomicReference<CaptureListener>();
+        var lost = new AtomicBoolean();
+        var submittingMember = dropFirstSubmissionResponse(member, lost);
         try (var unit = new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(f.chains, f.models, SHARED_LOG, unusedConsumers), member)) {
-            var job = SrsLogJob.submit(member, f.chain, () -> unit.startTail(SCOPE, f.opened, FENCE, f.config(),
+            var job = SrsLogJob.submit(submittingMember, f.chain, () -> unit.startTail(SCOPE, f.opened, FENCE, f.config(),
                     CaptureStart.present(), writer -> f.port(writer, callback, true), () -> {}));
             try {
                 job.opened();
+                assertThat(lost).isTrue();
                 assertThat(member.getJet().getJob(job.job().getName()).getId()).isEqualTo(job.job().getId());
                 assertThatThrownBy(() -> SrsLogJob.submit(member, f.chain, () -> {
                     throw new AssertionError("duplicate log opened");
@@ -207,6 +210,29 @@ class SrsCaptureWriterTest {
                 job.stop();
             }
             assertThat(job.job().getFuture().isDone()).isTrue();
+        }
+    }
+
+    private static HazelcastInstance dropFirstSubmissionResponse(HazelcastInstance member, AtomicBoolean lost) {
+        var jet = member.getJet();
+        var dropping = java.lang.reflect.Proxy.newProxyInstance(jet.getClass().getClassLoader(),
+                new Class<?>[]{com.hazelcast.jet.JetService.class}, (proxy, method, args) -> {
+                    Object result = invoke(jet, method, args);
+                    if ("newJobIfAbsent".equals(method.getName()) && lost.compareAndSet(false, true)) {
+                        throw new IllegalStateException("the test discarded the successful submission response");
+                    }
+                    return result;
+                });
+        return (HazelcastInstance) java.lang.reflect.Proxy.newProxyInstance(member.getClass().getClassLoader(),
+                new Class<?>[]{HazelcastInstance.class}, (proxy, method, args) -> "getJet".equals(method.getName())
+                        ? dropping : invoke(member, method, args));
+    }
+
+    private static Object invoke(Object target, java.lang.reflect.Method method, Object[] args) throws Throwable {
+        try {
+            return method.invoke(target, args);
+        } catch (java.lang.reflect.InvocationTargetException failure) {
+            throw failure.getCause();
         }
     }
 
