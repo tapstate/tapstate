@@ -161,6 +161,15 @@ class SrsReplicaRuntimeQualificationIT {
                         && "second-update".equals(row.getString("stage"));
             }, () -> String.valueOf(targetOrders.find(new Document("oid", 2)).first()));
 
+            long lastUpdate = SrsLogJobRecoveryIT.logSequence(events.getLast());
+            var durableThroughUpdate = new Document("captureId", capture).append("checkpoint.tables",
+                    new Document("$elemMatch", new Document("table", ORDERS)
+                            .append("sequence", new Document("$gte", lastUpdate))));
+            var chains = SystemCollections.SRS_CHAINS.on(cacheDatabase);
+            Await.until("the source checkpoint to cover both updates before the fresh snapshot", WAIT,
+                    () -> chains.countDocuments(durableThroughUpdate) == 1,
+                    () -> String.valueOf(chains.find(new Document("captureId", capture)).first()));
+
             var rebuild = control.sourceResponse("POST", "/api/sources/" + SOURCE + "/srs/replicas/"
                     + ORDERS + "/rebuild?capture=" + capture, Map.of("expectedKeyVersion", failed.get("keyVersion"),
                             "expectedGeneration", failed.get("generation"),
