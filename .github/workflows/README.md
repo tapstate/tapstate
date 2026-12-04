@@ -70,7 +70,9 @@ admission.
 
 `pipeline-performance-health.yml` reconciles the daily Nightly slot from
 01:06 Asia/Shanghai. It dispatches a `nightly-batch.yml` run with one pinned
-default-branch first-parent revision at the scheduled time for both suites.
+default-branch revision from the coordinator event admitting the slot for both
+suites. A missed slot uses the revision of the first coordinator event that
+can admit it. Recovery preserves that revision across further attempts.
 Basic and Feature run independently. Recovery keeps the original slot and
 source and selects only a suite with no recorded test execution. If the old
 daily schedule already launched a run on the cutover date, the new schedule
@@ -116,7 +118,12 @@ webhook. The authorized delivery host uses `consume-nightly-delivery.py` and
 the Feishu CLI to confirm that group message and send and confirm the owner
 reports. The delivery host can inspect one run or a time window using the
 same durable receipt ledger. An ambiguous send requires readback before it
-can be retried. The webhook
+can be retried. To reconcile a Basic webhook that returned an ambiguous
+response, an operator with repository tag write access runs
+`consume-nightly-delivery.py --confirm-basic-receipt --run RUN_ID` with the
+configured group and ledger. The command verifies the existing message in
+that group and records the matching reservation without sending another
+message. The webhook
 also serves already-started legacy batches.
 Performance notifications use their existing channel.
 

@@ -12,7 +12,7 @@ import tempfile
 from urllib.parse import urlencode
 
 import nightly_delivery as delivery
-from nightly_notification_intent import message_plan
+from nightly_notification_intent import confirm_group_readback, message_plan
 
 
 BATCH_WORKFLOW = '.github/workflows/nightly-batch.yml'
@@ -192,7 +192,12 @@ def deliver_message(args, planned):
     key = message['key']
     ledger = delivery.enqueue(ledger, [message])
     entry = ledger[key]
+    settle_group = getattr(args, 'confirm_basic_receipt', False)
     if entry['state'] == 'sent-readback':
+        if settle_group:
+            acknowledgement = {'message_id': entry['receipt']['message_id'], 'chat_id': chat}
+            receipt = readback(args.lark, args.as_identity, acknowledgement, chat, message)
+            confirm_group_readback(args.repo, message, receipt)
         return
     if entry['state'] in ('enqueued', 'failed'):
         ledger = delivery.begin_send(ledger, key)
@@ -215,6 +220,8 @@ def deliver_message(args, planned):
     receipt = readback(args.lark, args.as_identity, acknowledgement, chat, message)
     ledger = delivery.confirm_readback(ledger, key, receipt)
     store(args.ledger, ledger)
+    if settle_group:
+        confirm_group_readback(args.repo, message, receipt)
     print(f"{message['batch_id']} {message['lane']}: verified {receipt['message_id']}")
 
 
@@ -245,10 +252,15 @@ def main():
     parser.add_argument('--group-chat')
     parser.add_argument('--owner-open-id')
     parser.add_argument('--owner-chat')
-    parser.add_argument('--send', action='store_true')
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument('--send', action='store_true')
+    action.add_argument('--confirm-basic-receipt', action='store_true',
+                        help='Verify one Basic inbox message and settle its existing GitHub reservation')
     args = parser.parse_args()
-    if args.send and args.ledger is None:
-        parser.error('--send requires a persistent --ledger')
+    if (args.send or args.confirm_basic_receipt) and args.ledger is None:
+        parser.error('Delivery and reconciliation require a persistent --ledger')
+    if args.confirm_basic_receipt and args.run is None:
+        parser.error('--confirm-basic-receipt requires one explicit --run')
     if args.since is not None and args.since.utcoffset() is None:
         parser.error('--since requires a UTC offset')
     runs = [args.run] if args.run is not None else recent_runs(args.repo, args.branch, args.since)
@@ -256,7 +268,12 @@ def main():
     for run in runs:
         try:
             messages = list(validated_intents(args.repo, run, args.branch, errors))
-            if args.send:
+            if args.confirm_basic_receipt:
+                group = [message for message in messages if message['lane'] == 'basic']
+                if len(group) != 1:
+                    raise ValueError('Cannot establish one scheduled Basic report for the selected run')
+                dispatch(args, group)
+            elif args.send:
                 dispatch(args, messages)
             else:
                 for message in messages:

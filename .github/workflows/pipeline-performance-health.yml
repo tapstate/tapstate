@@ -48,11 +48,7 @@ jobs:
       - name: Reconcile the daily Nightly trigger
         env:
           GH_TOKEN: ${{ github.token }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          NIGHTLY_SOURCE_REF: FETCH_HEAD
-        run: |
-          git fetch --no-tags origin "refs/heads/$DEFAULT_BRANCH"
-          python3 -B .github/scripts/nightly_batch_control.py
+        run: python3 -B .github/scripts/nightly_batch_control.py
       - name: Reconcile a missing Basic group report independently
         if: ${{ !cancelled() }}
         env:
@@ -66,6 +62,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B benchmarks/actions_watch.py prepare "$RUNNER_TEMP/performance-health"
       - uses: actions/upload-artifact@v4
+        id: notification-intent
         if: ${{ !cancelled() && steps.health.outcome == 'success' }}
         with:
           name: performance-notification-intent
@@ -73,7 +70,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
       - name: Deliver scheduled notifications
-        if: ${{ !cancelled() && steps.health.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.health.outcome == 'success' && steps.notification-intent.outcome == 'success' }}
         env:
           PERFORMANCE_FEISHU_WEBHOOK: ${{ secrets.PERFORMANCE_FEISHU_WEBHOOK }}
         run: python3 -B benchmarks/actions_watch.py send "$RUNNER_TEMP/performance-health"

@@ -454,8 +454,8 @@ class BatchRecoveryTest(unittest.TestCase):
         terminal = {'name': 'basic / verify-full-basic', 'conclusion': 'failure', 'status': 'completed',
                     'completed_at': self.due.isoformat()}
         shard = {'name': 'basic / reactor-regression / test-shards (e2e)', 'status': 'completed',
-                 'conclusion': 'failure', 'steps': [{'name': 'Execute this full reactor shard',
-                                                    'conclusion': 'failure'}]}
+                 'conclusion': 'failure', 'steps': [{'name': 'Execute this full reactor shard', 'conclusion': 'failure'},
+                                                    {'name': 'Confirm test entry from fresh reports', 'conclusion': 'success'}]}
         feature = {'name': 'feature / source', 'conclusion': None, 'status': 'in_progress'}
         with patch.object(chain, 'api', return_value=active), \
                 patch.object(batch_control, 'record', return_value=({'run':10}, self.sha)), \
@@ -466,8 +466,8 @@ class BatchRecoveryTest(unittest.TestCase):
     def test_cancelled_root_releases_only_a_group_with_execution_evidence(self):
         root = dict(self.run_payload('both'), conclusion='cancelled', updated_at=self.due.isoformat())
         shard = {'name': 'basic / reactor-regression / test-shards (e2e)', 'status': 'completed',
-                 'conclusion': 'cancelled', 'steps': [{'name': 'Execute this full reactor shard',
-                                                      'conclusion': 'cancelled'}]}
+                 'conclusion': 'cancelled', 'steps': [{'name': 'Execute this full reactor shard', 'conclusion': 'cancelled'},
+                                                      {'name': 'Confirm test entry from fresh reports', 'conclusion': 'success'}]}
         with patch.object(chain, 'api', return_value=root), \
                 patch.object(batch_control, 'record', return_value=({'run': 10}, self.sha)), \
                 patch.object(batch_control, 'jobs', return_value=[shard]):
@@ -506,7 +506,8 @@ class BatchRecoveryTest(unittest.TestCase):
                               steps=[dict(name='Build the fixed batch', conclusion='failure')])],
             21: ready + [dict(name='measure (0)', status='completed', conclusion='failure',
                               steps=[dict(name='Measure the fixed batch', conclusion='failure',
-                                          started_at=self.due.isoformat())])],
+                                          started_at=self.due.isoformat()),
+                                     dict(name='Confirm Performance launched measurement', conclusion='success')])],
         }
         def publish(repo, key, value, sha):
             return records.setdefault(key, (value, sha))
@@ -578,6 +579,23 @@ class BatchRecoveryTest(unittest.TestCase):
             publish.assert_not_called()
             dispatch.assert_not_called()
 
+    def test_terminal_unclaimed_performance_runs_exhaust_the_dispatch_budget(self):
+        upstream = {'id': 10, 'daily_slot': self.slot, 'tested_sha': self.sha, 'updated_at': self.due.isoformat()}
+        terminal = [
+            {'id': run, 'path': batch_control.PERFORMANCE, 'head_branch': 'main',
+             'head_repository': {'id': 42}, 'run_attempt': 1, 'event': 'workflow_dispatch',
+             'actor': {'login': 'github-actions[bot]'}, 'status': 'completed',
+             'display_title': 'Pipeline Performance | Nightly 10/1'} for run in (20, 21)
+        ]
+        with patch.object(batch_control, 'basic_terminal', return_value=upstream), \
+                patch.object(batch_control, 'record', return_value=None), \
+                patch.object(chain, 'api', return_value={'total_count': 2, 'workflow_runs': terminal}), \
+                patch.object(chain, 'write_api') as dispatch, patch.object(batch_control, 'publish') as publish:
+            batch_control.request_performance('o/r', self.repo, 10)
+        dispatch.assert_not_called()
+        publish.assert_called_once_with('o/r', f'{batch_control.PERFORMANCE_SETTLED}/{self.slot}',
+                                        {'run': 21, 'basic': 10, 'outcome': 'preparation-exhausted'}, self.sha)
+
     def test_missing_performance_jobs_do_not_authorize_reexecution(self):
         upstream = {'id': 10, 'tested_sha': self.sha}
         claim = ({'run': 20, 'basic': 10}, self.sha)
@@ -588,10 +606,18 @@ class BatchRecoveryTest(unittest.TestCase):
         step = dict(name='Build and measure the fixed batch', conclusion='success',
                     started_at=self.due.isoformat())
         combined = dict(name='measure (0)', status='completed', conclusion='success', steps=[step])
+        expired = dict(combined, conclusion='failure', steps=[
+            {'name': 'Measure the fixed batch', 'conclusion': 'failure'},
+            {'name': 'Confirm Performance expired before measurement entry', 'conclusion': 'success'},
+        ])
+        unknown = dict(combined, conclusion='failure', steps=[expired['steps'][0]])
+        control = [dict(name=name, status='completed', conclusion='success') for name in ('eligibility', 'prepare')]
         with patch.object(chain, 'api', return_value=run), \
-                patch.object(batch_control, 'jobs', side_effect=[[], [combined]]):
+                patch.object(batch_control, 'jobs', side_effect=[[], [combined], control + [expired], control + [unknown]]):
             self.assertEqual('indeterminate', batch_control.performance_disposition('o/r', self.repo, upstream, claim))
             self.assertEqual('measured', batch_control.performance_disposition('o/r', self.repo, upstream, claim))
+            self.assertEqual('needs-dispatch', batch_control.performance_disposition('o/r', self.repo, upstream, claim))
+            self.assertEqual('indeterminate', batch_control.performance_disposition('o/r', self.repo, upstream, claim))
 
     def test_performance_preparation_retries_are_bounded(self):
         upstream = {'id': 10, 'daily_slot': self.slot, 'tested_sha': self.sha}
@@ -662,6 +688,15 @@ class BatchRecoveryTest(unittest.TestCase):
         track.assert_called_once_with('o/r', self.repo, self.slot)
         performance.assert_called_once_with('o/r', self.repo, 10)
 
+    def test_preparation_failure_only_counts_as_zero_work_with_evidence(self):
+        step = {'name': 'Execute this full reactor shard', 'conclusion': 'failure'}
+        job = {'name': 'basic / reactor-regression / test-shards (e2e)', 'conclusion': 'failure'}
+        self.assertEqual((set(), {'basic'}), batch_control.lane_entry_evidence([dict(job, steps=[step])]))
+        not_started = {'name': 'Confirm test entry did not start', 'conclusion': 'success'}
+        self.assertEqual((set(), set()), batch_control.lane_entry_evidence([dict(job, steps=[step, not_started])]))
+        started = {'name': 'Confirm test entry from fresh reports', 'conclusion': 'success'}
+        self.assertEqual(({'basic'}, set()), batch_control.lane_entry_evidence([dict(job, steps=[step, started])]))
+
     def test_native_and_image_smoke_count_as_feature_execution(self):
         for name, step in (
                 ('cli-native / cli-native (ubuntu-latest, linux, x64)',
@@ -672,6 +707,8 @@ class BatchRecoveryTest(unittest.TestCase):
                 job = {'name': f'feature / {name}', 'conclusion': 'failure',
                        'steps': [{'name': step, 'conclusion': 'success'}]}
                 self.assertEqual({'feature'}, batch_control.started_lanes([job]))
+                job['steps'][0]['conclusion'] = 'failure'
+                self.assertEqual((set(), {'feature'}), batch_control.lane_entry_evidence([job]))
 
     def test_cutover_preserves_an_existing_legacy_daily_run(self):
         legacy = dict(id=90, path=chain.FEATURE, run_attempt=1, head_branch='main',
@@ -687,12 +724,9 @@ class BatchRecoveryTest(unittest.TestCase):
                                        {'first_slot': chain.business_date(self.due + timedelta(days=1))}, self.sha)
         schedule.assert_not_called()
 
-    def test_each_new_slot_uses_the_default_branch_first_parent_history(self):
-        with patch.object(batch_control.subprocess, 'check_output', return_value=f'{self.sha}\n') as git:
-            self.assertEqual(self.sha, batch_control.source_at_slot(self.due))
-        git.assert_called_once_with(
-            ['git', 'log', '--first-parent', '--until=' + self.due.isoformat(), '-1', '--format=%H', 'HEAD'],
-            text=True, timeout=30)
+    def test_source_comes_from_the_observed_scheduled_event(self):
+        with patch.dict(batch_control.os.environ, {'GITHUB_SHA': self.sha, 'NIGHTLY_SOURCE_REF': 'unrelated'}):
+            self.assertEqual(self.sha, batch_control.observed_default_source())
 
     def test_lookback_retains_missed_plan_dates_after_current_day(self):
         dates = [chain.business_date(due) for due in
@@ -702,7 +736,8 @@ class BatchRecoveryTest(unittest.TestCase):
     def test_zero_work_and_skipped_shards_do_not_close_a_lane(self):
         handled = {'name': 'feature / real-connectors / connector-witnesses (shard-1)',
                    'conclusion': 'failure',
-                   'steps': [{'name': 'Run this exact connector witness shard', 'conclusion': 'failure'}]}
+                   'steps': [{'name': 'Run this exact connector witness shard', 'conclusion': 'failure'},
+                             {'name': 'Confirm test entry from fresh reports', 'conclusion': 'success'}]}
         skipped = dict(handled, name='basic / reactor-regression / test-shards (e2e)',
                        steps=[{'name': 'Execute this full reactor shard', 'conclusion': 'skipped'}])
         self.assertEqual({'feature'}, batch_control.started_lanes([skipped, handled]))

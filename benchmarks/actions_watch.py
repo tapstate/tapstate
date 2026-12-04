@@ -242,20 +242,25 @@ def daily_roots(repository, branch, now):
     repo_meta = catalog.read_json(Path(os.environ['GITHUB_EVENT_PATH']))['repository']
     for day in (due, due - timedelta(days=1)):
         slot = chain.business_date(day)
-        batch = nightly_batch_control.track_batch(repository, repo_meta, slot)
-        if batch is not None:
-            roots[slot] = batch
-            continue
-        owner = chain.daily_claim(repository, slot)
-        if owner is None:
-            continue
-        run = api(repository, f"runs/{owner[0]}/attempts/1")
-        run_repo = run.get("repository") or {}
-        identity = {"id": run_repo.get("id"), "default_branch": repo_meta["default_branch"]}
-        if (run_repo.get("full_name") != repository or chain.dispatched_slot(run, identity) != slot
-                or (run["id"], run["head_sha"]) != owner):
-            raise ValueError(f"Cannot verify the Nightly root for {slot}")
-        roots[slot] = run
+        try:
+            batch = nightly_batch_control.track_batch(repository, repo_meta, slot)
+            if batch is not None:
+                roots[slot] = batch
+                continue
+            owner = chain.daily_claim(repository, slot)
+            if owner is None:
+                continue
+            run = api(repository, f"runs/{owner[0]}/attempts/1")
+            run_repo = run.get("repository") or {}
+            identity = {"id": run_repo.get("id"), "default_branch": repo_meta["default_branch"]}
+            if (run_repo.get("full_name") != repository or chain.dispatched_slot(run, identity) != slot
+                    or (run["id"], run["head_sha"]) != owner):
+                raise ValueError(f"Cannot verify the Nightly root for {slot}")
+            roots[slot] = run
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            reason = f'{type(error).__name__}: {error}'
+            print(f"::warning::Nightly root {slot} could not be verified: {reason}")
+            roots[slot] = {'status': 'unknown', 'lookup_error': reason}
     return roots
 
 
@@ -264,7 +269,7 @@ def recovered_daily_roots(repository, repo_meta, now, performance_runs, recent_r
     chain = actions_health.nightly_chain
     recent_due = chain.business_date(chain.daily_due(now) - timedelta(days=1))
     roots = {}
-    recent_ids = {run['id'] for run in recent_roots}
+    recent_ids = {run['id'] for run in recent_roots if run.get('id') is not None}
     for performance in performance_runs:
         if (performance.get('event') != 'workflow_dispatch'
                 or (performance.get('actor') or {}).get('login') != 'github-actions[bot]'
@@ -313,7 +318,9 @@ def prepare(output, repository, branch, *, now=None, managed=False):
     observed = actions_health.observations(now, nightlies, candidates, {}, basics, daily)
     cancellations = {}
     output.mkdir(parents=True)
-    check = {"budget_cancellations": cancellations, "cancellation_errors": [], "report_errors": []}
+    check = {"budget_cancellations": cancellations, "cancellation_errors": [], "report_errors": [],
+             "root_errors": [{"slot": slot, "reason": root["lookup_error"]}
+                             for slot, root in (daily or {}).items() if root.get("status") == "unknown"]}
     for observation in observed:
         run = observation["performance"]
         if observation["status"] in {"performance-running", "performance-expired"} and run["status"] != "completed":
@@ -330,7 +337,7 @@ def prepare(output, repository, branch, *, now=None, managed=False):
         cancellations.update(previous_budget_cancellations(repository, branch, observed, now))
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         check["cancellation_history_error"] = str(error)
-    reports, removed_reports = {}, set()
+    reports, removed_reports, unreadable_reports = {}, set(), set()
     for observation in observed:
         performance = observation["performance"]
         if observation["status"] not in {"report-missing", "performance-expired"} or performance["status"] != "completed":
@@ -338,23 +345,25 @@ def prepare(output, repository, branch, *, now=None, managed=False):
         run_id = performance["id"]
         try:
             reports[run_id], removed = read_scheduled_report(repository, performance, run_id in rerun_ids)
-        except (OSError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             check["report_errors"].append({"run_id": run_id, "reason": str(error)})
-            if observation["status"] != "performance-expired":
-                observation["status"] = "report-unreadable"
-                check["observations"] = [observe_run(item, now) for item in observed]
-                runner.write_json(output / "health.json", check)
-                raise
+            unreadable_reports.add(run_id)
+            print(f"::warning::Performance report {run_id} could not be read: {type(error).__name__}")
             continue
         if removed:
             removed_reports.add(run_id)
 
     observed = actions_health.observations(now, nightlies, candidates, reports, basics, daily)
     for observation in observed:
-        if observation["status"] != "report-missing":
-            continue
         run = observation["performance"]
-        if run["id"] in removed_reports:
+        if run is not None and run["id"] in unreadable_reports:
+            observation["status"] = "report-unreadable"
+        elif run is not None and reports.get(run["id"]) and observation["report"] is None:
+            observation["status"] = "report-unreadable"
+            check["report_errors"].append({"run_id": run["id"], "reason": "Report evidence could not be verified"})
+        elif observation["status"] != "report-missing":
+            continue
+        elif run["id"] in removed_reports:
             observation["status"] = "report-removed-after-rerun"
         elif run.get("conclusion") == "cancelled" and str(run["id"]) in cancellations:
             observation["status"] = "performance-budget-cancelled"

@@ -357,6 +357,28 @@ class TransportTest(DeliveryFixture):
                 consumer.main()
         self.assertEqual([messages[1]], dispatch.call_args.args[1])
 
+    def test_readback_settles_an_ambiguous_basic_reservation_without_resending(self):
+        message = self.planned()[0]
+        result = message['results']['basic']
+        marker = f"nightly-control/delivery/{message['key']}"
+        receipt = {'readback': True, 'target': message['target'], 'text_sha256': message['text_sha256'],
+                   'message_id': 'om_group'}
+        sha = result['tested_sha']
+        reservation = {'run_id': result['run_id'], 'text_sha256': message['text_sha256']}
+        tags = {marker: (reservation, sha)}
+        with patch.object(notifier.batch, 'record', side_effect=lambda repo, name: tags.get(name)), \
+                patch.object(notifier.batch, 'publish',
+                             side_effect=lambda repo, key, value, source: tags.setdefault(key, (value, source))), \
+                patch.object(notifier, 'urlopen') as send:
+            with self.assertRaisesRegex(ValueError, 'does not match'):
+                notifier.confirm_group_readback('o/r', message, dict(receipt, text_sha256='wrong'))
+            notifier.confirm_group_readback('o/r', message, receipt)
+            notifier.send_group('o/r', message, sha, 'unused-webhook')
+        expected = ({'text_sha256': message['text_sha256']}, sha)
+        self.assertEqual(expected, tags[marker + '-accepted'])
+        self.assertEqual(expected, tags[f"{notifier.BASIC_WEBHOOK_RECEIPTS}/{message['batch_id']}"])
+        send.assert_not_called()
+
     def test_group_recovery_scans_old_unaccepted_slots_without_repeating_recent_receipts(self):
         sha = self.context['tested_sha']
         run = {'id': 3, 'status': 'completed', 'tested_sha': sha, 'display_title': 'daily/2'}

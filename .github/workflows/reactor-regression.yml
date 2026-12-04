@@ -102,6 +102,7 @@ jobs:
           sparse-checkout: |
             /.github/scripts/connector-maven-inputs.sh
             /.github/scripts/connector-maven-inputs.py
+            /.github/scripts/nightly-test-entry.py
       - uses: actions/download-artifact@v4
         with:
           name: ${{ needs.plan.outputs.artifact-prefix }}reactor-regression-plan
@@ -131,7 +132,15 @@ jobs:
           bash .nightly-maven-tools/.github/scripts/connector-maven-inputs.sh restore
           rm "$RUNNER_TEMP/connector-maven/run/connector-maven-inputs.tar.gz"
           mvn -B -T 2 -o --settings "$RUNNER_TEMP/connector-maven/mirror-settings.xml" -Dmaven.repo.local="$RUNNER_TEMP/m2" -DskipTests install
+      - name: Prepare the selected test-entry witness
+        id: test-entry-before
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python3 -B .nightly-maven-tools/.github/scripts/nightly-test-entry.py prepare \
+            --plan "$RUNNER_TEMP/shards.json" --shard "$SHARD" --checkpoint "$RUNNER_TEMP/test-entry.json"
       - name: Execute this full reactor shard
+        id: selected-tests
         env:
           SHARD: ${{ matrix.shard }}
         run: |
@@ -156,6 +165,20 @@ jobs:
             done
           fi
           .github/scripts/ci-shard.sh run --plan "$RUNNER_TEMP/shards.json" --shard "$SHARD" --repo-local "$RUNNER_TEMP/m2"
+      - name: Inspect fresh selected test-entry evidence
+        if: ${{ always() && steps.test-entry-before.outcome == 'success' && steps.selected-tests.outcome != 'skipped' }}
+        id: test-entry
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python3 -B .nightly-maven-tools/.github/scripts/nightly-test-entry.py observe \
+            --plan "$RUNNER_TEMP/shards.json" --shard "$SHARD" --checkpoint "$RUNNER_TEMP/test-entry.json"
+      - name: Confirm test entry from fresh reports
+        if: ${{ always() && steps.test-entry.outputs.state == 'entered' }}
+        run: echo 'At least one selected testcase entered on this run and attempt.'
+      - name: Confirm test entry did not start
+        if: ${{ always() && steps.test-entry.outputs.state == 'not-entered' }}
+        run: echo 'The selected test runner stopped before creating its invocation receipt.'
       - name: Package the reports and coverage
         env:
           SHARD: ${{ matrix.shard }}

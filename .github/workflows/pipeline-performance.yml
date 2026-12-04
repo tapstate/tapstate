@@ -386,6 +386,7 @@ jobs:
           fi
           printf 'PERFORMANCE_BOOT_JAR=%s\nMAVEN_ARGS=%s\n' "$boot_jar" "$MAVEN_ARGS" >> "$GITHUB_ENV"
       - name: Measure the fixed batch
+        id: measure_run
         if: steps.budget.outputs.run == 'true'
         env:
           STOP_AT: ${{ steps.budget.outputs.stop-at }}
@@ -398,11 +399,17 @@ jobs:
           if [[ "$JOIN_WIDE_LATENCY_PROBE" == 'true' ]]; then
             diagnostic_probes+=(--join-wide-latency-probe)
           fi
-          python3 -B benchmarks/runner.py run \
+          PERFORMANCE_ENTRY_OUTPUT="$GITHUB_OUTPUT" python3 -B benchmarks/runner.py run \
             --manifest "$RUNNER_TEMP/performance-inputs/manifest.json" --batch "$BATCH" \
             --stop-at-epoch-seconds "$STOP_AT" --endpoint-latency-probe --backlog-completion-probe \
             --snapshot-completion-probe --offline "${diagnostic_probes[@]}" \
             --boot-jar "$PERFORMANCE_BOOT_JAR" --connectors "$RUNNER_TEMP/connectors" --output "$output/run"
+      - name: Confirm Performance launched measurement
+        if: ${{ !cancelled() && steps.measure_run.outputs.entry == 'launched' }}
+        run: echo 'The runner launched the benchmark process.'
+      - name: Confirm Performance expired before measurement entry
+        if: ${{ !cancelled() && steps.measure_run.outputs.entry == 'expired' }}
+        run: echo 'The runner rejected this batch before launching measurement.'
       - name: Upload batch evidence
         uses: actions/upload-artifact@v4
         if: always()

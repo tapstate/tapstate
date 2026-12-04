@@ -1077,6 +1077,7 @@ jobs:
           python3 .github/scripts/nightly-tests.py
           python3 .github/scripts/nightly-delivery-test.py
           python3 -B .github/scripts/nightly-artifact-results-test.py
+          python3 -B .github/scripts/nightly-test-entry-test.py
           python3 .github/scripts/connector-witness-coverage-test.py
           bash .github/scripts/connector-witnesses-smoke.sh
           bash .github/scripts/connector-cache-smoke.sh

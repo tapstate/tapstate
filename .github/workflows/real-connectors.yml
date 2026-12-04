@@ -239,9 +239,12 @@ jobs:
           sparse-checkout: |
             /.github/scripts/connector-maven-inputs.sh
             /.github/scripts/connector-maven-inputs.py
+            /.github/scripts/nightly-test-entry.py
       - name: Use the preparation scripts for the selected source
         if: inputs.source-sha != github.workflow_sha
-        run: cp .connector-maven-tools/.github/scripts/connector-maven-inputs.{sh,py} .github/scripts/
+        run: |
+          cp .connector-maven-tools/.github/scripts/connector-maven-inputs.{sh,py} .github/scripts/
+          cp .connector-maven-tools/.github/scripts/nightly-test-entry.py .github/scripts/
       - uses: actions/setup-java@v4
         timeout-minutes: 3
         with:
@@ -282,12 +285,34 @@ jobs:
         env:
           MAVEN_ARGS: -o --settings ${{ runner.temp }}/connector-maven/mirror-settings.xml
         run: mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" -DskipTests install
+      - name: Prepare the selected test-entry witness
+        id: test-entry-before
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python3 -B .github/scripts/nightly-test-entry.py prepare \
+            --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --checkpoint "$RUNNER_TEMP/test-entry.json"
       - name: Run this exact connector witness shard
+        id: selected-tests
         timeout-minutes: 45
         # Docker 29 requires a newer API than the pinned testcontainers default.
         env:
           MAVEN_ARGS: -o --settings ${{ runner.temp }}/connector-maven/mirror-settings.xml -Dapi.version=1.44 -Dtapstate.e2e.connectors-dir=${{ runner.temp }}/connectors -Dtapstate.dummy.jar=${{ runner.temp }}/cloud-test-release/connectors/dummy-connector.jar
         run: .github/scripts/connector-witnesses.sh run ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connectors/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --repo-local "$RUNNER_TEMP/m2"
+      - name: Inspect fresh selected test-entry evidence
+        if: ${{ always() && steps.test-entry-before.outcome == 'success' && steps.selected-tests.outcome != 'skipped' }}
+        id: test-entry
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          python3 -B .github/scripts/nightly-test-entry.py observe \
+            --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --checkpoint "$RUNNER_TEMP/test-entry.json"
+      - name: Confirm test entry from fresh reports
+        if: ${{ always() && steps.test-entry.outputs.state == 'entered' }}
+        run: echo 'At least one selected testcase entered on this run and attempt.'
+      - name: Confirm test entry did not start
+        if: ${{ always() && steps.test-entry.outputs.state == 'not-entered' }}
+        run: echo 'The selected test runner stopped before creating its invocation receipt.'
       - name: Admit reports and the sweep's witness ledger
         timeout-minutes: 3
         run: .github/scripts/connector-witnesses.sh pack ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connectors/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --shard "$SHARD" --output "$RUNNER_TEMP/connector-results/$SHARD"

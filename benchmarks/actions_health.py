@@ -34,9 +34,12 @@ def select_observation(observed, settled_slots):
     # Older recovered runs share the same budget and evidence checks. A terminal
     # update is surfaced once without making a long-running historical run mask today's status.
     for item in reversed(recovered):
-        if (item['performance'] is not None and item['performance']['status'] == 'completed'
+        if (item['status'] != 'report-unreadable'
+                and item['performance'] is not None and item['performance']['status'] == 'completed'
                 and settled_slots.get(item['due_at']) != observation_marker(item)):
             return item
+    if previous["status"] in {"nightly-unreadable", "report-unreadable"}:
+        return current
     previous_marker = settled_slots.get(previous["due_at"])
     run = previous["performance"]
     if not run:
@@ -72,6 +75,8 @@ def observations(now, nightly_attempts, performance_runs, reports, basic_runs=No
 def assess_slot(now, due, nightly_attempts, performance_runs, reports, basic_runs=None, daily=None):
     nightly = daily.get(nightly_chain.business_date(due)) if daily is not None else None
     grace = timedelta(minutes=30) if daily is not None else SCHEDULE_GRACE
+    if nightly is not None and nightly.get("status") == "unknown":
+        return outcome(due, "nightly-unreadable")
     if nightly is None:
         # During cutover an existing 18:00 root keeps its original slot and budget.
         legacy_due = (due.astimezone(nightly_chain.SHANGHAI).replace(hour=18, minute=0)
@@ -140,7 +145,7 @@ def assess_slot(now, due, nightly_attempts, performance_runs, reports, basic_run
 
 
 def matching_report(report, performance, nightly):
-    if not report or report.get("github_attempt") != {"run_id": performance["id"], "attempt": 1}:
+    if not isinstance(report, dict) or report.get("github_attempt") != {"run_id": performance["id"], "attempt": 1}:
         return False
     if (any(not isinstance(report.get(key), dict) for key in (
             "identity", "case_counts", "comparison_counts", "case_context", "case_verdicts"))
@@ -155,8 +160,10 @@ def matching_report(report, performance, nightly):
         return False
     if not isinstance(workflow, dict):
         return False
-    upstream = workflow.get("timing", {}).get("nightly") or {}
-    return (workflow.get("github_attempt") == report["github_attempt"] and workflow.get("scope") == "all"
+    timing = workflow.get("timing")
+    upstream = timing.get("nightly") if isinstance(timing, dict) else None
+    return (isinstance(upstream, dict)
+            and workflow.get("github_attempt") == report["github_attempt"] and workflow.get("scope") == "all"
             and upstream.get("run_id") == nightly["id"] and upstream.get("attempt") == 1)
 
 

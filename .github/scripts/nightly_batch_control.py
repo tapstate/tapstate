@@ -77,29 +77,46 @@ def jobs(repo, run_id):
     raise ValueError(f'Truncated first-attempt jobs for Nightly run {run_id}')
 
 
-def started_lanes(run_jobs):
+def lane_entry_evidence(run_jobs):
     started = set()
-    executions = {
-        'reactor-regression / test-shards': {'Execute this full reactor shard'},
-        'real-connectors / connector-witnesses': {'Run this exact connector witness shard'},
+    uncertain = set()
+    maven_steps = {
+        'reactor-regression / test-shards': 'Execute this full reactor shard',
+        'real-connectors / connector-witnesses': 'Run this exact connector witness shard',
+    }
+    smoke_steps = {
         'cli-native / cli-native': {
             'native smoke (black-box against the produced binary, offline + online)',
             'MCP stdio smoke (Boot JAR sidecar)',
         },
         'release-images / cloud-image': {'run both checked images with their real Boot entrypoints'},
     }
+    terminal = {'success', 'failure', 'cancelled', 'timed_out'}
     for job in run_jobs:
         lane, _, name = job['name'].partition(' / ')
         if lane not in LANES:
             continue
         if name == f'verify-full-{lane}' and job['conclusion'] == 'success':
             started.add(lane)
-        for prefix, step_names in executions.items():
-            if name.split(' (', 1)[0] == prefix and any(
-                    step['name'] in step_names and step['conclusion'] in {'success', 'failure', 'cancelled', 'timed_out'}
-                    for step in job.get('steps', [])):
+        family = name.split(' (', 1)[0]
+        steps = {step['name']: step['conclusion'] for step in job.get('steps', [])}
+        if family in maven_steps:
+            if steps.get('Confirm test entry from fresh reports') == 'success':
                 started.add(lane)
-    return started
+            elif (steps.get(maven_steps[family]) in terminal
+                  and steps.get('Confirm test entry did not start') != 'success'):
+                uncertain.add(lane)
+        else:
+            smoke = [steps.get(name) for name in smoke_steps.get(family, ())]
+            if 'success' in smoke:
+                started.add(lane)
+            elif any(result in terminal for result in smoke):
+                uncertain.add(lane)
+    return started, uncertain - started
+
+
+def started_lanes(run_jobs):
+    return lane_entry_evidence(run_jobs)[0]
 
 
 def title(slot, generation, scope, source):
@@ -130,15 +147,10 @@ def recorded_slots(repo, namespace):
             if ref['ref'].startswith(prefix) and DATE.fullmatch(ref['ref'][len(prefix):])}
 
 
-def source_at_slot(due):
-    # Keep the coordinator code pinned while selecting from the freshly fetched branch.
-    # The commits endpoint also returns commits merged into main after the slot.
-    source_ref = os.environ.get('NIGHTLY_SOURCE_REF', 'HEAD')
-    return subprocess.check_output(
-        ['git', 'log', '--first-parent', '--until=' + due.isoformat(), '-1',
-         '--format=%H', source_ref],
-        text=True, timeout=30,
-    ).strip()
+def observed_default_source():
+    # The scheduled coordinator event pins the revision GitHub delivered.
+    # Commit timestamps cannot reconstruct a historical branch ref after a missed poll.
+    return os.environ['GITHUB_SHA']
 
 
 def legacy_scheduled_run_exists(repo, repository, due):
@@ -215,7 +227,7 @@ def reconcile_slot(repo, repository, due, health_id):
         if existing is None:
             scope = 'both' if not attempted else next(lane for lane in LANES if lane not in attempted)
             if pinned_sha is None:
-                pinned_sha = source_at_slot(due)
+                pinned_sha = observed_default_source()
                 if not SHA.fullmatch(pinned_sha):
                     raise ValueError(f'No source commit for Nightly batch {slot}')
             existing = publish(repo, plan_name(slot, generation),
@@ -242,7 +254,10 @@ def reconcile_slot(repo, repository, due, health_id):
             if (not any(job['name'] == 'source' for job in run_jobs)
                     or any(job.get('status') != 'completed' for job in run_jobs)):
                 raise ValueError(f"Nightly run {run['id']} does not have a complete terminal job inventory")
-            started = started_lanes(run_jobs)
+            started, uncertain = lane_entry_evidence(run_jobs)
+            undecided = uncertain - attempted
+            if undecided:
+                raise ValueError(f"Unverified Nightly test entry for run {run['id']}: " + ', '.join(sorted(undecided)))
             attempted.update(started)
             for lane in started:
                 aggregates[lane] = next(
@@ -441,11 +456,15 @@ def performance_disposition(repo, repository, upstream, claim):
     if not run_jobs or any(job['status'] != 'completed' for job in run_jobs):
         return 'indeterminate'
     measure_jobs = [job for job in run_jobs if job['name'].startswith('measure (')]
+    unexpired_jobs = [job for job in measure_jobs if not any(
+        step['name'] == 'Confirm Performance expired before measurement entry'
+        and step.get('conclusion') == 'success' for step in job.get('steps', []))]
     measurement_steps = {'Measure the fixed batch', 'Build and measure the fixed batch'}
-    if any(step['name'] in measurement_steps
-           and (step.get('conclusion') in {'success', 'failure'}
-                or (step.get('started_at') and step.get('conclusion') != 'skipped'))
-           for job in measure_jobs for step in job.get('steps', [])):
+    if any((step['name'] == 'Confirm Performance launched measurement' and step.get('conclusion') == 'success')
+           or (step['name'] == 'Build and measure the fixed batch'
+               and (step.get('conclusion') in {'success', 'failure'}
+                    or (step.get('started_at') and step.get('conclusion') != 'skipped')))
+           for job in unexpired_jobs for step in job.get('steps', [])):
         return 'measured'
     by_name = {job['name']: job['conclusion'] for job in run_jobs}
     stopped = {'failure', 'cancelled', 'skipped', 'timed_out', 'startup_failure'}
@@ -455,7 +474,7 @@ def performance_disposition(repo, repository, upstream, claim):
         upstream_stopped = (by_name['eligibility'] in stopped or by_name['prepare'] in stopped
                             or by_name.get('Prepare Maven dependencies') in stopped)
         return 'needs-dispatch' if upstream_stopped else 'indeterminate'
-    for job in measure_jobs:
+    for job in unexpired_jobs:
         if job['conclusion'] == 'skipped':
             continue
         steps = job.get('steps', [])
@@ -495,7 +514,18 @@ def request_performance(repo, repository, run_id, *, settle=True):
                 and (run.get('actor') or {}).get('login') == 'github-actions[bot]'
                 and run.get('display_title') == expected)
 
-    if pending_dispatch(repo, 'pipeline-performance.yml', query, matches, created_after=upstream['updated_at']):
+    terminal_matches = set()
+    if pending_dispatch(repo, 'pipeline-performance.yml', query, matches,
+                        created_after=upstream['updated_at'], terminal_matches=terminal_matches):
+        return
+    if not settle and (claim is not None or terminal_matches):
+        return
+    if len(terminal_matches) >= MAX_PERFORMANCE_RUNS:
+        if settle:
+            publish(repo, f'{PERFORMANCE_SETTLED}/{slot}',
+                    {'run': claim[0]['run'] if claim else max(terminal_matches), 'basic': upstream['id'],
+                     'outcome': 'preparation-exhausted'}, upstream['tested_sha'])
+            print(f'::warning::Nightly {slot}: no Performance measurement started after {len(terminal_matches)} runs.')
         return
     result = chain.write_api(repo, 'actions/workflows/pipeline-performance.yml/dispatches', {
         'ref': repository['default_branch'], 'return_run_details': True,
@@ -518,6 +548,8 @@ def performance_parent(repo, event, performance_id, *, claim=False):
     generation, previous = latest_performance_claim(repo, slot)
     if previous == expected:
         return upstream
+    if claim and record(repo, f'{PERFORMANCE_SETTLED}/{slot}') is not None:
+        return None
     if (claim and generation <= MAX_PERFORMANCE_RUNS
             and performance_disposition(repo, repository, upstream, previous) == 'needs-dispatch'):
         acquired = publish(repo, performance_claim_name(slot, generation), *expected)

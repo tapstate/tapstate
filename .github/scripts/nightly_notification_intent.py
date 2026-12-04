@@ -116,6 +116,36 @@ def send_group(repo, message, sha, webhook):
     batch.publish(repo, accepted_marker, {'text_sha256': digest}, sha)
 
 
+def confirm_group_readback(repo, message, receipt):
+    if (message['lane'] != 'basic' or message['destination'] != 'group'
+            or not receipt.get('readback') or receipt.get('target') != message['target']
+            or receipt.get('text_sha256') != message['text_sha256'] or not receipt.get('message_id')):
+        raise ValueError('Basic group readback does not match the intended delivery')
+    result = message['results']['basic']
+    sha, digest = result['tested_sha'], message['text_sha256']
+    expected = {'text_sha256': digest}, sha
+    accepted_marker = f"{BASIC_WEBHOOK_RECEIPTS}/{message['batch_id']}"
+    if batch.record(repo, accepted_marker) == expected:
+        return
+    marker = f"nightly-control/delivery/{message['key']}"
+    for attempt in range(1, 4):
+        key = marker if attempt == 1 else f'{marker}-retry-{attempt}'
+        reservation = batch.record(repo, key)
+        if reservation is None:
+            break
+        value, reserved_sha = reservation
+        if reserved_sha != sha or value.get('run_id') != result['run_id'] or value.get('text_sha256') != digest:
+            raise ValueError('Basic group readback and reservation disagree')
+        if batch.record(repo, key + '-rejected') is not None:
+            continue
+        if batch.publish(repo, key + '-accepted', *expected) != expected:
+            raise ValueError('Basic group readback conflicts with a stored acknowledgement')
+        if batch.publish(repo, accepted_marker, *expected) != expected:
+            raise ValueError('Basic group readback conflicts with the stored slot')
+        return
+    raise ValueError('Basic group readback has no matching unresolved reservation')
+
+
 def reconcile_group(repo, event, webhook, destinations, now):
     first = batch.record(repo, batch.START_REF)
     if first is None:
