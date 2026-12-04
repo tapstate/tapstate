@@ -1,7 +1,7 @@
 name: Nightly Basic Test
 run-name: >-
   ${{ github.event_name == 'workflow_run'
-      && (github.event.workflow_run.event == 'schedule' && github.event.workflow_run.run_attempt == 1
+      && ((github.event.workflow_run.event == 'schedule' || (github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.actor.login == 'github-actions[bot]' && contains(github.event.workflow_run.display_title, ' | Daily '))) && github.event.workflow_run.run_attempt == 1
           && format('Full Nightly Basic Test @ {0} | Feature {1}/{2}', github.event.workflow_run.head_sha, github.event.workflow_run.id, github.event.workflow_run.run_attempt)
           || 'Nightly Basic Test (ineligible predecessor)')
       || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -9,6 +9,21 @@ run-name: >-
           && format('Full Nightly Basic Test @ {0}', inputs.source-sha || github.sha) || 'Nightly Basic Test (partial)') }}
 
 on:
+  workflow_call:
+    inputs:
+      batch-source:
+        description: Commit pinned by the full-run Nightly entry
+        required: true
+        type: string
+    secrets:
+      ENTERPRISE_CONNECTORS_READ_TOKEN:
+        required: false
+      TAPSTATE_ATLAS_TEST_URI:
+        required: false
+      TAPSTATE_ATLAS_STANDARD_URI:
+        required: false
+      NIGHTLY_FEISHU_WEBHOOK:
+        required: false
   workflow_run:
     workflows: [Nightly Feature Test]
     types: [completed]
@@ -33,6 +48,9 @@ permissions:
 
 jobs:
   source:
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.pin.outputs.sha }}
@@ -46,12 +64,14 @@ jobs:
         id: pin
         env:
           NIGHTLY_LANE: basic
+          NIGHTLY_BATCH_SOURCE: ${{ inputs.batch-source }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/nightly-source.py
       - name: Retain this attempt's actual tested source
         if: steps.pin.outputs.eligible == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: nightly-source-${{ github.run_attempt }}
+          name: ${{ inputs.batch-source && format('nightly-source-basic-{0}', github.run_attempt) || format('nightly-source-{0}', github.run_attempt) }}
           path: ${{ runner.temp }}/nightly-source.json
           if-no-files-found: error
           retention-days: 30
@@ -64,6 +84,7 @@ jobs:
       actions: read
     uses: ./.github/workflows/nightly-maven.yml
     with:
+      artifact-lane: ${{ inputs.batch-source && 'basic' || '' }}
       source-sha: ${{ needs.source.outputs.sha }}
 
   reactor-regression:
@@ -74,6 +95,7 @@ jobs:
       actions: read
     uses: ./.github/workflows/reactor-regression.yml
     with:
+      artifact-lane: ${{ inputs.batch-source && 'basic' || '' }}
       source-sha: ${{ needs.source.outputs.sha }}
       nightly-lane: basic
 
@@ -94,6 +116,7 @@ jobs:
       actions: read
     uses: ./.github/workflows/real-connectors.yml
     with:
+      artifact-lane: ${{ inputs.batch-source && 'basic' || '' }}
       source-sha: ${{ needs.prepare.outputs.source-sha }}
       connector-inputs: ${{ inputs.connector-inputs || 'upstream' }}
       nightly-lane: basic
@@ -121,7 +144,7 @@ jobs:
 
   notify-feishu:
     timeout-minutes: 5
-    if: ${{ always() && needs.source.outputs.eligible != 'false' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && !inputs.reactor-only && inputs.connector-inputs != 'release' }}
+    if: ${{ always() && !inputs.batch-source && github.event_name == 'workflow_run' && github.run_attempt == '1' && needs.source.outputs.eligible != 'false' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     needs: [source, verify-full-basic]
     runs-on: ubuntu-latest
     permissions:
@@ -136,6 +159,7 @@ jobs:
         id: notify-origin
         env:
           NIGHTLY_LANE: basic
+          GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/nightly-source.py
       - name: Report the Basic product status
         if: steps.notify-origin.outputs.eligible == 'true'

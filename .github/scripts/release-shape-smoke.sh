@@ -455,12 +455,13 @@ triggers() {
 feature="$here/../workflows/nightly-feature-test.yml"
 basic="$here/../workflows/nightly-basic-test.yml"
 if [ "$(triggers "$nightly")" = workflow_dispatch ] &&
-   [ "$(triggers "$feature")" = $'schedule\nworkflow_dispatch' ] &&
-   [ "$(triggers "$basic")" = $'workflow_dispatch\nworkflow_run' ] &&
-   grep -qF -- '- cron: "0 10 * * *"' "$feature"; then
-  ok "Nightly is scheduled for 18:00 Shanghai time or manually dispatched"
+   [ "$(triggers "$feature")" = $'workflow_call\nworkflow_dispatch' ] &&
+   [ "$(triggers "$basic")" = $'workflow_call\nworkflow_dispatch\nworkflow_run' ] &&
+   [ "$(triggers "$here/../workflows/nightly-batch.yml")" = workflow_dispatch ] &&
+   grep -qF -- 'nightly_batch_control.py' "$here/../workflows/pipeline-performance-health.yml"; then
+  ok "Nightly is dispatched by health reconciliation or manually"
 else
-  bad "Nightly is scheduled for 18:00 Shanghai time or manually dispatched" "unexpected Nightly triggers"
+  bad "Nightly is dispatched by health reconciliation or manually" "unexpected Nightly triggers"
 fi
 for helper in release-images real-connectors; do
   if [ "$(triggers "$here/../workflows/$helper.yml")" = workflow_call ]; then
@@ -523,7 +524,7 @@ has "Feature selects its connector partition" real-connectors 'nightly-lane: fea
 has "Feature retains full build and distribution admission" verify-full-feature 'needs:.*cli-native.*release-images.*distribution'
 hasnt "Feature has no group notification job" notify-feishu '.'
 workflow="$basic"
-if sed -n '/^run-name:/,/^on:/p' "$basic" | grep -qF "github.event.workflow_run.event == 'schedule' && github.event.workflow_run.run_attempt == 1" &&
+if sed -n '/^run-name:/,/^on:/p' "$basic" | grep -qF "github.event.workflow_run.run_attempt == 1" &&
    grep -qF 'Nightly Basic Test (ineligible predecessor)' "$basic"; then
   ok "ineligible successors cannot acquire a full Basic release title"
 else
@@ -534,7 +535,9 @@ has "Basic selects its reactor partition" reactor-regression 'nightly-lane: basi
 has "Basic selects its connector partition" real-connectors 'nightly-lane: basic'
 has "Basic independently requires its own test jobs" verify-full-basic 'needs:.*reactor-regression.*real-connectors'
 has "Basic requires every own dependency" verify-full-basic 'all.*result == "success"'
-has "Basic manual notification can resolve earlier source commits" notify-feishu 'fetch-depth: 0'
+has "Basic notification can resolve the scheduled source" notify-feishu 'fetch-depth: 0'
+has "Basic group notification requires the daily handoff" notify-feishu "if:.*github[.]event_name == 'workflow_run'"
+has "Basic group notification excludes reruns" notify-feishu "if:.*github[.]run_attempt == '1'"
 has "Basic notification has a bounded delivery budget" notify-feishu 'timeout-minutes: 5'
 has "Basic sends both test outcomes" notify-feishu 'if:.*always[(][)]'
 has "Basic publishes failure when its full check was prevented from running" notify-feishu "RESULT: .*verify-full-basic[.]result == 'skipped' && 'failure'"
@@ -544,6 +547,12 @@ for suite in "$basic" "$feature"; do
   else
     bad "$(basename "$suite") restricts the full dispatch title to the default branch" "a diagnostic run can appear to have the complete release profile"
   fi
+done
+workflow="$here/../workflows/nightly-batch.yml"
+for lane in basic feature; do
+  has "Batch starts $lane without waiting for the other suite" "$lane" '^    needs: source$'
+  has "Batch gives $lane the same pinned source" "$lane" 'batch-source:.*needs[.]source[.]outputs[.]sha'
+  has "Batch delegates $lane to its existing suite" "$lane" "uses: .*nightly-$lane-test[.]yml"
 done
 workflow="$here/../workflows/pipeline-performance.yml"
 # shellcheck disable=SC2016  # Match the workflow expression literally.
