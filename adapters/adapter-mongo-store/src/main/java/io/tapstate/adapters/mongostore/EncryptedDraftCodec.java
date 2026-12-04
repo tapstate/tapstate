@@ -222,7 +222,14 @@ final class EncryptedDraftCodec {
     }
 
     private static void transforms(Document parent, String field) {
-        for (Document transform : documents(parent, field)) { keys(transform, "id", "type", "fields"); normalize(transform, "fields"); }
+        for (Document transform : documents(parent, field)) {
+            keysWithOptional(transform, Set.of("softDelete"), "id", "type", "fields");
+            if (transform.containsKey("softDelete")
+                    && (!(transform.get("softDelete") instanceof String) || !"map".equals(transform.get("type")))) {
+                invalid();
+            }
+            normalize(transform, "fields");
+        }
     }
     private static void normalize(Document parent, String field) {
         Document value = parent.get(field, Document.class); if (value == null) invalid();
