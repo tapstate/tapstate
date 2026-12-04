@@ -488,6 +488,8 @@ def main():
     add_load(execute)
     execute.add_argument("--manifest", type=Path)
     execute.add_argument("--batch", type=int, default=0)
+    execute.add_argument("--application-source", type=Path,
+                         help="Clean application checkout for a boot JAR measured by the current case harness.")
     execute.add_argument("--connectors", type=Path, required=True)
     execute.add_argument("--boot-jar", type=Path, help="Select the candidate boot JAR when more than one is present.")
     execute.add_argument("--output", type=Path, required=True)
@@ -526,7 +528,20 @@ def main():
             print(json.dumps({"identity": binding, "case": case_listing(selected)}, indent=2)
                   if args.format == "json" else definitions.render_markdown(catalog, selected))
             return 0
+        if args.command == "run" and args.application_source and (not args.manifest or not args.boot_jar):
+            raise ValueError("An external application checkout requires a manifest and explicit boot JAR")
         if args.command == "run" and args.manifest:
+            if args.application_source:
+                source = args.application_source.resolve()
+                if not args.boot_jar.resolve().is_relative_to(source / "app/target"):
+                    raise ValueError("The boot JAR must come from the selected application checkout")
+                source_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+                source_dirty = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"],
+                                                       cwd=source, text=True).strip()
+                if source_dirty:
+                    raise ValueError("The application checkout must be clean")
+                catalog["code_sha"] = source_sha
+                binding = identity(catalog)
             if args.id or args.where or args.suite != "all" or args.formal_workloads:
                 raise ValueError("Select the cases and workloads in the manifest or on the command line")
             manifest = definitions.read_json(args.manifest)
