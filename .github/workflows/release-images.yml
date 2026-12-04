@@ -50,6 +50,7 @@ jobs:
       web_revision: ${{ steps.web-provenance.outputs.revision }}
       web_files_sha256: ${{ steps.web-provenance.outputs.files-sha256 }}
       boot_jar_sha256: ${{ steps.web-provenance.outputs.boot-jar-sha256 }}
+      connector_cache_key: ${{ steps.onprem-connectors.outputs.cache-key }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -130,11 +131,17 @@ jobs:
           name: server-boot-jar
           path: app/target/app-*-boot.jar
           if-no-files-found: error
+      - name: Stage On-Prem connectors with the verified JAR cache
+        id: onprem-connectors
+        if: hashFiles('deploy/docker/connectors.lock.json') != '' && hashFiles('.github/actions/stage-release-connectors/action.yml') != ''
+        timeout-minutes: 120
+        uses: ./.github/actions/stage-release-connectors
+        with:
+          profile: onprem
       # Older release sources retain their own image format.
       - name: stage the exact on-prem connector and license bytes
         timeout-minutes: 120
-        if: hashFiles('deploy/docker/connectors.lock.json') != ''
-        id: onprem-seed
+        if: hashFiles('deploy/docker/connectors.lock.json') != '' && hashFiles('.github/actions/stage-release-connectors/action.yml') == ''
         env:
           GH_TOKEN: ${{ github.token }}
           TAPSTATE_OP_DOWNLOAD_TIMEOUT_SECONDS: "600"
@@ -160,6 +167,12 @@ jobs:
             --profile onprem --lock deploy/docker/connectors.lock.json \
             --jar-dir "$RUNNER_TEMP/onprem-jars" --stage-dir "$RUNNER_TEMP/onprem-stage"
           fi
+      - name: Set the On-Prem connector build context
+        if: hashFiles('deploy/docker/connectors.lock.json') != ''
+        id: onprem-seed
+        shell: bash
+        run: |
+          test -d "$RUNNER_TEMP/onprem-stage"
           echo "build-context=onprem_connectors=$RUNNER_TEMP/onprem-stage" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -353,7 +366,15 @@ jobs:
         with:
           distribution: temurin
           java-version: "21.0.13+9.0.LTS"
+      - name: Stage Cloud connectors with the verified JAR cache
+        if: hashFiles('.github/actions/stage-release-connectors/action.yml') != ''
+        timeout-minutes: 120
+        uses: ./.github/actions/stage-release-connectors
+        with:
+          profile: cloud
+          onprem-key: ${{ needs.server-image.outputs.connector_cache_key }}
       - name: stage the exact published connector and license bytes
+        if: hashFiles('.github/actions/stage-release-connectors/action.yml') == ''
         timeout-minutes: 120
         env:
           GH_TOKEN: ${{ github.token }}
