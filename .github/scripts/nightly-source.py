@@ -35,6 +35,11 @@ def source_record(event, environment, result):
         slot = inputs.get('daily-slot') if lane == 'feature' else None
     if environment.get('NIGHTLY_BATCH_SOURCE'):
         record['workflow'] = environment['GITHUB_WORKFLOW_REF'].split('@', 1)[0].split('/', 2)[-1]
+        request = event.get('inputs') or {}
+        record['scope'] = request.get('scope', 'both')
+        if request.get('daily-slot'):
+            record['daily_slot'] = request['daily-slot']
+            record['generation'] = int(request['generation'])
     elif slot:
         record['daily_slot'] = slot
     return record

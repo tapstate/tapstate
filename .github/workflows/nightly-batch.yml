@@ -1,5 +1,6 @@
 name: Nightly Test Batch
-run-name: Nightly Test Batch (${{ inputs.scope }}) @ ${{ inputs.source-sha || github.sha }}
+run-name: >-
+  ${{ format('Nightly Test Batch ({0}) @ {1}', inputs.scope, inputs.source-sha || github.sha) }}${{ inputs.daily-slot && format(' | Daily {0}/{1}', inputs.daily-slot, inputs.generation) || '' }}
 
 on:
   workflow_dispatch:
@@ -13,6 +14,14 @@ on:
         description: Exact default-branch commit, or the current revision when empty
         type: string
         default: ''
+      daily-slot:
+        description: Reserved for the Nightly health schedule
+        type: string
+        default: ''
+      generation:
+        description: Reserved for the Nightly health schedule
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -21,6 +30,9 @@ jobs:
   source:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
     outputs:
       sha: ${{ steps.pin.outputs.sha }}
     steps:
@@ -37,6 +49,11 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
           git merge-base --is-ancestor "$SOURCE_SHA" HEAD
           echo "sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+      - name: Verify and claim the daily generation
+        if: inputs.daily-slot != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/nightly-batch-control.py admit
 
   basic:
     if: inputs.scope == 'both' || inputs.scope == 'basic'
@@ -57,7 +74,7 @@ jobs:
     needs: source
     permissions:
       actions: read
-      contents: write
+      contents: read
     uses: ./.github/workflows/nightly-feature-test.yml
     with:
       batch-source: ${{ needs.source.outputs.sha }}

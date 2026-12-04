@@ -28,6 +28,7 @@ shards = module('shards', '_ci-shards.py')
 release = module('release_gate', 'release-nightly.py')
 source = module('nightly_source', 'nightly-source.py')
 dispatcher = module('nightly_dispatch', 'nightly-dispatch.py')
+batch_control = module('nightly_batch_control', 'nightly-batch-control.py')
 
 
 class ClassificationTest(unittest.TestCase):
@@ -332,6 +333,72 @@ class DailyDispatchTest(unittest.TestCase):
                 self.assertFalse(chain.feature_root(dict(root, actor={'login': 'manual'}), self.repo))
             with patch.object(chain, 'daily_claim', return_value=(99, self.sha)):
                 self.assertIsNone(chain.performance_root(event, lambda _: root))
+
+
+class BatchRecoveryTest(unittest.TestCase):
+    due = DailyDispatchTest.due
+    slot = DailyDispatchTest.slot
+    repo = DailyDispatchTest.repo
+    sha = DailyDispatchTest.sha
+
+    def run_payload(self, scope, generation=1, status='completed'):
+        return dict(id=10, path=batch_control.WORKFLOW, run_attempt=1, head_branch='main',
+                    head_repository={'id': 42}, event='workflow_dispatch', status=status,
+                    actor={'login': 'github-actions[bot]'},
+                    display_title=batch_control.title(self.slot, generation, scope, self.sha))
+
+    def test_recovery_keeps_the_first_sha_and_only_starts_the_missing_lane(self):
+        for completed, scope in (([], 'both'), ([{'name': 'basic / verify-full-basic',
+                                                 'conclusion': 'success'}], 'feature')):
+            with self.subTest(scope=scope):
+                records = {batch_control.plan_name(self.slot, 1): ({'health_run': 1, 'scope': 'both'}, self.sha),
+                           batch_control.owner_name(self.slot, 1): ({'run': 10}, self.sha)}
+                def publish(repo, key, value, sha):
+                    self.assertEqual(self.sha, sha)
+                    records.setdefault(key, (value, sha))
+                    return records[key]
+                def read(repo, path):
+                    if path.startswith('actions/workflows/'):
+                        return {'total_count': 0, 'workflow_runs': []}
+                    if path == 'actions/runs/2/attempts/1':
+                        return {'created_at': self.due.isoformat()}
+                    self.assertEqual('actions/runs/10/attempts/1', path)
+                    return self.run_payload('both')
+                with patch.object(batch_control, 'record', side_effect=lambda repo, key: records.get(key)), \
+                        patch.object(batch_control, 'publish', side_effect=publish), \
+                        patch.object(batch_control, 'jobs', return_value=completed), \
+                        patch.object(chain, 'api', side_effect=read), \
+                        patch.object(chain, 'write_api', return_value={'workflow_run_id': 11}) as dispatch:
+                    self.assertFalse(batch_control.reconcile_slot('o/r', self.repo, self.due, 2))
+                self.assertEqual({'daily-slot': self.slot, 'generation': '2', 'source-sha': self.sha,
+                                  'scope': scope}, dispatch.call_args.args[2]['inputs'])
+
+    def test_old_queue_is_admitted_with_original_intent(self):
+        run = self.run_payload('both', status='queued')
+        health = dict(path=batch_control.HEALTH, run_attempt=1, head_branch='main',
+                      head_repository={'id': 42}, event='schedule')
+        plan = ({'health_run': 2, 'scope': 'both'}, self.sha)
+        inputs = {'daily-slot': self.slot, 'generation': '1', 'scope': 'both', 'source-sha': self.sha}
+        with patch.object(batch_control, 'record', side_effect=[plan, None]), \
+                patch.object(batch_control, 'publish', return_value=({'run': 10}, self.sha)), \
+                patch.object(chain, 'api', side_effect=[run, health]):
+            self.assertTrue(batch_control.admit('o/r', self.repo, 10, inputs))
+        with patch.object(batch_control, 'record', side_effect=[plan, ({'run': 0}, self.sha)]), \
+                patch.object(chain, 'api', side_effect=[run, health]):
+            self.assertFalse(batch_control.admit('o/r', self.repo, 10, inputs))
+
+    def test_lookback_retains_missed_plan_dates_after_current_day(self):
+        dates = [chain.business_date(due) for due in
+                 batch_control.window(self.due + timedelta(days=2), self.slot)]
+        self.assertEqual(['2026-12-07', '2026-12-06', self.slot], dates)
+
+    def test_zero_work_and_skipped_shards_do_not_close_a_lane(self):
+        handled = {'name': 'feature / real-connectors / connector-witnesses (shard-1)',
+                   'conclusion': 'failure',
+                   'steps': [{'name': 'Run this exact connector witness shard', 'conclusion': 'failure'}]}
+        skipped = dict(handled, name='basic / reactor-regression / test-shards (e2e)',
+                       steps=[{'name': 'Execute this full reactor shard', 'conclusion': 'skipped'}])
+        self.assertEqual({'feature'}, batch_control.started_lanes([skipped, handled]))
 
 
 class SourceIdentityTest(unittest.TestCase):

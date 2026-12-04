@@ -208,7 +208,7 @@ class SuiteGate(NightlyGate):
         title = run.get('display_title', '')
         path = run.get('path', '').split('@', 1)[0]
         if path == BATCH_WORKFLOW:
-            batch_title = rf'Nightly Test Batch \((?:both|{self.lane})\) @ {self.sha}'
+            batch_title = rf'Nightly Test Batch \((?:both|{self.lane})\) @ {self.sha}(?: \| Daily [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}/[1-9][0-9]*)?'
             return (run.get('head_branch') == self.branch and run.get('event') == 'workflow_dispatch'
                     and re.fullmatch(batch_title, title) is not None)
         valid_title = title == self.title
