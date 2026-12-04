@@ -30,9 +30,28 @@ runs:
           key="published-connector-jars-v1-$digest"
         fi
         echo "cache-key=$key" >> "$GITHUB_OUTPUT"
+    - name: Retain the exact selection for a coordinated fill
+      if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      uses: actions/upload-artifact@v4
+      with:
+        name: published-connector-selection-${{ inputs.profile }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/release-connector-selection.json
+        if-no-files-found: error
+        retention-days: 7
+    - name: Receive verified JARs from per-digest fill jobs
+      if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PROFILE: ${{ inputs.profile }}
+      run: |
+        python3 -B deploy/cloud/stage-published-connectors-cache.py hydrate \
+          --parent-run "$GITHUB_RUN_ID" --parent-attempt "$GITHUB_RUN_ATTEMPT" \
+          --profile "$PROFILE" --selection "$RUNNER_TEMP/release-connector-selection.json" \
+          --cache-dir "$RUNNER_TEMP/release-connector-jars"
     - name: Restore published connector JARs
       id: restore
-      if: steps.select.outputs.cache-key != ''
+      if: github.ref != format('refs/heads/{0}', github.event.repository.default_branch) && steps.select.outputs.cache-key != ''
       uses: actions/cache/restore@v4
       with:
         path: ${{ runner.temp }}/release-connector-jars
@@ -52,7 +71,7 @@ runs:
           --selection-file "$RUNNER_TEMP/release-connector-selection.json" \
           --cache-dir "$RUNNER_TEMP/release-connector-jars" --stage-dir "$RUNNER_TEMP/$PROFILE-stage"
     - name: Save verified On-Prem JARs for Cloud and future runs
-      if: inputs.profile == 'onprem' && steps.restore.outputs.cache-hit != 'true'
+      if: github.ref != format('refs/heads/{0}', github.event.repository.default_branch) && inputs.profile == 'onprem' && steps.restore.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
         path: ${{ runner.temp }}/release-connector-jars

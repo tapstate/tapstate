@@ -567,7 +567,8 @@ class PipelineAssistantController {
                 "wizard union input must be a source-qualified table reference",
                 "wizard union inputs must be unique",
                 "wizard union input duplicates an existing pipeline input",
-                "wizard union input must reference a table in a selected Source schema").contains(text)) {
+                "wizard union input must reference a table in a selected Source schema",
+                PipelineDraftService.MAP_MARKER_WHITESPACE_REASON).contains(text)) {
             safe.put("reason", text);
         }
         return Map.copyOf(safe);

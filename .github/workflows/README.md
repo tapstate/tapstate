@@ -68,22 +68,26 @@ admission.
 
 ## Nightly Basic Test and Nightly Feature Test
 
-`nightly-feature-test.yml` owns the 18:00 Asia/Shanghai daily schedule. It tests
-the Feature partition, then `nightly-basic-test.yml` tests the Basic partition
-on the same pinned source. Completed events continue the daily chain even after
-failure, timeout or cancellation; Pipeline Performance follows Basic with its
-existing version-selection and notification policy. Each suite prepares and
-reports its own inputs and results. See [Test placement](#test-placement) for
-the classification rules and configuration.
+`pipeline-performance-health.yml` reconciles the daily Nightly slot from
+01:06 Asia/Shanghai. It dispatches a `nightly-batch.yml` run with one pinned
+default-branch revision from the coordinator event admitting the slot for both
+suites. A missed slot uses the revision of the first coordinator event that
+can admit it. Recovery preserves that revision across further attempts.
+Basic and Feature run independently. Recovery keeps the original slot and
+source and selects only a suite with no recorded test execution. If the old
+daily schedule already launched a run on the cutover date, the new schedule
+starts on the following date. The
+performance handoff reads a terminal Basic group with actual test execution.
+It retains its own version selection, seven-hour budget and notification policy.
+See [Test placement](#test-placement) for the selection rules.
 
 Feature also retains native CLI and MCP bundles for four platforms, paired Cloud
 and OP image smoke, release-script self-tests and distribution completeness.
-A manual dispatch runs only the chosen suite. `reactor-only` selects only that
-suite's reactor partition; a full default-branch dispatch may select an earlier
-`source-sha` containing the split policy. For older source revisions, use the
-legacy `nightly-test.yml`, which remains manual-only and runs the original full
-scope. Nightly stores Actions artifacts; publication and registration belong to
-release.
+A manual Nightly Test Batch can select both groups or one group. The direct
+suite workflows still support individual diagnostics, including `reactor-only`
+and an earlier pinned `source-sha` with a split policy. For older source revisions,
+use the original full scope of the legacy, manual-only `nightly-test.yml`.
+Nightly stores Actions artifacts; publication and registration belong to release.
 
 Release requires complete first-attempt Basic and Feature evidence for the same
 pinned commit and the default upstream connector-input mode. It reuses eligible
@@ -105,13 +109,23 @@ on-prem image and native archive build used for release. Download the archive
 and checksum from the run's Actions artifacts. The candidate runs only the
 on-prem build and its packaging checks.
 
-Configure the repository Actions secret `NIGHTLY_FEISHU_WEBHOOK` with the
-target Feishu group's bot URL. Daily Basic and full manual Basic runs on the
-default branch with upstream connector inputs send their own success or failure
-status and Actions run link to that group. Manual Basic runs limited to the
-reactor or using release connector inputs are silent. Daily maintenance sends
-Feature failures only to the configured Nightly owner. Performance retains its
-existing notification policy.
+The batch retains first-attempt notification intents independently of test
+results. A scheduled Basic report is for the test group, and a scheduled
+Feature report is for the Nightly owner. A manual full run produces one combined
+private report. Direct single-suite runs, release runs and reruns do not create
+batch messages. The scheduled Basic report uses the existing Basic group
+webhook. The authorized delivery host uses `consume-nightly-delivery.py` and
+the Feishu CLI to confirm that group message and send and confirm the owner
+reports. The delivery host can inspect one run or a time window using the
+same durable receipt ledger. An ambiguous send requires readback before it
+can be retried. To reconcile a Basic webhook that returned an ambiguous
+response, an operator with repository tag write access runs
+`consume-nightly-delivery.py --confirm-basic-receipt --run RUN_ID` with the
+configured group and ledger. The command verifies the existing message in
+that group and records the matching reservation without sending another
+message. The webhook
+also serves already-started legacy batches.
+Performance notifications use their existing channel.
 
 ## Nightly Maven prewarm
 
@@ -480,23 +494,29 @@ still produces the same verdict under the revised rules.
 
 ### Daily and manual execution
 
-The sole daily schedule starts **Nightly Feature Test at 18:00 Asia/Shanghai**,
-then runs Nightly Basic Test and Pipeline Performance through completed events,
-including failure, timeout and cancellation. Each step prepares its own inputs.
-Feature and Basic use the same pinned source revision and independent reports;
-performance retains its existing version-selection policy and seven-hour budget
-from its actual start. Manual dispatch runs only the selected suite. Reruns are
-diagnostic and do not start a new daily chain. The legacy Nightly Test remains
-manual-only for historical full-regression diagnosis.
+The daily slot opens at **01:06 Asia/Shanghai**. Pipeline Performance Health
+checks every seven minutes when GitHub delivers the scheduled event. A daily
+plan and an atomic claim bind its generation to the original date, source and
+admitted run. A long-queued run keeps its slot. Recovery retains executed
+results and starts a missing group on the same source. At most three
+generations can be dispatched for one slot. If a group still never starts, the
+health check records the unexecuted groups and flags the slot for attention.
+Dispatch, claim, attempted tests and full verification are separate facts. An outage of GitHub
+Actions can delay both the scheduled check and recovery.
 
-Basic sends its own success and failure status to the configured group. Feature
-failures are routed only to the configured Nightly owner by daily maintenance;
-Feature success adds no notification. Performance keeps its existing policy.
-Notification errors are separate from test verdicts. Release requires complete
-first-attempt Basic and Feature results for the same release source revision,
-with the existing build/packaging/distribution checks. Each run verifies its own
-connector inputs; the two suites need not share a connector digest. Performance
-is not an additional release gate.
+Both groups are independently accountable for their own reports. Basic group
+status can be delivered while Feature is running. The performance handoff
+requires Basic's own test evidence and terminal state. Health checks revisit
+older managed slots until the Basic webhook accepts the report and the
+Performance handoff is settled. A terminal Performance run that stopped before
+measurement permits one new attempt on the same Basic source. Exhausting that
+retry remains visible as a preparation failure. Feishu readback confirms
+delivery separately from webhook acceptance. The shared run's
+conclusion is not a substitute for either group's result. Explicit manual,
+release and diagnostic launches remain independent of the daily slot.
+Release requires complete first-attempt evidence for both suites on a
+split-policy source, or the existing full manual path for earlier and
+maintenance sources.
 
 In the PR's **CI cost delta and lane placement** field, record the classifications,
 evidence, accepted recommendations or adjustments and measured cost. Aim for

@@ -366,6 +366,37 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void compilesWizardSoftDeleteWithAndWithoutFieldRules() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Root input = template.wizard().root();
+        var root = new PipelineDraft.Root(input.id(), input.sourceId(), input.table(), input.key(), List.of(
+                new PipelineDraft.Transform("normalise", "map", Map.of("name", "$customer_name"), "root_deleted")));
+        PipelineDraft draft = withWizard(template, root, List.of(), List.of(
+                new PipelineDraft.Transform("empty-map", "map", Map.of()),
+                new PipelineDraft.Transform("mark-deleted", "map", Map.of(), "is_deleted")),
+                template.wizard().output());
+
+        PipelineResource compiled = compiler.compile(draft);
+        assertThat(compiled.transforms()).extracting(Step::id).containsExactly("orders__pre", "mark-deleted");
+        assertThat(((Step.Inline) compiled.transforms().getFirst()).body())
+                .isEqualTo(new TransformBody.MapProjection(Map.of("name", FieldRule.rename("customer_name")),
+                        "root_deleted"));
+        assertThat(((Step.Inline) compiled.transforms().getLast()).body())
+                .isEqualTo(new TransformBody.MapProjection(Map.of(), "is_deleted"));
+        String canonical = new CanonicalWriter().write(compiled);
+        assertThat(canonical).contains("soft_delete: is_deleted", "soft_delete: root_deleted");
+        assertThat(new CanonicalWriter().write(compiler.compileCandidate(draft))).isEqualTo(canonical);
+    }
+
+    @Test
+    void rejectsWizardSoftDeleteWhenTheMarkerIsAlsoDeclaredUnderFields() {
+        PipelineDraft template = wizardDraft();
+        assertCompileFails(withWizard(template, template.wizard().root(), List.of(),
+                List.of(new PipelineDraft.Transform("map", "map", Map.of("is_deleted", "$status"), "is_deleted")),
+                template.wizard().output()), "soft_delete names a column also declared under fields");
+    }
+
+    @Test
     void compilesOnPremWizardOutputToTheExistingGenericServeSyncShape() {
         PipelineDraft template = wizardDraft();
         PipelineDraft.Wizard wizard = template.wizard();
