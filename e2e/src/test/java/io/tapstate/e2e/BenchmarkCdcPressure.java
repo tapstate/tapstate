@@ -6,6 +6,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.function.IntConsumer;
 import java.util.function.Supplier;
 
@@ -21,7 +23,9 @@ final class BenchmarkCdcPressure implements MongoWorkloadGenerator.PressureObser
     private List<Map<String, Object>> samples;
     private IntConsumer release;
     private long releaseAt;
-    private long eligibilityStart;
+    private Executor frontierExecutor;
+    private CompletableFuture<Void> frontierTask;
+    private boolean throttled;
     private int restartSeconds;
 
     BenchmarkCdcPressure(BenchmarkRunIT.Evidence evidence, Supplier<RelationalNestWindow.Frontiers> frontiers,
@@ -32,10 +36,11 @@ final class BenchmarkCdcPressure implements MongoWorkloadGenerator.PressureObser
         evidence.result.put("pressure_windows", windows);
     }
 
-    void atTargetFrontier(IntConsumer release, boolean throttled) {
+    void atTargetFrontier(IntConsumer release, boolean throttled, Executor executor) {
         this.release = release;
         releaseAt = TimeUnit.SECONDS.toNanos(seconds) / 3;
-        eligibilityStart = throttled ? releaseAt : 0;
+        this.throttled = throttled;
+        frontierExecutor = executor;
     }
 
     void observeRestart(int warmupSeconds) {
@@ -68,10 +73,15 @@ final class BenchmarkCdcPressure implements MongoWorkloadGenerator.PressureObser
         }
         if (samples == null) return;
         if (release != null && elapsed >= releaseAt) {
-            release.accept(total);
+            var mark = release;
+            frontierTask = CompletableFuture.runAsync(() -> mark.accept(total), frontierExecutor);
             release = null;
         }
         record(elapsed, committed, total - seeded, frontiers.get());
+    }
+
+    void awaitTargetFrontier() {
+        if (frontierTask != null) frontierTask.join();
     }
 
     void record(long elapsed, Map<String, ? extends Number> committed, long business,
@@ -85,6 +95,6 @@ final class BenchmarkCdcPressure implements MongoWorkloadGenerator.PressureObser
         });
         samples.add(Map.of("elapsed_ms", TimeUnit.NANOSECONDS.toMillis(elapsed),
                 "business_committed", business, "lag", lag, "confirmed", confirmed,
-                "scored", elapsed >= eligibilityStart));
+                "scored", !throttled || frontierTask != null && frontierTask.isDone() && !frontierTask.isCompletedExceptionally()));
     }
 }

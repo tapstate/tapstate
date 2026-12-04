@@ -749,78 +749,87 @@ class BenchmarkRunIT {
                 evidence.result.put("latency_probe_error", "Probe window or drain did not complete");
                 latencyProbe.start();
             }
-            java.util.function.IntConsumer markFrontier = submitted -> {
-                if (submitted >= 0) evidence.result.put("source_at_frontier", submitted);
-                evidence.window(targetWindow == null ? "drain" : "target-frontier");
-                observedBeforeDrain[0] = settled(control) - observedWarm[0];
-                try (BenchmarkTargetLimit cleanup = limit) {
-                    if (targetWindow != null) {
-                        evidence.result.put("target_frontier_requested_epoch_ms", System.currentTimeMillis());
-                        var frontier = targetWindow.countThroughBoundary();
-                        evidence.result.put("target_frontier_marker_write_nanos", frontier.markerWriteNanos());
-                        evidence.result.put("target_frontier_cursor_read_nanos", frontier.cursorReadNanos());
-                        evidence.result.put("target_frontier_events_read", frontier.eventsRead());
-                        if (frontier.error() != null) {
-                            throw new Unverified(frontier.error());
-                        }
-                        evidence.result.put("target_majority_visible_before_drain", frontier.eventsRead());
-                    }
-                    if (limit != null) {
-                        evidence.result.put("target_delay_millis", delay);
-                        evidence.result.put("target_commands_delayed", limit.release());
-                        evidence.result.put("target_limit_released_epoch_ms", System.currentTimeMillis());
-                    }
-                }
-            };
-            boolean recoveryWindow = evidence.pressure != null && targetWindow != null;
-            if (recoveryWindow) evidence.pressure.atTargetFrontier(markFrontier, limit != null);
-            var result = prepared.injectWithWarmupReport(
-                    new MongoWorkloadGenerator.LiveWindow(rate, Duration.ofSeconds(warmup), Duration.ofSeconds(measure)),
-                    mix, null, report -> {
-                        long warmWrites = report.streams().get(RECORDS).observed().total();
-                        settleExpected(entry, control, baseline + warmWrites);
-                        observedWarm[0] = settled(control);
-                        if (latencyProbe != null) latencyProbe.awaitScoringBoundary();
-                        if (targetWindow != null) {
-                            targetWindow.begin();
-                        }
-                        if (limit != null) {
-                            limit.arm();
-                        }
-                        evidence.window("measurement");
-                    }, () -> {
-                        if (!recoveryWindow) markFrontier.accept(-1);
-                        else if (!evidence.result.containsKey("source_at_frontier")) {
-                            throw new Unverified("The target frontier was not observed during injection");
-                        } else {
+            try (var frontierExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+                java.util.function.IntConsumer markFrontier = submitted ->
+                        markCopyTargetFrontier(submitted, targetWindow, limit, delay, evidence);
+                boolean recoveryWindow = evidence.pressure != null && targetWindow != null;
+                if (recoveryWindow) evidence.pressure.atTargetFrontier(markFrontier, limit != null, frontierExecutor);
+                var result = prepared.injectWithWarmupReport(
+                        new MongoWorkloadGenerator.LiveWindow(rate, Duration.ofSeconds(warmup), Duration.ofSeconds(measure)),
+                        mix, null, report -> {
+                            long warmWrites = report.streams().get(RECORDS).observed().total();
+                            settleExpected(entry, control, baseline + warmWrites);
+                            observedWarm[0] = settled(control);
+                            if (latencyProbe != null) latencyProbe.awaitScoringBoundary();
+                            if (targetWindow != null) {
+                                targetWindow.begin();
+                            }
+                            if (limit != null) {
+                                limit.arm();
+                            }
+                            evidence.window("measurement");
+                        }, () -> {
                             observedBeforeDrain[0] = settled(control) - observedWarm[0];
-                        }
-                        evidence.window("drain");
-                    });
-            recordLiveSource(evidence, result);
-            if (!result.measured().complete()) {
-                throw new Unverified("Live source window was incomplete");
-            }
-            long measured = result.measured().streams().get(RECORDS).observed().total();
-            long drain = System.nanoTime();
-            long acknowledged = observedBeforeDrain[0];
-            if (limit != null) {
-                long delayed = (long) evidence.result.get("target_commands_delayed");
-                long majorityVisible = (long) evidence.result.get("target_majority_visible_before_drain");
-                long sourceAtMarker = ((Number) evidence.result.getOrDefault("source_at_frontier", measured)).longValue();
-                evidence.result.put("source_minus_target_at_frontier_marker", sourceAtMarker - majorityVisible);
-                if (delayed <= 0 || majorityVisible >= sourceAtMarker) {
-                    throw new Unverified("The target-only delay did not prove an acknowledgement deficit");
+                            if (recoveryWindow) {
+                                evidence.pressure.awaitTargetFrontier();
+                                if (!evidence.result.containsKey("source_at_frontier")) {
+                                    throw new Unverified("The target frontier was not observed during injection");
+                                }
+                            } else {
+                                markFrontier.accept(-1);
+                            }
+                            evidence.window("drain");
+                        });
+                recordLiveSource(evidence, result);
+                if (!result.measured().complete()) {
+                    throw new Unverified("Live source window was incomplete");
                 }
+                long measured = result.measured().streams().get(RECORDS).observed().total();
+                long drain = System.nanoTime();
+                long acknowledged = observedBeforeDrain[0];
+                if (limit != null) {
+                    long delayed = (long) evidence.result.get("target_commands_delayed");
+                    long majorityVisible = (long) evidence.result.get("target_majority_visible_before_drain");
+                    long sourceAtMarker = ((Number) evidence.result.getOrDefault("source_at_frontier", measured)).longValue();
+                    evidence.result.put("source_minus_target_at_frontier_marker", sourceAtMarker - majorityVisible);
+                    if (delayed <= 0 || majorityVisible >= sourceAtMarker) {
+                        throw new Unverified("The target-only delay did not prove an acknowledgement deficit");
+                    }
+                }
+                evidence.result.put("target_settled_before_drain", acknowledged);
+                settleExpected(entry, control, observedWarm[0] + measured);
+                evidence.phase("ack_wait", drain);
+                recordLiveLatency(entry, result, evidence, latencyProbe);
+                evidence.result.put("diagnostic_delivery", "The aggregate histogram includes events outside the measured window.");
+                evidence.result.put("window_source_events", measured);
+                evidence.result.put("window_settled_delta", settled(control) - observedWarm[0]);
             }
-            evidence.result.put("target_settled_before_drain", acknowledged);
-            settleExpected(entry, control, observedWarm[0] + measured);
-            evidence.phase("ack_wait", drain);
-            recordLiveLatency(entry, result, evidence, latencyProbe);
-            evidence.result.put("diagnostic_delivery", "The aggregate histogram includes events outside the measured window.");
-            evidence.result.put("window_source_events", measured);
-            evidence.result.put("window_settled_delta", settled(control) - observedWarm[0]);
         }
+    }
+
+    private static void markCopyTargetFrontier(int submitted, BenchmarkTargetLimit.TargetWindow targetWindow,
+            BenchmarkTargetLimit limit, int delay, Evidence evidence) {
+        if (submitted >= 0) evidence.result.put("source_at_frontier", submitted);
+        evidence.window(targetWindow == null ? "drain" : "target-frontier");
+        try (BenchmarkTargetLimit cleanup = limit) {
+            if (targetWindow != null) {
+                evidence.result.put("target_frontier_requested_epoch_ms", System.currentTimeMillis());
+                var frontier = targetWindow.countThroughBoundary();
+                evidence.result.put("target_frontier_marker_write_nanos", frontier.markerWriteNanos());
+                evidence.result.put("target_frontier_cursor_read_nanos", frontier.cursorReadNanos());
+                evidence.result.put("target_frontier_events_read", frontier.eventsRead());
+                if (frontier.error() != null) {
+                    throw new Unverified(frontier.error());
+                }
+                evidence.result.put("target_majority_visible_before_drain", frontier.eventsRead());
+            }
+            if (limit != null) {
+                evidence.result.put("target_delay_millis", delay);
+                evidence.result.put("target_commands_delayed", limit.release());
+                evidence.result.put("target_limit_released_epoch_ms", System.currentTimeMillis());
+            }
+        }
+        if (submitted >= 0) evidence.window("recovery");
     }
 
     private static void recordLiveLatency(BsonDocument entry, MongoWorkloadGenerator.Live run, Evidence evidence,

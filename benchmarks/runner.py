@@ -14,6 +14,7 @@ import uuid
 import baseline
 import catalog as definitions
 import report
+import pressure
 import workloads
 
 
@@ -308,6 +309,7 @@ def run_entries(entries, binding, args, manifest=None):
                 done.set()
                 sampler.join(timeout=8)
     results = []
+    pressure_limits = definitions.read_json(pressure.LIMITS)["limits"]
     for entry in entries:
         case = entry["case"]
         for repeat in range(1, entry["repeats"] + 1):
@@ -315,7 +317,10 @@ def run_entries(entries, binding, args, manifest=None):
             file = output / relative
             if file.is_file():
                 try:
-                    results.append(definitions.read_json(file))
+                    row = definitions.read_json(file)
+                    pressure.evaluate(row, entry, pressure_limits,
+                                      manifest["environment"] if manifest else row.get("environment_profile"))
+                    results.append(row)
                     continue
                 except (OSError, ValueError):
                     status, reason = "measurement-incomplete", "Could not read the raw result file"
