@@ -408,6 +408,99 @@ class SrsReplicaRuntimeQualificationIT {
         }
     }
 
+
+    @Test
+    void pinnedDeltaModeLosesTheDistinctionBetweenTheSameAssignmentWithAndWithoutRemoval() {
+        String databaseName = "srs_delta_" + java.util.UUID.randomUUID().toString().substring(0, 8);
+        String input = SharedMongo.replicaSetUrl(databaseName);
+        String output = SharedMongo.replicaSetUrl(databaseName + "_out");
+        try (var storage = PreparedNativeStore.create();
+                var source = MongoClients.create(input);
+                var target = MongoClients.create(output);
+                var cache = MongoClients.create(storage.cacheUri());
+                var server = Tiers.REAL_PROCESS.launch(storage)) {
+            var database = source.getDatabase(databaseName);
+            var orders = database.getCollection(ORDERS);
+            var labels = java.util.stream.IntStream.rangeClosed(1, 24).boxed().toList();
+            orders.insertMany(List.of(
+                    row(1, "before").append("optional", "keep").append("labels", labels),
+                    row(2, "before").append("optional", "keep").append("labels", labels),
+                    row(3, "before").append("optional", "keep").append("labels", labels),
+                    row(4, "before").append("optional", "keep").append("labels", labels)));
+            database.getCollection(ITEMS).insertOne(row(1, "sibling"));
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+            var definitions = workspace(input, databaseName, output, databaseName + "_out");
+            definitions.computeIfPresent(PIPELINE + ".tap.yml", (file, yaml) -> yaml.replace("srs: true }",
+                    "srs: true, nodeConfig: {preImage: false, enableFillingModifiedData: false} }"));
+            control.apply(definitions);
+            control.discoverSchema(SOURCE, "mongodb", Map.of("uri", input, "database", databaseName, "preImage", false));
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            String defaultCapture = (String) control.srsDetails(SOURCE, "").get("capture");
+            var cacheDatabase = cache.getDatabase(storage.cacheDatabase());
+            var chains = SystemCollections.SRS_CHAINS.on(cacheDatabase);
+            var chain = Await.answered("the capture with explicit delta-only settings", WAIT,
+                    () -> java.util.Optional.ofNullable(chains.find(new Document("captureId", new Document("$ne", defaultCapture))).first()));
+            var targets = target.getDatabase(databaseName + "_out").getCollection(ORDERS);
+            Await.until("the Copy on the explicit binding to finish its snapshot", WAIT,
+                    () -> targets.countDocuments() == 4, () -> control.failure(PIPELINE).toString());
+
+            var assignment = new Document("$set", new Document("name", "same"));
+            try (var changes = orders.watch(List.of(new Document("$match", new Document("operationType", "update")))).cursor()) {
+                assertThat(orders.updateOne(new Document("_id", 1), assignment).getModifiedCount()).isOne();
+                var assignmentAndRemoval = new Document(assignment).append("$unset", new Document("optional", ""));
+                assertThat(orders.updateOne(new Document("_id", 2), assignmentAndRemoval).getModifiedCount()).isOne();
+                assertThat(orders.updateOne(new Document("_id", 3),
+                        new Document("$set", new Document("optional", null))).getModifiedCount()).isOne();
+                var assignmentAndTruncation = new Document("$set", new Document("name", "same")
+                        .append("labels", new Document("$slice", List.of("$labels", 23))));
+                assertThat(orders.updateOne(new Document("_id", 4),
+                        List.of(assignmentAndTruncation)).getModifiedCount()).isOne();
+                var first = Await.answered("the server's assignment", WAIT, () -> java.util.Optional.ofNullable(changes.tryNext()));
+                var second = Await.answered("the server's assignment with removal", WAIT,
+                        () -> java.util.Optional.ofNullable(changes.tryNext()));
+                var explicitNull = Await.answered("the server's explicit null", WAIT,
+                        () -> java.util.Optional.ofNullable(changes.tryNext()));
+                var truncation = Await.answered("the server's assignment with array truncation", WAIT,
+                        () -> java.util.Optional.ofNullable(changes.tryNext()));
+                assertThat(first.getUpdateDescription().getUpdatedFields()).isEqualTo(second.getUpdateDescription().getUpdatedFields());
+                assertThat(first.getUpdateDescription().getRemovedFields()).isEmpty();
+                assertThat(second.getUpdateDescription().getRemovedFields()).containsExactly("optional");
+                assertThat(explicitNull.getUpdateDescription().getUpdatedFields().get("optional").isNull()).isTrue();
+                assertThat(truncation.getUpdateDescription().getUpdatedFields()).isEqualTo(first.getUpdateDescription().getUpdatedFields());
+                assertThat(truncation.getUpdateDescription().getRemovedFields()).isEmpty();
+                assertThat(truncation.getUpdateDescription().getTruncatedArrays())
+                        .singleElement().satisfies(change -> {
+                            assertThat(change.getField()).isEqualTo("labels");
+                            assertThat(change.getNewSize()).isEqualTo(23);
+                        });
+            }
+
+            var events = SystemCollections.SRS_EVENTS.on(cacheDatabase);
+            var ring = io.tapstate.runtime.srs.SrsRingbuffer.ringName(chain.getString("_id"), ORDERS);
+            var updates = new Document("op", "u").append("_id.ring", ring);
+            Await.until("all four updates in durable SRS", WAIT, () -> events.countDocuments(updates) == 4,
+                    () -> String.valueOf(events.countDocuments(updates)));
+            List<Document> stored = events.find(updates).sort(new Document("_id.seq", 1)).into(new java.util.ArrayList<>());
+            assertThat(stored).hasSize(4);
+            assertThat(stored.get(0).get("after", Document.class)).containsOnly(
+                    Map.entry("_id", 1L), Map.entry("name", "same"));
+            assertThat(stored.get(1).get("after", Document.class)).containsOnly(
+                    Map.entry("_id", 2L), Map.entry("name", "same"));
+            assertThat(stored.get(3).get("after", Document.class)).containsOnly(
+                    Map.entry("_id", 4L), Map.entry("name", "same"));
+            assertThat(stored.get(0).get("before")).isEqualTo(stored.get(1).get("before"));
+            assertThat(stored.get(0).get("before")).isEqualTo(stored.get(3).get("before"));
+            assertThat(stored.get(2).get("after", Document.class)).containsEntry("optional", null);
+            assertThat(orders.find(new Document("_id", 1)).first()).containsEntry("optional", "keep");
+            assertThat(orders.find(new Document("_id", 2)).first()).doesNotContainKey("optional");
+            assertThat(orders.find(new Document("_id", 3)).first()).containsEntry("optional", null);
+            assertThat(orders.find(new Document("_id", 1)).first().getList("labels", Integer.class)).hasSize(24);
+            assertThat(orders.find(new Document("_id", 4)).first().getList("labels", Integer.class)).hasSize(23);
+        }
+    }
+
     private static long applied(Map<String, Object> status) {
         return status.get("appliedThrough") instanceof Number position ? position.longValue() : -1;
     }
