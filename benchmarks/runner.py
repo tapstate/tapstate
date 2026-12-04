@@ -179,6 +179,9 @@ def checked_entries(entries):
         if not implemented(case):
             raise ValueError(f"{case['id']}: execution is pending")
         for name in LOAD_DEFAULTS:
+            if (name == "backlog_events" and case["mode"] == "backlog-throughput"
+                    and entry.get("scale") == "formal" and type(entry[name]) is int and entry[name] == 0):
+                continue
             if name != "mix" and (type(entry[name]) is not int or not 1 <= entry[name] <= MAX_FIXTURE_INTEGER):
                 raise ValueError(f"--{name.replace('_', '-')} must fit a positive signed 32-bit integer")
         if case["id"] == JOIN_LATE_DIMENSION and entry["rows"] < late_dimension_minimum_rows(entry):

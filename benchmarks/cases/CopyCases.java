@@ -4,7 +4,7 @@ import io.tapstate.benchmarks.PerfCase;
 
 @PerfCase(
         id = "copy.snapshot.basic.small",
-        version = 1,
+        version = 2,
         description = "Copy a bounded source collection and compare exact target rows.",
         group = "copy",
         operators = {},
@@ -21,7 +21,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "copy.snapshot.basic.standard",
-        version = 1,
+        version = 2,
         description = "Copy a bounded source collection and compare exact target rows.",
         group = "copy",
         operators = {},
@@ -38,7 +38,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "copy.snapshot.basic.wide",
-        version = 2,
+        version = 3,
         description = "Copy a bounded source collection and compare exact target rows.",
         group = "copy",
         operators = {},
@@ -57,7 +57,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "copy.snapshot.basic.large",
-        version = 2,
+        version = 3,
         description = "Copy a bounded source collection and compare exact target rows.",
         group = "copy",
         operators = {},
@@ -76,7 +76,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "copy.live.basic.standard",
-        version = 1,
+        version = 2,
         description = "Measure event-to-acknowledgement latency for copy with live insert, update and delete.",
         group = "copy",
         operators = {},
@@ -93,7 +93,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "copy.backlog.fixed-iud.standard",
-        version = 1,
+        version = 2,
         description = "Measure catch-up for copy against a fixed insert, update and delete backlog.",
         group = "copy",
         operators = {},
@@ -110,7 +110,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "copy.snapshot.dummy-baseline.standard",
-        version = 1,
+        version = 2,
         description = "Measure the real Dummy-to-Dummy no-transform baseline.",
         group = "copy",
         operators = {},
@@ -128,7 +128,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "copy.live.handoff.standard",
-        version = 1,
+        version = 2,
         description = "Witness a lossless snapshot-to-CDC transition.",
         group = "copy",
         operators = {},
@@ -146,7 +146,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "copy.live.slow-target.large",
-        version = 2,
+        version = 3,
         description = "Compare unlimited and rate-limited target writes under fixed injection.",
         group = "copy",
         operators = {},

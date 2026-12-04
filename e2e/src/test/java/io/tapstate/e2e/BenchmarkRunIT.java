@@ -467,7 +467,17 @@ class BenchmarkRunIT {
             if (memory) {
                 jvmOptions.add("-Xlog:gc:file=" + folder.resolve("gc.log") + ":timemillis,uptime,level,tags");
             }
-            try (var storage = PreparedNativeStore.create()) {
+            try (var storage = PreparedNativeStore.create();
+                    var pressureClient = text(entry, "scale").equals("formal") && !text(definition, "phase").equals("snapshot")
+                            ? MongoClients.create(storage.cacheUri()) : null) {
+                if (pressureClient != null) {
+                    var cache = pressureClient.getDatabase(storage.cacheDatabase());
+                    var tables = java.util.Set.copyOf(rowCounts.keySet());
+                    evidence.pressure = new BenchmarkCdcPressure(evidence,
+                            () -> RelationalNestWindow.frontiers(cache, tables),
+                            number(entry, "rate"), number(entry, "measurement_seconds"));
+                    generator.observePressure(evidence.pressure);
+                }
                 var server = RealProcessServer.startPreparedInJvm(storage.configurationUri(), jvmOptions,
                         ignored -> List.of("--tapstate.connectors.seed-dir=" + seeds));
                 var log = folder.resolve("op.log");
@@ -702,31 +712,22 @@ class BenchmarkRunIT {
                     () -> control.state(PIPELINE).filter(PipelineState.STOPPED::equals).isPresent());
             var retained = target.find().sort(Sorts.ascending("_id")).into(new ArrayList<>());
             evidence.stage = "prewrite";
-            long prewrite = System.nanoTime();
-            var backlog = prepared.prewrite(number(entry, "backlog_events"), mix, null);
-            evidence.result.put("source_batch", phase(backlog.batch()));
-            evidence.phase("prewrite", prewrite);
-            if (!backlog.batch().complete()) {
-                throw new Unverified("The source backlog did not match the submitted history");
-            }
-            if (!retained.equals(target.find().sort(Sorts.ascending("_id")).into(new ArrayList<>()))) {
-                throw new AssertionError("Stopped pipeline changed target state during backlog prewrite");
-            }
+            var replay = replayBacklog(entry, prepared, control, mix, evidence, backlogProbe, () -> {
+                if (!retained.equals(target.find().sort(Sorts.ascending("_id")).into(new ArrayList<>()))) {
+                    throw new AssertionError("Stopped pipeline changed target state during backlog prewrite");
+                }
+                if (!resume.equals(control.resumePoint(PIPELINE))) {
+                    control.writeBackPosition(PIPELINE, resume.get("chainId"), resume.get("token"));
+                }
+                if (!resume.equals(control.resumePoint(PIPELINE))) {
+                    throw new Unverified("The confirmed pre-batch position was not restored");
+                }
+                evidence.result.put("resumed_from_retained_position", true);
+            });
+            var backlog = replay.backlog();
             int events = backlog.batch().streams().get(RECORDS).observed().total();
-            evidence.stage = "resume-position";
-            var retainedPosition = control.resumePoint(PIPELINE);
-            if (!resume.equals(retainedPosition)) {
-                control.writeBackPosition(PIPELINE, resume.get("chainId"), resume.get("token"));
-            }
-            if (!resume.equals(control.resumePoint(PIPELINE))) {
-                throw new Unverified("The confirmed pre-batch position was not restored");
-            }
-            evidence.result.put("resumed_from_retained_position", resume.equals(retainedPosition));
-            evidence.stage = "catch-up";
-            if (backlogProbe != null) backlogProbe.start();
-            var clockStart = BenchmarkClock.sample();
+            var clockStart = replay.start();
             long catchup = clockStart.beforeNanos();
-            control.lifecycle(PIPELINE, LifecycleVerb.START);
             settleExpected(entry, control, events);
             waitFor(entry, "zero snapshot rows in the catch-up run",
                     () -> Long.valueOf(0).equals(control.snapshotRowsRead(PIPELINE).get(RECORDS)));
@@ -748,6 +749,31 @@ class BenchmarkRunIT {
                 evidence.result.put("latency_probe_error", "Probe window or drain did not complete");
                 latencyProbe.start();
             }
+            java.util.function.IntConsumer markFrontier = submitted -> {
+                if (submitted >= 0) evidence.result.put("source_at_frontier", submitted);
+                evidence.window(targetWindow == null ? "drain" : "target-frontier");
+                observedBeforeDrain[0] = settled(control) - observedWarm[0];
+                try (BenchmarkTargetLimit cleanup = limit) {
+                    if (targetWindow != null) {
+                        evidence.result.put("target_frontier_requested_epoch_ms", System.currentTimeMillis());
+                        var frontier = targetWindow.countThroughBoundary();
+                        evidence.result.put("target_frontier_marker_write_nanos", frontier.markerWriteNanos());
+                        evidence.result.put("target_frontier_cursor_read_nanos", frontier.cursorReadNanos());
+                        evidence.result.put("target_frontier_events_read", frontier.eventsRead());
+                        if (frontier.error() != null) {
+                            throw new Unverified(frontier.error());
+                        }
+                        evidence.result.put("target_majority_visible_before_drain", frontier.eventsRead());
+                    }
+                    if (limit != null) {
+                        evidence.result.put("target_delay_millis", delay);
+                        evidence.result.put("target_commands_delayed", limit.release());
+                        evidence.result.put("target_limit_released_epoch_ms", System.currentTimeMillis());
+                    }
+                }
+            };
+            boolean recoveryWindow = evidence.pressure != null && targetWindow != null;
+            if (recoveryWindow) evidence.pressure.atTargetFrontier(markFrontier, limit != null);
             var result = prepared.injectWithWarmupReport(
                     new MongoWorkloadGenerator.LiveWindow(rate, Duration.ofSeconds(warmup), Duration.ofSeconds(measure)),
                     mix, null, report -> {
@@ -763,25 +789,11 @@ class BenchmarkRunIT {
                         }
                         evidence.window("measurement");
                     }, () -> {
-                        evidence.window(targetWindow == null ? "drain" : "target-frontier");
-                        observedBeforeDrain[0] = settled(control) - observedWarm[0];
-                        try (BenchmarkTargetLimit cleanup = limit) {
-                            if (targetWindow != null) {
-                                evidence.result.put("target_frontier_requested_epoch_ms", System.currentTimeMillis());
-                                var frontier = targetWindow.countThroughBoundary();
-                                evidence.result.put("target_frontier_marker_write_nanos", frontier.markerWriteNanos());
-                                evidence.result.put("target_frontier_cursor_read_nanos", frontier.cursorReadNanos());
-                                evidence.result.put("target_frontier_events_read", frontier.eventsRead());
-                                if (frontier.error() != null) {
-                                    throw new Unverified(frontier.error());
-                                }
-                                evidence.result.put("target_majority_visible_before_drain", frontier.eventsRead());
-                            }
-                            if (limit != null) {
-                                evidence.result.put("target_delay_millis", delay);
-                                evidence.result.put("target_commands_delayed", limit.release());
-                                evidence.result.put("target_limit_released_epoch_ms", System.currentTimeMillis());
-                            }
+                        if (!recoveryWindow) markFrontier.accept(-1);
+                        else if (!evidence.result.containsKey("source_at_frontier")) {
+                            throw new Unverified("The target frontier was not observed during injection");
+                        } else {
+                            observedBeforeDrain[0] = settled(control) - observedWarm[0];
                         }
                         evidence.window("drain");
                     });
@@ -795,8 +807,9 @@ class BenchmarkRunIT {
             if (limit != null) {
                 long delayed = (long) evidence.result.get("target_commands_delayed");
                 long majorityVisible = (long) evidence.result.get("target_majority_visible_before_drain");
-                evidence.result.put("source_minus_target_at_frontier_marker", measured - majorityVisible);
-                if (delayed <= 0 || majorityVisible >= measured) {
+                long sourceAtMarker = ((Number) evidence.result.getOrDefault("source_at_frontier", measured)).longValue();
+                evidence.result.put("source_minus_target_at_frontier_marker", sourceAtMarker - majorityVisible);
+                if (delayed <= 0 || majorityVisible >= sourceAtMarker) {
                     throw new Unverified("The target-only delay did not prove an acknowledgement deficit");
                 }
             }
@@ -1154,6 +1167,37 @@ class BenchmarkRunIT {
         }
     }
 
+    private record BacklogReplay(MongoWorkloadGenerator.Backlog backlog, BenchmarkClock.Sample start) {}
+
+    private static BacklogReplay replayBacklog(BsonDocument entry, MongoWorkloadGenerator.Prepared prepared,
+            ControlPlane control, WorkloadRecipe.Mix mix, Evidence evidence, BenchmarkBacklogProbe probe,
+            Runnable verifyStopped) {
+        long prewrite = System.nanoTime();
+        var start = new java.util.concurrent.atomic.AtomicReference<BenchmarkClock.Sample>();
+        Runnable resume = () -> {
+            evidence.phase("prewrite", prewrite);
+            verifyStopped.run();
+            evidence.stage = "catch-up";
+            if (probe != null) probe.start();
+            start.set(BenchmarkClock.sample());
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+        };
+        MongoWorkloadGenerator.Backlog backlog;
+        if (number(entry, "backlog_events") == 0) {
+            var window = new MongoWorkloadGenerator.LiveWindow(number(entry, "rate"),
+                    Duration.ofSeconds(number(entry, "warmup_seconds")), Duration.ofSeconds(number(entry, "measurement_seconds")));
+            backlog = prepared.pacedBacklog(window, mix, resume);
+        } else {
+            backlog = prepared.prewrite(number(entry, "backlog_events"), mix, null);
+            if (backlog.batch().complete()) resume.run();
+        }
+        evidence.result.put("source_batch", phase(backlog.batch()));
+        if (!backlog.batch().complete() || start.get() == null) {
+            throw new Unverified("Source history for the backlog or resume boundary was incomplete");
+        }
+        return new BacklogReplay(backlog, start.get());
+    }
+
     private static void operatorBacklog(BsonDocument entry, MongoWorkloadGenerator.Prepared prepared, ControlPlane control,
             MongoDatabase source, MongoDatabase target, BenchmarkOperators operators, Evidence evidence,
             Map<String, BsonDocument> initial, WorkloadRecipe.Mix mix, BenchmarkBacklogProbe backlogProbe) {
@@ -1165,33 +1209,24 @@ class BenchmarkRunIT {
             throw new Unverified("The stopped operator has no persisted pre-batch position");
         }
         evidence.stage = "prewrite";
-        long prewrite = System.nanoTime();
-        var backlog = prepared.prewrite(number(entry, "backlog_events"), mix, null);
-        evidence.phase("prewrite", prewrite);
-        evidence.result.put("source_batch", phase(backlog.batch()));
-        if (!backlog.batch().complete()) {
-            throw new Unverified("The source operator backlog did not match its declared history");
-        }
-        String unconsumed = BenchmarkOperatorOracle.difference(operators, target, initial);
-        if (unconsumed != null) {
-            throw new AssertionError("Stopped operator changed the pre-batch target state: " + unconsumed);
-        }
-        var expected = operators.expected(source);
-        var retained = operatorPositions(control, operators.mutableInputs(), "resumeFrom");
-        for (var chain : resume.entrySet()) {
-            if (!chain.getValue().equals(retained.get(chain.getKey()))) {
-                control.writeBackPosition(PIPELINE, chain.getKey(), chain.getValue());
+        var replay = replayBacklog(entry, prepared, control, mix, evidence, backlogProbe, () -> {
+            if (BenchmarkOperatorOracle.difference(operators, target, initial) != null) {
+                throw new AssertionError("Stopped operator changed the pre-batch target state");
             }
-        }
-        if (!resume.equals(operatorPositions(control, operators.mutableInputs(), "resumeFrom"))) {
-            throw new Unverified("The operator did not retain the confirmed pre-batch position");
-        }
-
-        evidence.stage = "catch-up";
-        if (backlogProbe != null) backlogProbe.start();
-        var clockStart = BenchmarkClock.sample();
+            var retained = operatorPositions(control, operators.mutableInputs(), "resumeFrom");
+            for (var chain : resume.entrySet()) {
+                if (!chain.getValue().equals(retained.get(chain.getKey()))) {
+                    control.writeBackPosition(PIPELINE, chain.getKey(), chain.getValue());
+                }
+            }
+            if (!resume.equals(operatorPositions(control, operators.mutableInputs(), "resumeFrom"))) {
+                throw new Unverified("The operator did not retain the confirmed pre-batch position");
+            }
+        });
+        var backlog = replay.backlog();
+        var clockStart = replay.start();
         long start = clockStart.beforeNanos();
-        control.lifecycle(PIPELINE, LifecycleVerb.START);
+        var expected = operators.expected(source);
         awaitOperatorPhase(entry, control, target, operators, expected, Map.of(), backlog.batch(),
                 initial.equals(expected) ? -1 : 0);
         evidence.phase("catch_up_observed", start);
@@ -1719,6 +1754,7 @@ class BenchmarkRunIT {
     }
 
     static final class Evidence {
+        private BenchmarkCdcPressure pressure;
         final BsonDocument request;
         final Map<String, Object> result = new LinkedHashMap<>();
         final Map<String, Long> phases = new LinkedHashMap<>();

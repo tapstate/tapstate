@@ -5,6 +5,7 @@ from statistics import median
 import baseline as baseline_schema
 import catalog
 import verdict
+import pressure
 
 CASE_CONDITIONS = baseline_schema.CASE_CONDITIONS
 ARM_CONDITIONS = ("effective_input_rows", "mongo_topology", "target_delay_millis", "database_conditions",
@@ -64,6 +65,7 @@ def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch
             else:
                 rows[key] = row
     results = []
+    pressure_limits = catalog.read_json(pressure.LIMITS)["limits"]
     for key, entry in expected.items():
         fallback = {"case_id": key[0], "case_version": entry["case"]["case_version"],
                     "repeat": key[1], "status": "missing"}
@@ -84,6 +86,15 @@ def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch
                 if row.get("reason"):
                     row["reason_before_memory_failure"] = row["reason"]
                 row.update(status="failed", last_stage="memory", reason=failures[0]["reason"])
+        if (row["status"] == "completed" and entry.get("scale") == "formal"
+                and "fixed_pressure" in entry["case"].get("workload_spec", {})):
+            assessments = pressure.checks(row, entry, pressure_limits, manifest["environment"])
+            row["pressure_checks"] = assessments
+            failed = next((c for c in assessments if c["status"] == "regression"), None)
+            incomplete = next((c for c in assessments if c["status"] not in {"passed", "awaiting-reference"}), None)
+            if failed or incomplete:
+                row.update(status="failed" if failed else "measurement-incomplete", last_stage="cdc-pressure",
+                           reason=(failed or incomplete)["status"])
         if observed is not None and observed["status"] != row["status"]:
             observed["status"] = row["status"]
         comparison = compare(observed, baseline, manifest["environment"])
