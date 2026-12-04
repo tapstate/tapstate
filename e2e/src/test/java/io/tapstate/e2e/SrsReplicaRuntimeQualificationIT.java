@@ -369,7 +369,9 @@ class SrsReplicaRuntimeQualificationIT {
                     () -> control.srsDetails(SOURCE, suffix(ORDERS, capture)).toString());
             long before = applied(control.srsDetails(SOURCE, suffix(ORDERS, capture)));
 
-            try (var changes = orders.watch(List.of(new Document("$match", new Document("operationType", "update"))))
+            var updateFilter = List.of(new Document("$match", new Document("operationType", "update")));
+            try (var changes = orders.watch(updateFilter)
+                    .fullDocument(com.mongodb.client.model.changestream.FullDocument.REQUIRED)
                     .fullDocumentBeforeChange(com.mongodb.client.model.changestream.FullDocumentBeforeChange.REQUIRED).cursor();
                     var session = source.startSession()) {
                 session.withTransaction(() -> {
@@ -385,6 +387,20 @@ class SrsReplicaRuntimeQualificationIT {
                 assertThat(first.getFullDocumentBeforeChange()).containsEntry("name", "before").containsEntry("stage", "initial");
                 assertThat(second.getUpdateDescription().getUpdatedFields().keySet()).containsExactly("stage");
                 assertThat(second.getFullDocumentBeforeChange()).containsEntry("name", "first").containsEntry("stage", "initial");
+                assertThat(first.getFullDocument()).containsEntry("name", "first").containsEntry("stage", "initial");
+                assertThat(second.getFullDocument()).containsEntry("name", "first").containsEntry("stage", "later");
+                assertThat(first.getDocumentKey()).isEqualTo(second.getDocumentKey());
+                assertThat(first.getClusterTime()).isEqualTo(second.getClusterTime());
+                assertThat(first.getResumeToken()).isNotNull().isNotEqualTo(second.getResumeToken());
+                try (var replay = orders.watch(updateFilter)
+                        .fullDocument(com.mongodb.client.model.changestream.FullDocument.REQUIRED)
+                        .fullDocumentBeforeChange(com.mongodb.client.model.changestream.FullDocumentBeforeChange.REQUIRED)
+                        .resumeAfter(first.getResumeToken()).cursor()) {
+                    var next = Await.answered("the exact native post-image after reopening the cursor", WAIT,
+                            () -> java.util.Optional.ofNullable(replay.tryNext()));
+                    assertThat(next.getResumeToken()).isEqualTo(second.getResumeToken());
+                    assertThat(next.getFullDocument()).isEqualTo(second.getFullDocument());
+                }
             }
 
             var events = SystemCollections.SRS_EVENTS.on(cache.getDatabase(storage.cacheDatabase()));
