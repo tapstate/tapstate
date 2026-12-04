@@ -34,7 +34,7 @@ class SrsLogJobRecoveryIT {
     static final String B = "inventory";
     static final List<String> TABLES = List.of(A, B);
 
-    private enum Cut { BETWEEN_TABLE_APPENDS, BEFORE_SOURCE_CHECKPOINT }
+    enum Cut { BETWEEN_TABLE_APPENDS, BEFORE_SOURCE_CHECKPOINT }
 
     @ParameterizedTest(name = "{0}")
     @EnumSource(Cut.class)
@@ -176,12 +176,17 @@ class SrsLogJobRecoveryIT {
         }).sum();
     }
 
-    private record Marker(String table, int id) {}
+    record Marker(String table, int id) {}
 
-    private record HeldBatch(com.sun.jdi.event.EventSet events, Marker first, Marker second, int rows) {}
+    record HeldBatch(com.sun.jdi.event.EventSet events, Marker first, Marker second, int rows) {}
 
     private static HeldBatch awaitMixedBatch(VirtualMachine vm, com.sun.jdi.request.BreakpointRequest request,
             Cut cut) throws Exception {
+        return awaitMixedBatch(vm, request, cut, null, null);
+    }
+
+    static HeldBatch awaitMixedBatch(VirtualMachine vm, com.sun.jdi.request.BreakpointRequest request,
+            Cut cut, String expectedFirst, String expectedSecond) throws Exception {
         long deadline = System.nanoTime() + WAIT.toNanos();
         int observed = 0;
         int longest = 0;
@@ -205,11 +210,12 @@ class SrsLogJobRecoveryIT {
                 var first = (ObjectReference) call(list, thread, "get", "(I)Ljava/lang/Object;", List.of(vm.mirrorOf(0)));
                 String firstTable = table(first);
                 int firstId = oid(first, vm, thread);
-                if (firstTable.equals(currentTable) || firstId < 300) continue;
+                if (firstTable.equals(currentTable) || firstId < 300
+                        || expectedFirst != null && !firstTable.equals(expectedFirst)) continue;
                 for (int i = 1; i < size.value(); i++) {
                     var next = (ObjectReference) call(list, thread, "get", "(I)Ljava/lang/Object;", List.of(vm.mirrorOf(i)));
                     String nextTable = table(next);
-                    if (!firstTable.equals(nextTable))
+                    if (!firstTable.equals(nextTable) && (expectedSecond == null || expectedSecond.equals(nextTable)))
                         return new HeldBatch(events, new Marker(firstTable, firstId), new Marker(nextTable, oid(next, vm, thread)), size.value());
                 }
             }
@@ -231,13 +237,18 @@ class SrsLogJobRecoveryIT {
 
     private static int oid(ObjectReference event, VirtualMachine vm, com.sun.jdi.ThreadReference thread) throws Exception {
         var image = (ObjectReference) event.getValue(event.referenceType().fieldByName("after"));
-        var value = (ObjectReference) call(image, thread, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", List.of(vm.mirrorOf("oid")));
+        String field = "oid";
+        if (image == null) {
+            image = (ObjectReference) event.getValue(event.referenceType().fieldByName("before"));
+            field = "_id";
+        }
+        var value = (ObjectReference) call(image, thread, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", List.of(vm.mirrorOf(field)));
         return ((com.sun.jdi.IntegerValue) call(value, thread, "intValue", "()I", List.of())).value();
     }
 
-    private static long logSequence(Document event) { return event.get("_id", Document.class).getLong("seq"); }
+    static long logSequence(Document event) { return event.get("_id", Document.class).getLong("seq"); }
 
-    private static long frontier(Document checkpoint, String table) {
+    static long frontier(Document checkpoint, String table) {
         return checkpoint.getList("tables", Document.class).stream().filter(row -> table.equals(row.getString("table")))
                 .findFirst().orElseThrow().getLong("sequence");
     }
