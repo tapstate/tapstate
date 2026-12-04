@@ -206,10 +206,17 @@ public record PipelineDraft(
         }
     }
 
-    public record Transform(String id, String type, Map<String, Object> fields) {
+    public record Transform(String id, String type, Map<String, Object> fields, String softDelete) {
+        public Transform(String id, String type, Map<String, Object> fields) {
+            this(id, type, fields, null);
+        }
+
         public Transform {
             requireText(id, "transform id");
             requireText(type, "transform type");
+            if (softDelete != null && !"map".equals(type)) {
+                throw new IllegalArgumentException("softDelete is only supported on Map transforms");
+            }
             fields = copy(fields);
         }
     }
