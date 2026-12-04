@@ -3,11 +3,13 @@
 import argparse
 import fcntl
 import json
+from datetime import datetime
 import os
 import re
 from pathlib import Path
 import subprocess
 import tempfile
+from urllib.parse import urlencode
 
 import nightly_delivery as delivery
 from nightly_notification_intent import message_plan
@@ -24,6 +26,17 @@ def invoke(args):
 
 def github_run(repo, run_id):
     return invoke(['gh', 'api', f'repos/{repo}/actions/runs/{run_id}/attempts/1'])
+
+
+def recent_runs(repo, branch, since):
+    query = urlencode({'branch': branch, 'event': 'workflow_dispatch',
+                       'created': '>=' + since.isoformat(), 'per_page': 100})
+    pages = invoke(['gh', 'api', '--paginate', '--slurp',
+                    f'repos/{repo}/actions/workflows/nightly-batch.yml/runs?{query}'])
+    runs = {run['id']: run for page in pages for run in page['workflow_runs']}
+    if pages and len(runs) < pages[0]['total_count']:
+        raise ValueError('GitHub returned an incomplete batch window. Inspect a shorter interval.')
+    return sorted(runs)
 
 
 def validated_intents(repo, run_id, branch):
@@ -86,7 +99,8 @@ def lark(command, identity, arguments):
 def send(command, identity, message):
     target = message['target']
     flag = '--chat-id' if target['receive_id_type'] == 'chat_id' else '--user-id'
-    return lark(command, identity, ['+messages-send', flag, target['receive_id'], '--text', message['text']])
+    return lark(command, identity, ['+messages-send', flag, target['receive_id'], '--text', message['text'],
+                                    '--idempotency-key', message['key'][:50]])
 
 
 def readback(command, identity, acknowledgement, expected_chat, message):
@@ -102,13 +116,13 @@ def readback(command, identity, acknowledgement, expected_chat, message):
             'text_sha256': message['text_sha256']}
 
 
-def find_group_message(command, identity, chat, message):
+def find_message(command, identity, chat, message):
     data = lark(command, identity, ['+messages-search', '--chat-id', chat, '--query',
-                                   message['text'].splitlines()[0], '--no-reactions', '--page-limit', '2'])
+                                   message['text'].splitlines()[0], '--no-reactions', '--page-all', '--page-limit', '2'])
     matches = [item for item in data['messages'] if item.get('chat_id') == chat
                and item.get('content') == message['text']]
     if len(matches) != 1:
-        raise ValueError('Scheduled Basic group message is missing or duplicated')
+        raise ValueError('The message search did not identify one exact delivery')
     return {'message_id': matches[0]['message_id'], 'chat_id': chat}
 
 
@@ -147,10 +161,8 @@ def deliver_message(args, planned):
             ledger[key]['acknowledgement'] = acknowledgement
             store(args.ledger, ledger)
     acknowledgement = ledger[key].get('acknowledgement')
-    if not owner and acknowledgement is None:
-        acknowledgement = find_group_message(args.lark, args.as_identity, chat, message)
     if acknowledgement is None:
-        raise ValueError(f'Ambiguous Feishu delivery {key} requires readback before retry')
+        acknowledgement = find_message(args.lark, args.as_identity, chat, message)
     receipt = readback(args.lark, args.as_identity, acknowledgement, chat, message)
     ledger = delivery.confirm_readback(ledger, key, receipt)
     store(args.ledger, ledger)
@@ -175,7 +187,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', required=True)
     parser.add_argument('--branch', default='main')
-    parser.add_argument('--run', type=int, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--run', type=int)
+    source.add_argument('--since', type=datetime.fromisoformat, help='Inspect runs created since an ISO-8601 timestamp')
     parser.add_argument('--ledger', type=Path)
     parser.add_argument('--lark', default='lark-cli')
     parser.add_argument('--as-identity', choices=('user', 'bot'), default='user')
@@ -186,12 +200,22 @@ def main():
     args = parser.parse_args()
     if args.send and args.ledger is None:
         parser.error('--send requires a persistent --ledger')
-    messages = list(validated_intents(args.repo, args.run, args.branch))
-    if args.send:
-        dispatch(args, messages)
-    else:
-        for message in messages:
-            print(f"{message['destination']}: {message['text']}")
+    if args.since is not None and args.since.utcoffset() is None:
+        parser.error('--since requires a UTC offset')
+    runs = [args.run] if args.run is not None else recent_runs(args.repo, args.branch, args.since)
+    errors = []
+    for run in runs:
+        try:
+            messages = list(validated_intents(args.repo, run, args.branch))
+            if args.send:
+                dispatch(args, messages)
+            else:
+                for message in messages:
+                    print(f"{message['destination']}: {message['text']}")
+        except (KeyError, OSError, subprocess.SubprocessError, ValueError) as error:
+            errors.append(f'{run}: {type(error).__name__}')
+    if errors:
+        raise SystemExit('Nightly report runs requiring attention: ' + ', '.join(errors))
 
 
 if __name__ == '__main__':

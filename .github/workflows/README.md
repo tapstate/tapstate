@@ -114,8 +114,9 @@ private report. Direct single-suite runs, release runs and reruns do not create
 batch messages. The scheduled Basic report uses the existing Basic group
 webhook. The authorized delivery host uses `consume-nightly-delivery.py` and
 the Feishu CLI to confirm that group message and send and confirm the owner
-reports. The receipt ledger preserves the intended destination and content.
-An ambiguous send requires readback before it can be retried. The webhook
+reports. The delivery host can inspect one run or a time window using the
+same durable receipt ledger. An ambiguous send requires readback before it
+can be retried. The webhook
 also serves already-started legacy batches.
 Performance notifications use their existing channel.
 

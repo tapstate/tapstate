@@ -1,6 +1,7 @@
 """Offline counterexamples for independent Nightly reports and readback."""
 
 import copy
+from datetime import datetime
 import json
 from argparse import Namespace
 import importlib.util
@@ -177,7 +178,7 @@ class TransportTest(DeliveryFixture):
             receipt = {'readback': True, 'message_id': 'om_owner',
                        'target': {'receive_id_type': 'open_id', 'receive_id': 'ou_owner'},
                        'text_sha256': second['text_sha256']}
-            with patch.object(consumer, 'find_group_message', side_effect=subprocess.TimeoutExpired('search', 60)), \
+            with patch.object(consumer, 'find_message', side_effect=subprocess.TimeoutExpired('search', 60)), \
                     patch.object(consumer, 'send', return_value=reply) as send, \
                     patch.object(consumer, 'readback', return_value=receipt):
                 with self.assertRaisesRegex(ValueError, 'basic: TimeoutExpired'):
@@ -188,6 +189,24 @@ class TransportTest(DeliveryFixture):
             ledger = json.loads(args.ledger.read_text())
             self.assertEqual('unknown', ledger[first['key']]['state'])
             self.assertEqual('sent-readback', ledger[second['key']]['state'])
+
+    def test_private_send_uses_a_stable_idempotency_key(self):
+        owner = self.planned()[1]
+        with patch.object(consumer, 'lark') as lark:
+            consumer.send('lark-cli', 'user', owner)
+        args = lark.call_args.args[2]
+        self.assertEqual('--user-id', args[1])
+        self.assertEqual(owner['key'][:50], args[args.index('--idempotency-key') + 1])
+
+    def test_multi_run_window_checks_that_paginated_evidence_is_complete(self):
+        since = datetime.fromisoformat('2026-12-04T01:00:00+08:00')
+        pages = [{'total_count': 2, 'workflow_runs': [{'id': 6}]},
+                 {'total_count': 2, 'workflow_runs': [{'id': 3}]}]
+        with patch.object(consumer, 'invoke', return_value=pages):
+            self.assertEqual([3, 6], consumer.recent_runs('o/r', 'main', since))
+        with patch.object(consumer, 'invoke', return_value=pages[:1]):
+            with self.assertRaisesRegex(ValueError, 'incomplete batch window'):
+                consumer.recent_runs('o/r', 'main', since)
 
     def test_readback_checks_real_chat_and_exact_content(self):
         message = self.planned()[0]
