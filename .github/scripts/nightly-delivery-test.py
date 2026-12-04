@@ -1,0 +1,157 @@
+"""Offline counterexamples for independent Nightly reports and readback."""
+
+import copy
+import importlib.util
+from pathlib import Path
+import unittest
+
+
+SPEC = importlib.util.spec_from_file_location('delivery', Path(__file__).with_name('nightly-delivery.py'))
+delivery = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(delivery)
+
+
+class DeliveryFixture(unittest.TestCase):
+    def setUp(self):
+        self.context = dict(repository='o/r', batch_id='2026-12-04', tested_sha='a' * 40,
+                            attempt=1, purpose='daily', scope='both',
+                            origin=dict(verified=True, kind='scheduled_health', run_id=2))
+        self.destinations = dict(group=dict(receive_id_type='chat_id', receive_id='group'),
+                                 owner=dict(receive_id_type='open_id', receive_id='owner'))
+        self.results = {lane: dict(status='completed', conclusion='success', run_id=3,
+                                   attempt=1, tested_sha='a' * 40, lane=lane,
+                                   batch_id='2026-12-04') for lane in ('basic', 'feature')}
+
+    def planned(self):
+        return delivery.plan(self.context, self.results, self.destinations)
+
+
+class RoutingTest(DeliveryFixture):
+    def test_basic_does_not_wait_for_feature_or_include_feature_result(self):
+        self.results['feature'] = dict(status='in_progress')
+        messages = self.planned()
+        self.assertEqual([('basic', 'group')], [(m['lane'], m['destination']) for m in messages])
+        self.assertEqual({'basic'}, set(messages[0]['results']))
+        self.assertNotIn('Feature', messages[0]['text'])
+        self.destinations.pop('owner')
+        self.assertEqual(messages, self.planned())
+
+    def test_daily_four_combinations_keep_routes_and_stable_identity(self):
+        identities = None
+        for basic in ('success', 'failure'):
+            for feature in ('success', 'failure'):
+                self.results['basic']['conclusion'] = basic
+                self.results['feature']['conclusion'] = feature
+                messages = self.planned()
+                self.assertEqual([('basic', 'group'), ('feature', 'owner')],
+                                 [(m['lane'], m['destination']) for m in messages])
+                keys = [m['key'] for m in messages]
+                identities = identities or keys
+                self.assertEqual(identities, keys)
+
+    def test_manual_full_waits_then_emits_one_private_summary(self):
+        self.context.update(purpose='manual', origin=dict(verified=True, kind='user_dispatch', run_id=4))
+        saved = self.results.pop('feature')
+        self.assertEqual([], self.planned())
+        self.results['feature'] = saved
+        message, = self.planned()
+        self.assertEqual(('both', 'owner'), (message['lane'], message['destination']))
+        self.assertEqual({'basic', 'feature'}, set(message['results']))
+
+    def test_single_manual_release_diagnostic_and_rerun_do_not_notify(self):
+        for purpose, scope, attempt in [('manual', 'basic', 1), ('manual', 'feature', 1),
+                                         ('release', 'both', 1), ('diagnostic', 'both', 1),
+                                         ('daily', 'both', 2)]:
+            with self.subTest(purpose=purpose, scope=scope, attempt=attempt):
+                self.context.update(purpose=purpose, scope=scope, attempt=attempt,
+                                    origin=dict(verified=True, kind='user_dispatch', run_id=4))
+                self.assertEqual([], self.planned())
+
+    def test_unverified_or_wrong_origin_is_rejected(self):
+        for origin in [dict(verified=False, kind='scheduled_health', run_id=2),
+                       dict(verified=True, kind='user_dispatch', run_id=2),
+                       dict(verified=True, kind='scheduled_health')]:
+            self.context['origin'] = origin
+            with self.assertRaises(ValueError):
+                self.planned()
+
+    def test_wrong_source_batch_lane_and_attempt_cannot_supply_results(self):
+        original = copy.deepcopy(self.results['basic'])
+        for changes in [dict(tested_sha='b' * 40), dict(batch_id='2026-12-03'),
+                        dict(lane='feature'), dict(attempt=2), dict(run_id=0)]:
+            with self.subTest(changes=changes):
+                self.results['basic'] = dict(original, **changes)
+                with self.assertRaises(ValueError):
+                    self.planned()
+
+    def test_group_and_owner_ids_must_be_configured_for_the_right_type(self):
+        self.destinations['group']['receive_id_type'] = 'open_id'
+        with self.assertRaises(ValueError):
+            self.planned()
+
+
+class ReceiptTest(DeliveryFixture):
+    def intent(self):
+        return self.planned()[0]
+
+    def receipt(self, message):
+        return dict(readback=True, message_id='message-1', target=message['target'],
+                    text_sha256=message['text_sha256'])
+
+    def test_unknown_after_begin_blocks_blind_resend_across_replanning(self):
+        message = self.intent()
+        queued = delivery.enqueue({}, [message])
+        ledger = delivery.begin_send(queued, message['key'])
+        ledger = delivery.record_failure(ledger, message['key'], 'Response timed out')
+        ledger = delivery.enqueue(ledger, [message])
+        self.assertEqual('unknown', ledger[message['key']]['state'])
+        self.assertEqual('enqueued', queued[message['key']]['state'])
+        with self.assertRaises(ValueError):
+            delivery.begin_send(ledger, message['key'])
+
+    def test_confirmed_absent_failure_allows_retry_and_readback_finishes_it(self):
+        message = self.intent()
+        ledger = delivery.begin_send(delivery.enqueue({}, [message]), message['key'])
+        ledger = delivery.record_failure(ledger, message['key'], 'Request rejected before send',
+                                         definitely_not_sent=True)
+        self.assertEqual('failed', ledger[message['key']]['state'])
+        ledger = delivery.begin_send(ledger, message['key'])
+        ledger = delivery.confirm_readback(ledger, message['key'], self.receipt(message))
+        self.assertEqual(('sent-readback', 2),
+                         (ledger[message['key']]['state'], ledger[message['key']]['send_attempts']))
+        self.assertEqual(ledger, delivery.confirm_readback(ledger, message['key'], self.receipt(message)))
+        with self.assertRaises(ValueError):
+            delivery.begin_send(ledger, message['key'])
+
+    def test_send_ack_or_wrong_recipient_body_cannot_confirm(self):
+        message = self.intent()
+        ledger = delivery.begin_send(delivery.enqueue({}, [message]), message['key'])
+        valid = self.receipt(message)
+        for changes in [dict(readback=False), dict(message_id=''), dict(text_sha256='b'*64),
+                        dict(target=self.destinations['owner'])]:
+            with self.subTest(changes=changes):
+                with self.assertRaises(ValueError):
+                    delivery.confirm_readback(ledger, message['key'], dict(valid, **changes))
+
+    def test_reusing_identity_with_changed_conclusion_requires_reconciliation(self):
+        message = self.intent()
+        ledger = delivery.enqueue({}, [message])
+        self.results['basic']['conclusion'] = 'failure'
+        changed = self.intent()
+        self.assertEqual(message['key'], changed['key'])
+        with self.assertRaises(ValueError):
+            delivery.enqueue(ledger, [changed])
+
+    def test_feature_confirmation_does_not_confirm_basic(self):
+        messages = self.planned()
+        ledger = delivery.enqueue({}, messages)
+        for message in messages:
+            ledger = delivery.begin_send(ledger, message['key'])
+        feature = messages[1]
+        ledger = delivery.confirm_readback(ledger, feature['key'], self.receipt(feature))
+        self.assertEqual('unknown', ledger[messages[0]['key']]['state'])
+        self.assertEqual('sent-readback', ledger[feature['key']]['state'])
+
+
+if __name__ == '__main__':
+    unittest.main()
