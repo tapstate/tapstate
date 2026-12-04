@@ -211,7 +211,13 @@ final class ThreeLayerStorePort implements StorePort {
     private Optional<CapturePreparation> sharedDescriptor(PipelineIntentScope original,
             io.tapstate.core.model.SourceResource source, SourceCaptureResolution canonical,
             java.util.function.Function<String, Optional<CapturePreparation>> read, Supplier<SrsStores> stores) {
-        var binding = captureBinding(original, canonical);
+        return sharedDescriptor(original, source, canonical, captureBinding(original, canonical), read, stores);
+    }
+
+    private Optional<CapturePreparation> sharedDescriptor(PipelineIntentScope original,
+            io.tapstate.core.model.SourceResource source, SourceCaptureResolution canonical,
+            ConnectorRunBindings.Binding binding,
+            java.util.function.Function<String, Optional<CapturePreparation>> read, Supplier<SrsStores> stores) {
         if (binding == null) {
             var legacy = LegacySharedCapture.find(original, canonical, read, () -> stores.get().consumers());
             if (legacy.isPresent()) return legacy.map(LegacySharedCapture.Retained::preparation);
@@ -806,11 +812,19 @@ final class ThreeLayerStorePort implements StorePort {
     Optional<ConsumerOffset> sharedSinkOffset(PlanningScope reading, io.tapstate.core.model.SourceResource source,
             SourceCaptureResolution canonical) {
         var original = reading.scope();
+        var binding = captureBinding(original, canonical);
+        if (binding != null && binding.captureId() == null) {
+            // The authored shared route can precede its handoff. Observe the last committed direct route.
+            return bound.cache().retainedSourceRoutes(original, this::active).directChannels().stream()
+                    .filter(channel -> canonical.sourceId().equals(channel.context().sourceId()))
+                    .findFirst()
+                    .map(channel -> bound.cache().directChannels(business(), this::active).load(channel.context()).cursor());
+        }
         Supplier<SrsStores> stores = () -> bound.cache().srs(business(), this::active);
-        var prepared = sharedDescriptor(original, source, canonical,
+        var prepared = sharedDescriptor(original, source, canonical, binding,
                 id -> configuration.capturePreparations().read(business(), id), stores);
         if (prepared.isEmpty()) {
-            requireNoOrphanedCapture(canonical, captureId(captureBinding(original, canonical), canonical), stores);
+            requireNoOrphanedCapture(canonical, captureId(binding, canonical), stores);
             return Optional.empty();
         }
         // The cursor snapshot proves its own attachment, generation and checkpoint dependencies.
