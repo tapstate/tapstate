@@ -535,10 +535,10 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                         "Could not reconcile the key move interval before stopping {0}: {1}", id(), unavailable.code().code());
             }
         }
-        if (capture == null && run == null && pass.displacedExecution() > 0
+        if (run == null && pass.displacedCaptureFenceUnknown(original)
                 && captures instanceof ScopedPipelineCaptureCoordinator scoped) {
-            // An absent Jet handle cannot supply the old capture fence. The successor may retire only
-            // local sessions in the original scope at or below its admitted fence.
+            // An absent Jet handle can leave Stop holding a successor's fence for the displaced execution.
+            // Retire local sessions in this scope only within the admitted command's fence.
             stopStep(trackOnStopWorker, "ScopedPipelineCaptureCoordinator.retireScope",
                     () -> scoped.retireScope(pass.scope(), command));
             require();

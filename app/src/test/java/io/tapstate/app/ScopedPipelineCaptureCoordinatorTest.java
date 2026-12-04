@@ -348,6 +348,43 @@ class ScopedPipelineCaptureCoordinatorTest {
     private static final WorkloadOwner OWNER=new WorkloadOwner("node","boot");
     private static final WorkloadClaimFence PIPELINE=new WorkloadClaimFence(new WorkloadClaimKey("cluster",WorkloadClaimType.PIPELINE_ACTUATION,"flow"),OWNER,2,3,1);
     private static final ExecutionFence ORIGINAL=new ExecutionFence(SCOPE,PIPELINE);
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void stopClosesTheDisplacedCaptureWhenTheJetJobIsAbsent(boolean retainedStop) {
+        try (var f = new Fixture()) {
+            var original = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            original.startCapture("flow", f.snapshot(), f.models());
+            assertThat(original.isCapturing("flow")).isTrue();
+
+            long firstSuccessor = PIPELINE.claimGeneration() + 1;
+            var successor = new WorkloadClaim(PIPELINE.key(), OWNER, retainedStop ? firstSuccessor + 1 : firstSuccessor,
+                    PIPELINE.executionGeneration(), PIPELINE.topologyRevision(), Instant.now().plusSeconds(60),
+                    PIPELINE.executionGeneration(), PIPELINE.claimGeneration(), Set.of(OWNER.nodeId()), 0, false);
+            var intent = new PipelineIntentSnapshot(SCOPE, 2, new DesiredState("flow", PipelineState.STOPPED, "hash", false));
+            var pass = new PipelineConvergencePass(intent, successor, f.pipelines, () -> {}, ignored -> {});
+            var engine = mock(io.tapstate.runtime.engine.Engine.class);
+            when(engine.captureRun("flow")).thenReturn(Optional.empty());
+            var ownership = mock(PipelineActuationOwnership.class);
+            when(ownership.proveClaim(SCOPE, WorkloadClaimFence.from(successor))).thenReturn(true);
+            var ports = new ScopedEngineLifecycleActuator.Ports((manifest, capacities, members, guard) -> {},
+                    ignored -> {}, (stopped, manifest) -> {}, (fixed, command) -> ExecutionPlanRecorder.NONE);
+            var actuator = new ScopedEngineLifecycleActuator(pass, engine, mock(DagSource.class), f.coordinator,
+                    ownership, "cache", ConnectorReadiness.NONE, Clock.systemUTC(), ports,
+                    new ScopedEngineLifecycleActuator.Submissions());
+
+            var subject = actuator.stopSubject("flow");
+            if (retainedStop) {
+                var reservedFence = new WorkloadClaimFence(PIPELINE.key(), OWNER, firstSuccessor,
+                        PIPELINE.executionGeneration(), PIPELINE.topologyRevision());
+                subject = new StopReservation.Subject(null, SCOPE, reservedFence);
+            }
+            actuator.bindStopSubject("flow", subject);
+            assertThat(actuator.closeForStop("flow", false)).isTrue();
+            assertThat(original.isCapturing("flow")).as("the displaced local capture must close before Stop completes").isFalse();
+        }
+    }
+
     @Test void aLostCaptureReleasesItsOriginalClaimOnlyAfterItsPhysicalReaderClosed() {
         try(var f=new Fixture(List.of("input"),1,ReadMode.SNAPSHOT_ONLY,Duration.ofMillis(100))) {
             f.rowCount.set(32);var unavailable=new TapstateException(IoError.SRS_MODEL_UNAVAILABLE,

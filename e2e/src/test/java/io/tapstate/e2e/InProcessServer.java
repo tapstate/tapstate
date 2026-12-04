@@ -223,6 +223,40 @@ final class InProcessServer implements ServerHandle {
                 .findFirst().orElseThrow().getBean("lifecycleActuator");
     }
 
+    boolean hasLocalCapture(String pipeline) throws ReflectiveOperationException {
+        var captures = field(nativeLifecycleActuator(), "captureCoordinator");
+        var hasWork = captures.getClass().getDeclaredMethod("hasPipelineWork", String.class);
+        hasWork.setAccessible(true);
+        return (boolean) hasWork.invoke(captures, pipeline);
+    }
+
+    void endJetRunAndClaim(String pipeline) throws Exception {
+        awaitPublishingIdle(convergenceDriver());
+        var actuator = nativeLifecycleActuator();
+        var engine = (io.tapstate.runtime.engine.Engine) field(actuator, "engine");
+        var run = engine.captureRun(pipeline).orElseThrow();
+        var execution = run.operatorManifest().executionIdentity();
+        var scopeAccessor = execution.getClass().getDeclaredMethod("scope");
+        scopeAccessor.setAccessible(true);
+        var scope = (io.tapstate.spi.store.PipelineIntentScope) scopeAccessor.invoke(execution);
+
+        run.cancel();
+        if (!run.awaitTerminal(java.time.Duration.ofSeconds(30))) throw new AssertionError("Jet job did not end");
+        var member = (com.hazelcast.core.HazelcastInstance) field(engine, "member");
+        // Simulate expiry of the terminal Jet result without letting convergence close the local capture.
+        member.getMap(com.hazelcast.jet.impl.JobRepository.JOB_RESULTS_MAP_NAME).delete(run.jobId());
+        if (engine.captureRun(pipeline).isPresent()) throw new AssertionError("Jet still has a handle for " + pipeline);
+
+        var ownership = field(actuator, "actuation");
+        var control = ownership.getClass().getDeclaredMethod("control", io.tapstate.spi.store.PipelineIntentScope.class);
+        control.setAccessible(true);
+        try (var held = (AutoCloseable) control.invoke(ownership, scope)) {
+            var endTenure = held.getClass().getDeclaredMethod("endTenure");
+            endTenure.setAccessible(true);
+            endTenure.invoke(held);
+        }
+    }
+
     /**
      * Stops this server publishing observations, while leaving everything that answers a read alone.
      *

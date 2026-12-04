@@ -42,6 +42,31 @@ class NativeStopCompletionIT {
     private static final String PROCESSOR = "io.tapstate.runtime.srs.SrsSourceProcessor";
     private static final Duration READY = Duration.ofMinutes(2);
 
+    @Test void stopClosesTheDisplacedCaptureAfterTheJetResultExpires(@TempDir Path directory) throws Exception {
+        try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage);
+                var cache = MongoClients.create(storage.cacheUri())) {
+            var running = RunningPipeline.started(server, directory, storage);
+            var control = running.control();
+            String pipeline = running.pipelineId();
+            var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(cache.getDatabase(storage.cacheDatabase()));
+            var key = new Document("_id.resourceId", pipeline).append("_id.resourceType", "PIPELINE_ACTUATION");
+            assertThat(server.stopPublishingObservations()).isOne();
+            var original = claims.find(key).first();
+            server.endJetRunAndClaim(pipeline);
+            assertThat(server.hasLocalCapture(pipeline)).isTrue();
+
+            control.stop(pipeline, false);
+            assertThat(server.publishObservationsOnce()).isOne();
+            Await.until("the successor to publish STOPPED", READY,
+                    () -> control.state(pipeline).filter(PipelineState.STOPPED::equals).isPresent(),
+                    () -> String.valueOf(control.state(pipeline)));
+            var successor = claims.find(key).first();
+            assertThat(successor.getLong("claimGeneration")).isGreaterThan(original.getLong("claimGeneration"));
+            assertThat(successor.getLong("executionClaimGeneration")).isEqualTo(original.getLong("claimGeneration"));
+            assertThat(server.hasLocalCapture(pipeline)).as("the displaced capture at the STOPPED checkpoint").isFalse();
+        }
+    }
+
     @Test void deleteWaitsForStopRecoveryAfterTheCheckpointCommits(@TempDir Path directory) throws Exception {
         try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage);
                 var config = MongoClients.create(storage.configurationUri()); var cache = MongoClients.create(storage.cacheUri())) {
