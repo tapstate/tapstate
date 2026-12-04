@@ -93,6 +93,76 @@ class SrsSourceShutdownRecoveryIT {
         }
     }
 
+    @Test
+    void closingOneSavedSourceKeepsThePeerReaderAndItsPhysicalLogRunning() {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        String peer = SOURCE + "_peer";
+        String a = TABLES.getFirst();
+        String b = TABLES.getLast();
+        try (var fixture = new SrsLogJobRecoveryIT.Fixture();
+                var process = Tiers.REAL_PROCESS.launch(fixture.storage)) {
+            var control = fixture.configure(process, Map.of(b, peer));
+            Await.until("both independent Copies to complete their initial snapshots", WAIT,
+                    () -> TABLES.stream().allMatch(table -> fixture.target.getCollection(table)
+                            .countDocuments(new org.bson.Document("oid", 1)) == 1),
+                    () -> TABLES.stream().map(table -> control.failure(pipeline(table))).toList().toString());
+            assertThat(fixture.documents.miningChainIds()).hasSize(1);
+            String chain = fixture.documents.miningChainIds().iterator().next();
+            String capture = fixture.documents.chain(chain).getString("captureId");
+            assertThat(control.srsDetails(peer, "")).containsEntry("capture", capture);
+            var peerReader = io.tapstate.spi.store.SrsConsumerId.of(pipeline(b), peer).value();
+            fixture.writeMixedBatch(2);
+            Await.until("both Sources to confirm the first shared CDC marker", WAIT,
+                    () -> fixture.sequence(chain, a) >= 0
+                            && sequence(fixture.documents.consumerOffset(chain, peerReader), b) >= 0,
+                    () -> control.failure(pipeline(a)) + " " + control.failure(pipeline(b)));
+
+            control.lifecycle(pipeline(a), LifecycleVerb.PAUSE);
+            Await.until("A to pause before turning off its Source logs", WAIT,
+                    () -> control.state(pipeline(a)).filter(PipelineState.PAUSED::equals).isPresent(),
+                    () -> control.state(pipeline(a)).toString());
+            var original = fixture.documents.chain(chain);
+            long peerAck = sequence(fixture.documents.consumerOffset(chain, peerReader), b);
+            ok(logs(control, fixture, false));
+            assertThat(control.srsDetails(peer, "")).containsEntry("logsEnabled", true);
+            fixture.writeMixedBatch(3);
+            Await.until("the surviving peer to write and confirm the marker", WAIT,
+                    () -> fixture.target.getCollection(b).countDocuments(new org.bson.Document("oid", 3)) == 1
+                            && sequence(fixture.documents.consumerOffset(chain, peerReader), b) > peerAck,
+                    () -> control.failure(pipeline(b)) + " " + control.srsDetails(peer, ""));
+            assertThat(fixture.documents.miningChainIds()).containsExactly(chain);
+            assertThat(fixture.documents.chain(chain)).containsEntry("captureId", capture)
+                    .containsEntry("epoch", original.getLong("epoch")).containsEntry("captureFence", original.get("captureFence"));
+            assertThat(control.state(pipeline(b))).contains(PipelineState.RUNNING);
+
+            ok(logs(control, fixture, true));
+            var kept = fixture.confirmed(chain);
+            control.lifecycle(pipeline(a), LifecycleVerb.RESUME);
+            Await.until("A to consume the peer's retained marker and advance its original ACK", WAIT,
+                    () -> fixture.target.getCollection(a).countDocuments(new org.bson.Document("oid", 3)) == 1
+                            && fixture.sequence(chain, a) > kept.get(a),
+                    () -> control.failure(pipeline(a)) + " " + control.srsDetails(SOURCE, ""));
+            for (String table : TABLES) {
+                var expected = fixture.source.getCollection(table).find().sort(new org.bson.Document("oid", 1))
+                        .map(SrsSourceShutdownRecoveryIT::rowValue).into(new java.util.ArrayList<>());
+                var delivered = fixture.target.getCollection(table).find().sort(new org.bson.Document("oid", 1))
+                        .map(SrsSourceShutdownRecoveryIT::rowValue).into(new java.util.ArrayList<>());
+                assertThat(delivered).containsExactlyElementsOf(expected);
+            }
+        }
+    }
+
+    private static org.assertj.core.groups.Tuple rowValue(org.bson.Document row) {
+        return org.assertj.core.groups.Tuple.tuple(((Number) row.get("oid")).longValue(), row.getString("name"));
+    }
+
+    private static long sequence(org.bson.Document offset, String table) {
+        return offset == null ? -1 : offset.getList("ringDoneThrough", org.bson.Document.class, java.util.List.of()).stream()
+                .filter(position -> table.equals(position.getString("table")))
+                .mapToLong(position -> position.getLong("sequence")).findFirst().orElse(-1);
+    }
+
     private static HttpResponse<String> replica(ControlPlane control, String path, boolean enabled, Long keyVersion) {
         return control.sourceResponse("PUT", path, keyVersion == null ? Map.of("enabled", enabled)
                 : Map.of("enabled", enabled, "expectedKeyVersion", keyVersion), null);

@@ -21,6 +21,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
@@ -288,11 +289,18 @@ class SrsLogJobRecoveryIT {
         }
 
         ControlPlane configure(ServerHandle process) {
+            return configure(process, Map.of());
+        }
+
+        ControlPlane configure(ServerHandle process, Map<String, String> tableSources) {
             for (String table : TABLES) source.getCollection(table).insertOne(row(1, "snapshot"));
             var control = new ControlPlane(process.baseUrl());
             storage.loginAndAwaitBusiness(control);
             control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
             selection(TABLES);
+            var peerSources = Set.copyOf(tableSources.values());
+            for (String peer : peerSources) workspace.put(peer + ".tap.yml", workspace.get("input.tap.yml")
+                    .replace("id: " + SOURCE, "id: " + peer));
             workspace.put("output.tap.yml", """
                     version: tapstate/v1
                     kind: source
@@ -309,9 +317,11 @@ class SrsLogJobRecoveryIT {
                     serve:
                       from: %s
                       sync: [{ source: log_recovery_output }]
-                    """.formatted(pipeline(table), SOURCE, table));
+                    """.formatted(pipeline(table), tableSources.getOrDefault(table, SOURCE), table));
             control.apply(workspace);
-            control.discoverSchema(SOURCE, "mongodb", Map.of("uri", inputUri, "database", source.getName()));
+            var schemaConfig = Map.<String, Object>of("uri", inputUri, "database", source.getName());
+            control.discoverSchema(SOURCE, "mongodb", schemaConfig);
+            for (String peer : peerSources) control.discoverSchema(peer, "mongodb", schemaConfig);
             for (String table : TABLES) control.lifecycle(pipeline(table), LifecycleVerb.START);
             return control;
         }
