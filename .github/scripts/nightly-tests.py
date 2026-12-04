@@ -418,9 +418,30 @@ class ReleaseTest(unittest.TestCase):
                 {'name': 'source', 'conclusion': 'skipped'}],
             2: [{'name': 'source', 'conclusion': 'failure'}],
         }
-        with patch.object(release, 'run_pages', return_value=[daily, failed]), \
+        with patch.object(release, 'run_pages', side_effect=[[], [daily, failed]]), \
                 patch.object(gate, 'attempt_jobs', side_effect=lambda run: jobs[run['id']]):
             self.assertEqual([(failed, False, False)], gate.matching_runs())
+
+    def test_combined_batch_requires_exact_first_attempt_lane_evidence(self):
+        sha = 'a' * 40
+        run = dict(id=3, run_attempt=1, event='workflow_dispatch', head_branch='main',
+                   path=release.BATCH_WORKFLOW, display_title=f'Nightly Test Batch (both) @ {sha}',
+                   status='completed', conclusion='failure')
+        for lane in ('basic', 'feature'):
+            with self.subTest(lane=lane):
+                gate = release.SuiteGate('o/r', 'main', sha, Path('/unused'), lane)
+                aggregate = dict(name=f'{lane} / verify-full-{lane}', conclusion='success')
+                with patch.object(gate, 'attempt_jobs', return_value=[aggregate]), \
+                        patch.object(gate, 'batch_source_record') as read:
+                    valid = dict(schema=1, repository='o/r', run_id=3, attempt=1,
+                                 workflow=release.BATCH_WORKFLOW, lane=lane, event=run['event'],
+                                 profile='full', eligible=True, tested_sha=sha)
+                    read.return_value = valid
+                    self.assertTrue(gate.passed(run))
+                    for change in (dict(attempt=2), dict(tested_sha='b' * 40), dict(profile='partial'),
+                                   dict(run_id=4), dict(lane='other')):
+                        read.return_value = dict(valid, **change)
+                        self.assertFalse(gate.passed(run))
 
     def test_both_missing_suites_are_dispatched_before_polling(self):
         actions = []

@@ -5,11 +5,13 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 
 WORKFLOW = "nightly-test.yml"
+BATCH_WORKFLOW = ".github/workflows/nightly-batch.yml"
 LEGACY_FULL_JOBS = {
     "reactor-regression", "prepare", "real-connectors", "join-perf",
     "cli-native", "release-images", "gate-selftests", "distribution",
@@ -204,6 +206,11 @@ class SuiteGate(NightlyGate):
 
     def matches(self, run):
         title = run.get('display_title', '')
+        path = run.get('path', '').split('@', 1)[0]
+        if path == BATCH_WORKFLOW:
+            batch_title = rf'Nightly Test Batch \((?:both|{self.lane})\) @ {self.sha}'
+            return (run.get('head_branch') == self.branch and run.get('event') == 'workflow_dispatch'
+                    and re.fullmatch(batch_title, title) is not None)
         valid_title = title == self.title
         if self.lane == 'basic':
             valid_title |= bool(re.fullmatch(re.escape(self.title) + r' \| Feature [1-9][0-9]*/1', title))
@@ -215,11 +222,18 @@ class SuiteGate(NightlyGate):
 
     def matching_runs(self):
         candidates = []
-        for run in run_pages(f'{self.workflow}/runs', 'workflow_runs'):
+        batch_endpoint = f"{self.repo}/actions/workflows/{BATCH_WORKFLOW.rsplit('/', 1)[1]}/runs"
+        batch_runs = run_pages(batch_endpoint, 'workflow_runs')
+        for run in run_pages(f'{self.workflow}/runs', 'workflow_runs') + batch_runs:
             if not self.matches(run):
                 continue
             first = self.first_attempt(run)
-            if (self.lane == 'feature' and ' | Daily ' in first['display_title']
+            if (self.batch_run(first) and first['status'] == 'completed'
+                    and not any(job['name'] == f'{self.lane} / source'
+                                and job['conclusion'] in {'success', 'failure'}
+                                for job in self.attempt_jobs(first))):
+                continue
+            if (not self.batch_run(first) and self.lane == 'feature' and ' | Daily ' in first['display_title']
                     and first['status'] == 'completed'
                     and not any(job['name'] == 'source' and job['conclusion'] in {'success', 'failure'}
                                 for job in self.attempt_jobs(first))):
@@ -228,10 +242,36 @@ class SuiteGate(NightlyGate):
             candidates.append((first, False, False))
         return candidates
 
+    def batch_run(self, run):
+        return run.get('path', '').split('@', 1)[0] == BATCH_WORKFLOW
+
+    def batch_source_record(self, run):
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                ['gh', 'run', 'download', str(run['id']), '--repo', self.repo.removeprefix('repos/'),
+                 '--name', f'nightly-source-{self.lane}-1', '--dir', directory],
+                capture_output=True, text=True, timeout=60, check=False)
+            if result.returncode != 0:
+                raise RuntimeError(f"Cannot read source evidence for {self.lane} in run {run['id']}: "
+                                   + result.stderr.strip())
+            return json.loads((Path(directory) / 'nightly-source.json').read_text())
+
     def passed(self, run, legacy=False):
-        return (run['status'] == 'completed' and run.get('run_attempt') == 1 and self.matches(run)
-                and any(job['name'] == f'verify-full-{self.lane}' and job['conclusion'] == 'success'
-                        for job in self.attempt_jobs(run)))
+        if run['status'] != 'completed' or run.get('run_attempt') != 1 or not self.matches(run):
+            return False
+        batch = self.batch_run(run)
+        aggregate = f'verify-full-{self.lane}'
+        if batch:
+            aggregate = f'{self.lane} / {aggregate}'
+        if not any(job['name'] == aggregate and job['conclusion'] == 'success' for job in self.attempt_jobs(run)):
+            return False
+        if not batch:
+            return True
+        record = self.batch_source_record(run)
+        expected = {'schema': 1, 'repository': self.repo.removeprefix('repos/'), 'run_id': run['id'],
+                    'attempt': 1, 'workflow': BATCH_WORKFLOW, 'lane': self.lane,
+                    'event': run['event'], 'profile': 'full', 'eligible': True, 'tested_sha': self.sha}
+        return all(record.get(key) == value for key, value in expected.items())
 
 
 def require_suites(repo, branch, sha, summary):
