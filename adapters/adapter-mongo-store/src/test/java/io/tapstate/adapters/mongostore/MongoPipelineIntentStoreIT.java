@@ -797,6 +797,7 @@ class MongoPipelineIntentStoreIT {
             assertThat(store.load("flow")).contains(original);
 
             var wrong = new io.tapstate.spi.store.StopReservation.StopPermit(2, 2, UUID.randomUUID());
+            assertThat(store.acquireStopCompletion(original, wrong)).isFalse();
             store.releaseStopCompletion(original, wrong);
             assertThat(store.stopCompletionPermit(original)).contains(permit);
             store.releaseStopCompletion(original, permit);
@@ -804,7 +805,12 @@ class MongoPipelineIntentStoreIT {
             assertThat(store.stopCompletionPermit(original)).isEmpty();
             assertThat(store.compareAndSetExplicitStart(scope, 2, start)).isTrue();
             assertThat(store.acquireStopCompletion(original, permit)).isFalse();
+            assertThat(store.stopCompletionPermit(original)).isEmpty();
+            store.releaseStopCompletion(original, permit);
             assertThat(store.load("flow").orElseThrow().intentRevision()).isEqualTo(3);
+            var replacement = store.load("flow").orElseThrow();
+            assertThatThrownBy(() -> store.acquireStopCompletion(replacement, permit)).satisfies(MongoPipelineIntentStoreIT::fenced);
+            assertThatThrownBy(() -> store.releaseStopCompletion(replacement, permit)).satisfies(MongoPipelineIntentStoreIT::fenced);
         });
     }
 
