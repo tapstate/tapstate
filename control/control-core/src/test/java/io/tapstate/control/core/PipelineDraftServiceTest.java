@@ -215,6 +215,43 @@ class PipelineDraftServiceTest {
     }
 
     @Test
+    void rejectsNewPaddedWizardMarkersOnCreateSaveAndCandidatePreview() {
+        List<PipelineDraft> padded = List.of(draftWithMapMarker("\u00A0is_deleted"), draftWithMapMarker("is_deleted "));
+        for (PipelineDraft draft : padded) {
+            assertThatThrownBy(() -> service.create(draft)).hasMessageContaining("softDelete");
+        }
+
+        PipelineDraft current = draftWithMapMarker("is_deleted");
+        store.seed(current);
+        for (PipelineDraft draft : padded) {
+            assertThatThrownBy(() -> service.save("orders", 1, draft)).hasMessageContaining("softDelete");
+            assertThatThrownBy(() -> service.previewCandidate("orders", draft)).hasMessageContaining("softDelete");
+        }
+        assertThat(store.get("orders")).contains(current);
+    }
+
+    @Test
+    void retainsAnExistingPaddedWizardMarkerWhenTheDraftIsEdited() {
+        PipelineDraft existing = draftWithMapMarker(" is_deleted ");
+        store.seed(existing);
+
+        assertThat(service.save("orders", 1, existing)).isEqualTo(PipelineDraftMutation.REPLACED);
+        assertThat(store.get("orders").orElseThrow().wizard().transforms().getFirst().softDelete())
+                .isEqualTo(" is_deleted ");
+        assertThat(new CanonicalWriter().write(service.previewCandidate("orders", existing)))
+                .contains("soft_delete: \" is_deleted \"");
+    }
+
+    private static PipelineDraft draftWithMapMarker(String marker) {
+        PipelineDraft template = draft(1, "alice", null, null, null, NOW, NOW);
+        PipelineDraft.Wizard wizard = new PipelineDraft.Wizard(template.wizard().root(), List.of(),
+                List.of(new PipelineDraft.Transform("mark-deleted", "map", Map.of(), marker)),
+                template.wizard().output());
+        return new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD, "Orders", "", null, wizard,
+                null, null, null, NOW, NOW, "alice");
+    }
+
+    @Test
     void previewCandidateValidatesCanonicalDslExpressionsAndPreservesTheCodedCause() {
         PipelineDraft current = draft(4, "alice", null, null, null, NOW, NOW);
         store.seed(current);

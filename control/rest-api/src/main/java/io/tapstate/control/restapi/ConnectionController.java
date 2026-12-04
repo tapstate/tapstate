@@ -55,7 +55,7 @@ class ConnectionController {
                 MalformedRequest.require(request, "the request must carry a connection to test");
         MalformedRequest.requireText(body.id(), "a connection `id` is required");
         MalformedRequest.requireText(body.connectorId(), "a `connectorId` is required");
-        try { return ConnectionTestResponse.from(testService.test(body.id(), body.connectorId(), body.settings(), AuthenticatedCaller.subject()), catalog, ApiExceptionHandler.requestLocale()); }
+        try { return ConnectionTestResponse.from(testService.testDataSource(body.id(), body.connectorId(), body.settings(), AuthenticatedCaller.subject()), catalog, ApiExceptionHandler.requestLocale()); }
         catch (io.tapstate.core.common.TapstateException failure) {
             if (io.tapstate.core.common.ConnectorErrorDefinitions.INSTANCES_BUSY.code().equals(failure.code().code())
                     || "connector.instances-busy".equals(failure.code().code())) throw new UnavailableCodedException(failure);

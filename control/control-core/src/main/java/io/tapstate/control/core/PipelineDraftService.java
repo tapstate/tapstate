@@ -16,15 +16,22 @@ import io.tapstate.spi.store.PipelineDraftSummary;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /** Application service for durable draft CAS, preview compilation, and atomic publication. */
 public final class PipelineDraftService {
+    public static final String MAP_MARKER_WHITESPACE_REASON = "softDelete must not start or end with whitespace";
     private static final String REASON = "reason";
+    private static final String MARKER_WHITESPACE = "[\\p{Z}\\u0009-\\u000D\\uFEFF]";
+    private static final Pattern MARKER_PADDING = Pattern.compile(
+            "(?:\\A" + MARKER_WHITESPACE + ")|(?:" + MARKER_WHITESPACE + "\\z)");
 
     private final PipelineDraftStore store;
     private final PipelineDraftCompiler compiler;
@@ -127,6 +134,7 @@ public final class PipelineDraftService {
         if (!Objects.equals(draft.baseArtifactHash(), baseArtifactHash)) {
             return PipelineDraftMutation.ARTIFACT_CONFLICT;
         }
+        validateNewWizardMarkers(null, draft.wizard());
         validateSourceNodeConfigs(draft);
         return store.create(new PipelineDraft(draft.pipelineId(), draft.schemaVersion(), 1, draft.mode(),
                 draft.name(), draft.description(), draft.graph(), draft.wizard(), baseArtifactHash, null, null,
@@ -159,6 +167,10 @@ public final class PipelineDraftService {
         if (current.mode() != replacement.mode()) {
             return PipelineDraftMutation.MODE_CONFLICT;
         }
+        if (current.revision() != expectedRevision) {
+            return PipelineDraftMutation.REVISION_CONFLICT;
+        }
+        validateNewWizardMarkers(current.wizard(), replacement.wizard());
         validateSourceNodeConfigs(replacement);
         PipelineDraft serverOwned = new PipelineDraft(pipelineId, replacement.schemaVersion(),
                 expectedRevision + 1, current.mode(), replacement.name(), replacement.description(),
@@ -166,6 +178,38 @@ public final class PipelineDraftService {
                 current.publishedDraftRevision(), current.publishedArtifactHash(), current.createdAt(),
                 Instant.now(clock), requirePrincipal(principal));
         return store.replace(pipelineId, expectedRevision, serverOwned);
+    }
+
+    private record WizardMarker(String nodeId, String stepId, String column) { }
+
+    private static void validateNewWizardMarkers(PipelineDraft.Wizard previous, PipelineDraft.Wizard replacement) {
+        if (replacement == null) return;
+        Set<WizardMarker> existing = wizardMarkers(previous);
+        for (WizardMarker marker : wizardMarkers(replacement)) {
+            if (!existing.contains(marker) && MARKER_PADDING.matcher(marker.column()).find()) {
+                throw new TapstateException(ControlError.MALFORMED_REQUEST, Map.of(
+                        REASON, MAP_MARKER_WHITESPACE_REASON, "field", "softDelete"), null);
+            }
+        }
+    }
+
+    private static Set<WizardMarker> wizardMarkers(PipelineDraft.Wizard wizard) {
+        if (wizard == null) return Set.of();
+        Set<WizardMarker> markers = new HashSet<>();
+        addWizardMarkers(markers, null, wizard.transforms());
+        if (wizard.root() != null) {
+            addWizardMarkers(markers, wizard.root().id(), wizard.root().preTransforms());
+        }
+        wizard.related().forEach(node -> addWizardMarkers(markers, node.id(), node.preTransforms()));
+        return markers;
+    }
+
+    private static void addWizardMarkers(Set<WizardMarker> markers, String nodeId, List<PipelineDraft.Transform> transforms) {
+        for (PipelineDraft.Transform transform : transforms) {
+            if (transform.softDelete() != null) {
+                markers.add(new WizardMarker(nodeId, transform.id(), transform.softDelete()));
+            }
+        }
     }
 
     private void validateSourceNodeConfigs(PipelineDraft draft) {
@@ -245,6 +289,7 @@ public final class PipelineDraftService {
             throw new TapstateException(PipelineDraftError.MODE_CONFLICT,
                     java.util.Map.of("id", pipelineId), null);
         }
+        validateNewWizardMarkers(current.wizard(), candidate.wizard());
         PipelineDraft transientDraft = new PipelineDraft(pipelineId, current.schemaVersion(),
                 current.revision(), current.mode(), candidate.name(), candidate.description(),
                 candidate.graph(), candidate.wizard(), current.baseArtifactHash(),
@@ -320,6 +365,9 @@ public final class PipelineDraftService {
                 Instant.now(clock), updatedBy, plan == null ? java.util.Map.of() : plan.workspacePreconditions());
         var written = store.publishWithGeneration(publication);
         PipelineDraftMutation outcome = written.mutation();
+        if (validation != null && outcome == PipelineDraftMutation.PUBLISHED && publication.expectedArtifactHash() == null) {
+            validation.publishedNewPipeline();
+        }
         List<ValidationDiagnostic> warnings = outcome == PipelineDraftMutation.PUBLISHED && planned != null
                 ? validation.refreshPublishedPipeline(pipelineId, planned.inputs(), written.stateGeneration()) : List.of();
         return new PublishResult(outcome, outcome == PipelineDraftMutation.PUBLISHED ? artifact : null,
