@@ -1,9 +1,9 @@
 """Identify missing, queued and expired scheduled performance runs."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 import re
 
-from actions_run import BUDGET_SECONDS, timestamp
+from actions_run import BUDGET_SECONDS, nightly_batch_control, nightly_chain, timestamp
 
 
 SCHEDULE_HOUR_UTC = 10
@@ -30,7 +30,16 @@ def observation_marker(health):
 
 
 def select_observation(observed, settled_slots):
-    current, previous = observed
+    current, previous, *recovered = observed
+    # Older recovered runs share the same budget and evidence checks. A terminal
+    # update is surfaced once without making a long-running historical run mask today's status.
+    for item in reversed(recovered):
+        if (item['status'] != 'report-unreadable'
+                and item['performance'] is not None and item['performance']['status'] == 'completed'
+                and settled_slots.get(item['due_at']) != observation_marker(item)):
+            return item
+    if previous["status"] in {"nightly-unreadable", "report-unreadable"}:
+        return current
     previous_marker = settled_slots.get(previous["due_at"])
     run = previous["performance"]
     if not run:
@@ -48,22 +57,45 @@ def select_observation(observed, settled_slots):
     return current
 
 
-def observations(now, nightly_attempts, performance_runs, reports, basic_runs=None):
-    due = scheduled_due(now)
-    return [assess_slot(now, slot, nightly_attempts, performance_runs, reports, basic_runs)
-            for slot in (due, due - timedelta(days=1))]
+def observations(now, nightly_attempts, performance_runs, reports, basic_runs=None, daily=None):
+    due = nightly_chain.daily_due(now) if daily is not None else scheduled_due(now)
+    previous = due - timedelta(days=1)
+    slots = [due, previous]
+    if daily is not None:
+        local_due = due.astimezone(nightly_chain.SHANGHAI)
+        for day in sorted(daily, reverse=True):
+            if day >= nightly_chain.business_date(previous) or not daily[day].get('performance_run_id'):
+                continue
+            midnight = datetime.fromisoformat(day)
+            slots.append(midnight.replace(hour=local_due.hour, minute=local_due.minute,
+                                          tzinfo=local_due.tzinfo).astimezone(due.tzinfo))
+    return [assess_slot(now, slot, nightly_attempts, performance_runs, reports, basic_runs, daily) for slot in slots]
 
 
-def assess_slot(now, due, nightly_attempts, performance_runs, reports, basic_runs=None):
-    next_slot = due + timedelta(days=1)
-    expected = [
-        run for run in nightly_attempts
-        if run["event"] == "schedule" and run["run_attempt"] == 1
-        and due <= timestamp(run["created_at"]) < next_slot and timestamp(run["created_at"]) <= now
-    ]
-    if not expected:
-        return outcome(due, "awaiting-nightly" if now < due + SCHEDULE_GRACE else "missing-nightly")
-    nightly = min(expected, key=lambda run: timestamp(run["created_at"]))
+def assess_slot(now, due, nightly_attempts, performance_runs, reports, basic_runs=None, daily=None):
+    nightly = daily.get(nightly_chain.business_date(due)) if daily is not None else None
+    grace = timedelta(minutes=30) if daily is not None else SCHEDULE_GRACE
+    if nightly is not None and nightly.get("status") == "unknown":
+        return outcome(due, "nightly-unreadable")
+    if nightly is None:
+        # During cutover an existing 18:00 root keeps its original slot and budget.
+        legacy_due = (due.astimezone(nightly_chain.SHANGHAI).replace(hour=18, minute=0)
+                      .astimezone(due.tzinfo) if daily is not None else due)
+        next_slot = legacy_due + timedelta(days=1)
+        expected = [
+            run for run in nightly_attempts
+            if run["event"] == "schedule" and run["run_attempt"] == 1
+            and legacy_due <= timestamp(run["created_at"]) < next_slot
+            and timestamp(run["created_at"]) <= now
+        ]
+        nightly = min(expected, key=lambda run: timestamp(run["created_at"]), default=None)
+        if nightly is not None:
+            due = legacy_due
+    if nightly is None:
+        return outcome(due, "awaiting-nightly" if now < due + grace else "missing-nightly")
+    batch = nightly.get('path', '').split('@', 1)[0] == nightly_batch_control.WORKFLOW
+    if batch and nightly['status'] == 'completed-without-basic':
+        return outcome(due, 'missing-basic', nightly=nightly)
     if nightly["status"] != "completed":
         return outcome(due, "nightly-running", nightly=nightly)
     if nightly.get('path', '').split('@', 1)[0] == '.github/workflows/nightly-feature-test.yml':
@@ -81,10 +113,15 @@ def assess_slot(now, due, nightly_attempts, performance_runs, reports, basic_run
         if nightly['status'] != 'completed':
             return outcome(due, 'basic-running', nightly=root)
     title = f"Pipeline Performance | Nightly {nightly['id']}/1"
-    matching = [
-        run for run in performance_runs
-        if run["event"] == "workflow_run" and run["run_attempt"] == 1 and run["display_title"] == title
-    ]
+    if batch:
+        matching = [run for run in performance_runs
+                    if run.get('event') == 'workflow_dispatch' and run.get('run_attempt') == 1
+                    and run.get('display_title') == title
+                    and (run.get('actor') or {}).get('login') == 'github-actions[bot]'
+                    and nightly.get('performance_run_id') in (None, run['id'])]
+    else:
+        matching = [run for run in performance_runs
+                    if run['event'] == 'workflow_run' and run['run_attempt'] == 1 and run['display_title'] == title]
     if not matching:
         available_at = timestamp(nightly["updated_at"]) + HANDOFF_GRACE
         return outcome(due, "awaiting-handoff" if now < available_at else "missing-handoff", nightly=nightly)
@@ -108,7 +145,7 @@ def assess_slot(now, due, nightly_attempts, performance_runs, reports, basic_run
 
 
 def matching_report(report, performance, nightly):
-    if not report or report.get("github_attempt") != {"run_id": performance["id"], "attempt": 1}:
+    if not isinstance(report, dict) or report.get("github_attempt") != {"run_id": performance["id"], "attempt": 1}:
         return False
     if (any(not isinstance(report.get(key), dict) for key in (
             "identity", "case_counts", "comparison_counts", "case_context", "case_verdicts"))
@@ -123,8 +160,10 @@ def matching_report(report, performance, nightly):
         return False
     if not isinstance(workflow, dict):
         return False
-    upstream = workflow.get("timing", {}).get("nightly") or {}
-    return (workflow.get("github_attempt") == report["github_attempt"] and workflow.get("scope") == "all"
+    timing = workflow.get("timing")
+    upstream = timing.get("nightly") if isinstance(timing, dict) else None
+    return (isinstance(upstream, dict)
+            and workflow.get("github_attempt") == report["github_attempt"] and workflow.get("scope") == "all"
             and upstream.get("run_id") == nightly["id"] and upstream.get("attempt") == 1)
 
 

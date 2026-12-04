@@ -2,7 +2,15 @@ name: Pipeline Performance Health
 
 on:
   schedule:
-    - cron: "7,17,27,37,47,57 * * * *"
+    # Check every seven minutes from 01:06 Asia/Shanghai, resetting at the next daily slot.
+    - cron: "6,13,20,27,34,41,48,55 0,7,14 * * *"
+    - cron: "2,9,16,23,30,37,44,51,58 1,8,15,18 * * *"
+    - cron: "5,12,19,26,33,40,47,54 2,9,16,19 * * *"
+    - cron: "1,8,15,22,29,36,43,50,57 3,10,20 * * *"
+    - cron: "4,11,18,25,32,39,46,53 4,11,21 * * *"
+    - cron: "0,7,14,21,28,35,42,49,56 5,12,22 * * *"
+    - cron: "3,10,17,24,31,38,45,52,59 6,13,23 * * *"
+    - cron: "1,6,13,20,27,34,41,48,55 17 * * *"
   workflow_dispatch:
     inputs:
       report_run_id:
@@ -29,24 +37,40 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      contents: read
+      contents: write
       actions: write
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+      - name: Reconcile the daily Nightly trigger
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/nightly_batch_control.py
+      - name: Reconcile a missing Basic group report independently
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIGHTLY_FEISHU_WEBHOOK: ${{ secrets.NIGHTLY_FEISHU_WEBHOOK }}
+        run: python3 -B .github/scripts/nightly_notification_intent.py --reconcile-group
       - name: Check the scheduled Nightly, handoff, and report
+        id: health
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B benchmarks/actions_watch.py prepare "$RUNNER_TEMP/performance-health"
       - uses: actions/upload-artifact@v4
+        id: notification-intent
+        if: ${{ !cancelled() && steps.health.outcome == 'success' }}
         with:
           name: performance-notification-intent
           path: ${{ runner.temp }}/performance-health/next-state.json
           if-no-files-found: ignore
           retention-days: 90
       - name: Deliver scheduled notifications
+        if: ${{ !cancelled() && steps.health.outcome == 'success' && steps.notification-intent.outcome == 'success' }}
         env:
           PERFORMANCE_FEISHU_WEBHOOK: ${{ secrets.PERFORMANCE_FEISHU_WEBHOOK }}
         run: python3 -B benchmarks/actions_watch.py send "$RUNNER_TEMP/performance-health"
