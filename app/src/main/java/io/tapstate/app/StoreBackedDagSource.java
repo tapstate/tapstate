@@ -1777,8 +1777,10 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, CompiledJoin> compiled = new LinkedHashMap<>();
         Set<String> steps = stepIds(pipeline);
         for (Step step : pipeline.transforms() == null ? List.<Step>of() : pipeline.transforms()) {
+            // Legacy joins over step outputs stay unresolved here so independent models can refresh.
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join join
-                    && captured.result().resolvedInputs().containsKey(step.id())) {
+                    && captured.result().resolvedInputs().containsKey(step.id())
+                    && refsOf(inline.from()).stream().noneMatch(ref -> referencesStep(ref, steps))) {
                 compiled.put(step.id(), compileJoin(inline, join, sourceTablesByName(vertices), steps));
             }
         }
@@ -3495,6 +3497,10 @@ final class StoreBackedDagSource implements DagSource {
         return compiled;
     }
 
+    private static boolean referencesStep(FromRef ref, Set<String> stepIds) {
+        return ref instanceof FromRef.Literal literal && stepIds.contains(literal.ref());
+    }
+
     /**
      * One join step's plan and the source-declared keys that identify its driving and dimension rows.
      *
@@ -3518,9 +3524,9 @@ final class StoreBackedDagSource implements DagSource {
                 // its columns and the refusal would arrive as a column-resolution error on every start.
                 // Validation refuses this shape; a pipeline stored before it did is refused here, coded,
                 // so the start fails with the reason rather than being retried for ever.
-                if (ref instanceof FromRef.Literal literal && stepIds.contains(literal.ref())) {
+                if (referencesStep(ref, stepIds)) {
                     throw new TapstateException(ActuationError.JOIN_INPUT_NOT_A_TABLE,
-                            Map.of("step", step.id(), "alias", alias, "ref", literal.ref()), null);
+                            Map.of("step", step.id(), "alias", alias, "ref", referenceOf(ref)), null);
                 }
                 NestTable resolved = nestTable(ref, sourceTables);
                 List<io.tapstate.core.sql.SourceColumn> columns =
