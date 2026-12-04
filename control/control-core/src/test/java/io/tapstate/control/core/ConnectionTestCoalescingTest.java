@@ -60,19 +60,41 @@ class ConnectionTestCoalescingTest {
     }
 
     @Test void concurrentRequestsShareOneAuditedPhysicalTestAndOneReport() throws Exception {
-        var f = new Fixture(); var service = f.service(null);
+        var f = new Fixture(); var publications = new AtomicInteger();
+        var service = f.service(null).onPublishedResult(result -> publications.incrementAndGet());
         try (var requests = Executors.newFixedThreadPool(2)) {
-            var original = requests.submit(() -> service.test("views", "mongodb", SETTINGS, "first"));
+            var original = requests.submit(() -> service.testDataSource("views", "mongodb", SETTINGS, "first"));
             try {
                 assertThat(f.entered.await(2, TimeUnit.SECONDS)).isTrue();
-                var joined = requests.submit(() -> service.test("views", "mongodb", SETTINGS, "second"));
+                var joined = requests.submit(() -> service.testDataSource("views", "mongodb", SETTINGS, "second"));
                 awaitJoining(f.follower, joined);
                 assertThat(f.probes).hasValue(1); assertThat(f.audits).hasValue(1); assertThat(f.saves).hasValue(0);
                 f.release.countDown();
                 assertThat(joined.get(2, TimeUnit.SECONDS)).isEqualTo(original.get(2, TimeUnit.SECONDS));
-                assertThat(f.saves).hasValue(1);
+                assertThat(f.saves).hasValue(1); assertThat(publications).hasValue(1);
             } finally { f.release.countDown(); }
         }
+    }
+
+    @Test void anInternalVerificationOnlyCountsIfAnExplicitTestJoins() throws Exception {
+        var f = new Fixture();
+        var count = new AtomicInteger();
+        var service = f.service(null).onPublishedResult(ignored -> count.incrementAndGet());
+        try (var requests = Executors.newFixedThreadPool(2)) {
+            var internal = requests.submit(() -> service.test("views", "mongodb", SETTINGS, "setup"));
+            try {
+                assertThat(f.entered.await(2, TimeUnit.SECONDS)).isTrue();
+                var external = requests.submit(() -> service.testDataSource("views", "mongodb", SETTINGS, "operator"));
+                awaitJoining(f.follower, external);
+                f.release.countDown();
+                assertThat(external.get(2, TimeUnit.SECONDS)).isEqualTo(internal.get(2, TimeUnit.SECONDS));
+                assertThat(f.probes).hasValue(1);
+                assertThat(count).hasValue(1);
+            } finally { f.release.countDown(); }
+        }
+        service.test("views", "mongodb", SETTINGS, "setup");
+        assertThat(f.saves).hasValue(2);
+        assertThat(count).hasValue(1);
     }
 
     @Test void aJoinedRequestReceivesTheOriginalControlledFailureOrProgrammingDefect() throws Exception {
