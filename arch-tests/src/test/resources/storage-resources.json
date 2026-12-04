@@ -2282,14 +2282,14 @@
     {
       "id": "mongo.store.pipeline_drafts",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "pipeline_drafts"
       ],
-      "responsibility": "Unpublished authored Pipeline drafts and publication revisions.",
+      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Existing drafts retain their shape when the option is absent.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoPipelineDraftStore"
       ],
@@ -2300,6 +2300,7 @@
       "consistency": "legacy",
       "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
       "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoPipelineDraftStoreTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java"
       ]
     },
@@ -3084,14 +3085,14 @@
     {
       "id": "mongo.config.pipeline_drafts",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pipeline_drafts"
       ],
-      "responsibility": "Unpublished authored Pipeline drafts and publication revisions.",
+      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Existing drafts retain their shape when the option is absent.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoConfigurationDraftStore"
       ],
@@ -3102,6 +3103,7 @@
       "consistency": "config",
       "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
       "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoPipelineDraftStoreTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationDraftStoreIT.java"
       ]
     },
