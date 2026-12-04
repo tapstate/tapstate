@@ -121,6 +121,18 @@ class ReportTests(unittest.TestCase):
         self.target['planned_lane'] = 'basic'
         self.assertEqual('original_passed', self.acceptance(ref)['status'])
 
+    def test_managed_dispatch_needs_the_exact_daily_claim(self):
+        ref = self.add_run(2, lane='feature', event='workflow_dispatch')
+        self.add_case(2, mode='REAL_PROCESS')
+        record = self.records[(REPOSITORY, '2', 1)]
+        record['run'].update(display_title=f'Full Nightly Feature Test @ {SHA} | Daily 2026-12-01',
+                             actor={'login': 'github-actions[bot]'})
+        self.assertEqual('not_a_confirmed_planned_attempt', self.acceptance(ref)['status'])
+        record['daily_claim'] = {'slot': '2026-12-01', 'run_id': 2, 'head_sha': SHA}
+        self.assertEqual('original_passed', self.acceptance(ref)['status'])
+        record['run']['actor']['login'] = 'manual'
+        self.assertEqual('not_a_confirmed_planned_attempt', self.acceptance(ref)['status'])
+
     def test_legacy_schedule_needs_actual_workflow_provenance(self):
         ref = self.add_run(2)
         self.add_case(2, mode='REAL_PROCESS')

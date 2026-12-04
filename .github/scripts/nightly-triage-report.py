@@ -116,7 +116,9 @@ def planned_run(db, repository, run, run_records):
     if lane == 'legacy' and run['event'] == 'schedule':
         return run['profile'] in (None, 'legacy', 'full')
     if lane == 'feature':
+        slot = chain.dispatched_slot(record['run'], record['repository'])
         return (run['profile'] == 'full' and run['scheduled_root'] == 1
+                and (slot is None or slot == run['plan_date'])
                 and chain.feature_root(record['run'], record['repository'],
                                        lookup_claim=lambda repo, slot: recorded_claim(record, slot)))
     if not (run['event'] == 'workflow_run' and lane == 'basic' and run['profile'] == 'full'

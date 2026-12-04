@@ -358,6 +358,13 @@ class NotificationTest(unittest.TestCase):
         expired = actions_health.assess(now + timedelta(hours=7), [nightly], [{**run, "status": "in_progress"}], {})
         self.assertEqual("performance-expired", expired["status"])
 
+    def test_managed_poll_preserves_a_previous_schedule_during_cutover(self):
+        nightly, performance, now = scheduled(21)
+        observed = actions_health.observations(now, [nightly], [performance], {}, daily={})
+        legacy = next(item for item in observed if item['nightly'] is not None)
+        self.assertEqual(nightly['id'], legacy['nightly']['id'])
+        self.assertEqual('report-missing', legacy['status'])
+
     def test_recovery_and_dedup_are_scoped_to_conditions_and_comparison_reference(self):
         nightly, run, _ = scheduled(21)
         case = CASE_IDS[4]
