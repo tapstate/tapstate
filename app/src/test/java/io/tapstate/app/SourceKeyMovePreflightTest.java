@@ -15,6 +15,7 @@ import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.function.SupplierEx;
 import com.hazelcast.jet.core.DAG;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
+import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.SourceOrder;
@@ -71,6 +72,7 @@ class SourceKeyMovePreflightTest {
     private static HazelcastInstance first;
     private static HazelcastInstance second;
     private static final AtomicInteger WRITES = new AtomicInteger();
+    private static final AtomicInteger WRITER_OPENS = new AtomicInteger();
     private static final AtomicInteger PREPARATIONS = new AtomicInteger();
     private static final AtomicInteger TRANSFORMS = new AtomicInteger();
     private static final AtomicInteger SECOND_TRANSFORMS = new AtomicInteger();
@@ -79,6 +81,7 @@ class SourceKeyMovePreflightTest {
             new ConcurrentLinkedQueue<>();
     private static AtomicReference<PipelineKeyMoveWindows.Window> currentInterval;
     private static CountDownLatch transformedWrite;
+    private static CompletableFuture<Void> targetWrite;
     private static CompletableFuture<Void> expansionObserved;
     private static CompletableFuture<WriteResult> expansionAcknowledged;
 
@@ -266,6 +269,48 @@ class SourceKeyMovePreflightTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"true,false", "true,true", "false,false"})
+    void aSingleWriterRequiresTargetUniquenessOnlyForExplicitMatchFields(
+            boolean explicitKey, boolean compatibleIndex) throws Exception {
+        var fixture = new Fixture();
+        WRITER_OPENS.set(0);
+        WRITES.set(0);
+        PREPARATIONS.set(0);
+        targetWrite = new CompletableFuture<>();
+        var before = Map.<String, Object>of("tenant", "A", "id", 10L, "value", "old");
+        var after = Map.<String, Object>of("tenant", "A", "id", 10L, "value", "new");
+        var row = Envelope.update(7, "orders", before, after, null)
+                .withPosition(new ChainPosition(new SourceOrder(1, 7), null));
+        var source = fixture.source(List.of("id"), List.of(row));
+        var key = List.of("tenant", "id");
+        var index = compatibleIndex ? List.of("id", "tenant") : List.of("id");
+        var constraints = new TargetKeyConstraints(List.of(index), true, false,
+                Map.of("tenant", TapstateType.STRING, "id", TapstateType.INT64));
+        var bindings = new DagBindings(keyName -> source,
+                step -> () -> original -> List.of(original), element -> new TargetFactory(constraints, true),
+                ref -> List.of(((FromRef.Literal) ref).ref()));
+        var shape = new ExecutionShape(2, Map.of(), Map.of(), Map.of("serve.s", Map.of(
+                "orders", new SinkTarget("orders", key, explicitKey))));
+        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline(true), bindings, null, null, shape));
+        try {
+            var outcome = CompletableFuture.anyOf(job.getFuture(), targetWrite);
+            if (explicitKey && !compatibleIndex) {
+                assertThatThrownBy(() -> outcome.get(20, TimeUnit.SECONDS)).hasStackTraceContaining("TS0440017");
+                assertThat(WRITER_OPENS.get()).isZero();
+                assertThat(WRITES.get()).isZero();
+                assertThat(fixture.pending.get()).isNull();
+            } else {
+                outcome.get(20, TimeUnit.SECONDS);
+                assertThat(WRITER_OPENS.get()).isEqualTo(1);
+                assertThat(WRITES.get()).isEqualTo(1);
+            }
+            assertThat(PREPARATIONS.get()).isEqualTo(explicitKey ? 1 : 0);
+        } finally {
+            if (!job.getFuture().isDone()) job.cancel();
+        }
+    }
+
     @Test
     void aSecondSerialExpansionStartsOnlyAfterTheOriginalIntervalIsArmed() throws Exception {
         var fixture = new Fixture();
@@ -425,7 +470,14 @@ class SourceKeyMovePreflightTest {
         }
     }
 
-    private static final class ObservingTargetFactory implements SupplierEx<SinkWriter> {
+    private static final class ObservingTargetFactory implements SupplierEx<SinkWriter>, PreparesTargets {
+        @Override public void prepareTargets(HazelcastInstance member) {}
+        @Override public boolean supportsParallelKeyMoves() { return true; }
+        @Override public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance member) {
+            return Map.of("orders", new TargetKeyConstraints(List.of(List.of("tenant", "external_id")), true, false,
+                    Map.of("tenant", TapstateType.STRING, "external_id", TapstateType.INT64)));
+        }
+
         @Override public SinkWriter getEx() {
             return new SinkWriter() {
                 @Override public java.util.concurrent.CompletionStage<WriteResult> write(List<Envelope> rows) {
@@ -442,10 +494,24 @@ class SourceKeyMovePreflightTest {
     }
 
     private static final class TargetFactory implements SupplierEx<SinkWriter>, PreparesTargets {
+        private final TargetKeyConstraints constraints;
+        private final boolean observeWrite;
+
+        TargetFactory() {
+            this(TargetKeyConstraints.unknown(), false);
+        }
+
+        TargetFactory(TargetKeyConstraints constraints, boolean observeWrite) {
+            this.constraints = constraints;
+            this.observeWrite = observeWrite;
+        }
+
         @Override public SinkWriter getEx() {
+            WRITER_OPENS.incrementAndGet();
             return new SinkWriter() {
                 @Override public java.util.concurrent.CompletionStage<WriteResult> write(List<Envelope> rows) {
                     WRITES.addAndGet(rows.size());
+                    if (observeWrite) targetWrite.complete(null);
                     return CompletableFuture.completedFuture(new WriteResult(rows.size()));
                 }
                 @Override public void close() {}
@@ -455,7 +521,7 @@ class SourceKeyMovePreflightTest {
         @Override public boolean supportsParallelKeyMoves() { return true; }
         @Override public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance member) {
             PREPARATIONS.incrementAndGet();
-            return Map.of("orders", TargetKeyConstraints.unknown());
+            return Map.of("orders", constraints);
         }
     }
 

@@ -552,10 +552,11 @@ public final class PipelineDagBuilder {
             // A chain reaching the sink over several paths arrives in whatever order they drain in, which is
             // the reading an assembly needs, for the same reason.
             boolean severalPaths = chains != null && chains.anyOverSeveralPaths(sink.upstream());
+            var targets = shape.sinkTargets().getOrDefault(sink.name(), Map.of());
             ProcessorMetaSupplier supplier = preparingTargets(sinkVertex(sink.name(), sink.writers(), sinkAck, axes,
                     assembled || severalPaths, chains == null ? null : chains.perOrdinal(sink.upstream()),
-                    chains == null ? Map.of() : chains.assembledOutputs(sink.upstream()), sink.batch(),
-                    shape.sinkTargets().getOrDefault(sink.name(), Map.of())), sink);
+                    chains == null ? Map.of() : chains.assembledOutputs(sink.upstream()), sink.batch(), targets),
+                    sink, targets);
             if (startsTheRun) {
                 supplier = WriterRunStart.of(supplier, sinkAck, roster);
                 startsTheRun = false;
@@ -768,7 +769,7 @@ public final class PipelineDagBuilder {
                 sinkAck, () -> SettledFloor.forRoutedWriter(axes, SettledFloor.DEFAULT_MAX_ENTRIES_PER_CHAIN), edges,
                 shape.plannedMembers(), sink.batch().effectiveMaxRecords(), sink.batch().effectiveMaxWaitMillis(),
                 chains == null ? Map.of() : chains.assembledOutputs(sink.upstream()), targets, coordinated);
-        if (!coordinated) writers = preparingTargets(writers, sink);
+        if (!coordinated) writers = preparingTargets(writers, sink, targets);
         if (startsTheRun != null) {
             writers = WriterRunStart.of(writers, sinkAck, startsTheRun);
         }
@@ -784,14 +785,10 @@ public final class PipelineDagBuilder {
                         .distinct().count() == targets.size();
     }
 
-    /**
-     * {@code supplier}, preparing {@code sink}'s target tables as each execution starts, where its writers write
-     * only tables prepared for them: once for the sink, however many writers it runs.
-     */
-    private static ProcessorMetaSupplier preparingTargets(ProcessorMetaSupplier supplier, SinkNode sink) {
-        return sink.writers() instanceof PreparesTargets targets
-                ? TargetPreparationStart.of(supplier, targets)
-                : supplier;
+    private static ProcessorMetaSupplier preparingTargets(ProcessorMetaSupplier supplier, SinkNode sink,
+            Map<String, SinkTarget> targets) {
+        var preparation = sink.writers() instanceof PreparesTargets factory ? factory : null;
+        return TargetPreparationStart.of(supplier, sink.name(), preparation, targets);
     }
 
     /**

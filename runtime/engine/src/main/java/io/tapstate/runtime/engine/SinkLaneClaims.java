@@ -32,17 +32,27 @@ final class SinkLaneClaims implements java.io.Serializable {
         this.constraints = constraints;
         var keys = new ArrayList<>(constraints.uniqueKeys());
         if (target.explicitMatchFields()) {
-            // Equality on the complete tuple is independent of the physical index's column order.
-            var selected = Set.copyOf(target.keyColumns());
-            boolean indexed = keys.removeIf(key -> key.size() == selected.size() && Set.copyOf(key).equals(selected));
-            if (!indexed || !constraints.exactScalarEquality() || selected.size() != target.keyColumns().size()
-                    || !selected.stream().allMatch(column -> supportsEquality(constraints.fieldTypes().get(column)))) {
-                throw unsupported(stream);
-            }
+            requireSelectedKey(node, stream, target, constraints);
+            keys.removeIf(key -> sameKeyColumns(key, target.keyColumns()));
         } else {
             keys.removeIf(k -> k.equals(target.keyColumns()));
         }
         secondary = List.copyOf(keys);
+    }
+
+    static void requireSelectedKey(String node, String stream, SinkTarget target, TargetKeyConstraints constraints) {
+        List<String> columns = target.keyColumns();
+        if (columns.isEmpty() || Set.copyOf(columns).size() != columns.size()
+                || !constraints.exactScalarEquality()
+                || !columns.stream().allMatch(column -> supportsEquality(constraints.fieldTypes().get(column)))
+                || constraints.uniqueKeys().stream().noneMatch(key -> sameKeyColumns(key, columns))) {
+            throw unknownOrder(node, stream);
+        }
+    }
+
+    /** Equality on the complete tuple is independent of the physical index's column order. */
+    private static boolean sameKeyColumns(List<String> key, List<String> selected) {
+        return key.size() == selected.size() && Set.copyOf(key).equals(Set.copyOf(selected));
     }
 
     boolean requiresReservation(Envelope e) {
@@ -168,10 +178,10 @@ final class SinkLaneClaims implements java.io.Serializable {
     }
 
     private TapstateException unsupported(Envelope row) {
-        return unsupported(row.src());
+        return unknownOrder(node, row.src());
     }
 
-    private TapstateException unsupported(String stream) {
+    private static TapstateException unknownOrder(String node, String stream) {
         return new TapstateException(EngineError.TARGET_KEY_ORDER_UNKNOWN,
                 Map.of("node", node, "stream", stream), null);
     }

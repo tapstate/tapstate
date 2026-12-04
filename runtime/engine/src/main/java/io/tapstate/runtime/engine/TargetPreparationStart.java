@@ -3,11 +3,13 @@ package io.tapstate.runtime.engine;
 import com.hazelcast.cluster.Address;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.ProcessorSupplier;
+import io.tapstate.spi.sink.TargetKeyConstraints;
 import java.security.Permission;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /**
  * Prepares a sink's target tables as each execution starts, before any writer of that execution exists, and
@@ -24,16 +26,27 @@ final class TargetPreparationStart implements ProcessorMetaSupplier {
     private static final long serialVersionUID = 1L;
 
     private final ProcessorMetaSupplier delegate;
+    private final String node;
     private final PreparesTargets targets;
+    private final Map<String, SinkTarget> selected;
 
-    private TargetPreparationStart(ProcessorMetaSupplier delegate, PreparesTargets targets) {
+    private TargetPreparationStart(ProcessorMetaSupplier delegate, String node, PreparesTargets targets,
+            Map<String, SinkTarget> selected) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
-        this.targets = Objects.requireNonNull(targets, "targets");
+        this.node = node;
+        this.targets = targets;
+        this.selected = selected;
     }
 
-    /** {@code delegate}, preparing {@code targets}' tables as each execution starts. */
-    static ProcessorMetaSupplier of(ProcessorMetaSupplier delegate, PreparesTargets targets) {
-        return new TargetPreparationStart(delegate, targets);
+    /** Prepare the tables and verify any selected match keys as each execution starts. */
+    static ProcessorMetaSupplier of(ProcessorMetaSupplier delegate, String node, PreparesTargets targets,
+            Map<String, SinkTarget> byStream) {
+        var selected = byStream.entrySet().stream()
+                .filter(entry -> entry.getValue().explicitMatchFields())
+                .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue));
+        return targets == null && selected.isEmpty()
+                ? delegate
+                : new TargetPreparationStart(delegate, node, targets, selected);
     }
 
     /** What this vertex prepares as each execution starts. */
@@ -43,7 +56,16 @@ final class TargetPreparationStart implements ProcessorMetaSupplier {
 
     @Override
     public void init(Context context) throws Exception {
-        targets.prepareTargets(context.hazelcastInstance());
+        // Graphs serialized before match fields were carried here have no selected map.
+        if (selected == null || selected.isEmpty()) {
+            targets.prepareTargets(context.hazelcastInstance());
+        } else {
+            Map<String, TargetKeyConstraints> evidence = targets != null && targets.supportsParallelKeyMoves()
+                    ? targets.prepareTargetConstraints(context.hazelcastInstance())
+                    : Map.of();
+            selected.forEach((stream, target) -> SinkLaneClaims.requireSelectedKey(node, stream, target,
+                    evidence.getOrDefault(stream, TargetKeyConstraints.unknown())));
+        }
         delegate.init(context);
     }
 
