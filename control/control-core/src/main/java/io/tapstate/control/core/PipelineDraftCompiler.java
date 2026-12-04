@@ -623,6 +623,10 @@ public final class PipelineDraftCompiler {
             }
             return;
         }
+        if ("aggregate".equals(node.type())) {
+            tables.add(graphStepId(node));
+            return;
+        }
         if ("nest".equals(node.type()) || "join".equals(node.type())) {
             Step.Inline transform = steps.get(nodeId);
             if (transform == null) {
