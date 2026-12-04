@@ -132,25 +132,57 @@ def inspect(path: Path, selected: dict) -> tuple[dict, str]:
             "specPath": paths[0], **{key: selected[key] for key in STAGE.COORDINATE_KEYS}}, release_stage
 
 
+def verify_selection(selected: list[dict], profile: str, extra: tuple[str, ...] = ()) -> None:
+    required = {"op": ("mongodb", *extra), "cloud": STAGE.CLOUD_IDS, "onprem": STAGE.PUBLISHED_ONPREM_IDS}
+    ids = set(required[profile])
+    if (not isinstance(selected, list) or len(selected) != len(ids)
+            or any(not isinstance(entry, dict) or not isinstance(entry.get("id"), str) for entry in selected)
+            or {entry["id"] for entry in selected} != ids):
+        raise STAGE.StageError("packaged connector selection has an incomplete or duplicate profile")
+    if any(not isinstance(entry.get("sha256"), str) or not STAGE.SHA256.fullmatch(entry["sha256"])
+           for entry in selected):
+        raise STAGE.StageError("packaged connector selection has an invalid SHA-256")
+
+
+def fetch_jar(entry: dict, path: Path, cache_dir: Path | None) -> tuple[dict, str]:
+    cached = cache_dir / (entry["sha256"] + ".jar") if cache_dir is not None else None
+    if cached is not None and cached.is_file() and not cached.is_symlink():
+        try:
+            shutil.copyfile(cached, path)
+            result = inspect(path, entry)
+        except (STAGE.StageError, OSError, KeyError, zipfile.BadZipFile):
+            print(f"Connector cache rejected: {entry['id']} sha256={entry['sha256']}", flush=True)
+            path.unlink(missing_ok=True)
+        else:
+            print(f"Connector cache hit: {entry['id']} sha256={entry['sha256']}", flush=True)
+            return result
+    if cached is not None:
+        print(f"Connector cache miss: {entry['id']} sha256={entry['sha256']}", flush=True)
+    download(entry["url"], path)
+    result = inspect(path, entry)
+    if cached is not None:
+        with tempfile.TemporaryDirectory(prefix=".jar-", dir=cache_dir) as temporary:
+            verified = Path(temporary) / cached.name
+            shutil.copyfile(path, verified)
+            verified.replace(cached)
+    return result
+
+
 def stage(boot_jar: Path, profile: str, output: Path, java: str = "java", *,
           selection: list[dict] | None = None, extra: tuple[str, ...] = (),
-          release_stage: str | None = None) -> tuple[str, ...]:
+          release_stage: str | None = None, cache_dir: Path | None = None) -> tuple[str, ...]:
     if output.exists() or output.is_symlink():
         raise STAGE.StageError("stage directory already exists; refusing to overwrite it")
-    if profile == "op":
-        required = tuple(dict.fromkeys(("mongodb", *extra)))
-    else:
-        required = STAGE.CLOUD_IDS if profile == "cloud" else STAGE.PUBLISHED_ONPREM_IDS
     selected = select(boot_jar, profile, java, extra) if selection is None else selection
-    if not isinstance(selected, list) or len(selected) != len(required) or {entry.get("id") for entry in selected} != set(required):
-        raise STAGE.StageError("packaged connector selection has an incomplete or duplicate profile")
+    verify_selection(selected, profile, extra)
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="maven-connector-bundle-") as temporary:
         jars = Path(temporary)
         entries = []
         for entry in selected:
             path = jars / f"{entry['id']}-connector.jar"
-            download(entry["url"], path)
-            locked, stage_label = inspect(path, entry)
+            locked, stage_label = fetch_jar(entry, path, cache_dir)
             if release_stage is None or entry["id"] in OP_DEFAULT_CONNECTORS or stage_label == release_stage:
                 entries.append(locked)
             else:
@@ -166,19 +198,37 @@ def stage(boot_jar: Path, profile: str, output: Path, java: str = "java", *,
         lock = jars / "connectors.lock.json"
         lock.write_text(json.dumps({"schemaVersion": 3, "connectors": entries, "licenseFiles": licenses}, indent=2) + "\n")
         STAGE.stage(lock, jars, output, included, profile=profile)
-        return included
+    if cache_dir is not None and profile == "onprem":
+        current = {entry["sha256"] + ".jar" for entry in selected}
+        for cached in cache_dir.glob("*.jar"):
+            if cached.name not in current:
+                cached.unlink()
+    return included
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--boot-jar", required=True, type=Path)
     parser.add_argument("--profile", required=True, choices=("onprem", "cloud"))
-    parser.add_argument("--stage-dir", required=True, type=Path)
+    destination = parser.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--stage-dir", type=Path)
+    destination.add_argument("--selection-output", type=Path)
+    parser.add_argument("--selection-file", type=Path)
+    parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--java", default="java")
     args = parser.parse_args()
     try:
-        stage(args.boot_jar, args.profile, args.stage_dir, args.java)
-    except (STAGE.StageError, OSError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError) as failure:
+        if args.selection_output is not None:
+            selected = select(args.boot_jar, args.profile, args.java)
+            verify_selection(selected, args.profile)
+            args.selection_output.write_text(json.dumps(selected) + "\n")
+            return 0
+        selection = None
+        if args.selection_file is not None:
+            selection = json.loads(args.selection_file.read_text(), object_pairs_hook=STAGE.unique_object)
+            verify_selection(selection, args.profile)
+        stage(args.boot_jar, args.profile, args.stage_dir, args.java, selection=selection, cache_dir=args.cache_dir)
+    except (STAGE.StageError, OSError, ValueError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError) as failure:
         print(f"published connector staging refused: {failure}", file=sys.stderr)
         return 1
     print(f"staged verified {args.profile} Maven connector releases in {args.stage_dir}")
