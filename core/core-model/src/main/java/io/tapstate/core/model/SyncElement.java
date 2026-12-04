@@ -1,9 +1,12 @@
 package io.tapstate.core.model;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * One {@code serve.sync} element — table-model write to an external store.
@@ -32,18 +35,47 @@ public record SyncElement(
                 def = "append")
         OnFullLoad onFullLoad,
         @Doc("How this node runs: its target total parallelism across the cluster and its batch.")
-        ExecutionSpec execution) {
+        ExecutionSpec execution,
+        @Doc("Ordered target fields used to match rows when upserting; omitted fields retain the inferred key.")
+        List<String> matchFields,
+        @Doc(value = "Ordered target match fields by final physical table name; overrides match_fields for that table.",
+                key = "match_fields_by_table")
+        Map<String, List<String>> matchFieldsByTable) {
 
     public SyncElement(String id, String source, WriteMode writeMode, RenameSpec rename, DdlPolicy ddl) {
-        this(id, source, writeMode, rename, ddl, null, null);
+        this(id, source, writeMode, rename, ddl, null, null, null, null);
     }
 
     public SyncElement(String id, String source, WriteMode writeMode, RenameSpec rename, DdlPolicy ddl,
             OnFullLoad onFullLoad) {
-        this(id, source, writeMode, rename, ddl, onFullLoad, null);
+        this(id, source, writeMode, rename, ddl, onFullLoad, null, null, null);
+    }
+
+    public SyncElement(String id, String source, WriteMode writeMode, RenameSpec rename, DdlPolicy ddl,
+            OnFullLoad onFullLoad, ExecutionSpec execution) {
+        this(id, source, writeMode, rename, ddl, onFullLoad, execution, null, null);
     }
 
     public SyncElement {
         Objects.requireNonNull(source, "source");
+        matchFields = immutableList(matchFields);
+        if (matchFieldsByTable != null) {
+            Map<String, List<String>> copy = new LinkedHashMap<>();
+            matchFieldsByTable.forEach((table, fields) -> copy.put(table, immutableList(fields)));
+            matchFieldsByTable = Collections.unmodifiableMap(copy);
+        }
+    }
+
+    /** Returns the explicit ordered selection for a final physical table, if one applies. */
+    public Optional<List<String>> matchFieldsForTable(String finalPhysicalTable) {
+        if (finalPhysicalTable != null && matchFieldsByTable != null
+                && matchFieldsByTable.containsKey(finalPhysicalTable)) {
+            return Optional.ofNullable(matchFieldsByTable.get(finalPhysicalTable));
+        }
+        return Optional.ofNullable(matchFields);
+    }
+
+    private static List<String> immutableList(List<String> values) {
+        return values == null ? null : Collections.unmodifiableList(new ArrayList<>(values));
     }
 }

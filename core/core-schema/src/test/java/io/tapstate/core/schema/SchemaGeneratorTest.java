@@ -190,6 +190,35 @@ class SchemaGeneratorTest {
     }
 
     @Test
+    void syncMatchFieldsAreOrderedStringListsAndFinalTableOverrides() {
+        Json.Obj defs = (Json.Obj) generator.generateTree().get("$defs");
+        Json.Obj sync = (Json.Obj) ((Json.Obj) defs.get("SyncElement")).get("properties");
+        Json.Obj fields = (Json.Obj) sync.get("match_fields");
+        Json.Obj byTable = (Json.Obj) sync.get("match_fields_by_table");
+
+        assertThat(fields.get("type")).isEqualTo(new Json.Str("array"));
+        assertThat(fields.get("minItems")).isEqualTo(new Json.Num("1"));
+        assertThat(fields.get("uniqueItems")).isEqualTo(new Json.Bool(true));
+        assertNonblankString((Json.Obj) fields.get("items"));
+        assertThat(byTable.get("type")).isEqualTo(new Json.Str("object"));
+        assertThat(byTable.get("minProperties")).isEqualTo(new Json.Num("1"));
+        assertNonblankString((Json.Obj) byTable.get("propertyNames"));
+        Json.Obj values = (Json.Obj) byTable.get("additionalProperties");
+        assertThat(values.get("type")).isEqualTo(new Json.Str("array"));
+        assertThat(values.get("minItems")).isEqualTo(new Json.Num("1"));
+        assertThat(values.get("uniqueItems")).isEqualTo(new Json.Bool(true));
+        assertNonblankString((Json.Obj) values.get("items"));
+
+        Json.Arr conditions = (Json.Arr) ((Json.Obj) defs.get("SyncElement")).get("allOf");
+        Json.Obj condition = (Json.Obj) conditions.items().getFirst();
+        Json.Obj conditionSchema = (Json.Obj) condition.get("if");
+        assertThat(conditionSchema.get("anyOf")).isEqualTo(new Json.Arr(List.of(
+                required("match_fields"), required("match_fields_by_table"))));
+        Json.Obj writeMode = (Json.Obj) ((Json.Obj) condition.get("then")).get("properties");
+        assertThat(((Json.Obj) writeMode.get("write_mode")).get("const")).isEqualTo(new Json.Str("upsert"));
+    }
+
+    @Test
     void yamlKeysMatchTheCanonicalWriterIncludingItsExceptions() {
         Json.Obj defs = (Json.Obj) generator.generateTree().get("$defs");
 
@@ -267,6 +296,12 @@ class SchemaGeneratorTest {
     private static Json shapeOf(Json.Obj conditional) {
         Json.Obj when = (Json.Obj) conditional.get("if");
         return ((Json.Obj) ((Json.Obj) when.get("properties")).get("as")).get("const");
+    }
+
+    private static void assertNonblankString(Json.Obj schema) {
+        assertThat(schema.get("type")).isEqualTo(new Json.Str("string"));
+        assertThat(schema.get("minLength")).isEqualTo(new Json.Num("1"));
+        assertThat(schema.get("pattern")).isEqualTo(new Json.Str("\\S"));
     }
 
     private static Json.Obj required(String field) {

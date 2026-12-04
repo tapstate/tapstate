@@ -45,6 +45,21 @@ import org.junit.jupiter.api.Test;
  * source whose model has not been discovered, whether it writes a view or a sync.
  */
 class StoreBackedDagSourceTargetModelTest {
+    @Test
+    void explicitMatchingRequiresAVerifiedWritePlanBeforeReadingModelsOrBindingAWrongKey() {
+        var store = seededPipeline(new SyncElement("sync_1", "orders_dest", null, null, null,
+                null, null, null, Map.of("orders", List.of("external_order_no"))));
+        var bound = new ArrayList<TargetTable>();
+        var source = new StoreBackedDagSource(store, capturingBinder(bound));
+        assertThatThrownBy(() -> source.prepareStart("p", "default"))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED);
+                    assertThat(failure.args()).containsEntry("pipeline", "p").containsEntry("node", "sync_1");
+                });
+        assertThat(store.derivedSchemas().latest("p", "orders_src.orders")).isEmpty();
+        assertThat(bound).isEmpty();
+    }
+
 
     @Test
     void aPlainMapPublishesItsRenamedPrimaryKeyToTheSyncTarget() {

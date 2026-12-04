@@ -1,9 +1,11 @@
 package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.PipelineConnectorNodes;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TableRename;
 import io.tapstate.spi.sink.TargetField;
 import io.tapstate.spi.sink.TargetIndex;
@@ -19,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -319,6 +322,23 @@ final class TargetModelResolver {
         if (key == null || key.isEmpty()) {
             return model;
         }
+        List<TargetField> fields = keyedFields(model, key);
+        List<TargetIndex> indexes = new ArrayList<>(model.indexes());
+        List<String> resolvedKey = fields.stream().filter(TargetField::primaryKey).map(TargetField::name).toList();
+        // Left alone where the model already constrains those columns, so an index that carries a proof
+        // keeps it instead of being restated as this key's own bare assertion. A plain index over the
+        // same columns constrains nothing and does not stand in for the unique one the upsert needs.
+        if (!resolvedKey.isEmpty() && indexes.stream()
+                .noneMatch(index -> index.unique() && index.fields().equals(resolvedKey))) {
+            // Unproven on purpose: this key is whoever asked for it - an assembly root's declared key,
+            // or the key a published stream still carries under new names - and nothing here checked
+            // that the source constrains it.
+            indexes.add(new TargetIndex(resolvedKey, true, false));
+        }
+        return new TargetTable(model.name(), fields, indexes, model.unwindIdentity());
+    }
+
+    private static List<TargetField> keyedFields(TargetTable model, List<String> key) {
         List<TargetField> fields = new ArrayList<>(model.fields().size());
         for (String column : key) {
             for (TargetField field : model.fields()) {
@@ -333,19 +353,40 @@ final class TargetModelResolver {
                 fields.add(new TargetField(field.name(), field.type(), false, field.inferredType(), field.numericType(), field.stringType()));
             }
         }
-        List<TargetIndex> indexes = new ArrayList<>(model.indexes());
-        List<String> resolvedKey = fields.stream().filter(TargetField::primaryKey).map(TargetField::name).toList();
-        // Left alone where the model already constrains those columns, so an index that carries a proof
-        // keeps it instead of being restated as this key's own bare assertion. A plain index over the
-        // same columns constrains nothing and does not stand in for the unique one the upsert needs.
-        if (!resolvedKey.isEmpty() && indexes.stream()
-                .noneMatch(index -> index.unique() && index.fields().equals(resolvedKey))) {
-            // Unproven on purpose: this key is whoever asked for it - an assembly root's declared key,
-            // or the key a published stream still carries under new names - and nothing here checked
-            // that the source constrains it.
-            indexes.add(new TargetIndex(resolvedKey, true, false));
+        return fields;
+    }
+
+    /** Apply the selection to each stream after resolving its physical table name. */
+    static Map<String, TargetTable> syncTargets(
+            Map<String, TargetTable> targets, Iterable<String> streams, SyncElement sync,
+            Map<String, String> sourceIdByTable) {
+        var renamed = renameAll(targets, streams, sync.rename(), sourceIdByTable);
+        if (sync.matchFields() == null && sync.matchFieldsByTable() == null) return renamed;
+        var unmatched = new LinkedHashSet<String>();
+        if (sync.matchFieldsByTable() != null) unmatched.addAll(sync.matchFieldsByTable().keySet());
+        var resolved = new LinkedHashMap<String, TargetTable>();
+        String node = PipelineConnectorNodes.syncNodeId(sync);
+        renamed.forEach((stream, table) -> {
+            unmatched.remove(table.name());
+            var selected = sync.matchFieldsForTable(table.name());
+            resolved.put(stream, selected.map(fields -> selectedKey(node, table, fields)).orElse(table));
+        });
+        if (!unmatched.isEmpty()) {
+            throw new TapstateException(ActuationError.SYNC_MATCH_TABLE_UNKNOWN,
+                    Map.of("node", node, "table", unmatched.iterator().next()), null);
         }
-        return new TargetTable(model.name(), fields, indexes, model.unwindIdentity());
+        return Collections.unmodifiableMap(resolved);
+    }
+
+    private static TargetTable selectedKey(String node, TargetTable table, List<String> fields) {
+        var missing = new LinkedHashSet<>(fields);
+        table.fields().forEach(field -> missing.remove(field.name()));
+        if (!missing.isEmpty()) {
+            throw new TapstateException(ActuationError.SYNC_MATCH_FIELD_UNKNOWN,
+                    Map.of("node", node, "table", table.name(), "field", missing.iterator().next()), null);
+        }
+        // Selection names the write key. It supplies no new constraint on the output or physical table.
+        return new TargetTable(table.name(), keyedFields(table, fields), table.indexes(), table.unwindIdentity());
     }
 
     /** Applies one sync element's rename rules to every source table that can reach that sink. */

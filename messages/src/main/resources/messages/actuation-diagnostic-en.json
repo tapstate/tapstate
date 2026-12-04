@@ -142,5 +142,17 @@
   "TS0360036": {
     "message": "The Map transform {transform} dropped {droppedField}, which relation {relation} needs for association key {field}.",
     "solution": "Restore the dropped field in the Map transform and try the preview again."
+  },
+  "TS0360037": {
+    "message": "Pipeline {pipeline} cannot start because sync node {node} has no verified write plan for the selected match fields.",
+    "solution": "Keep the current targets and checkpoint. Use a server that can verify the selected fields and perform updates with that key before starting this configuration."
+  },
+  "TS0360038": {
+    "message": "Sync node {node} has a match field override for {table}, which it does not write.",
+    "solution": "Use the final target table name after applying this node's rename rules."
+  },
+  "TS0360039": {
+    "message": "Sync node {node} cannot find match field {field} in the output for target table {table}.",
+    "solution": "Select a field produced by every stream that writes this target table. Check upstream projections and field renames."
   }
 }

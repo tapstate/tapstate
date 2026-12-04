@@ -225,6 +225,11 @@ enum ActuationError implements TapstateErrorCode {
      */
     SYNC_OUTPUT_IDENTITY_UNRESOLVED(ActuationErrorDefinitions.SYNC_OUTPUT_IDENTITY_UNRESOLVED),
 
+    /** The selected key has no verified write plan for this sink. */
+    SYNC_MATCH_PLAN_UNVERIFIED(ActuationErrorDefinitions.SYNC_MATCH_PLAN_UNVERIFIED),
+    SYNC_MATCH_TABLE_UNKNOWN(ActuationErrorDefinitions.SYNC_MATCH_TABLE_UNKNOWN),
+    SYNC_MATCH_FIELD_UNKNOWN(ActuationErrorDefinitions.SYNC_MATCH_FIELD_UNKNOWN),
+
     /**
      * A member a run would take part on cannot load a connector the pipeline's sinks open: {@code pipeline} is
      * the pipeline, {@code member} the member by stable id, {@code connector} the connector id and {@code reason}

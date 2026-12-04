@@ -1218,10 +1218,66 @@
         "execution": {
           "description": "How this node runs: its target total parallelism across the cluster and its batch.",
           "$ref": "#/$defs/ExecutionSpec"
+        },
+        "match_fields": {
+          "description": "Ordered target fields used to match rows when upserting; omitted fields retain the inferred key.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        },
+        "match_fields_by_table": {
+          "description": "Ordered target match fields by final physical table name; overrides match_fields for that table.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "\\S"
+            }
+          }
         }
       },
       "required": [
         "source"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "match_fields"
+                ]
+              },
+              {
+                "required": [
+                  "match_fields_by_table"
+                ]
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "write_mode": {
+                "const": "upsert"
+              }
+            }
+          }
+        }
       ],
       "additionalProperties": false
     },

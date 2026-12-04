@@ -1,8 +1,12 @@
 package io.tapstate.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
@@ -23,6 +27,53 @@ import org.junit.jupiter.api.Test;
  * column list becomes per-field key flags whose order the sink keys an upsert on.
  */
 class TargetModelResolverTest {
+    @Test
+    void selectsTheOrderedKeyOnTheFinalTableAndValidatesOnlyItsEffectiveFields() {
+        var orders = new TargetTable("orders", List.of(new TargetField("id", "long", true),
+                new TargetField("order_no", "string", false), new TargetField("tenant", "string", false)));
+        var customers = new TargetTable("customers", List.of(new TargetField("id", "long", true),
+                new TargetField("customer_no", "string", false)));
+        var inputs = Map.of("orders", orders, "customers", customers);
+        var rename = new RenameSpec(null, null, "archive_", null);
+        var overrides = Map.of("archive_orders", List.of("tenant", "order_no"));
+        var sync = new SyncElement("sync_1", "dest", null, rename, null, null, null,
+                List.of("customer_no"), overrides);
+
+        var result = TargetModelResolver.syncTargets(inputs, inputs.keySet(), sync, Map.of());
+        assertThat(result.get("orders").name()).isEqualTo("archive_orders");
+        assertThat(result.get("orders").fields()).filteredOn(TargetField::primaryKey)
+                .extracting(TargetField::name).containsExactly("tenant", "order_no");
+        assertThat(result.get("orders").indexes()).isEmpty();
+        assertThat(result.get("customers").fields()).filteredOn(TargetField::primaryKey)
+                .extracting(TargetField::name).containsExactly("customer_no");
+
+        var perTableOnly = new SyncElement("sync_1", "dest", null, rename, null, null, null, null, overrides);
+        assertThat(TargetModelResolver.syncTargets(inputs, inputs.keySet(), perTableOnly, Map.of())
+                .get("customers").fields()).isEqualTo(customers.fields());
+    }
+
+    @Test
+    void refusesAnOverrideOnThePreRenameNameAndAnIncompleteCompositeSelection() {
+        var table = TargetModelResolver.toTargetTable(oneColumnTable("orders"));
+        var rename = new RenameSpec(null, null, "archive_", null);
+        var preRename = new SyncElement("sync_1", "dest", null, rename, null, null, null,
+                null, Map.of("orders", List.of("id")));
+        var inputs = Map.of("stream", table);
+        assertThatThrownBy(() -> TargetModelResolver.syncTargets(inputs, inputs.keySet(), preRename, Map.of()))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(ActuationError.SYNC_MATCH_TABLE_UNKNOWN);
+                    assertThat(error.args()).containsEntry("table", "orders");
+                });
+
+        var missing = new SyncElement("sync_1", "dest", null, rename, null, null, null,
+                List.of("id", "tenant"), null);
+        assertThatThrownBy(() -> TargetModelResolver.syncTargets(inputs, inputs.keySet(), missing, Map.of()))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(ActuationError.SYNC_MATCH_FIELD_UNKNOWN);
+                    assertThat(error.args()).containsEntry("field", "tenant").containsEntry("table", "archive_orders");
+                });
+    }
+
 
     @Test
     void legacy_qualified_rename_follows_the_source_model_name_for_an_assembled_stream() {

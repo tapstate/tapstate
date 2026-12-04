@@ -291,6 +291,7 @@ final class StoreBackedDagSource implements DagSource {
             io.tapstate.spi.store.DerivedSchemaStore records, PipelineConvergencePass pass,
             java.util.function.BiConsumer<Set<String>, Map<String, String>> connectorInputs) {
         PipelineResource pipeline = PipelineInlining.inline(StoredArtifacts.requirePipeline(snapshot,pipelineId),snapshot);
+        requireVerifiedMatchPlan(pipeline);
         var sources = pipeline.sourceIds().stream().distinct().map(id -> StoredArtifacts.requireSource(snapshot,id)).toList();
         var schemas = pass != null && storePort instanceof ThreeLayerStorePort nativeStore
                 ? nativeStore.startSchemas() : storePort.schemas();
@@ -302,7 +303,7 @@ final class StoreBackedDagSource implements DagSource {
         StoreBackedDagSource captured = new StoreBackedDagSource(
                 storePort, sinkWriterBinder, nestSettings, storeReachability, sourcePlacement, snapshot,
                 requireMarkedStore, members, parallelismBudget, records, models::modelForBinding, boundedLoads, CapturedStartGuard.NONE, initialReceipts);
-        captured.validateStart(pipelineId);
+        captured.requireDiscovered(pipeline);
         Map<String, String> sinkConnectors = captured.sinkConnectors(pipelineId);
         connectorInputs.accept(Set.copyOf(sinkConnectors.values()), inspection.connectorHashes());
         PreparedOperators operators = pass == null ? null : captured.prepareOperators(pipeline,defaultDatabase,pass);
@@ -410,8 +411,22 @@ final class StoreBackedDagSource implements DagSource {
 
     @Override
     public void validateStart(String pipelineId) {
-        requireDiscovered(PipelineInlining.inline(
-                StoredArtifacts.requirePipeline(artifacts(), pipelineId), artifacts()));
+        PipelineResource pipeline = PipelineInlining.inline(
+                StoredArtifacts.requirePipeline(artifacts(), pipelineId), artifacts());
+        requireVerifiedMatchPlan(pipeline);
+        requireDiscovered(pipeline);
+    }
+
+    /** Refuse an explicit key before capture or model recording can start under an inferred key. */
+    private static void requireVerifiedMatchPlan(PipelineResource pipeline) {
+        if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null) {
+            for (SyncElement element : serve.sync()) {
+                if (element.matchFields() != null || element.matchFieldsByTable() != null) {
+                    throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
+                            Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
+                }
+            }
+        }
     }
 
     /**
@@ -716,8 +731,8 @@ final class StoreBackedDagSource implements DagSource {
         TerminalTargets terminal = terminalTargets(pipeline.id(), pipeline, serve.from(), sourceTargets,
                 assembled, vertices, this::discoveredColumns);
         SyncElement selected = serve.sync().getFirst();
-        Map<String, TargetTable> renamed = TargetModelResolver.renameAll(
-                terminal.targets(), terminal.landing(), selected.rename(), sourceIdByTable(pipeline, vertices));
+        Map<String, TargetTable> renamed = TargetModelResolver.syncTargets(
+                terminal.targets(), terminal.landing(), selected, sourceIdByTable(pipeline, vertices));
         Map<String, List<String>> keys = new LinkedHashMap<>();
         for (String stream : terminal.landing()) {
             TargetTable target = renamed.get(stream);
@@ -820,6 +835,7 @@ final class StoreBackedDagSource implements DagSource {
     }
     private Function<ExecutionFence,PlannedDag> plannedTopology(
             String pipelineId,PipelineResource pipeline,boolean freshFullLoad,PreparedOperators operators) {
+        requireVerifiedMatchPlan(pipeline);
         // Expanded before anything reads the blocks, so every later step - target resolution included -
         // sees one shape rather than having to know a reference from a body.
         Map<String, SourceVertex> sourceVertices = sourceVertices(pipeline);
@@ -1082,7 +1098,7 @@ final class StoreBackedDagSource implements DagSource {
             for (int index = 0; index < serve.sync().size(); index++) {
                 SyncElement element = serve.sync().get(index);
                 Map<String, SinkTarget> lands = new LinkedHashMap<>();
-                TargetModelResolver.renameAll(targets, serveStreams, element.rename(), sourceIdByTable)
+                TargetModelResolver.syncTargets(targets, serveStreams, element, sourceIdByTable)
                         .forEach((stream, table) ->
                                 lands.put(stream, new SinkTarget(table.name(), keyColumnsOf(table))));
                 sinks.add(new ExecutionShapes.Sink(
@@ -4274,7 +4290,7 @@ final class StoreBackedDagSource implements DagSource {
         SourceResource sink = StoredArtifacts.requireSource(artifacts(), element.source());
         var writer=sinkWriterBinder.bind(
                 sink.connector(), sink.config(), writeMode(element.writeMode()), ddl(element.ddl()),
-                TargetModelResolver.renameAll(targets, serveStreams, element.rename(), sourceIdByTable),
+                TargetModelResolver.syncTargets(targets, serveStreams, element, sourceIdByTable),
                 new PipelineNode(pipeline.id(), syncNodeId(element)),
                 onFullLoad(element.onFullLoad()), freshFullLoad);
         return sinkWriterBinder.scoped(writer,fence,targetPreparations,targetGuard);
@@ -5136,8 +5152,8 @@ final class StoreBackedDagSource implements DagSource {
             io.tapstate.core.model.OnFullLoad policy = element.onFullLoad() == null
                     ? io.tapstate.core.model.OnFullLoad.APPEND : element.onFullLoad();
             Set<String> tables = new LinkedHashSet<>();
-            for (var entry : TargetModelResolver.renameAll(
-                    terminal.targets(), terminal.landing(), element.rename(), sourceIdByTable).entrySet()) {
+            for (var entry : TargetModelResolver.syncTargets(
+                    terminal.targets(), terminal.landing(), element, sourceIdByTable).entrySet()) {
                 TargetTable table = entry.getValue();
                 var coordinate = new PipelineWriteTargets.WriteTarget(syncNodeId(element),
                         PipelineWriteTargets.WriteTarget.Kind.SYNC, element.source(), table.name(),
