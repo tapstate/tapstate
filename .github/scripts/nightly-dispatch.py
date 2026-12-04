@@ -42,13 +42,15 @@ def dispatch(repo, repository, now):
     print(f"Nightly {slot}: GitHub accepted Feature run {result['workflow_run_id']}.")
 
 
-def claim(repo, repository, run_id, now):
+def claim(repo, repository, run_id, now, *, first_attempt=True):
     run = chain.api(repo, f'actions/runs/{run_id}/attempts/1')
     slot = chain.dispatched_slot(run, repository)
-    if slot != chain.business_date(chain.daily_due(now)):
+    if slot is None:
         return False
     owner = chain.daily_claim(repo, slot)
     if owner is None:
+        if not first_attempt or slot != chain.business_date(chain.daily_due(now)):
+            return False
         # The ref is unique. An unreferenced tag object after a lost race is harmless.
         tag = chain.write_api(repo, 'git/tags', {
             'tag': f'nightly-batches/{slot}', 'message': str(run_id),
@@ -81,7 +83,8 @@ def main():
         full = (not inputs.get('source-sha') and not inputs.get('candidate-op-web-sha')
                 and inputs.get('reactor-only', 'false') in ('false', False)
                 and inputs.get('connector-inputs', 'upstream') == 'upstream')
-        acquired = full and claim(repo, event['repository'], int(os.environ['GITHUB_RUN_ID']), now)
+        acquired = full and claim(repo, event['repository'], int(os.environ['GITHUB_RUN_ID']), now,
+                                  first_attempt=os.environ['GITHUB_RUN_ATTEMPT'] == '1')
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
             output.write(f'claimed={str(acquired).lower()}\n')
     else:

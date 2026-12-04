@@ -305,9 +305,19 @@ class DailyDispatchTest(unittest.TestCase):
                     self.assertEqual(owner == 10, dispatcher.claim('o/r', self.repo, 10, self.due))
 
     def test_old_daily_dispatch_cannot_claim_the_next_day(self):
-        with patch.object(chain, 'api', return_value=self.feature()), patch.object(chain, 'write_api') as write:
+        with patch.object(chain, 'api', return_value=self.feature()), \
+                patch.object(chain, 'daily_claim', return_value=None), patch.object(chain, 'write_api') as write:
             self.assertFalse(dispatcher.claim('o/r', self.repo, 10, self.due + timedelta(days=1)))
             write.assert_not_called()
+
+    def test_rerun_may_use_its_claim_but_never_create_one(self):
+        for owner in (None, (10, self.sha), (11, self.sha)):
+            with self.subTest(owner=owner), patch.object(chain, 'api', return_value=self.feature()), \
+                    patch.object(chain, 'daily_claim', return_value=owner), patch.object(chain, 'write_api') as write:
+                self.assertEqual(owner == (10, self.sha),
+                                 dispatcher.claim('o/r', self.repo, 10, self.due + timedelta(days=1),
+                                                  first_attempt=False))
+                write.assert_not_called()
 
     def test_verified_claim_can_chain_after_failure_and_cancellation(self):
         feature = self.feature(status='completed')
