@@ -349,7 +349,7 @@ class BatchRecoveryTest(unittest.TestCase):
 
     def test_recovery_keeps_the_first_sha_and_only_starts_the_missing_lane(self):
         for completed, scope in (([], 'both'), ([{'name': 'basic / verify-full-basic',
-                                                 'conclusion': 'success'}], 'feature')):
+                                                 'status': 'completed', 'conclusion': 'success'}], 'feature')):
             with self.subTest(scope=scope):
                 records = {batch_control.plan_name(self.slot, 1): ({'health_run': 1, 'scope': 'both'}, self.sha),
                            batch_control.owner_name(self.slot, 1): ({'run': 10}, self.sha)}
@@ -366,12 +366,27 @@ class BatchRecoveryTest(unittest.TestCase):
                     return self.run_payload('both')
                 with patch.object(batch_control, 'record', side_effect=lambda repo, key: records.get(key)), \
                         patch.object(batch_control, 'publish', side_effect=publish), \
-                        patch.object(batch_control, 'jobs', return_value=completed), \
+                        patch.object(batch_control, 'jobs', return_value=[
+                            {'name': 'source', 'status': 'completed', 'conclusion': 'success'}, *completed]), \
                         patch.object(chain, 'api', side_effect=read), \
                         patch.object(chain, 'write_api', return_value={'workflow_run_id': 11}) as dispatch:
                     self.assertFalse(batch_control.reconcile_slot('o/r', self.repo, self.due, 2))
                 self.assertEqual({'daily-slot': self.slot, 'generation': '2', 'source-sha': self.sha,
                                   'scope': scope}, dispatch.call_args.args[2]['inputs'])
+
+    def test_incomplete_batch_jobs_do_not_authorize_reexecution(self):
+        records = {batch_control.plan_name(self.slot, 1): ({'health_run': 2, 'scope': 'both'}, self.sha),
+                   batch_control.owner_name(self.slot, 1): ({'run': 10}, self.sha)}
+        source = {'name': 'source', 'status': 'completed', 'conclusion': 'success'}
+        for inventory in ([], [source, {'name': 'feature / prepare', 'status': 'in_progress'}]):
+            with self.subTest(inventory=inventory), \
+                    patch.object(batch_control, 'record', side_effect=lambda repo, name: records.get(name)), \
+                    patch.object(batch_control, 'jobs', return_value=inventory), \
+                    patch.object(chain, 'api', return_value=self.run_payload('both')), \
+                    patch.object(chain, 'write_api') as dispatch:
+                with self.assertRaisesRegex(ValueError, 'complete terminal job inventory'):
+                    batch_control.reconcile_slot('o/r', self.repo, self.due, 2)
+                dispatch.assert_not_called()
 
     def test_lost_receipt_for_completed_dispatch_consumes_its_generation(self):
         slot = self.slot
@@ -518,8 +533,9 @@ class BatchRecoveryTest(unittest.TestCase):
                          records[f'{batch_control.PERFORMANCE_SETTLED}/{self.slot}'])
 
     def test_nightly_stops_dispatching_after_preparation_exhaustion(self):
-        first_job = {'name': 'basic / verify-full-basic', 'conclusion': 'success'}
-        failed_job = {'name': 'feature / prepare', 'conclusion': 'failure'}
+        source_job = {'name': 'source', 'status': 'completed', 'conclusion': 'success'}
+        first_job = {'name': 'basic / verify-full-basic', 'status': 'completed', 'conclusion': 'success'}
+        failed_job = {'name': 'feature / prepare', 'status': 'completed', 'conclusion': 'failure'}
         records = {}
         for generation in range(1, batch_control.MAX_BATCH_GENERATIONS + 1):
             scope = 'both' if generation == 1 else 'feature'
@@ -535,7 +551,7 @@ class BatchRecoveryTest(unittest.TestCase):
                 patch.object(batch_control, 'publish',
                              side_effect=lambda repo, key, value, sha: records.setdefault(key, (value, sha))), \
                 patch.object(batch_control, 'jobs', side_effect=lambda repo, run: (
-                    [first_job, failed_job] if run == 11 else [failed_job])), \
+                    [source_job, first_job, failed_job] if run == 11 else [source_job, failed_job])), \
                 patch.object(chain, 'api', side_effect=read), \
                 patch.object(chain, 'write_api') as dispatch:
             with self.assertRaisesRegex(ValueError, 'without executing feature'):

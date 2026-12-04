@@ -239,6 +239,9 @@ def reconcile_slot(repo, repository, due, health_id):
             if run['status'] != 'completed':
                 return False
             run_jobs = jobs(repo, run['id'])
+            if (not any(job['name'] == 'source' for job in run_jobs)
+                    or any(job.get('status') != 'completed' for job in run_jobs)):
+                raise ValueError(f"Nightly run {run['id']} does not have a complete terminal job inventory")
             started = started_lanes(run_jobs)
             attempted.update(started)
             for lane in started:
