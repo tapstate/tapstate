@@ -1546,6 +1546,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.cli.AReplStreamCanBeCancelledDuringUpgradeIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A loopback peer withholds its WebSocket upgrade response; REPL cancellation returns successfully within one second with one attach, no failure diagnostic, and continued command dispatch."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.cli.AWorkbenchSessionReportsItsOwnFailureIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. theCliProcessReportsTheDiagnosticAfterRestoringItsTerminal"
@@ -3875,7 +3881,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.ThreeLayerSharedCaptureIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. everyMemberEndsTheOriginalSharedTenuresWithoutResettingTheUnrelatedReaderOrLosingAQuietTable, completedMultiMemberSharedRecoveryStillExposesTheStoppedReaders"
+      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. everyMemberEndsTheOriginalSharedTenuresWithoutResettingTheUnrelatedReaderOrLosingAQuietTable, completedMultiMemberSharedRecoveryStillExposesTheStoppedReaders. aReaderStartsWhenItsSharedOriginPublishesBeforeThePlanningDeadline holds a planning retry through expiry and verifies initial delivery from the original request."
     },
     {
       "module": "e2e",

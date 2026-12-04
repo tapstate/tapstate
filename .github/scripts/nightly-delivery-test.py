@@ -1,0 +1,422 @@
+"""Offline counterexamples for independent Nightly reports and readback."""
+
+import copy
+from datetime import datetime, timedelta
+import json
+from argparse import Namespace
+import importlib.util
+import io
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import nightly_notification_intent as notifier
+
+
+SPEC = importlib.util.spec_from_file_location('delivery', Path(__file__).with_name('nightly_delivery.py'))
+delivery = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(delivery)
+
+CONSUMER_SPEC = importlib.util.spec_from_file_location(
+    'consumer', Path(__file__).with_name('consume-nightly-delivery.py'))
+consumer = importlib.util.module_from_spec(CONSUMER_SPEC)
+CONSUMER_SPEC.loader.exec_module(consumer)
+
+
+class DeliveryFixture(unittest.TestCase):
+    def setUp(self):
+        self.context = dict(repository='o/r', batch_id='2026-12-04', tested_sha='a' * 40,
+                            attempt=1, purpose='daily', scope='both',
+                            origin=dict(verified=True, kind='scheduled_health', run_id=2))
+        self.destinations = dict(group=dict(receive_id_type='chat_id', receive_id='group'),
+                                 owner=dict(receive_id_type='open_id', receive_id='owner'))
+        self.results = {lane: dict(status='completed', conclusion='success', run_id=3,
+                                   attempt=1, tested_sha='a' * 40, lane=lane,
+                                   batch_id='2026-12-04') for lane in ('basic', 'feature')}
+
+    def planned(self):
+        return delivery.plan(self.context, self.results, self.destinations)
+
+
+class RoutingTest(DeliveryFixture):
+    def test_basic_does_not_wait_for_feature_or_include_feature_result(self):
+        self.results['feature'] = dict(status='in_progress')
+        messages = self.planned()
+        self.assertEqual([('basic', 'group')], [(m['lane'], m['destination']) for m in messages])
+        self.assertEqual({'basic'}, set(messages[0]['results']))
+        self.assertNotIn('Feature', messages[0]['text'])
+        self.destinations.pop('owner')
+        self.assertEqual(messages, self.planned())
+
+    def test_daily_four_combinations_keep_routes_and_stable_identity(self):
+        identities = None
+        for basic in ('success', 'failure'):
+            for feature in ('success', 'failure'):
+                self.results['basic']['conclusion'] = basic
+                self.results['feature']['conclusion'] = feature
+                messages = self.planned()
+                self.assertEqual([('basic', 'group'), ('feature', 'owner')],
+                                 [(m['lane'], m['destination']) for m in messages])
+                keys = [m['key'] for m in messages]
+                identities = identities or keys
+                self.assertEqual(identities, keys)
+
+    def test_manual_full_waits_then_emits_one_private_summary(self):
+        self.context.update(purpose='manual', origin=dict(verified=True, kind='user_dispatch', run_id=4))
+        saved = self.results.pop('feature')
+        self.assertEqual([], self.planned())
+        self.results['feature'] = saved
+        message, = self.planned()
+        self.assertEqual(('both', 'owner'), (message['lane'], message['destination']))
+        self.assertEqual({'basic', 'feature'}, set(message['results']))
+
+    def test_interrupted_manual_full_can_be_recovered_as_one_private_report(self):
+        sha = self.context['tested_sha']
+        run = {'id': 3, 'path': notifier.batch.WORKFLOW, 'head_branch': 'main', 'run_attempt': 1,
+               'head_repository': {'id': 1, 'full_name': 'o/r'}, 'event': 'workflow_dispatch',
+               'actor': {'type': 'User'}, 'status': 'completed', 'conclusion': 'cancelled',
+               'display_title': f'Nightly Test Batch (both) @ {sha}'}
+        jobs = [{'name': 'source', 'status': 'completed', 'conclusion': 'success'},
+                {'name': 'basic / verify-full-basic', 'status': 'completed', 'conclusion': 'success'}]
+        with patch.object(consumer, 'github_run', return_value=run), \
+                patch.object(consumer, 'invoke', return_value={'total_count': 0, 'artifacts': []}), \
+                patch.object(notifier.chain, 'api', return_value=run), \
+                patch.object(notifier.batch, 'jobs', return_value=jobs):
+            message, = consumer.validated_intents('o/r', 3, 'main')
+            self.assertEqual(('owner', 'both'), (message['destination'], message['lane']))
+            self.assertEqual('success', message['results']['basic']['conclusion'])
+            self.assertEqual('cancelled', message['results']['feature']['conclusion'])
+            jobs.pop(0)
+            self.assertEqual([], list(consumer.validated_intents('o/r', 3, 'main')))
+
+    def test_single_manual_release_diagnostic_and_rerun_do_not_notify(self):
+        for purpose, scope, attempt in [('manual', 'basic', 1), ('manual', 'feature', 1),
+                                         ('release', 'both', 1), ('diagnostic', 'both', 1),
+                                         ('daily', 'both', 2)]:
+            with self.subTest(purpose=purpose, scope=scope, attempt=attempt):
+                self.context.update(purpose=purpose, scope=scope, attempt=attempt,
+                                    origin=dict(verified=True, kind='user_dispatch', run_id=4))
+                self.assertEqual([], self.planned())
+
+    def test_unverified_or_wrong_origin_is_rejected(self):
+        for origin in [dict(verified=False, kind='scheduled_health', run_id=2),
+                       dict(verified=True, kind='user_dispatch', run_id=2),
+                       dict(verified=True, kind='scheduled_health')]:
+            self.context['origin'] = origin
+            with self.assertRaises(ValueError):
+                self.planned()
+
+    def test_wrong_source_batch_lane_and_attempt_cannot_supply_results(self):
+        original = copy.deepcopy(self.results['basic'])
+        for changes in [dict(tested_sha='b' * 40), dict(batch_id='2026-12-03'),
+                        dict(lane='feature'), dict(attempt=2), dict(run_id=0)]:
+            with self.subTest(changes=changes):
+                self.results['basic'] = dict(original, **changes)
+                with self.assertRaises(ValueError):
+                    self.planned()
+
+    def test_group_and_owner_ids_must_be_configured_for_the_right_type(self):
+        self.destinations['group']['receive_id_type'] = 'open_id'
+        with self.assertRaises(ValueError):
+            self.planned()
+
+
+class ReceiptTest(DeliveryFixture):
+    def intent(self):
+        return self.planned()[0]
+
+    def receipt(self, message):
+        return dict(readback=True, message_id='message-1', target=message['target'],
+                    text_sha256=message['text_sha256'])
+
+    def test_unknown_after_begin_blocks_blind_resend_across_replanning(self):
+        message = self.intent()
+        queued = delivery.enqueue({}, [message])
+        ledger = delivery.begin_send(queued, message['key'])
+        ledger = delivery.record_failure(ledger, message['key'], 'Response timed out')
+        ledger = delivery.enqueue(ledger, [message])
+        self.assertEqual('unknown', ledger[message['key']]['state'])
+        self.assertEqual('enqueued', queued[message['key']]['state'])
+        with self.assertRaises(ValueError):
+            delivery.begin_send(ledger, message['key'])
+
+    def test_confirmed_absent_failure_allows_retry_and_readback_finishes_it(self):
+        message = self.intent()
+        ledger = delivery.begin_send(delivery.enqueue({}, [message]), message['key'])
+        ledger = delivery.record_failure(ledger, message['key'], 'Request rejected before send',
+                                         definitely_not_sent=True)
+        self.assertEqual('failed', ledger[message['key']]['state'])
+        ledger = delivery.begin_send(ledger, message['key'])
+        ledger = delivery.confirm_readback(ledger, message['key'], self.receipt(message))
+        self.assertEqual(('sent-readback', 2),
+                         (ledger[message['key']]['state'], ledger[message['key']]['send_attempts']))
+        self.assertEqual(ledger, delivery.confirm_readback(ledger, message['key'], self.receipt(message)))
+        with self.assertRaises(ValueError):
+            delivery.begin_send(ledger, message['key'])
+
+    def test_send_ack_or_wrong_recipient_body_cannot_confirm(self):
+        message = self.intent()
+        ledger = delivery.begin_send(delivery.enqueue({}, [message]), message['key'])
+        valid = self.receipt(message)
+        for changes in [dict(readback=False), dict(message_id=''), dict(text_sha256='b'*64),
+                        dict(target=self.destinations['owner'])]:
+            with self.subTest(changes=changes):
+                with self.assertRaises(ValueError):
+                    delivery.confirm_readback(ledger, message['key'], dict(valid, **changes))
+
+    def test_reusing_identity_with_changed_conclusion_requires_reconciliation(self):
+        message = self.intent()
+        ledger = delivery.enqueue({}, [message])
+        self.results['basic']['conclusion'] = 'failure'
+        changed = self.intent()
+        self.assertEqual(message['key'], changed['key'])
+        with self.assertRaises(ValueError):
+            delivery.enqueue(ledger, [changed])
+
+    def test_feature_confirmation_does_not_confirm_basic(self):
+        messages = self.planned()
+        ledger = delivery.enqueue({}, messages)
+        for message in messages:
+            ledger = delivery.begin_send(ledger, message['key'])
+        feature = messages[1]
+        ledger = delivery.confirm_readback(ledger, feature['key'], self.receipt(feature))
+        self.assertEqual('unknown', ledger[messages[0]['key']]['state'])
+        self.assertEqual('sent-readback', ledger[feature['key']]['state'])
+
+
+class TransportTest(DeliveryFixture):
+    def settings(self, directory):
+        return Namespace(ledger=Path(directory) / 'ledger.json', group_chat='oc_group',
+                         owner_chat='oc_owner', owner_open_id='ou_owner', lark='lark-cli',
+                         as_identity='user')
+
+    def test_ambiguous_group_send_does_not_block_private_delivery_or_repeat(self):
+        first, second = self.planned()
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.settings(directory)
+            reply = {'message_id': 'om_owner', 'chat_id': 'oc_owner'}
+            receipt = {'readback': True, 'message_id': 'om_owner',
+                       'target': {'receive_id_type': 'open_id', 'receive_id': 'ou_owner'},
+                       'text_sha256': second['text_sha256']}
+            with patch.object(consumer, 'find_message', side_effect=subprocess.TimeoutExpired('search', 60)), \
+                    patch.object(consumer, 'send', return_value=reply) as send, \
+                    patch.object(consumer, 'readback', return_value=receipt):
+                with self.assertRaisesRegex(ValueError, 'basic: TimeoutExpired'):
+                    consumer.dispatch(args, [first, second])
+                with self.assertRaisesRegex(ValueError, 'basic: TimeoutExpired'):
+                    consumer.dispatch(args, [first, second])
+                self.assertEqual(1, send.call_count)
+            ledger = json.loads(args.ledger.read_text())
+            self.assertEqual('unknown', ledger[first['key']]['state'])
+            self.assertEqual('sent-readback', ledger[second['key']]['state'])
+
+    def test_private_send_uses_a_stable_idempotency_key(self):
+        owner = self.planned()[1]
+        with patch.object(consumer, 'lark') as lark:
+            consumer.send('lark-cli', 'user', owner)
+        args = lark.call_args.args[2]
+        self.assertEqual('--user-id', args[1])
+        self.assertEqual(owner['key'][:50], args[args.index('--idempotency-key') + 1])
+
+    def test_group_retry_requires_a_definitive_rejection(self):
+        group = self.planned()[0]
+        records = {}
+        webhook = 'https://example.test/webhook'
+        sha = self.context['tested_sha']
+
+        def publish(repo, key, value, target):
+            return records.setdefault(key, (value, target))
+
+        with patch.object(notifier.batch, 'record', side_effect=lambda repo, key: records.get(key)), \
+                patch.object(notifier.batch, 'publish', side_effect=publish), \
+                patch.object(notifier, 'urlopen', side_effect=[
+                    io.StringIO('{"code": 19024}'), io.StringIO('{"code": 0}')]) as request:
+            with self.assertRaisesRegex(ValueError, 'Feishu rejected'):
+                notifier.send_group('o/r', group, sha, webhook)
+            notifier.send_group('o/r', group, sha, webhook)
+            notifier.send_group('o/r', group, sha, webhook)
+        self.assertEqual(2, request.call_count)
+        self.assertIn(f"nightly-control/delivery/{group['key']}-retry-2-accepted", records)
+
+        records.clear()
+        with patch.object(notifier.batch, 'record', side_effect=lambda repo, key: records.get(key)), \
+                patch.object(notifier.batch, 'publish', side_effect=publish), \
+                patch.object(notifier, 'urlopen', side_effect=TimeoutError) as request:
+            with self.assertRaises(TimeoutError):
+                notifier.send_group('o/r', group, sha, webhook)
+            with self.assertRaisesRegex(ValueError, 'unresolved'):
+                notifier.send_group('o/r', group, sha, webhook)
+        request.assert_called_once()
+
+    def test_unavailable_cli_can_retry_but_timeout_stays_unknown(self):
+        owner = self.planned()[1]
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.settings(directory)
+            with patch.object(consumer, 'invoke', side_effect=FileNotFoundError('lark-cli')):
+                with self.assertRaisesRegex(ValueError, 'DefinitelyNotSent'):
+                    consumer.dispatch(args, [owner])
+            self.assertEqual('failed', json.loads(args.ledger.read_text())[owner['key']]['state'])
+            ack = {'message_id': 'om_owner', 'chat_id': 'oc_owner'}
+            receipt = {'readback': True, 'message_id': 'om_owner',
+                       'target': {'receive_id_type': 'open_id', 'receive_id': 'ou_owner'},
+                       'text_sha256': owner['text_sha256']}
+            with patch.object(consumer, 'send', return_value=ack) as send, \
+                    patch.object(consumer, 'readback', return_value=receipt):
+                consumer.dispatch(args, [owner])
+            send.assert_called_once()
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.settings(directory)
+            with patch.object(consumer, 'send', side_effect=subprocess.TimeoutExpired('lark-cli', 60)) as send, \
+                    patch.object(consumer, 'find_message', side_effect=ValueError('not observed')):
+                for _ in range(2):
+                    with self.assertRaises(ValueError):
+                        consumer.dispatch(args, [owner])
+            send.assert_called_once()
+            self.assertEqual('unknown', json.loads(args.ledger.read_text())[owner['key']]['state'])
+
+    def test_malformed_cli_replies_are_errors_and_do_not_block_next_report(self):
+        for response in (None, [], 'invalid', {'ok': True, 'identity': 'user', 'data': []}):
+            with patch.object(consumer, 'invoke', return_value=response), self.assertRaises(ValueError):
+                consumer.lark('lark-cli', 'user', ['+messages-search'])
+        first, second = self.planned()
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.settings(directory)
+            with patch.object(consumer, 'find_message', side_effect=ValueError('malformed reply')), \
+                    patch.object(consumer, 'send', return_value={'message_id': 'om_owner', 'chat_id': 'oc_owner'}), \
+                    patch.object(consumer, 'readback', return_value={
+                        'readback': True, 'message_id': 'om_owner',
+                        'target': {'receive_id_type': 'open_id', 'receive_id': 'ou_owner'},
+                        'text_sha256': second['text_sha256']}):
+                with self.assertRaisesRegex(ValueError, 'basic: ValueError'):
+                    consumer.dispatch(args, [first, second])
+            self.assertEqual('sent-readback', json.loads(args.ledger.read_text())[second['key']]['state'])
+
+    def test_unusable_acknowledgement_falls_back_to_exact_message_search(self):
+        owner = self.planned()[1]
+        for reply in (None, {}, {'message_id': ''}, {'message_id': 'om_owner'}):
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as directory:
+                args = self.settings(directory)
+                ack = {'message_id': 'om_owner', 'chat_id': 'oc_owner'}
+                receipt = {'readback': True, 'message_id': 'om_owner',
+                           'target': {'receive_id_type': 'open_id', 'receive_id': 'ou_owner'},
+                           'text_sha256': owner['text_sha256']}
+                with patch.object(consumer, 'send', return_value=reply), \
+                        patch.object(consumer, 'find_message', return_value=ack) as search, \
+                        patch.object(consumer, 'readback', return_value=receipt):
+                    consumer.dispatch(args, [owner])
+                search.assert_called_once()
+                saved = json.loads(args.ledger.read_text())[owner['key']]
+                self.assertEqual('sent-readback', saved['state'])
+                self.assertNotIn('acknowledgement', saved)
+
+    def test_non_object_webhook_reply_remains_unresolved(self):
+        group = self.planned()[0]
+        records = {}
+        with patch.object(notifier.batch, 'record', side_effect=lambda repo, key: records.get(key)), \
+                patch.object(notifier.batch, 'publish', side_effect=lambda repo, key, value, sha:
+                             records.setdefault(key, (value, sha))), \
+                patch.object(notifier, 'urlopen', return_value=io.StringIO('null')) as request:
+            with self.assertRaisesRegex(ValueError, 'ambiguous response'):
+                notifier.send_group('o/r', group, 'a' * 40, 'https://example.test/webhook')
+            with self.assertRaisesRegex(ValueError, 'unresolved'):
+                notifier.send_group('o/r', group, 'a' * 40, 'https://example.test/webhook')
+        request.assert_called_once()
+        self.assertFalse(any(key.endswith('-rejected') for key in records))
+
+    def test_failed_basic_artifact_does_not_discard_valid_feature_report(self):
+        messages = self.planned()
+        run = {'id': 3, 'path': consumer.BATCH_WORKFLOW, 'head_branch': 'main', 'run_attempt': 1,
+               'head_repository': {'id': 42, 'full_name': 'o/r'}, 'event': 'workflow_dispatch',
+               'display_title': 'unadmitted'}
+        listing = {'total_count': 2, 'artifacts': [
+            {'name': f'nightly-delivery-{lane}-1', 'expired': False} for lane in ('basic', 'feature')]}
+        errors = []
+        def download(args, **kwargs):
+            lane = Path(args[args.index('--dir') + 1]).name
+            if lane == 'basic':
+                raise subprocess.TimeoutExpired('gh', 90)
+            target = Path(args[args.index('--dir') + 1])
+            target.mkdir()
+            (target / 'notification.json').write_text(json.dumps([messages[1]]))
+        with patch.object(consumer, 'github_run', return_value=run), \
+                patch.object(consumer, 'invoke', return_value=listing), \
+                patch.object(consumer.subprocess, 'run', side_effect=download):
+            self.assertEqual([messages[1]], list(consumer.validated_intents('o/r', 3, 'main', errors)))
+        self.assertEqual(['3 basic: TimeoutExpired'], errors)
+        def intents(repo, run_id, branch, collected):
+            collected.append('3 basic: TimeoutExpired')
+            yield messages[1]
+        with patch.object(sys, 'argv',
+                          ['consumer', '--repo', 'o/r', '--run', '3', '--ledger', 'unused', '--send']), \
+                patch.object(consumer, 'validated_intents', side_effect=intents), \
+                patch.object(consumer, 'dispatch') as dispatch:
+            with self.assertRaisesRegex(SystemExit, '3 basic: TimeoutExpired'):
+                consumer.main()
+        self.assertEqual([messages[1]], dispatch.call_args.args[1])
+
+    def test_readback_settles_an_ambiguous_basic_reservation_without_resending(self):
+        message = self.planned()[0]
+        result = message['results']['basic']
+        marker = f"nightly-control/delivery/{message['key']}"
+        receipt = {'readback': True, 'target': message['target'], 'text_sha256': message['text_sha256'],
+                   'message_id': 'om_group'}
+        sha = result['tested_sha']
+        reservation = {'run_id': result['run_id'], 'text_sha256': message['text_sha256']}
+        tags = {marker: (reservation, sha)}
+        with patch.object(notifier.batch, 'record', side_effect=lambda repo, name: tags.get(name)), \
+                patch.object(notifier.batch, 'publish',
+                             side_effect=lambda repo, key, value, source: tags.setdefault(key, (value, source))), \
+                patch.object(notifier, 'urlopen') as send:
+            with self.assertRaisesRegex(ValueError, 'does not match'):
+                notifier.confirm_group_readback('o/r', message, dict(receipt, text_sha256='wrong'))
+            notifier.confirm_group_readback('o/r', message, receipt)
+            notifier.send_group('o/r', message, sha, 'unused-webhook')
+        expected = ({'text_sha256': message['text_sha256']}, sha)
+        self.assertEqual(expected, tags[marker + '-accepted'])
+        self.assertEqual(expected, tags[f"{notifier.BASIC_WEBHOOK_RECEIPTS}/{message['batch_id']}"])
+        send.assert_not_called()
+
+    def test_group_recovery_scans_old_unaccepted_slots_without_repeating_recent_receipts(self):
+        sha = self.context['tested_sha']
+        run = {'id': 3, 'status': 'completed', 'tested_sha': sha, 'display_title': 'daily/2'}
+        group = self.planned()[0]
+        today = datetime.fromisoformat('2026-12-07T08:00:00+08:00')
+        accepted = {(today - timedelta(days=offset)).date().isoformat() for offset in range(3)}
+        repository = {'full_name': 'o/r'}
+        with patch.object(notifier.batch, 'record', return_value=({'first_slot': '2026-12-04'}, sha)), \
+                patch.object(notifier.batch, 'recorded_slots', return_value=accepted), \
+                patch.object(notifier.batch, 'track_batch', return_value=run) as track, \
+                patch.object(notifier, 'message_plan', return_value=[group]), \
+                patch.object(notifier, 'send_group') as send:
+            notifier.reconcile_group('o/r', {'repository': repository}, 'webhook', self.destinations, today)
+        track.assert_called_once_with('o/r', repository, '2026-12-04')
+        send.assert_called_once_with('o/r', group, sha, 'webhook')
+
+    def test_multi_run_window_checks_that_paginated_evidence_is_complete(self):
+        since = datetime.fromisoformat('2026-12-04T01:00:00+08:00')
+        pages = [{'total_count': 2, 'workflow_runs': [{'id': 6}]},
+                 {'total_count': 2, 'workflow_runs': [{'id': 3}]}]
+        with patch.object(consumer, 'invoke', return_value=pages):
+            self.assertEqual([3, 6], consumer.recent_runs('o/r', 'main', since))
+        with patch.object(consumer, 'invoke', return_value=pages[:1]):
+            with self.assertRaisesRegex(ValueError, 'incomplete batch window'):
+                consumer.recent_runs('o/r', 'main', since)
+
+    def test_readback_checks_real_chat_and_exact_content(self):
+        message = self.planned()[0]
+        acknowledgement = {'message_id': 'om_group', 'chat_id': 'oc_group'}
+        read = {'message_id': 'om_group', 'chat_id': 'oc_group', 'content': message['text']}
+        with patch.object(consumer, 'lark', return_value={'messages': [read]}):
+            self.assertEqual('om_group', consumer.readback('lark-cli', 'user', acknowledgement,
+                                                           'oc_group', message)['message_id'])
+        for invalid in (dict(read, chat_id='oc_other'), dict(read, content='wrong result')):
+            with patch.object(consumer, 'lark', return_value={'messages': [invalid]}), \
+                    self.assertRaises(ValueError):
+                consumer.readback('lark-cli', 'user', acknowledgement, 'oc_group', message)
+
+
+if __name__ == '__main__':
+    unittest.main()

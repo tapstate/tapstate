@@ -1,12 +1,15 @@
 package io.tapstate.app;
 
+import io.tapstate.runtime.scheduler.ScopedPipelineStateStore;
 import io.tapstate.core.lifecycle.PipelineRunStage;
 import io.tapstate.core.lifecycle.PipelineRunProgress;
 import io.tapstate.core.lifecycle.Observation;
+import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.WorkloadClaimFence;
 
 import java.time.Instant;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /** Stage boundaries carry their original command. An observer must validate the fence when publishing. */
@@ -39,6 +42,10 @@ interface PipelineRunProgressEvents {
     PipelineRunProgressEvents NONE = event -> {};
 
     void publish(Event event);
+
+    default void retainPipelines(Set<String> pipelineIds) {}
+
+    default void observeTransitions(PipelineIntentScope scope, ScopedPipelineStateStore store) {}
 
     default long startRevision(PipelineIntentSnapshot intent) { return 0; }
 

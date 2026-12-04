@@ -79,22 +79,32 @@ final class PipelineConnectorExecutions {
     private final ConnectorProvisioner connectors;
     private final java.util.function.Predicate<PipelineIntentScope> recoveryPinned;
     private final long captureWaitNanos;
+    private final java.util.function.LongSupplier monotonicClock;
     private final Map<String, OriginWait> originWaits = new ConcurrentHashMap<>();
 
     private record OriginWait(PipelineIntentSnapshot intent, CapturePreparation preparation, long started) {}
 
-    private static final class OriginPending extends RuntimeException {
+    static final class OriginPending extends RuntimeException {
         private final transient CapturePreparation preparation;
+        private final transient RequiredNoteScope token;
 
-        OriginPending(CapturePreparation preparation) {
+        OriginPending(CapturePreparation preparation, RequiredNoteScope token) {
             super(null, null, false, false);
             this.preparation = preparation;
+            this.token = token;
         }
     }
 
     PipelineConnectorExecutions(PipelineIntentStore intents, CaptureStatePreparations captures,
             RequiredNoteStore notes, SrsStoreViews srs, ConnectorProvisioner connectors,
             java.util.function.Predicate<PipelineIntentScope> recoveryPinned, Duration captureWait) {
+        this(intents, captures, notes, srs, connectors, recoveryPinned, captureWait, System::nanoTime);
+    }
+
+    PipelineConnectorExecutions(PipelineIntentStore intents, CaptureStatePreparations captures,
+            RequiredNoteStore notes, SrsStoreViews srs, ConnectorProvisioner connectors,
+            java.util.function.Predicate<PipelineIntentScope> recoveryPinned, Duration captureWait,
+            java.util.function.LongSupplier monotonicClock) {
         this.intents = intents;
         this.captures = captures;
         this.notes = notes;
@@ -102,6 +112,7 @@ final class PipelineConnectorExecutions {
         this.connectors = connectors;
         this.recoveryPinned = recoveryPinned;
         this.captureWaitNanos = captureWait.toNanos();
+        this.monotonicClock = monotonicClock;
     }
 
     Selection effective(PipelineIntentScope scope, Runnable guard) {
@@ -174,16 +185,33 @@ final class PipelineConnectorExecutions {
             });
         } catch (OriginPending pending) {
             // Release artifact retention before returning the start to convergence.
-            long now = System.nanoTime();
-            var wait = originWaits.compute(pipeline, (id, previous) -> previous != null
-                    && previous.intent().equals(intent) && previous.preparation().equals(pending.preparation)
-                    ? previous : new OriginWait(intent, pending.preparation, now));
-            if (now - wait.started() < captureWaitNanos)
-                throw new RingNotOpenYet(new CaptureId(pending.preparation.captureId()));
-            originWaits.remove(pipeline, wait);
-            throw noteScopeUnavailable();
+            throw waitForOrigin(intent, pending, guard);
         }
         originWaits.remove(pipeline);
+    }
+
+    RuntimeException waitForPlanningOrigin(PipelineIntentSnapshot intent, OriginPending pending, Runnable guard) {
+        if (intents.guardedBy(guard).loadForActuation(intent.scope().pipelineId()).filter(intent::equals).isEmpty())
+            return fenced();
+        return waitForOrigin(intent, pending, guard);
+    }
+
+    void clearOriginWait(PipelineIntentSnapshot intent) {
+        originWaits.computeIfPresent(intent.scope().pipelineId(), (id, wait) -> wait.intent().equals(intent) ? null : wait);
+    }
+
+    private RuntimeException waitForOrigin(PipelineIntentSnapshot intent, OriginPending pending, Runnable guard) {
+        String pipeline = intent.scope().pipelineId();
+        var preparation = pending.preparation;
+        long now = monotonicClock.getAsLong();
+        var wait = originWaits.compute(pipeline, (id, previous) -> previous != null
+                && previous.intent().equals(intent) && previous.preparation().equals(preparation)
+                ? previous : new OriginWait(intent, preparation, now));
+        // The publisher can commit while the caller is still checking the pending start.
+        if (now - wait.started() < captureWaitNanos || notes.guardedBy(guard).originIfPresent(pending.token).isPresent())
+            return new RingNotOpenYet(new CaptureId(preparation.captureId()));
+        originWaits.remove(pipeline, wait);
+        return noteScopeUnavailable();
     }
 
     private void prepareRetainingArtifacts(PipelineIntentSnapshot intent, List<Node> nodes, WorkloadClaimFence claim,
@@ -431,12 +459,15 @@ final class PipelineConnectorExecutions {
             CapturePreparation preparation) {
         var origin = fixed.originIfPresent(token);
         // Only a new shared generation may have a reservation without an origin.
-        if (origin.isEmpty() && token.generation() == 1 && !preparation.replacement()
-                && preparation.mode() == CapturePreparation.Mode.SHARED_SRS) throw new OriginPending(preparation);
+        if (origin.isEmpty() && initialOriginCanBePending(token, preparation)) throw new OriginPending(preparation, token);
         return origin;
     }
 
-    private static TapstateException noteScopeUnavailable() {
+    static boolean initialOriginCanBePending(RequiredNoteScope token, CapturePreparation preparation) {
+        return token.generation() == 1 && !preparation.replacement() && preparation.mode() == CapturePreparation.Mode.SHARED_SRS;
+    }
+
+    static TapstateException noteScopeUnavailable() {
         return new TapstateException(IoError.NOTE_SCOPE_UNAVAILABLE, Map.of(), null);
     }
 

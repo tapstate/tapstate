@@ -300,15 +300,18 @@ has "and retires the request it made of the documentation site" cleanup 'docs-re
 # ordering stands, and the attempt is made atomic from the other end instead.
 has "and retires the image it pushed"         cleanup 'packages/container/.*versions'
 has "and holds the permission to do that"     cleanup 'packages: write'
-# Every one of the three is guarded on nothing having been published, and the image is the one where
-# getting that wrong deletes the image out from under a release that DID go out. A step-level `if:`
-# is invisible to a grep over the whole job, so what is pinned is that there are three of them: drop
-# the guard from the new step and this is 2.
-if [ "$(job cleanup | grep -cE "publish[.]result != 'success'")" = 3 ]; then
-  ok "each of the three is guarded on nothing having been published"
+# Draft and documentation cleanup stay behind the publication guard. Image cleanup also requires
+# publication to have started so an attempt that never reached it cannot delete a versioned image.
+if [ "$(job cleanup | grep -cE "publish[.]result != 'success'")" = 2 ]; then
+  ok "draft and documentation cleanup require an unpublished release"
 else
-  bad "each of the three is guarded on nothing having been published" \
-      "wanted 3 (draft, documentation request, image), got $(job cleanup | grep -cE "publish[.]result != 'success'")"
+  bad "draft and documentation cleanup require an unpublished release" "expected two step-level guards"
+fi
+if grep -A1 -F 'name: retire the image this attempt pushed' <<<"$(job cleanup)" |
+   grep -Fxq "        if: needs.publish.result == 'failure' || needs.publish.result == 'cancelled'"; then
+  ok "image cleanup requires a failed or cancelled publication job"
+else
+  bad "image cleanup requires a failed or cancelled publication job" "missing the attempt guard"
 fi
 
 # --- one dispatch: the pin is this workflow's own first job ----------------------------------------
@@ -336,13 +339,15 @@ has "and refuses a branch that exists"    version 'already exists'
 
 # The Nightly verdict precedes the production builds, which still verify their own assets.
 has "the pin checks required CI against the exact source SHA" version 'checks-on-commit[.]sh'
-has "the main CI check can be turned off" version '^        if: inputs[.]check-main-ci$'
+has "only the latest line uses the optional main CI check" version "if: inputs[.]check-main-ci && inputs[.]maintenance-tag == ''"
 hasnt "the release gates temporarily omit required main CI lookups" gates 'checks-on-commit[.]sh|\-\-from-ruleset|required CI green'
 has "the Nightly gate follows the short pin job" nightly '^    needs: version$'
+has "the release derives maintenance sources from the base tag" version 'release-maintenance[.]py'
+hasnt "the release no longer accepts a dispatch commit" version 'inputs[.]commit'
 has "the Nightly gate receives the pinned source" nightly 'SOURCE_SHA:.*needs[.]version[.]outputs[.]sha'
 has "the Nightly gate runs the dispatch-and-reuse helper" nightly 'run: python3 [.]github/scripts/release-nightly[.]py'
 has "cleanup observes the Nightly gate" cleanup 'needs:.*nightly'
-has "Nightly only runs when requested" nightly '^    if: inputs[.]check-nightly$'
+has "maintenance always requires Nightly" nightly "if: inputs[.]check-nightly [|][|] inputs[.]maintenance-tag != ''"
 for j in cli-native release-images; do
   has "$j waits for the Nightly gate" "$j" 'needs:.*nightly'
   has "$j skips repeated smoke in Release" "$j" '^      skip-smoke: true$'
@@ -450,12 +455,13 @@ triggers() {
 feature="$here/../workflows/nightly-feature-test.yml"
 basic="$here/../workflows/nightly-basic-test.yml"
 if [ "$(triggers "$nightly")" = workflow_dispatch ] &&
-   [ "$(triggers "$feature")" = $'schedule\nworkflow_dispatch' ] &&
-   [ "$(triggers "$basic")" = $'workflow_dispatch\nworkflow_run' ] &&
-   grep -qF -- '- cron: "0 10 * * *"' "$feature"; then
-  ok "Nightly is scheduled for 18:00 Shanghai time or manually dispatched"
+   [ "$(triggers "$feature")" = $'workflow_call\nworkflow_dispatch' ] &&
+   [ "$(triggers "$basic")" = $'workflow_call\nworkflow_dispatch\nworkflow_run' ] &&
+   [ "$(triggers "$here/../workflows/nightly-batch.yml")" = workflow_dispatch ] &&
+   grep -qF -- 'nightly_batch_control.py' "$here/../workflows/pipeline-performance-health.yml"; then
+  ok "Nightly is dispatched by health reconciliation or manually"
 else
-  bad "Nightly is scheduled for 18:00 Shanghai time or manually dispatched" "unexpected Nightly triggers"
+  bad "Nightly is dispatched by health reconciliation or manually" "unexpected Nightly triggers"
 fi
 for helper in release-images real-connectors; do
   if [ "$(triggers "$here/../workflows/$helper.yml")" = workflow_call ]; then
@@ -518,7 +524,7 @@ has "Feature selects its connector partition" real-connectors 'nightly-lane: fea
 has "Feature retains full build and distribution admission" verify-full-feature 'needs:.*cli-native.*release-images.*distribution'
 hasnt "Feature has no group notification job" notify-feishu '.'
 workflow="$basic"
-if sed -n '/^run-name:/,/^on:/p' "$basic" | grep -qF "github.event.workflow_run.event == 'schedule' && github.event.workflow_run.run_attempt == 1" &&
+if sed -n '/^run-name:/,/^on:/p' "$basic" | grep -qF "github.event.workflow_run.run_attempt == 1" &&
    grep -qF 'Nightly Basic Test (ineligible predecessor)' "$basic"; then
   ok "ineligible successors cannot acquire a full Basic release title"
 else
@@ -529,7 +535,9 @@ has "Basic selects its reactor partition" reactor-regression 'nightly-lane: basi
 has "Basic selects its connector partition" real-connectors 'nightly-lane: basic'
 has "Basic independently requires its own test jobs" verify-full-basic 'needs:.*reactor-regression.*real-connectors'
 has "Basic requires every own dependency" verify-full-basic 'all.*result == "success"'
-has "Basic manual notification can resolve earlier source commits" notify-feishu 'fetch-depth: 0'
+has "Basic notification can resolve the scheduled source" notify-feishu 'fetch-depth: 0'
+has "Basic group notification requires the daily handoff" notify-feishu "if:.*github[.]event_name == 'workflow_run'"
+has "Basic group notification excludes reruns" notify-feishu "if:.*github[.]run_attempt == '1'"
 has "Basic notification has a bounded delivery budget" notify-feishu 'timeout-minutes: 5'
 has "Basic sends both test outcomes" notify-feishu 'if:.*always[(][)]'
 has "Basic publishes failure when its full check was prevented from running" notify-feishu "RESULT: .*verify-full-basic[.]result == 'skipped' && 'failure'"
@@ -539,6 +547,12 @@ for suite in "$basic" "$feature"; do
   else
     bad "$(basename "$suite") restricts the full dispatch title to the default branch" "a diagnostic run can appear to have the complete release profile"
   fi
+done
+workflow="$here/../workflows/nightly-batch.yml"
+for lane in basic feature; do
+  has "Batch starts $lane without waiting for the other suite" "$lane" '^    needs: source$'
+  has "Batch gives $lane the same pinned source" "$lane" 'batch-source:.*needs[.]source[.]outputs[.]sha'
+  has "Batch delegates $lane to its existing suite" "$lane" "uses: .*nightly-$lane-test[.]yml"
 done
 workflow="$here/../workflows/pipeline-performance.yml"
 # shellcheck disable=SC2016  # Match the workflow expression literally.
@@ -575,6 +589,12 @@ if python3 "$here/release-cloud-dev-gates-test.py"; then
 else
   bad "the actual distribution-completeness check blocks Cloud dev publication" \
       "the release dependency graph or one of its negative controls failed"
+fi
+
+if python3 "$here/release-maintenance-test.py"; then
+  ok "maintenance resolution uses the exact reviewed refs across repositories"
+else
+  bad "maintenance resolution uses the exact reviewed refs across repositories" "see fixture failures above"
 fi
 
 if python3 "$here/release-nightly-test.py"; then

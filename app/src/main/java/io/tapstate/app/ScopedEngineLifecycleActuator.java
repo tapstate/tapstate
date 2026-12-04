@@ -218,7 +218,17 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     private void startOwned(String pipeline, Runnable reserveAttempt) {
         requireId(pipeline); engine.refuseIfLost(id());
         progressStartRevision = progress.startRevision(pass.intent());
-        var startup = checkStartupPrerequisites();
+        StartupPrerequisites startup;
+        try {
+            startup = checkStartupPrerequisites();
+        } catch (RingNotOpenYet waiting) {
+            waitForCapture();
+            return;
+        } catch (TapstateException refused) {
+            if (ports.connectorExecutions() != null) ports.connectorExecutions().clearOriginWait(pass.intent());
+            ownership.startRefusedBeforeItsRun(pass.scope(),command);
+            throw refused;
+        }
         var prepared = startup.prepared();
         var originalBeforeStart = original;
         stopPreviousStart();
@@ -283,8 +293,12 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             requireLocal();
             connectorsReady = progress == PipelineRunProgressEvents.NONE ? null : clock.instant();
             signal(PipelineRunStage.CONNECTORS_READY, PipelineRunProgressEvents.Edge.REACHED);
-        } catch (TapstateException refused) {
-            ownership.startRefusedBeforeItsRun(pass.scope(),command); throw refused;
+        } catch (PipelineConnectorExecutions.OriginPending pending) {
+            var executions = ports.connectorExecutions();
+            if (executions == null || recoveringSource || (run != null && run.isCarryingAJob()))
+                throw PipelineConnectorExecutions.noteScopeUnavailable();
+            require();
+            throw executions.waitForPlanningOrigin(pass.intent(), pending, this::requireLocal);
         }
         return new StartupPrerequisites(prepared, shared, planReady, connectorsReady);
     }

@@ -21,9 +21,11 @@ on:
   push:
     branches:
       - main
+      - "maintenance/*"
   pull_request:
     branches:
       - main
+      - "maintenance/*"
 
   workflow_dispatch:
     inputs:
@@ -95,7 +97,8 @@ jobs:
         id: plan
         run: |
           selection=()
-          if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ) ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push &&
+                  ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/maintenance/* ) ) ]]; then
             selection+=(--fast)
           fi
           .github/scripts/ci-shard.sh plan --root . --durations .github/ci-test-durations.json "${selection[@]}" --output "$RUNNER_TEMP/shards.json"
@@ -441,6 +444,11 @@ jobs:
           if [ "${GITHUB_REF_TYPE:-}" = tag ] && [ "${RELEASE_SONAR:-}" != true ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
             echo '::notice::Release SonarQube analysis is started by the release workflow.'
+            exit 0
+          fi
+          if [[ "${GITHUB_REF:-}" == refs/heads/maintenance/* ]]; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::The main SonarQube project does not receive maintenance branch analysis.'
             exit 0
           fi
           if [ -n "${SONAR_TOKEN:-}" ] && [ -n "${SONAR_HOST_URL:-}" ]; then
@@ -850,6 +858,10 @@ jobs:
             echo 'SonarQube: not evaluated for documentation-only changes.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          if [[ "${GITHUB_REF:-}" == refs/heads/maintenance/* ]]; then
+            echo 'SonarQube: not evaluated for maintenance branch pushes.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [ "$SONAR_ENABLED" = false ]; then
             echo '::notice title=SonarQube not evaluated::Repository secrets were unavailable. This check is green because analysis was skipped, not because the quality gate passed.'
             printf '## SonarQube: not evaluated\n\nRepository secrets were unavailable (including fork pull requests). This check is green because analysis was skipped, not because the quality gate passed. See the build summary for the reason and diff coverage.\n' >> "$GITHUB_STEP_SUMMARY"
@@ -941,6 +953,7 @@ jobs:
         run: |
           python3 deploy/cloud/stage-connectors-test.py
           python3 -B deploy/cloud/stage-published-connectors-test.py
+          python3 -B deploy/cloud/stage-published-connectors-cache-test.py
           python3 -B .github/scripts/connector-inputs-test.py
           PYTHONDONTWRITEBYTECODE=1 python3 deploy/cloud/prepare-test-inputs-test.py
       - name: Cloud image runtime helper cases
@@ -1055,7 +1068,16 @@ jobs:
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: |
           python3 .github/scripts/test-classification.py check
+          python3 .github/scripts/test-placement-candidate-smoke.py
+          python3 .github/scripts/ci-pr-test-candidate-smoke.py
+          python3 .github/scripts/nightly-triage-report-smoke.py
+          python3 -m py_compile .github/scripts/test-classification.py .github/scripts/_test-placement.py
+          python3 -m py_compile .github/scripts/ci-pr-test-candidate.py .github/scripts/nightly-triage-report.py
+          python3 -m py_compile .github/scripts/test-placement-candidate-smoke.py .github/scripts/ci-pr-test-candidate-smoke.py .github/scripts/nightly-triage-report-smoke.py
           python3 .github/scripts/nightly-tests.py
+          python3 .github/scripts/nightly-delivery-test.py
+          python3 -B .github/scripts/nightly-artifact-results-test.py
+          python3 -B .github/scripts/nightly-test-entry-test.py
           python3 .github/scripts/connector-witness-coverage-test.py
           bash .github/scripts/connector-witnesses-smoke.sh
           bash .github/scripts/connector-cache-smoke.sh

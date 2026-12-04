@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** The converge loop's fixed physical state view; the original claim is captured before each write's callbacks. */
@@ -22,6 +23,19 @@ public final class ScopedPipelineStateStore implements StateStore {
     private final PipelineStoreViews views;
     private final Runnable requireActive;
     private final AtomicReference<ResumeMetrics.Checkpoint> measured = new AtomicReference<>();
+    private Consumer<CheckpointDoc> checkpointListener;
+
+    public void onCommittedCheckpoint(Consumer<CheckpointDoc> listener) {
+        checkpointListener = Objects.requireNonNull(listener);
+    }
+
+    private CasOutcome committed(CasOutcome outcome) {
+        if (checkpointListener != null && outcome instanceof CasOutcome.Applied applied) {
+            checkpointListener.accept(applied.next());
+        }
+        return outcome;
+    }
+
     public ScopedPipelineStateStore(PipelineIntentScope scope,Supplier<WorkloadClaimFence> originalClaim,PipelineStoreViews views,Runnable requireActive) {
         this(scope, 0L, originalClaim, views, requireActive);
     }
@@ -73,26 +87,33 @@ public final class ScopedPipelineStateStore implements StateStore {
             ResumeMetrics.Transition transition) {
         var original = originalClaim.get();
         requirePipeline(id);
-        return views.pipelineStates(scope, original, requireActive).transitionMetrics(id, epoch, next, at, transition);
+        return committed(views.pipelineStates(scope, original, requireActive).transitionMetrics(id, epoch, next, at, transition));
     }
 
     @Override public Optional<CheckpointDoc> read(String pipelineId) {
         requirePipeline(pipelineId);
         var store = views.pipelineStates(scope);
-        if (!(store instanceof StateStore.MetricReader reader)) return store.read(pipelineId);
-        var reading = reader.readForMetrics(pipelineId);
-        measured.set(reading.orElse(null));
-        return reading.map(ResumeMetrics.Checkpoint::state);
+        Optional<CheckpointDoc> checkpoint;
+        if (store instanceof StateStore.MetricReader reader) {
+            var reading = reader.readForMetrics(pipelineId);
+            measured.set(reading.orElse(null));
+            checkpoint = reading.map(ResumeMetrics.Checkpoint::state);
+        } else {
+            checkpoint = store.read(pipelineId);
+        }
+        // A replacement owner can observe a terminal write that committed before its predecessor sent the receipt.
+        if (checkpointListener != null) checkpoint.ifPresent(checkpointListener);
+        return checkpoint;
     }
     @Override public CasOutcome compareAndSwap(String pipelineId,long epoch,String next,Instant at) {
         WorkloadClaimFence original = requireOriginalClaim();
-        requirePipeline(pipelineId); return views.pipelineStates(scope,original,requireActive).compareAndSwap(pipelineId,epoch,next,at);
+        requirePipeline(pipelineId); return committed(views.pipelineStates(scope,original,requireActive).compareAndSwap(pipelineId,epoch,next,at));
     }
     @Override public CasOutcome compareAndSwap(String pipelineId,long epoch,String next,Instant at,WorkloadClaimFence supplied) {
         WorkloadClaimFence original = requireOriginalClaim();
         if (!original.equals(supplied)) throw fenced();
         requirePipeline(pipelineId);
-        return views.pipelineStates(scope,original,requireActive).compareAndSwap(pipelineId,epoch,next,at);
+        return committed(views.pipelineStates(scope,original,requireActive).compareAndSwap(pipelineId,epoch,next,at));
     }
     @Override public CasOutcome recordLeaseRecovery(String pipelineId, CheckpointDoc expected,
             CheckpointDoc.LeaseRecovery recovery, Instant at) {
@@ -103,7 +124,7 @@ public final class ScopedPipelineStateStore implements StateStore {
     @Override public CasOutcome fail(String pipelineId, long expectedEpoch, Instant at, ObservationFailure failure) {
         var original = requireOriginalClaim();
         requirePipeline(pipelineId);
-        return views.pipelineStates(scope, original, requireActive).fail(pipelineId, expectedEpoch, at, failure);
+        return committed(views.pipelineStates(scope, original, requireActive).fail(pipelineId, expectedEpoch, at, failure));
     }
     private WorkloadClaimFence requireOriginalClaim() {
         return Objects.requireNonNull(originalClaim.get(), "originalClaim");
