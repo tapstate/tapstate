@@ -1,6 +1,7 @@
 package io.tapstate.control.restapi;
 
 import org.junit.jupiter.api.Test;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import static org.assertj.core.api.Assertions.*;
@@ -69,6 +70,25 @@ class AssistantWizardJsonTest {
                 "output", Map.of("kind", "atlas", "config", Map.of("sourceId", "target", "table", "view", "inputTable", "orders", "writeMode", "upsert")));
 
         assertThat(AssistantWizardJson.wire(AssistantWizardJson.view(wizard), wizard)).isEqualTo(wizard);
+    }
+    @Test void mapTransformsRoundTripMarkerOnlyAndLegacyMaps() {
+        var markerOnly = Map.<String, Object>of("id", "mark-deleted", "type", "map", "fields", Map.of(),
+                "softDelete", " is_deleted ");
+        var legacy = Map.<String, Object>of("id", "mapping", "type", "map", "fields", Map.of("softDelete", "$flag"));
+
+        var candidate = AssistantWizardJson.readTransforms(List.of(markerOnly, legacy));
+
+        assertThat(AssistantWizardJson.writeTransforms(candidate)).containsExactly(markerOnly, legacy);
+    }
+    @Test void explicitlyClearedMarkerDoesNotReturnToTheWire() {
+        var map = new LinkedHashMap<String, Object>(Map.of("fields", List.of(), "passthroughUnlisted", true));
+        var candidate = List.of(Map.of("id", "mark-deleted", "type", "map", "config", Map.of("map", map)));
+        var cleared = Map.of("id", "mark-deleted", "type", "map", "fields", Map.of());
+
+        for (String disabled : java.util.Arrays.asList(null, "", "  ", "\u00A0\uFEFF")) {
+            map.put("softDelete", disabled);
+            assertThat(AssistantWizardJson.writeTransforms(candidate)).containsExactly(cleared);
+        }
     }
     @Test void mapTransformRejectsUnknownRuleTypeAndKeepsInvalidLiteralAsText() {
         List<Map<String, Object>> unknownRule = List.of(Map.of("id", "map", "type", "map",
