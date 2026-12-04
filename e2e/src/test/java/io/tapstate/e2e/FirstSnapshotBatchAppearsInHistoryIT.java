@@ -3,6 +3,9 @@ package io.tapstate.e2e;
 import com.hazelcast.core.Hazelcast;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.MongoRateHistoryStore;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.common.JsonReader;
@@ -12,6 +15,7 @@ import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.runtime.engine.Engine;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.testsupport.DockerGate;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
@@ -35,6 +39,8 @@ import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -45,6 +51,59 @@ class FirstSnapshotBatchAppearsInHistoryIT {
     private static final long ROWS = 4;
     private static final Duration SAMPLE_INTERVAL = Duration.ofSeconds(10);
     private static final Duration WAIT = Duration.ofSeconds(90);
+
+    @Test
+    void stopReleasesActuationAfterARejectedInitialLoadSample(@TempDir Path directory) throws Exception {
+        DockerGate.require();
+        try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage);
+                var config = MongoConfigurationDomain.openExisting(
+                        new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)));
+                var cache = MongoCacheDomain.connect(config.bindings().load().orElseThrow().cache(),
+                        Duration.ofSeconds(5), "stop-history-fixture")) {
+            var running = RunningPipeline.started(server, directory, storage);
+            String pipeline = running.pipelineId();
+            var control = running.control();
+            assertThat(server.stopPublishingObservations()).isEqualTo(1);
+            server.awaitObservationWorkersIdle();
+
+            var scope = config.intents().load(pipeline).orElseThrow().scope();
+            var claims = cache.workloadClaims(config.bindings().cachePreparation().orElseThrow().businessScope());
+            var runningClaim = claims.readPipeline(scope).orElseThrow();
+            assertThat(runningClaim.leased()).isTrue();
+            var claim = WorkloadClaimFence.from(runningClaim.claim());
+            var checkingSample = new CountDownLatch(1);
+            var rejectSample = new CountDownLatch(1);
+            server.rejectInitialLoadSample(scope, claim, () -> {
+                checkingSample.countDown();
+                try {
+                    assertThat(rejectSample.await(20, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+            });
+            try {
+                assertThat(checkingSample.await(5, TimeUnit.SECONDS)).isTrue();
+                control.stop(pipeline, false);
+                Await.until("Stop to publish while initial-load history is held", Duration.ofSeconds(15), () -> {
+                    assertThat(server.publishObservationsOnce()).isEqualTo(1);
+                    server.awaitStopWorkerIdle(pipeline);
+                    return control.state(pipeline).filter(PipelineState.STOPPED::equals).isPresent();
+                }, () -> control.logs(pipeline));
+                assertThat(claims.read(claim.key()).orElseThrow().leased()).isTrue();
+            } finally {
+                rejectSample.countDown();
+            }
+            server.awaitObservationWorkersIdle();
+
+            // The next eligible pass can release directly from the original terminal publication.
+            Await.until("the Stop claim to release before a full terminal recheck", Duration.ofSeconds(8), () -> {
+                assertThat(server.publishObservationsOnce()).isEqualTo(1);
+                server.awaitStopWorkerIdle(pipeline);
+                return !claims.read(claim.key()).orElseThrow().leased();
+            }, () -> "claim=" + claims.read(claim.key()));
+        }
+    }
 
     @Test
     void theFirstConfirmedSnapshotBatchAppearsWhenTheFirstPositiveSampleIsStopped(@TempDir Path directory) throws Exception {

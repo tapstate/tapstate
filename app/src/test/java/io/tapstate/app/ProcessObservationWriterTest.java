@@ -46,6 +46,7 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class ProcessObservationWriterTest {
@@ -374,6 +375,64 @@ class ProcessObservationWriterTest {
             assertThat(completed).isTrue();
             org.mockito.Mockito.verify(cache).pipelineRateHistory(org.mockito.ArgumentMatchers.eq(scope),
                     org.mockito.ArgumentMatchers.eq(claim), any());
+        }
+    }
+
+    @Test void rejectedInitialLoadHistoryCannotFailAReplacementStopReceipt() throws Exception {
+        var cache = mock(MongoCacheDomain.class);
+        var previous = pass("orders");
+        var replacementScope = new PipelineIntentScope("cluster", 1, "cache", "orders", 2);
+        var replacementClaim = new WorkloadClaimFence(previous.claim().key(), previous.claim().owner(), 2, 1, 2);
+        var checkingOldSample = new CountDownLatch(1);
+        var rejectOldSample = new CountDownLatch(1);
+        var terminalAppends = new AtomicInteger();
+        var sample = new RateSample("orders", AT, Map.of(), Map.of(), null);
+        try (var writer = new ProcessObservationWriter(cache, false, () -> 0L)) {
+            writer.offerInitialLoadHistory(previous.scope(), previous.claim(), () -> {
+                checkingOldSample.countDown();
+                try {
+                    assertThat(rejectOldSample.await(5, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+                throw StorageRuntime.unavailable();
+            }, sample);
+            TerminalPublication.Receipt receipt;
+            try {
+                assertThat(checkingOldSample.await(5, TimeUnit.SECONDS)).isTrue();
+                var terminal = new TerminalPublication(replacementScope, 2, 8, replacementClaim, AT.plusSeconds(1));
+                receipt = writer.terminalHistory(terminal, new ProcessObservationWriter.History("orders", terminal.observedAt(),
+                        128, () -> {}, remaining -> terminalAppends.incrementAndGet()));
+                assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.PENDING);
+            } finally {
+                rejectOldSample.countDown();
+            }
+            await().atMost(Duration.ofSeconds(5)).until(() -> terminalAppends.get() == 1 && writer.usage().inFlight() == 0);
+            verifyNoInteractions(cache);
+            assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.COMPLETE);
+            assertThat(receipt.seal()).isTrue();
+        }
+    }
+
+    @Test void admittingInitialLoadHistoryKeepsTheExistingStopReceipt() throws Exception {
+        var cache = mock(MongoCacheDomain.class);
+        var history = mock(RateHistoryStore.class);
+        var pass = pass("orders");
+        var sample = new RateSample("orders", AT, Map.of(), Map.of(), null);
+        var appends = new AtomicInteger();
+        when(cache.pipelineRateHistory(any(), any(), any())).thenReturn(history);
+        doAnswer(call -> { appends.incrementAndGet(); return null; }).when(history).appendWithin(any(), any());
+        try (var writer = new ProcessObservationWriter(cache, false, () -> 0L)) {
+            var terminal = new TerminalPublication(pass.scope(), 1, 7, pass.claim(), AT.plusSeconds(1));
+            var receipt = writer.terminalHistory(terminal, null);
+            assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.COMPLETE);
+
+            writer.offerInitialLoadHistory(pass.scope(), pass.claim(), () -> {}, sample);
+
+            await().atMost(Duration.ofSeconds(5)).until(() -> appends.get() == 1 && writer.usage().inFlight() == 0);
+            assertThat(receipt.status()).isEqualTo(TerminalPublication.Status.COMPLETE);
+            assertThat(receipt.seal()).isTrue();
         }
     }
 
