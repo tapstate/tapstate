@@ -5,11 +5,13 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 
 WORKFLOW = "nightly-test.yml"
+BATCH_WORKFLOW = ".github/workflows/nightly-batch.yml"
 LEGACY_FULL_JOBS = {
     "reactor-regression", "prepare", "real-connectors", "join-perf",
     "cli-native", "release-images", "gate-selftests", "distribution",
@@ -204,39 +206,112 @@ class SuiteGate(NightlyGate):
 
     def matches(self, run):
         title = run.get('display_title', '')
+        path = run.get('path', '').split('@', 1)[0]
+        if path == BATCH_WORKFLOW:
+            batch_title = rf'Nightly Test Batch \((?:both|{self.lane})\) @ {self.sha}(?: \| Daily [0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}/[1-9][0-9]*)?'
+            return (run.get('head_branch') == self.branch and run.get('event') == 'workflow_dispatch'
+                    and re.fullmatch(batch_title, title) is not None)
         valid_title = title == self.title
         if self.lane == 'basic':
             valid_title |= bool(re.fullmatch(re.escape(self.title) + r' \| Feature [1-9][0-9]*/1', title))
+        else:
+            valid_title |= bool(re.fullmatch(re.escape(self.title) + r' \| Daily [0-9]{4}-[0-9]{2}-[0-9]{2}', title))
         return (valid_title and run.get('head_branch') == self.branch
                 and run.get('path', '').split('@', 1)[0] == f'.github/workflows/nightly-{self.lane}-test.yml'
                 and run.get('event') in {'schedule', 'workflow_run', 'workflow_dispatch'})
 
     def matching_runs(self):
-        return [(self.first_attempt(run), False, False)
-                for run in run_pages(f'{self.workflow}/runs', 'workflow_runs') if self.matches(run)]
+        candidates = []
+        batch_endpoint = f"{self.repo}/actions/workflows/{BATCH_WORKFLOW.rsplit('/', 1)[1]}/runs"
+        batch_runs = run_pages(batch_endpoint, 'workflow_runs')
+        for run in run_pages(f'{self.workflow}/runs', 'workflow_runs') + batch_runs:
+            if not self.matches(run):
+                continue
+            first = run
+            try:
+                first = self.first_attempt(run)
+                if not self.admitted(first):
+                    continue
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                # Keep the unverified candidate as a release blocker if nothing else passes.
+                print(f"::warning::Nightly {self.lane} run {run['id']} admission unavailable: {type(error).__name__}")
+            candidates.append((first, False, False))
+        return candidates
+
+    def admitted(self, run):
+        if run['status'] != 'completed':
+            return True
+        if self.batch_run(run):
+            source = f'{self.lane} / source'
+        elif self.lane == 'feature' and ' | Daily ' in run['display_title']:
+            source = 'source'
+        else:
+            return True
+        return any(job['name'] == source and job['conclusion'] in {'success', 'failure'}
+                   for job in self.attempt_jobs(run))
+
+    def batch_run(self, run):
+        return run.get('path', '').split('@', 1)[0] == BATCH_WORKFLOW
+
+    def batch_source_record(self, run):
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                ['gh', 'run', 'download', str(run['id']), '--repo', self.repo.removeprefix('repos/'),
+                 '--name', f'nightly-source-{self.lane}-1', '--dir', directory],
+                capture_output=True, text=True, timeout=60, check=False)
+            if result.returncode != 0:
+                raise RuntimeError(f"Cannot read source evidence for {self.lane} in run {run['id']}: "
+                                   + result.stderr.strip())
+            return json.loads((Path(directory) / 'nightly-source.json').read_text())
 
     def passed(self, run, legacy=False):
-        return (run['status'] == 'completed' and run.get('run_attempt') == 1 and self.matches(run)
-                and any(job['name'] == f'verify-full-{self.lane}' and job['conclusion'] == 'success'
-                        for job in self.attempt_jobs(run)))
+        if run['status'] != 'completed' or run.get('run_attempt') != 1 or not self.matches(run):
+            return False
+        batch = self.batch_run(run)
+        aggregate = f'verify-full-{self.lane}'
+        if batch:
+            aggregate = f'{self.lane} / {aggregate}'
+        try:
+            if not any(job['name'] == aggregate and job['conclusion'] == 'success' for job in self.attempt_jobs(run)):
+                return False
+            if not batch:
+                return True
+            record = self.batch_source_record(run)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"::warning::Nightly {self.lane} run {run['id']} evidence unavailable: {type(error).__name__}")
+            return False
+        if not isinstance(record, dict):
+            return False
+        expected = {'schema': 1, 'repository': self.repo.removeprefix('repos/'), 'run_id': run['id'],
+                    'attempt': 1, 'workflow': BATCH_WORKFLOW, 'lane': self.lane,
+                    'event': run['event'], 'profile': 'full', 'eligible': True, 'tested_sha': self.sha}
+        return all(record.get(key) == value for key, value in expected.items())
 
 
 def require_suites(repo, branch, sha, summary):
     deadline = time.monotonic() + 345 * 60
     pending = []
-    for lane in ('basic', 'feature'):
-        gate = SuiteGate(repo, branch, sha, summary, lane)
-        candidates = gate.matching_runs()
-        passed = next((run for run, _, _ in candidates if gate.passed(run)), None)
+    discarded = {'basic': set(), 'feature': set()}
+
+    def select(gate):
+        candidates = [run for run, _, _ in gate.matching_runs()
+                      if run['id'] not in discarded[gate.lane]]
+        passed = next((run for run in candidates if gate.passed(run)), None)
         if passed:
             gate.report('Reused', passed)
-            continue
-        running = next((run for run, _, _ in candidates if run['status'] != 'completed'), None)
+            return None
+        running = next((run for run in candidates if run['status'] != 'completed'), None)
         if not running and candidates:
-            raise RuntimeError(f'No complete first-attempt {lane} evidence passed. Fix the failure before release.')
+            raise RuntimeError(
+                f'No complete first-attempt {gate.lane} evidence passed. Fix the failure before release.')
         run = running or gate.dispatch()
         gate.report('Waiting for' if running else 'Dispatched', run)
-        pending.append((gate, run, time.monotonic()))
+        return gate, run, time.monotonic()
+
+    for lane in ('basic', 'feature'):
+        selected = select(SuiteGate(repo, branch, sha, summary, lane))
+        if selected:
+            pending.append(selected)
     while pending:
         remaining = []
         for gate, run, dispatched_at in pending:
@@ -250,9 +325,15 @@ def require_suites(repo, branch, sha, summary):
                     continue
                 raise RuntimeError('Nightly suite identity does not match the exact release profile and revision.')
             if current['status'] == 'completed':
-                if not gate.passed(current):
+                if gate.passed(current):
+                    gate.report('Passed', current)
+                elif not gate.admitted(current):
+                    discarded[gate.lane].add(run['id'])
+                    selected = select(gate)
+                    if selected:
+                        remaining.append(selected)
+                else:
                     raise RuntimeError(f'{gate.lane} did not pass its complete test aggregate.')
-                gate.report('Passed', current)
             else:
                 remaining.append((gate, run, dispatched_at))
         pending = remaining

@@ -364,6 +364,9 @@ jobs:
       !cancelled()
       && needs.version.result == 'success'
       && (needs.nightly.result == 'success' || (!inputs.check-nightly && inputs.maintenance-tag == '' && needs.nightly.result == 'skipped'))
+    permissions:
+      contents: read
+      actions: write
     uses: ./.github/workflows/release-images.yml
     with:
       source-sha: ${{ needs.version.outputs.sha }}
