@@ -246,7 +246,8 @@ public final class PipelineDraftCompiler {
             }
             String stepId = transformIndex == 1 ? owner + "__pre"
                     : owner + "__pre__" + transformIndex + "__" + transform.id();
-            Step step = compileTransform(new PipelineDraft.Transform(stepId, transform.type(), transform.fields()),
+            Step step = compileTransform(
+                    new PipelineDraft.Transform(stepId, transform.type(), transform.fields(), transform.softDelete()),
                     previous, currentInputs);
             steps.add(step);
             previous = stepId;
@@ -256,7 +257,7 @@ public final class PipelineDraftCompiler {
     }
 
     private static boolean isNoOpMap(PipelineDraft.Transform transform) {
-        return "map".equals(transform.type()) && transform.fields().isEmpty();
+        return "map".equals(transform.type()) && transform.fields().isEmpty() && transform.softDelete() == null;
     }
 
     private static String shapeName(PipelineDraft.Relation relation) {
@@ -329,7 +330,7 @@ public final class PipelineDraftCompiler {
         }
         FromClause from = FromClause.list(FromRef.literal(previous));
         TransformBody body = switch (transform.type()) {
-            case "map" -> new TransformBody.MapProjection(mapFields(transform.fields()));
+            case "map" -> wizardMapProjection(transform);
             case "filter" -> new TransformBody.Filter(requiredText(transform.fields(), "expr"));
             case "js", "unwind" -> wizardTransformBody(transform);
             default -> throw new IllegalArgumentException("unsupported wizard transform: " + transform.type());
@@ -421,16 +422,21 @@ public final class PipelineDraftCompiler {
         }
     }
 
-    private static Map<String, FieldRule> mapFields(Map<String, Object> fields) {
+    private static TransformBody.MapProjection wizardMapProjection(PipelineDraft.Transform transform) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("fields", transform.fields());
+        if (transform.softDelete() != null) {
+            payload.put("soft_delete", transform.softDelete());
+        }
         try {
-            Map<String, FieldRule> parsed = ((TransformBody.MapProjection) PipelineRepresentation.body(
-                    "map", Map.of("fields", fields), "wizard.transform.fields")).fields();
-            parsed.forEach((name, rule) -> {
+            var projection = (TransformBody.MapProjection) PipelineRepresentation.body(
+                    "map", payload, "wizard.transform");
+            projection.fields().forEach((name, rule) -> {
                 if (rule instanceof FieldRule.Computed computed && computed.celExpr().isBlank()) {
                     throw new IllegalArgumentException("computed map expression must be non-blank: " + name);
                 }
             });
-            return parsed;
+            return projection;
         } catch (TapstateException error) {
             Object reason = error.args().get("reason");
             throw new IllegalArgumentException(reason instanceof String text
