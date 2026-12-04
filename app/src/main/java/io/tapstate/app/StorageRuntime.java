@@ -189,7 +189,9 @@ final class StorageRuntime implements AutoCloseable {
         if (cleanupUnknown) throw unavailable();
         verifyCompletedSetup(original);
         verifyRecoveryPublication(original, running);
-        original.requireAuthentication(); original.verifyRetainedBusiness();
+        original.requireAuthentication();
+        configuration.prepareClusterRecoveryStorage(original.preparation, original.cache, () -> requireOriginal(original));
+        original.verifyRetainedBusiness();
         Business candidate = Objects.requireNonNull(Objects.requireNonNull(assembly, "assembly").apply(original), "business assembly");
         creatingBusiness.set(candidate);
         try {

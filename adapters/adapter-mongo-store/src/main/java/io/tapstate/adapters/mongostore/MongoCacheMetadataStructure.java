@@ -69,6 +69,13 @@ final class MongoCacheMetadataStructure {
         prepareInTransaction(session, requireActive, tables);
     }
 
+    void prepareClusterHistoryInTransaction(ClientSession session, Runnable requireActive) {
+        if (!collections(names(MongoCacheClusterHistory.TABLES)).isEmpty()) throw unreadable("cluster-history");
+        prepareInTransaction(session, requireActive, MongoCacheClusterHistory.TABLES);
+    }
+
+    void verifyClusterHistory() { verify(MongoCacheClusterHistory.TABLES); }
+
     boolean hasPipelineRunProgress() {
         return !collections(Set.of(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS.collectionName())).isEmpty();
     }
@@ -125,6 +132,13 @@ final class MongoCacheMetadataStructure {
     void verify() { verify(TABLES); }
 
     void verifyBusiness() { verify(BUSINESS_TABLES); }
+
+    void verifyLegacyBusiness() {
+        var nestFences = SystemCollections.CACHE_NEST_WRITE_FENCES;
+        if (collections(Set.of(nestFences.collectionName())).isEmpty())
+            verify(BUSINESS_TABLES.stream().filter(table -> table != nestFences).toList());
+        else verifyBusiness();
+    }
 
     void verifyFacet(SystemCollections table) { verifyFacet(table, null); }
 

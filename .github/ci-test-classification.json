@@ -118,6 +118,12 @@
     },
     {
       "module": "adapters/adapter-mongo-store",
+      "class": "io.tapstate.adapters.mongostore.MongoCacheClusterHistoryIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: Prepared Cluster recovery history must refuse a missing Pipeline root without recreating it."
+    },
+    {
+      "module": "adapters/adapter-mongo-store",
       "class": "io.tapstate.adapters.mongostore.MongoCacheClusterMembershipStoreIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. onlyKnownGenesisIsEmptyAndReadOnlyViewsCannotTurnItIntoACommittedMembership, aMembershipReadExhaustsItsRetryBudgetBeforeTheHttpCallerDeadline"

@@ -263,6 +263,36 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         }
     }
 
+    /** Continues only a retained, original Validation preparation before ordinary CONFIG opening. */
+    public static MongoConfigurationDomain openForBusinessStartup(MongoConnectionSettings settings, String expectedClusterId) {
+        var connection = MongoConnection.forConfiguration(settings);
+        try {
+            connection.verifyConnectivity();
+            var facts = openingFacts(connection.client(), connection.database());
+            if (facts.identity() == null || !(facts.identity().get("clusterId") instanceof String cluster)
+                    || cluster.isBlank() || expectedClusterId != null && !expectedClusterId.equals(cluster)
+                    || !LAYOUT.equals(facts.identity().get(LAYOUT_ID_FIELD))) throw unreadable(CLUSTER_ROW_ID, IDENTITY_SLOT);
+            if (MongoValidationSchema.configurationDeclaresValidation(facts.schema())) {
+                var marker = MongoValidationSchema.configurationMarker(facts.schema());
+                if ("PREPARING".equals(marker.get("phase"))) {
+                    java.util.UUID operation;
+                    try { operation = java.util.UUID.fromString(marker.getString("operationId")); }
+                    catch (IllegalArgumentException invalid) { throw MongoValidationSchema.unreadable("operationId"); }
+                    try (var preparation = resumeValidationSchema(settings, cluster, operation)) {
+                        var binding = preparation.bindings.load().orElseThrow(MongoValidationSchema::refused);
+                        try (var cache = MongoCacheDomain.connect(binding.cache(), settings.serverSelectionTimeout(), "validation-schema-continuation")) {
+                            preparation.prepareCache(cache);
+                            while (!preparation.advance(20).ready()) { /* Continue the retained bounded operation. */ }
+                        }
+                    }
+                }
+            }
+            return new MongoConfigurationDomain(connection, cluster);
+        } catch (RuntimeException | Error failure) {
+            connection.close(); throw failure;
+        }
+    }
+
     public String clusterId() { requireOpen(); return clusterId; }
     /** The CONFIG schema fact verified when this domain was opened, not a CACHE readiness signal. */
     public int schemaVersion() { requireOpen(); return installedSchemaVersion; }
@@ -1374,6 +1404,56 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                 });
             }
         });
+    }
+
+    /** The deployment has shut down and isolated legacy writers before this business startup. */
+    public void prepareClusterRecoveryStorage(io.tapstate.spi.store.CachePreparation original,
+            MongoCacheDomain cache, Runnable local) {
+        requireOpen(); local.run();
+        var binding = bindings.load().orElseThrow(MongoCacheIdentity::fenced);
+        bindings.requireAuthenticationPublished(original);
+        cache.requireRecoveryTarget(binding);
+        var database = connection.database();
+        var schema = StoreIo.call(() -> durable(SystemCollections.SCHEMA_MIGRATIONS.on(database))
+                .find(new Document("_id", "config")).first());
+        String validationOperation = MongoValidationSchema.configurationDeclaresValidation(schema)
+                ? MongoValidationSchema.readyConfiguration(schema).getString("operationId") : null;
+        cache.prepareLegacyClusterRecoveryInputs(original, validationOperation, local);
+        cache.prepareClusterRecoveryStorage(original, local, cursor -> StoreIo.call(() -> {
+            try (var session = connection.client().startSession()) {
+                return session.withTransaction(() -> {
+                    local.run();
+                    if (!bindings.cachePreparationForTransaction(session).filter(original::equals).isPresent())
+                        throw MongoCacheIdentity.fenced();
+                    var configRevision = ConfigurationVersion.read(session, SystemCollections.CONFIGURATION_VERSION.on(database));
+                    var actualSchema = SystemCollections.SCHEMA_MIGRATIONS.on(database)
+                            .find(session, new Document("_id", "config")).first();
+                    if (!schema.equals(actualSchema)) throw MongoCacheIdentity.fenced();
+                    var filter = cursor == null ? new Document() : new Document("_id", new Document("$gt", cursor));
+                    var ids = SystemCollections.PIPELINES.on(database).find(session, filter)
+                            .sort(new Document("_id", 1)).projection(new Document("_id", 1))
+                            .limit(MongoCacheClusterRecoveryPreparation.BATCH_SIZE).into(new java.util.ArrayList<>());
+                    var mappings = SystemCollections.OPERATOR_GENERATIONS.on(database);
+                    var prepared = new java.util.ArrayList<io.tapstate.spi.store.PipelinePreparation>(ids.size());
+                    boolean lifecyclePending = false;
+                    for (var id : ids) {
+                        if (!(id.get("_id") instanceof String pipeline) || pipeline.isBlank())
+                            throw MongoCacheClusterRecoveryPreparation.unreadable("pipelineId");
+                        var mapping = mappings.find(session, id).first();
+                        var identity = MongoPipelineStateMappings.decode(pipeline, mapping);
+                        if (identity.phase() == io.tapstate.spi.store.PipelineStateMapping.Phase.ACTIVE) {
+                            prepared.add(MongoPipelinePreparationFacts.decode(pipeline, mapping, clusterId));
+                        } else {
+                            lifecyclePending = true;
+                            prepared.add(new io.tapstate.spi.store.PipelinePreparation(pipeline, identity.stateGeneration(),
+                                    io.tapstate.spi.store.PipelinePreparation.Phase.UNASSIGNED, null, null, null));
+                        }
+                    }
+                    return new MongoCacheClusterRecoveryPreparation.Page(configRevision, java.util.List.copyOf(prepared), lifecyclePending);
+                }, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
+                        .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build());
+            }
+        }));
     }
 
     public io.tapstate.spi.store.StorageRecoveryCommands recoveryCommands() {

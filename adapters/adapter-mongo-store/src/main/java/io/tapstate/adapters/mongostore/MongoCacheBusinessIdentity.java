@@ -91,10 +91,13 @@ final class MongoCacheBusinessIdentity {
 
     private static void requireReadySchema(Document identity, Document schema, CacheBusinessScope scope, String maintenance) {
         if (schema == null || !(schema.get("installedVersion") instanceof Integer version)) throw unreadable();
-        if (version > MongoValidationSchema.VERSION) throw new TapstateException(MigrationError.DATA_NEWER_THAN_BINARY,
-                Map.of("installed", String.valueOf(version), "supported", String.valueOf(MongoValidationSchema.VERSION)), null);
+        if (version > MongoCacheClusterRecoveryPreparation.VERSION) throw new TapstateException(MigrationError.DATA_NEWER_THAN_BINARY,
+                Map.of("installed", String.valueOf(version), "supported", String.valueOf(MongoCacheClusterRecoveryPreparation.VERSION)), null);
         if (version < 1 || !MongoCacheIdentity.READY.equals(schema.get("phase"))) throw businessFenced();
-        if (version == MongoValidationSchema.VERSION) {
+        if (MongoCacheClusterRecoveryPreparation.published(schema)) {
+            MongoCacheClusterRecoveryPreparation.requireMarker(schema, scope, MongoCacheIdentity.READY);
+        } else if (schema.containsKey(MongoCacheClusterRecoveryPreparation.MARKER)) throw unreadable();
+        if (version == MongoValidationSchema.VERSION || schema.containsKey("validation")) {
             if (!(schema.get("validation") instanceof Document value)) throw unreadable();
             var marker = MongoValidationSchema.validateMarker(value);
             if (!scope.equals(MongoValidationSchema.scope(marker)) || !"READY".equals(marker.get("phase"))

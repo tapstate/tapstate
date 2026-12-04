@@ -1,6 +1,15 @@
 {
   "schemaVersion": 1,
   "recoveryProfiles": {
+    "cluster-recovery-preparation": {
+      "goal": "Preserve the original business and Pipeline scope and refuse missing required recovery facts after preparation.",
+      "entry": "Initial business preparation, original Pipeline preparation, or the controlled stopped upgrade of a verified CACHE business version 1 or 2.",
+      "prerequisites": [
+        "Verify the original CACHE identity, binding, preparation, and source structures against the retained CONFIG scope.",
+        "The stopped upgrade requires isolated old writers, retired authorization, and completed original Validation preparation if present.",
+        "Normal opening verifies retained roots. A missing root after publication grants no preparation authority."
+      ]
+    },
     "cache-pipeline-run-progress-v1": {
       "goal": "Retain the current or most recent run within the same CACHE across member replacement and process restart. Recover only provable display facts after CACHE replacement.",
       "entry": "Read the admitted current Start intent and current engine and destination-confirmation evidence. Republish when the active runtime observes those facts. Absent projection and earlier event times remain unknown.",
@@ -1448,6 +1457,10 @@
     }
   },
   "consistencyProfiles": {
+    "cluster-recovery-preparation": {
+      "atomicDomain": "CACHE",
+      "fencing": "The original CACHE client and session own the marker, roots and receipts. CONFIG checks are separate. Upgrade steps compare the original operation, CACHE scope and step before writing. Each batch writes at most 100 Pipeline pairs and its cursor in one CACHE transaction. First Pipeline state creation and explicit generation replacement seed both Pipeline roots in the transaction that establishes their original preparation."
+    },
     "cache-pipeline-run-progress-v1": {
       "atomicDomain": "CACHE",
       "fencing": "One document per cluster and Pipeline in the original CACHE. Its scope and Start revision identify the run. Mutate within the CACHE transaction that checks the current physical state and touches the original live command or execution claim. Same-run versions advance monotonically. CONFIG Start truth is read independently and rechecked around the CACHE read. Ignore mismatched projections. Pipeline retirement removes the original scoped document."
@@ -3135,27 +3148,130 @@
     },
     {
       "id": "mongo.cache.schema_migrations",
-      "resourceVersion": 3,
-      "proposalVersion": 3,
+      "resourceVersion": 4,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "schema_migrations"
       ],
-      "responsibility": "Storage-domain schema version and migration ownership. Explicit validation schema version 1-to-2 preparation records the original maintenance operation; normal access never adds missing validation resources. CONFIG/CACHE commit independently and both must be verified before validation starts; version 1 synchronization remains available. Controlled validation preparation also establishes independent CONFIG markers and same-key CACHE birth/cancellation semantics. Ordinary version-1 synchronization stays admitted; validation access requires its complete supported preparation and never fills missing version-2 facts.",
+      "responsibility": "CACHE authentication, operator and business schema readiness. CACHE business version 3 retains the separate Validation marker and one Cluster recovery preparation record with operation, original scope, source version, CONFIG revision, phase, cursor and prepared count. Publish version 3 with READY after verifying the original scope and the complete prepared set. Reopening READY verifies existing facts and grants no root creation.",
       "writers": [
-        "io.tapstate.adapters.mongostore.MongoCacheIdentity"
+        "io.tapstate.adapters.mongostore.MongoCacheIdentity",
+        "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparation",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterRecoveryPreparation"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.MongoCacheIdentity"
+        "io.tapstate.adapters.mongostore.MongoCacheIdentity",
+        "io.tapstate.adapters.mongostore.MongoCacheBusinessIdentity",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterRecoveryPreparation"
       ],
       "recovery": "cache-identity",
       "consistency": "cache",
       "growth": "One bounded aggregate per Cluster/domain; no event or lease history.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/ManagedMongoStoreIsolationIT.java",
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSchemaIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSchemaIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheBusinessPreparationIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.cluster_execution_profiles",
+      "resourceVersion": 2,
+      "proposalVersion": 5,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "cluster_execution_profiles"
+      ],
+      "responsibility": "Current Cluster execution profile and admission authority. Initial genesis is generation zero, with no observed profile or prior authorization.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory"
+      ],
+      "recovery": "cluster-recovery-preparation",
+      "consistency": "cluster-recovery-preparation",
+      "growth": "One version-2 aggregate per CACHE business scope. Keep its generation, authority and counters; no TTL or history of superseded profiles.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.cluster_node_registry",
+      "resourceVersion": 2,
+      "proposalVersion": 5,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "cluster_node_registry"
+      ],
+      "responsibility": "Stable Cluster member registration and integrity root. The original preparation creates the root with revision zero and zero observed rows.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory"
+      ],
+      "recovery": "cluster-recovery-preparation",
+      "consistency": "cluster-recovery-preparation",
+      "growth": "One version-2 root and one current row per stable node. Preserve the retained node census and necessary observation facts.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.cluster_capacity_occupancy",
+      "resourceVersion": 2,
+      "proposalVersion": 5,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "cluster_capacity_occupancy"
+      ],
+      "responsibility": "Pipeline capacity reservation and submitted occupancy. The original Pipeline preparation seeds a root with revision zero and zero receipts.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
+        "io.tapstate.adapters.mongostore.MongoRetiredPipelinePayloads"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory"
+      ],
+      "recovery": "cluster-recovery-preparation",
+      "consistency": "cluster-recovery-preparation",
+      "growth": "One version-2 root per prepared Pipeline scope, plus the necessary execution and reservation receipts. Require proof of retirement before releasing occupied capacity.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.cluster_recovery_queue",
+      "resourceVersion": 2,
+      "proposalVersion": 5,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "cluster_recovery_queue"
+      ],
+      "responsibility": "Single Pipeline recovery aggregate containing the known initial IDLE state, current item and latest terminal outcome.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
+        "io.tapstate.adapters.mongostore.MongoRetiredPipelinePayloads"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory"
+      ],
+      "recovery": "cluster-recovery-preparation",
+      "consistency": "cluster-recovery-preparation",
+      "growth": "One version-2 aggregate per prepared Pipeline scope. Retain the original preparation and execution identity; do not recreate a missing row as IDLE.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java"
       ]
     },
     {

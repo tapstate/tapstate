@@ -107,7 +107,8 @@ final class StorageRoot implements AutoCloseable {
         endpoint = Optional.ofNullable(selectedEndpoint);
         var settings = selectedSettings;
         initialization = settings != null && cloud.cloud() ? new CloudConfigurationInitialization(settings, cloud, bridge, boot) : null;
-        configurationLoader = settings == null ? null : initialization != null ? initialization::open : () -> MongoConfigurationDomain.openExisting(settings);
+        configurationLoader = settings == null ? null : initialization != null ? initialization::open
+                : () -> MongoConfigurationDomain.openForBusinessStartup(settings, null);
         authenticationKey = signingKey.clone();
         authentications = configuration -> new StorageAuthentication(configuration, cloud, bridge, secrets, clock, authenticationKey);
         runtimes = original -> new StorageRuntime(original, binding -> {
@@ -675,7 +676,6 @@ final class StorageRoot implements AutoCloseable {
             wakeRecovery();
             if (runtime.requireConfiguration().setupStates().load().phase() == StorageSetupStateStore.Phase.COMPLETE) {
                 var retained = original.orElseThrow();
-                retained.cache().prepareRetainedOperatorStructures(retained.preparation().businessScope(), retained::requireActive);
                 startInitialBusiness(retained, assembly);
                 wakeRecovery();
             }
