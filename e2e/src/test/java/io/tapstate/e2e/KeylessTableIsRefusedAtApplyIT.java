@@ -3,12 +3,18 @@ package io.tapstate.e2e;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 
+import com.mongodb.client.MongoClients;
+import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.DockerGate;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import org.bson.Document;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -153,6 +159,69 @@ class KeylessTableIsRefusedAtApplyIT {
             assertThat(report)
                     .as("a report is what comes back - not a stack trace laundered into a message")
                     .doesNotContain("NullPointerException");
+        }
+    }
+
+
+    @Test
+    void aRequiredReplicaStartsOnlyAfterARowKeyIsSaved() throws Exception {
+        SharedMySql.grantReplication(mysql);
+        Duration wait = Duration.ofSeconds(60);
+        String pipeline = "key_selection_aggregate";
+        String targetDatabase = "srs_manual_key_" + java.util.UUID.randomUUID().toString().substring(0, 8);
+        String targetUri = SharedMongo.replicaSetUrl(targetDatabase);
+        try (var storage = PreparedNativeStore.create();
+                var server = Tiers.REAL_PROCESS.launch(storage);
+                var output = MongoClients.create(targetUri)) {
+            var control = NumericSource.connected(server, storage);
+            var config = NumericSource.config(mysql);
+            var definitions = workspace(config, targetUri, KEYLESS, "");
+            definitions.put("pipeline.tap.yml", """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: %s
+                    source: [{ id: %s, srs: true }]
+                    settings: { read_mode: snapshot_and_cdc }
+                    transforms:
+                      - id: totals
+                        from: [%s]
+                        type: aggregate
+                        key: [seq]
+                        groupBy: { payload: $payload }
+                        fields:
+                          event_count: { count: true }
+                    serve:
+                      from: totals
+                      sync: [{ source: %s, write_mode: append, on_full_load: clear }]
+                    """.formatted(pipeline, SOURCE_ID, KEYLESS, TARGET_ID));
+            control.discoverSchema(SOURCE_ID, "mysql", config);
+            control.apply(definitions);
+            control.lifecycle(pipeline, LifecycleVerb.START);
+            var failure = Await.answered("startup to require a row key before building a replica", wait,
+                    () -> control.failure(pipeline));
+            assertThat(failure.code()).isEqualTo("TS0480055");
+            assertThat(failure.params()).containsEntry("source", SOURCE_ID).containsEntry("table", KEYLESS);
+            String capture = (String) control.srsDetails(SOURCE_ID, "").get("capture");
+            String suffix = "/replicas/" + KEYLESS + "?capture=" + capture;
+            var excluded = control.srsDetails(SOURCE_ID, suffix);
+            assertThat(excluded).containsEntry("state", "EXCLUDED").containsEntry("collection", null);
+            var target = output.getDatabase(targetDatabase).getCollection("totals");
+            assertThat(target.countDocuments()).isZero();
+            control.stop(pipeline, false);
+            Await.until("the refused startup intent to stop", wait,
+                    () -> control.state(pipeline).filter(PipelineState.STOPPED::equals).isPresent(),
+                    () -> control.state(pipeline) + " " + control.failure(pipeline));
+
+            var configured = control.sourceResponse("PUT", "/api/sources/" + SOURCE_ID + "/srs" + suffix,
+                    Map.of("enabled", true, "rowKey", Map.of("kind", "SELECTED", "fields", List.of("seq"))), null);
+            assertThat(configured.statusCode()).as(configured.body()).isEqualTo(200);
+            control.lifecycle(pipeline, LifecycleVerb.START);
+            Await.until("the same dependent to run with its saved row key", wait, () -> {
+                var result = target.find(new Document("payload", "a")).first();
+                var count = result == null ? null : result.get("event_count");
+                return count instanceof Number rows && rows.longValue() == 1
+                        && "READY".equals(control.srsDetails(SOURCE_ID, suffix).get("state"));
+            }, () -> control.failure(pipeline) + " " + control.srsDetails(SOURCE_ID, suffix));
         }
     }
 
