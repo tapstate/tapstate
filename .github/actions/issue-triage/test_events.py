@@ -74,7 +74,7 @@ class NativeEventTests(TestCase):
         triage.issue_event(self.api, "tapstate-web", 9, "Week 12", comment)
 
     def mention(self, body, login="author", kind="User"):
-        self.api.comments.append(dict(id=850, body=body, user={"login": login, "type": kind},
+        self.api.comments.append(dict(id=850, body=body, author_association="MEMBER", user={"login": login, "type": kind},
                                       issue_url=self.api.issue["repository_url"] + "/issues/9"))
 
     @patch("triage.converse")
@@ -310,6 +310,21 @@ class NativeEventTests(TestCase):
         self.assertEqual([c["user"]["type"] for c in self.api.comments], ["Bot", "User", "User", "Bot"])
 
     @patch("triage.converse")
+    def test_external_or_unknown_comment_author_never_reaches_model(self, ai):
+        self.mention("@tapstate-triage Which version?")
+        comment = self.api.comments[0]
+        for association in ("NONE", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIMER", None):
+            with self.subTest(association=association):
+                if association is None:
+                    del comment["author_association"]
+                else:
+                    comment["author_association"] = association
+                self.run_event(850)
+                ai.assert_not_called()
+                self.assertEqual(self.api.writes, [])
+                self.assertEqual(len(self.api.comments), 1)
+
+    @patch("triage.converse")
     def test_reject_bot_pr_wrong_issue_and_partial_mention(self, ai):
         self.mention("@tapstate-triage-other please help")
         self.run_event(850)
@@ -381,9 +396,16 @@ class PublicRepositoryEventTests(TestCase):
             handle.reset_mock()
             event.update(action="created", comment={"id": 50, "user": {"type": "User"},
                                                    "body": "@tapstate-triage Which version?"})
-            deliver("issue_comment")
-            self.assertEqual(handle.call_args.args[1:], ("tapstate", 31, None, 50))
-            handle.reset_mock()
+            for association in (None, "NONE", "COLLABORATOR"):
+                if association:
+                    event["comment"]["author_association"] = association
+                deliver("issue_comment")
+                handle.assert_not_called()
+            for association in ("MEMBER", "OWNER"):
+                event["comment"]["author_association"] = association
+                deliver("issue_comment")
+                self.assertEqual(handle.call_args.args[1:], ("tapstate", 31, None, 50))
+                handle.reset_mock()
             event["issue"]["pull_request"] = {}
             deliver("issue_comment")
             handle.assert_not_called()

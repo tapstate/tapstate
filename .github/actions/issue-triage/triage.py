@@ -267,6 +267,12 @@ when no classification change is needed. Set needs_info to whether their
 question needs clarification. Use at most three sentences of plain text."""
 
 
+def is_member_mention(comment):
+    return (comment["user"]["type"] == "User"
+            and comment.get("author_association") in ("MEMBER", "OWNER")
+            and MENTION.search(comment["body"]) is not None)
+
+
 def issue_event(api, repo, number, milestone, comment_id=None):
     root = "repos/tapstate/" + repo
     path = f"{root}/issues/{number}"
@@ -280,8 +286,7 @@ def issue_event(api, repo, number, milestone, comment_id=None):
     latest_text = ""
     if comment_id:
         comment = api.request(f"{root}/issues/comments/{comment_id}")
-        if (comment["issue_url"] != "https://api.github.com/" + path
-                or comment["user"]["type"] != "User" or not MENTION.search(comment["body"])):
+        if comment["issue_url"] != "https://api.github.com/" + path or not is_member_mention(comment):
             return
         latest_text = comment["body"][:4000]
 
@@ -347,7 +352,7 @@ def main():
     comment_id = None
     if event_kind == ("issue_comment", "created"):
         comment = event["comment"]
-        if comment["user"]["type"] != "User" or not MENTION.search(comment["body"]):
+        if not is_member_mention(comment):
             return
         comment_id = comment["id"]
     elif event_kind != ("issues", "opened"):
