@@ -20,6 +20,11 @@ import java.util.Map;
         ControlAuthProperties.class, ConnectorPluginProperties.class})
 @Import({ClusterMembershipConfiguration.class, StorageHttpFace.class})
 class StorageRootConfiguration {
+    @Bean(destroyMethod = "close")
+    CloudProductOutcomes cloudProductOutcomes(CloudRuntimeSettings settings) {
+        return settings.cloud() ? new CloudProductOutcomes(settings) : null;
+    }
+
     @Bean io.tapstate.core.validation.ValidationMetadataBudget validationMetadataBudget(){return new io.tapstate.core.validation.ValidationMetadataBudget();}
     @Bean(destroyMethod = "close") ValidationMemberResources validationMemberResources(io.tapstate.core.validation.ValidationMetadataBudget budget) { return new ValidationMemberResources(budget); }
     @Bean MemoryValidationSchedules memoryValidationSchedules(){return new MemoryValidationSchedules();}
@@ -87,7 +92,14 @@ class StorageRootConfiguration {
         return CredentialAuthenticator.scopedRequests(root::authenticateCredentials);
     }
     @Bean LocalAuthenticationContext.Provider localAuthenticationContexts(StorageRoot root) { return root::localAuthentication; }
-    @Bean ManagedAuthenticationContext.Provider managedAuthenticationContexts(StorageRoot root) { return root::managedAuthentication; }
+    @Bean ManagedAuthenticationContext.Provider managedAuthenticationContexts(StorageRoot root) {
+        return new ManagedAuthenticationContext.Provider() {
+            @Override public ManagedAuthenticationContext current() { return root.managedAuthentication(); }
+
+            // StorageRoot verifies publication while selecting the owner and checks for replacement before returning.
+            @Override public ManagedAuthenticationContext currentActive() { return current(); }
+        };
+    }
     @Bean ClusterIdentityService clusterIdentityService(StorageRoot root) {
         return new ClusterIdentityService(new ClusterIdentityStore() {
             @Override public java.util.Optional<ClusterIdentity> find() { return root.runtime().requireConfiguration().clusterIdentity().find(); }

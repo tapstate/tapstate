@@ -1,0 +1,367 @@
+"""Behavioral controls for classification, daily lineage and release admission."""
+import copy
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import nightly_chain as chain
+
+
+def module(name, filename):
+    spec = importlib.util.spec_from_file_location(name, HERE / filename)
+    value = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(value)
+    return value
+
+
+policy = module('classification', '_test-classification.py')
+shards = module('shards', '_ci-shards.py')
+release = module('release_gate', 'release-nightly.py')
+source = module('nightly_source', 'nightly-source.py')
+
+
+class ClassificationTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        (self.root / '.github').mkdir()
+        self.tests = [dict(module='app', kind=kind, **{'class': cls}) for kind, cls in
+                      [('unit', 'example.LocalTest'), ('it', 'example.NormalIT'), ('it', 'example.FaultIT')]]
+        self.data = {'schema': 1, 'rules_revision': 'test', 'assignments': [
+            dict(module='app', **{'class': 'example.NormalIT'}, nightly='basic', reason='Classical business path'),
+            dict(module='app', **{'class': 'example.FaultIT'}, nightly='feature', reason='Injected fault isolation')]}
+        self.save()
+
+    def save(self):
+        (self.root / policy.POLICY).write_text(json.dumps(self.data))
+
+    def select(self, lane):
+        return policy.select(self.root, self.tests, lane, self.tests)[0]
+
+    def test_partition_is_complete_and_explicit_override_wins(self):
+        basic, feature = self.select('basic'), self.select('feature')
+        self.assertEqual({t['class'] for t in basic}, {'example.LocalTest', 'example.NormalIT'})
+        self.assertEqual({t['class'] for t in feature}, {'example.FaultIT'})
+        self.assertEqual(len(basic) + len(feature), len(self.tests))
+        self.data['assignments'][0]['nightly'] = 'feature'
+        self.save()
+        self.assertEqual([t['class'] for t in self.select('basic')], ['example.LocalTest'])
+
+    def test_unclassified_is_not_silently_feature(self):
+        self.data['assignments'].pop()
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'Unclassified test'):
+            self.select('feature')
+
+    def test_stale_duplicate_and_invalid_classifications_are_rejected(self):
+        for alter in ('stale', 'duplicate', 'invalid'):
+            original = copy.deepcopy(self.data)
+            if alter == 'stale':
+                self.data['assignments'][0]['class'] = 'example.GhostIT'
+            elif alter == 'duplicate':
+                self.data['assignments'].append(self.data['assignments'][0])
+            else:
+                self.data['assignments'][0]['nightly'] = 'unknown'
+            self.save()
+            with self.assertRaises(ValueError):
+                self.select('basic')
+            self.data = original
+
+    def test_examples_partition_without_splitting_tiers_or_parameters(self):
+        cls = dict(module='e2e', kind='it', **{'class': 'example.PublishedExamplesIT'})
+        self.tests.append(cls)
+        for name, lane in [('copy', 'basic'), ('fault', 'feature')]:
+            relative = f'examples/{name}/spec.e2e.yml'
+            path = self.root / 'e2e' / relative
+            path.parent.mkdir(parents=True)
+            path.write_text('name: fixture\n')
+            self.data['assignments'].append(dict(module='e2e', **{'class': cls['class']},
+                                                 example=relative, nightly=lane, reason=name))
+        self.save()
+        self.assertEqual([t['example'] for t in self.select('basic') if 'example' in t],
+                         ['examples/copy/spec.e2e.yml'])
+        self.assertEqual([t['example'] for t in self.select('feature') if 'example' in t],
+                         ['examples/fault/spec.e2e.yml'])
+        self.data['assignments'].append(dict(module='e2e', **{'class': cls['class']},
+                                             nightly='basic', reason='Conflicting whole class'))
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'conflicts'):
+            self.select('basic')
+
+
+    def test_example_assignment_alias_cannot_bypass_the_canonical_key(self):
+        relative = 'examples/copy/spec.e2e.yml'
+        path = self.root / 'e2e' / relative
+        path.parent.mkdir(parents=True)
+        path.write_text('name: copy\n')
+        cls = {'module': 'e2e', 'kind': 'it', 'class': 'example.PublishedExamplesIT'}
+        self.tests.append(cls)
+        row = {'module': 'e2e', 'class': cls['class'], 'example': relative,
+               'nightly': 'basic', 'reason': 'Copy reaches the target'}
+        for alias in ('examples/copy/./spec.e2e.yml', 'examples//copy/spec.e2e.yml'):
+            with self.subTest(alias=alias):
+                self.data['assignments'][2:] = [row, dict(row, example=alias, nightly='feature')]
+                self.save()
+                with self.assertRaisesRegex(ValueError, 'invalid classified example'):
+                    self.select('basic')
+
+    def test_inspect_reports_the_files_found_by_discovery(self):
+        (self.root / 'pom.xml').write_text('<project><modules><module>e2e</module></modules></project>')
+        e2e = self.root / 'e2e'
+        (e2e / 'src/test/java').mkdir(parents=True)
+        (e2e / 'pom.xml').write_text(
+            '<project><build><plugins><plugin><artifactId>maven-failsafe-plugin</artifactId>'
+            '<executions><execution><goals><goal>integration-test</goal></goals></execution></executions>'
+            '</plugin></plugins></build></project>')
+        for name in ('NewCaseIT', 'PublishedExamplesIT'):
+            (e2e / f'src/test/java/{name}.java').write_text(f'package io.tapstate.e2e;\nclass {name} {{}}\n')
+        (e2e / 'examples/copy').mkdir(parents=True)
+        (e2e / 'examples/copy/spec.e2e.yml').write_text('name: copy\n')
+        self.data['assignments'] = []
+        self.save()
+        result = subprocess.check_output([sys.executable, str(HERE / 'test-classification.py'),
+                                          'inspect', '--root', str(self.root)], text=True)
+        self.assertEqual({row['class']: row['source'] for row in json.loads(result)['unconfigured']},
+                         {'io.tapstate.e2e.NewCaseIT': 'e2e/src/test/java/NewCaseIT.java',
+                          'io.tapstate.e2e.PublishedExamplesIT': 'e2e/examples/copy/spec.e2e.yml'})
+
+
+class NightlyAdmissionTest(unittest.TestCase):
+    def setUp(self):
+        self.test = dict(module='e2e', kind='it', **{'class':'example.PublishedExamplesIT'},
+                         example='examples/normal/spec.e2e.yml')
+
+    def cases(self):
+        rows=[]
+        for tier in ('IN_PROCESS','REAL_PROCESS'):
+            row=ET.Element('testcase', name=tier)
+            ET.SubElement(row,'system-out').text='tapstate.published-case='+self.test['example']+' on '+tier
+            rows.append(row)
+        return rows
+
+    def test_selected_examples_require_exact_tiers_without_missing_or_extra(self):
+        rows=self.cases()
+        shards.validate_nightly_reports([self.test], rows)
+        for altered in (rows[:1],rows+rows[:1]):
+            with self.assertRaises(ValueError):
+                shards.validate_nightly_reports([self.test],altered)
+
+    def test_existing_conditional_skips_and_zero_case_reports_are_preserved(self):
+        rows=self.cases()
+        for case in rows:
+            ET.SubElement(case,'skipped',message='existing optional connector context')
+        shards.validate_nightly_reports([self.test],rows)
+        all_skipped=ET.Element('testcase',name='class condition')
+        ET.SubElement(all_skipped,'skipped',message='existing opt-in property is unset')
+        shards.validate_nightly_reports([self.test],[all_skipped])
+        shards.validate_nightly_reports([self.test],[])
+        ordinary=dict(module='app',kind='it',**{'class':'example.OptionalIT'})
+        shards.validate_nightly_reports([ordinary],[all_skipped])
+        shards.validate_nightly_reports([ordinary],[])
+        rows=self.cases()
+        rows[1].remove(rows[1].find('system-out'))
+        with self.assertRaisesRegex(ValueError,'needs one identity'):
+            shards.validate_nightly_reports([self.test],rows)
+
+    def test_partition_keeps_original_fixture_profiles_and_class_ownership(self):
+        unit = dict(module='app',kind='unit',**{'class':'example.HostITTest'})
+        integration = dict(unit,kind='it')
+        engine = dict(module='runtime/engine',kind='unit',**{'class':'example.EngineTest'})
+        cloud = dict(module='e2e',kind='it',requires_cloud_release_inputs=True,**{'class':'example.CloudIT'})
+        original = [('e2e-1',[self.test],1),('app-1',[unit,integration],2),
+                    ('engine',[engine],1),('rest',[cloud],1)]
+        for selected in ([self.test,unit,integration,cloud],[engine]):
+            groups=shards.nightly_groups(selected,original,{},1)
+            owners={shards.key(t):name for name,rows,_ in groups for t in rows}
+            self.assertEqual(set(owners),{shards.key(t) for t in selected})
+            for name,rows,_ in groups:
+                profile=shards.reactor_input_profile(name,next(r for n,r,_ in original if n==name))
+                for test in rows:
+                    source=next((n,r) for n,r,_ in original if shards.class_key(test) in {shards.class_key(t) for t in r})
+                    self.assertEqual(profile,shards.reactor_input_profile(*source))
+            if unit in selected:
+                self.assertEqual(owners[shards.key(unit)],owners[shards.key(integration)])
+        self.assertEqual(shards.reactor_input_profile('rest',[cloud]),dict(
+            prepare_e2e_inputs=False,prepare_app_inputs=False,prepare_cloud_inputs=True))
+        self.assertEqual(shards.reactor_input_profile('engine',[engine]),dict(
+            prepare_e2e_inputs=False,prepare_app_inputs=False,prepare_cloud_inputs=False))
+
+    def test_input_drift_and_split_app_class_are_rejected_independently(self):
+        unit=dict(module='app',kind='unit',**{'class':'example.HostITTest'})
+        integration=dict(unit,kind='it')
+        other=dict(module='app',kind='unit',**{'class':'example.OtherTest'})
+        original=[('app-1',[unit,integration],2),('app-2',[other],1)]
+        profile=shards.reactor_input_profile('app-1',[unit,integration])
+        valid=dict(layout={},shards=[dict(id='app-1',tests=[unit,integration],input_profile=profile)])
+        with patch.object(shards,'default_groups',return_value=original):
+            shards.validate_nightly_profiles(valid,[unit,integration,other])
+            bad=copy.deepcopy(valid)
+            bad['shards'][0]['input_profile']['prepare_e2e_inputs']=True
+            with self.assertRaisesRegex(ValueError,'input profile differs'):
+                shards.validate_nightly_profiles(bad,[unit,integration,other])
+            bad=copy.deepcopy(valid)
+            bad['shards'][0]['tests']=[unit]
+            bad['shards'].append(dict(id='app-2',tests=[integration],input_profile=profile))
+            with self.assertRaisesRegex(ValueError,'App source class is split'):
+                shards.validate_nightly_profiles(bad,[unit,integration,other])
+
+
+class LineageTest(unittest.TestCase):
+    def setUp(self):
+        self.repo = dict(id=42, default_branch='main', full_name='example/repo')
+        self.sha = 'a' * 40
+        self.root = dict(id=10, run_attempt=1, path=chain.FEATURE, event='schedule', status='completed',
+                         head_sha=self.sha, head_branch='main', head_repository={'id': 42},
+                         display_title=f'Full Nightly Feature Test @ {self.sha}', conclusion='failure')
+        self.basic = dict(id=11, run_attempt=1, path=chain.BASIC, event='workflow_run', status='completed',
+                          head_sha='b' * 40, head_branch='main', head_repository={'id': 42},
+                          display_title=f'Full Nightly Basic Test @ {self.sha} | Feature 10/1')
+        self.event = dict(action='completed', repository=self.repo, workflow_run=self.basic)
+
+    def test_failure_timeout_and_cancellation_need_no_artifact(self):
+        for result in ('success', 'failure', 'timed_out', 'cancelled'):
+            self.basic['conclusion'] = result
+            self.root['conclusion'] = result
+            self.assertEqual(self.root, chain.performance_root(self.event, lambda number: self.root))
+
+    def test_manual_rerun_wrong_repository_or_source_cannot_chain(self):
+        original = copy.deepcopy(self.root)
+        for changes in [dict(event='workflow_dispatch'), dict(run_attempt=2), dict(head_repository={'id': 99}),
+                        dict(head_sha='c' * 40), dict(path='other.yml')]:
+            self.root = dict(original, **changes)
+            self.assertIsNone(chain.performance_root(self.event, lambda number: self.root))
+        self.root = original
+        for changes in [dict(event='workflow_dispatch'), dict(run_attempt=2), dict(head_branch='feature'),
+                        dict(display_title=f'Full Nightly Basic Test @ {self.sha}')]:
+            event = dict(self.event, workflow_run=dict(self.basic, **changes))
+            self.assertIsNone(chain.performance_root(event, lambda number: self.root))
+
+
+class SourceIdentityTest(unittest.TestCase):
+    def test_non_default_manual_source_is_partial_for_both_suites(self):
+        event = {'repository': {'default_branch': 'trunk'}}
+        for lane in ('basic', 'feature'):
+            with self.subTest(lane=lane):
+                environment = dict(NIGHTLY_LANE=lane, GITHUB_EVENT_NAME='workflow_dispatch',
+                    GITHUB_REPOSITORY='o/r', GITHUB_RUN_ID='10', GITHUB_RUN_ATTEMPT='1',
+                    GITHUB_REF='refs/heads/topic', GITHUB_SHA='a'*40, GITHUB_WORKFLOW_SHA='a'*40)
+                result = {'eligible': 'true', 'sha': 'a'*40}
+                self.assertEqual(source.source_record(event, environment, result)['profile'], 'partial')
+                environment['GITHUB_REF'] = 'refs/heads/trunk'
+                self.assertEqual(source.source_record(event, environment, result)['profile'], 'full')
+
+    def test_partial_manual_records_target_independently_of_workflow_head(self):
+        environment = dict(NIGHTLY_LANE='feature', GITHUB_EVENT_NAME='workflow_dispatch',
+            GITHUB_REPOSITORY='o/r', GITHUB_RUN_ID='10', GITHUB_RUN_ATTEMPT='1',
+            GITHUB_REF='refs/heads/main', GITHUB_SHA='b'*40, GITHUB_WORKFLOW_SHA='c'*40)
+        record = source.source_record({'repository': {'default_branch': 'main'},
+                                      'inputs': {'reactor-only': 'true', 'source-sha': 'a'*40}},
+                                      environment, {'eligible':'true','sha':'a'*40})
+        self.assertEqual((record['tested_sha'],record['head_sha'],record['definition_sha']),
+                         ('a'*40,'b'*40,'c'*40))
+        self.assertEqual(record['profile'],'partial')
+        self.assertIsNone(record['parent_run'])
+
+    def test_daily_basic_keeps_parent_source_after_main_advanced(self):
+        environment = dict(NIGHTLY_LANE='basic', GITHUB_EVENT_NAME='workflow_run',
+            GITHUB_REPOSITORY='o/r', GITHUB_RUN_ID='11', GITHUB_RUN_ATTEMPT='1',
+            GITHUB_REF='refs/heads/main', GITHUB_SHA='b'*40, GITHUB_WORKFLOW_SHA='b'*40)
+        record = source.source_record({'repository': {'default_branch': 'main'}, 'workflow_run': {'id':10}}, environment,
+                                      {'eligible':'true','sha':'a'*40})
+        self.assertEqual(record['parent_run'],10)
+        self.assertEqual(record['tested_sha'],'a'*40)
+        self.assertEqual(record['profile'],'full')
+
+
+class ReleaseTest(unittest.TestCase):
+    def test_exact_suite_aggregate_can_pass_despite_notification_failure(self):
+        gate = release.SuiteGate('example/repo', 'main', 'a' * 40, Path('/unused'), 'basic')
+        run = dict(id=1, run_attempt=1, event='workflow_dispatch', head_branch='main',
+                   path=chain.BASIC, display_title=gate.title, status='completed', conclusion='failure')
+        with patch.object(gate, 'attempt_jobs', return_value=[
+                {'name': 'verify-full-basic', 'conclusion': 'success'},
+                {'name': 'notify-feishu', 'conclusion': 'failure'}]):
+            self.assertTrue(gate.passed(run))
+            self.assertFalse(gate.passed(dict(run, display_title=gate.title.replace('a' * 40, 'b' * 40))))
+        with patch.object(gate, 'attempt_jobs', return_value=[{'name': 'verify-full-basic', 'conclusion': 'skipped'}]):
+            self.assertFalse(gate.passed(run))
+
+    def test_ineligible_manual_feature_successor_is_not_release_evidence(self):
+        gate=release.SuiteGate('o/r','main','a'*40,Path('/unused'),'basic')
+        run=dict(id=1,run_attempt=1,event='workflow_run',head_branch='main',path=chain.BASIC,
+                 display_title='Nightly Basic Test (ineligible predecessor)',status='completed',conclusion='success')
+        self.assertFalse(gate.matches(run))
+        with patch.object(release,'run_pages',return_value=[run]):
+            self.assertEqual(gate.matching_runs(),[])
+
+    def test_both_missing_suites_are_dispatched_before_polling(self):
+        actions = []
+        class Fake:
+            runs = 'runs'
+            def __init__(self, repo, branch, sha, summary, lane): self.lane = lane
+            def matching_runs(self): return []
+            def dispatch(self):
+                actions.append('dispatch-' + self.lane)
+                return {'id': 1 if self.lane == 'basic' else 2}
+            def report(self, *args): pass
+            def first_attempt(self, run): return run
+            def matches(self, run): return True
+            def passed(self, run): return True
+        def poll(endpoint):
+            actions.append('poll')
+            return {'status': 'completed'}
+        with patch.object(release, 'SuiteGate', Fake), patch.object(release, 'read_json', side_effect=poll):
+            release.require_suites('example/repo', 'main', 'a' * 40, Path('/unused'))
+        self.assertEqual(actions[:2], ['dispatch-basic', 'dispatch-feature'])
+        self.assertEqual(actions[2:], ['poll', 'poll'])
+
+    def test_shared_deadline_is_not_reset_between_suites(self):
+        budget = 345 * 60
+        clock = 0
+        class Fake:
+            runs = 'runs'
+            def __init__(self, repo, branch, sha, summary, lane): self.lane = lane
+            def matching_runs(self): return []
+            def dispatch(self):
+                nonlocal clock
+                if self.lane == 'feature':
+                    clock = budget - 1
+                return {'id': self.lane}
+            def first_attempt(self, run): return run
+            def matches(self, run): return True
+            def passed(self, run): return True
+            def report(self, action, run):
+                nonlocal clock
+                if action == 'Passed':
+                    clock = budget
+        def poll(endpoint):
+            self.assertEqual(endpoint, 'runs/basic', 'the second suite polled after the shared deadline')
+            return {'status': 'completed'}
+        with patch.object(release, 'SuiteGate', Fake), patch.object(release.time, 'monotonic',
+                side_effect=lambda: clock), patch.object(release, 'read_json', side_effect=poll) as read:
+            with self.assertRaisesRegex(RuntimeError, 'shared budget'):
+                release.require_suites('o/r', 'main', 'a'*40, Path('/unused'))
+        read.assert_called_once_with('runs/basic')
+
+    def test_partial_wrong_source_and_rerun_cannot_supply_complete_evidence(self):
+        gate=release.SuiteGate('o/r','main','a'*40,Path('/unused'),'feature')
+        run=dict(id=1,run_attempt=1,event='workflow_dispatch',head_branch='main',
+                 path=chain.FEATURE,display_title=gate.title,status='completed',conclusion='success')
+        with patch.object(gate,'attempt_jobs',return_value=[{'name':'verify-full-feature','conclusion':'success'}]):
+            self.assertTrue(gate.passed(run))
+            for change in (dict(run_attempt=2),dict(display_title='Nightly Feature Test (partial)'),
+                           dict(display_title=gate.title.replace('a'*40,'b'*40)),dict(path=chain.BASIC)):
+                self.assertFalse(gate.passed(dict(run,**change)))
+
+
+if __name__ == '__main__':
+    unittest.main()

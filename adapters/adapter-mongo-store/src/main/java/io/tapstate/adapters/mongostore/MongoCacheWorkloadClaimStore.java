@@ -11,8 +11,10 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.CacheBusinessScope;
+import io.tapstate.spi.store.CapturePreparation;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.ProcessNodeSession;
 import io.tapstate.spi.store.WorkloadClaimType;
 import io.tapstate.spi.store.WorkloadClaim;
 import io.tapstate.spi.store.WorkloadClaimAttempt;
@@ -219,8 +221,12 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
             return transaction((session, budget) -> {
                 var row = new MongoCacheBusinessIdentity(database, scope).admitRetainedCapture(session, key);
                 if (row == null) throw MongoCapturePreparationFacts.history(key.resourceId());
-                MongoCaptureCachePreparations.requirePreparation(row, key, scope);
-                return raw.inStrictSession(session).acquireRetainedCapture(key, owner, topologyRevision, ttl, row);
+                var preparation = MongoCaptureCachePreparations.requirePreparation(row, key, scope);
+                var attempt = raw.inStrictSession(session).acquireRetainedCapture(key, owner, topologyRevision, ttl, row);
+                if (attempt.acquired() && preparation.mode() == CapturePreparation.Mode.SHARED_SRS && MongoWorkloadClaimStore.nodeBacked(row)) {
+                    MongoSrsAppendFences.revoke(session, database, preparation.chainId(), WorkloadClaimFence.from(raw.decodeStored(row)));
+                }
+                return attempt;
             }, null);
         }
         if (key.type() == WorkloadClaimType.VALIDATION) {
@@ -269,27 +275,50 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
     @Override public WorkloadClaimAttempt acquirePipeline(PipelineIntentScope original, WorkloadOwner owner, long topologyRevision, Duration ttl) {
         requireScope(original);
         var key = pipelineKey(original);
-        return MongoCachePipelineStateStore.writeTransaction(client, original.pipelineId(), () -> transaction(true, original, (store, session) -> store.acquireExisting(key, owner, topologyRevision, ttl)));
+        return MongoCachePipelineStateStore.writeTransaction(client, original.pipelineId(), () -> transaction(true, original, (store, session) -> {
+            var acquired = store.acquireExisting(key, owner, topologyRevision, ttl);
+            revokePriorNestWriter(session, original, acquired);
+            return acquired;
+        }));
     }
 
     @Override public WorkloadClaimAttempt acquireProcessNode(WorkloadClaimKey key, WorkloadOwner owner, Duration proofWindow) {
         requireKey(key);
         if (key.type() != WorkloadClaimType.NODE_SESSION || !scope.clusterId().equals(key.resourceId())
                 || !key.resourceId().equals(owner.nodeId())) throw claimFenced();
-        return acquireInPreparedNamespace(store -> store.acquireProcessNode(key, owner, proofWindow));
+        return transaction((session, budget) -> {
+            new MongoCacheBusinessIdentity(database, scope).admitUpsertingClaim(session);
+            var acquired = raw.inStrictSession(session).acquireProcessNode(key, owner, proofWindow);
+            if (acquired.acquired()) {
+                MongoSrsAppendFences.revokeScope(session, database, key.clusterId());
+                MongoLocalNestWrites.revoke(session, database, scope);
+            }
+            return acquired;
+        }, null, false);
     }
 
     @Override public WorkloadClaimAttempt acquireNodeBackedCapture(WorkloadClaimKey key, WorkloadClaimFence node, long revision) {
         requireKey(key);
         if (key.type() != WorkloadClaimType.CAPTURE || revision != 1 || !scope.clusterId().equals(node.owner().nodeId()))
             throw claimFenced();
-        return transaction((session, budget) -> {
+        boolean processOwned = ProcessNodeSession.owns(node);
+        record Admission(WorkloadClaimAttempt attempt, WorkloadClaimFence localFence) {}
+        var admission = transaction((session, budget) -> {
             var row = new MongoCacheBusinessIdentity(database, scope).admitRetainedCapture(session, key);
             if (row == null) throw MongoCapturePreparationFacts.history(key.resourceId());
-            MongoCaptureCachePreparations.requirePreparation(row, key, scope);
+            var preparation = MongoCaptureCachePreparations.requirePreparation(row, key, scope);
             var parent = MongoCachePipelinePreparations.proveNodeForClaim(session, database, scope, node);
-            return raw.inStrictSession(session).acquireNodeBacked(key, parent, revision);
+            var acquired = raw.inStrictSession(session).acquireNodeBacked(key, parent, revision);
+            if (processOwned && acquired.acquired() && preparation.mode() == CapturePreparation.Mode.SHARED_SRS) {
+                var fence = WorkloadClaimFence.from(acquired.claim());
+                MongoSrsAppendFences.install(session, database, preparation.chainId(), fence);
+                return new Admission(acquired, fence);
+            }
+            return new Admission(acquired, null);
         }, null);
+        var installed = admission.localFence();
+        if (installed != null) operations.srsAppendFences.opened(installed, node);
+        return admission.attempt();
     }
 
     @Override public WorkloadClaimAttempt acquireNodeBackedPipeline(PipelineIntentScope original, WorkloadClaimFence node,
@@ -298,8 +327,14 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
         if (topologyRevision != 1 || !node.owner().nodeId().equals(scope.clusterId())) throw claimFenced();
         return MongoCachePipelineStateStore.writeTransaction(client, original.pipelineId(), () -> transaction(true, original, (store, session) -> {
             var parent = MongoCachePipelinePreparations.proveNodeForClaim(session, database, scope, node);
-            return store.acquireNodeBacked(pipelineKey(original), parent, topologyRevision);
+            var acquired = store.acquireNodeBacked(pipelineKey(original), parent, topologyRevision);
+            revokePriorNestWriter(session, original, acquired);
+            return acquired;
         }));
+    }
+
+    private void revokePriorNestWriter(ClientSession session, PipelineIntentScope scope, WorkloadClaimAttempt acquired) {
+        if (acquired.acquired()) MongoLocalNestWrites.revokeOther(session, database, scope, WorkloadClaimFence.from(acquired.claim()));
     }
     @Override public Optional<WorkloadClaimReading> readPipeline(PipelineIntentScope original) {
         requireScope(original);
@@ -442,13 +477,29 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
         requireKey(Objects.requireNonNull(expected, "expected").key());
         java.util.function.Supplier<Boolean> change = () -> transaction(false, (store, session) -> {
             if (knownRetiredPipeline(session, expected.key())) return false;
-            var retained = storedScope(session, expected.key());
+            var capture = expected.key().type() == WorkloadClaimType.CAPTURE ? captureClaim(session, expected.key()) : null;
+            var retained = expected.key().type() == WorkloadClaimType.CAPTURE ? null : storedScope(session, expected.key());
             boolean released = store.release(expected);
-            if (released && retained != null) fenceProgress(session, retained);
+            if (released && retained != null) {
+                fenceProgress(session, retained);
+                MongoLocalNestWrites.revoke(session, database, retained);
+            }
+            if (released && ProcessNodeSession.isProcessIdentity(expected)) {
+                MongoSrsAppendFences.revokeScope(session, database, expected.key().clusterId());
+                MongoLocalNestWrites.revoke(session, database, scope);
+            }
+            if (released && MongoWorkloadClaimStore.nodeBacked(capture)) {
+                var preparation = MongoCaptureCachePreparations.requirePreparation(capture, expected.key(), scope);
+                if (preparation.mode() == CapturePreparation.Mode.SHARED_SRS)
+                    MongoSrsAppendFences.revoke(session, database, preparation.chainId(), WorkloadClaimFence.from(expected));
+            }
             return released;
         });
-        return expected.key().type() == WorkloadClaimType.PIPELINE_ACTUATION
+        boolean released = expected.key().type() == WorkloadClaimType.PIPELINE_ACTUATION
                 ? MongoCachePipelineStateStore.writeTransaction(client, expected.key().resourceId(), change) : change.get();
+        if (released && expected.key().type() == WorkloadClaimType.CAPTURE)
+            operations.srsAppendFences.closed(WorkloadClaimFence.from(expected));
+        return released;
     }
     private boolean knownRetiredPipeline(ClientSession session, WorkloadClaimKey key) {
         if (key.type() != WorkloadClaimType.PIPELINE_ACTUATION) return false;
@@ -488,11 +539,13 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
                     validateMutationScope(session, store, expected);
                     var advanced = store.advanceExecution(expected, topologyRevision, nodeIds);
                     if (advanced.isPresent()) {
-                        var access = new MongoCachePipelineAccess(client, database, storedScope(session, expected.key()), null, requireActive);
+                        var retained = storedScope(session, expected.key());
+                        var access = new MongoCachePipelineAccess(client, database, retained, null, requireActive);
                         var row = access.state(session, true);
                         if (MongoStopReservation.read(row) != null) throw claimFenced();
                         access.updateState(session, row, MongoResumeMetrics.advance(row, WorkloadClaimFence.from(expected),
                                 WorkloadClaimFence.from(advanced.orElseThrow()), revision), false);
+                        MongoLocalNestWrites.revoke(session, database, retained);
                     }
                     return advanced;
                 }
@@ -505,6 +558,7 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
                 if (MongoStopReservation.read(state) != null) throw claimFenced();
                 access.updateState(session, state, MongoResumeMetrics.advance(state, WorkloadClaimFence.from(expected),
                         WorkloadClaimFence.from(advanced.claim()), revision), false);
+                MongoLocalNestWrites.revoke(session, database, retained);
                 return Optional.of(advanced.claim());
             }, true));
         }
@@ -621,12 +675,18 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
             requireValidationClaim(session, row, key); return null;
         }
         if(key.type()==WorkloadClaimType.CAPTURE) {
-            var capture=SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).find(session,new Document("_id",MongoWorkloadClaimStore.id(key))).first();
-            if(capture!=null)MongoCaptureCachePreparations.requirePreparation(capture,key,scope);return null;
+            captureClaim(session, key); return null;
         }
         if (key.type() != WorkloadClaimType.PIPELINE_ACTUATION) return null;
         var row = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).find(session, new Document("_id", MongoWorkloadClaimStore.id(key))).first();
         return row == null ? null : decodeScope(row, key);
+    }
+
+    private Document captureClaim(ClientSession session, WorkloadClaimKey key) {
+        var capture = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)
+                .find(session, new Document("_id", MongoWorkloadClaimStore.id(key))).first();
+        if (capture != null) MongoCaptureCachePreparations.requirePreparation(capture, key, scope);
+        return capture;
     }
 
     private PipelineIntentScope decodeScope(Document row, WorkloadClaimKey key) {

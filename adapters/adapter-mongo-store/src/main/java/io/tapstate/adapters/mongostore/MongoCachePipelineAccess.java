@@ -11,6 +11,7 @@ import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.ProcessNodeSession;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimType;
 import org.bson.Document;
@@ -266,14 +267,12 @@ final class MongoCachePipelineAccess {
     }
 
     /**
-     * A write under an already proved lease: one transaction holding the claim compare-and-set, the caller's
-     * own conditions and the action, with no admission, structure, state or inventory decoding. The
-     * compare-and-set is a real write to the claim document, so a takeover committing concurrently either
-     * conflicts with this transaction or leaves it matching nothing. The pipeline state's runtime write fence
-     * is not advanced: every ownership change it would catch also rewrites the claim document. Any failure,
-     * including a refused claim, propagates unchanged; the caller decides the lease is lost.
+     * A write under an already proved lease. The original claim CAS, or the caller's placement fence
+     * for process-owned NEST, orders this transaction against a tenure change. Failures propagate
+     * unchanged so the caller can end the lease.
      */
-    <T> T leasedWrite(LeasedClock committed, MongoDatabase target, Function<ClientSession, T> action) {
+    <T> T leasedWrite(LeasedClock committed, MongoDatabase target, WorkloadClaimFence localNode,
+            Function<ClientSession, T> action) {
         return MongoStructureFailureScope.inspectOnFailure(client, () -> StoreIo.call(() -> {
             try {
                 requireActive.run();
@@ -282,7 +281,8 @@ final class MongoCachePipelineAccess {
                         MongoStructureFailureScope.beginCallback();
                         MongoStructureFailureScope.includeOperatorDatabase(client, target);
                         requireActive.run();
-                        compareAndSetClaim(session, "fencedPipelineWrites");
+                        if (localNode == null) compareAndSetClaim(session, "fencedPipelineWrites");
+                        else if (!ProcessNodeSession.owns(localNode)) throw claimFenced();
                         T result = action.apply(session);
                         requireActive.run();
                         return result;
@@ -326,6 +326,17 @@ final class MongoCachePipelineAccess {
         if (row == null) throw claimFenced();
         new MongoWorkloadClaimStore(table).inStrictSession(session).decodeStored(row);
         return MongoSrsLease.remainingMillis(table, session, original);
+    }
+
+    /** Identifies the live process-owned parent during an execution-bound lease proof. */
+    WorkloadClaimFence originalLocalNode(ClientSession session) {
+        var table = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database);
+        var row = table.find(session, new Document("_id", MongoWorkloadClaimStore.id(original.key()))).first();
+        if (!MongoWorkloadClaimStore.nodeBacked(row)) return null;
+        return new MongoWorkloadClaimStore(table).inStrictSession(session).nodeLease(row)
+                .map(io.tapstate.spi.store.WorkloadClaimReading::claim)
+                .filter(ProcessNodeSession::isProcessIdentity).map(WorkloadClaimFence::from)
+                .filter(ProcessNodeSession::owns).orElse(null);
     }
 
     /** The latest operation a store committed, so its next out-of-transaction read observes it. */

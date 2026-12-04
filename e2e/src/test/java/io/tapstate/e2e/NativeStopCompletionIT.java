@@ -26,6 +26,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -118,13 +119,15 @@ class NativeStopCompletionIT {
                         assertThat(intents.find(id).first()).containsEntry("targetState", "STOPPED")
                                 .doesNotContainKey("stopCompletionPermit");
                         assertThat(control.explain(A).get("pending")).isEqualTo(Map.of("reason", "STOP_PENDING"));
+                        Supplier<Document> checkpoint = () -> checkpoints.find(id).first();
                         for (int step = 0; step < 3; step++) {
-                            awaitOffset(entered, Duration.ofSeconds(step == 0 ? 0 : step == 1 ? 12 : 23));
+                            assertRunningThrough(checkpoint, entered,
+                                    Duration.ofSeconds(step == 0 ? 0 : step == 1 ? 12 : 23));
                             proofOfMovement(control, files, sourceB, targetB, step + 2L);
                             assertThat(checkpoints.find(id).first().getString("stateJson")).isEqualTo("RUNNING");
                         }
                         assertThat(System.nanoTime() - entered).isLessThan(Duration.ofSeconds(30).toNanos());
-                        awaitOffset(entered, Duration.ofSeconds(30));
+                        assertRunningThrough(checkpoint, entered, Duration.ofSeconds(30));
                         assertThat(checkpoints.find(id).first().getString("stateJson")).isEqualTo("RUNNING");
                         assertThat(control.explain(A).get("pending")).isEqualTo(Map.of("reason", "STOP_PENDING"));
                         assertThat(close.isObsolete()).isFalse();
@@ -202,8 +205,10 @@ class NativeStopCompletionIT {
                 () -> String.valueOf(control.pipelineStatus(B)));
     }
 
-    private static void awaitOffset(long entered, Duration elapsed) throws InterruptedException {
-        long remaining = entered + elapsed.toNanos() - System.nanoTime();
-        if (remaining > 0) Thread.sleep(Duration.ofNanos(remaining));
+    private static void assertRunningThrough(Supplier<Document> checkpoint, long entered, Duration elapsed) {
+        Await.until("the held Stop to keep the RUNNING checkpoint through " + elapsed, elapsed, () -> {
+            assertThat(checkpoint.get()).containsEntry("stateJson", "RUNNING");
+            return System.nanoTime() - entered >= elapsed.toNanos();
+        }, () -> String.valueOf(checkpoint.get()));
     }
 }

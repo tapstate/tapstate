@@ -12,11 +12,13 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Base64;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -37,6 +39,197 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
     private static HttpControlPlaneClient quickLivenessClient() {
         return new HttpControlPlaneClient(HttpControlPlaneClient.PROBE_TIMEOUT, HttpControlPlaneClient.HEAVY_TIMEOUT,
                 java.time.Duration.ofMillis(100), java.time.Duration.ofMillis(500));
+    }
+
+    @Test
+    void cancellationEndsTheWatchWhileTheUpgradeResponseIsHeld() throws Exception {
+        var stopped = new AtomicBoolean();
+        try (var caller = Executors.newVirtualThreadPerTaskExecutor();
+                var client = new HttpControlPlaneClient();
+                var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            server.setSoTimeout(5000);
+            URI address = URI.create("http://127.0.0.1:" + server.getLocalPort());
+            Future<String> watch = caller.submit(() ->
+                    client.watchStatus(address, "tok", "pl1", (a, b, c, d) -> {}, stopped::get));
+
+            try (Socket peer = server.accept()) {
+                peer.setSoTimeout(5000);
+                String key = ClosingWebsocketServer.readKey(peer.getInputStream());
+                assertThat(key).as("WebSocket upgrade request received").isNotBlank();
+
+                stopped.set(true);
+                try {
+                    assertThat(watch.get(1, TimeUnit.SECONDS)).isNull();
+                } catch (TimeoutException stillWaiting) {
+                    ClosingWebsocketServer.replyToUpgrade(peer, key);
+                    assertThat(watch.get(5, TimeUnit.SECONDS)).isNull();
+                    throw new AssertionError("Cancelled watch was still waiting after one second "
+                            + "and returned only when the peer sent the WebSocket upgrade response", stillWaiting);
+                }
+            } finally {
+                stopped.set(true);
+                watch.cancel(true);
+            }
+        }
+    }
+
+    @Test
+    void cancellationBeforeUpgradeHandoffNeverDeliversTheFirstFrame() throws Exception {
+        var canCancel = new CountDownLatch(1);
+        var delivered = new CountDownLatch(1);
+        var checks = new AtomicInteger();
+        try (var caller = Executors.newVirtualThreadPerTaskExecutor();
+                var client = new HttpControlPlaneClient();
+                var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            server.setSoTimeout(5000);
+            URI address = URI.create("http://127.0.0.1:" + server.getLocalPort());
+            Future<String> watch = caller.submit(() -> client.watchStatus(address, "tok", "pl1",
+                    (a, b, c, d) -> delivered.countDown(), () -> {
+                        if (checks.incrementAndGet() == 1) {
+                            return false;
+                        }
+                        try {
+                            return canCancel.await(3, TimeUnit.SECONDS);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            return true;
+                        }
+                    }));
+            try (Socket peer = server.accept()) {
+                peer.setSoTimeout(5000);
+                String key = ClosingWebsocketServer.readKey(peer.getInputStream());
+                assertThat(key).isNotBlank();
+                var out = peer.getOutputStream();
+                byte[] frame = "{\"pipelineId\":\"pl1\",\"state\":\"FAILED\"}".getBytes(StandardCharsets.UTF_8);
+                out.write(ClosingWebsocketServer.upgradeResponse(key));
+                out.write(0x81);
+                out.write(frame.length);
+                out.write(frame);
+                out.flush();
+
+                assertThat(delivered.await(1, TimeUnit.SECONDS))
+                        .as("the listener has not taken ownership of the upgrade").isFalse();
+                canCancel.countDown();
+                assertThat(watch.get(2, TimeUnit.SECONDS)).isNull();
+                assertThat(peer.getInputStream().read()).isEqualTo(-1);
+                assertThat(delivered.getCount()).isEqualTo(1);
+            } finally {
+                canCancel.countDown();
+                watch.cancel(true);
+            }
+        }
+    }
+
+    @Test
+    void aPartialUpgradeResponseCannotOutliveTheLightBudget() throws Exception {
+        try (var caller = Executors.newVirtualThreadPerTaskExecutor();
+                var client = new HttpControlPlaneClient(java.time.Duration.ofMillis(500),
+                        HttpControlPlaneClient.HEAVY_TIMEOUT);
+                var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            server.setSoTimeout(5000);
+            URI address = URI.create("http://127.0.0.1:" + server.getLocalPort());
+            Future<String> watch = caller.submit(() ->
+                    client.watchStatus(address, "tok", "pl1", (a, b, c, d) -> {}, () -> false));
+            try (Socket peer = server.accept()) {
+                peer.setSoTimeout(2500);
+                assertThat(ClosingWebsocketServer.readKey(peer.getInputStream())).isNotBlank();
+                peer.getOutputStream().write(("HTTP/1.1 503 Service Unavailable\r\n"
+                        + "Content-Length: 100\r\nConnection: close\r\n\r\nx")
+                        .getBytes(StandardCharsets.US_ASCII));
+                peer.getOutputStream().flush();
+
+                assertThat(peer.getInputStream().read()).as("the incomplete response is released").isEqualTo(-1);
+                assertThat(watch.get(2, TimeUnit.SECONDS)).isNull();
+            } finally {
+                watch.cancel(true);
+            }
+        }
+    }
+
+    @Test
+    void aSilentUpgradeEndsOneAttachWithinTheLightBudgetAndBackoff() throws Exception {
+        try (var caller = Executors.newVirtualThreadPerTaskExecutor();
+                var client = new HttpControlPlaneClient();
+                var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            server.setSoTimeout(5000);
+            URI address = URI.create("http://127.0.0.1:" + server.getLocalPort());
+            long started = System.nanoTime();
+            Future<String> watch = caller.submit(() ->
+                    client.watchStatus(address, "tok", "pl1", (a, b, c, d) -> {}, () -> false));
+            try (Socket peer = server.accept()) {
+                peer.setSoTimeout(5000);
+                assertThat(ClosingWebsocketServer.readKey(peer.getInputStream())).isNotBlank();
+                assertThat(peer.getInputStream().read()).isEqualTo(-1);
+                assertThat(watch.get(2, TimeUnit.SECONDS)).isNull();
+                assertThat(System.nanoTime() - started).isGreaterThanOrEqualTo(
+                        HttpControlPlaneClient.PROBE_TIMEOUT.toNanos() + TimeUnit.SECONDS.toNanos(1));
+                server.setSoTimeout(200);
+                org.assertj.core.api.Assertions.assertThatThrownBy(server::accept)
+                        .isInstanceOf(java.net.SocketTimeoutException.class);
+            }
+        }
+    }
+
+    @Test
+    void interruptingALogWorkerClosesALateUpgradeWithoutDeliveringItsFrame() throws Exception {
+        var worker = new java.util.concurrent.atomic.AtomicReference<Thread>();
+        var frames = new AtomicInteger();
+        try (var caller = Executors.newVirtualThreadPerTaskExecutor();
+                var client = new HttpControlPlaneClient();
+                var server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            server.setSoTimeout(5000);
+            URI address = URI.create("http://127.0.0.1:" + server.getLocalPort());
+            Future<Boolean> follow = caller.submit(() -> {
+                worker.set(Thread.currentThread());
+                client.followLogs(address, "tok", "pl1", (pipeline, lines) -> frames.incrementAndGet(), () -> false);
+                return Thread.currentThread().isInterrupted();
+            });
+            try (Socket peer = server.accept()) {
+                peer.setSoTimeout(5000);
+                String key = ClosingWebsocketServer.readKey(peer.getInputStream());
+                assertThat(key).isNotBlank();
+                worker.get().interrupt();
+                assertThat(follow.get(1, TimeUnit.SECONDS)).isTrue();
+                byte[] frame = """
+                        {"pipelineId":"pl1","lines":[{"timestampMillis":1,"level":"INFO","message":"late"}]}
+                        """.getBytes(StandardCharsets.UTF_8);
+                var response = new java.io.ByteArrayOutputStream();
+                response.write(ClosingWebsocketServer.upgradeResponse(key));
+                response.write(0x81);
+                response.write(frame.length);
+                response.write(frame);
+                response.writeTo(peer.getOutputStream());
+                assertThat(peer.getInputStream().read()).isEqualTo(-1);
+                assertThat(frames).hasValue(0);
+            }
+        }
+    }
+
+    @Test
+    void aLogFollowSendsItsCursorAndDeliversTheOpeningPage() throws Exception {
+        var cursor = new RemoteLogCursor("generation", 7);
+        var page = new java.util.concurrent.atomic.AtomicReference<LogsOutcome.Found>();
+        String frame = """
+                {"pipelineId":"pl1","lines":[{"timestampMillis":1,"level":"INFO","message":"first"}],
+                "nextCursor":{"generation":"generation","sequence":8}}
+                """;
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        try (var server = ClosingWebsocketServer.untilPeerCloses(frame); var client = new HttpControlPlaneClient()) {
+            client.followLogs(server.baseUrl(), "tok", "pl1", cursor, new LogStream() {
+                public void lines(String pipelineId, java.util.List<RemoteLogLine> lines) {
+                    throw new AssertionError("opening page lost its cursor");
+                }
+
+                @Override
+                public void page(LogsOutcome.Found found) {
+                    page.set(found);
+                }
+            }, () -> page.get() != null || System.nanoTime() >= deadline);
+            assertThat(server.requestLine).isEqualTo("GET /api/pipelines/pl1/logs/follow?after=generation%3A7 HTTP/1.1");
+            assertThat(page.get()).isNotNull();
+            assertThat(page.get().nextCursor()).isEqualTo(new RemoteLogCursor("generation", 8));
+            assertThat(page.get().lines()).extracting(RemoteLogLine::message).containsExactly("first");
+        }
     }
 
     @Test
@@ -171,6 +364,7 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
         private final boolean wrongPong;
         private final boolean waitForPeerClose;
         private volatile boolean refuse;
+        private volatile String requestLine;
         private final AtomicInteger pongs = new AtomicInteger();
         private final Thread accepting;
         private final AtomicInteger accepted = new AtomicInteger();
@@ -279,23 +473,37 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
             }
         }
 
-        private static void shakeHands(Socket connection) throws IOException {
-            String key = readKey(connection.getInputStream());
+        private void shakeHands(Socket connection) throws IOException {
+            String head = readHead(connection.getInputStream());
+            requestLine = head.lines().findFirst().orElse("");
+            String key = handshakeKey(head);
             if (key == null) {
                 return;
             }
+            replyToUpgrade(connection, key);
+            // and then the member goes away, without a close frame -- which is what going away looks like
+        }
+
+        private static void replyToUpgrade(Socket connection, String key) throws IOException {
             OutputStream out = connection.getOutputStream();
-            out.write(("HTTP/1.1 101 Switching Protocols\r\n"
+            out.write(upgradeResponse(key));
+            out.flush();
+        }
+
+        private static byte[] upgradeResponse(String key) {
+            return ("HTTP/1.1 101 Switching Protocols\r\n"
                     + "Upgrade: websocket\r\n"
                     + "Connection: Upgrade\r\n"
                     + "Sec-WebSocket-Accept: " + accept(key) + "\r\n\r\n")
-                    .getBytes(StandardCharsets.UTF_8));
-            out.flush();
-            // and then the member goes away, without a close frame -- which is what going away looks like
+                    .getBytes(StandardCharsets.UTF_8);
         }
 
         /** Reads the request head and returns the handshake key, or null if the head never arrives. */
         private static String readKey(InputStream in) throws IOException {
+            return handshakeKey(readHead(in));
+        }
+
+        private static String readHead(InputStream in) throws IOException {
             StringBuilder head = new StringBuilder();
             int b;
             while (head.length() < 8192 && (b = in.read()) >= 0) {
@@ -304,7 +512,11 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
                     break;
                 }
             }
-            for (String line : head.toString().split("\r\n")) {
+            return head.toString();
+        }
+
+        private static String handshakeKey(String head) {
+            for (String line : head.split("\r\n")) {
                 if (line.toLowerCase(java.util.Locale.ROOT).startsWith("sec-websocket-key:")) {
                     return line.substring(line.indexOf(':') + 1).trim();
                 }

@@ -21,6 +21,36 @@ import org.junit.jupiter.api.Test;
 class AMissingObjectReferenceKeepsTheRootDocumentTest {
 
     @Test
+    void aReferenceBelowAnOwnedArrayStillWaitsAndRecordsMissingObjects() {
+        var tables = Map.of("o", new NestTable("orders", List.of("order_id")),
+                "l", new NestTable("lines", List.of("line_id")),
+                "c", new NestTable("customers", List.of("customer_id")));
+        var topology = NestTopology.compile("orders", "doc",
+                nest("o", List.of("order_id"),
+                        embed("l", "order_id", "order_id", EmbedAs.ARRAY, "lines", List.of("line_id"),
+                                embed("c", "customer_id", "customer_ref", EmbedAs.OBJECT, "customer", null))),
+                tables::get);
+        var reference = topology.slots().getFirst().children().getFirst();
+        assertThat(reference.isReference()).isTrue();
+        var assembler = new AssemblerProcessor(topology.assembler(), topology.slots(), new HeapNestStore<>(), "doc");
+        var state = new RootAssembly();
+        state.applyRoot(row("order_id", 1), at(1));
+        state.applyElement(new ElementRef(List.of("lines"), null, List.of(2), List.of(2)),
+                row("line_id", 2, "customer_ref", "C1"), at(2), Map.of());
+        state.documentSent();
+
+        assertThat(assembler.waitsForOutputReferences(state, Map.of(), false)).isTrue();
+        assembler.rememberOutputReferences(state, Map.of());
+        assertThat(state.mayNeedReferenceUpdate()).isTrue();
+
+        Map<String, Map<Object, Map<String, Object>>> resolved = Map.of(
+                reference.lookupMap(), Map.of(List.of("C1"), row("customer_id", "C1")));
+        assertThat(assembler.waitsForOutputReferences(state, resolved, false)).isFalse();
+        assembler.rememberOutputReferences(state, resolved);
+        assertThat(state.mayNeedReferenceUpdate()).isFalse();
+    }
+
+    @Test
     void aMissingCustomerOmitsOnlyItsObjectBranch() throws Exception {
         Map<String, NestTable> tables = Map.of(
                 "o", new NestTable("ACC_ORDERS", List.of("ORDER_ID")),

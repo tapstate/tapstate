@@ -99,6 +99,26 @@ class StorageAuthenticationLatencyIT {
     }
 
     @Test
+    void aManagedContextRechecksSourceCollisionsAndRecoveryCardinalityBeforePublication() {
+        withCloud(Change.NONE, fixture -> {
+            var context = fixture.authentication.managed();
+            var configuration = fixture.raw.getDatabase("configuration");
+            var views = SystemCollections.VIEW_DEFINITIONS.on(configuration);
+            var collision = new Document("_id", StorageBinding.defaultSourceId(StorageBinding.Mode.CLOUD));
+            views.insertOne(collision);
+            assertThatThrownBy(context.requireActive()::run)
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+            views.deleteOne(collision);
+            context.requireActive().run();
+            SystemCollections.STORAGE_RECOVERY.on(configuration).insertOne(new Document("_id", "extra"));
+            assertThatThrownBy(context.requireActive()::run)
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+        });
+    }
+
+    @Test
     void healthyAuthenticationDoesNotReadTheMongoCatalog() {
         withCloud(Change.NONE, fixture -> {
             var admin = fixture.raw.getDatabase("admin");

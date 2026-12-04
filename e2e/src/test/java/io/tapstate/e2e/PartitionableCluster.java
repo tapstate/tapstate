@@ -109,7 +109,7 @@ final class PartitionableCluster implements AutoCloseable {
      * on its command line and cannot be told any of it afterwards.
      */
     static PartitionableCluster start(String storeUri, String name, List<String> nodeIds) {
-        return start(storeUri, name + "-" + UUID.randomUUID(), nodeIds, false, ADMIN, PASSWORD, List.of());
+        return start(storeUri, name + "-" + UUID.randomUUID(), nodeIds, false, ADMIN, PASSWORD, List.of(), List.of());
     }
 
     /** The caller owns the installation and closes it only after every member has stopped. */
@@ -128,11 +128,17 @@ final class PartitionableCluster implements AutoCloseable {
     /** Uses a native installation prepared by the owning test; never invokes first-admin bootstrap. */
     static PartitionableCluster startPrepared(String configurationUri, String clusterId, List<String> nodeIds,
             String admin, String password, List<String> additionalArguments) {
-        return start(configurationUri, clusterId, nodeIds, true, admin, password, additionalArguments);
+        return startPrepared(configurationUri, clusterId, nodeIds, admin, password, additionalArguments, List.of());
+    }
+
+    static PartitionableCluster startPrepared(String configurationUri, String clusterId, List<String> nodeIds,
+            String admin, String password, List<String> additionalArguments, List<String> extraJvmOptions) {
+        return start(configurationUri, clusterId, nodeIds, true, admin, password, additionalArguments, extraJvmOptions);
     }
 
     private static PartitionableCluster start(String storeUri, String clusterId, List<String> nodeIds,
-            boolean preparedInstallation, String admin, String password, List<String> additionalArguments) {
+            boolean preparedInstallation, String admin, String password, List<String> additionalArguments,
+            List<String> extraJvmOptions) {
         if (nodeIds.isEmpty() || nodeIds.stream().distinct().count() != nodeIds.size())
             throw new IllegalArgumentException("initial cluster members must have distinct node ids");
         String bindAddress = RoutableAddress.ofThisMachine();
@@ -167,7 +173,7 @@ final class PartitionableCluster implements AutoCloseable {
             }
             for (String nodeId : nodeIds) {
                 preparedLaunches.put(nodeId, preparedInstallation
-                        ? RealProcessServer.preparePrepared(storeUri, "0.0.0.0", null, launchArguments.get(nodeId))
+                        ? RealProcessServer.preparePrepared(storeUri, "0.0.0.0", null, launchArguments.get(nodeId), extraJvmOptions)
                         : RealProcessServer.prepare(storeUri, "0.0.0.0", launchArguments.get(nodeId)));
                 RealProcessServer server = preparedLaunches.get(nodeId).launch();
                 servers.put(nodeId, server);
@@ -224,6 +230,10 @@ final class PartitionableCluster implements AutoCloseable {
     /** The control plane of one member. Every read face answers the same while the cluster is whole. */
     ControlPlane member(String nodeId) {
         return planes.get(requireKnown(nodeId));
+    }
+
+    RealProcessServer process(String nodeId) {
+        return servers.get(requireKnown(nodeId));
     }
 
     /** The link in front of one member -- what it carried, from whom, and what a cut severs. */

@@ -1,10 +1,12 @@
 """Exercise the release gate with GitHub Actions API fixtures."""
 
+import os
 import runpy
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 SCRIPT = runpy.run_path(str(Path(__file__).with_name("release-nightly.py")))
@@ -12,6 +14,37 @@ NightlyGate = SCRIPT["NightlyGate"]
 SHA = "a" * 40
 OTHER_SHA = "b" * 40
 WORKFLOW_PATH = ".github/workflows/nightly-test.yml"
+
+
+class ReleaseRoutingTest(unittest.TestCase):
+    def test_maintenance_keeps_the_gate_for_the_pinned_web_and_version(self):
+        main = SCRIPT["main"]
+        gate = Mock()
+        legacy = Mock(return_value=gate)
+        suites = Mock()
+        with (
+            patch.object(sys, "argv", ["release-nightly.py", SHA, "main"]),
+            patch.dict(os.environ, {
+                "GITHUB_REPOSITORY": "tapstate/tapstate",
+                "GITHUB_STEP_SUMMARY": "/unused",
+                "MAINTENANCE_TAG": "v0.9.1",
+                "WEB_SHA": OTHER_SHA,
+                "RELEASE_VERSION": "0.9.2",
+            }),
+            patch.dict(main.__globals__, {
+                "NightlyGate": legacy,
+                "split_source": lambda *_: True,
+                "require_suites": suites,
+            }),
+        ):
+            main()
+        legacy.assert_called_once_with("tapstate/tapstate", "main", SHA, Path("/unused"), maintenance={
+            "maintenance-tag": "v0.9.1",
+            "maintenance-web-sha": OTHER_SHA,
+            "maintenance-version": "0.9.2",
+        })
+        gate.require.assert_called_once_with()
+        suites.assert_not_called()
 
 
 class NightlyGateTest(unittest.TestCase):
@@ -61,6 +94,23 @@ class NightlyGateTest(unittest.TestCase):
         self.set_jobs(1, ["verify-full-nightly"])
         self.gate.require()
         self.assertIn("Reused Nightly Test", self.summary.read_text())
+
+    def test_maintenance_requires_the_same_web_revision_and_version(self):
+        self.gate = NightlyGate("tapstate/tapstate", "main", SHA, self.summary, maintenance={
+            "maintenance-tag": "v0.9.1",
+            "maintenance-web-sha": OTHER_SHA,
+            "maintenance-version": "0.9.2",
+        })
+        self.runs = [
+            self.run_record(1, display_title=f"Full Nightly Test @ {SHA}"),
+            self.run_record(2, display_title=f"Full Nightly Test @ {SHA} / {OTHER_SHA} / 0.9.1"),
+            self.run_record(3, display_title=f"Full Nightly Test @ {SHA} / {SHA} / 0.9.2"),
+            self.run_record(4, display_title=f"Full Nightly Test @ {SHA} / {OTHER_SHA} / 0.9.2"),
+        ]
+        self.assertEqual([4], [run["id"] for run, _, _ in self.gate.matching_runs()])
+        self.set_jobs(4, ["verify-full-nightly"])
+        self.gate.require()
+        self.assertIn("/actions/runs/4", self.summary.read_text())
 
     def test_waits_for_an_active_full_run_without_dispatch(self):
         self.runs = [self.run_record(status="queued", conclusion=None)]

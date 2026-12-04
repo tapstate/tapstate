@@ -103,6 +103,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     private boolean recoveringSource;
     private long progressStartRevision;
     private Boolean coldResume;
+    private Engine.OrdinaryResume ordinaryResume;
     private boolean reservedStop;
 
     ScopedEngineLifecycleActuator(PipelineConvergencePass pass,Engine engine,DagSource dags,
@@ -224,7 +225,17 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     private void startOwned(String pipeline) {
         requireId(pipeline); engine.refuseIfLost(id());
         progressStartRevision = progress.startRevision(pass.intent());
-        var startup = checkStartupPrerequisites();
+        StartupPrerequisites startup;
+        try {
+            startup = checkStartupPrerequisites();
+        } catch (RingNotOpenYet waiting) {
+            waitForCapture();
+            return;
+        } catch (TapstateException refused) {
+            if (ports.connectorExecutions() != null) ports.connectorExecutions().clearOriginWait(pass.intent());
+            ownership.startRefusedBeforeItsRun(pass.scope(),command);
+            throw refused;
+        }
         var prepared = startup.prepared();
         var originalBeforeStart = original;
         stopPreviousStart();
@@ -288,8 +299,12 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             requireLocal();
             connectorsReady = progress == PipelineRunProgressEvents.NONE ? null : clock.instant();
             signal(PipelineRunStage.CONNECTORS_READY, PipelineRunProgressEvents.Edge.REACHED);
-        } catch (TapstateException refused) {
-            ownership.startRefusedBeforeItsRun(pass.scope(),command); throw refused;
+        } catch (PipelineConnectorExecutions.OriginPending pending) {
+            var executions = ports.connectorExecutions();
+            if (executions == null || recoveringSource || (run != null && run.isCarryingAJob()))
+                throw PipelineConnectorExecutions.noteScopeUnavailable();
+            require();
+            throw executions.waitForPlanningOrigin(pass.intent(), pending, this::requireLocal);
         }
         return new StartupPrerequisites(prepared, shared, planReady, connectorsReady);
     }
@@ -664,14 +679,21 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             requireLocal();
             var nativeSample = ObservationPublisher.NativeSample.from(reading.jobId(), id(), clock.instant(),
                     reading.captured(), reading.delivered(), reading.stages());
+            run.rememberMetricPause(pass.intent().intentRevision(), reading.executionId(), nativeSample.starts());
             return new ResumeMetrics.Transition(ResumeMetrics.Action.PAUSE,
-                    pass.intent().intentRevision(), nativeSample.jobId(), nativeSample.facts(), nativeSample.starts());
+                    pass.intent().intentRevision(), nativeSample.jobId(), nativeSample.facts(), nativeSample.starts(),
+                    run.metricPauseProjection(reading.executionId(), nativeSample.starts()));
         }
         var desired = pass.intent().desired();
         if (desired.reassemble() || desired.rebuiltAtStateEpoch() != null) return null;
         requireLocal();
-        coldResume = capture == null || !capture.loadDelivered(id());
-        return new ResumeMetrics.Transition(coldResume
+        boolean rebuild = capture == null || !capture.loadDelivered(id());
+        coldResume = rebuild;
+        ordinaryResume = rebuild ? null : pass.metricState().pauseCandidate(run.jobId())
+                .map(candidate -> run.prepareMetricResume(
+                        new ResumeMetrics.Binding(candidate, pass.intent().intentRevision(), command)))
+                .orElse(null);
+        return new ResumeMetrics.Transition(rebuild
                 ? ResumeMetrics.Action.REBUILD : ResumeMetrics.Action.IN_PLACE,
                 pass.intent().intentRevision(), run.jobId(), List.of());
     }
@@ -691,7 +713,10 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                 (coldResume != null ? coldResume : !capture.loadDelivered(id()))) {
             require(); start(id()); return;
         }
-        require(); run.resume(); require();
+        require();
+        run.activateMetricResume(ordinaryResume);
+        run.resume();
+        require();
     }
     @Override public synchronized Optional<SourceRecovery> recoverSource(
             String pipeline, java.util.function.BooleanSupplier currentIntent) {

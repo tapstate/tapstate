@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.tapstate.core.lifecycle.PipelineState.COMPLETED;
 import static io.tapstate.core.lifecycle.PipelineState.FAILED;
@@ -606,8 +607,10 @@ class PipelineConvergerTest {
     @Test
     void aFalseStopWaitKeepsTheCheckpointRunningAndTheNextPassCanFinish() {
         converge(RUNNING);
-        desired.save(new DesiredState("p1", STOPPED, REV));
-        var ready = new AtomicBoolean();
+        long runningEpoch = state.read("p1").orElseThrow().epoch();
+        var intent = new DesiredState("p1", STOPPED, REV);
+        desired.save(intent);
+        var attempts = new AtomicInteger();
         var waiting = new LifecycleActuator() {
             @Override public void start(String id) { throw new AssertionError("unexpected start"); }
             @Override public void pause(String id) { throw new AssertionError("unexpected pause"); }
@@ -615,16 +618,32 @@ class PipelineConvergerTest {
             @Override public void stop(String id, boolean purge) { throw new AssertionError("unbounded stop"); }
             @Override public Optional<Throwable> failure(String id) { return Optional.empty(); }
             @Override public Optional<Throwable> lost(String id) { return Optional.empty(); }
-            @Override public boolean isCarryingAJob(String id) { return !ready.get(); }
-            @Override public boolean closeForStop(String id, boolean purge) { return ready.get(); }
+            @Override public boolean isCarryingAJob(String id) { return attempts.get() < 2; }
+            @Override public boolean closeForStop(String id, boolean purge) {
+                int attempt = attempts.incrementAndGet();
+                var admitted = state.read(id).orElseThrow();
+                assertThat(admitted.epoch()).as("one admission CAS per attempt").isEqualTo(runningEpoch + attempt);
+                assertThat(admitted.stateJson()).isEqualTo(StateJson.of(RUNNING));
+                return attempt == 2;
+            }
         };
         var stopping = new PipelineConverger(desired, state, waiting, Clock.fixed(T0, ZoneOffset.UTC));
 
-        assertThat(stopping.converge("p1").status()).isEqualTo(ConvergeStatus.STOP_PENDING);
-        assertThat(state.read("p1").orElseThrow().stateJson()).isEqualTo(StateJson.of(RUNNING));
-        ready.set(true);
-        assertThat(stopping.converge("p1").status()).isEqualTo(CONVERGED);
-        assertThat(state.read("p1").orElseThrow().stateJson()).isEqualTo(StateJson.of(STOPPED));
+        var pending = stopping.converge("p1");
+        var afterTimeout = state.read("p1").orElseThrow();
+        assertThat(pending.status()).isEqualTo(ConvergeStatus.STOP_PENDING);
+        assertThat(pending.checkpoint()).contains(afterTimeout);
+        assertThat(afterTimeout.stateJson()).isEqualTo(StateJson.of(RUNNING));
+        assertThat(afterTimeout.epoch()).isEqualTo(runningEpoch + 1);
+
+        var completed = stopping.converge("p1");
+        var afterCompletion = state.read("p1").orElseThrow();
+        assertThat(completed.status()).isEqualTo(CONVERGED);
+        assertThat(completed.checkpoint()).contains(afterCompletion);
+        assertThat(afterCompletion.stateJson()).isEqualTo(StateJson.of(STOPPED));
+        assertThat(attempts.get()).isEqualTo(2);
+        assertThat(afterCompletion.epoch()).as("two admissions and one completion CAS").isEqualTo(runningEpoch + 3);
+        assertThat(desired.read("p1")).contains(intent);
     }
 
     @Test

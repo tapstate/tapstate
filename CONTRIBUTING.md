@@ -273,6 +273,13 @@ smoke-level case is the floor — a case that fails if your change is reverted.
 
 See [Test placement](.github/workflows/README.md#test-placement) to choose which
 jobs run your case and record the execution evidence for review.
+For new tests and changes to test responsibilities, use the fixtures, product
+entry points and assertions to produce a placement recommendation and record its
+code evidence and provenance for PR review. See Test placement for the review
+commands. Preserve prior explicit overrides and review unresolved provenance.
+Run `python3 .github/scripts/test-classification.py check` for active Nightly
+assignments before review.
+
 
 **Write it declaratively first.** A case is a directory under `e2e/examples/`:
 

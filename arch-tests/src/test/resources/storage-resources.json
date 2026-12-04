@@ -4153,6 +4153,31 @@
       ]
     },
     {
+      "id": "mongo.cache.nest_write_fences",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "nest_write_fences"
+      ],
+      "responsibility": "Process-owned NEST execution authority per physical state placement. Each batch updates its placement fence in the same transaction as the state.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoLocalNestWrites",
+        "io.tapstate.adapters.mongostore.MongoCacheMetadataStructure"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoLocalNestWrites"
+      ],
+      "recovery": "runtime-state",
+      "consistency": "cache",
+      "growth": "One record per registered live NEST placement. Lifecycle changes revoke old records atomically with write authority.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java"
+      ]
+    },
+    {
       "id": "local.installation",
       "resourceVersion": 1,
       "proposalVersion": 2,

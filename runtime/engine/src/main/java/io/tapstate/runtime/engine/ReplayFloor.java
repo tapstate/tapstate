@@ -34,4 +34,9 @@ public interface ReplayFloor extends Serializable {
      * strictly below the answer has been durably acked and will not be delivered again.
      */
     Optional<SourceOrder> of(String chain);
+
+    /** A view for one release cleanup sweep. It may reuse durable progress observed within that sweep. */
+    default ReplayFloor forReleaseSweep() {
+        return this;
+    }
 }

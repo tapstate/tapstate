@@ -1,0 +1,153 @@
+name: Nightly Basic Test
+run-name: >-
+  ${{ github.event_name == 'workflow_run'
+      && (github.event.workflow_run.event == 'schedule' && github.event.workflow_run.run_attempt == 1
+          && format('Full Nightly Basic Test @ {0} | Feature {1}/{2}', github.event.workflow_run.head_sha, github.event.workflow_run.id, github.event.workflow_run.run_attempt)
+          || 'Nightly Basic Test (ineligible predecessor)')
+      || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+          && !inputs.reactor-only && inputs.connector-inputs != 'release'
+          && format('Full Nightly Basic Test @ {0}', inputs.source-sha || github.sha) || 'Nightly Basic Test (partial)') }}
+
+on:
+  workflow_run:
+    workflows: [Nightly Feature Test]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      source-sha:
+        description: Run the full suite against this exact default-branch commit
+        type: string
+        default: ''
+      reactor-only:
+        description: Run only this suite's reactor partition for the selected branch
+        type: boolean
+        default: false
+      connector-inputs:
+        description: Connector input policy
+        type: choice
+        options: [upstream, release]
+        default: upstream
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.pin.outputs.sha }}
+      eligible: ${{ steps.pin.outputs.eligible }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the tested commit and daily origin
+        id: pin
+        env:
+          NIGHTLY_LANE: basic
+        run: python3 .github/scripts/nightly-source.py
+      - name: Retain this attempt's actual tested source
+        if: steps.pin.outputs.eligible == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-source-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nightly-source.json
+          if-no-files-found: error
+          retention-days: 30
+
+  maven-inputs:
+    if: ${{ needs.source.outputs.eligible == 'true' }}
+    needs: source
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/nightly-maven.yml
+    with:
+      source-sha: ${{ needs.source.outputs.sha }}
+
+  reactor-regression:
+    if: ${{ needs.source.outputs.eligible == 'true' }}
+    needs: [source, maven-inputs]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/reactor-regression.yml
+    with:
+      source-sha: ${{ needs.source.outputs.sha }}
+      nightly-lane: basic
+
+  prepare:
+    if: ${{ needs.source.outputs.eligible == 'true' && !inputs.reactor-only }}
+    needs: source
+    runs-on: ubuntu-latest
+    outputs:
+      source-sha: ${{ needs.source.outputs.sha }}
+    steps:
+      - run: echo 'Basic owns its own source and connector preparation.'
+
+  real-connectors:
+    if: ${{ needs.source.outputs.eligible == 'true' }}
+    needs: [source, prepare, maven-inputs]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/real-connectors.yml
+    with:
+      source-sha: ${{ needs.prepare.outputs.source-sha }}
+      connector-inputs: ${{ inputs.connector-inputs || 'upstream' }}
+      nightly-lane: basic
+    secrets:
+      ENTERPRISE_CONNECTORS_READ_TOKEN: ${{ secrets.ENTERPRISE_CONNECTORS_READ_TOKEN }}
+      TAPSTATE_ATLAS_TEST_URI: ${{ secrets.TAPSTATE_ATLAS_TEST_URI }}
+      TAPSTATE_ATLAS_STANDARD_URI: ${{ secrets.TAPSTATE_ATLAS_STANDARD_URI }}
+
+  verify-full-basic:
+    if: >-
+      ${{ !cancelled() && needs.source.outputs.eligible == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+          && !inputs.reactor-only && inputs.connector-inputs != 'release' }}
+    needs: [source, prepare, maven-inputs, reactor-regression, real-connectors]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require every full-suite job to succeed
+        env:
+          JOBS: ${{ toJSON(needs) }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+        run: |
+          jq -e 'all(.[]; .result == "success")' <<< "$JOBS" ||
+            { echo "::error::The full Nightly suite did not pass."; exit 1; }
+          printf 'Full Nightly Basic Test passed for `%s`.\n' "$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  notify-feishu:
+    timeout-minutes: 5
+    if: ${{ always() && needs.source.outputs.eligible != 'false' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && !inputs.reactor-only && inputs.connector-inputs != 'release' }}
+    needs: [source, verify-full-basic]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Independently verify the daily origin
+        id: notify-origin
+        env:
+          NIGHTLY_LANE: basic
+        run: python3 .github/scripts/nightly-source.py
+      - name: Report the Basic product status
+        if: steps.notify-origin.outputs.eligible == 'true'
+        env:
+          WEBHOOK: ${{ secrets.NIGHTLY_FEISHU_WEBHOOK }}
+          RESULT: ${{ needs.verify-full-basic.result == 'skipped' && 'failure' || needs.verify-full-basic.result }}
+          SOURCE_SHA: ${{ steps.notify-origin.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          test -n "$WEBHOOK"
+          message=$(printf 'Nightly Basic Test: %s @ %s\n%s' "$RESULT" "$SOURCE_SHA" "$RUN_URL")
+          payload=$(jq -cn --arg text "$message" '{msg_type:"text",content:{text:$text}}')
+          response=$(curl --fail --silent --max-time 20 --header 'Content-Type: application/json' --data "$payload" "$WEBHOOK")
+          jq -e '.code == 0' <<< "$response"

@@ -37,6 +37,7 @@ public final class NestStateMapStoreFactory implements MapStoreFactory<Object, O
      * be spelled two ways - and the store would then find nothing, on a member configured correctly.
      */
     public static final String USER_CONTEXT_KEY = "tapstate.nest.state-store";
+    public static final String ROOT_BATCH_PROPERTY = "tapstate.nest.batch-root-state";
 
     /** Required: the substrate builds this by name, so it has to be buildable with nothing. */
     public NestStateMapStoreFactory() {
@@ -73,7 +74,26 @@ public final class NestStateMapStoreFactory implements MapStoreFactory<Object, O
 
     @Override
     public MapLoader<Object, Object> newMapStore(String mapName, Properties properties) {
-        return new NestStateMapStore(mapName, properties.getProperty(NestMaps.STATE_DATABASE_PROPERTY),
+        var store = new NestStateMapStore(mapName, properties.getProperty(NestMaps.STATE_DATABASE_PROPERTY),
                 io.tapstate.runtime.engine.OperatorMapBindings.required(properties));
+        return batchesRoots(properties) ? new RootLoader(store) : store;
+    }
+
+    static boolean batchesRoots(Properties properties) {
+        return "true".equals(properties.getProperty(ROOT_BATCH_PROPERTY));
+    }
+
+    /** Batch writes go directly to the cold store. Hazelcast still performs lazy reads and eviction. */
+    private record RootLoader(NestStateMapStore state)
+            implements MapLoader<Object,Object>, com.hazelcast.map.MapLoaderLifecycleSupport {
+        @Override public void init(HazelcastInstance member, Properties properties, String name) {
+            state.init(member, properties, name);
+        }
+        @Override public void destroy() { state.destroy(); }
+        @Override public Object load(Object key) { return state.load(key); }
+        @Override public java.util.Map<Object,Object> loadAll(java.util.Collection<Object> keys) {
+            return state.loadAll(keys);
+        }
+        @Override public Iterable<Object> loadAllKeys() { return state.loadAllKeys(); }
     }
 }

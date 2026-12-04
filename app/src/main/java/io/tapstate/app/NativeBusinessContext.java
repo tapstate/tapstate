@@ -189,11 +189,11 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         }, "tapstate-initial-default-source-test");
         caller.setDaemon(true); initialTestCaller.set(caller); caller.start();
     }
-    boolean canTestDefaultSource() {
+    boolean canTestDefaultSource(DefaultSourceVerification.Verification verification) {
         if (!active.get()) return false;
         var tester = context.getBean(ConnectionTester.class);
         return (!(tester instanceof io.tapstate.adapters.pdk.PdkConnectionTester pdk) || pdk.defaultTestAvailable())
-                && context.getBean(DefaultSourceVerification.class).snapshot().status() != DefaultSourceVerification.Status.CHECKING;
+                && verification.status() != DefaultSourceVerification.Status.CHECKING;
     }
 
     Optional<org.springframework.boot.availability.ApplicationAvailability> availability() {
@@ -316,9 +316,16 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         if(!available())throw StorageRuntime.unavailable();return context.getBean(NativeSharedSrsRecovery.class);
     }
     StorePort statusStore() { if (!available()) throw StorageRuntime.unavailable(); return port; }
-    DefaultSourceVerification.Verification applicationDataVerification() {
-        return available() ? context.getBean(DefaultSourceVerification.class).snapshot()
-                : DefaultSourceVerification.Verification.unknown();
+    DefaultSourceVerification.Verification applicationDataVerification(MongoConfigurationDomain.StorageStatusRead storage) {
+        if (!available()) return DefaultSourceVerification.Verification.unknown();
+        try {
+            original.requireBusiness();
+            if (!storage.setup().binding().filter(original.binding()::equals).isPresent())
+                return DefaultSourceVerification.Verification.unknown();
+            return context.getBean(DefaultSourceVerification.class).snapshot(storage.defaultSource());
+        } catch (io.tapstate.core.common.TapstateException unavailable) {
+            return DefaultSourceVerification.Verification.unknown();
+        }
     }
     private boolean captureRecoveryPinned(PipelineIntentScope scope) {
         original.requireBusiness();
@@ -974,8 +981,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         }
         @Bean(destroyMethod = "close") NativePipelineRunProgressPublisher pipelineRunProgressPublisher(
                 NativeBusinessContext owner, HazelcastInstance member, Engine engine) {
+            var sender = owner.parent.getBeanProvider(CloudProductOutcomes.class).getIfAvailable();
             return new NativePipelineRunProgressPublisher(owner.original.cache(), owner.original.preparation().businessScope(),
-                    owner.configuration.intents(), owner.memberStorage::requireNode, member, engine);
+                    owner.configuration.intents(), owner.memberStorage::requireNode, member, engine)
+                    .withOutcomes(sender == null ? null : sender.pipelineReceipts());
         }
         @Bean(initMethod = "start", destroyMethod = "")
         RetiredPipelinePayloadCleanup retiredPipelinePayloadCleanup(NativeBusinessContext owner, NodeSessionLease node) {

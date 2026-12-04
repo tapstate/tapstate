@@ -43,8 +43,7 @@ class ClusterContextController {
             throw new TapstateException(ControlError.AUTH_MODE_UNAVAILABLE, Map.of("mode", "on-prem"), null);
         }
         var provider = contexts == null ? null : contexts.getIfAvailable();
-        var original = provider == null ? null : provider.current();
-        if (original != null) original.requireActive().run();
+        var original = provider == null ? null : provider.currentActive();
         CloudAuthenticationService service = original == null ? authentication.getIfAvailable() : original.service();
         if (service == null) {
             throw CloudAuthenticationService.unavailable();

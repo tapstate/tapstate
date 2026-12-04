@@ -300,15 +300,18 @@ has "and retires the request it made of the documentation site" cleanup 'docs-re
 # ordering stands, and the attempt is made atomic from the other end instead.
 has "and retires the image it pushed"         cleanup 'packages/container/.*versions'
 has "and holds the permission to do that"     cleanup 'packages: write'
-# Every one of the three is guarded on nothing having been published, and the image is the one where
-# getting that wrong deletes the image out from under a release that DID go out. A step-level `if:`
-# is invisible to a grep over the whole job, so what is pinned is that there are three of them: drop
-# the guard from the new step and this is 2.
-if [ "$(job cleanup | grep -cE "publish[.]result != 'success'")" = 3 ]; then
-  ok "each of the three is guarded on nothing having been published"
+# Draft and documentation cleanup stay behind the publication guard. Image cleanup also requires
+# publication to have started so an attempt that never reached it cannot delete a versioned image.
+if [ "$(job cleanup | grep -cE "publish[.]result != 'success'")" = 2 ]; then
+  ok "draft and documentation cleanup require an unpublished release"
 else
-  bad "each of the three is guarded on nothing having been published" \
-      "wanted 3 (draft, documentation request, image), got $(job cleanup | grep -cE "publish[.]result != 'success'")"
+  bad "draft and documentation cleanup require an unpublished release" "expected two step-level guards"
+fi
+if grep -A1 -F 'name: retire the image this attempt pushed' <<<"$(job cleanup)" |
+   grep -Fxq "        if: needs.publish.result == 'failure' || needs.publish.result == 'cancelled'"; then
+  ok "image cleanup requires a failed or cancelled publication job"
+else
+  bad "image cleanup requires a failed or cancelled publication job" "missing the attempt guard"
 fi
 
 # --- one dispatch: the pin is this workflow's own first job ----------------------------------------
@@ -336,13 +339,15 @@ has "and refuses a branch that exists"    version 'already exists'
 
 # The Nightly verdict precedes the production builds, which still verify their own assets.
 has "the pin checks required CI against the exact source SHA" version 'checks-on-commit[.]sh'
-has "the main CI check can be turned off" version '^        if: inputs[.]check-main-ci$'
+has "only the latest line uses the optional main CI check" version "if: inputs[.]check-main-ci && inputs[.]maintenance-tag == ''"
 hasnt "the release gates temporarily omit required main CI lookups" gates 'checks-on-commit[.]sh|\-\-from-ruleset|required CI green'
 has "the Nightly gate follows the short pin job" nightly '^    needs: version$'
+has "the release derives maintenance sources from the base tag" version 'release-maintenance[.]py'
+hasnt "the release no longer accepts a dispatch commit" version 'inputs[.]commit'
 has "the Nightly gate receives the pinned source" nightly 'SOURCE_SHA:.*needs[.]version[.]outputs[.]sha'
 has "the Nightly gate runs the dispatch-and-reuse helper" nightly 'run: python3 [.]github/scripts/release-nightly[.]py'
 has "cleanup observes the Nightly gate" cleanup 'needs:.*nightly'
-has "Nightly only runs when requested" nightly '^    if: inputs[.]check-nightly$'
+has "maintenance always requires Nightly" nightly "if: inputs[.]check-nightly [|][|] inputs[.]maintenance-tag != ''"
 for j in cli-native release-images; do
   has "$j waits for the Nightly gate" "$j" 'needs:.*nightly'
   has "$j skips repeated smoke in Release" "$j" '^      skip-smoke: true$'
@@ -374,14 +379,6 @@ has  "and GitHub appends its own list"        draft  'generate_release_notes: tr
 
 # The draft is a draft, and creates no tag until somebody publishes it.
 has "the release starts as a draft"           draft  'draft: true'
-
-# --- the roadmap is written after the release, and never holds one back -------------------------
-# Both halves are one edit away from inverting. Drop `continue-on-error` and a board the credential
-# cannot reach turns every release run red -- after the release is already out, so the red says to
-# re-run a publish that must not be re-run. Move it off `publish` and it marks work Shipped that a
-# rejected approval means nobody ever received.
-has "the roadmap job is allowed to fail"        roadmap 'continue-on-error: true'
-has "and it writes the board only once the release is out" roadmap 'needs: \[version, publish\]'
 
 # --- the version write-back runs for the newest line and no other -------------------------------
 # The condition is the whole job. Opening the write-back for a fix to an older line walks the default
@@ -455,8 +452,12 @@ triggers() {
   awk '/^on:$/ { inside = 1; next } /^[^ ]/ { inside = 0 }
        inside && /^  [a-z_]+:/ { sub(/:.*/, ""); sub(/^  /, ""); print }' "$1" | sort
 }
-if [ "$(triggers "$nightly")" = $'schedule\nworkflow_dispatch' ] &&
-   grep -qF -- '- cron: "0 10 * * *"' "$nightly"; then
+feature="$here/../workflows/nightly-feature-test.yml"
+basic="$here/../workflows/nightly-basic-test.yml"
+if [ "$(triggers "$nightly")" = workflow_dispatch ] &&
+   [ "$(triggers "$feature")" = $'schedule\nworkflow_dispatch' ] &&
+   [ "$(triggers "$basic")" = $'workflow_dispatch\nworkflow_run' ] &&
+   grep -qF -- '- cron: "0 10 * * *"' "$feature"; then
   ok "Nightly is scheduled for 18:00 Shanghai time or manually dispatched"
 else
   bad "Nightly is scheduled for 18:00 Shanghai time or manually dispatched" "unexpected Nightly triggers"
@@ -515,6 +516,47 @@ if grep -qE 'contents: write|packages: write|gh release create|docker push|softp
 else
   ok "Nightly does not publish or register a release"
 fi
+workflow="$feature"
+has "Feature uses the source resolver" source 'nightly-source[.]py'
+has "Feature selects its reactor partition" reactor-regression 'nightly-lane: feature'
+has "Feature selects its connector partition" real-connectors 'nightly-lane: feature'
+has "Feature retains full build and distribution admission" verify-full-feature 'needs:.*cli-native.*release-images.*distribution'
+hasnt "Feature has no group notification job" notify-feishu '.'
+workflow="$basic"
+if sed -n '/^run-name:/,/^on:/p' "$basic" | grep -qF "github.event.workflow_run.event == 'schedule' && github.event.workflow_run.run_attempt == 1" &&
+   grep -qF 'Nightly Basic Test (ineligible predecessor)' "$basic"; then
+  ok "ineligible successors cannot acquire a full Basic release title"
+else
+  bad "ineligible successors cannot acquire a full Basic release title" "manual or rerun predecessors would pollute complete release candidates"
+fi
+has "Basic uses the source resolver" source 'nightly-source[.]py'
+has "Basic selects its reactor partition" reactor-regression 'nightly-lane: basic'
+has "Basic selects its connector partition" real-connectors 'nightly-lane: basic'
+has "Basic independently requires its own test jobs" verify-full-basic 'needs:.*reactor-regression.*real-connectors'
+has "Basic requires every own dependency" verify-full-basic 'all.*result == "success"'
+has "Basic manual notification can resolve earlier source commits" notify-feishu 'fetch-depth: 0'
+has "Basic notification has a bounded delivery budget" notify-feishu 'timeout-minutes: 5'
+has "Basic sends both test outcomes" notify-feishu 'if:.*always[(][)]'
+has "Basic publishes failure when its full check was prevented from running" notify-feishu "RESULT: .*verify-full-basic[.]result == 'skipped' && 'failure'"
+for suite in "$basic" "$feature"; do
+  if sed -n '/^run-name:/,/^on:/p' "$suite" | grep -qF "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"; then
+    ok "$(basename "$suite") restricts the full dispatch title to the default branch"
+  else
+    bad "$(basename "$suite") restricts the full dispatch title to the default branch" "a diagnostic run can appear to have the complete release profile"
+  fi
+done
+workflow="$here/../workflows/pipeline-performance.yml"
+# shellcheck disable=SC2016  # Match the workflow expression literally.
+if job prepare | sed -n '/name: Select and allocate formal cases/,/uses: actions\/upload-artifact/p' | grep -qF 'GH_TOKEN: ${{ github.token }}'; then
+  ok "performance source-lineage query has its own token"
+else
+  bad "performance source-lineage query has its own token" "the selection step cannot read its Feature root"
+fi
+workflow="$here/../workflows/reactor-regression.yml"
+# shellcheck disable=SC2016  # Match the deferred shell variable literally.
+has "reactor validates the requested partition" verify-regression 'expected="nightly-\$NIGHTLY_LANE"'
+has "reactor preserves fixture selection for older source planners" test-shards 'if: startsWith.*matrix[.]shard.*e2e-'
+has "reactor preserves the original App input context" test-shards 'if.*SHARD.*== app-'
 workflow="$here/../workflows/join-perf.yml"
 has "the shared Join workflow checks out the requested commit" join-perf 'ref:.*inputs[.]source-sha'
 has "the shared Join workflow invokes the matrix runner" join-perf 'run: bash [.]github/scripts/join-perf[.]sh$'
@@ -540,13 +582,19 @@ else
       "the release dependency graph or one of its negative controls failed"
 fi
 
+if python3 "$here/release-maintenance-test.py"; then
+  ok "maintenance resolution uses the exact reviewed refs across repositories"
+else
+  bad "maintenance resolution uses the exact reviewed refs across repositories" "see fixture failures above"
+fi
+
 if python3 "$here/release-nightly-test.py"; then
   ok "the Nightly gate distinguishes complete evidence from runs that cannot authorize a release"
 else
   bad "the Nightly gate distinguishes complete evidence from runs that cannot authorize a release" "the Actions API fixture checks failed"
 fi
 
-has "Sonar refresh follows publication and post-publication work" release-sonar 'needs:.*publish, satellites, cloud-ghcr, roadmap, write-back'
+has "Sonar refresh follows publication and post-publication work" release-sonar 'needs:.*publish, satellites, cloud-ghcr, write-back'
 has "Sonar refresh requires successful publication" release-sonar "needs[.]publish[.]result == 'success'"
 has "Sonar refresh only runs for the latest release line" release-sonar "needs[.]version[.]outputs[.]is_latest == 'true'"
 has "the pinned commit must support the Sonar release profile" version "grep -q .*release-sonar:.*[.]github/workflows/ci[.]yml"

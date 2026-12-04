@@ -85,8 +85,8 @@ final class RootMoveDispatcher extends AbstractProcessor implements Staged {
         boolean mayMove = changesRootKey(event);
         if (moving.isEmpty() && waiting.isEmpty() && !mayMove) return pass(item);
         if (waiting.size() + moving.size() >= CAPACITY) return false;
-        List<Object> to = key(NestKeys.rowOf(event));
-        List<Object> from = mayMove ? key(event.before()) : to;
+        List<Object> to = key(NestKeys.rowOf(event), event.src());
+        List<Object> from = mayMove ? key(event.before(), event.src()) : to;
         waiting.add(new Row(event, from, to));
         pump();
         return true;
@@ -102,8 +102,8 @@ final class RootMoveDispatcher extends AbstractProcessor implements Staged {
         return !retryBound;
     }
 
-    private List<Object> key(Map<String, Object> row) {
-        return NestKeys.valuesOf(row, vertex.partitionKey(), vertex.mapName());
+    private List<Object> key(Map<String, Object> row, String source) {
+        return NestKeys.stateKeyOf(row, vertex.partitionKey(), vertex.mapName(), source, "root identity");
     }
 
     private boolean changesRootKey(Envelope event) {

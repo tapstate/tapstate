@@ -136,9 +136,9 @@ public final class StorageSetupService {
                 ? view.binding() : Optional.<StorageBinding>empty();
         boolean existingCache = bound.isPresent() && sameOperation(bound.get().setup(), expected) && bound.get().cache().equals(cache);
         if (existingCache) {
-            try { probe.test(cache); } catch (TapstateException refused) { throw testFailed(layer, refused); }
+            try { probe.test(cache); } catch (TapstateException refused) { throw testFailed(expected, layer, refused); }
         } else {
-            testLayer(cache, layer);
+            testLayer(expected, cache, layer);
         }
         requireSetup(expected, active);
         String hash = cacheHash(cache);
@@ -193,7 +193,7 @@ public final class StorageSetupService {
         requireTests(expected, prepared, stamps);
         beginSetupProgress(expected);
         for (Layer layer : List.of(Layer.CONFIG, Layer.CACHE))
-            testLayer(prepared.candidate().connection(layer), layer);
+            testLayer(expected, prepared.candidate().connection(layer), layer);
         requireSetup(expected, active);
         configurationPreparation.prepare(expected, prepared.candidate(), active);
     }
@@ -204,7 +204,7 @@ public final class StorageSetupService {
         requireTests(expected, prepared, stamps);
         beginSetupProgress(expected);
         for (Layer layer : List.of(Layer.CONFIG, Layer.CACHE)) {
-            testLayer(prepared.candidate().connection(layer), layer);
+            testLayer(expected, prepared.candidate().connection(layer), layer);
             if (progress != null) progress.checked(expected, layer);
         }
     }
@@ -241,13 +241,13 @@ public final class StorageSetupService {
                 || !pending.preparation().equals(result.preparation())) pending = result;
     }
 
-    private void testLayer(StorageBinding.Connection connection, Layer layer) {
+    private void testLayer(StorageSetupScope expected, StorageBinding.Connection connection, Layer layer) {
         if (layer == Layer.CACHE) {
             StorageConnectionProbe.CacheTestResult result;
             try {
                 result = probe.testCache(connection);
             } catch (TapstateException refused) {
-                throw testFailed(layer, refused);
+                throw testFailed(expected, layer, refused);
             }
             if (!result.empty()) {
                 String suggestion = result.suggestedDatabase();
@@ -263,11 +263,18 @@ public final class StorageSetupService {
         try {
             probe.test(connection);
         } catch (TapstateException refused) {
-            throw testFailed(layer, refused);
+            throw testFailed(expected, layer, refused);
         }
     }
 
-    private static TapstateException testFailed(Layer layer, TapstateException refused) {
+    private static TapstateException testFailed(StorageSetupScope expected, Layer layer, TapstateException refused) {
+        String evidence = refused instanceof io.tapstate.spi.store.StorageProbeFailure probe ? probe.evidence() : "step=UNAVAILABLE";
+        String operationId = expected.operationId().matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+                ? expected.operationId() : "unavailable";
+        System.getLogger(StorageSetupService.class.getName()).log(System.Logger.Level.WARNING,
+                "Storage test failed [operationId=" + operationId + " generation=" + expected.generation()
+                        + " layer=" + layer + " code=" + ControlError.STORAGE_TEST_FAILED.code()
+                        + " causeCode=" + refused.code().code() + " " + evidence + "]");
         return new TapstateException(ControlError.STORAGE_TEST_FAILED,
                 Map.of("layer", layer.name(), "causeCode", refused.code().code()), null);
     }
