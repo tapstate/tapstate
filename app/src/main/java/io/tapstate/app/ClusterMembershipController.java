@@ -70,7 +70,9 @@ final class ClusterMembershipController implements AutoCloseable {
             return;
         }
         try {
-            Set<String> visible = ClusterMembershipGate.nodeIds(member.getCluster().getMembers());
+            var sample = member.getCluster().getMembers();
+            gate.requireCompatibleProfile(sample);
+            Set<String> visible = ClusterMembershipGate.nodeIds(sample);
             Optional<ClusterMembership> stored = store.read(clusterId);
             if (stored.isEmpty()) {
                 if (gate.canCommit(visible)) {

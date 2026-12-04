@@ -724,14 +724,21 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     environment.getProperty("tapstate.execution.max-blocking-processors-per-member", Integer.class, 128));
         }
         @Bean DagSource dagSource(NativeBusinessContext owner, NestSettings nests, ConnectionTester tester, HazelcastInstance member,
-                CloudRuntimeSettings cloud, ParallelismBudget budget, ConnectorProvisioner connectors, ArtifactStore artifacts, SnapshotLoadReceipts boundedLoads,NativePipelineRecovery recovery, ValidationPipelineInitials initialLoads, PipelineConnectorExecutions connectorExecutions) {
-            return StoreBackedDagSource.scopedRoot(owner.port, nests, StoreReachability.probing(tester, Duration.ofSeconds(10)),
+                CloudRuntimeSettings cloud, ParallelismBudget budget, ConnectorProvisioner connectors, ArtifactStore artifacts, SnapshotLoadReceipts boundedLoads,NativePipelineRecovery recovery, ValidationPipelineInitials initialLoads, PipelineConnectorExecutions connectorExecutions, SnapshotBuffer buffer) {
+            var source = StoreBackedDagSource.scopedRoot(owner.port, nests, StoreReachability.probing(tester, Duration.ofSeconds(10)),
                     SourcePlacement.on(member.getCluster().getLocalMember().getAddress()), cloud.cloud(),
                     () -> ClusterMembershipGate.dataMembers(member), budget, owner.configuration.requiredNotes(), connectors, artifacts,owner::captureRecoveryPinned,boundedLoads::forRun,recovery.capturedStartGuard()).observedInitialLoads(initialLoads::decorate).withRuntimeBindings(connectorExecutions, owner.original.binding().defaultSourceId());
+            if (member.getCluster().getLocalMember().getAttribute(ClusterMembershipGate.PROFILE_HASH_ATTRIBUTE) != null)
+                source.withCapacitySizing(new DagCapacityInspection.Sizing(member.getConfig().getJetConfig().getCooperativeThreadCount(),
+                        member.getConfig().getRingbufferConfigs().get("srs.*").getCapacity(), buffer.capacity()));
+            return source;
         }
         @Bean(destroyMethod = "close") BoundedPipelinePreviewExecutor boundedPipelinePreviewExecutor(StorePort store, ConnectorProvisioner connectors,
                 HazelcastInstance member, NestSettings nests, Clock clock) {
             return new BoundedPipelinePreviewExecutor(store, connectors, member, nests, clock);
+        }
+        @Bean io.tapstate.spi.store.ClusterCapacityStore clusterCapacityStore(NativeBusinessContext owner) {
+            return owner.original.cache().clusterCapacity(owner.original.preparation().businessScope());
         }
         @Bean HazelcastExecutionPlans executionPlans(HazelcastInstance member) { return new HazelcastExecutionPlans(member); }
         @Bean EngineLifecycleActuator lifecycleActuator(NativeBusinessContext owner, Engine engine, DagSource dags,
@@ -941,7 +948,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     rebuilds::rebuild, (original, command) -> plans.forRun(original, () -> {
                         owner.memberStorage.requireNode(); if (!ownership.proveClaim(original.scope(), command)) throw ThreeLayerStorePort.refused();
                     }), original -> localCapturePreparationLease(cloud.cloud(), cluster.getProfile(), hz.getDiscovery().getMode(), owner.original.binding().mode(),
-                            member, membership, ownership, original), connectorExecutions);
+                            member, membership, ownership, original), connectorExecutions,
+                    cluster.getProfile() == ClusterProperties.Profile.SINGLE ? null : owner.original.cache().clusterCapacity(scope));
             var observationSampling = new NativeObservationSampling(owner.configuration, owner.original.cache(), scopedCaptures,
                     pipeline -> engine.captureRun(pipeline).map(run -> {
                         if (!(run.operatorManifest().executionIdentity() instanceof ExecutionFence original)) throw ThreeLayerStorePort.refused();

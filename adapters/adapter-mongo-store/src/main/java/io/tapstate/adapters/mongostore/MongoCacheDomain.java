@@ -25,6 +25,7 @@ import java.util.Set;
 
 /** Owns the CACHE clients and keeps authentication preparation independent from business-domain assembly. */
 public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineStoreViews, io.tapstate.spi.store.SrsStoreViews, AutoCloseable {
+    public static final int CLUSTER_RECOVERY_BUSINESS_VERSION = MongoCacheClusterRecoveryPreparation.VERSION;
     private static final String ORIGINAL_ARGUMENT = "original";
     private final MongoConnection connection;
     private final com.mongodb.client.MongoClient client;
@@ -534,6 +535,10 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
 
     public io.tapstate.spi.store.ClusterMembershipStore clusterMembership(CacheBusinessScope expected) {
         return new MongoCacheClusterMembershipStore(client, database, expected, null, this::businessActive);
+    }
+
+    public io.tapstate.spi.store.ClusterCapacityStore clusterCapacity(CacheBusinessScope expected) {
+        return new MongoCacheClusterCapacityStore(client, database, expected, this::businessActive);
     }
     public io.tapstate.spi.store.ClusterMembershipStore clusterMembership(CacheBusinessScope expected,
             io.tapstate.spi.store.WorkloadClaimFence originalNode, Runnable requireActive) {

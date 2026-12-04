@@ -37,7 +37,14 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     record Ports(Operators operators, Consumer<OperatorRunManifest> releaseHot,
             BiConsumer<PipelineConvergencePass,Optional<OperatorRunManifest>> rebuild,
             BiFunction<ExecutionFence,WorkloadClaimFence,ExecutionPlanRecorder> plans,
-            java.util.function.Predicate<ExecutionFence> capturePreparationLease, PipelineConnectorExecutions connectorExecutions) {
+            java.util.function.Predicate<ExecutionFence> capturePreparationLease, PipelineConnectorExecutions connectorExecutions,
+            io.tapstate.spi.store.ClusterCapacityStore capacity) {
+        Ports(Operators operators, Consumer<OperatorRunManifest> releaseHot,
+                BiConsumer<PipelineConvergencePass,Optional<OperatorRunManifest>> rebuild,
+                BiFunction<ExecutionFence,WorkloadClaimFence,ExecutionPlanRecorder> plans,
+                java.util.function.Predicate<ExecutionFence> capturePreparationLease, PipelineConnectorExecutions connectorExecutions) {
+            this(operators, releaseHot, rebuild, plans, capturePreparationLease, connectorExecutions, null);
+        }
         Ports(Operators operators, Consumer<OperatorRunManifest> releaseHot,
                 BiConsumer<PipelineConvergencePass,Optional<OperatorRunManifest>> rebuild,
                 BiFunction<ExecutionFence,WorkloadClaimFence,ExecutionPlanRecorder> plans) {
@@ -215,8 +222,14 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         requireId(pipeline); engine.refuseIfLost(id());
         progressStartRevision = progress.startRevision(pass.intent());
         StartupPrerequisites startup;
+        DagSource.PlannedStart capacityPlan;
         try {
             startup = checkStartupPrerequisites();
+            capacityPlan = ports.capacity() == null ? null : startup.prepared().plan();
+            if (capacityPlan != null && capacityPlan.capacityDemand().isEmpty()) {
+                ports.capacity().recordUnknownDemand(pass.scope(), command);
+                throw capacityRefused("unknown-demand");
+            }
         } catch (RingNotOpenYet waiting) {
             waitForCapture();
             return;
@@ -228,15 +241,35 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         var prepared = startup.prepared();
         var originalBeforeStart = original;
         stopPreviousStart();
-        var execution = advanceStartClaim(prepared, originalBeforeStart);
+        long reservedExecution = 0;
+        if (capacityPlan != null) {
+            reservedExecution = Math.incrementExact(command.executionGeneration());
+            var refusal = ports.capacity().reserve(pass.scope(), command, reservedExecution, capacityPlan.members(),
+                    capacityPlan.capacityDemand().orElseThrow());
+            if (refusal.isPresent()) {
+                ownership.startRefusedBeforeItsRun(pass.scope(), command);
+                throw capacityRefused(refusal.orElseThrow().dimension());
+            }
+        }
+        PipelineActuationOwnership.Execution execution;
+        try {
+            execution = advanceStartClaim(prepared, originalBeforeStart);
+        } catch (RuntimeException | Error failure) {
+            if (reservedExecution != 0 && command.executionGeneration() < reservedExecution) {
+                try { ports.capacity().release(pass.scope(), command, reservedExecution); }
+                catch (RuntimeException cleanup) { if (cleanup != failure) failure.addSuppressed(cleanup); }
+            }
+            throw failure;
+        }
         bindStartProgress(pipeline, startup);
         boolean submissionAttempted = false;
         try {
-            if (!prepareConnectorBindings(prepared)) return;
+            if (!prepareConnectorBindings(prepared)) { releaseCapacity(); return; }
             prepareOperatorDatabases(prepared);
-            var planned = prepared.plan(); requireLocal();
+            var planned = capacityPlan == null ? prepared.plan() : capacityPlan;
+            planned.publishModels(); requireLocal();
             var members = planned.members();
-            if (!openCapture(prepared, members)) return;
+            if (!openCapture(prepared, members)) { releaseCapacity(); return; }
             var built = buildAndRecordPlan(prepared, planned, members, execution, startup.shared());
             checkingStart = false;
             try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_JET_SUBMIT)) {
@@ -253,6 +286,11 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             handleStartFailure(pipeline, failed, submissionAttempted);
             throw failed;
         }
+    }
+
+    private TapstateException capacityRefused(String dimension) {
+        return new TapstateException(io.tapstate.core.lifecycle.LifecycleError.START_BLOCKED,
+                Map.of("pipeline", id(), "count", 1, "check", "cluster-capacity", "subject", dimension), null);
     }
 
     private record StartupPrerequisites(DagSource.StartPreparation prepared, Set<String> shared,
@@ -483,6 +521,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         if (!over || engine.isLost()) return;
         if (capture != null) capture.stopCapture(id(),false);
         if (manifest != null) ports.releaseHot().accept(manifest);
+        releaseCapacity();
         if (original != null) ports.plans().apply(original, command).forget(id());
     }
 
@@ -540,6 +579,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             stopStep(trackOnStopWorker, "releaseHot", () -> ports.releaseHot().accept(manifest));
             require();
         }
+        if (run != null && !run.isCarryingAJob()) releaseCapacity();
         if (original != null) {
             if (ports.plans().apply(original, command).forgetIfPresent(id()) || !checkingStart) require();
         }
@@ -808,7 +848,12 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         if (run!=null && run.isCarryingAJob()) throw fenced();
         if (capture!=null) { capture.stopCapture(id(),false); require(); }
         if (manifest!=null && !engine.isLost()) { ports.releaseHot().accept(manifest); require(); }
+        releaseCapacity();
         if (original!=null) { ports.plans().apply(original,command).forget(id()); require(); }
+    }
+    private void releaseCapacity() {
+        if (ports.capacity() != null && original != null)
+            ports.capacity().release(pass.scope(), command, original.executionGeneration());
     }
     private static TapstateException fenced() { return new TapstateException(IoError.WORKLOAD_CLAIM_FENCED,Map.of(),null); }
 }

@@ -3,6 +3,7 @@ package io.tapstate.app;
 import com.hazelcast.cluster.Member;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.splitbrainprotection.SplitBrainProtectionFunction;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.ClusterMembership;
 import io.tapstate.spi.store.WorkloadClaim;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -11,6 +12,7 @@ import io.tapstate.spi.store.WorkloadOwner;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
@@ -23,9 +25,13 @@ final class ClusterMembershipGate implements SplitBrainProtectionFunction {
     static final String NODE_ID_ATTRIBUTE = "tapstate.node-id";
     static final String BOOT_ID_ATTRIBUTE = "tapstate.boot-id";
     static final String CONTROL_URL_ATTRIBUTE = "tapstate.control-url";
+    static final String PROFILE_HASH_ATTRIBUTE = "tapstate.cluster.profile-hash";
+    static final String PROFILE_GENERATION_ATTRIBUTE = "tapstate.cluster.profile-generation";
 
     private final ClusterProperties.Profile profile;
     private final int bootstrapMinMembers;
+    private volatile ExecutionPool executionPool;
+    private record ExecutionPool(String hash, String generation) { }
     private final AtomicReference<ClusterMembership> committed = new AtomicReference<>();
     private final AtomicReference<VisibleSnapshot> visible =
             new AtomicReference<>(new VisibleSnapshot(0, Set.of(), false));
@@ -72,11 +78,37 @@ final class ClusterMembershipGate implements SplitBrainProtectionFunction {
      * every member that holds data, which in this product is every member - none joins as a lite member.
      */
     static List<String> dataMembers(HazelcastInstance member) {
-        return member.getCluster().getMembers().stream()
+        var cluster = member.getCluster();
+        var sample = cluster.getMembers();
+        if (sample.stream().anyMatch(peer -> peer.getAttribute(PROFILE_HASH_ATTRIBUTE) != null)) {
+            var local = cluster.getLocalMember();
+            requireCompatibleProfile(new ExecutionPool(local.getAttribute(PROFILE_HASH_ATTRIBUTE),
+                    local.getAttribute(PROFILE_GENERATION_ATTRIBUTE)), sample);
+        }
+        return sample.stream()
                 .filter(candidate -> !candidate.isLiteMember())
                 .map(ClusterMembershipGate::stableIdOf)
                 .sorted()
                 .toList();
+    }
+
+    void bindProfile(String hash, long generation) {
+        executionPool = new ExecutionPool(Objects.requireNonNull(hash), Long.toString(generation));
+    }
+
+    void requireCompatibleProfile(Collection<Member> members) {
+        var current = executionPool;
+        if (current != null) requireCompatibleProfile(current, members);
+    }
+
+    private static void requireCompatibleProfile(ExecutionPool current, Collection<Member> members) {
+        if (current.hash() == null || current.generation() == null || members.isEmpty() || nodeIds(members).size() != members.size()
+                || members.stream().anyMatch(peer -> peer.isLiteMember()
+                    || !current.hash().equals(peer.getAttribute(PROFILE_HASH_ATTRIBUTE))
+                    || !current.generation().equals(peer.getAttribute(PROFILE_GENERATION_ATTRIBUTE))
+                    || peer.getAttribute(BOOT_ID_ATTRIBUTE) == null)) {
+            throw new TapstateException(BootError.CLUSTER_PROFILE_INVALID, Map.of(), null);
+        }
     }
 
     /**
@@ -97,6 +129,8 @@ final class ClusterMembershipGate implements SplitBrainProtectionFunction {
 
     @Override
     public boolean apply(Collection<Member> members) {
+        try { requireCompatibleProfile(members); }
+        catch (TapstateException incompatible) { return false; }
         WorkloadOwner original = singleOwner;
         boolean matches = original != null && members.size() == 1 && members.stream().allMatch(member -> !member.isLiteMember()
                 && original.nodeId().equals(member.getAttribute(NODE_ID_ATTRIBUTE)) && original.bootId().equals(member.getAttribute(BOOT_ID_ATTRIBUTE)));

@@ -9,6 +9,8 @@ import io.tapstate.core.model.SourceResource;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.CachePreparation;
+import io.tapstate.spi.store.ClusterCapacity;
+import io.tapstate.spi.store.ClusterExecutionProfile;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineCachePreparations;
 import io.tapstate.spi.store.PipelineIntentScope;
@@ -31,6 +33,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -241,13 +244,148 @@ class MongoCacheClusterHistoryIT {
         }
     }
 
+    @Test void activeProfilesRejectMixedMembersAndOnlyOneExpiredGenerationCanBeReplaced() throws Exception {
+        try (var client = MongoClients.create(MONGO.getReplicaSetUrl())) {
+            var db = client.getDatabase("cluster_profile_" + UUID.randomUUID().toString().replace("-", ""));
+            assertThat(db.listCollectionNames().into(new ArrayList<>())).isEmpty();
+            var endpoint = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+                    MONGO.getReplicaSetUrl(), db.getName(), null);
+            var original = new CachePreparation("original-business", new CacheAuthScope("cluster", 1,
+                    StorageBinding.Mode.OP, "cache", 1));
+            try (var cache = MongoCacheDomain.connect(endpoint, Duration.ofSeconds(10), "cluster-profile-it")) {
+                Runnable active = () -> {};
+                cache.prepareAuth(original.authScope(), original.operationId(), active);
+                cache.prepareConfirmedInitialBusiness(original, active);
+                new MongoCacheClusterRecoveryPreparation(client, db, original, Duration.ofDays(15), active)
+                        .prepare(after -> new MongoCacheClusterRecoveryPreparation.Page(0, List.of(), false));
+                var scope = original.businessScope();
+                var claims = cache.workloadClaims(scope);
+                var alpha = new ClusterExecutionProfile(Map.of("build", "alpha"));
+                var beta = new ClusterExecutionProfile(Map.of("build", "beta"));
+                var gamma = new ClusterExecutionProfile(Map.of("build", "gamma"));
+                var first = claims.acquireClusterNode(nodeKey("first"), new WorkloadOwner("first", "first-boot"),
+                        alpha, Duration.ofSeconds(3)).orElseThrow();
+                assertThat(first.generation()).isEqualTo(1);
+                var membership = cache.clusterMembership(scope, WorkloadClaimFence.from(first.attempt().claim()), active);
+                assertThat(membership.createIfAbsent("cluster", Set.of("first")).revision()).isEqualTo(1);
+                assertThat(claims.acquireClusterNode(nodeKey("other"), new WorkloadOwner("other", "other-boot"),
+                        beta, Duration.ofSeconds(5))).isEmpty();
+                assertThat(claims.read(nodeKey("other"))).isEmpty();
+                var renewed = claims.renew(first.attempt().claim(), Duration.ofSeconds(3)).orElseThrow();
+                assertThat(claims.release(renewed)).isTrue();
+                assertThat(claims.acquireClusterNode(nodeKey("other"), new WorkloadOwner("other", "other-boot"),
+                        beta, Duration.ofSeconds(5))).isEmpty();
+                long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+                while (db.runCommand(new Document("hello", 1)).getDate("localTime").toInstant().isBefore(renewed.leaseUntil())
+                        && System.nanoTime() < deadline) Thread.sleep(20);
+
+                try (var racers = Executors.newFixedThreadPool(2)) {
+                    var begin = new CountDownLatch(1);
+                    var left = racers.submit(() -> {
+                        begin.await();
+                        return claims.acquireClusterNode(nodeKey("left"), new WorkloadOwner("left", "left-boot"),
+                                beta, Duration.ofSeconds(10));
+                    });
+                    var right = racers.submit(() -> {
+                        begin.await();
+                        return claims.acquireClusterNode(nodeKey("right"), new WorkloadOwner("right", "right-boot"),
+                                gamma, Duration.ofSeconds(10));
+                    });
+                    begin.countDown();
+                    var winners = List.of(left.get(10, TimeUnit.SECONDS), right.get(10, TimeUnit.SECONDS))
+                            .stream().flatMap(java.util.Optional::stream).toList();
+                    assertThat(winners).singleElement().satisfies(winner -> {
+                        assertThat(winner.generation()).isEqualTo(2);
+                        assertThat(membership.read("cluster")).isEmpty();
+                        var next = cache.clusterMembership(scope, WorkloadClaimFence.from(winner.attempt().claim()), active);
+                        assertThat(next.createIfAbsent("cluster", Set.of(winner.attempt().claim().owner().nodeId())).revision()).isEqualTo(2);
+                    });
+                }
+                assertThat(claims.renew(renewed, Duration.ofSeconds(5))).isEmpty();
+            } finally {
+                db.drop();
+                assertThat(client.listDatabaseNames().into(new ArrayList<>())).doesNotContain(db.getName());
+            }
+        }
+    }
+
+    private static WorkloadClaimKey nodeKey(String node) {
+        return new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, node);
+    }
+
     private static PipelinePreparation preparedPipeline(CachePreparation original) {
+        return preparedPipeline(original, "orders");
+    }
+
+    private static PipelinePreparation preparedPipeline(CachePreparation original, String id) {
         var business = original.businessScope();
-        var scope = new PipelineIntentScope(business.clusterId(), business.bindingVersion(), business.cacheIncarnation(), "orders", 1);
+        var scope = new PipelineIntentScope(business.clusterId(), business.bindingVersion(), business.cacheIncarnation(), id, 1);
         var node = new WorkloadClaimFence(new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.NODE_SESSION, "old"),
                 new WorkloadOwner("old", "boot"), 1, 0, 0);
-        return new PipelinePreparation("orders", 1, PipelinePreparation.Phase.COMPLETE,
+        return new PipelinePreparation(id, 1, PipelinePreparation.Phase.COMPLETE,
                 scope, UUID.randomUUID().toString(), node);
+    }
+
+    @Test void concurrentStartsShareOneMembersFrozenCapacity() throws Exception {
+        try (var client = MongoClients.create(MONGO.getReplicaSetUrl())) {
+            var db = client.getDatabase("cluster_capacity_" + UUID.randomUUID().toString().replace("-", ""));
+            assertThat(db.listCollectionNames().into(new ArrayList<>())).isEmpty();
+            var endpoint = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+                    MONGO.getReplicaSetUrl(), db.getName(), null);
+            var original = new CachePreparation("original-business", new CacheAuthScope("cluster", 1,
+                    StorageBinding.Mode.OP, "cache", 1));
+            try (var cache = MongoCacheDomain.connect(endpoint, Duration.ofSeconds(10), "cluster-capacity-it")) {
+                Runnable active = () -> {};
+                cache.prepareAuth(original.authScope(), original.operationId(), active);
+                cache.prepareConfirmedInitialBusiness(original, active);
+                var left = preparedPipeline(original, "left");
+                var right = preparedPipeline(original, "right");
+                insertLegacyPipeline(db, left);
+                insertLegacyPipeline(db, right);
+                new MongoCacheClusterRecoveryPreparation(client, db, original, Duration.ofDays(15), active)
+                        .prepare(after -> new MongoCacheClusterRecoveryPreparation.Page(0,
+                                after == null ? List.of(left, right) : List.of(), false));
+                var business = original.businessScope();
+                var claims = cache.workloadClaims(business);
+                var node = new WorkloadOwner("member", "boot");
+                var ceilings = new java.util.HashMap<String, String>();
+                ClusterCapacity.ZERO.amounts().keySet().forEach(dimension -> ceilings.put("cluster-capacity." + dimension, "10"));
+                var admitted = claims.acquireClusterNode(nodeKey("member"), node, new ClusterExecutionProfile(ceilings),
+                        Duration.ofMinutes(1)).orElseThrow().attempt().claim();
+                cache.clusterMembership(business, WorkloadClaimFence.from(admitted), active).createIfAbsent("cluster", Set.of("member"));
+                var demand = new ClusterCapacity(6, 1, 1, 2, 3, 4);
+                var capacity = cache.clusterCapacity(business);
+                var leftFence = WorkloadClaimFence.from(claims.acquirePipeline(left.scope(), node, 1, Duration.ofMinutes(1)).claim());
+                var rightFence = WorkloadClaimFence.from(claims.acquirePipeline(right.scope(), node, 1, Duration.ofMinutes(1)).claim());
+                try (var racers = Executors.newFixedThreadPool(2)) {
+                    var begin = new CountDownLatch(1);
+                    var a = racers.submit(() -> { begin.await(); return capacity.reserve(left.scope(), leftFence, 10, List.of("member"), demand); });
+                    var b = racers.submit(() -> { begin.await(); return capacity.reserve(right.scope(), rightFence, 10, List.of("member"), demand); });
+                    begin.countDown();
+                    var aResult = a.get(10, TimeUnit.SECONDS);
+                    var bResult = b.get(10, TimeUnit.SECONDS);
+                    assertThat(aResult.isEmpty()).isNotEqualTo(bResult.isEmpty());
+                    assertThat(aResult.or(() -> bResult).orElseThrow().dimension()).isEqualTo("processors");
+                    var commands = new ArrayList<String>();
+                    io.tapstate.spi.store.ClusterCapacityStore.View view;
+                    MongoCommandObservation.CURRENT.set(commands::add);
+                    try { view = capacity.view().orElseThrow(); }
+                    finally { MongoCommandObservation.CURRENT.remove(); }
+                    assertThat(commands).containsExactly("aggregate", "find", "find", "commitTransaction");
+                    assertThat(view.used()).containsEntry("member", demand);
+                    assertThat(view.lastRefusal().dimension()).isEqualTo("processors");
+                    capacity.release(aResult.isEmpty() ? left.scope() : right.scope(), aResult.isEmpty() ? leftFence : rightFence, 10);
+                    assertThat(capacity.reserve(aResult.isPresent() ? left.scope() : right.scope(),
+                            aResult.isPresent() ? leftFence : rightFence, 10, List.of("member"), demand)).isEmpty();
+                    capacity.recordUnknownDemand(left.scope(), leftFence);
+                    assertThat(capacity.view().orElseThrow().lastRefusal().dimension()).isEqualTo("unknown-demand");
+                    assertThat(capacity.view().orElseThrow().used()).containsEntry("member", demand);
+                }
+            } finally {
+                db.drop();
+                assertThat(client.listDatabaseNames().into(new ArrayList<>())).doesNotContain(db.getName());
+            }
+        }
     }
 
     private static Document insertLegacyPipeline(com.mongodb.client.MongoDatabase db, PipelinePreparation pipeline) {

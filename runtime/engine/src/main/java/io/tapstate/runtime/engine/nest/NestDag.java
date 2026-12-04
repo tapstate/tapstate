@@ -100,6 +100,7 @@ public final class NestDag {
             Vertex vertex = width.sized(dag.newVertex(spec.name(), width.metaSupplier(spec.name(),
                     processorsFor(spec, topology, binding, outputStream, frontier, chains),
                     frontier == null ? null : frontier.axes(), chains)));
+            width.buffer(vertex, stagingBound(spec, topology, binding.settings()));
             built.put(spec.pathId(), vertex);
             for (NestInbound edge : spec.inbound()) {
                 if (spec.isAssembler() && edge.pathId().isEmpty() && edge.tracksKeyChanges()) {
@@ -118,7 +119,10 @@ public final class NestDag {
                 String name = spec.name() + ":recovery";
                 Vertex recovery = dag.newVertex(name, ProcessorMetaSupplier.forceTotalParallelismOne(
                         new NestRecoverySupplier(spec, binding.stores()), name));
-                NodeWidth.totalOne(width.node(), null).drawingInto(width.drawn()).sized(recovery);
+                var recoveryWidth = NodeWidth.totalOne(width.node(), null).drawingInto(width.drawn());
+                recoveryWidth.sized(recovery);
+                recoveryWidth.buffer(recovery, new io.tapstate.runtime.engine.VertexBufferBound(
+                        3L * io.tapstate.spi.store.NestReleaseStore.MAX_PAGE_KEYS + 1, 0, true));
                 // This source is independent and finite. Its completion precedes data and watermarks,
                 // so a new frontier cannot claim coverage before cold handoffs have been offered.
                 dag.edge(width.into(Edge.from(recovery).to(vertex, spec.inbound().size()).priority(-1),
@@ -132,6 +136,31 @@ public final class NestDag {
             attachLookup(dag, lookup, built, upstream, binding, nextOutbound, frontier, width);
         }
         return assembler;
+    }
+
+    private static io.tapstate.runtime.engine.VertexBufferBound stagingBound(NestVertex vertex,
+            NestTopology topology, NestSettings settings) {
+        String map = vertex.mapName();
+        long parked = settings.parkingAllowedIn(map);
+        if (!vertex.isAssembler()) {
+            // Read, emitted and parking copies of pending rows; parked read, output, merge work and result.
+            long fixed = Math.addExact(Math.multiplyExact(3, settings.pendingAllowedIn(map)), Math.multiplyExact(4, parked));
+            return new io.tapstate.runtime.engine.VertexBufferBound(Math.addExact(fixed, DrainFolding.MAX_KEYS_HELD + 2), 0, true);
+        }
+        long elements = settings.elementsAllowedIn(map);
+        long references = Math.multiplyExact(DrainFolding.MAX_KEYS_HELD,
+                Math.multiplyExact(Math.addExact(elements, 1), referenceSlots(topology.slots())));
+        long migrationChunk = Math.min(settings.migrationBatchIn(map), parked);
+        // The folded roots and output documents are bounded independently. Migration retains two
+        // copies of each parked read and one bounded chunk in both working and published form.
+        long fixed = Math.addExact(references, Math.addExact(Math.multiplyExact(2, parked), Math.multiplyExact(2, migrationChunk)));
+        return new io.tapstate.runtime.engine.VertexBufferBound(Math.addExact(fixed, 2L * DrainFolding.MAX_KEYS_HELD + 2), 0, true);
+    }
+
+    private static long referenceSlots(List<EmbedSlot> slots) {
+        long count = 0;
+        for (var slot : slots) count = Math.addExact(count, slot.isReference() ? 1 : referenceSlots(slot.children()));
+        return count;
     }
 
     /**
@@ -168,6 +197,8 @@ public final class NestDag {
                         binding.settings().referrersAllowedIn(lookup.mapName()),
                         frontier == null ? null : frontier.axes(), chains),
                 frontier == null ? null : frontier.axes(), chains)));
+        width.buffer(vertex, new io.tapstate.runtime.engine.VertexBufferBound(
+                Math.addExact(binding.settings().referrersAllowedIn(lookup.mapName()), 3), 1, true));
         Vertex source = sources.size() == 1
                 ? sources.get(0)
                 : gatheredInto(dag, vertex, lookup.alias(), sources, nextOutbound, frontier);

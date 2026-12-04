@@ -3179,16 +3179,17 @@
     {
       "id": "mongo.cache.cluster_execution_profiles",
       "resourceVersion": 2,
-      "proposalVersion": 5,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "cluster_execution_profiles"
       ],
-      "responsibility": "Current Cluster execution profile and admission authority. Initial genesis is generation zero, with no observed profile or prior authorization.",
+      "responsibility": "Current Cluster execution profile and admission authority. Initial genesis is generation zero, with no observed profile or prior authorization. The pre-join NODE_SESSION transaction installs the canonical profile hash and ordered inputs, advances its generation only after old authority retires, and fences renewal and release by touching the original profile revision. Capacity admission and retirement contend on the profile revision and publish a bounded per-member aggregate plus the latest refusal.",
       "writers": [
-        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory"
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterCapacityStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheClusterHistory"
@@ -3203,14 +3204,14 @@
     {
       "id": "mongo.cache.cluster_node_registry",
       "resourceVersion": 2,
-      "proposalVersion": 5,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "cluster_node_registry"
       ],
-      "responsibility": "Stable Cluster member registration and integrity root. The original preparation creates the root with revision zero and zero observed rows.",
+      "responsibility": "Stable Cluster member registration and integrity root. The original preparation creates the root with revision zero and zero observed rows. Each retained row captures the exact stable node, boot, claim generation and profile generation in the same transaction as reservation; root counters prove registration completeness.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheClusterHistory"
       ],
@@ -3227,17 +3228,18 @@
     {
       "id": "mongo.cache.cluster_capacity_occupancy",
       "resourceVersion": 2,
-      "proposalVersion": 5,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "cluster_capacity_occupancy"
       ],
-      "responsibility": "Pipeline capacity reservation and submitted occupancy. The original Pipeline preparation seeds a root with revision zero and zero receipts.",
+      "responsibility": "Pipeline capacity reservation and submitted occupancy. The original Pipeline preparation seeds a root with revision zero and zero receipts. One reserved execution stores its frozen member set and six countable dimensions under the exact Pipeline claim and Cluster profile.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
-        "io.tapstate.adapters.mongostore.MongoRetiredPipelinePayloads"
+        "io.tapstate.adapters.mongostore.MongoRetiredPipelinePayloads",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterCapacityStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheClusterHistory"
@@ -3448,20 +3450,21 @@
     {
       "id": "mongo.cache.workload_claims",
       "resourceVersion": 5,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "workload_claims"
       ],
-      "responsibility": "Runtime NODE/Pipeline/CAPTURE leases, epochs and write fences. Independent VALIDATION ownership per Cluster/Pipeline uses the existing complete lease/generation fence. Its original claim and validation control are born together under an independent CONFIG validation capability and a valid NODE_SESSION. Cancellation and closed-predecessor replacement preserve known counters; ordinary validation admission does not depend on production claims/state and refuses missing original state. A first manual COUNT validation claim may retain a server-timed initial owner and execution lease in the original CACHE birth transaction. Authority requires the same CONFIG preparation to be COMPLETE. For a newly prepared business scope, a reserved singleton record binds this collection to the original scope and preparation operation. Controlled new-scope preparation writes the record with the claim proof version and READY in the original CACHE transaction. Admission that can create claims uses the original session to verify the record before upsert on a protected scope. A legacy scope keeps its prior admission behavior without creating a preparation record.",
+      "responsibility": "Runtime NODE/Pipeline/CAPTURE leases, epochs and write fences. Independent VALIDATION ownership per Cluster/Pipeline uses the existing complete lease/generation fence. Its original claim and validation control are born together under an independent CONFIG validation capability and a valid NODE_SESSION. Cancellation and closed-predecessor replacement preserve known counters; ordinary validation admission does not depend on production claims/state and refuses missing original state. A first manual COUNT validation claim may retain a server-timed initial owner and execution lease in the original CACHE birth transaction. Authority requires the same CONFIG preparation to be COMPLETE. For a newly prepared business scope, a reserved singleton record binds this collection to the original scope and preparation operation. Controlled new-scope preparation writes the record with the claim proof version and READY in the original CACHE transaction. Admission that can create claims uses the original session to verify the record before upsert on a protected scope. A legacy scope keeps its prior admission behavior without creating a preparation record. The exact live Pipeline claim serializes Cluster capacity reservation and retirement with execution allocation using its capacity fence.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoWorkloadClaimStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations",
         "io.tapstate.adapters.mongostore.MongoValidationControlStore",
         "io.tapstate.adapters.mongostore.MongoValidationCachePreparations",
-        "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparation"
+        "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparation",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterCapacityStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoWorkloadClaimStore",
@@ -3948,16 +3951,17 @@
     {
       "id": "mongo.cache.cluster_membership",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "cluster_membership"
       ],
-      "responsibility": "Committed runtime member/topology history.",
+      "responsibility": "Committed runtime member/topology history. A new execution profile generation reopens bootstrap only when old authority has been retired, preserving a monotonic membership revision.",
       "writers": [
-        "io.tapstate.adapters.mongostore.MongoCacheClusterMembershipStore"
+        "io.tapstate.adapters.mongostore.MongoCacheClusterMembershipStore",
+        "io.tapstate.adapters.mongostore.MongoCacheClusterHistory"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheClusterMembershipStore"

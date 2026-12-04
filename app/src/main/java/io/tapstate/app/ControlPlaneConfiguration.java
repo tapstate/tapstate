@@ -253,13 +253,14 @@ class ControlPlaneConfiguration {
             ObjectProvider<HazelcastInstance> member,
             ObjectProvider<ClusterMembershipStore> membership,
             ClusterPipelineTopologyService pipelines,
-            ClusterProperties clusterProperties) {
+            ClusterProperties clusterProperties,
+            ObjectProvider<io.tapstate.spi.store.ClusterCapacityStore> capacity) {
         HazelcastInstance engine = member.getIfAvailable();
         return new ClusterTopologyService(
                 engine == null ? LiveClusterMembers.none() : new HazelcastLiveClusterMembers(engine),
                 membership.getIfAvailable(),
                 pipelines,
-                clusterProperties.getId());
+                clusterProperties.getId(), capacity.getIfAvailable());
     }
 
     /**

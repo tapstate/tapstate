@@ -23,7 +23,13 @@ public record ClusterTopologyView(
         String clusterId,
         Long topologyRevision,
         List<ClusterMemberView> members,
-        List<ClusterPipelineView> pipelines) {
+        List<ClusterPipelineView> pipelines,
+        io.tapstate.spi.store.ClusterCapacityStore.View capacity) {
+
+    public ClusterTopologyView(String clusterId, Long topologyRevision, List<ClusterMemberView> members,
+            List<ClusterPipelineView> pipelines) {
+        this(clusterId, topologyRevision, members, pipelines, null);
+    }
 
     public ClusterTopologyView {
         members = List.copyOf(Objects.requireNonNull(members, "members"));

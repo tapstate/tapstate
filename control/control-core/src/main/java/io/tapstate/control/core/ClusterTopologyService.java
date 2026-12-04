@@ -34,6 +34,7 @@ public final class ClusterTopologyService {
     private final ClusterMembershipStore committed;
     private final ClusterPipelineTopologyService pipelines;
     private final String clusterId;
+    private final io.tapstate.spi.store.ClusterCapacityStore capacity;
 
     /**
      * @param committed the committed-membership store, or null on a build that keeps no membership --
@@ -44,10 +45,16 @@ public final class ClusterTopologyService {
             ClusterMembershipStore committed,
             ClusterPipelineTopologyService pipelines,
             String clusterId) {
+        this(live, committed, pipelines, clusterId, null);
+    }
+
+    public ClusterTopologyService(LiveClusterMembers live, ClusterMembershipStore committed,
+            ClusterPipelineTopologyService pipelines, String clusterId, io.tapstate.spi.store.ClusterCapacityStore capacity) {
         this.live = Objects.requireNonNull(live, "live");
         this.committed = committed;
         this.pipelines = Objects.requireNonNull(pipelines, "pipelines");
         this.clusterId = clusterId;
+        this.capacity = capacity;
     }
 
     /** The cluster as the answering node can see it right now. */
@@ -73,7 +80,7 @@ public final class ClusterTopologyService {
                 // The member half goes into the pipeline half: a processor is reported under the
                 // engine's identity for this run of a member while a claim names the stable one, and
                 // which members a run is carrying no part of is a question about both.
-                pipelines.pipelines(members));
+                pipelines.pipelines(members), capacity == null ? null : capacity.view().orElse(null));
     }
 
     private static ClusterMemberState stateOf(LiveClusterMember member, Set<String> active) {

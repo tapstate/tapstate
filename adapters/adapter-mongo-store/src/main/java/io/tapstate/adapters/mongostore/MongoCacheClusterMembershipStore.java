@@ -63,11 +63,15 @@ final class MongoCacheClusterMembershipStore implements ClusterMembershipStore {
     @Override public ClusterMembership createIfAbsent(String clusterId, Set<String> activeNodeIds) {
         requireCluster(clusterId); List<String> captured = nodes(activeNodeIds);
         return access.write(session -> {
-            proveNode(session); ClusterMembership current = read(session);
+            proveNode(session);
+            var original = access.collection.find(session, new Document("_id", scope.clusterId())).first();
+            if (original == null) throw unreadable(scope);
+            ClusterMembership current = decode(original);
             if (current != null) return current;
+            long revision = original.getLong("revision");
             Document result = access.collection.findOneAndReplace(session, new Document("_id", scope.clusterId())
-                            .append("cacheScope", header(scope)).append("phase", GENESIS).append("revision", 0L),
-                    committed(1L, captured), new FindOneAndReplaceOptions().returnDocument(ReturnDocument.AFTER));
+                            .append("cacheScope", header(scope)).append("phase", GENESIS).append("revision", revision),
+                    committed(revision + 1, captured), new FindOneAndReplaceOptions().returnDocument(ReturnDocument.AFTER));
             if (result == null) throw new IllegalStateException("membership genesis changed within its transaction snapshot");
             return decode(result);
         });
@@ -97,7 +101,8 @@ final class MongoCacheClusterMembershipStore implements ClusterMembershipStore {
         try {
             if (!scope.clusterId().equals(row.get("_id")) || !access.inScope(row, scope.clusterId()) || !(row.get("revision") instanceof Long revision)) throw unreadable(scope);
             if (GENESIS.equals(row.get("phase"))) {
-                if (revision != 0 || !row.keySet().equals(Set.of("_id", "cacheScope", "phase", "revision"))) throw unreadable(scope);
+                if (revision < 0 || revision >= Long.MAX_VALUE - 1
+                        || !row.keySet().equals(Set.of("_id", "cacheScope", "phase", "revision"))) throw unreadable(scope);
                 return null;
             }
             if (!COMMITTED.equals(row.get("phase")) || revision < 1 || revision == Long.MAX_VALUE
@@ -109,6 +114,19 @@ final class MongoCacheClusterMembershipStore implements ClusterMembershipStore {
             if (!nodes(membership.activeNodeIds()).equals(ids)) throw unreadable(scope);
             return membership;
         } catch (TapstateException | IllegalArgumentException | ClassCastException | NullPointerException invalid) { throw unreadable(scope); }
+    }
+
+    static void resetForProfileChange(ClientSession session, MongoDatabase database, CacheBusinessScope scope) {
+        var table = SystemCollections.CACHE_CLUSTER_MEMBERSHIP.on(database);
+        var row = table.find(session, new Document("_id", scope.clusterId())).first();
+        if (row == null || !header(scope).equals(row.get("cacheScope"))
+                || !(row.get("revision") instanceof Long revision) || revision < 0 || revision >= Long.MAX_VALUE - 1)
+            throw unreadable(scope);
+        if (GENESIS.equals(row.get("phase"))) return;
+        if (!COMMITTED.equals(row.get("phase")) || !(row.get("activeNodeIds") instanceof List<?> members) || members.isEmpty())
+            throw unreadable(scope);
+        if (table.replaceOne(session, row, new Document("_id", scope.clusterId()).append("cacheScope", header(scope))
+                .append("phase", GENESIS).append("revision", revision)).getMatchedCount() != 1) throw fenced();
     }
     private Document committed(long revision, List<String> ids) { return new Document("_id", scope.clusterId()).append("cacheScope", header(scope))
             .append("phase", COMMITTED).append("revision", revision).append("activeNodeIds", ids); }

@@ -84,7 +84,7 @@ final class MongoRetiredPipelinePayloads implements RetiredPipelinePayloads {
                             java.util.Map.entry(SystemCollections.CACHE_SINK_PREPARATIONS,MongoSinkPreparationStore.scopeFilter(old)),
                             java.util.Map.entry(SystemCollections.CACHE_DERIVED_SCHEMAS,new Document("scope",scope)),
                             java.util.Map.entry(SystemCollections.CACHE_CLUSTER_CAPACITY_OCCUPANCY,
-                                    new Document("scope",scope).append("preparationId",original.preparationId())),
+                                    new Document("scope",scope).append("preparationId",original.preparationId()).append("receiptCount",0L)),
                             java.util.Map.entry(SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE,
                                     new Document("scope",scope).append("preparationId",original.preparationId())),
                             java.util.Map.entry(SystemCollections.CACHE_SNAPSHOT_COUNTS,new Document("_id.scope",scope)),
