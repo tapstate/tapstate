@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -91,7 +92,9 @@ def plan(repo: str, parent: int, attempt: int, profile: str, output: Path) -> No
         previous = entries.setdefault(entry["sha256"], entry)
         if previous != entry:
             raise ValueError("A SHA-256 is associated with conflicting connector coordinates")
-    matrix = {"include": [{"sha256": digest, "entry": json.dumps(entry, sort_keys=True)}
+    bundle_digest = hashlib.sha256("".join(digest + "\n" for digest in sorted(entries)).encode()).hexdigest()
+    matrix = {"include": [{"sha256": digest, "entry": json.dumps(entry, sort_keys=True),
+                           "bundle_key": "published-connector-jars-v1-" + bundle_digest}
                           for digest, entry in sorted(entries.items())]}
     with open(os.environ["GITHUB_OUTPUT"], "a") as result:
         result.write("matrix=" + json.dumps(matrix, separators=(",", ":")) + "\n")
@@ -108,11 +111,17 @@ def verify_cached(entry: dict, cache_dir: Path) -> bool:
     return True
 
 
-def fill(entry: dict, cache_dir: Path) -> bool:
+def fill(entry: dict, cache_dir: Path, seed_dir: Path | None = None) -> bool:
     """Called only inside a GitHub concurrency job after its cache restore."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     if verify_cached(entry, cache_dir):
         return False
+    if seed_dir is not None and verify_cached(entry, seed_dir):
+        with tempfile.TemporaryDirectory(prefix=".seed-", dir=cache_dir) as temporary:
+            seeded = Path(temporary) / f"{entry['sha256']}.jar"
+            shutil.copyfile(seed_dir / seeded.name, seeded)
+            seeded.replace(cache_dir / seeded.name)
+        return True
     with tempfile.TemporaryDirectory(prefix=".fill-", dir=cache_dir) as temporary:
         destination = Path(temporary) / f"{entry['id']}.jar"
         PUBLISHED.fetch_jar(entry, destination, cache_dir)
@@ -189,13 +198,14 @@ def hydrate(repo: str, parent: int, attempt: int, profile: str, selection: Path,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("plan", "fill", "verify", "hydrate"))
+    parser.add_argument("command", choices=("plan", "fill", "verify", "probe", "hydrate"))
     parser.add_argument("--profile", choices=("onprem", "cloud"))
     parser.add_argument("--parent-run", type=int)
     parser.add_argument("--parent-attempt", type=int)
     parser.add_argument("--selection", type=Path)
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--seed-dir", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "plan":
@@ -207,12 +217,16 @@ def main() -> int:
             entry = json.loads(os.environ["CONNECTOR_ENTRY"], object_pairs_hook=PUBLISHED.STAGE.unique_object)
             if not PUBLISHED.STAGE.SHA256.fullmatch(entry["sha256"]):
                 raise ValueError("Invalid connector digest")
+            if args.command == "probe":
+                with open(os.environ["GITHUB_OUTPUT"], "a") as result:
+                    result.write(f"valid={str(verify_cached(entry, args.cache_dir)).lower()}\n")
+                return 0
             if args.command == "verify":
                 if not verify_cached(entry, args.cache_dir):
                     raise ValueError("Published cache generation is unavailable or invalid")
                 changed = False
             else:
-                changed = fill(entry, args.cache_dir)
+                changed = fill(entry, args.cache_dir, args.seed_dir)
             (args.cache_dir / "entry.json").write_text(json.dumps(entry, sort_keys=True) + "\n")
             with open(os.environ["GITHUB_OUTPUT"], "a") as result:
                 result.write(f"changed={str(changed).lower()}\n")

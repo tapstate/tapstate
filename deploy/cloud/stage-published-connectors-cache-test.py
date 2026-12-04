@@ -85,6 +85,29 @@ class CacheFillTest(unittest.TestCase):
         self.assertEqual(1, downloaded.call_count)
         self.assertTrue(CACHE.verify_cached(self.entry, self.cache))
 
+    def test_original_bundle_bytes_seed_the_digest_cache_without_a_new_download(self):
+        old = self.fixture.fixture.root / "bundle"
+        old.mkdir()
+        cached = old / f"{self.entry['sha256']}.jar"
+        self.fixture.download(self.entry["url"], cached)
+        original = cached.stat()
+        with patch.object(CACHE.PUBLISHED, "download") as downloaded:
+            self.assertTrue(CACHE.fill(self.entry, self.cache, old))
+            self.assertFalse(CACHE.fill(self.entry, self.cache, old))
+        downloaded.assert_not_called()
+        self.assertTrue(CACHE.verify_cached(self.entry, self.cache))
+        self.assertEqual((original.st_ino, original.st_mtime_ns), (cached.stat().st_ino, cached.stat().st_mtime_ns))
+
+    def test_invalid_migration_seed_cannot_bypass_the_selected_digest(self):
+        old = self.fixture.fixture.root / "bundle"
+        old.mkdir()
+        (old / f"{self.entry['sha256']}.jar").write_bytes(b"corrupt")
+        with patch.object(CACHE.PUBLISHED, "download", side_effect=self.fixture.download) as downloaded, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(CACHE.fill(self.entry, self.cache, old))
+        self.assertEqual(1, downloaded.call_count)
+        self.assertTrue(CACHE.verify_cached(self.entry, self.cache))
+
     def test_failed_writer_leaves_no_published_bytes_and_next_writer_can_fill(self):
         def partial(url, destination):
             destination.write_bytes(b"partial")
@@ -136,6 +159,21 @@ class CacheFillTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "trusted default-branch"):
                     CACHE.receive_parent("owner/repo", 7, 1, "onprem", self.cache)
                 download.assert_not_called()
+
+    def test_plan_groups_identical_bytes_and_binds_the_prior_bundle_key(self):
+        result = self.cache / "output.txt"
+        with patch.dict(os.environ, {"GITHUB_OUTPUT": str(result)}), \
+                patch.object(CACHE, "receive_parent", return_value=self.fixture.selection):
+            CACHE.plan("owner/repo", 7, 1, "onprem", self.cache / "plan")
+        output = json.loads(result.read_text().removeprefix("matrix="))
+        expected = CACHE.hashlib.sha256(
+            "".join(entry["sha256"] + "\n" for entry in sorted(
+                self.fixture.selection, key=lambda entry: entry["sha256"])).encode()).hexdigest()
+        self.assertEqual(len(self.fixture.selection), len(output["include"]))
+        self.assertTrue(all(row["bundle_key"] == "published-connector-jars-v1-" + expected
+                            for row in output["include"]))
+        self.assertEqual({entry["sha256"] for entry in self.fixture.selection},
+                         {row["sha256"] for row in output["include"]})
 
     def test_lost_dispatch_response_reuses_observed_fill_run(self):
         selection = self.cache / "selection.json"

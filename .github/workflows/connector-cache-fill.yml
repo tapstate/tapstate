@@ -63,6 +63,20 @@ jobs:
         with:
           path: ${{ runner.temp }}/published-jar
           key: published-connector-jar-v2-${{ matrix.sha256 }}-
+      - name: Inspect the restored digest before requesting old bundle bytes
+        id: probe
+        env:
+          CONNECTOR_ENTRY: ${{ matrix.entry }}
+        run: |
+          python3 -B deploy/cloud/stage-published-connectors-cache.py probe \
+            --cache-dir "$RUNNER_TEMP/published-jar"
+      - name: Reuse unchanged JARs while migrating the prior bundle cache
+        if: steps.probe.outputs.valid != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/release-connector-jars
+          key: ${{ matrix.bundle_key }}
+          restore-keys: published-connector-jars-v1-
       - name: Verify or fill this immutable JAR
         id: fill
         env:
@@ -72,7 +86,7 @@ jobs:
           TAPSTATE_OP_DOWNLOAD_RETRY: "1"
         run: |
           python3 -B deploy/cloud/stage-published-connectors-cache.py fill \
-            --cache-dir "$RUNNER_TEMP/published-jar"
+            --cache-dir "$RUNNER_TEMP/published-jar" --seed-dir "$RUNNER_TEMP/release-connector-jars"
       - name: Publish a verified generation before releasing the queue
         if: steps.fill.outputs.changed == 'true'
         uses: actions/cache/save@v4
