@@ -1,5 +1,12 @@
 name: Pipeline Performance
-run-name: ${{ github.event_name == 'workflow_run' && format('Pipeline Performance | Nightly {0}/{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) || inputs.daily-batch-run && format('Pipeline Performance | Nightly {0}/1', inputs.daily-batch-run) || 'Pipeline Performance | Manual' }}
+run-name: >-
+  ${{ github.event_name == 'workflow_run'
+      && format('Pipeline Performance | Nightly {0}/{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)
+      || inputs.review_pr != ''
+      && format('Performance review | {0}#{1}', github.repository, inputs.review_pr)
+      || inputs.daily-batch-run
+      && format('Pipeline Performance | Nightly {0}/1', inputs.daily-batch-run)
+      || 'Pipeline Performance | Manual' }}
 
 on:
   workflow_run:
@@ -11,6 +18,9 @@ on:
         description: Reserved for the completed Basic group in a scheduled Nightly batch
         type: string
         default: ''
+      review_pr:
+        description: Ready Tapstate PR number for an owner comparison from main. Leave empty for a single-revision run.
+        type: string
       mode:
         description: Selection mode for the branch or tag chosen in the dispatch form
         type: choice
@@ -52,7 +62,7 @@ jobs:
           exit 1
 
   eligibility:
-    if: github.run_attempt == '1'
+    if: github.run_attempt == '1' && (github.event_name != 'workflow_dispatch' || inputs.review_pr == '')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -410,7 +420,7 @@ jobs:
           retention-days: 30
 
   report:
-    if: always() && (github.run_attempt != '1' || needs.prepare.result != 'skipped')
+    if: always() && (github.event_name != 'workflow_dispatch' || inputs.review_pr == '') && (github.run_attempt != '1' || needs.prepare.result != 'skipped')
     needs: [prepare, maven-seed, measure]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -493,3 +503,196 @@ jobs:
               { print }
             ' "$markdown" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  reject-review-ref:
+    if: github.event_name == 'workflow_dispatch' && inputs.review_pr != '' && github.run_attempt == '1' && github.ref != 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - run: |
+          echo 'Run the owner comparison from main.' >&2
+          exit 1
+
+  review-pin:
+    if: github.event_name == 'workflow_dispatch' && inputs.review_pr != '' && github.run_attempt == '1' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+      pull-requests: read
+    outputs:
+      main: ${{ steps.pin.outputs.main }}
+      candidate: ${{ steps.pin.outputs.candidate }}
+      stop_at: ${{ steps.pin.outputs.stop_at }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Pin the owner, PR, case selection and released baseline
+        id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_PR: ${{ inputs.review_pr }}
+          BASELINE_VERSION: ${{ inputs.baseline_version }}
+          SINGLE_RUN_INPUTS: ${{ inputs.daily-batch-run != '' || inputs.mode != 'all' || inputs.group != '' || inputs.filters != '' || inputs.case_ids != '' || inputs.join_wide_latency_probe }}
+        run: |
+          if [[ "$SINGLE_RUN_INPUTS" == true ]]; then
+            echo 'A review uses the case selection on the performance issue. Clear single-run inputs.' >&2
+            exit 1
+          fi
+          python3 -B benchmarks/actions_review.py pin "$REVIEW_PR" "$RUNNER_TEMP/review-inputs" \
+            --baseline-version "$BASELINE_VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: performance-review-inputs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/review-inputs
+          if-no-files-found: error
+          retention-days: 90
+
+  review-plan:
+    needs: review-pin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    cache-mode: read
+    permissions:
+      contents: read
+    outputs:
+      batches: ${{ steps.plan.outputs.batches }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: workflow
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.review-pin.outputs.candidate }}
+          persist-credentials: false
+          path: candidate
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21.0.13+9.0.LTS'
+      - uses: actions/download-artifact@v4
+        with:
+          name: performance-review-inputs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/review-inputs
+      - name: Allocate the same cases for both revisions
+        id: plan
+        run: |
+          python3 -B workflow/benchmarks/actions_review.py plan "$RUNNER_TEMP/review-inputs" \
+            "$RUNNER_TEMP/review-manifests" "$GITHUB_WORKSPACE/candidate"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: performance-review-manifests-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/review-manifests
+          if-no-files-found: error
+          retention-days: 90
+
+  review-measure:
+    needs: [review-pin, review-plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    cache-mode: read
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: ${{ fromJSON(needs.review-plan.outputs.batches) }}
+    env:
+      BATCH: ${{ matrix.batch }}
+      STOP_AT: ${{ needs.review-pin.outputs.stop_at }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.review-pin.outputs.main }}
+          persist-credentials: false
+          path: main
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.review-pin.outputs.candidate }}
+          persist-credentials: false
+          path: candidate
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21.0.13+9.0.LTS'
+      - uses: actions/download-artifact@v4
+        with:
+          name: performance-review-manifests-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/review-manifests
+      - name: Bootstrap the pinned Maven distribution
+        working-directory: main
+        run: bash .github/scripts/setup-ci-maven.sh
+      - name: Build and measure both revisions on this runner
+        run: bash main/.github/scripts/performance-review-measure.sh
+      - name: Upload main evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: performance-review-main-${{ github.run_attempt }}-${{ matrix.batch }}
+          path: |
+            ${{ runner.temp }}/review-batch/main/
+            !${{ runner.temp }}/review-batch/main/run/**/runtime-input/**
+            !${{ runner.temp }}/review-batch/main/run/**/witness-input/**
+            !${{ runner.temp }}/review-batch/main/run/**/verified-*/**
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Upload candidate evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: performance-review-candidate-${{ github.run_attempt }}-${{ matrix.batch }}
+          path: |
+            ${{ runner.temp }}/review-batch/candidate/
+            !${{ runner.temp }}/review-batch/candidate/run/**/runtime-input/**
+            !${{ runner.temp }}/review-batch/candidate/run/**/witness-input/**
+            !${{ runner.temp }}/review-batch/candidate/run/**/verified-*/**
+          if-no-files-found: ignore
+          retention-days: 30
+
+  review-report:
+    if: ${{ !cancelled() && needs.review-plan.result == 'success' }}
+    needs: [review-plan, review-measure]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: performance-review-inputs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/review-inputs
+      - uses: actions/download-artifact@v4
+        with:
+          name: performance-review-manifests-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/review-manifests
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: performance-review-*-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/review-raw
+          merge-multiple: false
+      - name: Locate raw review archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" > "$RUNNER_TEMP/review-artifacts.json"
+      - name: Reconcile both original reports
+        run: |
+          python3 -B benchmarks/actions_review.py collect "$RUNNER_TEMP/review-inputs" \
+            "$RUNNER_TEMP/review-manifests" "$RUNNER_TEMP/review-raw" "$RUNNER_TEMP/review-report" \
+            --artifact-index "$RUNNER_TEMP/review-artifacts.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: performance-review-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/review-report
+          if-no-files-found: error
+          retention-days: 90

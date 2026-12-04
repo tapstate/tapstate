@@ -575,8 +575,12 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
     }
 
     private static Document transformDocument(PipelineDraft.Transform transform) {
-        return new Document("id", transform.id()).append("type", transform.type())
+        Document document = new Document("id", transform.id()).append("type", transform.type())
                 .append("fields", new Document(transform.fields()));
+        if (transform.softDelete() != null) {
+            document.append("softDelete", transform.softDelete());
+        }
+        return document;
     }
 
     private static PipelineDraft.Graph graph(Document document) {
@@ -657,7 +661,8 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
         }
         return values.stream().map(item -> {
             Document document = asDocument(item);
-            return new PipelineDraft.Transform(document.getString("id"), document.getString("type"), map(document.get("fields")));
+            return new PipelineDraft.Transform(document.getString("id"), document.getString("type"),
+                    map(document.get("fields")), document.getString("softDelete"));
         }).toList();
     }
 
