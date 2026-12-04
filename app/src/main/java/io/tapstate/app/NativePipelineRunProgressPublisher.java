@@ -4,11 +4,14 @@ import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore.Execution;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
+import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.core.lifecycle.PipelineRunProgress;
 import io.tapstate.core.lifecycle.PipelineRunStage;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.runtime.engine.Engine;
+import io.tapstate.runtime.scheduler.ScopedPipelineStateStore;
 import io.tapstate.runtime.srs.ChangeStreamReadyObserver;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
@@ -22,6 +25,7 @@ import io.tapstate.spi.store.WorkloadOwner;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -62,6 +66,12 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     private final LinkedHashMap<Object, Boolean> recorded = new LinkedHashMap<>(128, 0.75f, true);
     private final LinkedHashMap<BindingKey, Binding> pendingBindings = new LinkedHashMap<>();
     private boolean prepared;
+    private PipelineOutcomeReceipts outcomes;
+
+    NativePipelineRunProgressPublisher withOutcomes(PipelineOutcomeReceipts value) {
+        outcomes = value;
+        return this;
+    }
 
     NativePipelineRunProgressPublisher(MongoCacheDomain cache, CacheBusinessScope scope, PipelineIntentStore intents,
             Runnable active, HazelcastInstance member, Engine engine) {
@@ -73,6 +83,22 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         this.engine = engine;
         member.getUserContext().put(ChangeStreamReadyObserver.USER_CONTEXT_KEY, cdcObserver);
         writer.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+    }
+
+    @Override public void retainPipelines(Set<String> pipelineIds) {
+        if (outcomes != null) outcomes.retain(pipelineIds);
+    }
+
+    @Override public void observeTransitions(PipelineIntentScope pipeline, ScopedPipelineStateStore store) {
+        if (outcomes != null) store.onCommittedCheckpoint(checkpoint -> reportTerminal(pipeline, checkpoint));
+    }
+
+    private void reportTerminal(PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
+        switch (StateJson.parse(checkpoint.stateJson())) {
+            case COMPLETED -> outcomes.terminal(pipeline, "task_run_success", checkpoint.epoch(), checkpoint.touchTime());
+            case FAILED -> outcomes.terminal(pipeline, "task_run_failed", checkpoint.epoch(), checkpoint.touchTime());
+            default -> { }
+        }
     }
 
     @Override public long startRevision(PipelineIntentSnapshot intent) {
@@ -91,9 +117,13 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
                 || event.stage() == PipelineRunStage.INITIAL_LOAD_COMPLETED;
         Object key = reached ? new EventKey(event.intent().scope(), event.claim(),
                 List.of(event.intent().intentRevision(), event.stage())) : event;
+        // A live Jet completion proves the job ran but gives no RUNNING transition time.
+        // Timestamp that observation for analytics before queuing it; keep the progress milestone time unknown.
+        Instant activationObservedAt = reached && event.stage() == PipelineRunStage.ENGINE_RUNNING
+                ? Objects.requireNonNullElseGet(event.at(), Instant::now) : null;
         offer(key, reached, engineStage ? 4 : 0,
                 () -> update(event.intent(), event.claim(), event.startRevision(),
-                        engineStage ? Execution.REQUIRE_BOUND : Execution.KEEP, event::applyTo));
+                        engineStage ? Execution.REQUIRE_BOUND : Execution.KEEP, event::applyTo, false, activationObservedAt));
     }
 
     @Override public void bind(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long startRevision,
@@ -123,11 +153,11 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
             case COMPLETED -> offer(new EventKey(intent.scope(), claim, PipelineRunStage.RUN_COMPLETED), true, 2,
                     () -> update(intent, claim, 0, Execution.REQUIRE_BOUND,
                             progress -> progress.reach(PipelineRunStage.ENGINE_RUNNING, null)
-                                    .reach(PipelineRunStage.RUN_COMPLETED, at)));
+                                    .reach(PipelineRunStage.RUN_COMPLETED, at), false, null));
             case STOPPED, FAILED -> offer(new EventKey(intent.scope(), claim, List.of(intent.intentRevision(), observation.state())),
                     true, 2, () -> update(intent, claim, 0, Execution.KEEP,
                             observation.state() == PipelineState.FAILED ? PipelineRunProgress::markRunFailed : PipelineRunProgress::inactive,
-                            true));
+                            true, null));
             default -> { }
         }
     }
@@ -152,11 +182,11 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
 
     private boolean update(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long originalStart,
             Execution execution, UnaryOperator<PipelineRunProgress> change) {
-        return update(intent, claim, originalStart, execution, change, false);
+        return update(intent, claim, originalStart, execution, change, false, null);
     }
 
     private boolean update(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long originalStart,
-            Execution execution, UnaryOperator<PipelineRunProgress> change, boolean terminal) {
+            Execution execution, UnaryOperator<PipelineRunProgress> change, boolean terminal, Instant activatedAt) {
         var key = new BindingKey(intent.scope(), claim);
         Binding binding;
         synchronized (pendingBindings) {
@@ -192,6 +222,9 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
                 binding == null || terminal ? execution : Execution.BIND,
                 binding == null ? change : previous -> change.apply(binding.applyTo(previous, terminal)));
         if (written && binding != null) synchronized (pendingBindings) { pendingBindings.remove(key, binding); }
+        if (written && outcomes != null && activatedAt != null) {
+            outcomes.activate(intent.scope(), activatedAt);
+        }
         return written;
     }
 
