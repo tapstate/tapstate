@@ -34,6 +34,7 @@ public final class HistoryAggregator {
     public static final String BYTES_OUT = "bytes.out";
 
     private static final int INTERNAL_SCALE = 30;
+    private static final int MAX_STARTUP_MARKERS = 8;
     private static final BigDecimal NANOS_PER_SECOND = BigDecimal.valueOf(1_000_000_000L);
 
     /** One completed point and the stateless position from which a later page recomputes. */
@@ -76,6 +77,7 @@ public final class HistoryAggregator {
     private final List<EmittedGap> gaps = new ArrayList<>();
 
     private Entry previous;
+    private final List<Entry> startupMarkers = new ArrayList<>();
     private RawCounterStart previousCounterStart;
     private boolean skipFirstCdc;
     private Bucket active;
@@ -127,19 +129,45 @@ public final class HistoryAggregator {
 
     /** Adds one in-window sample. Calls may span any number of store pages. */
     public void add(Entry current) {
-        add(current, false);
-    }
-
-    void add(Entry current, boolean continuousStartup) {
         Objects.requireNonNull(current, "current");
-        if (previous != null && compare(previous.key(), current.key()) >= 0) {
+        Entry last = startupMarkers.isEmpty() ? previous : startupMarkers.getLast();
+        if (last != null && compare(last.key(), current.key()) >= 0) {
             throw new IllegalStateException("rate-history entries are not in stable ascending order");
         }
+        if (canDefer(current.sample())) {
+            startupMarkers.add(current);
+            return;
+        }
+        settleStartup(current);
+        if (!full()) addMeasured(current);
+    }
+
+    private boolean canDefer(RateSample sample) {
+        return previous != null && startupMarkers.size() < MAX_STARTUP_MARKERS
+                && verifiedZero(previous.sample()) && startupIdentityOnly(sample, previous.sample().startupEvidence())
+                && !previous.sample().observedAt().isBefore(from)
+                && !counterBoundary.isGap(previous.sample().observedAt(), sample.observedAt());
+    }
+
+    private void settleStartup(Entry next) {
+        if (startupMarkers.isEmpty()) return;
+        // Identity markers contain no plotted readings. Keep the confirmed interval in bucket order.
+        if (next == null || counterBoundary.isGap(previous.sample().observedAt(), next.sample().observedAt())
+                || startupBaseline(previous.sample(), next.sample(), from, null) == null) {
+            for (Entry marker : startupMarkers) {
+                if (full()) break;
+                addMeasured(marker);
+            }
+        }
+        startupMarkers.clear();
+    }
+
+    private void addMeasured(Entry current) {
         if (previous == null) {
             counterBoundary.advance(null, current.sample());
             addFrame(current, cdcForFrame(null, current.sample(), null));
         } else {
-            processPair(previous, current, true, continuousStartup);
+            processPair(previous, current, true);
         }
         previous = current;
         previousCounterStart = counterBoundary.cursorStart();
@@ -151,15 +179,12 @@ public final class HistoryAggregator {
      * its readings and key are never output or treated as consumed.
      */
     public Projection finish(Entry successor) {
-        return finish(successor, false);
-    }
-
-    Projection finish(Entry successor, boolean continuousStartup) {
+        settleStartup(successor);
         if (!full() && successor != null && previous != null) {
             if (compare(previous.key(), successor.key()) >= 0) {
                 throw new IllegalStateException("a history successor does not follow the last sample");
             }
-            processPair(previous, successor, false, continuousStartup);
+            processPair(previous, successor, false);
         }
         if (!full() && active != null && previous != null) {
             flush(previous.key(), min(to, max(resumeFrom, active.end)));
@@ -172,7 +197,11 @@ public final class HistoryAggregator {
         return emitted.size() >= outputCeiling;
     }
 
-    private void processPair(Entry left, Entry right, boolean includeRightFrame, boolean continuousStartup) {
+    int bufferedStartupSamples() {
+        return startupMarkers.size();
+    }
+
+    private void processPair(Entry left, Entry right, boolean includeRightFrame) {
         RateSample a = left.sample();
         RateSample b = right.sample();
         Duration elapsed = Duration.between(a.observedAt(), b.observedAt());
@@ -180,7 +209,7 @@ public final class HistoryAggregator {
             throw new IllegalStateException("rate-history time moved backwards");
         }
 
-        StartReason boundary = counterBoundary.advance(a, b, continuousStartup);
+        StartReason boundary = counterBoundary.advance(a, b);
         Instant startup = startupBaseline(a, b, from, boundary);
         if (boundary != null) {
             // A cursor past the verified interval start has already emitted the reset on an earlier slice.
@@ -272,12 +301,8 @@ public final class HistoryAggregator {
         }
 
         StartReason advance(RateSample left, RateSample right) {
-            return advance(left, right, false);
-        }
-
-        StartReason advance(RateSample left, RateSample right, boolean continuousStartup) {
             Instant start = right.countingSince();
-            if (!continuousStartup && left != null && isGap(left.observedAt(), right.observedAt())) {
+            if (left != null && isGap(left.observedAt(), right.observedAt())) {
                 lastKnownStart = start;
                 earlierStart = null;
                 return StartReason.GAP;

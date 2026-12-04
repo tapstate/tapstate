@@ -180,146 +180,163 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                 assertRates(points(response), resolution, "bytesOut", BigDecimal.valueOf(bytes));
             }
 
-            var previousId = new Document("_id", previous.get("_id"));
-            var otherExecution = new Document(previous.get("startupEvidence", Document.class));
-            otherExecution.append("executionId", otherExecution.getLong("executionId") ^ 1L);
-            for (var update : List.of(new Document("$unset", new Document("startupEvidence", 1)),
-                    new Document("$set", new Document("startupEvidence", otherExecution)))) {
-                assertThat(history.updateOne(previousId, update).getModifiedCount()).isEqualTo(1);
-                for (String resolution : List.of("raw", "PT5M")) {
-                    var response = history(client, server.baseUrl(), control.credential(), from, end.plusMillis(1), resolution);
-                    assertThat((List<?>) response.get("gaps")).isEmpty();
-                    assertThat(((List<?>) response.get("segments")).stream().map(Map.class::cast)
-                            .map(segment -> segment.get("startReason")))
-                            .as("%s segment reasons without matching startup evidence", resolution)
-                            .containsExactly("WINDOW_START");
-                    // RAW can also return the measured idle interval that ends at the selected baseline.
-                    var startupPoints = points(response).stream()
-                            .filter(point -> Instant.parse(point.get("intervalEnd").toString()).isAfter(from)).toList();
-                    assertThat(startupPoints).isNotEmpty().allSatisfy(point -> {
-                        assertThat(point.get("recordsOut")).as("%s records rate without matching proof", resolution).isNull();
-                        assertThat(point.get("bytesOut")).as("%s bytes rate without matching proof", resolution).isNull();
-                    });
-                }
-            }
+            assertStartupProofRequired(client, server.baseUrl(), control.credential(), history, previous, from, end);
+            assertRetainedCounterHistory(client, server.baseUrl(), control.credential(), history, filter, stopped, from);
+        }
+    }
 
-            // Replay retained samples in the same pipeline scope, before the live startup observations.
-            Instant replayBucket = Instant.ofEpochSecond(Math.floorDiv(from.getEpochSecond(), 300) * 300 - 600);
-            // The verified reset interval straddles the next five-minute bucket boundary.
-            Instant replay = replayBucket.plusSeconds(195);
-            Instant resumed = replay.plusSeconds(120);
-            var scope = stopped.get("scope", Document.class);
-            history.insertMany(List.of(
-                    new RateSample(PIPELINE, replay, Map.of("records.out", 100L, "bytes.out", 1_000L), Map.of(), replay),
-                    new RateSample(PIPELINE, replay.plusSeconds(60), Map.of("recordCount", 0L), Map.of(), null),
-                    new RateSample(PIPELINE, resumed, Map.of("records.out", 10L, "bytes.out", 100L), Map.of(), resumed),
-                    new RateSample(PIPELINE, resumed.plusSeconds(60),
-                            Map.of("records.out", 20L, "bytes.out", 200L), Map.of(), resumed))
-                    .stream().map(sample -> MongoRateHistoryStore.toDocument(sample).append("scope", scope)).toList());
+    private static void assertStartupProofRequired(HttpClient client, URI base, String token,
+            MongoCollection<Document> history, Document previous, Instant from, Instant end) throws Exception {
+        var previousId = new Document("_id", previous.get("_id"));
+        var otherExecution = new Document(previous.get("startupEvidence", Document.class));
+        otherExecution.append("executionId", otherExecution.getLong("executionId") ^ 1L);
+        for (var update : List.of(new Document("$unset", new Document("startupEvidence", 1)),
+                new Document("$set", new Document("startupEvidence", otherExecution)))) {
+            assertThat(history.updateOne(previousId, update).getModifiedCount()).isEqualTo(1);
             for (String resolution : List.of("raw", "PT5M")) {
-                var response = history(client, server.baseUrl(), control.credential(), replay, resumed.plusSeconds(61), resolution);
+                var response = history(client, base, token, from, end.plusMillis(1), resolution);
                 assertThat((List<?>) response.get("gaps")).isEmpty();
                 assertThat(((List<?>) response.get("segments")).stream().map(Map.class::cast)
                         .map(segment -> segment.get("startReason")))
-                        .as("%s segment reasons after the counter restarts", resolution)
-                        .containsExactly("WINDOW_START", "COUNTER_RESET");
-                assertRates(points(response), resolution, "recordsOut", BigDecimal.TEN);
-                assertRates(points(response), resolution, "bytesOut", BigDecimal.valueOf(100));
+                        .as("%s segment reasons without matching startup evidence", resolution)
+                        .containsExactly("WINDOW_START");
+                // RAW can also return the measured idle interval that ends at the selected baseline.
+                var startupPoints = points(response).stream()
+                        .filter(point -> Instant.parse(point.get("intervalEnd").toString()).isAfter(from)).toList();
+                assertThat(startupPoints).isNotEmpty().allSatisfy(point -> {
+                    assertThat(point.get("recordsOut")).as("%s records rate without matching proof", resolution).isNull();
+                    assertThat(point.get("bytesOut")).as("%s bytes rate without matching proof", resolution).isNull();
+                });
             }
-
-            Instant restartOrigin = resumed.minusSeconds(30);
-            var restartIdentity = new Document("jobId", 1L).append("executionId", 2L);
-            assertThat(history.updateOne(new Document(filter).append("observedAt", Date.from(replay.plusSeconds(60))),
-                    new Document("$set", new Document("startupEvidence", restartIdentity))).getModifiedCount()).isOne();
-            var restartEvidence = new Document(restartIdentity).append("zeroAt", Date.from(restartOrigin));
-            assertThat(history.updateOne(new Document(filter).append("observedAt", Date.from(resumed)),
-                    new Document("$set", new Document("startupEvidence", restartEvidence))).getModifiedCount()).isOne();
-            for (String resolution : List.of("raw", "PT5M")) {
-                var response = history(client, server.baseUrl(), control.credential(), replay, resumed.plusSeconds(61), resolution);
-                assertThat((List<?>) response.get("gaps")).isEmpty();
-                var segments = ((List<?>) response.get("segments")).stream().map(Map.class::cast).toList();
-                assertThat(segments).extracting(segment -> segment.get("startReason"))
-                        .containsExactly("WINDOW_START", "COUNTER_RESET");
-                assertRates(points(response), resolution, "recordsOut", BigDecimal.valueOf(20));
-                assertRates(points(response), resolution, "bytesOut", BigDecimal.valueOf(200));
-                assertThat(Instant.parse(segments.getLast().get("intervalStart").toString())).isEqualTo(restartOrigin);
-            }
-
-            String aggregatePath = historyPath(replay, resumed.plusSeconds(61), "PT5M");
-            var expectedPoints = points(get(client, server.baseUrl(), control.credential(), aggregatePath));
-            assertThat(expectedPoints).hasSize(4);
-            var pagedPoints = new ArrayList<Map<?, ?>>();
-            var pageReasons = new ArrayList<Object>();
-            String aggregateCursor = null;
-            String cursorBeforeReset = null;
-            for (int page = 0; page < expectedPoints.size(); page++) {
-                var response = get(client, server.baseUrl(), control.credential(), aggregatePath + "&limit=1"
-                        + (aggregateCursor == null ? "" : "&cursor=" + aggregateCursor));
-                pagedPoints.addAll(points(response));
-                ((List<?>) response.get("segments")).forEach(segment ->
-                        pageReasons.add(((Map<?, ?>) segment).get("startReason")));
-                aggregateCursor = (String) response.get("nextCursor");
-                if (page == 1) cursorBeforeReset = aggregateCursor;
-            }
-            assertThat(aggregateCursor).isNull();
-            assertThat(pagedPoints).containsExactlyElementsOf(expectedPoints);
-            assertThat(pageReasons).containsExactly("WINDOW_START", "CONTINUATION", "COUNTER_RESET", "CONTINUATION");
-
-            String rawPath = historyPath(replay, resumed.plusSeconds(61), "raw") + "&limit=2";
-            var firstPage = get(client, server.baseUrl(), control.credential(), rawPath);
-            String cursor = (String) firstPage.get("nextCursor");
-            assertThat(cursor).isNotBlank();
-            // Age out the previous known start while retaining the exact page boundary.
-            assertThat(history.deleteOne(new Document(filter).append("observedAt", Date.from(replay)))
-                    .getDeletedCount()).isOne();
-            var continued = get(client, server.baseUrl(), control.credential(), rawPath + "&cursor=" + cursor);
-            assertThat(((List<?>) continued.get("segments")).stream().map(Map.class::cast)
-                    .map(segment -> segment.get("startReason")))
-                    .containsExactly("COUNTER_RESET");
-            assertThat(cursorBeforeReset).isNotBlank();
-            var aggregateContinued = get(client, server.baseUrl(), control.credential(), aggregatePath
-                    + "&limit=1&cursor=" + cursorBeforeReset);
-            assertThat(points(aggregateContinued)).isEqualTo(List.of(expectedPoints.get(2)));
-            assertThat(((List<?>) aggregateContinued.get("segments")).stream().map(Map.class::cast)
-                    .map(segment -> segment.get("startReason")))
-                    .as("aggregate segment after the earlier known sample has aged out")
-                    .containsExactly("COUNTER_RESET");
-
-            Instant unmeasuredAt = replayBucket.minusSeconds(600);
-            Instant origin = unmeasuredAt.plusSeconds(60);
-            Instant confirmedAt = origin.plusSeconds(60);
-            var pendingEvidence = new Document(stopped.get("startupEvidence", Document.class));
-            pendingEvidence.remove("zeroAt");
-            var confirmedEvidence = new Document(pendingEvidence).append("zeroAt", Date.from(origin));
-            history.insertMany(List.of(
-                    MongoRateHistoryStore.toDocument(
-                            new RateSample(PIPELINE, unmeasuredAt, Map.of("recordCount", 0L), Map.of(), null))
-                            .append("scope", scope),
-                    MongoRateHistoryStore.toDocument(
-                            new RateSample(PIPELINE, origin, Map.of("recordCount", 0L), Map.of(), null))
-                            .append("scope", scope).append("startupEvidence", pendingEvidence),
-                    MongoRateHistoryStore.toDocument(
-                            new RateSample(PIPELINE, confirmedAt, Map.of("records.out", 60L, "bytes.out", 600L),
-                                    Map.of(), origin))
-                            .append("scope", scope).append("startupEvidence", confirmedEvidence)));
-            for (String resolution : List.of("raw", "PT5M")) {
-                var response = history(client, server.baseUrl(), control.credential(), unmeasuredAt,
-                        confirmedAt.plusSeconds(1), resolution);
-                var startupPoints = points(response);
-                assertThat(startupPoints.stream().filter(point -> point.containsKey("recordsOut")).toList())
-                        .as("%s measured startup interval", resolution)
-                        .singleElement().satisfies(point -> {
-                            assertThat(Instant.parse(point.get("intervalStart").toString())).isEqualTo(origin);
-                            assertThat(Instant.parse(point.get("intervalEnd").toString())).isEqualTo(confirmedAt);
-                            assertThat(number(((Map<?, ?>) point.get("recordsOut")).get("averageRate")))
-                                    .isEqualByComparingTo("1");
-                        });
-                assertThat(startupPoints.getFirst().get("recordsOut")).isNull();
-                assertThat(startupPoints.getFirst().get("bytesOut")).isNull();
-            }
-            assertFirstBatchAfterRetainedZero(client, server.baseUrl(), control.credential(), history, scope,
-                    replayBucket.minusSeconds(1_200));
         }
+    }
+
+    private static void assertRetainedCounterHistory(HttpClient client, URI base, String token,
+            MongoCollection<Document> history, Document filter, Document stopped, Instant from) throws Exception {
+        // Replay retained samples in the same pipeline scope, before the live startup observations.
+        Instant replayBucket = Instant.ofEpochSecond(Math.floorDiv(from.getEpochSecond(), 300) * 300 - 600);
+        // The verified reset interval straddles the next five-minute bucket boundary.
+        Instant replay = replayBucket.plusSeconds(195);
+        Instant resumed = replay.plusSeconds(120);
+        var scope = stopped.get("scope", Document.class);
+        history.insertMany(List.of(
+                new RateSample(PIPELINE, replay, Map.of("records.out", 100L, "bytes.out", 1_000L), Map.of(), replay),
+                new RateSample(PIPELINE, replay.plusSeconds(60), Map.of("recordCount", 0L), Map.of(), null),
+                new RateSample(PIPELINE, resumed, Map.of("records.out", 10L, "bytes.out", 100L), Map.of(), resumed),
+                new RateSample(PIPELINE, resumed.plusSeconds(60),
+                        Map.of("records.out", 20L, "bytes.out", 200L), Map.of(), resumed))
+                .stream().map(sample -> MongoRateHistoryStore.toDocument(sample).append("scope", scope)).toList());
+        for (String resolution : List.of("raw", "PT5M")) {
+            var response = history(client, base, token, replay, resumed.plusSeconds(61), resolution);
+            assertThat((List<?>) response.get("gaps")).isEmpty();
+            assertThat(((List<?>) response.get("segments")).stream().map(Map.class::cast)
+                    .map(segment -> segment.get("startReason")))
+                    .as("%s segment reasons after the counter restarts", resolution)
+                    .containsExactly("WINDOW_START", "COUNTER_RESET");
+            assertRates(points(response), resolution, "recordsOut", BigDecimal.TEN);
+            assertRates(points(response), resolution, "bytesOut", BigDecimal.valueOf(100));
+        }
+
+        Instant restartOrigin = resumed.minusSeconds(30);
+        var restartIdentity = new Document("jobId", 1L).append("executionId", 2L);
+        assertThat(history.updateOne(new Document(filter).append("observedAt", Date.from(replay.plusSeconds(60))),
+                new Document("$set", new Document("startupEvidence", restartIdentity))).getModifiedCount()).isOne();
+        var restartEvidence = new Document(restartIdentity).append("zeroAt", Date.from(restartOrigin));
+        assertThat(history.updateOne(new Document(filter).append("observedAt", Date.from(resumed)),
+                new Document("$set", new Document("startupEvidence", restartEvidence))).getModifiedCount()).isOne();
+        for (String resolution : List.of("raw", "PT5M")) {
+            var response = history(client, base, token, replay, resumed.plusSeconds(61), resolution);
+            assertThat((List<?>) response.get("gaps")).isEmpty();
+            var segments = ((List<?>) response.get("segments")).stream().map(Map.class::cast).toList();
+            assertThat(segments).extracting(segment -> segment.get("startReason"))
+                    .containsExactly("WINDOW_START", "COUNTER_RESET");
+            assertRates(points(response), resolution, "recordsOut", BigDecimal.valueOf(20));
+            assertRates(points(response), resolution, "bytesOut", BigDecimal.valueOf(200));
+            assertThat(Instant.parse(segments.getLast().get("intervalStart").toString())).isEqualTo(restartOrigin);
+        }
+        assertHistoryPaginationSurvivesAgedOutStart(client, base, token, history, filter, replay, resumed);
+        assertFirstMeasuredStartupInterval(client, base, token, history, scope, stopped, replayBucket);
+    }
+
+    private static void assertHistoryPaginationSurvivesAgedOutStart(HttpClient client, URI base, String token,
+            MongoCollection<Document> history, Document filter, Instant replay, Instant resumed) throws Exception {
+        String aggregatePath = historyPath(replay, resumed.plusSeconds(61), "PT5M");
+        var expectedPoints = points(get(client, base, token, aggregatePath));
+        assertThat(expectedPoints).hasSize(4);
+        var pagedPoints = new ArrayList<Map<?, ?>>();
+        var pageReasons = new ArrayList<Object>();
+        String aggregateCursor = null;
+        String cursorBeforeReset = null;
+        for (int page = 0; page < expectedPoints.size(); page++) {
+            var response = get(client, base, token, aggregatePath + "&limit=1"
+                    + (aggregateCursor == null ? "" : "&cursor=" + aggregateCursor));
+            pagedPoints.addAll(points(response));
+            ((List<?>) response.get("segments")).forEach(segment ->
+                    pageReasons.add(((Map<?, ?>) segment).get("startReason")));
+            aggregateCursor = (String) response.get("nextCursor");
+            if (page == 1) cursorBeforeReset = aggregateCursor;
+        }
+        assertThat(aggregateCursor).isNull();
+        assertThat(pagedPoints).containsExactlyElementsOf(expectedPoints);
+        assertThat(pageReasons).containsExactly("WINDOW_START", "CONTINUATION", "COUNTER_RESET", "CONTINUATION");
+
+        String rawPath = historyPath(replay, resumed.plusSeconds(61), "raw") + "&limit=2";
+        var firstPage = get(client, base, token, rawPath);
+        String cursor = (String) firstPage.get("nextCursor");
+        assertThat(cursor).isNotBlank();
+        // Age out the previous known start while retaining the exact page boundary.
+        assertThat(history.deleteOne(new Document(filter).append("observedAt", Date.from(replay)))
+                .getDeletedCount()).isOne();
+        var continued = get(client, base, token, rawPath + "&cursor=" + cursor);
+        assertThat(((List<?>) continued.get("segments")).stream().map(Map.class::cast)
+                .map(segment -> segment.get("startReason")))
+                .containsExactly("COUNTER_RESET");
+        assertThat(cursorBeforeReset).isNotBlank();
+        var aggregateContinued = get(client, base, token, aggregatePath
+                + "&limit=1&cursor=" + cursorBeforeReset);
+        assertThat(points(aggregateContinued)).isEqualTo(List.of(expectedPoints.get(2)));
+        assertThat(((List<?>) aggregateContinued.get("segments")).stream().map(Map.class::cast)
+                .map(segment -> segment.get("startReason")))
+                .as("aggregate segment after the earlier known sample has aged out")
+                .containsExactly("COUNTER_RESET");
+    }
+
+    private static void assertFirstMeasuredStartupInterval(HttpClient client, URI base, String token,
+            MongoCollection<Document> history, Document scope, Document stopped, Instant replayBucket) throws Exception {
+        Instant unmeasuredAt = replayBucket.minusSeconds(600);
+        Instant origin = unmeasuredAt.plusSeconds(60);
+        Instant confirmedAt = origin.plusSeconds(60);
+        var pendingEvidence = new Document(stopped.get("startupEvidence", Document.class));
+        pendingEvidence.remove("zeroAt");
+        var confirmedEvidence = new Document(pendingEvidence).append("zeroAt", Date.from(origin));
+        history.insertMany(List.of(
+                MongoRateHistoryStore.toDocument(
+                        new RateSample(PIPELINE, unmeasuredAt, Map.of("recordCount", 0L), Map.of(), null))
+                        .append("scope", scope),
+                MongoRateHistoryStore.toDocument(
+                        new RateSample(PIPELINE, origin, Map.of("recordCount", 0L), Map.of(), null))
+                        .append("scope", scope).append("startupEvidence", pendingEvidence),
+                MongoRateHistoryStore.toDocument(
+                        new RateSample(PIPELINE, confirmedAt, Map.of("records.out", 60L, "bytes.out", 600L),
+                                Map.of(), origin))
+                        .append("scope", scope).append("startupEvidence", confirmedEvidence)));
+        for (String resolution : List.of("raw", "PT5M")) {
+            var response = history(client, base, token, unmeasuredAt,
+                    confirmedAt.plusSeconds(1), resolution);
+            var startupPoints = points(response);
+            assertThat(startupPoints.stream().filter(point -> point.containsKey("recordsOut")).toList())
+                    .as("%s measured startup interval", resolution)
+                    .singleElement().satisfies(point -> {
+                        assertThat(Instant.parse(point.get("intervalStart").toString())).isEqualTo(origin);
+                        assertThat(Instant.parse(point.get("intervalEnd").toString())).isEqualTo(confirmedAt);
+                        assertThat(number(((Map<?, ?>) point.get("recordsOut")).get("averageRate")))
+                                .isEqualByComparingTo("1");
+                    });
+            assertThat(startupPoints.getFirst().get("recordsOut")).isNull();
+            assertThat(startupPoints.getFirst().get("bytesOut")).isNull();
+        }
+        assertFirstBatchAfterRetainedZero(client, base, token, history, scope,
+                replayBucket.minusSeconds(1_200));
     }
 
     private static void assertFirstBatchAfterRetainedZero(HttpClient client, URI base, String token,

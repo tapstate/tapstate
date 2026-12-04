@@ -135,18 +135,22 @@ final class ValidationInitialLoadState {
         if (invalidOutput || !unavailable.isEmpty() || snapshotRoutes == 0 || started.size() != writers.size()) return null;
         if (finalOutput == null && measuredRoutes == snapshotRoutes && landed.size() == snapshotRoutes
                 && producers.size() == expected.size() && status(original.writers().byOutput().keySet()).state() == State.READY) {
-            long at = 0, rows = 0, bytes = 0, cdcCount = 0, cdcMillis = 0;
+            long at = 0;
+            long rows = 0;
+            long outputBytes = 0;
+            long cdcCount = 0;
+            long cdcMillis = 0;
             for (var writer : confirmedOutput.entrySet()) {
                 var sample = writer.getValue();
                 if (sample.atMillis() < started.get(writer.getKey()) || sample.rows() < 0 || sample.bytes() < 0
                         || sample.cdcCount() < 0 || sample.cdcMillis() < 0) return null;
                 at = Math.max(at, sample.atMillis());
                 rows += sample.rows();
-                bytes += sample.bytes();
+                outputBytes += sample.bytes();
                 cdcCount += sample.cdcCount();
                 cdcMillis += sample.cdcMillis();
             }
-            if (at > lastStart) finalOutput = new SinkAck.Output(at, rows, bytes, cdcCount, cdcMillis);
+            if (at > lastStart) finalOutput = new SinkAck.Output(at, rows, outputBytes, cdcCount, cdcMillis);
         }
         return new OutputWindow(firstStart, lastStart, finalOutput);
     }
@@ -161,24 +165,49 @@ final class ValidationInitialLoadState {
         var needed = new HashMap<String, Set<String>>();
         for (String output : selected) original.writers().byOutput().get(output).forEach((stream, ids) -> needed.computeIfAbsent(stream, ignored -> new HashSet<>()).addAll(ids));
         for (var stream : needed.entrySet()) {
-            if (unavailable.containsKey(stream.getKey())) return new Status(State.UNAVAILABLE, unavailable.get(stream.getKey()));
-            var known = producers.get(stream.getKey());
-            if (known == null || known.size() != expected.get(stream.getKey())) return new Status(State.WAITING, "initial.source-starting");
-            Long epoch = null; boolean noInitial = false;
-            for (var source : known.values()) {
-                if (source.mode() == Mode.UNKNOWN) return new Status(State.UNAVAILABLE, "initial.source-unproven");
-                if (source.mode() == Mode.NO_INITIAL_LOAD) noInitial = true;
-                else if (epoch == null) epoch = source.epoch();
-                else if (epoch.longValue() != source.epoch()) return new Status(State.UNAVAILABLE, "initial.source-epoch-changed");
-            }
-            if (noInitial && epoch != null) return new Status(State.UNAVAILABLE, "initial.mixed-source-obligation");
-            for (String writer : stream.getValue()) {
-                if (!started.containsKey(writer)) return new Status(State.WAITING, "initial.writer-starting");
-                Long actual = landed.get(new Bound(stream.getKey(), writer));
-                if (epoch == null) { if (actual != null) return new Status(State.UNAVAILABLE, "initial.unexpected-load"); }
-                else if (actual == null) return new Status(State.WAITING, "initial.snapshot-landing");
-                else if (!actual.equals(epoch)) return new Status(State.UNAVAILABLE, "initial.bound-epoch-changed");
-            }
+            var status = streamStatus(stream.getKey(), stream.getValue());
+            if (status.state() != State.READY) return status;
+        }
+        return new Status(State.READY, null);
+    }
+
+    private Status streamStatus(String stream, Set<String> selectedWriters) {
+        if (unavailable.containsKey(stream)) return new Status(State.UNAVAILABLE, unavailable.get(stream));
+        var known = producers.get(stream);
+        if (known == null || known.size() != expected.get(stream)) return new Status(State.WAITING, "initial.source-starting");
+        var obligation = sourceObligation(known.values());
+        if (obligation.failure() != null) return new Status(State.UNAVAILABLE, obligation.failure());
+        for (String writer : selectedWriters) {
+            var status = writerStatus(stream, writer, obligation.epoch());
+            if (status.state() != State.READY) return status;
+        }
+        return new Status(State.READY, null);
+    }
+
+    private record SourceObligation(Long epoch, String failure) {}
+
+    private static SourceObligation sourceObligation(Collection<Source> sources) {
+        Long epoch = null;
+        boolean noInitial = false;
+        for (var source : sources) {
+            if (source.mode() == Mode.UNKNOWN) return new SourceObligation(null, "initial.source-unproven");
+            if (source.mode() == Mode.NO_INITIAL_LOAD) noInitial = true;
+            else if (epoch == null) epoch = source.epoch();
+            else if (epoch.longValue() != source.epoch()) return new SourceObligation(null, "initial.source-epoch-changed");
+        }
+        if (noInitial && epoch != null) return new SourceObligation(null, "initial.mixed-source-obligation");
+        return new SourceObligation(epoch, null);
+    }
+
+    private Status writerStatus(String stream, String writer, Long epoch) {
+        if (!started.containsKey(writer)) return new Status(State.WAITING, "initial.writer-starting");
+        Long actual = landed.get(new Bound(stream, writer));
+        if (epoch == null) {
+            if (actual != null) return new Status(State.UNAVAILABLE, "initial.unexpected-load");
+        } else if (actual == null) {
+            return new Status(State.WAITING, "initial.snapshot-landing");
+        } else if (!actual.equals(epoch)) {
+            return new Status(State.UNAVAILABLE, "initial.bound-epoch-changed");
         }
         return new Status(State.READY, null);
     }

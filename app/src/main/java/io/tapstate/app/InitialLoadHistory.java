@@ -8,10 +8,10 @@ import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.runtime.engine.Engine;
 import io.tapstate.runtime.engine.JetLiveExecution;
 import io.tapstate.runtime.scheduler.RateSampler;
+import io.tapstate.spi.store.ResumeMetrics;
 import io.tapstate.spi.store.StateStore;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Map;
 
 /** Publishes proven endpoints through the ordinary bounded history writer. */
 final class InitialLoadHistory {
@@ -112,7 +112,7 @@ final class InitialLoadHistory {
     private boolean hasCarriedCounters(ExecutionFence fence) {
         if (engine.hasOrdinaryResume(fence.pipelineId())) return true;
         return cache.pipelineStates(fence.scope()) instanceof StateStore.MetricReader metrics
-                && metrics.readForMetrics(fence.pipelineId()).map(reading -> reading.applied())
+                && metrics.readForMetrics(fence.pipelineId()).map(ResumeMetrics.Checkpoint::applied)
                         .filter(binding -> fence.equals(new ExecutionFence(fence.scope(), binding.fence()))).isPresent();
     }
 

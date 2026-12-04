@@ -44,6 +44,8 @@ public final class RateSampler {
     private static final String DRIVEN = "recordCount";
     private static final String LAG_PREFIX = "lag.";
     private static final String RECORDS_FACT = "tapstate.pipeline.records";
+    private static final String RECORDS_OUT = "records.out";
+    private static final String BYTES_OUT = "bytes.out";
 
     private final RateHistoryStore history;
     private final Duration interval;
@@ -196,9 +198,9 @@ public final class RateSampler {
         }
         Instant since = countingSince(observation.facts());
         if (since == null && startupEvidence != null && startupEvidence.zeroAt() != null
-                && !counters.containsKey("records.out") && !counters.containsKey("bytes.out")) {
-            counters.put("records.out", 0L);
-            counters.put("bytes.out", 0L);
+                && !counters.containsKey(RECORDS_OUT) && !counters.containsKey(BYTES_OUT)) {
+            counters.put(RECORDS_OUT, 0L);
+            counters.put(BYTES_OUT, 0L);
         }
         if (counters.isEmpty() && lag.isEmpty()) {
             return null;
@@ -210,7 +212,7 @@ public final class RateSampler {
     /** A confirmed output sample for the same cumulative series used by ordinary observations. */
     public static RateSample outputBoundary(String pipeline, Instant at, Instant countingSince,
             RateSample.StartupEvidence evidence, long rows, long bytes, CdcDeliveryTotals cdc) {
-        return new RateSample(pipeline, at, Map.of("records.out", rows, "bytes.out", bytes,
+        return new RateSample(pipeline, at, Map.of(RECORDS_OUT, rows, BYTES_OUT, bytes,
                 CdcDeliveryTotals.COUNT_METRIC, cdc.count(), CdcDeliveryTotals.TOTAL_MILLIS_METRIC, cdc.totalMillis()),
                 Map.of(), countingSince, evidence);
     }

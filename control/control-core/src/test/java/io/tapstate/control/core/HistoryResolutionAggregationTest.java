@@ -188,7 +188,7 @@ class HistoryResolutionAggregationTest {
     @EnumSource(value = HistoryResolution.class, names = {"RAW", "PT5M"})
     void aProvenStartupIntervalSurvivesIdentityOnlySamplesAndPagination(HistoryResolution resolution) {
         Instant zeroAt = Instant.parse("2026-09-21T10:04:40Z");
-        Instant confirmedAt = zeroAt.plusSeconds(135);
+        Instant confirmedAt = zeroAt.plusSeconds(110);
         Instant to = confirmedAt.plusSeconds(31);
         var pending = new RateSample.StartupEvidence(1, 2, null);
         var verified = new RateSample.StartupEvidence(1, 2, zeroAt);
@@ -196,7 +196,7 @@ class HistoryResolutionAggregationTest {
         store.add(new RateSample("orders", zeroAt, Map.of("records.out", 0L, "bytes.out", 0L,
                 CdcDeliveryTotals.COUNT_METRIC, 0L, CdcDeliveryTotals.TOTAL_MILLIS_METRIC, 0L),
                 Map.of(), null, verified));
-        for (int seconds : List.of(10, 25, 85)) {
+        for (int seconds = 10; seconds <= 80; seconds += 10) {
             store.add(new RateSample("orders", zeroAt.plusSeconds(seconds), Map.of("recordCount", 0L),
                     Map.of(), null, pending));
         }
@@ -220,9 +220,7 @@ class HistoryResolutionAggregationTest {
         assertThat(measured.stream().map(point -> point.bytesOut().delta()).reduce(BigDecimal.ZERO, BigDecimal::add))
                 .isEqualByComparingTo("120");
         if (resolution == HistoryResolution.RAW) {
-            assertThat(points(whole).get(1).recordsOut()).isNull();
-            assertThat(points(whole).get(2).recordsOut()).isNull();
-            assertThat(points(whole).get(3).recordsOut()).isNull();
+            assertThat(points(whole).subList(1, 9)).allSatisfy(point -> assertThat(point.recordsOut()).isNull());
             assertThat(points(whole).getLast().recordsOut()).isNull();
         }
         List<PipelineMetricsHistory.Point> paged = new ArrayList<>();
@@ -235,6 +233,38 @@ class HistoryResolutionAggregationTest {
         }
         assertThat(cursor).isNull();
         assertThat(paged).containsExactlyElementsOf(points(whole));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = HistoryResolution.class, names = {"RAW", "PT5M"})
+    void longIdentityOnlyHistoryKeepsItsOrdinaryQueryBudget(HistoryResolution resolution) {
+        Instant at = HistoryTestSupport.NOW.minus(Duration.ofHours(3));
+        var store = new HistoryTestSupport.MutableHistory();
+        var verified = new RateSample.StartupEvidence(1, 2, at);
+        var marker = new RateSample.StartupEvidence(1, 2, null);
+        store.add(new RateSample("orders", at, Map.of("records.out", 0L, "bytes.out", 0L),
+                Map.of(), null, verified));
+        int markerCount = resolution == HistoryResolution.RAW ? 122 : 82;
+        for (int minute = 1; minute <= markerCount; minute++) {
+            store.add(new RateSample("orders", at.plus(Duration.ofMinutes(minute)), Map.of("recordCount", 0L),
+                    Map.of(), null, marker));
+        }
+        Instant confirmedAt = at.plus(Duration.ofMinutes(markerCount + 1));
+        store.add(new RateSample("orders", confirmedAt, Map.of("records.out", 4L, "bytes.out", 120L),
+                Map.of(), at, verified));
+        var history = service(store, 16, 100);
+        int limit = resolution == HistoryResolution.RAW ? 1 : 400;
+        Instant to = confirmedAt.plusSeconds(1);
+        var response = history.query(new PipelineHistoryQuery("orders", at, to, resolution, limit, List.of(), null));
+        if (resolution == HistoryResolution.RAW) {
+            assertThat(response.nextCursor()).isNotNull();
+            response = history.query(new PipelineHistoryQuery("orders", at, to, resolution, limit, List.of(),
+                    response.nextCursor()));
+        }
+        assertThat(response.status()).isEqualTo(PipelineMetricsHistory.Status.OK);
+        assertThat(points(response)).isNotEmpty().allSatisfy(point -> {
+            assertThat(point.recordsOut() == null || point.recordsOut().delta().signum() == 0).isTrue();
+        });
     }
 
     @ParameterizedTest
