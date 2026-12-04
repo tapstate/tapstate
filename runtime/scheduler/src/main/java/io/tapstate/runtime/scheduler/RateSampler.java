@@ -12,6 +12,7 @@ import io.tapstate.spi.store.RateHistoryStore;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +47,7 @@ public final class RateSampler {
     private static final String RECORDS_FACT = "tapstate.pipeline.records";
     private static final String RECORDS_OUT = "records.out";
     private static final String BYTES_OUT = "bytes.out";
+    private static final Set<String> OUTPUT_COUNTERS = Set.of(RECORDS_OUT, BYTES_OUT);
 
     private final RateHistoryStore history;
     private final Duration interval;
@@ -198,7 +200,7 @@ public final class RateSampler {
         }
         Instant since = countingSince(observation.facts());
         if (since == null && startupEvidence != null && startupEvidence.zeroAt() != null
-                && !counters.containsKey(RECORDS_OUT) && !counters.containsKey(BYTES_OUT)) {
+                && Collections.disjoint(OUTPUT_COUNTERS, counters.keySet())) {
             counters.put(RECORDS_OUT, 0L);
             counters.put(BYTES_OUT, 0L);
         }

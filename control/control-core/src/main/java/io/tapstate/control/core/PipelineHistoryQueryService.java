@@ -170,35 +170,14 @@ public final class PipelineHistoryQueryService {
         aggregator.begin(predecessor, missingBaseline, cursorStart,
                 cursorStart == null ? earlierCounterStart(frozen, binding.pipelineId(), predecessor, cost) : null);
 
-        Key after = frozen.afterKey();
-        boolean storeHasMore = true;
-        int inWindowSamples = 0;
-        while (storeHasMore && !aggregator.full()) {
-            Page page = history.readPage(binding.pipelineId(), frozen.from(), frozen.to(), after, rawBatchSize);
-            cost.page(page, (predecessor == null ? 0 : 1) + aggregator.bufferedStartupSamples());
-            predecessor = null;
-            requireScanBudget(cost);
-            for (Entry entry : page.entries()) {
-                aggregator.add(entry);
-                inWindowSamples++;
-                after = entry.key();
-                if (aggregator.full()) {
-                    break;
-                }
-            }
-            storeHasMore = page.hasMore();
-            if (page.entries().isEmpty()) {
-                break;
-            }
-        }
-
-        if (inWindowSamples == 0 && frozen.afterKey() == null) {
+        AggregateScan scan = readAggregate(binding.pipelineId(), frozen, predecessor, aggregator, cost);
+        if (!scan.foundSamples() && frozen.afterKey() == null) {
             PipelineMetricsHistory empty = response(normalized, frozen, effective,
                     Status.NO_RETAINED_SAMPLES, List.of(), List.of(), List.of(), null);
             return measured(empty, cost);
         }
 
-        Entry successor = aggregator.full() || storeHasMore ? null : successor(binding.pipelineId(), frozen.to(), cost);
+        Entry successor = aggregator.full() || scan.storeHasMore() ? null : successor(binding.pipelineId(), frozen.to(), cost);
         HistoryAggregator.Projection all = aggregator.finish(successor);
         boolean hasMore = all.points().size() > binding.limit();
         List<Emitted> emitted = hasMore ? all.points().subList(0, binding.limit()) : all.points();
@@ -215,6 +194,31 @@ public final class PipelineHistoryQueryService {
                 segments, gaps, unavailable, next);
         cost.peakRawEntriesHeld = Math.max(cost.peakRawEntriesHeld, all.peakRawEntriesHeld());
         return measured(response, cost);
+    }
+
+    private record AggregateScan(boolean foundSamples, boolean storeHasMore) {}
+
+    private AggregateScan readAggregate(String pipeline, Frozen frozen, Entry predecessor,
+            HistoryAggregator aggregator, Cost cost) {
+        Key after = frozen.afterKey();
+        boolean storeHasMore = true;
+        boolean foundSamples = false;
+        int predecessorSlots = predecessor == null ? 0 : 1;
+        while (storeHasMore && !aggregator.full()) {
+            Page page = history.readPage(pipeline, frozen.from(), frozen.to(), after, rawBatchSize);
+            cost.page(page, predecessorSlots + aggregator.bufferedStartupSamples());
+            predecessorSlots = 0;
+            requireScanBudget(cost);
+            storeHasMore = page.hasMore();
+            if (page.entries().isEmpty()) break;
+            foundSamples = true;
+            for (Entry entry : page.entries()) {
+                aggregator.add(entry);
+                after = entry.key();
+                if (aggregator.full()) break;
+            }
+        }
+        return new AggregateScan(foundSamples, storeHasMore);
     }
 
     private static boolean missingCdcBaseline(Frozen frozen, Entry predecessor) {
@@ -443,7 +447,8 @@ public final class PipelineHistoryQueryService {
     }
 
     private static void addRawGap(RawFrame frame, int segment, Instant from, Instant to, List<EmittedGap> gaps) {
-        Instant start = max(from, frame.left().observedAt());
+        RateSample previous = Objects.requireNonNull(frame.left(), "a history gap requires a preceding sample");
+        Instant start = max(from, previous.observedAt());
         Instant end = min(to, frame.right().observedAt());
         if (start.isBefore(end)) gaps.add(new EmittedGap(segment, new Gap(start, end, GapReason.SAMPLE_GAP)));
     }
@@ -501,7 +506,7 @@ public final class PipelineHistoryQueryService {
 
         private boolean hasPositiveAfter(RawFrame frame) {
             RateSample anchor = frame.left();
-            if (!HistoryAggregator.verifiedZero(anchor)
+            if (anchor == null || !HistoryAggregator.verifiedZero(anchor)
                     || !HistoryAggregator.startupIdentityOnly(frame.right(), anchor.startupEvidence())) return false;
             Instant end = min(to, anchor.observedAt().plus(maxElapsed));
             if (anchor.observedAt().isBefore(from) || !frame.right().observedAt().isBefore(end)) return false;
