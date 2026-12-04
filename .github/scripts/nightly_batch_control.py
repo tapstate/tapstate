@@ -156,9 +156,9 @@ def legacy_scheduled_run_exists(repo, repository, due):
 def pending_dispatch(repo, workflow, query, matches, *, created_after, now=None):
     start = datetime.fromisoformat(created_after.replace('Z', '+00:00')).replace(microsecond=0)
     until = (now or datetime.now(timezone.utc)).replace(microsecond=0)
-    windows = [(start, max(start, until))]
-    while windows:
-        lower, upper = windows.pop()
+    incomplete = f'Cannot reconcile a truncated dispatch list for {workflow}'
+
+    def search(lower, upper):
         bounds = urlencode({**query, 'created': f'{lower.isoformat()}..{upper.isoformat()}', 'per_page': 100})
         seen = set()
         promised = 0
@@ -166,20 +166,31 @@ def pending_dispatch(repo, workflow, query, matches, *, created_after, now=None)
             result = chain.api(repo, f'actions/workflows/{workflow}/runs?{bounds}&page={page}')
             runs = result['workflow_runs']
             if any(run['status'] != 'completed' and matches(run) for run in runs):
-                return True
+                return True, set()
             promised = max(promised, result['total_count'])
             seen.update(run['id'] for run in runs)
-            if len(seen) >= promised:
-                break
-            if promised > 1000 and lower < upper:
+            if promised >= 1000:
+                if lower == upper:
+                    raise ValueError(incomplete)
                 seconds = int((upper - lower).total_seconds())
                 middle = lower + timedelta(seconds=seconds // 2)
-                windows.append((lower, middle))
-                windows.append((middle + timedelta(seconds=1), upper))
+                found, newer = search(middle + timedelta(seconds=1), upper)
+                if found:
+                    return True, set()
+                found, older = search(lower, middle)
+                if found:
+                    return True, set()
+                combined = newer | older
+                if len(combined) < promised or not seen <= combined:
+                    raise ValueError(incomplete)
+                return False, combined
+            if len(seen) >= promised:
+                return False, seen
+            if len(runs) < 100:
                 break
-            if len(runs) < 100 or page == 10:
-                raise ValueError(f'Cannot reconcile a truncated dispatch list for {workflow}')
-    return False
+        raise ValueError(incomplete)
+
+    return search(start, max(start, until))[0]
 
 
 def reconcile_slot(repo, repository, due, health_id):

@@ -542,11 +542,31 @@ class BatchRecoveryTest(unittest.TestCase):
         right = dict(second, total_count=1)
         left = {'total_count': 0, 'workflow_runs': []}
         capped = dict(first, total_count=1001)
-        with patch.object(chain, 'api', side_effect=[capped, right, left]) as read:
-            self.assertFalse(batch_control.pending_dispatch('o/r', 'nightly-batch.yml', {},
-                                                            lambda run: False, created_after=self.due.isoformat(),
+        with patch.object(chain, 'api', side_effect=[capped, right, left]) as read, \
+                self.assertRaisesRegex(ValueError, 'truncated'):
+            batch_control.pending_dispatch('o/r', 'nightly-batch.yml', {},
+                                           lambda run: False, created_after=self.due.isoformat(),
+                                           now=self.due + timedelta(seconds=10))
+        self.assertEqual(3, read.call_count)
+
+    def test_complete_split_dispatch_search_can_authorize_dispatch(self):
+        hits = [{'id': index, 'status': 'completed'} for index in range(1001)]
+        pages = [
+            {'total_count': 1001, 'workflow_runs': hits[:100]},
+            *[{'total_count': 501, 'workflow_runs': hits[i:i+100]} for i in range(500, 1001, 100)],
+            *[{'total_count': 500, 'workflow_runs': hits[i:i+100]} for i in range(0, 500, 100)],
+        ]
+        with patch.object(chain, 'api', side_effect=pages) as read:
+            self.assertFalse(batch_control.pending_dispatch('o/r', 'nightly-batch.yml', {}, lambda run: False,
+                                                            created_after=self.due.isoformat(),
                                                             now=self.due + timedelta(seconds=10)))
-            self.assertEqual(3, read.call_count)
+        self.assertEqual(len(pages), read.call_count)
+        changed_parent = dict(pages[0], workflow_runs=[dict(id=9000, status='completed'), *hits[1:100]])
+        with patch.object(chain, 'api', side_effect=[changed_parent, *pages[1:]]), \
+                self.assertRaisesRegex(ValueError, 'truncated'):
+            batch_control.pending_dispatch('o/r', 'nightly-batch.yml', {},
+                                           lambda run: False, created_after=self.due.isoformat(),
+                                           now=self.due + timedelta(seconds=10))
 
     def test_old_completed_slot_still_recovers_its_unclaimed_performance_handoff(self):
         now = self.due + timedelta(days=3)
