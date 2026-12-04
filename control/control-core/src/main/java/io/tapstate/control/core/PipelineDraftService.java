@@ -320,6 +320,9 @@ public final class PipelineDraftService {
                 Instant.now(clock), updatedBy, plan == null ? java.util.Map.of() : plan.workspacePreconditions());
         var written = store.publishWithGeneration(publication);
         PipelineDraftMutation outcome = written.mutation();
+        if (validation != null && outcome == PipelineDraftMutation.PUBLISHED && publication.expectedArtifactHash() == null) {
+            validation.publishedNewPipeline();
+        }
         List<ValidationDiagnostic> warnings = outcome == PipelineDraftMutation.PUBLISHED && planned != null
                 ? validation.refreshPublishedPipeline(pipelineId, planned.inputs(), written.stateGeneration()) : List.of();
         return new PublishResult(outcome, outcome == PipelineDraftMutation.PUBLISHED ? artifact : null,

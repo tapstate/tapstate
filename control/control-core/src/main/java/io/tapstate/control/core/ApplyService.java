@@ -114,6 +114,7 @@ public final class ApplyService {
     private final DeploymentProfile deploymentProfile;
     private final DslParser parser = new DslParser();
     private final CanonicalWriter writer = new CanonicalWriter();
+    private Runnable pipelineCreated = () -> {};
     private static final Set<String> SOURCE_PATCH_FIELDS = Set.of(
             "metadata", "config", "mode", "tables", "srs", "execution", "experimental");
     private static final String PRE_IMAGE = "preImage";
@@ -633,6 +634,8 @@ public final class ApplyService {
                 operation,
                 List.of(new AuditContext(principal, prepared.id(), expectedContentHash)),
                 () -> store.writeAll(List.of(write)));
+        if (outcome.appliedSuccessfully() && intent == ArtifactWrite.Intent.CREATE_ONLY
+                && prepared.resource() instanceof PipelineResource) pipelineCreated.run();
         return new ArtifactWriteResult(prepared, outcome);
     }
 
@@ -758,6 +761,15 @@ public final class ApplyService {
         }
     }
 
+    void publishedNewPipeline() {
+        pipelineCreated.run();
+    }
+
+    public ApplyService onPipelineCreated(Runnable listener) {
+        pipelineCreated = Objects.requireNonNull(listener);
+        return this;
+    }
+
     /**
      * Validates the batch (via {@link #plan}), then writes the changed set — created and updated
      * artifacts — into the store as one atomic batch, returning one outcome per artifact in submission
@@ -840,6 +852,11 @@ public final class ApplyService {
             }
             return new ApplyResult(outcomes, plan.warnings());
         });
+        for (var outcome : result.outcomes()) {
+            if ("pipeline".equals(outcome.kind()) && outcome.change() == ArtifactOutcome.Change.CREATED) {
+                pipelineCreated.run();
+            }
+        }
         // Every pipeline in the batch, whether or not this apply wrote it. An unchanged pipeline is
         // precisely the case that needs re-deriving: its content hash covers the pipeline document and
         // nothing else, so a source that moved under it leaves the hash byte-identical and the write

@@ -176,6 +176,9 @@ import java.util.function.Supplier;
 // still be able to stand up; the gate and the properties come from one place for everybody.
 @Import({ClusterMembershipConfiguration.class, ControlHttpFace.class})
 class ControlPlaneConfiguration {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private CloudProductOutcomes cloudProductOutcomes;
+
 
     private static final Logger LOG = LoggerFactory.getLogger(ControlPlaneConfiguration.class);
 
@@ -429,7 +432,7 @@ class ControlPlaneConfiguration {
         // and the discovered model already holds the name, so this is the one moment it can be said.
         // Last, how the batch asks its nodes to run where that will not happen as written: a
         // pipeline-level parallelism or batch size nothing reads, and a source asking for parallel reads.
-        return new ApplyService(connectorCatalogView::merged, artifactStore, auditGate, schemaStore,
+        var service = new ApplyService(connectorCatalogView::merged, artifactStore, auditGate, schemaStore,
                 PlanAdvisories.all(
                         new NestSizingAdvisories(settings.entriesHeldInMemory()),
                         new DocumentKeyAdvisories(),
@@ -442,6 +445,7 @@ class ControlPlaneConfiguration {
                 derivation, livePipelines, attribution, stateDatabasePolicy,
                 stateDatabasePolicy == StateDatabasePolicy.CLOUD ? DeploymentProfile.CLOUD : DeploymentProfile.ON_PREM,
                 connectorCatalogView::detail, connectionProbe);
+        return cloudProductOutcomes == null ? service : service.onPipelineCreated(cloudProductOutcomes::created);
     }
 
     /** Preserves the direct assembly seam used by focused on-prem wiring tests. */
@@ -728,10 +732,11 @@ class ControlPlaneConfiguration {
         java.util.function.UnaryOperator<String> testText = candidate
                 ? text -> catalog.renderConnectorTestText(text, org.springframework.context.i18n.LocaleContextHolder.getLocale())
                 : catalog::renderConnectorTestText;
-        return new ConnectionTestService(probe, resultStore, auditGate, configValidator, sourceConnections,
+        var service = new ConnectionTestService(probe, resultStore, auditGate, configValidator, sourceConnections,
                 guarded, testText, !candidate ? ignored -> java.util.Map.of()
                         : failure -> ConnectionDiagnosticCatalog.bundled().snapshot(failure,
                                 org.springframework.context.i18n.LocaleContextHolder.getLocale()));
+        return cloudProductOutcomes == null ? service : service.onPublishedResult(cloudProductOutcomes::connection);
     }
 
     @Bean

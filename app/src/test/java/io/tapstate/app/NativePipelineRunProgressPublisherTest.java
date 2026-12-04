@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -48,6 +49,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 class NativePipelineRunProgressPublisherTest {
     @ParameterizedTest
@@ -169,8 +171,9 @@ class NativePipelineRunProgressPublisherTest {
         }
     }
 
-    @Test
-    void liveEngineProgressRetriesTheOriginalBindingAfterTheFirstWriteFails() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void liveEngineProgressRetriesTheOriginalBindingAndReportsActivation(boolean sawRunning) throws Exception {
         var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
         var business = new CacheBusinessScope("cluster", 1, "cache");
         var intent = new PipelineIntentSnapshot(scope, 4, new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64)));
@@ -198,13 +201,16 @@ class NativePipelineRunProgressPublisherTest {
                 });
         Instant prepared = Instant.parse("2026-11-26T10:00:00Z");
         Instant ready = prepared.plusSeconds(1);
-        Instant running = ready.plusSeconds(1);
+        Instant running = sawRunning ? ready.plusSeconds(1) : null;
+        var receipts = mock(PipelineOutcomeReceipts.class);
         try (var publisher = new NativePipelineRunProgressPublisher(cache, business, intents, () -> {},
-                member, mock(Engine.class))) {
+                member, mock(Engine.class)).withOutcomes(receipts)) {
             publisher.bind(intent, claim, 4, PipelineRunProgress.Mode.SNAPSHOT_ONLY, prepared, ready);
             assertThat(firstWrite.await(5, TimeUnit.SECONDS)).isTrue();
+            var observedFrom = Instant.now();
             publisher.publish(new PipelineRunProgressEvents.Event(intent, claim, PipelineRunStage.ENGINE_RUNNING,
                     PipelineRunProgressEvents.Edge.REACHED, running, 0));
+            var observedBy = Instant.now();
             var progress = recovered.get(5, TimeUnit.SECONDS);
             assertThat(progress.readMode()).isEqualTo(PipelineRunProgress.Mode.SNAPSHOT_ONLY);
             assertThat(progress.milestones()).containsExactly(
@@ -212,6 +218,25 @@ class NativePipelineRunProgressPublisherTest {
                     new PipelineRunProgress.Milestone(PipelineRunStage.EXECUTION_PLAN_PREPARED, prepared),
                     new PipelineRunProgress.Milestone(PipelineRunStage.CONNECTORS_READY, ready),
                     new PipelineRunProgress.Milestone(PipelineRunStage.ENGINE_RUNNING, running));
+            var reported = ArgumentCaptor.forClass(Instant.class);
+            verify(receipts, timeout(5000)).activate(eq(scope), reported.capture());
+            if (sawRunning) assertThat(reported.getValue()).isEqualTo(running);
+            else assertThat(reported.getValue()).isBetween(observedFrom, observedBy);
+
+            // Jet can confirm completion on multiple polls, even after a RUNNING sample.
+            publisher.publish(new PipelineRunProgressEvents.Event(intent, claim, PipelineRunStage.ENGINE_RUNNING,
+                    PipelineRunProgressEvents.Edge.REACHED, null, 4));
+            var delivery = new CompletableFuture<PipelineRunProgress>();
+            when(store.update(eq(4L), any(), eq(Execution.REQUIRE_BOUND), any())).thenAnswer(call -> {
+                UnaryOperator<PipelineRunProgress> change = call.getArgument(3);
+                delivery.complete(change.apply(progress));
+                return true;
+            });
+            publisher.publish(new PipelineRunProgressEvents.Event(intent, claim, PipelineRunStage.INITIAL_LOAD_COMPLETED,
+                    PipelineRunProgressEvents.Edge.REACHED, Instant.now(), 4));
+            assertThat(delivery.get(5, TimeUnit.SECONDS).milestones()).extracting(PipelineRunProgress.Milestone::stage)
+                    .contains(PipelineRunStage.INITIAL_LOAD_COMPLETED);
+            verify(receipts, times(1)).activate(eq(scope), any());
         }
     }
 
