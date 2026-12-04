@@ -53,7 +53,7 @@ jobs:
         if: inputs.daily-slot != ''
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B .github/scripts/nightly-batch-control.py admit
+        run: python3 -B .github/scripts/nightly_batch_control.py admit
 
   basic:
     if: inputs.scope == 'both' || inputs.scope == 'basic'
@@ -84,3 +84,19 @@ jobs:
       TAPSTATE_ATLAS_STANDARD_URI: ${{ secrets.TAPSTATE_ATLAS_STANDARD_URI }}
       RELEASE_SATELLITE_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
       CLOUD_ARTIFACT_KEY: ${{ secrets.CLOUD_ARTIFACT_KEY }}
+
+  performance:
+    if: ${{ !cancelled() && inputs.daily-slot != '' && github.run_attempt == '1' && needs.source.result == 'success' }}
+    needs: [source, basic]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Hand off a completed Basic suite independently of Feature
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/nightly_batch_control.py performance

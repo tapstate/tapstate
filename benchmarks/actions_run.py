@@ -17,6 +17,7 @@ import runner
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '.github/scripts'))
 import nightly_chain
+import nightly_batch_control
 
 
 RUNNER_PROFILE = "ubuntu-24.04-x64-op"
@@ -61,11 +62,14 @@ def scheduled_selection():
     return selection("ids", case_ids=",".join(selected_refs)), records
 
 
-def eligible_event(event_name, event, attempt):
+def eligible_event(event_name, event, attempt, run_id=None):
     if attempt != 1:
         return False
     if event_name == "workflow_dispatch":
-        return True
+        if not (event.get('inputs') or {}).get('daily-batch-run'):
+            return True
+        return run_id is not None and nightly_batch_control.performance_parent(
+            event['repository']['full_name'], event, run_id) is not None
     if event_name != "workflow_run":
         return False
     repository = event.get('repository', {})
@@ -128,12 +132,19 @@ def preparation_summary(manifest):
 
 
 def prepare(args, event_name, event, attempt, run):
-    if not eligible_event(event_name, event, attempt["attempt"]):
+    if not eligible_event(event_name, event, attempt["attempt"], run["id"]):
         raise ValueError("This event or attempt cannot start performance work")
     if run["id"] != attempt["run_id"] or run["run_attempt"] != attempt["attempt"]:
         raise ValueError("Workflow metadata belongs to another run attempt")
     upstream = event["workflow_run"] if event_name == "workflow_run" else None
+    if upstream is None and (event.get('inputs') or {}).get('daily-batch-run'):
+        upstream = nightly_batch_control.performance_parent(event['repository']['full_name'], event, run["id"])
+        if upstream is None:
+            raise ValueError('Cannot verify the daily Basic dispatch')
     timing = run_timing(run, upstream)
+    if upstream is not None and 'daily_slot' in upstream:
+        timing['daily_root'] = {'run_id': upstream['id'], 'attempt': 1, 'url': upstream['html_url']}
+        timing['business_date'] = upstream['daily_slot']
     if upstream is not None and upstream.get('name') == 'Nightly Basic Test':
         daily_root = nightly_chain.basic_root(upstream, event['repository'], lambda run_id: nightly_chain.api(
             event['repository']['full_name'], f'actions/runs/{run_id}/attempts/1'))

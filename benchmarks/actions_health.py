@@ -3,7 +3,7 @@
 from datetime import timedelta
 import re
 
-from actions_run import BUDGET_SECONDS, nightly_chain, timestamp
+from actions_run import BUDGET_SECONDS, nightly_batch_control, nightly_chain, timestamp
 
 
 SCHEDULE_HOUR_UTC = 10
@@ -73,6 +73,9 @@ def assess_slot(now, due, nightly_attempts, performance_runs, reports, basic_run
             due = legacy_due
     if nightly is None:
         return outcome(due, "awaiting-nightly" if now < due + grace else "missing-nightly")
+    batch = nightly.get('path', '').split('@', 1)[0] == nightly_batch_control.WORKFLOW
+    if batch and nightly['status'] == 'completed-without-basic':
+        return outcome(due, 'missing-basic', nightly=nightly)
     if nightly["status"] != "completed":
         return outcome(due, "nightly-running", nightly=nightly)
     if nightly.get('path', '').split('@', 1)[0] == '.github/workflows/nightly-feature-test.yml':
@@ -90,10 +93,15 @@ def assess_slot(now, due, nightly_attempts, performance_runs, reports, basic_run
         if nightly['status'] != 'completed':
             return outcome(due, 'basic-running', nightly=root)
     title = f"Pipeline Performance | Nightly {nightly['id']}/1"
-    matching = [
-        run for run in performance_runs
-        if run["event"] == "workflow_run" and run["run_attempt"] == 1 and run["display_title"] == title
-    ]
+    if batch:
+        matching = [run for run in performance_runs
+                    if run.get('event') == 'workflow_dispatch' and run.get('run_attempt') == 1
+                    and run.get('display_title') == title
+                    and (run.get('actor') or {}).get('login') == 'github-actions[bot]'
+                    and nightly.get('performance_run_id') in (None, run['id'])]
+    else:
+        matching = [run for run in performance_runs
+                    if run['event'] == 'workflow_run' and run['run_attempt'] == 1 and run['display_title'] == title]
     if not matching:
         available_at = timestamp(nightly["updated_at"]) + HANDOFF_GRACE
         return outcome(due, "awaiting-handoff" if now < available_at else "missing-handoff", nightly=nightly)

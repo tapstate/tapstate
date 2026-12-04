@@ -458,7 +458,7 @@ if [ "$(triggers "$nightly")" = workflow_dispatch ] &&
    [ "$(triggers "$feature")" = $'workflow_call\nworkflow_dispatch' ] &&
    [ "$(triggers "$basic")" = $'workflow_call\nworkflow_dispatch\nworkflow_run' ] &&
    [ "$(triggers "$here/../workflows/nightly-batch.yml")" = workflow_dispatch ] &&
-   grep -qF -- 'nightly-batch-control.py' "$here/../workflows/pipeline-performance-health.yml"; then
+   grep -qF -- 'nightly_batch_control.py' "$here/../workflows/pipeline-performance-health.yml"; then
   ok "Nightly is dispatched by health reconciliation or manually"
 else
   bad "Nightly is dispatched by health reconciliation or manually" "unexpected Nightly triggers"

@@ -15,7 +15,7 @@ from zipfile import BadZipFile, ZipFile
 
 import actions_health
 import catalog
-from actions_run import CONTROL_RESERVE_SECONDS
+from actions_run import CONTROL_RESERVE_SECONDS, nightly_batch_control
 import notifications
 import runner
 
@@ -238,8 +238,13 @@ def daily_roots(repository, branch, now):
     chain = actions_health.nightly_chain
     due = chain.daily_due(now)
     roots = {}
+    repo_meta = catalog.read_json(Path(os.environ['GITHUB_EVENT_PATH']))['repository']
     for day in (due, due - timedelta(days=1)):
         slot = chain.business_date(day)
+        batch = nightly_batch_control.track_batch(repository, repo_meta, slot)
+        if batch is not None:
+            roots[slot] = batch
+            continue
         owner = chain.daily_claim(repository, slot)
         if owner is None:
             continue
@@ -266,6 +271,9 @@ def prepare(output, repository, branch, *, now=None, managed=False):
     basics = [first_attempt(repository, run) for run in basics]
     runs = workflow_runs(repository, f"workflows/pipeline-performance.yml/runs?branch={branch}&event=workflow_run"
                             f"&created=%3E%3D{recent}&per_page=100")
+    if managed:
+        runs += workflow_runs(repository, f"workflows/pipeline-performance.yml/runs?branch={branch}&event=workflow_dispatch"
+                              f"&created=%3E%3D{recent}&per_page=100")
     nightlies = [first_attempt(repository, run) for run in nightlies]
     # The attempt's original status and timestamps survive later reruns of the workflow.
     rerun_ids = {run["id"] for run in runs if run["run_attempt"] > 1}

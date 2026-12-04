@@ -28,7 +28,7 @@ shards = module('shards', '_ci-shards.py')
 release = module('release_gate', 'release-nightly.py')
 source = module('nightly_source', 'nightly-source.py')
 dispatcher = module('nightly_dispatch', 'nightly-dispatch.py')
-batch_control = module('nightly_batch_control', 'nightly-batch-control.py')
+batch_control = module('nightly_batch_control', 'nightly_batch_control.py')
 
 
 class ClassificationTest(unittest.TestCase):
@@ -386,6 +386,20 @@ class BatchRecoveryTest(unittest.TestCase):
         with patch.object(batch_control, 'record', side_effect=[plan, ({'run': 0}, self.sha)]), \
                 patch.object(chain, 'api', side_effect=[run, health]):
             self.assertFalse(batch_control.admit('o/r', self.repo, 10, inputs))
+
+    def test_performance_requires_basic_execution_but_does_not_wait_for_feature(self):
+        active = self.run_payload('both', status='in_progress')
+        terminal = {'name': 'basic / verify-full-basic', 'conclusion': 'failure', 'status': 'completed',
+                    'completed_at': self.due.isoformat()}
+        shard = {'name': 'basic / reactor-regression / test-shards (e2e)', 'status': 'completed',
+                 'conclusion': 'failure', 'steps': [{'name': 'Execute this full reactor shard',
+                                                    'conclusion': 'failure'}]}
+        feature = {'name': 'feature / source', 'conclusion': None, 'status': 'in_progress'}
+        with patch.object(chain, 'api', return_value=active), \
+                patch.object(batch_control, 'record', return_value=({'run':10}, self.sha)), \
+                patch.object(batch_control, 'jobs', side_effect=[[terminal, feature], [terminal, shard, feature]]):
+            self.assertIsNone(batch_control.basic_terminal('o/r', self.repo, 10))
+            self.assertEqual(self.slot, batch_control.basic_terminal('o/r', self.repo, 10)['daily_slot'])
 
     def test_lookback_retains_missed_plan_dates_after_current_day(self):
         dates = [chain.business_date(due) for due in

@@ -1,5 +1,5 @@
 name: Pipeline Performance
-run-name: ${{ github.event_name == 'workflow_run' && format('Pipeline Performance | Nightly {0}/{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) || 'Pipeline Performance | Manual' }}
+run-name: ${{ github.event_name == 'workflow_run' && format('Pipeline Performance | Nightly {0}/{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) || inputs.daily-batch-run && format('Pipeline Performance | Nightly {0}/1', inputs.daily-batch-run) || 'Pipeline Performance | Manual' }}
 
 on:
   workflow_run:
@@ -7,6 +7,10 @@ on:
     types: [completed]
   workflow_dispatch:
     inputs:
+      daily-batch-run:
+        description: Reserved for the completed Basic group in a scheduled Nightly batch
+        type: string
+        default: ''
       mode:
         description: Selection mode for the branch or tag chosen in the dispatch form
         type: choice
@@ -51,7 +55,7 @@ jobs:
     if: github.run_attempt == '1'
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      contents: write
       actions: read
     outputs:
       eligible: ${{ steps.check.outputs.eligible }}
@@ -64,13 +68,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PYTHON'
-          import importlib.util, json, os
+          import json, os, sys
           from pathlib import Path
-          spec = importlib.util.spec_from_file_location('chain', '.github/scripts/nightly_chain.py')
-          chain = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(chain)
+          sys.path.insert(0, '.github/scripts')
+          import nightly_chain as chain
+          import nightly_batch_control as batch
           event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
           eligible = os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+          if eligible and (event.get('inputs') or {}).get('daily-batch-run'):
+              eligible = batch.performance_parent(os.environ['GITHUB_REPOSITORY'], event,
+                                                  int(os.environ['GITHUB_RUN_ID']), claim=True) is not None
           if os.environ['GITHUB_EVENT_NAME'] == 'workflow_run':
               eligible = chain.performance_root(event, lambda run_id: chain.api(
                   event['repository']['full_name'], f'actions/runs/{run_id}/attempts/1')) is not None

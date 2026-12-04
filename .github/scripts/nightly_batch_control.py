@@ -112,13 +112,14 @@ def reconcile_slot(repo, repository, due, health_id):
     slot = chain.business_date(due)
     if record(repo, f'nightly-control/completed/{slot}') is not None:
         return True
-    finished = set()
+    attempted = set()
+    aggregates = {}
     generation = 1
     pinned_sha = None
     while True:
         existing = record(repo, plan_name(slot, generation))
         if existing is None:
-            scope = 'both' if not finished else next(lane for lane in LANES if lane not in finished)
+            scope = 'both' if not attempted else next(lane for lane in LANES if lane not in attempted)
             if pinned_sha is None:
                 query = urlencode({'sha': repository['default_branch'], 'until': due.isoformat(), 'per_page': 1})
                 commits = chain.api(repo, f'commits?{query}')
@@ -145,9 +146,16 @@ def reconcile_slot(repo, repository, due, health_id):
                 raise ValueError(f'Nightly owner does not match batch {slot}/{generation}')
             if run['status'] != 'completed':
                 return False
-            finished.update(started_lanes(jobs(repo, run['id'])))
-            if finished == set(LANES):
-                publish(repo, f'nightly-control/completed/{slot}', {'last_generation': generation}, sha)
+            run_jobs = jobs(repo, run['id'])
+            started = started_lanes(run_jobs)
+            attempted.update(started)
+            for lane in started:
+                aggregates[lane] = next(
+                    (job['conclusion'] for job in run_jobs if job['name'] == f'{lane} / verify-full-{lane}'),
+                    None)
+            if attempted == set(LANES):
+                publish(repo, f'nightly-control/completed/{slot}',
+                        {'last_generation': generation, 'aggregates': aggregates}, sha)
                 return True
             generation += 1
             continue
@@ -190,8 +198,13 @@ def reconcile(repo, repository, now, health_id, workflow_sha):
     completed = chain.api(repo, 'git/matching-refs/tags/nightly-control/completed/')
     known = {ref['ref'].rsplit('/', 1)[-1] for ref in completed}
     for due in window(now, first_slot):
-        if chain.business_date(due) not in known:
+        slot = chain.business_date(due)
+        if slot not in known:
             reconcile_slot(repo, repository, due, health_id)
+        if due >= chain.daily_due(now) - timedelta(days=1):
+            observed = track_batch(repo, repository, slot)
+            if observed is not None and observed['status'] == 'completed' and observed['performance_run_id'] is None:
+                request_performance(repo, repository, observed['id'])
 
 
 def admit(repo, repository, run_id, inputs):
@@ -215,11 +228,90 @@ def admit(repo, repository, run_id, inputs):
     return owner == ({'run': run_id}, sha)
 
 
+def basic_terminal(repo, repository, run_id):
+    run = chain.api(repo, f'actions/runs/{run_id}/attempts/1')
+    parts = re.fullmatch(r'Nightly Test Batch \((both|basic)\) @ ([a-f0-9]{40}) \| Daily (\d{4}-\d{2}-\d{2})/([1-9][0-9]*)',
+                         run.get('display_title', ''))
+    if not parts or not run_matches(run, repository, parts[0]):
+        return None
+    _, sha, slot, generation = parts.groups()
+    if record(repo, owner_name(slot, generation)) != ({'run': run_id}, sha):
+        return None
+    run_jobs = jobs(repo, run_id)
+    basic_jobs = [job for job in run_jobs if job['name'].startswith('basic / ')]
+    if ('basic' not in started_lanes(basic_jobs) or any(job['status'] != 'completed' for job in basic_jobs)):
+        return None
+    terminal = next((job for job in basic_jobs if job['name'] == 'basic / verify-full-basic'), None)
+    if terminal is None:
+        return None
+    return {**run, 'daily_slot': slot, 'tested_sha': sha, 'updated_at': terminal['completed_at']}
+
+
+def track_batch(repo, repository, slot):
+    generation = 1
+    last = None
+    while (plan := record(repo, plan_name(slot, generation))) is not None:
+        owner = record(repo, owner_name(slot, generation))
+        if owner is None:
+            owner = record(repo, f"nightly-control/requests/{slot}/{generation}/{plan[0]['health_run']}")
+        if owner is not None and owner[0]['run']:
+            run_id = owner[0]['run']
+            run = chain.api(repo, f'actions/runs/{run_id}/attempts/1')
+            if run_matches(run, repository, title(slot, generation, plan[0]['scope'], plan[1])):
+                basic = basic_terminal(repo, repository, run_id)
+                if basic is not None:
+                    launch = record(repo, f'nightly-control/performance/{slot}')
+                    return {**basic, 'status': 'completed',
+                            'performance_run_id': launch[0]['run'] if launch is not None else None}
+                last = {**run, 'daily_slot': slot,
+                        'status': 'completed-without-basic' if run['status'] == 'completed' else run['status']}
+        generation += 1
+    return last
+
+
+def request_performance(repo, repository, run_id):
+    upstream = basic_terminal(repo, repository, run_id)
+    if upstream is None or record(repo, f"nightly-control/performance/{upstream['daily_slot']}") is not None:
+        return
+    query = urlencode({'branch': repository['default_branch'], 'event': 'workflow_dispatch',
+                       'created': f">={upstream['created_at']}", 'per_page': 100})
+    recent = chain.api(repo, f'actions/workflows/pipeline-performance.yml/runs?{query}')
+    if recent['total_count'] > len(recent['workflow_runs']):
+        raise ValueError(f'Cannot reconcile performance dispatches for Basic {run_id}')
+    expected = f'Pipeline Performance | Nightly {run_id}/1'
+    if any(run.get('display_title') == expected and run['status'] != 'completed'
+           for run in recent['workflow_runs']):
+        return
+    result = chain.write_api(repo, 'actions/workflows/pipeline-performance.yml/dispatches', {
+        'ref': repository['default_branch'], 'return_run_details': True,
+        'inputs': {'daily-batch-run': str(run_id)},
+    })
+    print(f"Daily Basic {run_id}: GitHub accepted performance run {result['workflow_run_id']}.")
+
+
+def performance_parent(repo, event, performance_id, *, claim=False):
+    identity = (event.get('inputs') or {}).get('daily-batch-run')
+    sender = (event.get('sender') or {}).get('login')
+    if not identity or sender != 'github-actions[bot]' or not re.fullmatch(r'[1-9][0-9]*', identity):
+        return None
+    upstream = basic_terminal(repo, event['repository'], int(identity))
+    if upstream is None:
+        return None
+    marker = f"nightly-control/performance/{upstream['daily_slot']}"
+    expected = {'run': performance_id, 'basic': upstream['id']}, upstream['tested_sha']
+    previous = record(repo, marker)
+    if previous is None and claim:
+        previous = publish(repo, marker, *expected)
+    return upstream if previous == expected else None
+
+
 def main():
     repo = os.environ['GITHUB_REPOSITORY']
     run_id = int(os.environ['GITHUB_RUN_ID'])
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
-    if sys.argv[1:] == ['admit']:
+    if sys.argv[1:] == ['performance']:
+        request_performance(repo, event['repository'], run_id)
+    elif sys.argv[1:] == ['admit']:
         if os.environ['GITHUB_RUN_ATTEMPT'] != '1' or not admit(repo, event['repository'], run_id, event['inputs']):
             raise SystemExit('Run does not own the requested daily Nightly generation.')
     else:
