@@ -71,6 +71,50 @@ class ScopedConvergenceTest {
         assertThat(actuator.calls().stream().filter("start:orders"::equals).count()).isEqualTo(3);
     }
 
+    @Test void waitingForCaptureLeavesAllThreeRealLeaseRecoveryAttemptsAvailable() {
+        prepare(PipelineState.RUNNING);
+        var displaced = new AtomicBoolean(true);
+        var waiting = new AtomicBoolean(true);
+        var replacement = new ForwardingActuator(actuator) {
+            @Override public Optional<LeaseLoss> leaseLoss(String id) {
+                return displaced.getAndSet(false) ? Optional.of(new LeaseLoss(1, fenced())) : Optional.empty();
+            }
+
+            @Override public boolean isCarryingAJob(String id) { return false; }
+
+            @Override public long missingRunExecution(String id) { return 2; }
+
+            @Override public void startLeaseRecovery(String id, Runnable reserveAttempt) {
+                if (waiting.get()) return;
+                reserveAttempt.run();
+                start(id);
+                throw new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+            }
+        };
+        var running = intent(PipelineState.RUNNING);
+        for (int pass = 0; pass < 8; pass++) {
+            var tick = new PipelineConverger(poisonDesired(), poisonState(), new RecordingActuator(),
+                    Clock.fixed(T0.plusSeconds(pass * 11L), ZoneOffset.UTC));
+            assertThat(tick.convergeScoped(running, state, replacement, RebuildAdmission.never(), ignored -> {}, () -> true).status())
+                    .isEqualTo(ConvergeStatus.RECOVERING);
+            assertThat(state.read("orders").orElseThrow().leaseRecovery()).isNull();
+        }
+        assertThat(actuator.calls()).isEmpty();
+        waiting.set(false);
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            var tick = new PipelineConverger(poisonDesired(), poisonState(), new RecordingActuator(),
+                    Clock.fixed(T0.plusSeconds(88 + attempt * 11L), ZoneOffset.UTC));
+            assertThat(tick.convergeScoped(running, state, replacement, RebuildAdmission.never(), ignored -> {}, () -> true).status())
+                    .isEqualTo(ConvergeStatus.RECOVERING);
+            assertThat(state.read("orders").orElseThrow().leaseRecovery().attempts()).isEqualTo(attempt);
+        }
+        var exhausted = new PipelineConverger(poisonDesired(), poisonState(), new RecordingActuator(),
+                Clock.fixed(T0.plusSeconds(132), ZoneOffset.UTC));
+        assertThat(exhausted.convergeScoped(running, state, replacement, RebuildAdmission.never(), ignored -> {}, () -> true).status())
+                .isEqualTo(ConvergeStatus.FAILED);
+        assertThat(actuator.calls()).containsExactly("start:orders", "start:orders", "start:orders", "stop:orders:keep");
+    }
+
     @Test void aCapturedIntentAndItsBoundPortsSurviveAnEpochRetry() {
         prepare(PipelineState.NEW);
         AtomicBoolean raced = new AtomicBoolean();

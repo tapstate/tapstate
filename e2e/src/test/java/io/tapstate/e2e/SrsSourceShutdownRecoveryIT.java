@@ -85,6 +85,8 @@ class SrsSourceShutdownRecoveryIT {
                             && !original.equals(fixture.documents.sourceReadOffset(chain)),
                     () -> control.srsDetails(SOURCE, "") + " " + fixture.documents.chain(chain).toJson());
             assertThat(fixture.confirmed(chain)).isEqualTo(confirmed);
+            for (String table : TABLES) control.lifecycle(pipeline(table), LifecycleVerb.RESUME);
+            fixture.awaitTargets(control, chain, 3, confirmed);
             assertThat(fixture.documents.miningChainIds()).containsExactly(chain);
             assertThat(fixture.documents.chain(chain)).containsEntry("captureId", capture);
             assertThat(fixture.documents.sourceReadOffset(chain)).isNotEqualTo(original);

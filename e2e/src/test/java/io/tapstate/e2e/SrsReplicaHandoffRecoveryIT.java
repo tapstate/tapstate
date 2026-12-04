@@ -11,8 +11,6 @@ import com.sun.jdi.event.EventSet;
 import com.sun.jdi.request.EventRequest;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
-import io.tapstate.core.lifecycle.LifecycleVerb;
-import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.spi.store.SrsReplicaSettingsStore.Identity;
 import io.tapstate.spi.store.SrsReplicaSettingsStore.KeyKind;
 import io.tapstate.spi.store.SrsReplicaSettingsStore.RowKey;
@@ -135,12 +133,6 @@ class SrsReplicaHandoffRecoveryIT {
                             () -> !fixture.marks(chain, C, 2).isEmpty(), () -> fixture.documents.chain(chain).toJson());
                     delayedC = fixture.marks(chain, C, 2).getFirst().get("_id", Document.class).getLong("seq");
                     assertThat(delayedC).isEqualTo(h + 1);
-                    // Both old readers proved progress across the held handoff. Quiesce them for the process crash.
-                    for (String table : List.of(A, B)) control.lifecycle(SrsLogJobRecoveryIT.pipeline(table), LifecycleVerb.PAUSE);
-                    Await.until("the two unrelated business readers to settle before killing the process", WAIT,
-                            () -> List.of(A, B).stream().allMatch(table -> control.state(SrsLogJobRecoveryIT.pipeline(table))
-                                    .filter(PipelineState.PAUSED::equals).isPresent()),
-                            () -> List.of(A, B).stream().map(table -> control.state(SrsLogJobRecoveryIT.pipeline(table))).toList().toString());
                     assertThat(replica(replicas, C)).isEqualTo(durableHandoff);
                     oldConsumers = fixture.confirmed(chain);
                     System.out.printf("SRS handoff crash %s H=%d next=%d%n", cut, h, delayedC);
@@ -157,8 +149,6 @@ class SrsReplicaHandoffRecoveryIT {
             try (var process = Tiers.REAL_PROCESS.launch(fixture.storage)) {
                 var control = new ControlPlane(process.baseUrl());
                 fixture.storage.loginAndAwaitBusiness(control);
-                assertThat(fixture.confirmed(chain)).isEqualTo(oldConsumers);
-                for (String table : List.of(A, B)) control.lifecycle(SrsLogJobRecoveryIT.pipeline(table), LifecycleVerb.RESUME);
                 fixture.awaitTargets(control, chain, 4, oldConsumers);
                 Await.until("C to consume past H on the original Job with its original mapping", WAIT, () -> {
                     var now = replica(replicas, C);

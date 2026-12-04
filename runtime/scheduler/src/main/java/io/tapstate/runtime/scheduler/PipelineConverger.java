@@ -253,8 +253,9 @@ public final class PipelineConverger {
         // resuming the job. Submitting is absent-safe, and the guard is "no job is carrying it"
         // rather than "this process did not start it", so the next tick actuates nothing.
         if (!carrying) {
-            if (recovery != null) {
-                return recoverLease(pipelineId, current, intentRevision, recovery, recovery.failedExecution(),
+            long previousExecution = recovery == null ? actuator.missingRunExecution(pipelineId) : recovery.failedExecution();
+            if (intentRevision > 0 && previousExecution > 0) {
+                return recoverLease(pipelineId, current, intentRevision, recovery, previousExecution,
                         new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null));
             }
             try {
@@ -280,18 +281,41 @@ public final class PipelineConverger {
         if (recovery != null && now.isBefore(recovery.retryAfter())) return ConvergeResult.recovering(current);
         int attempts = recovery == null ? 0 : recovery.attempts();
         if (attempts >= MAX_LEASE_RECOVERY_ATTEMPTS) return failedWith(pipelineId, current, failure);
-        var next = new CheckpointDoc.LeaseRecovery(intentRevision, failedExecution, attempts + 1, now.plus(LEASE_RETRY_DELAY));
-        var recorded = state.recordLeaseRecovery(pipelineId, current, next, now);
-        if (!(recorded instanceof CasOutcome.Applied applied) || !stillOriginalIntent.getAsBoolean())
-            return ConvergeResult.superseded();
+        var reserved = new java.util.concurrent.atomic.AtomicReference<CheckpointDoc>();
+        var reserving = new java.util.concurrent.atomic.AtomicBoolean();
+        Runnable reserveAttempt = () -> {
+            reserving.set(true);
+            if (!stillOriginalIntent.getAsBoolean()) throw new LeaseRecoverySuperseded();
+            var attemptedAt = clock.instant();
+            var next = new CheckpointDoc.LeaseRecovery(intentRevision, failedExecution, attempts + 1,
+                    attemptedAt.plus(LEASE_RETRY_DELAY));
+            var recorded = state.recordLeaseRecovery(pipelineId, current, next, attemptedAt);
+            if (!(recorded instanceof CasOutcome.Applied applied) || !stillOriginalIntent.getAsBoolean())
+                throw new LeaseRecoverySuperseded();
+            reserved.set(applied.next());
+        };
         try {
-            actuator.start(pipelineId);
-        } catch (TapstateException refused) {
-            if (refused.code() != IoError.STORE_UNAVAILABLE && refused.code() != IoError.WORKLOAD_CLAIM_FENCED
-                    && refused.code() != IoError.PIPELINE_INTENT_FENCED) return failedWith(pipelineId, applied.next(), refused);
+            try {
+                actuator.startLeaseRecovery(pipelineId, reserveAttempt);
+            } catch (TapstateException refused) {
+                if (reserved.get() == null) {
+                    if (reserving.get()) throw refused;
+                    reserveAttempt.run();
+                }
+                if (refused.code() != IoError.STORE_UNAVAILABLE && refused.code() != IoError.WORKLOAD_CLAIM_FENCED
+                        && refused.code() != IoError.PIPELINE_INTENT_FENCED) return failedWith(pipelineId, reserved.get(), refused);
+            } catch (RuntimeException unexpected) {
+                if (!reserving.get()) reserveAttempt.run();
+                throw unexpected;
+            }
+        } catch (LeaseRecoverySuperseded superseded) {
+            return ConvergeResult.superseded();
         }
-        return ConvergeResult.recovering(applied.next());
+        // A capture wait returned before attempting a Job. The capture path owns the wait deadline.
+        return ConvergeResult.recovering(reserved.get() == null ? current : reserved.get());
     }
+
+    private static final class LeaseRecoverySuperseded extends RuntimeException {}
 
     private ConvergeResult completeRun(
             String pipelineId, CheckpointDoc current, LifecycleActuator.Completion completion) {

@@ -200,18 +200,22 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         return fact != null && fact.cause() == failure ? fact : new io.tapstate.core.common.FailureFact(failure);
     }
 
-    @Override public synchronized void start(String pipeline) {
+    @Override public void start(String pipeline) {
+        startLeaseRecovery(pipeline, () -> {});
+    }
+
+    @Override public synchronized void startLeaseRecovery(String pipeline, Runnable reserveAttempt) {
         openingFailure = null;
         checkingStart = true;
         try {
-            PipelineDiagnostics.measure(pipeline, Phase.PIPELINE_START, () -> { startOwned(pipeline); return null; });
+            PipelineDiagnostics.measure(pipeline, Phase.PIPELINE_START, () -> { startOwned(pipeline, reserveAttempt); return null; });
         } finally {
             checkingStart = false;
         }
     }
 
     @SuppressWarnings("java:S1181") // Preserve startup cleanup and uncertain submission tracking before rethrowing the original error.
-    private void startOwned(String pipeline) {
+    private void startOwned(String pipeline, Runnable reserveAttempt) {
         requireId(pipeline); engine.refuseIfLost(id());
         progressStartRevision = progress.startRevision(pass.intent());
         var startup = checkStartupPrerequisites();
@@ -231,6 +235,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             checkingStart = false;
             try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_JET_SUBMIT)) {
                 require();
+                reserveAttempt.run();
                 submissions.attempting(manifest); submissionAttempted = true;
                 run = during(PipelineRunStage.ENGINE_JOB_SUBMITTING,
                         () -> engine.submitRun(id(), built.dag(), prepared.capacity().mapDatabases(), prepared.capacity().settings(), manifest));
@@ -705,6 +710,11 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             }
         }
         return Optional.empty();
+    }
+
+    @Override public synchronized long missingRunExecution(String pipeline) {
+        requireRead(pipeline);
+        return command.executionGeneration();
     }
 
     @Override public synchronized boolean recoveredJobRunning(String pipeline) {

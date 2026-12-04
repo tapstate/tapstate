@@ -1601,6 +1601,19 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             source.foreign=stores.preparations().load(prepared.preparation()).claim();return null;
         }
         if(permit.fence()==null)throw refused();
+        if (source.shared) {
+            try {
+                // A retained pipeline session may race Source log re-enablement for the capture claim.
+                var chains = stores.sources().srs(stores.scope(), this::active).chains();
+                if (chains.retentionPolicy(prepared.preparation().chainId()).filter(SrsRetentionPolicy::trimOnly).isPresent()) {
+                    throw new RingNotOpenYet(new CaptureId(id));
+                }
+            } catch (RuntimeException | Error pending) {
+                try { execution.ownership().release(permit.claim()); }
+                catch (RuntimeException | Error cleanup) { if (pending != cleanup) pending.addSuppressed(cleanup); }
+                throw pending;
+            }
+        }
         var owner=newOwner(prepared.preparation(), permit); owner.sessions.add(session.original); source.owner=owner;
         owner.identity=source.identity;
         owner.require(); return owner;

@@ -33,6 +33,12 @@ public interface LifecycleActuator {
     /** Begins a fresh run of the pipeline: submits its topology as the pipeline's one job. */
     void start(String pipelineId);
 
+    /** Reserve a recovery attempt before submission. Waiting for capture may return before calling the reservation. */
+    default void startLeaseRecovery(String pipelineId, Runnable reserveAttempt) {
+        reserveAttempt.run();
+        start(pipelineId);
+    }
+
     /** Holds the pipeline's running job so it can be resumed later. */
     void pause(String pipelineId);
 
@@ -80,6 +86,9 @@ public interface LifecycleActuator {
     default Optional<Throwable> terminalLeaseFailure(String pipelineId) { return Optional.empty(); }
 
     default Optional<LeaseLoss> leaseLoss(String pipelineId) { return Optional.empty(); }
+
+    /** An accepted scoped execution whose business Job is absent. */
+    default long missingRunExecution(String pipelineId) { return 0; }
 
     default boolean recoveredJobRunning(String pipelineId) { return isCarryingAJob(pipelineId); }
 
