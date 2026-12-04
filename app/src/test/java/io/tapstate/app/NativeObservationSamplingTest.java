@@ -97,6 +97,27 @@ class NativeObservationSamplingTest {
         verifyNoInteractions(f.configuration);
     }
 
+    @Test void anUnpairedConfigSnapshotResamplesOnlyForTheOriginalExecution() {
+        var f = new Fixture();
+        f.warm();
+        f.cacheHas(CHECKPOINT);
+        when(f.configuration.observationConfiguration(CONFIG, "views", Map.of())).thenReturn(
+                new MongoConfigurationDomain.ObservationCheck(false, Optional.empty()));
+
+        assertThat(f.publish(CONFIG)).contains(f.running);
+        verify(f.publisher, times(2)).publishScopedReading(SCOPE, f.state, f.observations, null, false);
+        verify(f.publisher, never()).publishRunning(any(), any(), any(), any(), any(), any());
+
+        when(f.configuration.observationConfiguration(CONFIG, "views", Map.of())).thenAnswer(call -> {
+            f.execution.set(new ExecutionFence(SCOPE, new WorkloadClaimFence(CLAIM.key(), CLAIM.owner(), 2, 4, 1)));
+            return new MongoConfigurationDomain.ObservationCheck(false, Optional.empty());
+        });
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.publish(CONFIG))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.WORKLOAD_CLAIM_FENCED));
+        verify(f.publisher, times(2)).publishScopedReading(SCOPE, f.state, f.observations, null, false);
+    }
+
     @Test void fallbackReestablishesTheMarkerAfterThePipelineLeavesObservation() {
         var f = new Fixture();
         f.warm();
@@ -200,8 +221,9 @@ class NativeObservationSamplingTest {
         final ObservationStore observations = mock(ObservationStore.class);
         final Observation running = mock(Observation.class);
         final ConvergeResult result = mock(ConvergeResult.class);
+        final java.util.concurrent.atomic.AtomicReference<ExecutionFence> execution = new java.util.concurrent.atomic.AtomicReference<>(EXECUTION);
         final NativeObservationSampling sampling = new NativeObservationSampling(configuration, cache, captures,
-                id -> Optional.of(EXECUTION), id -> null, "views", Clock.systemUTC());
+                id -> Optional.of(execution.get()), id -> null, "views", Clock.systemUTC());
 
         Fixture() {
             when(pass.scope()).thenReturn(SCOPE);
