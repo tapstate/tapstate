@@ -2,16 +2,106 @@ from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import baseline
+import baseline_candidate
 import catalog
 import report
 import verdict
+
+
+class LocalPublication:
+    """Use real Git objects and refs behind the fixture's GitHub responses."""
+
+    issue = "https://github.com/tapstate/tapstate/issues/71"
+
+    def __init__(self, root):
+        self.remote = root / "remote.git"
+        self.work = root / "work"
+        subprocess.run(["git", "init", "--bare", "-q", str(self.remote)], check=True)
+        self.work.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.git("config", "user.name", "Fixture")
+        self.pr = {"number": 1, "state": "open", "body": f"Performance issue: {self.issue}"}
+
+    def git(self, *args, remote=False):
+        directory = self.remote if remote else self.work
+        return subprocess.check_output(["git", "-C", directory, *args])
+
+    def push(self, branch):
+        self.git("push", "-q", str(self.remote), f"HEAD:refs/heads/{branch}")
+        if branch != "main":
+            self.pr["head"] = {"sha": self.resolve(f"refs/heads/{branch}", remote=True)}
+
+    def resolve(self, ref, *, remote=False):
+        return self.git("rev-parse", ref, remote=remote).decode().strip()
+
+    def stage(self, data, previous, *, push_data=None):
+        version, environment = data["version"], data["environment"]
+        path = f"baselines/{environment}/{version}/baseline.json"
+        payload = json.dumps(data).encode()
+        self.write(path, payload)
+        for case in data["cases"].values():
+            for arm in case.get("current", {}).get("arms", {}).values():
+                for groups in arm["metrics"].values():
+                    for group in groups:
+                        for sample in group.get("samples", []):
+                            evidence = sample["evidence"]
+                            if evidence.startswith(f"baselines/{environment}/{version}/evidence/"):
+                                self.write(evidence, json.dumps(sample).encode())
+        self.git("add", "baselines")
+        self.git("commit", "-qm", f"Stage {version} data")
+        commit = self.resolve("HEAD")
+        if push_data:
+            self.push(push_data)
+        entry = dict(id=data["id"], environment=environment, code_sha=data["code_sha"], commit=commit,
+                     path=path, sha256=hashlib.sha256(payload).hexdigest())
+        index = deepcopy(previous)
+        index["active"][environment] = version
+        index["versions"][version] = entry
+        self.write(baseline.RELEASE_RECORD, json.dumps(index).encode())
+        self.git("add", baseline.RELEASE_RECORD)
+        self.git("commit", "-qm", f"Point the index at {version}")
+        return index, entry
+
+    def write(self, name, body):
+        path = self.work / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+
+    def fetch_data(self, entry):
+        return self.git("show", f"{entry['commit']}:{entry['path']}", remote=True)
+
+    def fetch(self, url):
+        if url.endswith("/commits/main"):
+            return json.dumps({"sha": self.resolve("refs/heads/main", remote=True)}).encode()
+        revision, name = url.split(f"/{baseline.REPOSITORY}/", 1)[1].split("/", 1)
+        return self.git("show", f"{revision}:{name}", remote=True)
+
+    def api(self, repo, endpoint, *, raw=False):
+        path, _, argument = endpoint.partition("?ref=")
+        if raw:
+            return self.git("show", f"{argument}:{path.removeprefix('contents/')}", remote=True)
+        if path.startswith("compare/"):
+            data, head = path.removeprefix("compare/").split("...")
+            common = self.git("merge-base", data, head, remote=True).decode().strip()
+            return {"status": "identical" if data == head else "ahead" if common == data else "diverged"}
+        if path == "git/ref/heads/main":
+            return {"object": json.loads(self.fetch("/commits/main"))}
+        if path == "pulls/1":
+            return self.pr
+        raise AssertionError((repo, endpoint))
+
+    def readback(self, data, payload, entry, previous, cases):
+        return baseline_candidate.readback(data, payload, self.pr, entry["commit"], previous, cases)
 
 
 class BaselineSourcesTest(unittest.TestCase):
@@ -74,6 +164,87 @@ class BaselineSourcesTest(unittest.TestCase):
         self.assertEqual(data_commit, receipt["baseline_commit"])
         for case_id in self.fixture["expected"]["unchanged"]:
             self.assertEqual(self.fixture["initial"]["cases"][case_id], accepted["cases"][case_id])
+
+    def test_remote_publication_recovery_preserves_history_and_pinned_readers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            remote = LocalPublication(root)
+            initial = deepcopy(self.fixture["initial"])
+            initial.update(kind="accepted", memory_limits={})
+            previous_index = {"schema_version": 1, "active": {}, "versions": {}}
+            previous_index, _ = remote.stage(initial, previous_index)
+            remote.push("main")
+            pinned_dir = root / "pinned"
+            pinned_dir.mkdir()
+            pinned = baseline.pin(pinned_dir, self.profile, fetch=remote.fetch)
+            self.assertEqual(initial["version"], pinned["version"])
+
+            candidate = self.updated_release()
+            candidate.update(kind="accepted", memory_limits={})
+            current = candidate["cases"][self.nest]["current"]
+            attempt = {key: current["measurement"][key] for key in ("run_id", "attempt")}
+            source = {**attempt, "sha": candidate["code_sha"], "cases": [self.nest], "issue": LocalPublication.issue}
+            rows = []
+            for sample in current["arms"]["single"]["metrics"][self.metric][0]["samples"]:
+                row = self.observation(current)
+                row["resources"]["windows"]["startup"]["rss_peak_kib"] = sample["value"] // 1024
+                rows.append(dict(row, repeat=sample["repeat"], code_sha=source["sha"]))
+            measurement = {
+                "environment": self.profile, "identity": {"code_sha": source["sha"], "source_dirty": False},
+                "github_attempt": attempt, "errors": [], "selected_ids": [self.nest], "results": rows,
+                "manifest_sha256": current["measurement"]["manifest_sha256"],
+                "case_context": {self.nest: {"batch": 0}}, "batch_evidence": {"0": current["conditions"]["runner"]},
+            }
+            baseline_candidate.candidate_version(initial, candidate, measurement, source)
+            remote.pr["body"] += f"\nPerformance main SHA: {source['sha']}"
+            with patch.object(baseline_candidate, "github", remote.api):
+                self.assertIs(remote.pr, baseline_candidate.duplicate_request([remote.pr], source["issue"], source["sha"]))
+                _, entry = remote.stage(candidate, previous_index, push_data="proposal")
+                payload = remote.fetch_data(entry)
+                with self.assertRaisesRegex(ValueError, "First push the data commit"):
+                    remote.readback(candidate, payload, entry, pinned, source["cases"])
+                remote.push("proposal")
+                self.assertEqual(entry, remote.readback(candidate, payload, entry, pinned, source["cases"]))
+                next_dir = root / "next"
+                next_dir.mkdir()
+                self.assertEqual(pinned, baseline.pin(next_dir, self.profile, fetch=remote.fetch))
+
+                remote.git("switch", "-q", "--detach", pinned["release_record_commit"])
+                concurrent = deepcopy(initial)
+                concurrent["version"] = "fixture-concurrent"
+                join = "join.snapshot.basic.standard"
+                concurrent["cases"][join]["current"]["measurement"]["run_id"] = 3
+                concurrent_index, _ = remote.stage(concurrent, previous_index)
+                remote.push("main")
+                with self.assertRaisesRegex(ValueError, "moved during verification"):
+                    remote.readback(candidate, payload, entry, pinned, source["cases"])
+                newer = baseline.pin(next_dir, self.profile, fetch=remote.fetch)
+                self.assertEqual(concurrent["version"], newer["version"])
+                with self.assertRaisesRegex(ValueError, "only the cases covered"):
+                    baseline_candidate.candidate_version(concurrent, candidate, measurement, source)
+
+                # Rebuild the index and Nest data on the publication that won the race.
+                candidate["cases"][join] = concurrent["cases"][join]
+                baseline_candidate.candidate_version(concurrent, candidate, measurement, source)
+                _, refreshed = remote.stage(candidate, concurrent_index)
+                remote.push("proposal-rebuilt")
+                self.assertEqual(refreshed, remote.readback(candidate, remote.fetch_data(refreshed), refreshed,
+                                                             newer, source["cases"]))
+                self.assertEqual(newer, baseline.pin(next_dir, self.profile, fetch=remote.fetch))
+                remote.push("main")
+
+            published = baseline.pin(next_dir, self.profile, fetch=remote.fetch)
+            self.assertEqual(refreshed["commit"], published["baseline_commit"])
+            self.assertEqual(refreshed["sha256"], published["sha256"])
+            actual, receipt = baseline.load_pinned(next_dir / "baseline.json", published, self.profile)
+            self.assertEqual(published, receipt)
+            self.assertEqual(candidate, actual)
+            self.assertEqual(initial["cases"][self.nest]["current"], actual["cases"][self.nest]["first"])
+            for case_id in self.fixture["expected"]["unchanged"]:
+                self.assertEqual(concurrent["cases"][case_id], actual["cases"][case_id])
+            self.assertEqual(initial, baseline.load_pinned(pinned_dir / "baseline.json", pinned, self.profile)[0])
+            historical = baseline.pin(next_dir, self.profile, initial["version"], fetch=remote.fetch)
+            self.assertEqual(pinned["sha256"], historical["sha256"])
 
     def test_v2_current_and_first_compare_separately(self):
         release = self.updated_release()
