@@ -155,7 +155,7 @@ def legacy_scheduled_run_exists(repo, repository, due):
                for run in result['workflow_runs'])
 
 
-def pending_dispatch(repo, workflow, query, matches, *, created_after, now=None):
+def pending_dispatch(repo, workflow, query, matches, *, created_after, now=None, terminal_matches=None):
     start = datetime.fromisoformat(created_after.replace('Z', '+00:00')).replace(microsecond=0)
     until = (now or datetime.now(timezone.utc)).replace(microsecond=0)
     incomplete = f'Cannot reconcile a truncated dispatch list for {workflow}'
@@ -167,8 +167,13 @@ def pending_dispatch(repo, workflow, query, matches, *, created_after, now=None)
         for page in range(1, 11):
             result = chain.api(repo, f'actions/workflows/{workflow}/runs?{bounds}&page={page}')
             runs = result['workflow_runs']
-            if any(run['status'] != 'completed' and matches(run) for run in runs):
-                return True, set()
+            for run in runs:
+                if not matches(run):
+                    continue
+                if run['status'] != 'completed':
+                    return True, set()
+                if terminal_matches is not None:
+                    terminal_matches.add(run['id'])
             promised = max(promised, result['total_count'])
             seen.update(run['id'] for run in runs)
             if promised >= 1000:
@@ -268,10 +273,15 @@ def reconcile_slot(repo, repository, due, health_id):
             continue
         health_run = chain.api(repo, f"actions/runs/{plan['health_run']}/attempts/1")
         query = {'branch': repository['default_branch'], 'event': 'workflow_dispatch'}
+        terminal_matches = set()
         if pending_dispatch(repo, 'nightly-batch.yml', query,
                             lambda run: run_matches(run, repository, expected),
-                            created_after=health_run['created_at']):
+                            created_after=health_run['created_at'], terminal_matches=terminal_matches):
             return False
+        if terminal_matches:
+            # A lost dispatch receipt does not reset the attempt budget.
+            publish(repo, owner_name(slot, generation), {'run': 0}, sha)
+            continue
         result = chain.write_api(repo, 'actions/workflows/nightly-batch.yml/dispatches', {
             'ref': repository['default_branch'], 'return_run_details': True,
             'inputs': {'daily-slot': slot, 'generation': str(generation), 'scope': plan['scope'], 'source-sha': sha},

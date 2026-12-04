@@ -373,6 +373,25 @@ class BatchRecoveryTest(unittest.TestCase):
                 self.assertEqual({'daily-slot': self.slot, 'generation': '2', 'source-sha': self.sha,
                                   'scope': scope}, dispatch.call_args.args[2]['inputs'])
 
+    def test_lost_receipt_for_completed_dispatch_consumes_its_generation(self):
+        slot = self.slot
+        records = {batch_control.plan_name(slot, 1): ({'health_run': 1, 'scope': 'both'}, self.sha)}
+        finished = self.run_payload('both', 1)
+
+        def read(repo, route):
+            if route.startswith('actions/workflows/nightly-batch.yml'):
+                return {'total_count': 1, 'workflow_runs': [finished]}
+            return {'created_at': self.due.isoformat()}
+
+        with patch.object(batch_control, 'record', side_effect=lambda repo, name: records.get(name)), \
+                patch.object(batch_control, 'publish',
+                             side_effect=lambda repo, key, value, sha: records.setdefault(key, (value, sha))), \
+                patch.object(chain, 'api', side_effect=read), \
+                patch.object(chain, 'write_api', return_value={'workflow_run_id': 12}) as dispatch:
+            self.assertFalse(batch_control.reconcile_slot('o/r', self.repo, self.due, 2))
+        self.assertEqual(({'run': 0}, self.sha), records[batch_control.owner_name(slot, 1)])
+        self.assertEqual('2', dispatch.call_args.args[2]['inputs']['generation'])
+
     def test_deleted_dispatch_receipt_is_fenced_but_api_failure_is_not(self):
         name = batch_control.owner_name(self.slot, 1)
         for status in (404, 503):
