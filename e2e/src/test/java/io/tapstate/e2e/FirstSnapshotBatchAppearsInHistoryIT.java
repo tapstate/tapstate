@@ -137,8 +137,9 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                     () -> Optional.ofNullable(history.find(zeroFilter).first()));
             assertThat(server.stopPublishingObservations()).isEqualTo(1);
             server.awaitObservationWorkersIdle();
-            var previous = history.find(filter).sort(new Document("observedAt", -1)).first();
-            assertThat(previous).isNotNull();
+            // An identity-only observation may be newer than the verified zero.
+            var previous = history.find(zeroFilter).sort(new Document("observedAt", -1)).first();
+            assertThat(previous).as("the verified zero retained before Stop").isNotNull();
             var counters = previous.get("counters", Document.class);
             assertThat(counters.getLong("records.out")).isZero();
             assertThat(counters.getLong("bytes.out")).isZero();
