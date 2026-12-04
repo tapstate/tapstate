@@ -1,0 +1,14 @@
+package io.tapstate.app;
+
+import java.time.Clock;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
+
+/** Explicit Spring source for tests that receive managed product events on the literal loopback address. */
+public final class LoopbackProductEventsFixture {
+    @Bean(destroyMethod = "close")
+    @Primary
+    CloudProductOutcomes loopbackProductOutcomes(CloudRuntimeSettings settings) {
+        return CloudProductOutcomes.loopbackFixture(settings, 256, Clock.systemUTC());
+    }
+}

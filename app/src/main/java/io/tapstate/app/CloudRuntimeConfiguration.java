@@ -36,6 +36,11 @@ class CloudRuntimeConfiguration {
 
     private static final Logger LOG = LoggerFactory.getLogger(CloudRuntimeConfiguration.class);
 
+    @Bean(destroyMethod = "close")
+    CloudProductOutcomes cloudProductOutcomes(CloudRuntimeSettings settings) {
+        return settings.cloud() ? new CloudProductOutcomes(settings) : null;
+    }
+
     @Bean
     CloudRuntimeSettings cloudRuntimeSettings(
             CloudProperties properties, MongoProperties mongo, Environment environment) {
