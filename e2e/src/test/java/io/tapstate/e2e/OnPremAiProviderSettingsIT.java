@@ -124,8 +124,14 @@ class OnPremAiProviderSettingsIT {
             control.sourceRequest("POST", endpoint + ":publish", Map.of("revision", 2), null, 200);
             assertThat(control.artifact("orders").orElseThrow().canonicalForm()).contains("orders_archive", "soft_delete: is_deleted");
 
+            mapConfig.put("softDelete", " is_deleted ");
+            String invalid = control.sourceRequest("POST", endpoint + ":assistant-validate",
+                    Map.of("revision", 2, "candidateWizard", validatedCandidate), null, 200).body();
+            assertThat(((Map<?, ?>) JsonReader.parse(invalid)).get("valid")).isEqualTo(false);
+            assertThat(invalid).contains("softDelete must not start or end with whitespace");
+
             // This proposal is a complete replacement. Removing the key is an explicit edit.
-            assistantMapConfig(validatedCandidate).remove("softDelete");
+            mapConfig.remove("softDelete");
             var cleared = validateCandidate(control, endpoint, 2, validatedCandidate);
             var clearedCandidate = (Map<?, ?>) cleared.get("candidateWizard");
             assertThat(assistantMapConfig(clearedCandidate).containsKey("softDelete")).isFalse();
@@ -156,9 +162,10 @@ class OnPremAiProviderSettingsIT {
         return result;
     }
 
-    private static Map<?, ?> assistantMapConfig(Map<?, ?> candidate) {
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> assistantMapConfig(Map<?, ?> candidate) {
         var step = (Map<?, ?>) ((List<?>) candidate.get("transforms")).getFirst();
-        return (Map<?, ?>) ((Map<?, ?>) step.get("config")).get("map");
+        return (Map<String, Object>) ((Map<?, ?>) step.get("config")).get("map");
     }
 
     private static void seedOrderSources(MongoConfigurationDomain configuration, MongoCacheDomain cache) {

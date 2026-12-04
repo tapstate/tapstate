@@ -114,7 +114,7 @@ class PipelineDraftAuthoringRoundTripIT {
         int revision = 1;
         var cases = List.of(new MarkerUpdate("", null, Map.of()),
                 new MarkerUpdate(" \t\u00A0", null, Map.of()),
-                new MarkerUpdate(" is_deleted ", " is_deleted ", Map.of("is_deleted", "$name")),
+                new MarkerUpdate("deleted row", "deleted row", Map.of("is_deleted", "$name")),
                 new MarkerUpdate("is_deleted", "is_deleted", Map.of()));
         for (var example : cases) {
             var transform = Map.of("id", "mark-deleted", "type", "map", "fields", example.fields(),
@@ -135,8 +135,8 @@ class PipelineDraftAuthoringRoundTripIT {
         }
 
         var before = control.pipelineDraft(pipeline).orElseThrow();
-        for (Object invalid : List.of(42, " is_deleted ")) {
-            var invalidMap = Map.of("id", "mark-deleted", "type", "map", "fields", Map.of(" is_deleted ", "$name"),
+        for (Object invalid : List.of(42, " is_deleted ", "is_deleted")) {
+            var invalidMap = Map.of("id", "mark-deleted", "type", "map", "fields", Map.of("is_deleted", "$name"),
                     "softDelete", invalid);
             control.sourceRequest("PUT", endpoint, wizardDraft(pipeline, invalidMap), "\"" + revision + "\"", 400);
             assertThat(control.pipelineDraft(pipeline)).contains(before);

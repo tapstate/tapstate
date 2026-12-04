@@ -404,6 +404,7 @@ class OpenAiCompatibleClientTest {
                     .map(item -> (String) item.get("content")).findFirst().orElseThrow();
             assertThat(systemPrompt).contains("passthroughUnlisted", "ruleType", "$<sourceField>");
             assertThat(systemPrompt).contains("Preserve config.map.softDelete exactly when present",
+                    "Use no leading or trailing whitespace for a new marker name",
                     "Remove the property to clear the soft-delete marker");
             assertThat(systemPrompt).contains("language of the latest user request",
                     "unless the user explicitly requests another reply language", identifierGuidance);
