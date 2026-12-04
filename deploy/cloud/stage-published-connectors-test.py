@@ -171,6 +171,47 @@ class PublishedConnectorsTest(unittest.TestCase):
         self.assertNotIn("db2", {entry["id"] for entry in entries})
         self.assertEqual({entry["name"] for entry in licenses}, set(PUBLISHED.STAGE.REQUIRED_LICENSE_FILES))
 
+    def test_cloud_and_onprem_reuse_verified_jars_by_digest(self):
+        cache = self.fixture.root / "cached"
+        cloud = [entry for entry in self.selection if entry["id"] in PUBLISHED.STAGE.CLOUD_IDS]
+        boot = Path("fixture-boot.jar")
+        with patch.object(PUBLISHED, "download", side_effect=self.download) as downloaded:
+            PUBLISHED.stage(boot, "onprem", self.fixture.root / "cold", selection=self.selection, cache_dir=cache)
+            self.assertEqual([args.args[0] for args in downloaded.call_args_list],
+                             [entry["url"] for entry in self.selection])
+            downloaded.reset_mock()
+            PUBLISHED.stage(boot, "cloud", self.fixture.root / "cloud", selection=cloud, cache_dir=cache)
+            PUBLISHED.stage(boot, "onprem", self.fixture.root / "warm", selection=self.selection, cache_dir=cache)
+            downloaded.assert_not_called()
+            self.assertEqual((self.fixture.root / "cold/release/connectors.lock.json").read_bytes(),
+                             (self.fixture.root / "warm/release/connectors.lock.json").read_bytes())
+
+            mysql = next(entry for entry in self.selection if entry["id"] == "mysql")
+            postgres = next(entry for entry in self.selection if entry["id"] == "postgres")
+            (cache / (mysql["sha256"] + ".jar")).unlink()
+            PUBLISHED.stage(boot, "onprem", self.fixture.root / "missing", selection=self.selection, cache_dir=cache)
+            self.assertEqual([args.args[0] for args in downloaded.call_args_list], [mysql["url"]])
+            downloaded.reset_mock()
+
+            self.fixture.make_jar("postgres", authentication="Beta")
+            new_digest = next(entry["sha256"] for entry in self.fixture.entries if entry["id"] == "postgres")
+            updated = [dict(entry, sha256=new_digest) if entry == postgres else entry for entry in self.selection]
+            self.assertNotEqual(new_digest, postgres["sha256"])
+            PUBLISHED.stage(boot, "onprem", self.fixture.root / "changed", selection=updated, cache_dir=cache)
+            self.assertEqual([args.args[0] for args in downloaded.call_args_list], [postgres["url"]])
+            self.assertFalse((cache / (postgres["sha256"] + ".jar")).exists())
+
+    def test_corrupt_cached_jar_is_replaced_only_after_verification(self):
+        cache = self.fixture.root / "cached"
+        cache.mkdir()
+        selected = [entry for entry in self.selection if entry["id"] in PUBLISHED.STAGE.CLOUD_IDS]
+        mysql = next(entry for entry in selected if entry["id"] == "mysql")
+        cached = cache / (mysql["sha256"] + ".jar")
+        cached.write_bytes(b"corrupt")
+        with patch.object(PUBLISHED, "download", side_effect=self.download):
+            PUBLISHED.stage(Path("fixture-boot.jar"), "cloud", self.fixture.staged, selection=selected, cache_dir=cache)
+        self.assertEqual(PUBLISHED.STAGE.sha256_and_size(cached)[0], mysql["sha256"])
+
     def test_op_stage_filters_read_jar_labels_and_keep_mongo_and_atlas(self):
         labels = {"mongodb": "GA", "mongodb-atlas": "GA", "mysql": " Ga ",
                   "postgres": "Beta", "oracle": None}

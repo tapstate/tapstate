@@ -7,6 +7,7 @@ import io.tapstate.cloud.sdk.ApiException;
 import io.tapstate.cloud.sdk.api.C2ClusterEventsApi;
 import io.tapstate.cloud.sdk.api.C2ClusterNotificationsApi;
 import io.tapstate.cloud.sdk.model.ClusterEventRequest;
+import io.tapstate.cloud.sdk.model.ApiResponseEventResponse;
 import io.tapstate.cloud.sdk.model.NotificationSendRequest;
 import io.tapstate.core.alerting.AlertChannelPolicy;
 import io.tapstate.core.alerting.DeliveryEvidence.Outcome;
@@ -74,7 +75,7 @@ final class CloudAlertSdkChannel implements NotificationChannel {
         if (!binding.scope().clusterId().matches(OBJECT_ID_PATTERN)
                 || origin.getHost() == null || origin.getRawUserInfo() != null || origin.getRawQuery() != null || origin.getRawFragment() != null
                 || !(origin.getPath().isEmpty() || origin.getPath().equals("/"))
-                || !("https".equalsIgnoreCase(origin.getScheme()) || (localFixture && "http".equalsIgnoreCase(origin.getScheme()) && origin.getHost().equals("127.0.0.1")))
+                || !CloudRuntimeSettings.permitsCredentialTransport(origin, localFixture)
                 || token == null || token.isBlank() || token.length() > 4096 || token.codePoints().anyMatch(Character::isISOControl)
                 || trustedAddresses == null || trustedAddresses.length == 0 || trustedAddresses.length > 8
                 || timeout == null || timeout.isZero() || timeout.isNegative() || timeout.compareTo(Duration.ofSeconds(30)) > 0
@@ -174,14 +175,18 @@ final class CloudAlertSdkChannel implements NotificationChannel {
 
     private Result ingest(ApiClient client, ClusterEventRequest event) throws ApiException {
         var response = new C2ClusterEventsApi(client).ingestClusterEvent(binding.scope().clusterId(), event, "Bearer " + token);
-        var data = response == null ? null : response.getData();
-        if (response == null || !"ok".equals(response.getCode()) || data == null
-                || !"cluster".equals(data.getSource()) || !event.getType().equals(data.getType())
-                || !event.getDedupeKey().equals(data.getDedupeKey()) || !Integer.valueOf(1).equals(data.getSchemaVersion())
-                || data.getPayload() == null || !binding.scope().clusterId().equals(data.getPayload().get("clusterId"))) {
-            return unknownReceipt();
-        }
+        if (!eventReceiptMatches(response, event, binding.scope().clusterId())) return unknownReceipt();
+        var data = response.getData();
         return accepted(data.getId(), data.getOrgId(), response.getOpId());
+    }
+
+    static boolean eventReceiptMatches(ApiResponseEventResponse response, ClusterEventRequest event, String clusterId) {
+        var data = response == null ? null : response.getData();
+        return response != null && "ok".equals(response.getCode()) && data != null
+                && identifier(data.getId()) && identifier(data.getOrgId()) && "cluster".equals(data.getSource())
+                && event.getType().equals(data.getType()) && event.getDedupeKey().equals(data.getDedupeKey())
+                && Integer.valueOf(1).equals(data.getSchemaVersion()) && data.getPayload() != null
+                && clusterId.equals(data.getPayload().get("clusterId"));
     }
 
     private Result enqueue(ApiClient client, NotificationSendRequest notification) throws ApiException {
@@ -218,7 +223,7 @@ final class CloudAlertSdkChannel implements NotificationChannel {
     @Override public void close() {
         closed.set(true); for (var client : clients) { client.close(CloseMode.IMMEDIATE); } deadlines.shutdownNow();
     }
-    private static final class BoundedApiClient extends ApiClient {
+    static final class BoundedApiClient extends ApiClient {
         private final CloseableHttpClient transport;
         BoundedApiClient(CloseableHttpClient client) { super(client); transport = client; }
         @Override protected <T> T processResponse(CloseableHttpResponse response, TypeReference<T> type) throws ApiException, IOException, org.apache.hc.core5.http.ParseException {

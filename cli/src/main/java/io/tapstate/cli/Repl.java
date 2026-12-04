@@ -5239,7 +5239,7 @@ final class Repl {
             if (refusal != null) {
                 return renderRefusal.applyAsInt(refusal);
             }
-            if (isStreamCancelled()) {
+            if (isStreamCancelled() || Thread.currentThread().isInterrupted()) {
                 // a stream ends because the user stopped it, which is the way it is meant to end
                 return Cli.EXIT_OK;
             }
