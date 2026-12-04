@@ -6,6 +6,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -258,6 +259,34 @@ def daily_roots(repository, branch, now):
     return roots
 
 
+def recovered_daily_roots(repository, repo_meta, now, performance_runs, recent_roots=()):
+    control = nightly_batch_control
+    chain = actions_health.nightly_chain
+    recent_due = chain.business_date(chain.daily_due(now) - timedelta(days=1))
+    roots = {}
+    recent_ids = {run['id'] for run in recent_roots}
+    for performance in performance_runs:
+        if (performance.get('event') != 'workflow_dispatch'
+                or (performance.get('actor') or {}).get('login') != 'github-actions[bot]'
+                or not chain.owned(performance, repo_meta, control.PERFORMANCE)):
+            continue
+        title = re.fullmatch(r'Pipeline Performance \| Nightly ([1-9][0-9]*)/1',
+                             performance.get('display_title', ''))
+        if title is None or int(title[1]) in recent_ids:
+            continue
+        try:
+            nightly = control.basic_terminal(repository, repo_meta, int(title[1]))
+            if nightly is None or nightly['daily_slot'] >= recent_due:
+                continue
+            slot = nightly['daily_slot']
+            identity = {'run': performance['id'], 'basic': nightly['id']}, nightly['tested_sha']
+            if control.record(repository, f'{control.PERFORMANCE_CLAIMS}/{slot}') == identity:
+                roots[slot] = {**nightly, 'status': 'completed', 'performance_run_id': performance['id']}
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"::warning::Recovered Performance run {performance['id']} deferred: {type(error).__name__}")
+    return roots
+
+
 def prepare(output, repository, branch, *, now=None, managed=False):
     now = now or datetime.now(timezone.utc)
     recent = (now - timedelta(days=2)).date().isoformat()
@@ -278,6 +307,9 @@ def prepare(output, repository, branch, *, now=None, managed=False):
     # The attempt's original status and timestamps survive later reruns of the workflow.
     rerun_ids = {run["id"] for run in runs if run["run_attempt"] > 1}
     candidates = [first_attempt(repository, run) for run in runs]
+    if daily is not None:
+        repo_meta = catalog.read_json(Path(os.environ['GITHUB_EVENT_PATH']))['repository']
+        daily.update(recovered_daily_roots(repository, repo_meta, now, candidates, daily.values()))
     observed = actions_health.observations(now, nightlies, candidates, {}, basics, daily)
     cancellations = {}
     output.mkdir(parents=True)

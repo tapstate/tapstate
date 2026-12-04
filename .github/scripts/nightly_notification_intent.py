@@ -3,7 +3,8 @@
 import argparse
 import json
 import os
-from datetime import datetime, timedelta, timezone
+import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -11,6 +12,9 @@ from uuid import uuid4
 import nightly_batch_control as batch
 import nightly_chain as chain
 import nightly_delivery as delivery
+
+
+BASIC_WEBHOOK_RECEIPTS = 'nightly-control/basic-webhook-accepted'
 
 
 def result(lane, run, batch_id, sha, conclusion):
@@ -71,6 +75,7 @@ def message_plan(repo, event, run_id, tested_sha, route, destinations):
 def send_group(repo, message, sha, webhook):
     marker = f"nightly-control/delivery/{message['key']}"
     digest = message['text_sha256']
+    accepted_marker = f"{BASIC_WEBHOOK_RECEIPTS}/{message['batch_id']}"
     for attempt in range(1, 4):
         key = marker if attempt == 1 else f'{marker}-retry-{attempt}'
         saved = batch.record(repo, key)
@@ -81,6 +86,8 @@ def send_group(repo, message, sha, webhook):
         rejected = batch.record(repo, key + '-rejected')
         if rejected is None:
             # An acknowledged or ambiguous request cannot be retransmitted safely.
+            if batch.record(repo, key + '-accepted') == ({'text_sha256': digest}, sha):
+                batch.publish(repo, accepted_marker, {'text_sha256': digest}, sha)
             return
         if rejected[1] != sha or rejected[0]['text_sha256'] != digest:
             raise ValueError('Basic report rejection does not match its reservation')
@@ -105,20 +112,32 @@ def send_group(repo, message, sha, webhook):
         raise ValueError(f'Feishu rejected the scheduled Basic group webhook: {code}')
     # A webhook response has no message identifier; confirm delivery from the group's inbox.
     batch.publish(repo, key + '-accepted', {'text_sha256': digest}, sha)
+    batch.publish(repo, accepted_marker, {'text_sha256': digest}, sha)
 
 
-def reconcile_group(repo, event, webhook, destinations):
-    now = chain.daily_due(datetime.now(timezone.utc))
-    for due in (now, now - timedelta(days=1)):
+def reconcile_group(repo, event, webhook, destinations, now):
+    first = batch.record(repo, batch.START_REF)
+    if first is None:
+        return
+    accepted = batch.recorded_slots(repo, BASIC_WEBHOOK_RECEIPTS)
+    errors = []
+    for due in batch.window(now, first[0]['first_slot']):
         slot = chain.business_date(due)
-        observed = batch.track_batch(repo, event['repository'], slot)
-        if observed is None or observed['status'] != 'completed':
+        if slot in accepted:
             continue
-        parts = observed['display_title'].rsplit('/', 1)
-        request = dict(event, inputs={'daily-slot': slot, 'generation': parts[1], 'scope': 'both'})
-        messages = message_plan(repo, request, observed['id'], observed['tested_sha'], 'basic', destinations)
-        for message in messages:
-            send_group(repo, message, observed['tested_sha'], webhook)
+        try:
+            observed = batch.track_batch(repo, event['repository'], slot)
+            if observed is None or observed['status'] != 'completed':
+                continue
+            generation = observed['display_title'].rsplit('/', 1)[1]
+            request = dict(event, inputs={'daily-slot': slot, 'generation': generation, 'scope': 'both'})
+            for message in message_plan(repo, request, observed['id'], observed['tested_sha'], 'basic', destinations):
+                send_group(repo, message, observed['tested_sha'], webhook)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f'::warning::Nightly {slot} Basic group delivery deferred: {type(error).__name__}')
+            errors.append(slot)
+    if errors:
+        raise ValueError('Basic group reconciliation requires attention for ' + ', '.join(errors))
 
 
 def main():
@@ -137,7 +156,7 @@ def main():
     destinations = {'group': {'receive_id_type': 'chat_id', 'receive_id': 'nightly-basic-group'},
                     'owner': {'receive_id_type': 'open_id', 'receive_id': 'nightly-owner'}}
     if args.reconcile_group:
-        reconcile_group(repo, event, os.environ.get('NIGHTLY_FEISHU_WEBHOOK'), destinations)
+        reconcile_group(repo, event, os.environ.get('NIGHTLY_FEISHU_WEBHOOK'), destinations, datetime.now(timezone.utc))
         return
     if not args.route or not args.output or (args.send_group and args.route != 'basic'):
         parser.error('A report requires its route and output, and only Basic can send to the group')

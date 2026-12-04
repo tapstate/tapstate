@@ -365,6 +365,34 @@ class NotificationTest(unittest.TestCase):
         self.assertEqual(nightly['id'], legacy['nightly']['id'])
         self.assertEqual('report-missing', legacy['status'])
 
+    def test_old_daily_handoff_keeps_budget_and_report_observation(self):
+        nightly, performance, now = scheduled(21)
+        repo = {'id': 42, 'default_branch': 'main'}
+        control = actions_watch.nightly_batch_control
+        old_slot = '2026-11-18'
+        nightly.update(path=control.WORKFLOW, daily_slot=old_slot, tested_sha='a' * 40)
+        performance.update(path=control.PERFORMANCE, event='workflow_dispatch',
+                           actor={'login': 'github-actions[bot]'}, head_branch='main',
+                           head_repository={'id': 42}, status='in_progress')
+        claim = ({'run': performance['id'], 'basic': nightly['id']}, nightly['tested_sha'])
+        with patch.object(control, 'basic_terminal', return_value=nightly), \
+                patch.object(control, 'record', side_effect=[
+                    ({'run': 9}, nightly['tested_sha']), OSError('unavailable claim'), claim]):
+            self.assertEqual({}, actions_watch.recovered_daily_roots('o/r', repo, now, [performance]))
+            deferred = dict(performance, id=90001)
+            daily = actions_watch.recovered_daily_roots('o/r', repo, now, [deferred, performance])
+        self.assertEqual(performance['id'], daily[old_slot]['performance_run_id'])
+        expired_at = actions_health.workflow_deadline(performance) + timedelta(seconds=1)
+        expired = actions_health.observations(expired_at, [], [performance], {}, daily=daily)[-1]
+        self.assertEqual('performance-expired', expired['status'])
+        completed = dict(performance, status='completed')
+        observations = actions_health.observations(now, [], [completed], {}, daily=daily)
+        older = actions_health.select_observation(observations, {})
+        self.assertEqual('report-missing', older['status'])
+        self.assertEqual(completed['id'], older['performance']['id'])
+        state = {older['due_at']: actions_health.observation_marker(older)}
+        self.assertNotEqual(older['due_at'], actions_health.select_observation(observations, state)['due_at'])
+
     def test_recovery_and_dedup_are_scoped_to_conditions_and_comparison_reference(self):
         nightly, run, _ = scheduled(21)
         case = CASE_IDS[4]

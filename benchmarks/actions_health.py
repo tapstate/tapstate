@@ -1,6 +1,6 @@
 """Identify missing, queued and expired scheduled performance runs."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 import re
 
 from actions_run import BUDGET_SECONDS, nightly_batch_control, nightly_chain, timestamp
@@ -30,7 +30,13 @@ def observation_marker(health):
 
 
 def select_observation(observed, settled_slots):
-    current, previous = observed
+    current, previous, *recovered = observed
+    # Older recovered runs share the same budget and evidence checks. A terminal
+    # update is surfaced once without making a long-running historical run mask today's status.
+    for item in reversed(recovered):
+        if (item['performance'] is not None and item['performance']['status'] == 'completed'
+                and settled_slots.get(item['due_at']) != observation_marker(item)):
+            return item
     previous_marker = settled_slots.get(previous["due_at"])
     run = previous["performance"]
     if not run:
@@ -50,8 +56,17 @@ def select_observation(observed, settled_slots):
 
 def observations(now, nightly_attempts, performance_runs, reports, basic_runs=None, daily=None):
     due = nightly_chain.daily_due(now) if daily is not None else scheduled_due(now)
-    return [assess_slot(now, slot, nightly_attempts, performance_runs, reports, basic_runs, daily)
-            for slot in (due, due - timedelta(days=1))]
+    previous = due - timedelta(days=1)
+    slots = [due, previous]
+    if daily is not None:
+        local_due = due.astimezone(nightly_chain.SHANGHAI)
+        for day in sorted(daily, reverse=True):
+            if day >= nightly_chain.business_date(previous) or not daily[day].get('performance_run_id'):
+                continue
+            midnight = datetime.fromisoformat(day)
+            slots.append(midnight.replace(hour=local_due.hour, minute=local_due.minute,
+                                          tzinfo=local_due.tzinfo).astimezone(due.tzinfo))
+    return [assess_slot(now, slot, nightly_attempts, performance_runs, reports, basic_runs, daily) for slot in slots]
 
 
 def assess_slot(now, due, nightly_attempts, performance_runs, reports, basic_runs=None, daily=None):

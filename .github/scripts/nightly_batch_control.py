@@ -19,6 +19,8 @@ LANES = ('basic', 'feature')
 DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
 SHA = re.compile(r'[0-9a-f]{40}')
 START_REF = 'nightly-control/start'
+COMPLETED = 'nightly-control/completed'
+PERFORMANCE_CLAIMS = 'nightly-control/performance'
 
 
 def record(repo, name):
@@ -117,6 +119,13 @@ def window(now, first_slot):
         due -= timedelta(days=1)
 
 
+def recorded_slots(repo, namespace):
+    prefix = f'refs/tags/{namespace}/'
+    refs = chain.api(repo, f'git/matching-refs/tags/{namespace}/')
+    return {ref['ref'][len(prefix):] for ref in refs
+            if ref['ref'].startswith(prefix) and DATE.fullmatch(ref['ref'][len(prefix):])}
+
+
 def source_at_slot(due):
     # The checkout is pinned to this health run's default-branch commit.
     # GitHub's commits endpoint also returns commits merged into main after the slot.
@@ -142,7 +151,7 @@ def legacy_scheduled_run_exists(repo, repository, due):
 
 def reconcile_slot(repo, repository, due, health_id):
     slot = chain.business_date(due)
-    if record(repo, f'nightly-control/completed/{slot}') is not None:
+    if record(repo, f'{COMPLETED}/{slot}') is not None:
         return True
     attempted = set()
     aggregates = {}
@@ -184,7 +193,7 @@ def reconcile_slot(repo, repository, due, health_id):
                     (job['conclusion'] for job in run_jobs if job['name'] == f'{lane} / verify-full-{lane}'),
                     None)
             if attempted == set(LANES):
-                publish(repo, f'nightly-control/completed/{slot}',
+                publish(repo, f'{COMPLETED}/{slot}',
                         {'last_generation': generation, 'aggregates': aggregates}, sha)
                 return True
             generation += 1
@@ -229,16 +238,31 @@ def reconcile(repo, repository, now, health_id, workflow_sha):
         first_due = due + timedelta(days=1) if legacy_scheduled_run_exists(repo, repository, due) else due
         first = publish(repo, START_REF, {'first_slot': chain.business_date(first_due)}, workflow_sha)
     first_slot = first[0]['first_slot']
-    completed = chain.api(repo, 'git/matching-refs/tags/nightly-control/completed/')
-    known = {ref['ref'].rsplit('/', 1)[-1] for ref in completed}
+    completed = recorded_slots(repo, COMPLETED)
+    try:
+        performance = recorded_slots(repo, PERFORMANCE_CLAIMS)
+    except (ValueError, subprocess.SubprocessError) as error:
+        print(f'::warning::Performance claim index unavailable: {type(error).__name__}; checking slots directly')
+        performance = set()
+    errors = []
     for due in window(now, first_slot):
         slot = chain.business_date(due)
-        if slot not in known:
-            reconcile_slot(repo, repository, due, health_id)
-        if due >= chain.daily_due(now) - timedelta(days=1):
-            observed = track_batch(repo, repository, slot)
-            if observed is not None and observed['status'] == 'completed' and observed['performance_run_id'] is None:
-                request_performance(repo, repository, observed['id'])
+        if slot not in completed:
+            try:
+                reconcile_slot(repo, repository, due, health_id)
+            except (ValueError, subprocess.SubprocessError) as error:
+                print(f'::warning::Nightly {slot} test scheduling deferred: {type(error).__name__}')
+                errors.append(slot)
+        if slot not in performance:
+            try:
+                observed = track_batch(repo, repository, slot)
+                if observed is not None and observed['status'] == 'completed' and observed['performance_run_id'] is None:
+                    request_performance(repo, repository, observed['id'])
+            except (ValueError, subprocess.SubprocessError) as error:
+                print(f'::warning::Nightly {slot} Performance handoff deferred: {type(error).__name__}')
+                errors.append(slot)
+    if errors:
+        raise ValueError('Nightly reconciliation requires attention for ' + ', '.join(sorted(set(errors))))
 
 
 def admit(repo, repository, run_id, inputs):
@@ -305,7 +329,7 @@ def track_batch(repo, repository, slot):
             if run_matches(run, repository, title(slot, generation, plan[0]['scope'], plan[1])):
                 basic = basic_terminal(repo, repository, run_id)
                 if basic is not None:
-                    launch = record(repo, f'nightly-control/performance/{slot}')
+                    launch = record(repo, f'{PERFORMANCE_CLAIMS}/{slot}')
                     return {**basic, 'status': 'completed',
                             'performance_run_id': launch[0]['run'] if launch is not None else None}
                 last = {**run, 'daily_slot': slot,
@@ -316,19 +340,22 @@ def track_batch(repo, repository, slot):
 
 def request_performance(repo, repository, run_id):
     upstream = basic_terminal(repo, repository, run_id)
-    if upstream is None or record(repo, f"nightly-control/performance/{upstream['daily_slot']}") is not None:
+    if upstream is None or record(repo, f"{PERFORMANCE_CLAIMS}/{upstream['daily_slot']}") is not None:
         return
     query = urlencode({'branch': repository['default_branch'], 'event': 'workflow_dispatch',
-                       'created': f">={upstream['created_at']}", 'per_page': 100})
-    recent = chain.api(repo, f'actions/workflows/pipeline-performance.yml/runs?{query}')
-    if recent['total_count'] > len(recent['workflow_runs']):
-        raise ValueError(f'Cannot reconcile performance dispatches for Basic {run_id}')
+                       'created': f">={upstream['updated_at']}", 'per_page': 100})
     expected = f'Pipeline Performance | Nightly {run_id}/1'
-    if any(chain.owned(run, repository, PERFORMANCE) and run.get('event') == 'workflow_dispatch'
-           and (run.get('actor') or {}).get('login') == 'github-actions[bot]'
-           and run.get('display_title') == expected and run['status'] != 'completed'
-           for run in recent['workflow_runs']):
-        return
+    for page in range(1, 11):
+        recent = chain.api(repo, f'actions/workflows/pipeline-performance.yml/runs?{query}&page={page}')
+        if any(chain.owned(run, repository, PERFORMANCE) and run.get('event') == 'workflow_dispatch'
+               and (run.get('actor') or {}).get('login') == 'github-actions[bot]'
+               and run.get('display_title') == expected and run['status'] != 'completed'
+               for run in recent['workflow_runs']):
+            return
+        if page * 100 >= recent['total_count']:
+            break
+    else:
+        raise ValueError(f'Cannot reconcile performance dispatches for Basic {run_id}')
     result = chain.write_api(repo, 'actions/workflows/pipeline-performance.yml/dispatches', {
         'ref': repository['default_branch'], 'return_run_details': True,
         'inputs': {'daily-batch-run': str(run_id)},
@@ -344,7 +371,7 @@ def performance_parent(repo, event, performance_id, *, claim=False):
     upstream = basic_terminal(repo, event['repository'], int(identity))
     if upstream is None:
         return None
-    marker = f"nightly-control/performance/{upstream['daily_slot']}"
+    marker = f"{PERFORMANCE_CLAIMS}/{upstream['daily_slot']}"
     expected = {'run': performance_id, 'basic': upstream['id']}, upstream['tested_sha']
     previous = record(repo, marker)
     if previous is None and claim:

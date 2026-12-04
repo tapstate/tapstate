@@ -414,7 +414,7 @@ class BatchRecoveryTest(unittest.TestCase):
             self.assertIsNone(batch_control.suite_terminal('o/r', self.repo, 10, 'feature'))
 
     def test_only_an_admissible_pending_run_can_suppress_performance_dispatch(self):
-        basic = {'id': 10, 'daily_slot': self.slot, 'created_at': self.due.isoformat()}
+        basic = {'id': 10, 'daily_slot': self.slot, 'updated_at': self.due.isoformat()}
         trusted = dict(id=23, path=batch_control.PERFORMANCE, run_attempt=1, head_branch='main',
                        head_repository={'id': 42}, event='workflow_dispatch', status='queued',
                        actor={'login': 'github-actions[bot]'},
@@ -428,6 +428,20 @@ class BatchRecoveryTest(unittest.TestCase):
                     patch.object(chain, 'write_api', return_value={'workflow_run_id': 24}) as dispatch:
                 batch_control.request_performance('o/r', self.repo, 10)
                 self.assertEqual(dispatches, dispatch.call_count)
+
+    def test_old_completed_slot_still_recovers_its_unclaimed_performance_handoff(self):
+        now = self.due + timedelta(days=3)
+        slots = [chain.business_date(self.due + timedelta(days=offset)) for offset in range(4)]
+        with patch.object(batch_control, 'record', return_value=({'first_slot': self.slot}, self.sha)), \
+                patch.object(batch_control, 'recorded_slots', side_effect=[set(slots), set(slots[1:])]), \
+                patch.object(batch_control, 'reconcile_slot') as schedule, \
+                patch.object(batch_control, 'track_batch', return_value={
+                    'id': 10, 'status': 'completed', 'performance_run_id': None}) as track, \
+                patch.object(batch_control, 'request_performance') as performance:
+            batch_control.reconcile('o/r', self.repo, now, 2, self.sha)
+        schedule.assert_not_called()
+        track.assert_called_once_with('o/r', self.repo, self.slot)
+        performance.assert_called_once_with('o/r', self.repo, 10)
 
     def test_native_and_image_smoke_count_as_feature_execution(self):
         for name, step in (
@@ -445,7 +459,7 @@ class BatchRecoveryTest(unittest.TestCase):
                       head_repository={'id': 42}, event='schedule', head_sha=self.sha,
                       display_title=f'Full Nightly Feature Test @ {self.sha}')
         with patch.object(chain, 'api', side_effect=[
-                {'total_count': 1, 'workflow_runs': [legacy]}, []]), \
+                {'total_count': 1, 'workflow_runs': [legacy]}, [], []]), \
                 patch.object(batch_control, 'record', return_value=None), \
                 patch.object(batch_control, 'publish', side_effect=lambda repo, name, value, sha: (value, sha)) as publish, \
                 patch.object(batch_control, 'reconcile_slot') as schedule:

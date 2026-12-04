@@ -1,7 +1,7 @@
 """Offline counterexamples for independent Nightly reports and readback."""
 
 import copy
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from argparse import Namespace
 import importlib.util
@@ -248,6 +248,22 @@ class TransportTest(DeliveryFixture):
                 notifier.send_group('o/r', group, sha, webhook)
             notifier.send_group('o/r', group, sha, webhook)
         request.assert_called_once()
+
+    def test_group_recovery_scans_old_unaccepted_slots_without_repeating_recent_receipts(self):
+        sha = self.context['tested_sha']
+        run = {'id': 3, 'status': 'completed', 'tested_sha': sha, 'display_title': 'daily/2'}
+        group = self.planned()[0]
+        today = datetime.fromisoformat('2026-12-07T08:00:00+08:00')
+        accepted = {(today - timedelta(days=offset)).date().isoformat() for offset in range(3)}
+        repository = {'full_name': 'o/r'}
+        with patch.object(notifier.batch, 'record', return_value=({'first_slot': '2026-12-04'}, sha)), \
+                patch.object(notifier.batch, 'recorded_slots', return_value=accepted), \
+                patch.object(notifier.batch, 'track_batch', return_value=run) as track, \
+                patch.object(notifier, 'message_plan', return_value=[group]), \
+                patch.object(notifier, 'send_group') as send:
+            notifier.reconcile_group('o/r', {'repository': repository}, 'webhook', self.destinations, today)
+        track.assert_called_once_with('o/r', repository, '2026-12-04')
+        send.assert_called_once_with('o/r', group, sha, 'webhook')
 
     def test_multi_run_window_checks_that_paginated_evidence_is_complete(self):
         since = datetime.fromisoformat('2026-12-04T01:00:00+08:00')

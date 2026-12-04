@@ -497,7 +497,10 @@ Actions can delay both the scheduled check and recovery.
 
 Both groups are independently accountable for their own reports. Basic group
 status can be delivered while Feature is running. The performance handoff
-requires Basic's own test evidence and terminal state. The shared run's
+requires Basic's own test evidence and terminal state. Health checks revisit
+older managed slots until the Basic webhook accepts the report and the
+Performance workflow claims the handoff. Feishu readback confirms delivery
+separately from webhook acceptance. The shared run's
 conclusion is not a substitute for either group's result. Explicit manual,
 release and diagnostic launches remain independent of the daily slot.
 Release requires complete first-attempt evidence for both suites on a
