@@ -36,6 +36,8 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
             .readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
     private static final Set<String> FIELDS = Set.of(ID, "formatVersion", COLLECTION, REVISION, "generation",
             "keyVersion", "phase", "writer", "write", "replayAnchor", "catchUpThrough", "acknowledgedThrough");
+    private static final Set<String> TOPOLOGY_FIELDS = java.util.stream.Stream.concat(
+            FIELDS.stream(), java.util.stream.Stream.of("homeJob", "activeJob")).collect(java.util.stream.Collectors.toUnmodifiableSet());
     private final MongoClient client;
     private final MongoDatabase database;
     private final CacheBusinessScope scope;
@@ -142,6 +144,34 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
     }
 
     @Override
+    public boolean placeDrained(Map<SrsReplicaControl, SrsReplicaControl> placements) {
+        if (placements.isEmpty()) return true;
+        var source = placements.keySet().iterator().next().id();
+        placements.forEach((original, placed) -> {
+            if (!scope.equals(original.id().scope()) || !source.sourceId().equals(original.id().sourceId())
+                    || !source.captureBinding().equals(original.id().captureBinding())
+                    || original.placement() != null || placed.placement() == null
+                    || !original.place(placed.placement()).equals(placed))
+                throw new IllegalArgumentException("invalid initial placement cohort");
+        });
+        return StoreIo.call(() -> transact(source, true, session -> {
+            var replacements = new java.util.ArrayList<com.mongodb.client.model.ReplaceOneModel<Document>>();
+            for (var entry : placements.entrySet()) {
+                var original = entry.getKey();
+                var placed = entry.getValue();
+                var current = load(session, original.id());
+                if (placed.equals(current)) continue;
+                if (!original.equals(current)) return false;
+                replacements.add(new com.mongodb.client.model.ReplaceOneModel<>(
+                        new Document(ID, id(original.id())).append(REVISION, original.revision()), document(placed)));
+            }
+            if (!replacements.isEmpty() && controls.bulkWrite(session, replacements).getMatchedCount() != replacements.size())
+                throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+            return true;
+        }));
+    }
+
+    @Override
     public boolean replace(SrsReplicaControl original, SrsReplicaControl replacement) {
         return replace(original, replacement, false);
     }
@@ -156,7 +186,11 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
 
     private boolean replace(SrsReplicaControl original, SrsReplicaControl replacement, boolean protectAnchor) {
         if (!original.id().equals(replacement.id()) || !original.collection().equals(replacement.collection())
-                || replacement.revision() != original.revision() + 1) {
+                || replacement.revision() != original.revision() + 1
+                || original.placement() != null && (replacement.placement() == null
+                        || !original.placement().homeJob().equals(replacement.placement().homeJob()))
+                || original.placement() == null && replacement.placement() != null
+                        && (original.writer() != null || original.pendingWrite() != null)) {
             throw new IllegalArgumentException("replica replacement must be the next revision of the same mapping");
         }
         return StoreIo.call(() -> transact(original.id(), true, session -> {
@@ -245,7 +279,9 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
 
     private static SrsReplicaControl decode(SrsReplicaId replica, Document key, Document row) {
         try {
-            if (!row.keySet().equals(FIELDS) || !Integer.valueOf(1).equals(row.get("formatVersion"))
+            boolean assigned = Integer.valueOf(2).equals(row.get("formatVersion"));
+            if (!row.keySet().equals(assigned ? TOPOLOGY_FIELDS : FIELDS)
+                    || !assigned && !Integer.valueOf(1).equals(row.get("formatVersion"))
                     || !key.equals(row.get(ID))) throw unreadable(replica, "control", null);
             var write = row.get("write", Document.class);
             var anchor = row.get("replayAnchor", Document.class);
@@ -254,7 +290,8 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
                     SrsReplicaControl.Phase.valueOf(row.getString("phase")), row.getString("writer"),
                     write == null ? null : new SrsReplicaControl.Write(write.getString("operation"), write.getLong("through")),
                     anchor == null ? null : checkpoint(anchor), row.getLong("catchUpThrough"),
-                    row.getLong("acknowledgedThrough"));
+                    row.getLong("acknowledgedThrough"),
+                    assigned ? new SrsReplicaControl.Placement(row.getString("homeJob"), row.getString("activeJob")) : null);
         } catch (IllegalArgumentException | ClassCastException | NullPointerException bad) {
             throw unreadable(replica, "control", bad);
         }
@@ -263,7 +300,8 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
     private static Document document(SrsReplicaControl value) {
         var pending = value.pendingWrite();
         var anchor = value.replayAnchor();
-        return new Document(ID, id(value.id())).append("formatVersion", 1)
+        var topology = value.placement();
+        var row = new Document(ID, id(value.id())).append("formatVersion", topology == null ? 1 : 2)
                 .append(COLLECTION, value.collection()).append(REVISION, value.revision())
                 .append("generation", value.generation()).append("keyVersion", value.keyVersion())
                 .append("phase", value.phase().name()).append("writer", value.writer())
@@ -271,6 +309,8 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
                         .append("through", pending.through()))
                 .append("replayAnchor", anchor == null ? null : checkpoint(anchor))
                 .append("catchUpThrough", value.catchUpThrough()).append("acknowledgedThrough", value.acknowledgedThrough());
+        if (topology != null) row.append("homeJob", topology.homeJob()).append("activeJob", topology.activeJob());
+        return row;
     }
 
     private static Document id(SrsReplicaId replica) {

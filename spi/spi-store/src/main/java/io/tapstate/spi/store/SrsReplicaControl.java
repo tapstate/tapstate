@@ -5,7 +5,7 @@ import java.util.Objects;
 /** Current authority and durable progress for one fixed replica collection. */
 public record SrsReplicaControl(SrsReplicaId id, String collection, long revision, long generation,
         long keyVersion, Phase phase, String writer, Write pendingWrite, SrsTableCheckpoint replayAnchor,
-        Long catchUpThrough, long acknowledgedThrough) {
+        Long catchUpThrough, long acknowledgedThrough, Placement placement) {
 
     public enum Phase { RESERVED, CLEARING, BUILDING, CATCHING_UP, READY }
 
@@ -16,6 +16,23 @@ public record SrsReplicaControl(SrsReplicaId id, String collection, long revisio
                 throw new IllegalArgumentException("invalid replica write");
             }
         }
+    }
+
+    public record Placement(String homeJob, String activeJob) {
+        public Placement {
+            if (!jobId(homeJob) || !jobId(activeJob)) throw new IllegalArgumentException("invalid replica Job placement");
+        }
+
+        public boolean rebuilding() { return !homeJob.equals(activeJob); }
+
+        private static boolean jobId(String id) { return id != null && id.matches("[0-9a-f]{64}"); }
+    }
+
+    public SrsReplicaControl(SrsReplicaId id, String collection, long revision, long generation, long keyVersion,
+            Phase phase, String writer, Write pendingWrite, SrsTableCheckpoint replayAnchor,
+            Long catchUpThrough, long acknowledgedThrough) {
+        this(id, collection, revision, generation, keyVersion, phase, writer, pendingWrite, replayAnchor,
+                catchUpThrough, acknowledgedThrough, null);
     }
 
     public SrsReplicaControl {
@@ -55,13 +72,25 @@ public record SrsReplicaControl(SrsReplicaId id, String collection, long revisio
                 null, null, null, null, -1);
     }
 
+    /** Bind a drained legacy record or prepare its next logical Job before opening a new writer. */
+    public SrsReplicaControl place(Placement nextPlacement) {
+        Objects.requireNonNull(nextPlacement, "nextPlacement");
+        if (writer != null || pendingWrite != null
+                || placement != null && !placement.homeJob().equals(nextPlacement.homeJob())) {
+            throw new IllegalStateException("replica writer has not drained or home Job changed");
+        }
+        if (nextPlacement.equals(placement)) return this;
+        return new SrsReplicaControl(id, collection, revision + 1, generation, keyVersion, phase, null, null,
+                replayAnchor, catchUpThrough, acknowledgedThrough, nextPlacement);
+    }
+
     public SrsReplicaControl startBuild(String newWriter, long version, SrsTableCheckpoint anchor) {
         if (writer != null || pendingWrite != null || !present(newWriter) || version < keyVersion) {
             throw new IllegalStateException("replica writer has not drained or key version is stale");
         }
         Phase next = phase == Phase.RESERVED ? Phase.BUILDING : Phase.CLEARING;
         return new SrsReplicaControl(id, collection, revision + 1, generation + 1, version, next,
-                newWriter, null, anchor, null, -1);
+                newWriter, null, anchor, null, -1, placement);
     }
 
     public SrsReplicaControl resume(String newWriter, long version) {
@@ -72,9 +101,22 @@ public record SrsReplicaControl(SrsReplicaId id, String collection, long revisio
         return next(phase, newWriter, null, catchUpThrough, acknowledgedThrough);
     }
 
+    /**
+     * Fence a departed replica execution on its original settled position. An old writer can only
+     * start another PDK call by winning the same revision's write-intent CAS first.
+     */
+    public SrsReplicaControl recoverWriter(String newWriter) {
+        if (placement == null || writer == null || pendingWrite != null || handoffPending()
+                || phase != Phase.READY && phase != Phase.CATCHING_UP
+                || !present(newWriter) || writer.equals(newWriter) || newWriter.startsWith("handoff:")) {
+            throw new IllegalStateException("replica writer recovery must prove the original settled position");
+        }
+        return next(phase, newWriter, null, catchUpThrough, acknowledgedThrough);
+    }
+
     public SrsReplicaControl beginWrite(String currentWriter, Write write) {
         requireOwner(currentWriter);
-        if (pendingWrite != null) throw new IllegalStateException("replica has an unsettled PDK call");
+        if (handoffPending() || pendingWrite != null) throw new IllegalStateException("replica cannot open a PDK call");
         return next(phase, writer, Objects.requireNonNull(write, "write"), catchUpThrough, acknowledgedThrough);
     }
 
@@ -111,7 +153,21 @@ public record SrsReplicaControl(SrsReplicaId id, String collection, long revisio
                 || acknowledgedCut != acknowledgedThrough) {
             throw new IllegalStateException("invalid replica writer handoff");
         }
-        return next(Phase.READY, successor, null, catchUpThrough, acknowledgedThrough);
+        Placement returned = placement == null ? null : new Placement(placement.homeJob(), placement.homeJob());
+        return new SrsReplicaControl(id, collection, revision + 1, generation, keyVersion, Phase.READY, successor,
+                null, replayAnchor, catchUpThrough, acknowledgedThrough, returned);
+    }
+
+    /** An unclaimed handoff grant is durable and can never authorize a PDK write. */
+    public boolean handoffPending() {
+        return writer != null && writer.startsWith("handoff:");
+    }
+
+    public SrsReplicaControl acceptHandoff(String newWriter) {
+        if (!handoffPending() || pendingWrite != null || !present(newWriter) || newWriter.startsWith("handoff:")) {
+            throw new IllegalStateException("replica has no unclaimed handoff grant");
+        }
+        return next(phase, newWriter, null, catchUpThrough, acknowledgedThrough);
     }
 
     public SrsReplicaControl release(String currentWriter) {
@@ -130,7 +186,7 @@ public record SrsReplicaControl(SrsReplicaId id, String collection, long revisio
 
     private SrsReplicaControl next(Phase nextPhase, String nextWriter, Write write, Long target, long ack) {
         return new SrsReplicaControl(id, collection, revision + 1, generation, keyVersion, nextPhase,
-                nextWriter, write, replayAnchor, target, ack);
+                nextWriter, write, replayAnchor, target, ack, placement);
     }
 
     private void requireDrained(String currentWriter) {

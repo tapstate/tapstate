@@ -28,7 +28,13 @@ import static org.assertj.core.api.Assertions.*;
 /** Native preparation and actual SRS facets share the cache owner, never the configuration client. */
 @RequiresDocker
 class MongoCacheSrsStoresIT {
-    @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"));
+    @Container private static final MongoDBContainer MONGO = mongo();
+
+    private static MongoDBContainer mongo() {
+        var mongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"));
+        return Boolean.getBoolean("tapstate.e2e.mongo-tmpfs")
+                ? mongo.withTmpFs(Map.of("/data/db", "rw,size=2g", "/data/configdb", "rw,size=16m")) : mongo;
+    }
     private static final Runnable ACTIVE = () -> {};
     private static final String CHAIN = "chain", RING = "ring";
     private static final List<SystemCollections> TABLES = List.of(SystemCollections.SRS_CHAINS,SystemCollections.SRS_MODELS,
@@ -136,6 +142,55 @@ class MongoCacheSrsStoresIT {
             assertThat(reopened.replace(running, pending)).isTrue();
             assertThat(reopened.load(other)).contains(unrelated);
             assertThat(f.database.listCollectionNames()).doesNotContain(reserved.collection(), unrelated.collection());
+        });
+    }
+
+    @Test void replicaJobPlacementUpgradesOnlyAfterDrainingTheOriginalWriter() {
+        withFixture(f -> {
+            var store = f.domain.srsReplicaControls(f.scope, ACTIVE);
+            var id = new SrsReplicaId(f.scope, "source", CHAIN, "sales", "", "orders");
+            var anchor = new SrsTableCheckpoint(new SrsModelKey(CHAIN, "orders", f.scope.cacheIncarnation(), 1, 0), -1);
+            var reserved = store.reserveFirst(id, 1);
+            var running = reserved.startBuild("legacy-writer", 1, anchor).finishScan("legacy-writer", anchor)
+                    .publishReady("legacy-writer");
+            var building = reserved.startBuild("legacy-writer", 1, anchor);
+            var catching = building.finishScan("legacy-writer", anchor);
+            assertThat(store.replace(reserved, building)).isTrue();
+            assertThat(store.replace(building, catching)).isTrue();
+            assertThat(store.replace(catching, running)).isTrue();
+
+            var placement = new SrsReplicaControl.Placement("a".repeat(64), "a".repeat(64));
+            assertThatThrownBy(() -> running.place(placement)).isInstanceOf(IllegalStateException.class);
+            var drained = running.release("legacy-writer");
+            assertThat(store.replace(running, drained)).isTrue();
+            var upgraded = drained.place(placement);
+            assertThat(store.placeDrained(Map.of(drained, upgraded))).isTrue();
+            assertThat(store.placeDrained(Map.of(drained, upgraded))).isTrue();
+            assertThat(f.domain.srsReplicaControls(f.scope, ACTIVE).load(id)).contains(upgraded);
+            assertThat(upgraded.collection()).isEqualTo(drained.collection());
+            assertThat(upgraded.generation()).isEqualTo(drained.generation());
+            assertThat(upgraded.acknowledgedThrough()).isEqualTo(drained.acknowledgedThrough());
+            var raw = SystemCollections.SRS_REPLICA_CONTROL.on(f.database).find(new Document("_id.sourceId", "source")).first();
+            assertThat(raw).containsEntry("formatVersion", 2).containsEntry("homeJob", placement.homeJob())
+                    .containsEntry("activeJob", placement.activeJob());
+            assertThat(store.replace(running, drained)).isFalse();
+
+            var rebuilding = upgraded.place(new SrsReplicaControl.Placement(placement.homeJob(), "b".repeat(64)));
+            assertThat(store.replace(upgraded, rebuilding)).isTrue();
+            var replacementWriter = rebuilding.resume("temporary-writer", rebuilding.keyVersion());
+            assertThat(store.replace(rebuilding, replacementWriter)).isTrue();
+            var grant = replacementWriter.transfer("temporary-writer", "handoff:after-commit", replacementWriter.acknowledgedThrough());
+            assertThat(store.replace(replacementWriter, grant)).isTrue();
+            assertThat(store.replace(replacementWriter, grant)).isTrue();
+            var reopened = f.domain.srsReplicaControls(f.scope, ACTIVE);
+            var work = reopened.load(id).orElseThrow();
+            assertThat(work.handoffPending()).isTrue();
+            var accepted = work.acceptHandoff("original-job-writer");
+            assertThat(reopened.replace(work, accepted)).isTrue();
+            assertThat(accepted.nextSequence()).isEqualTo(replacementWriter.acknowledgedThrough() + 1);
+            assertThat(accepted.collection()).isEqualTo(upgraded.collection());
+            assertThat(accepted.placement()).isEqualTo(placement);
+            assertThat(reopened.replace(replacementWriter, grant)).isFalse();
         });
     }
 

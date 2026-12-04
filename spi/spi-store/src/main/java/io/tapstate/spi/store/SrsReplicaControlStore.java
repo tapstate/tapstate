@@ -1,5 +1,6 @@
 package io.tapstate.spi.store;
 
+import java.util.Map;
 import java.util.Optional;
 
 /** Scoped access to fixed-name replica mappings and write authority. */
@@ -14,6 +15,12 @@ public interface SrsReplicaControlStore {
 
     /** For a proved first build only. Recovery requires the original mapping via load. */
     SrsReplicaControl reserveFirst(SrsReplicaId id, long keyVersion);
+
+    /** Assigns all initial Job placements together before any of their writers can be started. */
+    default boolean placeDrained(Map<SrsReplicaControl, SrsReplicaControl> placements) {
+        if (placements.isEmpty()) return true;
+        throw new UnsupportedOperationException("atomic replica placement is unavailable");
+    }
 
     /** Installs the build and protects its original replay anchor against ordinary compaction. */
     default boolean beginBuild(SrsReplicaControl original, SrsReplicaControl replacement) {

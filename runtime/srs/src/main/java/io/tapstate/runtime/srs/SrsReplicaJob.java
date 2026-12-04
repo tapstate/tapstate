@@ -100,7 +100,7 @@ public final class SrsReplicaJob {
         private Handoff handoff;
 
         private Slot(Supplier<SrsReplicaTableRun> factory) {
-            next = Objects.requireNonNull(factory, "factory");
+            next = factory; // A restored home DAG can retain an idle table vertex during its rebuild.
         }
 
         synchronized Supplier<SrsReplicaTableRun> take() {

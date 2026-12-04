@@ -73,22 +73,27 @@ final class MongoSrsReplicaSettingsStore implements SrsReplicaSettingsStore {
     }
 
     @Override public List<Settings> enabled(String sourceId, String binding) {
-        return transaction(session -> {
-            var list = new java.util.ArrayList<Settings>();
-            for (var row : SystemCollections.SRS_REPLICA_SETTINGS.on(database).find(session, enabledBinding(sourceId, binding))) list.add(decode(row));
-            return List.copyOf(list);
-        });
+        return list(sourceBinding(sourceId, binding).append("enabled", true));
+    }
+
+    @Override public List<Settings> configured(String sourceId, String binding) {
+        return list(sourceBinding(sourceId, binding));
+    }
+
+    private List<Settings> list(Document filter) {
+        return transaction(session -> List.copyOf(SystemCollections.SRS_REPLICA_SETTINGS.on(database).find(session, filter)
+                .map(MongoSrsReplicaSettingsStore::decode).into(new java.util.ArrayList<>())));
     }
 
     @Override public long countEnabled(String sourceId, String binding) {
         return transaction(session -> SystemCollections.SRS_REPLICA_SETTINGS.on(database)
-                .countDocuments(session, enabledBinding(sourceId, binding)));
+                .countDocuments(session, sourceBinding(sourceId, binding).append("enabled", true)));
     }
 
-    private static Document enabledBinding(String sourceId, String binding) {
+    private static Document sourceBinding(String sourceId, String binding) {
         var low = new Document("sourceId", sourceId).append("captureBinding", binding).append("database", new org.bson.BsonMinKey());
         var high = new Document("sourceId", sourceId).append("captureBinding", binding).append("database", new org.bson.BsonMaxKey());
-        return new Document("_id", new Document("$gte", low).append("$lte", high)).append("enabled", true);
+        return new Document("_id", new Document("$gte", low).append("$lte", high));
     }
 
     @Override public Optional<Settings> compareAndSave(Identity identity, long expectedConfigurationRevision, boolean enabled, RowKey key) {

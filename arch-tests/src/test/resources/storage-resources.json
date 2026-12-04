@@ -88,7 +88,7 @@
     },
     "srs-replica-control": {
       "goal": "Restore the exact replica mapping and effective authority and keep unrelated replicas available.",
-      "entry": "Read the current control record and its corresponding durable target ACK. Rebuild in the same collection only after proving ownership and ending older writes.",
+      "entry": "Read the current control record, its Job placement and durable target ACK. Rebuild in the same collection only after proving ownership and ending older writes. A transferred table resumes from the next sequence in its recorded active Job. Version 1 records remain readable. Enable version 2 only after legacy replica writers drain under the CACHE version gate. Roll back only to a binary that supports version 2.",
       "prerequisites": [
         "The control record belongs to the original CACHE instance and resolved Source, capture binding and table.",
         "Resume requires the corresponding confirmed target progress and source or log evidence."
@@ -1576,7 +1576,7 @@
     },
     "srs-replica-control": {
       "atomicDomain": "CACHE",
-      "fencing": "Reserve the unique short name before opening the physical table. Conditionally commit generation changes and writer handoff in CACHE against identity, current authority and the final durable ACK. Do not carry CONFIG or a PDK write inside that transaction."
+      "fencing": "Reserve the unique short name before opening the physical table. Conditionally commit generation changes, active logical Job and writer handoff in CACHE against identity, current authority and the final durable ACK. Assign a Source's initial Job placements in one transaction after verifying its legacy replica writers are drained. CONFIG and PDK writes remain outside those transactions."
     },
     "srs-batch-checkpoints": {
       "atomicDomain": "CACHE",
@@ -1955,15 +1955,15 @@
     },
     {
       "id": "mongo.cache.srs_replica_control",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_replica_control"
       ],
-      "responsibility": "Persist the original short name, generation, build readiness and writer authority for each CACHE replica.",
+      "responsibility": "Persist the original short name, generation, build readiness, logical Job placement and writer authority for each CACHE replica.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsReplicaControlStore"
       ],
@@ -1972,7 +1972,7 @@
       ],
       "recovery": "srs-replica-control",
       "consistency": "srs-replica-control",
-      "growth": "One bounded control record per replica including its original mapping and current scan, readiness and handoff facts. A retry or generation change does not create another mapping or keep per-attempt history.",
+      "growth": "One bounded control record per replica including its original mapping and current scan, readiness and handoff facts. Store the home and active logical Job identities as two fixed-size values. A retry or generation change does not create another mapping or keep per-attempt history.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsChainStoreIT.java"

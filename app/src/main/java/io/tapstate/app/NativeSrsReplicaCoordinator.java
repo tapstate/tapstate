@@ -8,14 +8,18 @@ import io.tapstate.adapters.pdk.PdkSinkPort;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.runtime.srs.SrsReplicaJob;
 import io.tapstate.runtime.srs.SrsReplicaRows;
+import io.tapstate.runtime.srs.SrsReplicaTableRun;
 import io.tapstate.spi.capture.CaptureConfig;
 import io.tapstate.spi.sink.TargetField;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.spi.store.*;
 
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 
 /** CONFIG expresses desired replicas. Only their fixed CACHE control records grant PDK write authority. */
 final class NativeSrsReplicaCoordinator implements AutoCloseable {
@@ -27,6 +31,9 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     private final ConnectorProvisioner connectors;
     private final Runnable active;
     private final Map<SrsReplicaId, SrsReplicaJob> running = new HashMap<>();
+    private final Map<String, SrsReplicaJob> jobs = new HashMap<>();
+    private final Map<SrsReplicaId, String> homes = new HashMap<>();
+    private final Map<SrsReplicaId, CompletableFuture<SrsReplicaControl>> handoffs = new HashMap<>();
 
     NativeSrsReplicaCoordinator(MongoConfigurationDomain configuration, StorageRuntime.Bound bound, ThreeLayerStorePort port,
             HazelcastInstance member, ConnectorProvisioner connectors, Runnable active) {
@@ -52,58 +59,152 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
 
     synchronized void reconcile(SourceResource source, CapturePreparation capture, CaptureConfig config,
             SourceModel discovered, PdkCapturePort sourcePort, Runnable requireSource) {
-        var settings = configuration.srsReplicaSettings();
-        var enabled = settings.enabled(source.id(), capture.captureId());
-        var wanted = new HashSet<SrsReplicaId>();
+        requireSource.run();
         var scope = bound.preparation().businessScope();
-        for (var setting : enabled) {
-            var id = replica(scope, setting.identity());
-            wanted.add(id);
+        var configured = configuration.srsReplicaSettings().configured(source.id(), capture.captureId());
+        var enabled = configured.stream().filter(SrsReplicaSettingsStore.Settings::enabled).toList();
+        var ids = enabled.stream().map(setting -> replica(scope, setting.identity())).toList();
+        var controls = bound.cache().srsReplicaControls(scope, active);
+        var held = new HashMap<>(controls.loadAll(configured.stream()
+                .map(setting -> replica(scope, setting.identity())).toList()));
+        // Do not assign any new Job placement while a legacy writer for this Source still has authority.
+        if (held.values().stream().anyMatch(value -> value.placement() == null && value.writer() != null)) return;
+        boolean firstPlacement = held.values().stream().noneMatch(value -> value.placement() != null);
+        String sourceJob = CanonicalHash.ofText(scope.cacheIncarnation() + "/" + source.id() + "/" + capture.captureId());
+        if (!placeNewTables(controls, held, enabled, ids, sourceJob, firstPlacement)) return;
+        var slots = new LinkedHashMap<String, Map<SrsReplicaId, Supplier<SrsReplicaTableRun>>>();
+        held.forEach((id, record) -> {
+            if (record.placement() != null)
+                slots.computeIfAbsent(record.placement().homeJob(), unused -> new LinkedHashMap<>()).put(id, null);
+        });
+        var runtimeStores = bound.cache().runtimeSrs(scope, active);
+        var targetPort = new PdkSinkPort(connectors);
+        var nativeTable = new NativeSrsReplicaTable(member, runtimeStores, controls, sourcePort, targetPort);
+        var cache = ((NativeSrsManagement) port.srsManagement()).cacheConnection();
+        jobs.values().removeIf(job -> job.job().getFuture().isDone());
+        stopWhere(id -> id.sourceId().equals(source.id()) && id.captureBinding().equals(capture.captureId()) && !ids.contains(id));
+        for (int index = 0; index < enabled.size(); index++) {
+            var setting = enabled.get(index);
+            var id = ids.get(index);
+            var table = discovered.tables().stream().filter(value -> value.name().equals(id.table())).findFirst().orElse(null);
+            if (table == null) continue;
             try {
                 requireSource.run();
-                var table = discovered.tables().stream().filter(value -> value.name().equals(id.table())).findFirst().orElse(null);
-                if (table == null) continue;
-                var controls = bound.cache().srsReplicaControls(scope, active);
+                requireImageAdmission(setting.identity(), setting.rowKey());
+                var record = Objects.requireNonNull(held.get(id));
+                homes.put(id, record.placement().homeJob());
+                var home = slots.computeIfAbsent(record.placement().homeJob(), unused -> new LinkedHashMap<>());
+                home.put(id, null);
                 var previous = running.get(id);
-                var held = controls.load(id).orElse(null);
-                var runtimeStores = bound.cache().runtimeSrs(scope, active);
-                boolean expired = held != null && (held.phase() == SrsReplicaControl.Phase.CATCHING_UP
-                        || held.phase() == SrsReplicaControl.Phase.READY) && (previous == null || previous.failure(id.table()).isPresent())
-                        && held.nextSequence() <= runtimeStores.log().bounds(io.tapstate.runtime.srs.SrsRingbuffer.ringName(capture.chainId(), id.table())).trimmedThrough();
-                if (previous != null && !previous.job().getFuture().isDone()) {
-                    if (held != null && (expired || held.keyVersion() != setting.keyVersion())) {
-                        if (held.writer() == null) previous.job().cancel();
-                        else previous.pause(id.table());
+                boolean live = previous != null && !previous.job().getFuture().isDone();
+                boolean expired = (record.phase() == SrsReplicaControl.Phase.CATCHING_UP
+                        || record.phase() == SrsReplicaControl.Phase.READY) && (!live || previous.failure(id.table()).isPresent())
+                        && record.nextSequence() <= runtimeStores.log().bounds(
+                                io.tapstate.runtime.srs.SrsRingbuffer.ringName(capture.chainId(), id.table())).trimmedThrough();
+                boolean replace = record.keyVersion() != setting.keyVersion() || expired;
+                boolean recoverWriter = !live && !replace && record.writer() != null && record.pendingWrite() == null
+                        && !record.handoffPending() && (record.phase() == SrsReplicaControl.Phase.READY
+                                || record.phase() == SrsReplicaControl.Phase.CATCHING_UP);
+                if (!record.handoffPending() && record.writer() != null && !recoverWriter) {
+                    if (live && replace) previous.pause(id.table());
+                    else if (live && record.placement().rebuilding() && record.phase() == SrsReplicaControl.Phase.READY) {
+                        handoffs.compute(id, (ignored, prior) -> prior == null || prior.isCompletedExceptionally()
+                                ? previous.handoff(id.table(), "handoff:" + UUID.randomUUID()) : prior);
                     }
                     continue;
                 }
-                if (held == null) held = controls.reserveFirst(id, setting.keyVersion());
-                if (held.writer() != null || held.pendingWrite() != null) continue;
-                requireImageAdmission(setting.identity(), setting.rowKey());
-                if (previous != null && !expired && held.keyVersion() == setting.keyVersion() && previous.failure(id.table()).isPresent()) continue;
-                var targetPort = new PdkSinkPort(connectors);
-                var nativeTable = new NativeSrsReplicaTable(member, runtimeStores, controls, sourcePort, targetPort);
+                if (record.pendingWrite() != null || live && !replace && !record.handoffPending()) continue;
+                if (replace && !record.placement().rebuilding()) {
+                    String rebuild = CanonicalHash.ofText(record.placement().homeJob() + "/" + id.table() + "/" + (record.generation() + 1));
+                    var assigned = record.place(new SrsReplicaControl.Placement(record.placement().homeJob(), rebuild));
+                    if (!controls.replace(record, assigned)) continue;
+                    record = assigned;
+                }
                 var input = new NativeSrsReplicaTable.ReplicaSource(capture.chainId(), table.name(), config);
-                var cache = ((NativeSrsManagement) port.srsManagement()).cacheConnection();
                 var output = new NativeSrsReplicaTable.ReplicaSink(cache.connectorId(), cache.settings(),
                         name -> target(table, setting.rowKey(), name));
-                String writer = UUID.randomUUID().toString();
-                SrsReplicaControl owned;
-                if (!expired && (held.phase() == SrsReplicaControl.Phase.READY || held.phase() == SrsReplicaControl.Phase.CATCHING_UP)
-                        && held.keyVersion() == setting.keyVersion()) {
-                    owned = held.resume(writer, setting.keyVersion());
-                    if (!controls.replace(held, owned)) continue;
-                } else {
-                    owned = nativeTable.beginBuild(held, writer, setting.keyVersion(), input);
-                }
-                var factory = nativeTable.factory(owned, input, output, (event, sequence) -> requireSource.run(),
-                        NativeSrsReplicaCoordinator::evidence, () -> active.run(), 128);
-                running.put(id, nativeTable.submit(Map.of(table.name(), factory)));
+                nativeTable.requireCheckpoint(id, input);
+                var original = record;
+                var assignedJob = record.placement().activeJob();
+                slots.computeIfAbsent(assignedJob, unused -> new LinkedHashMap<>()).put(id, () -> {
+                    requireSource.run();
+                    var writer = UUID.randomUUID().toString();
+                    SrsReplicaControl owned;
+                    if (original.handoffPending()) {
+                        owned = original.acceptHandoff(writer);
+                        if (!controls.replace(original, owned)) throw ThreeLayerStorePort.refused();
+                    } else if (recoverWriter) {
+                        owned = original.recoverWriter(writer);
+                        if (!controls.replace(original, owned)) throw ThreeLayerStorePort.refused();
+                    } else if (replace || original.phase() == SrsReplicaControl.Phase.RESERVED
+                            || original.phase() == SrsReplicaControl.Phase.BUILDING
+                            || original.phase() == SrsReplicaControl.Phase.CLEARING) {
+                        owned = nativeTable.beginBuild(original, writer, setting.keyVersion(), input);
+                    } else {
+                        owned = original.resume(writer, setting.keyVersion());
+                        if (!controls.replace(original, owned)) throw ThreeLayerStorePort.refused();
+                    }
+                    return nativeTable.factory(owned, input, output, (event, sequence) -> requireSource.run(),
+                            NativeSrsReplicaCoordinator::evidence, active, 128).get();
+                });
             } catch (RuntimeException unavailable) {
                 LOG.debug("Replica for Source {} table {} is unavailable", source.id(), id.table(), unavailable);
             }
         }
-        stopWhere(id -> id.sourceId().equals(source.id()) && id.captureBinding().equals(capture.captureId()) && !wanted.contains(id));
+        slots.forEach((logicalJob, tables) -> admitSlots(nativeTable, logicalJob, tables));
+    }
+
+    private static boolean placeNewTables(SrsReplicaControlStore controls, Map<SrsReplicaId, SrsReplicaControl> held,
+            List<SrsReplicaSettingsStore.Settings> enabled, List<SrsReplicaId> ids, String sourceJob, boolean firstPlacement) {
+        var placements = new LinkedHashMap<SrsReplicaControl, SrsReplicaControl>();
+        for (int index = 0; index < ids.size(); index++) {
+            var id = ids.get(index);
+            var record = held.get(id);
+            if (record == null) record = controls.reserveFirst(id, enabled.get(index).keyVersion());
+            if (record.placement() != null) {
+                held.put(id, record);
+                continue;
+            }
+            if (record.writer() != null || record.pendingWrite() != null) return false;
+            String home = firstPlacement ? sourceJob : CanonicalHash.ofText(sourceJob + "/" + id.table());
+            var placed = record.place(new SrsReplicaControl.Placement(home, home));
+            placements.put(record, placed);
+            held.put(id, placed);
+        }
+        return controls.placeDrained(placements);
+    }
+
+    private void admitSlots(NativeSrsReplicaTable table, String logicalJob,
+            Map<SrsReplicaId, Supplier<SrsReplicaTableRun>> slots) {
+        if (slots.values().stream().noneMatch(Objects::nonNull)) return;
+        var job = jobs.get(logicalJob);
+        if (job == null) {
+            var vertices = new LinkedHashMap<String, Supplier<SrsReplicaTableRun>>();
+            slots.forEach((id, factory) -> vertices.put(id.table(), factory));
+            job = table.submit(vertices);
+            jobs.put(logicalJob, job);
+            for (var entry : slots.entrySet()) {
+                if (entry.getValue() != null) assignJob(entry.getKey(), job);
+            }
+            return;
+        }
+        for (var entry : slots.entrySet()) {
+            var id = entry.getKey();
+            if (entry.getValue() == null) continue;
+            try {
+                job.attach(id.table(), entry.getValue());
+                assignJob(id, job);
+            } catch (RuntimeException unavailable) {
+                LOG.debug("Replica Job cannot yet attach table {}", id.table(), unavailable);
+            }
+        }
+    }
+
+    private void assignJob(SrsReplicaId id, SrsReplicaJob current) {
+        var previous = running.put(id, current);
+        handoffs.remove(id);
+        if (previous != null && previous != current && !running.containsValue(previous)
+                && homes.values().stream().noneMatch(home -> jobs.get(home) == previous)) previous.job().cancel();
     }
 
     private static SrsReplicaRows.Evidence evidence(io.tapstate.runtime.srs.SrsItem event, long generation, long sequence) {
@@ -156,6 +257,10 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         var job = running.get(id);
         if (job == null) return null;
         return job.failure(id.table()).map(cause -> {
+            if (cause instanceof TapstateException rejected && rejected.code() == IoError.SRS_REPLICA_EVENT_UNPROVEN) {
+                // The replica projection supplies Source, table, sequence and a fixed reason here.
+                return PipelineFailures.of(id.sourceId(), rejected, Map.of("truncated", true));
+            }
             var fact = io.tapstate.core.common.FailureFact.unavailable(cause);
             return PipelineFailures.of(id.sourceId(), cause, fact.diagnostic(), fact.publicFailure());
         }).orElse(null);
@@ -164,11 +269,26 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     synchronized void stopCapture(String capture) { stopWhere(id -> id.captureBinding().equals(capture)); }
 
     private void stopWhere(java.util.function.Predicate<SrsReplicaId> filter) {
-        var stopped = running.keySet().stream().filter(filter).toList();
+        var stopped = new HashSet<>(running.keySet());
+        stopped.addAll(homes.keySet());
+        var unusedHomes = new HashSet<String>();
         for (var id : stopped) {
-            var job = running.get(id);
-            if (!job.job().getFuture().isDone()) job.job().cancel();
-            running.remove(id);
+            if (!filter.test(id)) continue;
+            var previousHome = homes.remove(id);
+            if (previousHome != null) unusedHomes.add(previousHome);
+            var job = running.remove(id);
+            handoffs.remove(id);
+            if (job == null || job.job().getFuture().isDone()) continue;
+            if (running.containsValue(job) || homes.values().stream().anyMatch(home -> jobs.get(home) == job)) {
+                job.pause(id.table());
+            } else {
+                job.job().cancel();
+            }
+        }
+        for (String home : unusedHomes) {
+            if (homes.containsValue(home)) continue;
+            var job = jobs.remove(home);
+            if (job != null && !running.containsValue(job) && !job.job().getFuture().isDone()) job.job().cancel();
         }
     }
 

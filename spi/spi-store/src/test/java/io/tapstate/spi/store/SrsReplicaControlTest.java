@@ -65,6 +65,39 @@ class SrsReplicaControlTest {
                 .isInstanceOf(IllegalStateException.class);
     }
 
+    @Test
+    void aCommittedHandoffGrantSurvivesBeforeTheHomeJobConsumesIt() {
+        String home = "a".repeat(64);
+        String rebuild = "b".repeat(64);
+        var placement = new SrsReplicaControl.Placement(home, rebuild);
+        var ready = initial().place(placement).startBuild("build", 1, START)
+                .finishScan("build", START).publishReady("build");
+        var committed = ready.transfer("build", "handoff:one", ready.acknowledgedThrough());
+        assertThat(committed.placement()).isEqualTo(new SrsReplicaControl.Placement(home, home));
+        assertThat(committed.handoffPending()).isTrue();
+        assertThatThrownBy(() -> committed.beginWrite("handoff:one", new SrsReplicaControl.Write("premature", 4)))
+                .isInstanceOf(IllegalStateException.class);
+        var active = committed.acceptHandoff("home-writer");
+        assertThat(active.writer()).isEqualTo("home-writer");
+        assertThat(active.nextSequence()).isEqualTo(4);
+        assertThat(active.collection()).isEqualTo(ready.collection());
+        assertThatThrownBy(() -> active.acceptHandoff("second-attempt")).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void recoveryFencesOnlyAnExistingSettledV2Writer() {
+        var home = "a".repeat(64);
+        var original = initial().place(new SrsReplicaControl.Placement(home, home))
+                .startBuild("old-process", 1, START).finishScan("old-process", START).publishReady("old-process");
+        var pending = original.beginWrite("old-process", new SrsReplicaControl.Write("batch", 4));
+        assertThatThrownBy(() -> pending.recoverWriter("new-process")).isInstanceOf(IllegalStateException.class);
+        var recovered = original.recoverWriter("new-process");
+        assertThat(recovered.placement()).isEqualTo(original.placement());
+        assertThat(recovered.nextSequence()).isEqualTo(original.nextSequence());
+        assertThatThrownBy(() -> recovered.beginWrite("old-process", new SrsReplicaControl.Write("stale", 4)))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
     private static SrsReplicaControl initial() {
         return SrsReplicaControl.reserved(REPLICA, REPLICA.shortName(0), 1);
     }

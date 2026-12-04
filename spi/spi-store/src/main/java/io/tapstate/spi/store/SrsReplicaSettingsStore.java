@@ -49,6 +49,9 @@ public interface SrsReplicaSettingsStore {
 
     default List<Settings> enabled(String sourceId, String binding) { return List.of(); }
 
+    /** Includes disabled tables so a restored replica DAG can retain their idle vertices. */
+    default List<Settings> configured(String sourceId, String binding) { return enabled(sourceId, binding); }
+
     default long countEnabled(String sourceId, String binding) { return enabled(sourceId, binding).size(); }
 
     /** The expected CONFIG revision must cover the original Source and published dependency checks. */

@@ -1621,7 +1621,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private record CaptureOpener(ExecutionFence original, CaptureConfig config) {}
 
     private void bindOpener(Owner owner, Session session, Source source) {
-        if (owner.opener != null) return;
+        if (owner.opener != null || owner.configured != null) return;
         var config = source.selected.config().at(new PipelineNode(session.original.pipelineId(), source.id))
                 .sharing(new SharedNotes(source.prepared.canonicalChainId(), List.of()));
         owner.opener = new CaptureOpener(session.original, config);
