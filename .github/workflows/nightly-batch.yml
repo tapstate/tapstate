@@ -106,7 +106,7 @@ jobs:
     needs: [source, basic]
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       actions: read
     steps:
       - uses: actions/checkout@v4
@@ -116,8 +116,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
-        run: python3 -B .github/scripts/nightly_notification_intent.py --route basic --output "$RUNNER_TEMP/notification.json"
+          NIGHTLY_FEISHU_WEBHOOK: ${{ secrets.NIGHTLY_FEISHU_WEBHOOK }}
+        run: python3 -B .github/scripts/nightly_notification_intent.py --route basic --send-group --output "$RUNNER_TEMP/notification.json"
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: nightly-delivery-basic-1
           path: ${{ runner.temp }}/notification.json

@@ -70,8 +70,11 @@ admission.
 
 `pipeline-performance-health.yml` reconciles the daily Nightly slot from
 01:06 Asia/Shanghai. It dispatches a `nightly-batch.yml` run with one pinned
-source for both suites. Basic and Feature run independently. A recovered run
-keeps the original slot and source and selects only a missing suite. The
+default-branch first-parent revision at the scheduled time for both suites.
+Basic and Feature run independently. Recovery keeps the original slot and
+source and selects only a suite with no recorded test execution. If the old
+daily schedule already launched a run on the cutover date, the new schedule
+starts on the following date. The
 performance handoff reads a terminal Basic group with actual test execution.
 It retains its own version selection, seven-hour budget and notification policy.
 See [Test placement](#test-placement) for the selection rules.
@@ -108,10 +111,12 @@ The batch retains first-attempt notification intents independently of test
 results. A scheduled Basic report is for the test group, and a scheduled
 Feature report is for the Nightly owner. A manual full run produces one combined
 private report. Direct single-suite runs, release runs and reruns do not create
-batch messages. The authorized delivery host resolves the two destinations
-and runs `consume-nightly-delivery.py` with its persistent receipt ledger and
-Feishu CLI. An ambiguous send requires readback before it can be retried.
-The legacy Basic webhook remains available for already-started legacy batches.
+batch messages. The scheduled Basic report uses the existing Basic group
+webhook. The authorized delivery host uses `consume-nightly-delivery.py` and
+the Feishu CLI to confirm that group message and send and confirm the owner
+reports. The receipt ledger preserves the intended destination and content.
+An ambiguous send requires readback before it can be retried. The webhook
+also serves already-started legacy batches.
 Performance notifications use their existing channel.
 
 ## Nightly Maven prewarm

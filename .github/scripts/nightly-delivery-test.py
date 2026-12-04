@@ -177,13 +177,14 @@ class TransportTest(DeliveryFixture):
             receipt = {'readback': True, 'message_id': 'om_owner',
                        'target': {'receive_id_type': 'open_id', 'receive_id': 'ou_owner'},
                        'text_sha256': second['text_sha256']}
-            with patch.object(consumer, 'send', side_effect=[subprocess.TimeoutExpired('send', 60), reply]) as send, \
+            with patch.object(consumer, 'find_group_message', side_effect=subprocess.TimeoutExpired('search', 60)), \
+                    patch.object(consumer, 'send', return_value=reply) as send, \
                     patch.object(consumer, 'readback', return_value=receipt):
                 with self.assertRaisesRegex(ValueError, 'basic: TimeoutExpired'):
                     consumer.dispatch(args, [first, second])
-                with self.assertRaisesRegex(ValueError, 'basic: ValueError'):
+                with self.assertRaisesRegex(ValueError, 'basic: TimeoutExpired'):
                     consumer.dispatch(args, [first, second])
-                self.assertEqual(2, send.call_count)
+                self.assertEqual(1, send.call_count)
             ledger = json.loads(args.ledger.read_text())
             self.assertEqual('unknown', ledger[first['key']]['state'])
             self.assertEqual('sent-readback', ledger[second['key']]['state'])

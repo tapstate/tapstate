@@ -228,19 +228,21 @@ class SuiteGate(NightlyGate):
             if not self.matches(run):
                 continue
             first = self.first_attempt(run)
-            if (self.batch_run(first) and first['status'] == 'completed'
-                    and not any(job['name'] == f'{self.lane} / source'
-                                and job['conclusion'] in {'success', 'failure'}
-                                for job in self.attempt_jobs(first))):
-                continue
-            if (not self.batch_run(first) and self.lane == 'feature' and ' | Daily ' in first['display_title']
-                    and first['status'] == 'completed'
-                    and not any(job['name'] == 'source' and job['conclusion'] in {'success', 'failure'}
-                                for job in self.attempt_jobs(first))):
-                # A duplicate dispatch can end before the daily owner admits its source.
-                continue
-            candidates.append((first, False, False))
+            if self.admitted(first):
+                candidates.append((first, False, False))
         return candidates
+
+    def admitted(self, run):
+        if run['status'] != 'completed':
+            return True
+        if self.batch_run(run):
+            source = f'{self.lane} / source'
+        elif self.lane == 'feature' and ' | Daily ' in run['display_title']:
+            source = 'source'
+        else:
+            return True
+        return any(job['name'] == source and job['conclusion'] in {'success', 'failure'}
+                   for job in self.attempt_jobs(run))
 
     def batch_run(self, run):
         return run.get('path', '').split('@', 1)[0] == BATCH_WORKFLOW
@@ -277,19 +279,27 @@ class SuiteGate(NightlyGate):
 def require_suites(repo, branch, sha, summary):
     deadline = time.monotonic() + 345 * 60
     pending = []
-    for lane in ('basic', 'feature'):
-        gate = SuiteGate(repo, branch, sha, summary, lane)
-        candidates = gate.matching_runs()
-        passed = next((run for run, _, _ in candidates if gate.passed(run)), None)
+    discarded = {'basic': set(), 'feature': set()}
+
+    def select(gate):
+        candidates = [run for run, _, _ in gate.matching_runs()
+                      if run['id'] not in discarded[gate.lane]]
+        passed = next((run for run in candidates if gate.passed(run)), None)
         if passed:
             gate.report('Reused', passed)
-            continue
-        running = next((run for run, _, _ in candidates if run['status'] != 'completed'), None)
+            return None
+        running = next((run for run in candidates if run['status'] != 'completed'), None)
         if not running and candidates:
-            raise RuntimeError(f'No complete first-attempt {lane} evidence passed. Fix the failure before release.')
+            raise RuntimeError(
+                f'No complete first-attempt {gate.lane} evidence passed. Fix the failure before release.')
         run = running or gate.dispatch()
         gate.report('Waiting for' if running else 'Dispatched', run)
-        pending.append((gate, run, time.monotonic()))
+        return gate, run, time.monotonic()
+
+    for lane in ('basic', 'feature'):
+        selected = select(SuiteGate(repo, branch, sha, summary, lane))
+        if selected:
+            pending.append(selected)
     while pending:
         remaining = []
         for gate, run, dispatched_at in pending:
@@ -303,9 +313,15 @@ def require_suites(repo, branch, sha, summary):
                     continue
                 raise RuntimeError('Nightly suite identity does not match the exact release profile and revision.')
             if current['status'] == 'completed':
-                if not gate.passed(current):
+                if gate.passed(current):
+                    gate.report('Passed', current)
+                elif not gate.admitted(current):
+                    discarded[gate.lane].add(run['id'])
+                    selected = select(gate)
+                    if selected:
+                        remaining.append(selected)
+                else:
                     raise RuntimeError(f'{gate.lane} did not pass its complete test aggregate.')
-                gate.report('Passed', current)
             else:
                 remaining.append((gate, run, dispatched_at))
         pending = remaining

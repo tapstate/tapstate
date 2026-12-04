@@ -401,6 +401,50 @@ class BatchRecoveryTest(unittest.TestCase):
             self.assertIsNone(batch_control.basic_terminal('o/r', self.repo, 10))
             self.assertEqual(self.slot, batch_control.basic_terminal('o/r', self.repo, 10)['daily_slot'])
 
+    def test_cancelled_root_releases_only_a_group_with_execution_evidence(self):
+        root = dict(self.run_payload('both'), conclusion='cancelled', updated_at=self.due.isoformat())
+        shard = {'name': 'basic / reactor-regression / test-shards (e2e)', 'status': 'completed',
+                 'conclusion': 'cancelled', 'steps': [{'name': 'Execute this full reactor shard',
+                                                      'conclusion': 'cancelled'}]}
+        with patch.object(chain, 'api', return_value=root), \
+                patch.object(batch_control, 'record', return_value=({'run': 10}, self.sha)), \
+                patch.object(batch_control, 'jobs', return_value=[shard]):
+            basic = batch_control.basic_terminal('o/r', self.repo, 10)
+            self.assertEqual('cancelled', basic['suite_conclusion'])
+            self.assertIsNone(batch_control.suite_terminal('o/r', self.repo, 10, 'feature'))
+
+    def test_native_and_image_smoke_count_as_feature_execution(self):
+        for name, step in (
+                ('cli-native / cli-native (ubuntu-latest, linux, x64)',
+                 'native smoke (black-box against the produced binary, offline + online)'),
+                ('cli-native / cli-native (ubuntu-latest, linux, x64)', 'MCP stdio smoke (Boot JAR sidecar)'),
+                ('release-images / cloud-image', 'run both checked images with their real Boot entrypoints')):
+            with self.subTest(step=step):
+                job = {'name': f'feature / {name}', 'conclusion': 'failure',
+                       'steps': [{'name': step, 'conclusion': 'success'}]}
+                self.assertEqual({'feature'}, batch_control.started_lanes([job]))
+
+    def test_cutover_preserves_an_existing_legacy_daily_run(self):
+        legacy = dict(id=90, path=chain.FEATURE, run_attempt=1, head_branch='main',
+                      head_repository={'id': 42}, event='schedule', head_sha=self.sha,
+                      display_title=f'Full Nightly Feature Test @ {self.sha}')
+        with patch.object(chain, 'api', side_effect=[
+                {'total_count': 1, 'workflow_runs': [legacy]}, []]), \
+                patch.object(batch_control, 'record', return_value=None), \
+                patch.object(batch_control, 'publish', side_effect=lambda repo, name, value, sha: (value, sha)) as publish, \
+                patch.object(batch_control, 'reconcile_slot') as schedule:
+            batch_control.reconcile('o/r', self.repo, self.due, 2, self.sha)
+        publish.assert_called_once_with('o/r', batch_control.START_REF,
+                                       {'first_slot': chain.business_date(self.due + timedelta(days=1))}, self.sha)
+        schedule.assert_not_called()
+
+    def test_each_new_slot_uses_the_default_branch_first_parent_history(self):
+        with patch.object(batch_control.subprocess, 'check_output', return_value=f'{self.sha}\n') as git:
+            self.assertEqual(self.sha, batch_control.source_at_slot(self.due))
+        git.assert_called_once_with(
+            ['git', 'log', '--first-parent', '--until=' + self.due.isoformat(), '-1', '--format=%H', 'HEAD'],
+            text=True, timeout=30)
+
     def test_lookback_retains_missed_plan_dates_after_current_day(self):
         dates = [chain.business_date(due) for due in
                  batch_control.window(self.due + timedelta(days=2), self.slot)]
@@ -544,6 +588,33 @@ class ReleaseTest(unittest.TestCase):
             release.require_suites('example/repo', 'main', 'a' * 40, Path('/unused'))
         self.assertEqual(actions[:2], ['dispatch-basic', 'dispatch-feature'])
         self.assertEqual(actions[2:], ['poll', 'poll'])
+
+    def test_release_reselects_after_an_ineligible_queued_batch(self):
+        gates = {lane: release.SuiteGate('o/r', 'main', 'a' * 40, Path('/unused'), lane)
+                 for lane in ('basic', 'feature')}
+        basic = gates['basic']
+        racing = dict(id=11, run_attempt=1, event='workflow_dispatch', head_branch='main',
+                      path=release.BATCH_WORKFLOW, display_title=f'Nightly Test Batch (both) @ {basic.sha}',
+                      status='queued')
+        valid = dict(racing, id=12, status='in_progress')
+        dismissed = dict(racing, status='completed', conclusion='cancelled')
+        accepted = dict(valid, status='completed', conclusion='success')
+        choose = [(run, False, False) for run in (racing, valid)]
+        with patch.object(release, 'SuiteGate', side_effect=lambda *args: gates[args[-1]]), \
+                patch.object(basic, 'matching_runs', return_value=choose), \
+                patch.object(basic, 'attempt_jobs', return_value=[]), \
+                patch.object(basic, 'passed', side_effect=lambda run: run == accepted), \
+                patch.object(basic, 'report') as report, \
+                patch.object(basic, 'dispatch') as dispatch, \
+                patch.object(gates['feature'], 'matching_runs', return_value=[(accepted, False, False)]), \
+                patch.object(gates['feature'], 'passed', return_value=True), \
+                patch.object(gates['feature'], 'report'), \
+                patch.object(release, 'read_json', side_effect=[dismissed, accepted]), \
+                patch.object(release.time, 'sleep'):
+            release.require_suites('o/r', 'main', basic.sha, Path('/unused'))
+        self.assertEqual([call.args for call in report.call_args_list],
+                         [('Waiting for', racing), ('Waiting for', valid), ('Passed', accepted)])
+        dispatch.assert_not_called()
 
     def test_shared_deadline_is_not_reset_between_suites(self):
         budget = 345 * 60

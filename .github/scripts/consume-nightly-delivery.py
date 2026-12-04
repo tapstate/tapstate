@@ -4,11 +4,13 @@ import argparse
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
 
 import nightly_delivery as delivery
+from nightly_notification_intent import message_plan
 
 
 BATCH_WORKFLOW = '.github/workflows/nightly-batch.yml'
@@ -37,6 +39,7 @@ def validated_intents(repo, run_id, branch):
             ['gh', 'api', '--paginate', '--slurp', f'repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100'])
                                  for item in page['artifacts']]}
     names = {item['name'] for item in listing['artifacts'] if not item['expired']}
+    reported = set()
     with tempfile.TemporaryDirectory() as directory:
         for lane in ROUTES:
             name = f'nightly-delivery-{lane}-1'
@@ -47,7 +50,20 @@ def validated_intents(repo, run_id, branch):
                             name, '--dir', str(target)], timeout=90, check=True)
             for message in json.loads((target / 'notification.json').read_text()):
                 verify_message(message, lane, run_id)
+                reported.add(lane)
                 yield message
+    planned = re.fullmatch(
+        r'Nightly Test Batch \((both|basic|feature)\) @ ([a-f0-9]{40}) \| Daily (\d{4}-\d{2}-\d{2})/([1-9][0-9]*)',
+        run.get('display_title', ''))
+    if planned:
+        scope, sha, slot, generation = planned.groups()
+        event = {'repository': {'full_name': repo, 'default_branch': branch, 'id': run['head_repository']['id']},
+                 'inputs': {'daily-slot': slot, 'generation': generation, 'scope': scope}}
+        aliases = {'group': {'receive_id_type': 'chat_id', 'receive_id': 'nightly-basic-group'},
+                   'owner': {'receive_id_type': 'open_id', 'receive_id': 'nightly-owner'}}
+        for lane in ('basic', 'feature'):
+            if lane not in reported and scope in ('both', lane):
+                yield from message_plan(repo, event, run_id, sha, lane, aliases)
 
 
 def verify_message(message, lane, run_id):
@@ -86,6 +102,16 @@ def readback(command, identity, acknowledgement, expected_chat, message):
             'text_sha256': message['text_sha256']}
 
 
+def find_group_message(command, identity, chat, message):
+    data = lark(command, identity, ['+messages-search', '--chat-id', chat, '--query',
+                                   message['text'].splitlines()[0], '--no-reactions', '--page-limit', '2'])
+    matches = [item for item in data['messages'] if item.get('chat_id') == chat
+               and item.get('content') == message['text']]
+    if len(matches) != 1:
+        raise ValueError('Scheduled Basic group message is missing or duplicated')
+    return {'message_id': matches[0]['message_id'], 'chat_id': chat}
+
+
 def store(path, ledger):
     with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as output:
         json.dump(ledger, output, indent=2, sort_keys=True)
@@ -116,10 +142,13 @@ def deliver_message(args, planned):
     if entry['state'] in ('enqueued', 'failed'):
         ledger = delivery.begin_send(ledger, key)
         store(args.ledger, ledger)
-        acknowledgement = send(args.lark, args.as_identity, message)
-        ledger[key]['acknowledgement'] = acknowledgement
-        store(args.ledger, ledger)
+        if owner:
+            acknowledgement = send(args.lark, args.as_identity, message)
+            ledger[key]['acknowledgement'] = acknowledgement
+            store(args.ledger, ledger)
     acknowledgement = ledger[key].get('acknowledgement')
+    if not owner and acknowledgement is None:
+        acknowledgement = find_group_message(args.lark, args.as_identity, chat, message)
     if acknowledgement is None:
         raise ValueError(f'Ambiguous Feishu delivery {key} requires readback before retry')
     receipt = readback(args.lark, args.as_identity, acknowledgement, chat, message)

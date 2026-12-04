@@ -73,8 +73,13 @@ def jobs(repo, run_id):
 def started_lanes(run_jobs):
     started = set()
     executions = {
-        'reactor-regression / test-shards': 'Execute this full reactor shard',
-        'real-connectors / connector-witnesses': 'Run this exact connector witness shard',
+        'reactor-regression / test-shards': {'Execute this full reactor shard'},
+        'real-connectors / connector-witnesses': {'Run this exact connector witness shard'},
+        'cli-native / cli-native': {
+            'native smoke (black-box against the produced binary, offline + online)',
+            'MCP stdio smoke (Boot JAR sidecar)',
+        },
+        'release-images / cloud-image': {'run both checked images with their real Boot entrypoints'},
     }
     for job in run_jobs:
         lane, _, name = job['name'].partition(' / ')
@@ -82,9 +87,9 @@ def started_lanes(run_jobs):
             continue
         if name == f'verify-full-{lane}' and job['conclusion'] == 'success':
             started.add(lane)
-        for prefix, step_name in executions.items():
+        for prefix, step_names in executions.items():
             if name.split(' (', 1)[0] == prefix and any(
-                    step['name'] == step_name and step['conclusion'] in {'success', 'failure', 'cancelled', 'timed_out'}
+                    step['name'] in step_names and step['conclusion'] in {'success', 'failure', 'cancelled', 'timed_out'}
                     for step in job.get('steps', [])):
                 started.add(lane)
     return started
@@ -94,10 +99,13 @@ def title(slot, generation, scope, source):
     return f'Nightly Test Batch ({scope}) @ {source} | Daily {slot}/{generation}'
 
 
-def run_matches(run, repository, expected_title):
+def run_identity(run, repository):
     return (chain.owned(run, repository, WORKFLOW) and run.get('event') == 'workflow_dispatch'
-            and (run.get('actor') or {}).get('login') == 'github-actions[bot]'
-            and run.get('display_title') == expected_title)
+            and (run.get('actor') or {}).get('login') == 'github-actions[bot]')
+
+
+def run_matches(run, repository, expected_title):
+    return run_identity(run, repository) and run.get('display_title') == expected_title
 
 
 def window(now, first_slot):
@@ -106,6 +114,29 @@ def window(now, first_slot):
     while due.astimezone(chain.SHANGHAI).date() >= oldest:
         yield due
         due -= timedelta(days=1)
+
+
+def source_at_slot(due):
+    # The checkout is pinned to this health run's default-branch commit.
+    # GitHub's commits endpoint also returns commits merged into main after the slot.
+    return subprocess.check_output(
+        ['git', 'log', '--first-parent', '--until=' + due.isoformat(), '-1', '--format=%H', 'HEAD'],
+        text=True, timeout=30,
+    ).strip()
+
+
+def legacy_scheduled_run_exists(repo, repository, due):
+    midnight = due - timedelta(hours=1, minutes=6)
+    query = urlencode({'branch': repository['default_branch'], 'event': 'schedule',
+                       'created': f'{midnight.isoformat()}..{(midnight + timedelta(days=1)).isoformat()}',
+                       'per_page': 100})
+    result = chain.api(repo, f'actions/workflows/nightly-feature-test.yml/runs?{query}')
+    if result['total_count'] > len(result['workflow_runs']):
+        raise ValueError('Cannot establish the legacy Nightly cutover day from a truncated run list')
+    return any(chain.feature_root(run, repository)
+               or (chain.owned(run, repository, chain.FEATURE) and run.get('event') == 'schedule'
+                   and run.get('status') in {'queued', 'requested', 'waiting'})
+               for run in result['workflow_runs'])
 
 
 def reconcile_slot(repo, repository, due, health_id):
@@ -121,11 +152,9 @@ def reconcile_slot(repo, repository, due, health_id):
         if existing is None:
             scope = 'both' if not attempted else next(lane for lane in LANES if lane not in attempted)
             if pinned_sha is None:
-                query = urlencode({'sha': repository['default_branch'], 'until': due.isoformat(), 'per_page': 1})
-                commits = chain.api(repo, f'commits?{query}')
-                if not commits:
+                pinned_sha = source_at_slot(due)
+                if not SHA.fullmatch(pinned_sha):
                     raise ValueError(f'No source commit for Nightly batch {slot}')
-                pinned_sha = commits[0]['sha']
             existing = publish(repo, plan_name(slot, generation),
                                {'health_run': health_id, 'scope': scope}, pinned_sha)
         plan, sha = existing
@@ -164,6 +193,9 @@ def reconcile_slot(repo, repository, due, health_id):
         if receipt is not None:
             requested = chain.api(repo, f"actions/runs/{receipt[0]['run']}/attempts/1")
             if not run_matches(requested, repository, expected):
+                if (run_identity(requested, repository) and requested['status'] != 'completed'
+                        and requested.get('display_title') == 'Nightly Test Batch'):
+                    return False
                 raise ValueError(f'Nightly dispatch receipt does not match {slot}/{generation}')
             if requested['status'] != 'completed':
                 return False
@@ -193,7 +225,8 @@ def reconcile(repo, repository, now, health_id, workflow_sha):
     due = chain.daily_due(now)
     first = record(repo, START_REF)
     if first is None:
-        first = publish(repo, START_REF, {'first_slot': chain.business_date(due)}, workflow_sha)
+        first_due = due + timedelta(days=1) if legacy_scheduled_run_exists(repo, repository, due) else due
+        first = publish(repo, START_REF, {'first_slot': chain.business_date(first_due)}, workflow_sha)
     first_slot = first[0]['first_slot']
     completed = chain.api(repo, 'git/matching-refs/tags/nightly-control/completed/')
     known = {ref['ref'].rsplit('/', 1)[-1] for ref in completed}
@@ -242,10 +275,16 @@ def suite_terminal(repo, repository, run_id, lane):
     if lane not in started_lanes(suite_jobs) or any(job['status'] != 'completed' for job in suite_jobs):
         return None
     terminal = next((job for job in suite_jobs if job['name'] == f'{lane} / verify-full-{lane}'), None)
-    if terminal is None:
-        return None
-    return {**run, 'daily_slot': slot, 'tested_sha': sha, 'suite_conclusion': terminal['conclusion'],
-            'updated_at': terminal['completed_at']}
+    if terminal is None or terminal['conclusion'] == 'skipped':
+        if run['status'] != 'completed' or run['conclusion'] not in ('cancelled', 'timed_out'):
+            return None
+        conclusion = run['conclusion']
+        completed_at = run['updated_at']
+    else:
+        conclusion = terminal['conclusion']
+        completed_at = terminal['completed_at']
+    return {**run, 'daily_slot': slot, 'tested_sha': sha, 'suite_conclusion': conclusion,
+            'updated_at': completed_at}
 
 
 def basic_terminal(repo, repository, run_id):

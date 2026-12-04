@@ -3,7 +3,10 @@
 import argparse
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.request import Request, urlopen
+from uuid import uuid4
 
 import nightly_batch_control as batch
 import nightly_chain as chain
@@ -57,23 +60,67 @@ def message_plan(repo, event, run_id, tested_sha, route, destinations):
     return delivery.plan(context, results, destinations)
 
 
+def send_group(repo, message, sha, webhook):
+    marker = f"nightly-control/delivery/{message['key']}"
+    if batch.record(repo, marker) is not None:
+        return
+    if not webhook:
+        raise ValueError('The scheduled Basic group webhook is not configured')
+    reservation = {'transmission': uuid4().hex, 'run_id': message['results']['basic']['run_id'],
+                   'text_sha256': message['text_sha256']}
+    if batch.publish(repo, marker, reservation, sha) != (reservation, sha):
+        return
+    payload = {'msg_type': 'text', 'content': {'text': message['text']}}
+    request = Request(webhook, json.dumps(payload).encode(), {'Content-Type': 'application/json'})
+    with urlopen(request, timeout=20) as response:
+        acknowledgement = json.load(response)
+    if acknowledgement.get('code') != 0:
+        raise ValueError('Feishu did not accept the scheduled Basic webhook')
+    # A webhook response has no message identifier; confirm delivery from the group's inbox.
+    batch.publish(repo, marker + '-accepted', {'text_sha256': message['text_sha256']}, sha)
+
+
+def reconcile_group(repo, event, webhook, destinations):
+    now = chain.daily_due(datetime.now(timezone.utc))
+    for due in (now, now - timedelta(days=1)):
+        slot = chain.business_date(due)
+        observed = batch.track_batch(repo, event['repository'], slot)
+        if observed is None or observed['status'] != 'completed':
+            continue
+        parts = observed['display_title'].rsplit('/', 1)
+        request = dict(event, inputs={'daily-slot': slot, 'generation': parts[1], 'scope': 'both'})
+        messages = message_plan(repo, request, observed['id'], observed['tested_sha'], 'basic', destinations)
+        for message in messages:
+            send_group(repo, message, observed['tested_sha'], webhook)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--route', choices=('basic', 'feature', 'both'), required=True)
-    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--route', choices=('basic', 'feature', 'both'))
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--send-group', action='store_true')
+    parser.add_argument('--reconcile-group', action='store_true')
     args = parser.parse_args()
     if os.environ['GITHUB_RUN_ATTEMPT'] != '1':
         return
     repo = os.environ['GITHUB_REPOSITORY']
     run_id = int(os.environ['GITHUB_RUN_ID'])
-    source = os.environ['SOURCE_SHA']
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
     # Logical aliases stay in reports; the authorized sender resolves the actual destination.
     destinations = {'group': {'receive_id_type': 'chat_id', 'receive_id': 'nightly-basic-group'},
                     'owner': {'receive_id_type': 'open_id', 'receive_id': 'nightly-owner'}}
+    if args.reconcile_group:
+        reconcile_group(repo, event, os.environ.get('NIGHTLY_FEISHU_WEBHOOK'), destinations)
+        return
+    if not args.route or not args.output or (args.send_group and args.route != 'basic'):
+        parser.error('A report requires its route and output, and only Basic can send to the group')
+    source = os.environ['SOURCE_SHA']
     messages = message_plan(repo, event, run_id, source, args.route, destinations)
     if messages:
         args.output.write_text(json.dumps(messages, ensure_ascii=True, indent=2) + '\n')
+        if args.send_group:
+            for message in messages:
+                send_group(repo, message, source, os.environ.get('NIGHTLY_FEISHU_WEBHOOK'))
 
 
 if __name__ == '__main__':
