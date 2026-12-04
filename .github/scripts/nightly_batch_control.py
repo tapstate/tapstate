@@ -14,6 +14,7 @@ import nightly_chain as chain
 
 WORKFLOW = '.github/workflows/nightly-batch.yml'
 HEALTH = '.github/workflows/pipeline-performance-health.yml'
+PERFORMANCE = '.github/workflows/pipeline-performance.yml'
 LANES = ('basic', 'feature')
 DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
 SHA = re.compile(r'[0-9a-f]{40}')
@@ -323,7 +324,9 @@ def request_performance(repo, repository, run_id):
     if recent['total_count'] > len(recent['workflow_runs']):
         raise ValueError(f'Cannot reconcile performance dispatches for Basic {run_id}')
     expected = f'Pipeline Performance | Nightly {run_id}/1'
-    if any(run.get('display_title') == expected and run['status'] != 'completed'
+    if any(chain.owned(run, repository, PERFORMANCE) and run.get('event') == 'workflow_dispatch'
+           and (run.get('actor') or {}).get('login') == 'github-actions[bot]'
+           and run.get('display_title') == expected and run['status'] != 'completed'
            for run in recent['workflow_runs']):
         return
     result = chain.write_api(repo, 'actions/workflows/pipeline-performance.yml/dispatches', {

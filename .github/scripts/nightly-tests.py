@@ -413,6 +413,22 @@ class BatchRecoveryTest(unittest.TestCase):
             self.assertEqual('cancelled', basic['suite_conclusion'])
             self.assertIsNone(batch_control.suite_terminal('o/r', self.repo, 10, 'feature'))
 
+    def test_only_an_admissible_pending_run_can_suppress_performance_dispatch(self):
+        basic = {'id': 10, 'daily_slot': self.slot, 'created_at': self.due.isoformat()}
+        trusted = dict(id=23, path=batch_control.PERFORMANCE, run_attempt=1, head_branch='main',
+                       head_repository={'id': 42}, event='workflow_dispatch', status='queued',
+                       actor={'login': 'github-actions[bot]'},
+                       display_title='Pipeline Performance | Nightly 10/1')
+        user = dict(trusted, id=22, actor={'login': 'maintainer'})
+        for active, dispatches in (([user], 1), ([user, trusted], 0)):
+            with self.subTest(dispatches=dispatches), \
+                    patch.object(batch_control, 'basic_terminal', return_value=basic), \
+                    patch.object(batch_control, 'record', return_value=None), \
+                    patch.object(chain, 'api', return_value={'total_count': len(active), 'workflow_runs': active}), \
+                    patch.object(chain, 'write_api', return_value={'workflow_run_id': 24}) as dispatch:
+                batch_control.request_performance('o/r', self.repo, 10)
+                self.assertEqual(dispatches, dispatch.call_count)
+
     def test_native_and_image_smoke_count_as_feature_execution(self):
         for name, step in (
                 ('cli-native / cli-native (ubuntu-latest, linux, x64)',
