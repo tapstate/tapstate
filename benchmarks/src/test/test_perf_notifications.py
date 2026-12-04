@@ -12,6 +12,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import actions_delivery
 import actions_health
 import actions_report
 import actions_run
@@ -688,6 +689,126 @@ class NotificationTest(unittest.TestCase):
         self.assertIn("id: notification-intent", intent)
         self.assertIn("steps.notification-intent.outcome == 'success'", send)
         self.assertIn("steps.health.outcome == 'success'", send)
+
+    def test_registered_run_still_appears_in_health_without_a_second_sender(self):
+        nightly, run, now = scheduled(21)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            event = root / "event.json"
+            runner.write_json(event, {"repository": {}})
+            report = raw_results(root / "inputs", nightly, run, {CASE_IDS[4]: (175, 180)}, self.cases)
+            self.assertTrue(notifications.signals({"status": "reported", "report": report})[0])
+            with patch.dict(actions_watch.os.environ, {"GITHUB_EVENT_PATH": str(event)}), \
+                    patch.object(actions_watch, "workflow_runs", side_effect=[[nightly], [], [], [run], []]), \
+                    patch.object(actions_watch, "daily_roots", return_value={}), \
+                    patch.object(actions_watch, "previous_budget_cancellations", return_value={}), \
+                    patch.object(actions_watch, "read_scheduled_report", return_value=(report, False)), \
+                    patch.object(actions_watch, "latest_state", return_value={"active": {}, "updated_at": now.isoformat()}), \
+                    patch.object(actions_delivery.control, "record", return_value=({}, run["head_sha"])):
+                output = root / "health"
+                actions_watch.prepare(output, REPOSITORY, "main", now=now, managed=True)
+            self.assertEqual("reported", catalog.read_json(output / "health.json")["status"])
+            self.assertFalse((output / "card.json").exists())
+
+    def test_saved_results_deliver_each_anomalous_run_after_the_old_window_and_retry(self):
+        control = actions_delivery.control
+        repository = {"id": 42, "default_branch": "main"}
+        tags, runs = {}, {}
+
+        def refs(_, path):
+            prefix = "refs/" + path.removeprefix("git/matching-refs/")
+            return [{"ref": "refs/tags/" + tag} for tag in tags if ("refs/tags/" + tag).startswith(prefix)]
+
+        def publish(_, tag, value, sha):
+            return tags.setdefault(tag, (value, sha))
+
+        cases = (
+            (20, (175, 180), {}, "completion_nanos"),
+            (21, (175, 180), {}, "completion_nanos"),
+            (22, (100, 100), {"failures": True}, "different target keys"),
+            (23, (100, 100), {"baseline_memory": memory_observation(40, 5),
+                             "observed_memory": memory_observation(70, 15)}, "rss_"),
+            (24, (100, 100), {}, None),
+        )
+        webhook = "https://example.invalid/webhook"
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(control, "record", side_effect=lambda _, tag: tags.get(tag)), \
+                patch.object(control, "publish", side_effect=publish), \
+                patch.object(actions_delivery.chain, "api", side_effect=refs), \
+                patch.object(actions_watch, "api", side_effect=lambda _, path: runs[int(path.split("/")[1])]), \
+                patch.object(actions_watch, "urlopen") as send, \
+                patch.object(actions_watch, "read_scheduled_report") as read_artifact:
+            expected = []
+            for day, samples, options, text in cases:
+                nightly, completed, now = scheduled(day)
+                run_id = completed["id"]
+                completed.update(path=control.PERFORMANCE, head_branch="main", head_repository={"id": 42})
+                runs[run_id] = dict(completed, status="in_progress")
+                actions_delivery.register(REPOSITORY, run_id, nightly["id"], f"2026-11-{day}", completed["head_sha"])
+                folder = Path(directory) / str(run_id)
+                report = raw_results(folder, nightly, completed, {CASE_IDS[4]: samples}, self.cases, **options)
+                report_path = folder / "report.json"
+                runner.write_json(report_path, report)
+                actions_delivery.snapshot(REPOSITORY, repository, run_id, report_path, now)
+                report_path.unlink()
+                card = tags[actions_delivery.key("result", run_id)][0]["card"]
+                if text is not None:
+                    self.assertIn(text, card["card"]["elements"][0]["content"].replace(r"\_", "_"))
+                    expected.append(run_id)
+                else:
+                    self.assertIsNone(card)
+                self.assertEqual("running", actions_delivery.deliver_one(REPOSITORY, repository, run_id, webhook, now))
+                runs[run_id] = completed
+
+            self.assertEqual("unregistered", actions_delivery.deliver_one(REPOSITORY, repository, 9000, webhook, now))
+            send.side_effect = [TimeoutError(), *(BytesIO(b'{"code":0}') for _ in expected)]
+            self.assertIsNone(tags.get(actions_delivery.key("done", expected[0])))
+            with self.assertRaisesRegex(ValueError, "Feishu receipt unavailable"):
+                actions_delivery.deliver_one(REPOSITORY, repository, expected[0], webhook, now)
+            self.assertIsNone(tags.get(actions_delivery.key("done", expected[0])))
+
+            later = now + timedelta(days=100)
+            actions_delivery.reconcile(REPOSITORY, repository, webhook, later)
+            self.assertEqual(len(expected) + 1, send.call_count)
+            for run_id in expected:
+                receipt, _ = tags[actions_delivery.key("done", run_id)]
+                self.assertEqual("accepted", receipt["status"])
+                self.assertEqual("settled", actions_delivery.deliver_one(REPOSITORY, repository, run_id, webhook, later))
+            self.assertEqual("healthy", tags[actions_delivery.key("done", completed["id"])][0]["status"])
+            actions_delivery.reconcile(REPOSITORY, repository, webhook, later)
+            self.assertEqual(len(expected) + 1, send.call_count)
+            read_artifact.assert_not_called()
+
+    def test_missing_report_waits_for_indexing_and_writes_an_alert_on_generation_failure(self):
+        control = actions_delivery.control
+        nightly, run, now = scheduled(21)
+        run_id = run["id"]
+        repository = {"id": 42, "default_branch": "main"}
+        run.update(path=control.PERFORMANCE, head_branch="main", head_repository={"id": 42})
+        registration = {"nightly": nightly["id"], "date": "2026-11-21"}, run["head_sha"]
+        published = {}
+
+        def record(_, key):
+            return registration if key == actions_delivery.key("registered", run_id) else published.get(key)
+
+        def publish(_, key, value, sha):
+            return published.setdefault(key, (value, sha))
+
+        with patch.object(control, "record", side_effect=record), \
+                patch.object(control, "publish", side_effect=publish), \
+                patch.object(actions_watch, "api", return_value=run), \
+                patch.object(actions_watch, "read_scheduled_report", return_value=({}, False)), \
+                patch.object(control, "jobs", return_value=[{"name": "report", "status": "completed", "steps": [
+                    {"name": "Upload the report", "conclusion": "failure"}]}]) as jobs, \
+                patch.object(actions_watch, "urlopen", return_value=BytesIO(b'{"code":0}')) as send:
+            self.assertEqual("awaiting-report", actions_delivery.deliver_one(REPOSITORY, repository, run_id,
+                                                                            "https://example.invalid", now))
+            jobs.assert_not_called()
+            send.assert_not_called()
+            self.assertEqual("accepted", actions_delivery.deliver_one(REPOSITORY, repository, run_id,
+                                                                      "https://example.invalid",
+                                                                      now + timedelta(minutes=20)))
+            self.assertIn("Report for this attempt missing", send.call_args.args[0].data.decode())
 
     def test_uncertain_alert_allows_an_independent_alert_and_clears_on_healthy_evidence(self):
         nightly, run, now = scheduled(21)
