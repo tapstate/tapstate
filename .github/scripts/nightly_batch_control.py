@@ -20,6 +20,8 @@ DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
 SHA = re.compile(r'[0-9a-f]{40}')
 START_REF = 'nightly-control/start'
 COMPLETED = 'nightly-control/completed'
+EXHAUSTED = 'nightly-control/exhausted'
+MAX_BATCH_GENERATIONS = 3
 PERFORMANCE_CLAIMS = 'nightly-control/performance'
 PERFORMANCE_SETTLED = 'nightly-control/performance-settled'
 MAX_PERFORMANCE_RUNS = 2
@@ -197,11 +199,13 @@ def reconcile_slot(repo, repository, due, health_id):
     slot = chain.business_date(due)
     if record(repo, f'{COMPLETED}/{slot}') is not None:
         return True
+    if record(repo, f'{EXHAUSTED}/{slot}') is not None:
+        return False
     attempted = set()
     aggregates = {}
     generation = 1
     pinned_sha = None
-    while True:
+    while generation <= MAX_BATCH_GENERATIONS:
         existing = record(repo, plan_name(slot, generation))
         if existing is None:
             scope = 'both' if not attempted else next(lane for lane in LANES if lane not in attempted)
@@ -277,6 +281,13 @@ def reconcile_slot(repo, repository, due, health_id):
         print(f"Nightly {slot}/{generation}: GitHub accepted run {accepted}.")
         return False
 
+    missing = [lane for lane in LANES if lane not in attempted]
+    publish(repo, f'{EXHAUSTED}/{slot}',
+            {'last_generation': MAX_BATCH_GENERATIONS, 'unexecuted': missing, 'aggregates': aggregates},
+            pinned_sha)
+    raise ValueError(f"Nightly {slot} exhausted {MAX_BATCH_GENERATIONS} generations without executing "
+                     + ', '.join(missing))
+
 
 def reconcile(repo, repository, now, health_id, workflow_sha):
     due = chain.daily_due(now)
@@ -285,7 +296,7 @@ def reconcile(repo, repository, now, health_id, workflow_sha):
         first_due = due + timedelta(days=1) if legacy_scheduled_run_exists(repo, repository, due) else due
         first = publish(repo, START_REF, {'first_slot': chain.business_date(first_due)}, workflow_sha)
     first_slot = first[0]['first_slot']
-    completed = recorded_slots(repo, COMPLETED)
+    closed = recorded_slots(repo, COMPLETED) | recorded_slots(repo, EXHAUSTED)
     try:
         performance = recorded_slots(repo, PERFORMANCE_SETTLED)
     except (ValueError, subprocess.SubprocessError) as error:
@@ -294,11 +305,12 @@ def reconcile(repo, repository, now, health_id, workflow_sha):
     errors = []
     for due in window(now, first_slot):
         slot = chain.business_date(due)
-        if slot not in completed:
+        if slot not in closed:
             try:
                 reconcile_slot(repo, repository, due, health_id)
             except (ValueError, subprocess.SubprocessError) as error:
-                print(f'::warning::Nightly {slot} test scheduling deferred: {type(error).__name__}')
+                detail = str(error) if isinstance(error, ValueError) else type(error).__name__
+                print(f'::warning::Nightly {slot} test scheduling requires attention: {detail}')
                 errors.append(slot)
         if slot not in performance:
             try:
@@ -444,7 +456,7 @@ def performance_disposition(repo, repository, upstream, claim):
     return 'needs-dispatch'
 
 
-def request_performance(repo, repository, run_id):
+def request_performance(repo, repository, run_id, *, settle=True):
     upstream = basic_terminal(repo, repository, run_id)
     if upstream is None:
         return
@@ -453,13 +465,14 @@ def request_performance(repo, repository, run_id):
         return
     generation, claim = latest_performance_claim(repo, slot)
     disposition = performance_disposition(repo, repository, upstream, claim)
-    if disposition == 'measured':
+    if disposition == 'measured' and settle:
         publish(repo, f'{PERFORMANCE_SETTLED}/{slot}', *claim)
     if disposition != 'needs-dispatch':
         return
     if generation > MAX_PERFORMANCE_RUNS:
-        publish(repo, f'{PERFORMANCE_SETTLED}/{slot}', {**claim[0], 'outcome': 'preparation-exhausted'}, claim[1])
-        print(f'::warning::Nightly {slot}: no Performance measurement started after {MAX_PERFORMANCE_RUNS} runs.')
+        if settle:
+            publish(repo, f'{PERFORMANCE_SETTLED}/{slot}', {**claim[0], 'outcome': 'preparation-exhausted'}, claim[1])
+            print(f'::warning::Nightly {slot}: no Performance measurement started after {MAX_PERFORMANCE_RUNS} runs.')
         return
     query = {'branch': repository['default_branch'], 'event': 'workflow_dispatch'}
     expected = f'Pipeline Performance | Nightly {run_id}/1'
@@ -504,7 +517,7 @@ def main():
     run_id = int(os.environ['GITHUB_RUN_ID'])
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
     if sys.argv[1:] == ['performance']:
-        request_performance(repo, event['repository'], run_id)
+        request_performance(repo, event['repository'], run_id, settle=False)
     elif sys.argv[1:] == ['admit']:
         if os.environ['GITHUB_RUN_ATTEMPT'] != '1' or not admit(repo, event['repository'], run_id, event['inputs']):
             raise SystemExit('Run does not own the requested daily Nightly generation.')

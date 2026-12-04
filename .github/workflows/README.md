@@ -491,8 +491,10 @@ The daily slot opens at **01:06 Asia/Shanghai**. Pipeline Performance Health
 checks every seven minutes when GitHub delivers the scheduled event. A daily
 plan and an atomic claim bind its generation to the original date, source and
 admitted run. A long-queued run keeps its slot. Recovery retains executed
-results and starts a missing group on the same source. Dispatch, claim,
-attempted tests and full verification are separate facts. An outage of GitHub
+results and starts a missing group on the same source. At most three
+generations can be dispatched for one slot. If a group still never starts, the
+health check records the unexecuted groups and flags the slot for attention.
+Dispatch, claim, attempted tests and full verification are separate facts. An outage of GitHub
 Actions can delay both the scheduled check and recovery.
 
 Both groups are independently accountable for their own reports. Basic group

@@ -498,6 +498,51 @@ class BatchRecoveryTest(unittest.TestCase):
         self.assertEqual(({'run': 21, 'basic': 10}, self.sha),
                          records[f'{batch_control.PERFORMANCE_SETTLED}/{self.slot}'])
 
+    def test_nightly_stops_dispatching_after_preparation_exhaustion(self):
+        first_job = {'name': 'basic / verify-full-basic', 'conclusion': 'success'}
+        failed_job = {'name': 'feature / prepare', 'conclusion': 'failure'}
+        records = {}
+        for generation in range(1, batch_control.MAX_BATCH_GENERATIONS + 1):
+            scope = 'both' if generation == 1 else 'feature'
+            records[batch_control.plan_name(self.slot, generation)] = ({'health_run': 2, 'scope': scope}, self.sha)
+            records[batch_control.owner_name(self.slot, generation)] = ({'run': generation + 10}, self.sha)
+
+        def read(repo, route):
+            generation = int(route.split('/')[2]) - 10
+            run = self.run_payload('both' if generation == 1 else 'feature', generation)
+            return dict(run, id=generation + 10)
+
+        with patch.object(batch_control, 'record', side_effect=lambda repo, key: records.get(key)), \
+                patch.object(batch_control, 'publish',
+                             side_effect=lambda repo, key, value, sha: records.setdefault(key, (value, sha))), \
+                patch.object(batch_control, 'jobs', side_effect=lambda repo, run: (
+                    [first_job, failed_job] if run == 11 else [failed_job])), \
+                patch.object(chain, 'api', side_effect=read), \
+                patch.object(chain, 'write_api') as dispatch:
+            with self.assertRaisesRegex(ValueError, 'without executing feature'):
+                batch_control.reconcile_slot('o/r', self.repo, self.due, 2)
+            self.assertFalse(batch_control.reconcile_slot('o/r', self.repo, self.due, 3))
+        dispatch.assert_not_called()
+        self.assertEqual(({'last_generation': batch_control.MAX_BATCH_GENERATIONS,
+                           'unexecuted': ['feature'], 'aggregates': {'basic': 'success'}}, self.sha),
+                         records[f'{batch_control.EXHAUSTED}/{self.slot}'])
+        self.assertNotIn(f'{batch_control.COMPLETED}/{self.slot}', records)
+
+    def test_basic_handoff_can_run_with_read_only_contents(self):
+        upstream = {'id': 10, 'daily_slot': self.slot, 'tested_sha': self.sha}
+        last = ({'run': 21, 'basic': 10}, self.sha)
+        for disposition in ('measured', 'needs-dispatch'):
+            with self.subTest(disposition=disposition), \
+                    patch.object(batch_control, 'basic_terminal', return_value=upstream), \
+                    patch.object(batch_control, 'record', return_value=None), \
+                    patch.object(batch_control, 'latest_performance_claim',
+                                 return_value=(batch_control.MAX_PERFORMANCE_RUNS + 1, last)), \
+                    patch.object(batch_control, 'performance_disposition', return_value=disposition), \
+                    patch.object(batch_control, 'publish') as publish, patch.object(chain, 'write_api') as dispatch:
+                batch_control.request_performance('o/r', self.repo, 10, settle=False)
+            publish.assert_not_called()
+            dispatch.assert_not_called()
+
     def test_missing_performance_jobs_do_not_authorize_reexecution(self):
         upstream = {'id': 10, 'tested_sha': self.sha}
         claim = ({'run': 20, 'basic': 10}, self.sha)
@@ -572,7 +617,7 @@ class BatchRecoveryTest(unittest.TestCase):
         now = self.due + timedelta(days=3)
         slots = [chain.business_date(self.due + timedelta(days=offset)) for offset in range(4)]
         with patch.object(batch_control, 'record', return_value=({'first_slot': self.slot}, self.sha)), \
-                patch.object(batch_control, 'recorded_slots', side_effect=[set(slots), set(slots[1:])]), \
+                patch.object(batch_control, 'recorded_slots', side_effect=[set(slots), set(), set(slots[1:])]), \
                 patch.object(batch_control, 'reconcile_slot') as schedule, \
                 patch.object(batch_control, 'track_batch', return_value={
                     'id': 10, 'status': 'completed', 'performance_run_id': None}) as track, \
@@ -598,7 +643,7 @@ class BatchRecoveryTest(unittest.TestCase):
                       head_repository={'id': 42}, event='schedule', head_sha=self.sha,
                       display_title=f'Full Nightly Feature Test @ {self.sha}')
         with patch.object(chain, 'api', side_effect=[
-                {'total_count': 1, 'workflow_runs': [legacy]}, [], []]), \
+                {'total_count': 1, 'workflow_runs': [legacy]}, [], [], []]), \
                 patch.object(batch_control, 'record', return_value=None), \
                 patch.object(batch_control, 'publish', side_effect=lambda repo, name, value, sha: (value, sha)) as publish, \
                 patch.object(batch_control, 'reconcile_slot') as schedule:
