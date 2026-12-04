@@ -216,13 +216,17 @@ class PipelineDraftServiceTest {
 
     @Test
     void rejectsNewPaddedWizardMarkersOnCreateSaveAndCandidatePreview() {
-        PipelineDraft padded = draftWithMapMarker("\u00A0is_deleted ");
-        assertThatThrownBy(() -> service.create(padded)).hasMessageContaining("softDelete");
+        List<PipelineDraft> padded = List.of(draftWithMapMarker("\u00A0is_deleted"), draftWithMapMarker("is_deleted "));
+        for (PipelineDraft draft : padded) {
+            assertThatThrownBy(() -> service.create(draft)).hasMessageContaining("softDelete");
+        }
 
         PipelineDraft current = draftWithMapMarker("is_deleted");
         store.seed(current);
-        assertThatThrownBy(() -> service.save("orders", 1, padded)).hasMessageContaining("softDelete");
-        assertThatThrownBy(() -> service.previewCandidate("orders", padded)).hasMessageContaining("softDelete");
+        for (PipelineDraft draft : padded) {
+            assertThatThrownBy(() -> service.save("orders", 1, draft)).hasMessageContaining("softDelete");
+            assertThatThrownBy(() -> service.previewCandidate("orders", draft)).hasMessageContaining("softDelete");
+        }
         assertThat(store.get("orders")).contains(current);
     }
 

@@ -30,7 +30,8 @@ public final class PipelineDraftService {
     public static final String MAP_MARKER_WHITESPACE_REASON = "softDelete must not start or end with whitespace";
     private static final String REASON = "reason";
     private static final String MARKER_WHITESPACE = "[\\p{Z}\\u0009-\\u000D\\uFEFF]";
-    private static final Pattern MARKER_PADDING = Pattern.compile("\\A" + MARKER_WHITESPACE + "|" + MARKER_WHITESPACE + "\\z");
+    private static final Pattern MARKER_PADDING = Pattern.compile(
+            "(?:\\A" + MARKER_WHITESPACE + ")|(?:" + MARKER_WHITESPACE + "\\z)");
 
     private final PipelineDraftStore store;
     private final PipelineDraftCompiler compiler;
