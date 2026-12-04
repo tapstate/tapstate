@@ -88,7 +88,8 @@ def send_group(repo, message, sha, webhook):
             # An acknowledged or ambiguous request cannot be retransmitted safely.
             if batch.record(repo, key + '-accepted') == ({'text_sha256': digest}, sha):
                 batch.publish(repo, accepted_marker, {'text_sha256': digest}, sha)
-            return
+                return
+            raise ValueError('Basic group delivery is unresolved; confirm the recipient inbox before retry')
         if rejected[1] != sha or rejected[0]['text_sha256'] != digest:
             raise ValueError('Basic report rejection does not match its reservation')
     else:
@@ -104,7 +105,7 @@ def send_group(repo, message, sha, webhook):
     request = Request(webhook, json.dumps(payload).encode(), {'Content-Type': 'application/json'})
     with urlopen(request, timeout=20) as response:
         acknowledgement = json.load(response)
-    code = acknowledgement.get('code')
+    code = acknowledgement.get('code') if isinstance(acknowledgement, dict) else None
     if type(code) is not int:
         raise ValueError('The scheduled Basic group webhook returned an ambiguous response')
     if code != 0:

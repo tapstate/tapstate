@@ -376,8 +376,8 @@ class NotificationTest(unittest.TestCase):
                            head_repository={'id': 42}, status='in_progress')
         claim = ({'run': performance['id'], 'basic': nightly['id']}, nightly['tested_sha'])
         with patch.object(control, 'basic_terminal', return_value=nightly), \
-                patch.object(control, 'record', side_effect=[
-                    ({'run': 9}, nightly['tested_sha']), OSError('unavailable claim'), claim]):
+                patch.object(control, 'latest_performance_claim', side_effect=[
+                    (2, ({'run': 9}, nightly['tested_sha'])), OSError('unavailable claim'), (2, claim)]):
             self.assertEqual({}, actions_watch.recovered_daily_roots('o/r', repo, now, [performance]))
             deferred = dict(performance, id=90001)
             daily = actions_watch.recovered_daily_roots('o/r', repo, now, [deferred, performance])

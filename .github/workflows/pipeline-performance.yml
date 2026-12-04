@@ -318,11 +318,10 @@ jobs:
             > "$evidence/maven-cache.json"
           printf '%s\n' "$STORE/maven-home/bin" >> "$GITHUB_PATH"
           echo "MAVEN_HOME=$STORE/maven-home" >> "$GITHUB_ENV"
-      - name: Build and measure the fixed batch
+      - name: Build the fixed batch
         if: steps.budget.outputs.run == 'true'
         env:
           STOP_AT: ${{ steps.budget.outputs.stop-at }}
-          JOIN_WIDE_LATENCY_PROBE: ${{ github.event_name == 'workflow_dispatch' && inputs.join_wide_latency_probe }}
         shell: bash
         run: |
           set -euo pipefail
@@ -375,6 +374,16 @@ jobs:
             printf 'The batch budget expired before measurement.\n' > "$output/expired.txt"
             exit 124
           fi
+          printf 'PERFORMANCE_BOOT_JAR=%s\nMAVEN_ARGS=%s\n' "$boot_jar" "$MAVEN_ARGS" >> "$GITHUB_ENV"
+      - name: Measure the fixed batch
+        if: steps.budget.outputs.run == 'true'
+        env:
+          STOP_AT: ${{ steps.budget.outputs.stop-at }}
+          JOIN_WIDE_LATENCY_PROBE: ${{ github.event_name == 'workflow_dispatch' && inputs.join_wide_latency_probe }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/performance-batch"
           diagnostic_probes=()
           if [[ "$JOIN_WIDE_LATENCY_PROBE" == 'true' ]]; then
             diagnostic_probes+=(--join-wide-latency-probe)
@@ -383,7 +392,7 @@ jobs:
             --manifest "$RUNNER_TEMP/performance-inputs/manifest.json" --batch "$BATCH" \
             --stop-at-epoch-seconds "$STOP_AT" --endpoint-latency-probe --backlog-completion-probe \
             --snapshot-completion-probe --offline "${diagnostic_probes[@]}" \
-            --boot-jar "$boot_jar" --connectors "$RUNNER_TEMP/connectors" --output "$output/run"
+            --boot-jar "$PERFORMANCE_BOOT_JAR" --connectors "$RUNNER_TEMP/connectors" --output "$output/run"
       - name: Upload batch evidence
         uses: actions/upload-artifact@v4
         if: always()

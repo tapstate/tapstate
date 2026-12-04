@@ -8,6 +8,7 @@ import importlib.util
 import io
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -246,8 +247,115 @@ class TransportTest(DeliveryFixture):
                 patch.object(notifier, 'urlopen', side_effect=TimeoutError) as request:
             with self.assertRaises(TimeoutError):
                 notifier.send_group('o/r', group, sha, webhook)
-            notifier.send_group('o/r', group, sha, webhook)
+            with self.assertRaisesRegex(ValueError, 'unresolved'):
+                notifier.send_group('o/r', group, sha, webhook)
         request.assert_called_once()
+
+    def test_unavailable_cli_can_retry_but_timeout_stays_unknown(self):
+        owner = self.planned()[1]
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.settings(directory)
+            with patch.object(consumer, 'invoke', side_effect=FileNotFoundError('lark-cli')):
+                with self.assertRaisesRegex(ValueError, 'DefinitelyNotSent'):
+                    consumer.dispatch(args, [owner])
+            self.assertEqual('failed', json.loads(args.ledger.read_text())[owner['key']]['state'])
+            ack = {'message_id': 'om_owner', 'chat_id': 'oc_owner'}
+            receipt = {'readback': True, 'message_id': 'om_owner',
+                       'target': {'receive_id_type': 'open_id', 'receive_id': 'ou_owner'},
+                       'text_sha256': owner['text_sha256']}
+            with patch.object(consumer, 'send', return_value=ack) as send, \
+                    patch.object(consumer, 'readback', return_value=receipt):
+                consumer.dispatch(args, [owner])
+            send.assert_called_once()
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.settings(directory)
+            with patch.object(consumer, 'send', side_effect=subprocess.TimeoutExpired('lark-cli', 60)) as send, \
+                    patch.object(consumer, 'find_message', side_effect=ValueError('not observed')):
+                for _ in range(2):
+                    with self.assertRaises(ValueError):
+                        consumer.dispatch(args, [owner])
+            send.assert_called_once()
+            self.assertEqual('unknown', json.loads(args.ledger.read_text())[owner['key']]['state'])
+
+    def test_malformed_cli_replies_are_errors_and_do_not_block_next_report(self):
+        for response in (None, [], 'invalid', {'ok': True, 'identity': 'user', 'data': []}):
+            with patch.object(consumer, 'invoke', return_value=response), self.assertRaises(ValueError):
+                consumer.lark('lark-cli', 'user', ['+messages-search'])
+        first, second = self.planned()
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.settings(directory)
+            with patch.object(consumer, 'find_message', side_effect=ValueError('malformed reply')), \
+                    patch.object(consumer, 'send', return_value={'message_id': 'om_owner', 'chat_id': 'oc_owner'}), \
+                    patch.object(consumer, 'readback', return_value={
+                        'readback': True, 'message_id': 'om_owner',
+                        'target': {'receive_id_type': 'open_id', 'receive_id': 'ou_owner'},
+                        'text_sha256': second['text_sha256']}):
+                with self.assertRaisesRegex(ValueError, 'basic: ValueError'):
+                    consumer.dispatch(args, [first, second])
+            self.assertEqual('sent-readback', json.loads(args.ledger.read_text())[second['key']]['state'])
+
+    def test_unusable_acknowledgement_falls_back_to_exact_message_search(self):
+        owner = self.planned()[1]
+        for reply in (None, {}, {'message_id': ''}, {'message_id': 'om_owner'}):
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as directory:
+                args = self.settings(directory)
+                ack = {'message_id': 'om_owner', 'chat_id': 'oc_owner'}
+                receipt = {'readback': True, 'message_id': 'om_owner',
+                           'target': {'receive_id_type': 'open_id', 'receive_id': 'ou_owner'},
+                           'text_sha256': owner['text_sha256']}
+                with patch.object(consumer, 'send', return_value=reply), \
+                        patch.object(consumer, 'find_message', return_value=ack) as search, \
+                        patch.object(consumer, 'readback', return_value=receipt):
+                    consumer.dispatch(args, [owner])
+                search.assert_called_once()
+                saved = json.loads(args.ledger.read_text())[owner['key']]
+                self.assertEqual('sent-readback', saved['state'])
+                self.assertNotIn('acknowledgement', saved)
+
+    def test_non_object_webhook_reply_remains_unresolved(self):
+        group = self.planned()[0]
+        records = {}
+        with patch.object(notifier.batch, 'record', side_effect=lambda repo, key: records.get(key)), \
+                patch.object(notifier.batch, 'publish', side_effect=lambda repo, key, value, sha:
+                             records.setdefault(key, (value, sha))), \
+                patch.object(notifier, 'urlopen', return_value=io.StringIO('null')) as request:
+            with self.assertRaisesRegex(ValueError, 'ambiguous response'):
+                notifier.send_group('o/r', group, 'a' * 40, 'https://example.test/webhook')
+            with self.assertRaisesRegex(ValueError, 'unresolved'):
+                notifier.send_group('o/r', group, 'a' * 40, 'https://example.test/webhook')
+        request.assert_called_once()
+        self.assertFalse(any(key.endswith('-rejected') for key in records))
+
+    def test_failed_basic_artifact_does_not_discard_valid_feature_report(self):
+        messages = self.planned()
+        run = {'id': 3, 'path': consumer.BATCH_WORKFLOW, 'head_branch': 'main', 'run_attempt': 1,
+               'head_repository': {'id': 42, 'full_name': 'o/r'}, 'event': 'workflow_dispatch',
+               'display_title': 'unadmitted'}
+        listing = {'total_count': 2, 'artifacts': [
+            {'name': f'nightly-delivery-{lane}-1', 'expired': False} for lane in ('basic', 'feature')]}
+        errors = []
+        def download(args, **kwargs):
+            lane = Path(args[args.index('--dir') + 1]).name
+            if lane == 'basic':
+                raise subprocess.TimeoutExpired('gh', 90)
+            target = Path(args[args.index('--dir') + 1])
+            target.mkdir()
+            (target / 'notification.json').write_text(json.dumps([messages[1]]))
+        with patch.object(consumer, 'github_run', return_value=run), \
+                patch.object(consumer, 'invoke', return_value=listing), \
+                patch.object(consumer.subprocess, 'run', side_effect=download):
+            self.assertEqual([messages[1]], list(consumer.validated_intents('o/r', 3, 'main', errors)))
+        self.assertEqual(['3 basic: TimeoutExpired'], errors)
+        def intents(repo, run_id, branch, collected):
+            collected.append('3 basic: TimeoutExpired')
+            yield messages[1]
+        with patch.object(sys, 'argv',
+                          ['consumer', '--repo', 'o/r', '--run', '3', '--ledger', 'unused', '--send']), \
+                patch.object(consumer, 'validated_intents', side_effect=intents), \
+                patch.object(consumer, 'dispatch') as dispatch:
+            with self.assertRaisesRegex(SystemExit, '3 basic: TimeoutExpired'):
+                consumer.main()
+        self.assertEqual([messages[1]], dispatch.call_args.args[1])
 
     def test_group_recovery_scans_old_unaccepted_slots_without_repeating_recent_receipts(self):
         sha = self.context['tested_sha']

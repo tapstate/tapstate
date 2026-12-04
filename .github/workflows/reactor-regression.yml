@@ -34,6 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      artifact-prefix: ${{ steps.plan.outputs.artifact-prefix }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,6 +52,7 @@ jobs:
           .github/scripts/ci-shard.sh plan "${selection[@]}" --durations .github/ci-test-durations.json --output "$RUNNER_TEMP/shards.json"
           matrix="$(.github/scripts/ci-shard.sh matrix --plan "$RUNNER_TEMP/shards.json")"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "artifact-prefix=$NIGHTLY_ARTIFACT_PREFIX" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-plan
@@ -102,7 +104,7 @@ jobs:
             /.github/scripts/connector-maven-inputs.py
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-plan
+          name: ${{ needs.plan.outputs.artifact-prefix }}reactor-regression-plan
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@v4
         with:
@@ -113,7 +115,7 @@ jobs:
       - uses: actions/download-artifact@v4
         if: startsWith(matrix.shard, 'e2e-')
         with:
-          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-mongo-dummy
+          name: ${{ needs.plan.outputs.artifact-prefix }}reactor-regression-mongo-dummy
           path: ${{ runner.temp }}/managed-mongo
       - name: Prepare pinned Cloud startup fixtures
         if: matrix.prepare_cloud_inputs
@@ -170,6 +172,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-failure-${{ matrix.shard }}
+          overwrite: true
           path: |
             **/target/surefire-reports/
             **/target/failsafe-reports/
@@ -187,13 +190,27 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-plan
+          name: ${{ needs.plan.outputs.artifact-prefix }}reactor-regression-plan
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@v4
         with:
-          pattern: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-results-*
-          path: ${{ runner.temp }}/regression-results
-          merge-multiple: true
+          pattern: ${{ inputs.artifact-lane && format('{0}-*-', inputs.artifact-lane) || '' }}reactor-regression-results-*
+          path: ${{ runner.temp }}/retained-regression-results
+      - name: Read the retained artifact selector from the active workflow
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .nightly-artifact-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /.github/scripts/nightly-artifact-results.py
+      - name: Select each shard's actual producing attempt
+        env:
+          ARTIFACT_LANE: ${{ inputs.artifact-lane }}
+        run: |
+          python3 -B .nightly-artifact-tools/.github/scripts/nightly-artifact-results.py \
+            --artifacts "$RUNNER_TEMP/retained-regression-results" --output "$RUNNER_TEMP/regression-results" \
+            --plan "$RUNNER_TEMP/shards.json" --lane "$ARTIFACT_LANE" --family reactor-regression --attempt "$GITHUB_RUN_ATTEMPT"
       - name: Admit all source-selected reports
         env:
           NIGHTLY_LANE: ${{ inputs.nightly-lane }}

@@ -227,9 +227,15 @@ class SuiteGate(NightlyGate):
         for run in run_pages(f'{self.workflow}/runs', 'workflow_runs') + batch_runs:
             if not self.matches(run):
                 continue
-            first = self.first_attempt(run)
-            if self.admitted(first):
-                candidates.append((first, False, False))
+            first = run
+            try:
+                first = self.first_attempt(run)
+                if not self.admitted(first):
+                    continue
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                # Keep the unverified candidate as a release blocker if nothing else passes.
+                print(f"::warning::Nightly {self.lane} run {run['id']} admission unavailable: {type(error).__name__}")
+            candidates.append((first, False, False))
         return candidates
 
     def admitted(self, run):
@@ -265,11 +271,17 @@ class SuiteGate(NightlyGate):
         aggregate = f'verify-full-{self.lane}'
         if batch:
             aggregate = f'{self.lane} / {aggregate}'
-        if not any(job['name'] == aggregate and job['conclusion'] == 'success' for job in self.attempt_jobs(run)):
+        try:
+            if not any(job['name'] == aggregate and job['conclusion'] == 'success' for job in self.attempt_jobs(run)):
+                return False
+            if not batch:
+                return True
+            record = self.batch_source_record(run)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"::warning::Nightly {self.lane} run {run['id']} evidence unavailable: {type(error).__name__}")
             return False
-        if not batch:
-            return True
-        record = self.batch_source_record(run)
+        if not isinstance(record, dict):
+            return False
         expected = {'schema': 1, 'repository': self.repo.removeprefix('repos/'), 'run_id': run['id'],
                     'attempt': 1, 'workflow': BATCH_WORKFLOW, 'lane': self.lane,
                     'event': run['event'], 'profile': 'full', 'eligible': True, 'tested_sha': self.sha}

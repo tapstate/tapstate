@@ -373,6 +373,34 @@ class BatchRecoveryTest(unittest.TestCase):
                 self.assertEqual({'daily-slot': self.slot, 'generation': '2', 'source-sha': self.sha,
                                   'scope': scope}, dispatch.call_args.args[2]['inputs'])
 
+    def test_deleted_dispatch_receipt_is_fenced_but_api_failure_is_not(self):
+        name = batch_control.owner_name(self.slot, 1)
+        for status in (404, 503):
+            with self.subTest(status=status):
+                records = {batch_control.plan_name(self.slot, 1): ({'health_run': 1, 'scope': 'both'}, self.sha),
+                           f'nightly-control/requests/{self.slot}/1/1': ({'run': 10}, self.sha)}
+                def lookup(repo, route):
+                    if route == 'actions/runs/10/attempts/1':
+                        raise subprocess.CalledProcessError(1, 'gh', stderr=f'GitHub failure (HTTP {status})')
+                    if route == 'actions/runs/2/attempts/1':
+                        return {'created_at': self.due.isoformat()}
+                    return {'total_count': 0, 'workflow_runs': []}
+
+                with patch.object(batch_control, 'record', side_effect=lambda repo, key: records.get(key)), \
+                        patch.object(batch_control, 'publish',
+                                     side_effect=lambda repo, key, value, sha: records.setdefault(key, (value, sha))), \
+                        patch.object(chain, 'api', side_effect=lookup), \
+                        patch.object(chain, 'write_api', return_value={'workflow_run_id': 12}) as dispatch:
+                    if status == 404:
+                        self.assertFalse(batch_control.reconcile_slot('o/r', self.repo, self.due, 2))
+                        self.assertEqual(({'run': 0}, self.sha), records[name])
+                        self.assertEqual('2', dispatch.call_args.args[2]['inputs']['generation'])
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            batch_control.reconcile_slot('o/r', self.repo, self.due, 2)
+                        dispatch.assert_not_called()
+                        self.assertNotIn(name, records)
+
     def test_old_queue_is_admitted_with_original_intent(self):
         run = self.run_payload('both', status='queued')
         health = dict(path=batch_control.HEALTH, run_attempt=1, head_branch='main',
@@ -428,6 +456,87 @@ class BatchRecoveryTest(unittest.TestCase):
                     patch.object(chain, 'write_api', return_value={'workflow_run_id': 24}) as dispatch:
                 batch_control.request_performance('o/r', self.repo, 10)
                 self.assertEqual(dispatches, dispatch.call_count)
+
+    def test_performance_reclaims_a_no_work_failure_but_never_repeats_measurement(self):
+        upstream = {'id': 10, 'daily_slot': self.slot, 'tested_sha': self.sha, 'updated_at': self.due.isoformat()}
+        event = {'repository': self.repo, 'inputs': {'daily-batch-run': '10'},
+                 'sender': {'login': 'github-actions[bot]'}}
+        first = {'id': 20, 'path': batch_control.PERFORMANCE, 'head_branch': 'main',
+                 'head_repository': {'id': 42}, 'run_attempt': 1, 'event': 'workflow_dispatch',
+                 'actor': {'login': 'github-actions[bot]'}, 'status': 'completed',
+                 'display_title': 'Pipeline Performance | Nightly 10/1'}
+        records = {batch_control.performance_claim_name(self.slot, 1): ({'run': 20, 'basic': 10}, self.sha)}
+        ready = [dict(name=name, status='completed', conclusion='success') for name in ('eligibility', 'prepare')]
+        lifecycle = {
+            20: ready + [dict(name='measure (0)', status='completed', conclusion='failure',
+                              steps=[dict(name='Build the fixed batch', conclusion='failure')])],
+            21: ready + [dict(name='measure (0)', status='completed', conclusion='failure',
+                              steps=[dict(name='Measure the fixed batch', conclusion='failure',
+                                          started_at=self.due.isoformat())])],
+        }
+        def publish(repo, key, value, sha):
+            return records.setdefault(key, (value, sha))
+
+        def read(repo, route):
+            if route == 'actions/runs/20/attempts/1':
+                return first
+            if route == 'actions/runs/21/attempts/1':
+                return dict(first, id=21)
+            return {'total_count': 0, 'workflow_runs': []}
+
+        with patch.object(batch_control, 'basic_terminal', return_value=upstream), \
+                patch.object(batch_control, 'record', side_effect=lambda repo,key: records.get(key)), \
+                patch.object(batch_control, 'publish', side_effect=publish), \
+                patch.object(batch_control, 'jobs', side_effect=lambda repo,run: lifecycle[run]), \
+                patch.object(chain, 'api', side_effect=read), \
+                patch.object(chain, 'write_api', return_value={'workflow_run_id': 21}) as dispatch:
+            batch_control.request_performance('o/r', self.repo, 10)
+            self.assertEqual(upstream, batch_control.performance_parent('o/r', event, 21, claim=True))
+            self.assertIsNone(batch_control.performance_parent('o/r', event, 22, claim=True))
+            batch_control.request_performance('o/r', self.repo, 10)
+            dispatch.assert_called_once()
+        self.assertEqual(({'run': 21, 'basic': 10}, self.sha),
+                         records[f'{batch_control.PERFORMANCE_SETTLED}/{self.slot}'])
+
+    def test_missing_performance_jobs_do_not_authorize_reexecution(self):
+        upstream = {'id': 10, 'tested_sha': self.sha}
+        claim = ({'run': 20, 'basic': 10}, self.sha)
+        run = {'id': 20, 'path': batch_control.PERFORMANCE, 'head_branch': 'main',
+               'head_repository': {'id': 42}, 'run_attempt': 1, 'event': 'workflow_dispatch',
+               'actor': {'login': 'github-actions[bot]'}, 'status': 'completed',
+               'display_title': 'Pipeline Performance | Nightly 10/1'}
+        step = dict(name='Build and measure the fixed batch', conclusion='success',
+                    started_at=self.due.isoformat())
+        combined = dict(name='measure (0)', status='completed', conclusion='success', steps=[step])
+        with patch.object(chain, 'api', return_value=run), \
+                patch.object(batch_control, 'jobs', side_effect=[[], [combined]]):
+            self.assertEqual('indeterminate', batch_control.performance_disposition('o/r', self.repo, upstream, claim))
+            self.assertEqual('measured', batch_control.performance_disposition('o/r', self.repo, upstream, claim))
+
+    def test_performance_preparation_retries_are_bounded(self):
+        upstream = {'id': 10, 'daily_slot': self.slot, 'tested_sha': self.sha}
+        last = ({'run': 21, 'basic': 10}, self.sha)
+        with patch.object(batch_control, 'basic_terminal', return_value=upstream), \
+                patch.object(batch_control, 'record', return_value=None), \
+                patch.object(batch_control, 'latest_performance_claim', return_value=(3, last)), \
+                patch.object(batch_control, 'performance_disposition', return_value='needs-dispatch'), \
+                patch.object(batch_control, 'publish') as publish, patch.object(chain, 'write_api') as dispatch:
+            batch_control.request_performance('o/r', self.repo, 10)
+        dispatch.assert_not_called()
+        publish.assert_called_once_with('o/r', f'{batch_control.PERFORMANCE_SETTLED}/{self.slot}',
+                                        {'run': 21, 'basic': 10, 'outcome': 'preparation-exhausted'}, self.sha)
+
+    def test_pending_dispatch_search_reads_the_later_page(self):
+        first = {'total_count': 101,
+                 'workflow_runs': [{'id': index, 'status': 'completed'} for index in range(100)]}
+        second = {'total_count': 101, 'workflow_runs': [{'id': 100, 'status': 'queued'}]}
+        with patch.object(chain, 'api', side_effect=[first, second]) as read:
+            self.assertTrue(batch_control.pending_dispatch('o/r', 'nightly-batch.yml', 'per_page=100',
+                                                           lambda run: run['id'] == 100))
+        self.assertTrue(read.call_args.args[1].endswith('&page=2'))
+        empty = {'total_count': 2, 'workflow_runs': []}
+        with patch.object(chain, 'api', return_value=empty), self.assertRaisesRegex(ValueError, 'truncated'):
+            batch_control.pending_dispatch('o/r', 'nightly-batch.yml', 'per_page=100', lambda run: True)
 
     def test_old_completed_slot_still_recovers_its_unclaimed_performance_handoff(self):
         now = self.due + timedelta(days=3)
@@ -576,6 +685,20 @@ class ReleaseTest(unittest.TestCase):
         with patch.object(release, 'run_pages', side_effect=[[], [daily, failed]]), \
                 patch.object(gate, 'attempt_jobs', side_effect=lambda run: jobs[run['id']]):
             self.assertEqual([(failed, False, False)], gate.matching_runs())
+
+    def test_an_unreadable_completed_batch_does_not_hide_other_release_evidence(self):
+        gate = release.SuiteGate('o/r', 'main', 'a' * 40, Path('/unused'), 'basic')
+        run = dict(id=1, run_attempt=1, event='workflow_dispatch', head_branch='main',
+                   path=release.BATCH_WORKFLOW, display_title=f'Nightly Test Batch (both) @ {gate.sha}',
+                   status='completed', conclusion='success')
+        record = dict(schema=1, repository='o/r', run_id=2, attempt=1,
+                      workflow=release.BATCH_WORKFLOW, lane='basic', event='workflow_dispatch',
+                      profile='full', eligible=True, tested_sha=gate.sha)
+        with patch.object(gate, 'attempt_jobs', return_value=[
+                {'name': 'basic / verify-full-basic', 'conclusion': 'success'}]), \
+                patch.object(gate, 'batch_source_record', side_effect=[FileNotFoundError, record]):
+            self.assertFalse(gate.passed(run))
+            self.assertTrue(gate.passed(dict(run, id=2)))
 
     def test_combined_batch_requires_exact_first_attempt_lane_evidence(self):
         sha = 'a' * 40

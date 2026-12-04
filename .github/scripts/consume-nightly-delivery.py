@@ -19,6 +19,10 @@ BATCH_WORKFLOW = '.github/workflows/nightly-batch.yml'
 ROUTES = {'basic': 'group', 'feature': 'owner', 'both': 'owner'}
 
 
+class DefinitelyNotSent(ValueError):
+    pass
+
+
 def invoke(args):
     reply = subprocess.run(args, capture_output=True, text=True, timeout=60, check=True)
     return json.loads(reply.stdout)
@@ -39,7 +43,9 @@ def recent_runs(repo, branch, since):
     return sorted(runs)
 
 
-def validated_intents(repo, run_id, branch):
+def validated_intents(repo, run_id, branch, errors=None):
+    own_errors = errors is None
+    errors = [] if own_errors else errors
     run = github_run(repo, run_id)
     if (run.get('path', '').split('@', 1)[0] != BATCH_WORKFLOW
             or run.get('head_branch') != branch or run.get('event') != 'workflow_dispatch'
@@ -58,13 +64,20 @@ def validated_intents(repo, run_id, branch):
             name = f'nightly-delivery-{lane}-1'
             if name not in names:
                 continue
+            reported.add(lane)
             target = Path(directory) / lane
-            subprocess.run(['gh', 'run', 'download', str(run_id), '--repo', repo, '--name',
-                            name, '--dir', str(target)], timeout=90, check=True)
-            for message in json.loads((target / 'notification.json').read_text()):
-                verify_message(message, lane, run_id)
-                reported.add(lane)
-                yield message
+            try:
+                subprocess.run(['gh', 'run', 'download', str(run_id), '--repo', repo, '--name',
+                                name, '--dir', str(target)], timeout=90, check=True)
+                messages = json.loads((target / 'notification.json').read_text())
+                if not isinstance(messages, list):
+                    raise ValueError('Nightly delivery artifact is not a message list')
+                for message in messages:
+                    verify_message(message, lane, run_id)
+            except (KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError) as error:
+                errors.append(f'{run_id} {lane}: {type(error).__name__}')
+                continue
+            yield from messages
     planned = re.fullmatch(
         r'Nightly Test Batch \((both|basic|feature)\) @ ([a-f0-9]{40}) \| Daily (\d{4}-\d{2}-\d{2})/([1-9][0-9]*)',
         run.get('display_title', ''))
@@ -76,12 +89,19 @@ def validated_intents(repo, run_id, branch):
         event = {'repository': repository, 'inputs': {'daily-slot': slot, 'generation': generation, 'scope': scope}}
         for lane in ('basic', 'feature'):
             if lane not in reported and scope in ('both', lane):
-                yield from message_plan(repo, event, run_id, sha, lane, aliases)
+                try:
+                    yield from message_plan(repo, event, run_id, sha, lane, aliases)
+                except (KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError) as error:
+                    errors.append(f'{run_id} {lane}: {type(error).__name__}')
+        if own_errors and errors:
+            raise ValueError('Nightly lane evidence requires attention: ' + ', '.join(errors))
         return
     manual = re.fullmatch(r'Nightly Test Batch \(both\) @ ([a-f0-9]{40})', run.get('display_title', ''))
     if manual and 'both' not in reported and run['status'] == 'completed':
         event = {'repository': repository, 'inputs': {'scope': 'both'}}
         yield from message_plan(repo, event, run_id, manual[1], 'both', aliases)
+    if own_errors and errors:
+        raise ValueError('Nightly lane evidence requires attention: ' + ', '.join(errors))
 
 
 def verify_message(message, lane, run_id):
@@ -96,7 +116,8 @@ def verify_message(message, lane, run_id):
 
 def lark(command, identity, arguments):
     response = invoke([command, 'im', *arguments, '--as', identity, '--format', 'json'])
-    if response.get('ok') is not True or response.get('identity') != identity:
+    if (not isinstance(response, dict) or response.get('ok') is not True
+            or response.get('identity') != identity or not isinstance(response.get('data'), dict)):
         raise ValueError('Feishu command did not confirm the requested identity and success')
     return response['data']
 
@@ -104,8 +125,12 @@ def lark(command, identity, arguments):
 def send(command, identity, message):
     target = message['target']
     flag = '--chat-id' if target['receive_id_type'] == 'chat_id' else '--user-id'
-    return lark(command, identity, ['+messages-send', flag, target['receive_id'], '--text', message['text'],
-                                    '--idempotency-key', message['key'][:50]])
+    try:
+        return lark(command, identity, ['+messages-send', flag, target['receive_id'], '--text', message['text'],
+                                        '--idempotency-key', message['key'][:50]])
+    except OSError as error:
+        # subprocess.run raises OSError when the executable cannot be started.
+        raise DefinitelyNotSent('Feishu CLI could not start') from error
 
 
 def readback(command, identity, acknowledgement, expected_chat, message):
@@ -113,7 +138,10 @@ def readback(command, identity, acknowledgement, expected_chat, message):
     if acknowledgement['chat_id'] != expected_chat:
         raise ValueError('Feishu send response belongs to a different chat')
     data = lark(command, identity, ['+messages-mget', '--message-ids', message_id, '--no-reactions'])
-    matches = [item for item in data['messages'] if item['message_id'] == message_id]
+    messages = data.get('messages')
+    if not isinstance(messages, list) or any(not isinstance(item, dict) for item in messages):
+        raise ValueError('Feishu readback returned an invalid message list')
+    matches = [item for item in messages if item.get('message_id') == message_id]
     if (len(matches) != 1 or matches[0].get('chat_id') != expected_chat
             or delivery.digest(matches[0]['content']) != message['text_sha256']):
         raise ValueError('Feishu readback does not match the intended chat and text')
@@ -124,7 +152,10 @@ def readback(command, identity, acknowledgement, expected_chat, message):
 def find_message(command, identity, chat, message):
     data = lark(command, identity, ['+messages-search', '--chat-id', chat, '--query',
                                    message['text'].splitlines()[0], '--no-reactions', '--page-all', '--page-limit', '2'])
-    matches = [item for item in data['messages'] if item.get('chat_id') == chat
+    messages = data.get('messages')
+    if not isinstance(messages, list) or any(not isinstance(item, dict) for item in messages):
+        raise ValueError('Feishu search returned an invalid message list')
+    matches = [item for item in messages if item.get('chat_id') == chat
                and item.get('content') == message['text']]
     if len(matches) != 1:
         raise ValueError('The message search did not identify one exact delivery')
@@ -145,6 +176,11 @@ def store(path, ledger):
         os.close(directory)
 
 
+def valid_acknowledgement(value):
+    return (isinstance(value, dict) and all(isinstance(value.get(key), str) and value[key].strip()
+                                         for key in ('message_id', 'chat_id')))
+
+
 def deliver_message(args, planned):
     owner = planned['destination'] == 'owner'
     chat = args.owner_chat if owner else args.group_chat
@@ -162,11 +198,19 @@ def deliver_message(args, planned):
         ledger = delivery.begin_send(ledger, key)
         store(args.ledger, ledger)
         if owner:
-            acknowledgement = send(args.lark, args.as_identity, message)
-            ledger[key]['acknowledgement'] = acknowledgement
-            store(args.ledger, ledger)
+            try:
+                acknowledgement = send(args.lark, args.as_identity, message)
+            except DefinitelyNotSent as error:
+                ledger = delivery.record_failure(ledger, key, str(error), definitely_not_sent=True)
+                store(args.ledger, ledger)
+                raise
+            if valid_acknowledgement(acknowledgement):
+                ledger[key]['acknowledgement'] = acknowledgement
+                store(args.ledger, ledger)
     acknowledgement = ledger[key].get('acknowledgement')
-    if acknowledgement is None:
+    if not valid_acknowledgement(acknowledgement):
+        ledger[key].pop('acknowledgement', None)
+        store(args.ledger, ledger)
         acknowledgement = find_message(args.lark, args.as_identity, chat, message)
     receipt = readback(args.lark, args.as_identity, acknowledgement, chat, message)
     ledger = delivery.confirm_readback(ledger, key, receipt)
@@ -211,7 +255,7 @@ def main():
     errors = []
     for run in runs:
         try:
-            messages = list(validated_intents(args.repo, run, args.branch))
+            messages = list(validated_intents(args.repo, run, args.branch, errors))
             if args.send:
                 dispatch(args, messages)
             else:

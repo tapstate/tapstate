@@ -1076,6 +1076,7 @@ jobs:
           python3 -m py_compile .github/scripts/test-placement-candidate-smoke.py .github/scripts/ci-pr-test-candidate-smoke.py .github/scripts/nightly-triage-report-smoke.py
           python3 .github/scripts/nightly-tests.py
           python3 .github/scripts/nightly-delivery-test.py
+          python3 -B .github/scripts/nightly-artifact-results-test.py
           python3 .github/scripts/connector-witness-coverage-test.py
           bash .github/scripts/connector-witnesses-smoke.sh
           bash .github/scripts/connector-cache-smoke.sh

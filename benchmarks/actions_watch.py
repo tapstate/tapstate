@@ -251,7 +251,7 @@ def daily_roots(repository, branch, now):
             continue
         run = api(repository, f"runs/{owner[0]}/attempts/1")
         run_repo = run.get("repository") or {}
-        identity = {"id": run_repo.get("id"), "default_branch": branch}
+        identity = {"id": run_repo.get("id"), "default_branch": repo_meta["default_branch"]}
         if (run_repo.get("full_name") != repository or chain.dispatched_slot(run, identity) != slot
                 or (run["id"], run["head_sha"]) != owner):
             raise ValueError(f"Cannot verify the Nightly root for {slot}")
@@ -280,7 +280,7 @@ def recovered_daily_roots(repository, repo_meta, now, performance_runs, recent_r
                 continue
             slot = nightly['daily_slot']
             identity = {'run': performance['id'], 'basic': nightly['id']}, nightly['tested_sha']
-            if control.record(repository, f'{control.PERFORMANCE_CLAIMS}/{slot}') == identity:
+            if control.latest_performance_claim(repository, slot)[1] == identity:
                 roots[slot] = {**nightly, 'status': 'completed', 'performance_run_id': performance['id']}
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"::warning::Recovered Performance run {performance['id']} deferred: {type(error).__name__}")
@@ -364,7 +364,10 @@ def prepare(output, repository, branch, *, now=None, managed=False):
     previous = latest_state(repository, branch, now)
     legacy = previous.get("observation", {})
     prior_slots = previous.get("settled_slots", {legacy["due_at"]: legacy} if legacy.get("due_at") else {})
-    slots = {item["due_at"]: prior_slots[item["due_at"]] for item in observed if item["due_at"] in prior_slots}
+    observed_slots = {item["due_at"] for item in observed}
+    candidate_ids = {run["id"] for run in candidates}
+    slots = {due_at: marker for due_at, marker in prior_slots.items()
+             if due_at in observed_slots or marker.get("run_id") in candidate_ids}
     health = actions_health.select_observation(observed, slots)
     performance = health["performance"]
     health["observed_at"] = now.isoformat()

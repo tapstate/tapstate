@@ -17,23 +17,41 @@ reactor=(root/'.github/workflows/reactor-regression.yml').read_text()
 
 def unscoped_artifacts(text):
     return (text.replace('${{ env.MAVEN_ARTIFACT_PREFIX }}', '')
-                .replace('${{ env.NIGHTLY_ARTIFACT_PREFIX }}', ''))
+                .replace('${{ env.NIGHTLY_ARTIFACT_PREFIX }}', '')
+                .replace('${{ needs.plan.outputs.artifact-prefix }}', '')
+                .replace('${{ needs.connector-plan.outputs.artifact-prefix }}', '')
+                .replace('${{ needs.connector-jars.outputs.artifact-prefix }}', ''))
 
 def check_artifact_names(text):
     names = re.findall(r'^          (?:name|pattern): (.*(?:connector-(?:maven-inputs|shard-plan|input-identity|jars|results-|failure-|aggregate)|reactor-regression-(?:plan|mongo-dummy|results-|failure-)).*)$', text, re.M)
     assert names
     for name in names:
-        prefix = 'MAVEN' if 'connector-maven-inputs' in name else 'NIGHTLY'
-        assert name.startswith('${{ env.' + prefix + '_ARTIFACT_PREFIX }}'), name
+        if 'connector-maven-inputs' in name:
+            prefixes = ('${{ env.MAVEN_ARTIFACT_PREFIX }}',)
+        elif 'results-*' in name:
+            prefixes = ("${{ inputs.artifact-lane && format('{0}-*-', inputs.artifact-lane) || '' }}",)
+        else:
+            prefixes = ('${{ env.NIGHTLY_ARTIFACT_PREFIX }}', '${{ needs.plan.outputs.artifact-prefix }}',
+                        '${{ needs.connector-plan.outputs.artifact-prefix }}',
+                        '${{ needs.connector-jars.outputs.artifact-prefix }}')
+        assert name.startswith(prefixes), name
 
 for text in (maven, reactor, workflow):
     check_artifact_names(text)
 try:
-    check_artifact_names(workflow.replace('pattern: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}', 'pattern: '))
+    check_artifact_names(workflow.replace("pattern: ${{ inputs.artifact-lane && format('{0}-*-', inputs.artifact-lane) || '' }}", 'pattern: '))
 except AssertionError:
     pass
 else:
-    raise AssertionError('A connector aggregate can read another lane or attempt')
+    raise AssertionError('A connector aggregate can read another lane')
+
+assert 'artifact-prefix: ${{ steps.plan.outputs.artifact-prefix }}' in reactor
+assert 'artifact-prefix: ${{ steps.plan.outputs.artifact-prefix }}' in workflow
+assert 'artifact-prefix: ${{ steps.identity.outputs.artifact-prefix }}' in workflow
+assert reactor.count('name: ${{ needs.plan.outputs.artifact-prefix }}') == 3
+assert workflow.count('name: ${{ needs.connector-plan.outputs.artifact-prefix }}') == 2
+assert workflow.count('name: ${{ needs.connector-jars.outputs.artifact-prefix }}') == 2
+assert '--family reactor-regression --attempt "$GITHUB_RUN_ATTEMPT"' in reactor
 
 maven, reactor, workflow = map(unscoped_artifacts, (maven, reactor, workflow))
 
@@ -73,8 +91,10 @@ def check(text):
     assert 'echo "TAPSTATE_TEST_CLOUD_RELEASE_DIR=$RUNNER_TEMP/cloud-test-release" >> "$GITHUB_ENV"' in witness
     assert witness.index('prepare-test-inputs.py') < witness.index('connector-witnesses.sh run --input-mode')
     assert 'matrix:' not in aggregate and 'if: always()' in aggregate
-    assert 'needs: [connector-plan, connector-witnesses]' in aggregate
-    assert 'connector-witnesses.sh verify --input-mode' in aggregate and 'merge-multiple: true' in aggregate
+    assert 'needs: [connector-plan, connector-jars, connector-witnesses]' in aggregate
+    assert 'connector-witnesses.sh verify --input-mode' in aggregate
+    assert '--family connector --attempt "$GITHUB_RUN_ATTEMPT"' in aggregate
+    assert 'merge-multiple: true' not in aggregate
     assert 'SHARD_RESULT: ${{ needs.connector-witnesses.result }}' in aggregate
     assert 'run: test "$SHARD_RESULT" = success' in aggregate
     assert '.github/scripts/witness-gate.sh\n' in aggregate and '--manifest-only' in aggregate
@@ -210,3 +230,4 @@ else:
 print(f'connector-workflow smoke: fixed check name, verified inputs, complete active admission and {len(mutations) + 1} mutations passed')
 PY
 bash "$here/connector-maven-inputs-smoke.sh"
+python3 -B "$here/nightly-artifact-results-test.py"
