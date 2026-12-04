@@ -31,13 +31,13 @@ def get_bytes(url):
         return body
 
 
-def pin(directory, environment, requested=None, *, fetch=get_bytes):
+def pin(directory, environment, requested=None, *, record_commit=None, fetch=get_bytes):
     """Resolve one released identity and save the checked content alongside the receipt."""
     api = f"https://api.github.com/repos/{REPOSITORY}"
     raw = f"https://raw.githubusercontent.com/{REPOSITORY}"
     details = {}
     try:
-        record_commit = sha(json.loads(fetch(f"{api}/commits/main"))["sha"], 40)
+        record_commit = sha(record_commit or json.loads(fetch(f"{api}/commits/main"))["sha"], 40)
         details["release_record_commit"] = record_commit
         try:
             published = json.loads(fetch(f"{raw}/{record_commit}/{RELEASE_RECORD}"))
