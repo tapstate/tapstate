@@ -1494,17 +1494,24 @@ final class StoreBackedDagSource implements DagSource {
         return targets;
     }
 
-    /** Direct native copies guard source-known unique values before the first row-key fan-out. */
+    /** Plan the values whose movement a direct native copy must guard before its first row-key fan-out. */
     private Map<String, Set<String>> rawCopyMoveColumns(PipelineResource pipeline,
             Map<String, SourceVertex> vertices, Map<String, String> keysByTable,
-            Map<String, List<String>> keysBySource, Set<String> steps, Map<String, TargetTable> models) {
+            Map<String, List<String>> keysBySource, Set<String> steps, Map<String, TargetTable> models,
+            Map<String, String> sourceIdByTable) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return Map.of();
-        boolean nativeUpsert = serve.sync().stream().anyMatch(sync -> {
-            if (writeMode(sync.writeMode()) != WriteMode.UPSERT || ddl(sync.ddl()) == DdlPolicy.APPLY) return false;
+        boolean nativeUpsert = false;
+        var selectedSinks = new ArrayList<SyncElement>();
+        for (var sync : serve.sync()) {
+            boolean selected = sync.matchFields() != null || sync.matchFieldsByTable() != null;
+            if (nativeUpsert && !selected) continue;
+            if (writeMode(sync.writeMode()) != WriteMode.UPSERT || ddl(sync.ddl()) == DdlPolicy.APPLY) continue;
             var sink = StoredArtifacts.requireSource(artifacts(), sync.source());
-            return Set.of("mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb")
-                    .contains(sink.connector());
-        });
+            if (Set.of("mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb").contains(sink.connector())) {
+                nativeUpsert = true;
+                if (selected) selectedSinks.add(sync);
+            }
+        }
         if (!nativeUpsert) return Map.of();
         var inputs = new LinkedHashSet<String>();
         for (var ref : refsOf(serve.from())) {
@@ -1515,10 +1522,11 @@ final class StoreBackedDagSource implements DagSource {
         if (!vertices.keySet().containsAll(inputs)) return Map.of();
         var result = new LinkedHashMap<String, Set<String>>();
         for (String input : inputs) {
-            var model = models.get(vertices.get(input).stream());
+            String stream = vertices.get(input).stream();
+            var model = models.get(stream);
             if (model == null || model.unwindIdentity() != null
                     || model.fields().stream().noneMatch(TargetField::primaryKey)) return Map.of();
-            result.put(input, SourceMoveColumns.uniqueColumns(model));
+            result.put(input, SourceMoveColumns.directCopyColumns(stream, model, selectedSinks, sourceIdByTable));
         }
         return result;
     }
@@ -2534,7 +2542,7 @@ final class StoreBackedDagSource implements DagSource {
                         ref -> upstreams(ref, sourceKeyByTable, sourceKeysById, sourceVertices, stepIds),
                         sourceVertices.keySet());
         if (captureBindings != null && !snapshotOnly) {
-            rawCopyMoveColumns(pipeline, sourceVertices, sourceKeyByTable, sourceKeysById, stepIds, rawModels)
+            rawCopyMoveColumns(pipeline, sourceVertices, sourceKeyByTable, sourceKeysById, stepIds, rawModels, sourceIdByTable)
                     .forEach((source, columns) -> operatorKeys.computeIfAbsent(source, key -> new LinkedHashSet<>())
                             .addAll(columns));
         }

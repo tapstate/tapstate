@@ -26,12 +26,22 @@ final class SinkLaneClaims implements java.io.Serializable {
     private final TargetKeyConstraints constraints;
     private final List<List<String>> secondary;
 
-    SinkLaneClaims(String node, SinkTarget target, TargetKeyConstraints constraints) {
+    SinkLaneClaims(String node, String stream, SinkTarget target, TargetKeyConstraints constraints) {
         this.node = node;
         this.target = target;
         this.constraints = constraints;
         var keys = new ArrayList<>(constraints.uniqueKeys());
-        keys.removeIf(k -> k.equals(target.keyColumns()));
+        if (target.explicitMatchFields()) {
+            // Equality on the complete tuple is independent of the physical index's column order.
+            var selected = Set.copyOf(target.keyColumns());
+            boolean indexed = keys.removeIf(key -> key.size() == selected.size() && Set.copyOf(key).equals(selected));
+            if (!indexed || !constraints.exactScalarEquality() || selected.size() != target.keyColumns().size()
+                    || !selected.stream().allMatch(column -> supportsEquality(constraints.fieldTypes().get(column)))) {
+                throw unsupported(stream);
+            }
+        } else {
+            keys.removeIf(k -> k.equals(target.keyColumns()));
+        }
         secondary = List.copyOf(keys);
     }
 
@@ -139,9 +149,13 @@ final class SinkLaneClaims implements java.io.Serializable {
         var type = constraints.fieldTypes().get(column);
         // An explicit null occupies a unique index entry. An omitted column has no known value.
         if (v == null) return allowExplicitNull && !column.equals("_id") && image.containsKey(column)
-                && (type == TapstateType.STRING || type == TapstateType.INT64);
+                && supportsEquality(type);
         return type == TapstateType.STRING && v instanceof String || type == TapstateType.INT64
                 && (v instanceof Long || v instanceof Integer || v instanceof Short || v instanceof Byte);
+    }
+
+    private static boolean supportsEquality(TapstateType type) {
+        return type == TapstateType.STRING || type == TapstateType.INT64;
     }
 
     private static boolean hasId(Map<String, Object> image) {
@@ -154,7 +168,11 @@ final class SinkLaneClaims implements java.io.Serializable {
     }
 
     private TapstateException unsupported(Envelope row) {
+        return unsupported(row.src());
+    }
+
+    private TapstateException unsupported(String stream) {
         return new TapstateException(EngineError.TARGET_KEY_ORDER_UNKNOWN,
-                Map.of("node", node, "stream", row.src()), null);
+                Map.of("node", node, "stream", stream), null);
     }
 }

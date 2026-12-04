@@ -1,6 +1,7 @@
 package io.tapstate.runtime.engine;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.hazelcast.config.Config;
 import com.hazelcast.config.SerializerConfig;
@@ -10,6 +11,7 @@ import com.hazelcast.jet.core.Watermark;
 import com.hazelcast.jet.core.test.TestInbox;
 import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
@@ -26,6 +28,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SinkLaneRouterTest {
     private static final ChainAxes AXES = ChainAxes.assign(List.of("orders"));
@@ -45,6 +48,81 @@ class SinkLaneRouterTest {
     static void stopMembers() {
         if (second != null) second.shutdown();
         if (first != null) first.shutdown();
+    }
+
+    @Test
+    void selectedMatchFieldsRequireOneCompletePhysicalUniqueKeyAtPreparation() {
+        var key = List.of("tenant", "order_no");
+        var target = new SinkTarget("archive_orders", key, true);
+        var types = Map.of("tenant", TapstateType.STRING, "order_no", TapstateType.INT64);
+        var reversed = List.of("order_no", "tenant");
+        for (var constraints : List.of(
+                TargetKeyConstraints.unknown(),
+                new TargetKeyConstraints(List.of(List.of("_id")), true, true, types),
+                new TargetKeyConstraints(List.of(List.of("tenant"), List.of("order_no")), true, false, types),
+                new TargetKeyConstraints(List.of(List.of("tenant", "order_no", "region")), true, false, types),
+                new TargetKeyConstraints(List.of(reversed), false, false, types),
+                new TargetKeyConstraints(List.of(reversed), true, false, Map.of("tenant", TapstateType.STRING)))) {
+            assertThatThrownBy(() -> new SinkLaneRouter("copy", Map.of("src", target),
+                    Map.of("src", constraints), null, Map.of()))
+                    .isInstanceOfSatisfying(TapstateException.class, e -> {
+                        assertThat(e.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN);
+                        assertThat(e.args()).containsEntry("stream", "src").containsEntry("node", "copy");
+                    });
+        }
+    }
+
+    @Test
+    void reversedPhysicalIndexSupportsTheSelectedTupleWithoutReservingOrdinaryInserts() throws Exception {
+        var target = new SinkTarget("archive_orders", List.of("tenant", "order_no"), true);
+        var constraints = new TargetKeyConstraints(List.of(List.of("order_no", "tenant")), true, false,
+                Map.of("tenant", TapstateType.STRING, "order_no", TapstateType.INT64));
+        try (var f = fixture(Map.of("orders", target), Map.of("orders", constraints), 16)) {
+            var row = Envelope.insert(1, "orders", Map.of("tenant", "A", "order_no", 1), null);
+            f.router.process(0, new TestInbox(List.of(row)));
+            assertThat(f.drain(SinkRouter.BY_KEY)).containsExactly(row);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aCompositeKeyMoveWaitsForBothSecondaryOwnersWhileTheOtherTenantContinues(boolean emailFirst) throws Exception {
+        var match = List.of("tenant", "order_no");
+        var target = new SinkTarget("archive_orders", match, true);
+        var constraints = new TargetKeyConstraints(List.of(match, List.of("email"), List.of("ref")), true, false,
+                Map.of("tenant", TapstateType.STRING, "order_no", TapstateType.INT64,
+                        "email", TapstateType.STRING, "ref", TapstateType.STRING));
+        var emailOwner = Map.<String, Object>of("tenant", "A", "order_no", 1, "email", "needed", "ref", "free1");
+        var refOwner = Map.<String, Object>of("tenant", "A", "order_no", 2, "email", "free2", "ref", "needed");
+        var releaseEmail = Envelope.delete(1, "orders", emailOwner, null);
+        var releaseRef = Envelope.delete(2, "orders", refOwner, null);
+        var before = Map.<String, Object>of("tenant", "A", "order_no", 3, "email", "old", "ref", "old");
+        var after = Map.<String, Object>of("tenant", "A", "order_no", 4, "email", "needed", "ref", "needed");
+        var move = Envelope.update(3, "orders", before, after, null);
+        var other = Map.<String, Object>of("tenant", "B", "order_no", 3, "email", "other", "ref", "other");
+        var ordinary = Envelope.update(4, "orders", other,
+                Map.of("tenant", "B", "order_no", 3, "email", "other", "ref", "other", "value", 9), null);
+        try (var f = fixture(Map.of("orders", target), Map.of("orders", constraints), 24)) {
+            f.router.process(0, new TestInbox(List.of(releaseEmail, releaseRef, move, ordinary)));
+            var initial = f.drain(SinkRouter.BY_KEY);
+            assertThat(initial).hasSize(3);
+            assertThat(initial.getLast()).isSameAs(ordinary);
+            f.ack((SinkLaneCommand.Fence) initial.get(0));
+            var firstRelease = f.onlyMove();
+            f.ack((SinkLaneCommand.Fence) initial.get(1));
+            var secondRelease = f.onlyMove();
+            assertThat(List.of(firstRelease.row(), secondRelease.row())).containsExactly(releaseEmail, releaseRef);
+            f.ack(emailFirst ? firstRelease : secondRelease);
+            assertThat(f.drain(SinkRouter.BY_KEY)).isEmpty();
+            f.ack(emailFirst ? secondRelease : firstRelease);
+            var fences = f.drain(SinkRouter.BY_KEY);
+            assertThat(fences).hasSize(2);
+            fences.forEach(fence -> f.ack((SinkLaneCommand.Fence) fence));
+            var applied = f.onlyMove();
+            assertThat(applied.row()).isSameAs(move);
+            f.ack(applied);
+            assertThat(f.router.complete()).isTrue();
+        }
     }
 
     @Test

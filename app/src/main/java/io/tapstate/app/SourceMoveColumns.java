@@ -3,6 +3,7 @@ package io.tapstate.app;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.Step;
+import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.sql.JoinTree;
 import io.tapstate.runtime.engine.nest.NestTopology;
 import io.tapstate.spi.sink.TargetTable;
@@ -19,11 +20,16 @@ import java.util.function.Function;
 final class SourceMoveColumns {
     private SourceMoveColumns() {}
 
-    /** Source-known unique values can move independently of the row's primary identity. */
-    static Set<String> uniqueColumns(TargetTable source) {
+    /** On a direct copy, selected output fields and source unique columns name the input values themselves. */
+    static Set<String> directCopyColumns(String stream, TargetTable source, List<SyncElement> selectedSinks,
+            Map<String, String> sourceIdByTable) {
         var columns = new LinkedHashSet<String>();
         source.indexes().stream().filter(io.tapstate.spi.sink.TargetIndex::unique)
                 .forEach(index -> columns.addAll(index.fields()));
+        for (var sink : selectedSinks) {
+            String table = TargetModelResolver.renameForStream(stream, source, sink.rename(), sourceIdByTable).name();
+            sink.matchFieldsForTable(table).ifPresent(columns::addAll);
+        }
         return Set.copyOf(columns);
     }
 

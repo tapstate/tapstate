@@ -7,7 +7,9 @@ import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.JoinEngine;
 import io.tapstate.core.model.NestRoot;
+import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.Step;
+import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.sql.JoinKind;
 import io.tapstate.core.sql.JoinPlan;
@@ -32,7 +34,7 @@ class SourceMoveColumnsTest {
                 new TargetField("owner", "varchar", false), new TargetField("label", "varchar", false)),
                 List.of(new TargetIndex(List.of("id"), true), new TargetIndex(List.of("owner"), true),
                         new TargetIndex(List.of("label"), false)));
-        var guarded = List.copyOf(SourceMoveColumns.uniqueColumns(model));
+        var guarded = List.copyOf(SourceMoveColumns.directCopyColumns("orders", model, List.of(), Map.of()));
         assertThat(guarded).containsExactlyInAnyOrder("id", "owner");
         var before = Map.<String, Object>of("id", 1, "owner", "Ada", "label", "old");
         var ordinary = Envelope.update(1, "orders", before,
@@ -45,6 +47,32 @@ class SourceMoveColumnsTest {
         assertThat(ScopedKeyMoveGuard.mayMove(move, guarded)).isTrue();
         assertThat(ScopedKeyMoveGuard.mayMove(missing, guarded)).isTrue();
         assertThat(ScopedKeyMoveGuard.mayMove(ordinary, guarded)).isFalse();
+    }
+
+    @Test
+    void directCopyTracksOnlyEffectiveSelectionsForEachSinkAndFinalTable() {
+        var model = new TargetTable("orders", List.of(new TargetField("id", "bigint", true),
+                new TargetField("tenant", "varchar", false), new TargetField("order_no", "bigint", false),
+                new TargetField("default_key", "varchar", false), new TargetField("audit_key", "bigint", false)),
+                List.of(new TargetIndex(List.of("id"), true)));
+        var rename = new RenameSpec(Map.of("west.orders", "archive"), null, null, null);
+        var archive = new SyncElement("copy", "db", null, rename, null, null, null,
+                List.of("default_key"), Map.of("archive", List.of("tenant", "order_no")));
+        var audit = new SyncElement("audit", "log", null, null, null, null, null, null,
+                Map.of("orders", List.of("audit_key")));
+        var origins = Map.of("west_stream", "west", "east_stream", "east");
+        var sinks = List.of(archive, audit);
+        var guarded = List.copyOf(SourceMoveColumns.directCopyColumns("west_stream", model, sinks, origins));
+        assertThat(guarded).containsExactlyInAnyOrder("id", "tenant", "order_no", "audit_key");
+        assertThat(SourceMoveColumns.directCopyColumns("east_stream", model, sinks, origins))
+                .containsExactlyInAnyOrder("id", "default_key", "audit_key");
+        var before = Map.<String, Object>of("id", 1, "tenant", "A", "order_no", 7, "audit_key", 12);
+        var move = Envelope.update(1, "west_stream", before,
+                Map.of("id", 1, "tenant", "A", "order_no", 8, "audit_key", 12), null);
+        var stable = Envelope.update(2, "west_stream", before,
+                Map.of("id", 1, "tenant", "A", "order_no", 7, "audit_key", 12, "label", "changed"), null);
+        assertThat(ScopedKeyMoveGuard.mayMove(move, guarded)).isTrue();
+        assertThat(ScopedKeyMoveGuard.mayMove(stable, guarded)).isFalse();
     }
 
     @Test

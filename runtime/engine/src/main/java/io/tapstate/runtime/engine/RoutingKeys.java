@@ -93,7 +93,7 @@ final class RoutingKeys {
         }
         boolean byTable = orderChangesByTable && event.op() != Op.READ;
         String key = rowKey(node, event.src(), target.keyColumns(), event, !byTable,
-                target.requireCompleteBefore());
+                target.explicitMatchFields());
         return lane(target.table(), byTable ? "" : key);
     }
 

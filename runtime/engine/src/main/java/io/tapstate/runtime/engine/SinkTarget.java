@@ -16,9 +16,10 @@ import java.util.Objects;
  * the same sink are not held to it.
  *
  * <p>An explicitly selected match key requires every update to carry the complete previous key.
+ * A coordinated writer also verifies the selected tuple against the target's physical unique indexes.
  * This execution property is rebuilt from the effective selection for each physical target table.
  */
-public record SinkTarget(String table, List<String> keyColumns, boolean requireCompleteBefore)
+public record SinkTarget(String table, List<String> keyColumns, boolean explicitMatchFields)
         implements Serializable {
 
     /** Inferred-key targets retain their existing partial-image routing behavior. */

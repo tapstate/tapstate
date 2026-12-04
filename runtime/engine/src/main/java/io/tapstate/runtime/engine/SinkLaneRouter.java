@@ -50,7 +50,7 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
             ChainAxes axes, Map<Integer, List<String>> chains) {
         spread = SinkRouter.spreadStreamsOf(targets);
         targets.forEach((stream, target) -> {
-            if (target.keyed()) claims.put(stream, new SinkLaneClaims(node, target,
+            if (target.keyed()) claims.put(stream, new SinkLaneClaims(node, stream, target,
                     evidence.getOrDefault(stream, TargetKeyConstraints.unknown())));
         });
         bounds = axes == null ? null : new LevelBounds(chains, axes, this::lowestHeld);

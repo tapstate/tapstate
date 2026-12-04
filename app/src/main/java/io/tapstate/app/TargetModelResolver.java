@@ -397,17 +397,20 @@ final class TargetModelResolver {
         for (String sourceTable : sourceTables) {
             TargetTable target = Objects.requireNonNull(
                     targets.get(sourceTable), "no discovered target model for served stream '" + sourceTable + "'");
-            // A qualified stream identifies its own source even when physical table names repeat.
-            // An assembled stream falls back to its model's root table name rather than its step id.
-            // Older Wizard artifacts stored the qualified source reference as their rename-map key.
-            String sourceId = sourceIdByTable.getOrDefault(sourceTable, sourceIdByTable.get(target.name()));
-            String qualified = sourceId == null ? null : sourceId + "." + target.name();
-            String legacyName = rename == null || rename.map() == null || qualified == null
-                    || rename.map().containsKey(target.name()) ? null : rename.map().get(qualified);
-            renamed.put(sourceTable, legacyName == null ? rename(target, rename)
-                    : new TargetTable(legacyName, target.fields(), target.indexes(), target.unwindIdentity()));
+            renamed.put(sourceTable, renameForStream(sourceTable, target, rename, sourceIdByTable));
         }
         return Collections.unmodifiableMap(renamed);
+    }
+
+    static TargetTable renameForStream(String stream, TargetTable target, RenameSpec rename,
+            Map<String, String> sourceIdByTable) {
+        // Older Wizard artifacts used a qualified source reference. Prefer the physical table's mapping.
+        String sourceId = sourceIdByTable.getOrDefault(stream, sourceIdByTable.get(target.name()));
+        String qualified = sourceId == null ? null : sourceId + "." + target.name();
+        String legacyName = rename == null || rename.map() == null || qualified == null
+                || rename.map().containsKey(target.name()) ? null : rename.map().get(qualified);
+        return legacyName == null ? rename(target, rename)
+                : new TargetTable(legacyName, target.fields(), target.indexes(), target.unwindIdentity());
     }
 
     /** The discovered field a key column names; a key naming no discovered field is a broken source model. */
