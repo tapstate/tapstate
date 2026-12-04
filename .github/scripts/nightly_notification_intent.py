@@ -62,22 +62,41 @@ def message_plan(repo, event, run_id, tested_sha, route, destinations):
 
 def send_group(repo, message, sha, webhook):
     marker = f"nightly-control/delivery/{message['key']}"
-    if batch.record(repo, marker) is not None:
-        return
+    digest = message['text_sha256']
+    for attempt in range(1, 4):
+        key = marker if attempt == 1 else f'{marker}-retry-{attempt}'
+        saved = batch.record(repo, key)
+        if saved is None:
+            break
+        if saved[1] != sha or saved[0]['text_sha256'] != digest:
+            raise ValueError('Basic report reservation does not match the planned delivery')
+        rejected = batch.record(repo, key + '-rejected')
+        if rejected is None:
+            # An acknowledged or ambiguous request cannot be retransmitted safely.
+            return
+        if rejected[1] != sha or rejected[0]['text_sha256'] != digest:
+            raise ValueError('Basic report rejection does not match its reservation')
+    else:
+        raise ValueError('The scheduled Basic group webhook rejected three verified delivery attempts')
+
     if not webhook:
         raise ValueError('The scheduled Basic group webhook is not configured')
     reservation = {'transmission': uuid4().hex, 'run_id': message['results']['basic']['run_id'],
-                   'text_sha256': message['text_sha256']}
-    if batch.publish(repo, marker, reservation, sha) != (reservation, sha):
+                   'text_sha256': digest}
+    if batch.publish(repo, key, reservation, sha) != (reservation, sha):
         return
     payload = {'msg_type': 'text', 'content': {'text': message['text']}}
     request = Request(webhook, json.dumps(payload).encode(), {'Content-Type': 'application/json'})
     with urlopen(request, timeout=20) as response:
         acknowledgement = json.load(response)
-    if acknowledgement.get('code') != 0:
-        raise ValueError('Feishu did not accept the scheduled Basic webhook')
+    code = acknowledgement.get('code')
+    if type(code) is not int:
+        raise ValueError('The scheduled Basic group webhook returned an ambiguous response')
+    if code != 0:
+        batch.publish(repo, key + '-rejected', {'text_sha256': digest, 'code': code}, sha)
+        raise ValueError(f'Feishu rejected the scheduled Basic group webhook: {code}')
     # A webhook response has no message identifier; confirm delivery from the group's inbox.
-    batch.publish(repo, marker + '-accepted', {'text_sha256': message['text_sha256']}, sha)
+    batch.publish(repo, key + '-accepted', {'text_sha256': digest}, sha)
 
 
 def reconcile_group(repo, event, webhook, destinations):

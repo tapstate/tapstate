@@ -5,11 +5,14 @@ from datetime import datetime
 import json
 from argparse import Namespace
 import importlib.util
+import io
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+
+import nightly_notification_intent as notifier
 
 
 SPEC = importlib.util.spec_from_file_location('delivery', Path(__file__).with_name('nightly_delivery.py'))
@@ -197,6 +200,35 @@ class TransportTest(DeliveryFixture):
         args = lark.call_args.args[2]
         self.assertEqual('--user-id', args[1])
         self.assertEqual(owner['key'][:50], args[args.index('--idempotency-key') + 1])
+
+    def test_group_retry_requires_a_definitive_rejection(self):
+        group = self.planned()[0]
+        records = {}
+        webhook = 'https://example.test/webhook'
+        sha = self.context['tested_sha']
+
+        def publish(repo, key, value, target):
+            return records.setdefault(key, (value, target))
+
+        with patch.object(notifier.batch, 'record', side_effect=lambda repo, key: records.get(key)), \
+                patch.object(notifier.batch, 'publish', side_effect=publish), \
+                patch.object(notifier, 'urlopen', side_effect=[
+                    io.StringIO('{"code": 19024}'), io.StringIO('{"code": 0}')]) as request:
+            with self.assertRaisesRegex(ValueError, 'Feishu rejected'):
+                notifier.send_group('o/r', group, sha, webhook)
+            notifier.send_group('o/r', group, sha, webhook)
+            notifier.send_group('o/r', group, sha, webhook)
+        self.assertEqual(2, request.call_count)
+        self.assertIn(f"nightly-control/delivery/{group['key']}-retry-2-accepted", records)
+
+        records.clear()
+        with patch.object(notifier.batch, 'record', side_effect=lambda repo, key: records.get(key)), \
+                patch.object(notifier.batch, 'publish', side_effect=publish), \
+                patch.object(notifier, 'urlopen', side_effect=TimeoutError) as request:
+            with self.assertRaises(TimeoutError):
+                notifier.send_group('o/r', group, sha, webhook)
+            notifier.send_group('o/r', group, sha, webhook)
+        request.assert_called_once()
 
     def test_multi_run_window_checks_that_paginated_evidence_is_complete(self):
         since = datetime.fromisoformat('2026-12-04T01:00:00+08:00')
