@@ -337,6 +337,8 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                         Map.of("recordCount", 0L), Map.of(), null)).append("startupEvidence", pending),
                 MongoRateHistoryStore.toDocument(new RateSample(PIPELINE, observedZero,
                         Map.of("records.out", 0L, "bytes.out", 0L), Map.of(), null)).append("startupEvidence", verified),
+                MongoRateHistoryStore.toDocument(new RateSample(PIPELINE, observedZero.plusMillis(10),
+                        Map.of("recordCount", 0L), Map.of(), null)).append("startupEvidence", pending),
                 MongoRateHistoryStore.toDocument(new RateSample(PIPELINE, confirmed, totals, Map.of(), confirmed))
                         .append("startupEvidence", verified),
                 MongoRateHistoryStore.toDocument(new RateSample(PIPELINE, flat, totals, Map.of(), confirmed))
@@ -515,17 +517,27 @@ class FirstSnapshotBatchAppearsInHistoryIT {
             assertThat(endpoints.count(output, "alpha")).isEqualTo(3);
             assertThat(counters(later).getLong(CdcDeliveryTotals.COUNT_METRIC)).isEqualTo(2L);
             for (String resolution : List.of("raw", "PT5M")) {
-                var response = history(http, server.baseUrl(), control.credential(), started, Instant.now(), resolution);
-                var points = points(response);
-                assertRates(points, resolution, "recordsOut", BigDecimal.valueOf(4));
-                var latency = points.stream().map(point -> point.get("cdcDelivery")).filter(Map.class::isInstance)
-                        .map(reading -> (Map<?, ?>) reading).toList();
-                assertThat(latency.stream().mapToLong(value -> number(value.get("sampleCount")).longValueExact()).sum())
-                        .as("%s measured CDC deliveries", resolution).isEqualTo(2L);
-                var totalMillis = latency.stream().map(value -> number(value.get("sampleCount"))
-                        .multiply(number(value.get("averageMillis")))).reduce(BigDecimal.ZERO, BigDecimal::add);
-                assertThat(totalMillis).isEqualByComparingTo(
-                        BigDecimal.valueOf(counters(later).getLong(CdcDeliveryTotals.TOTAL_MILLIS_METRIC)));
+                var to = Instant.now();
+                var response = history(http, server.baseUrl(), control.credential(), started, to, resolution);
+                try {
+                    var points = points(response);
+                    assertRates(points, resolution, "recordsOut", BigDecimal.valueOf(4));
+                    var latency = points.stream().map(point -> point.get("cdcDelivery")).filter(Map.class::isInstance)
+                            .map(reading -> (Map<?, ?>) reading).toList();
+                    assertThat(latency.stream().mapToLong(value -> number(value.get("sampleCount")).longValueExact()).sum())
+                            .as("%s measured CDC deliveries", resolution).isEqualTo(2L);
+                    var totalMillis = latency.stream().map(value -> number(value.get("sampleCount"))
+                            .multiply(number(value.get("averageMillis")))).reduce(BigDecimal.ZERO, BigDecimal::add);
+                    assertThat(totalMillis).isEqualByComparingTo(
+                            BigDecimal.valueOf(counters(later).getLong(CdcDeliveryTotals.TOTAL_MILLIS_METRIC)));
+                } catch (AssertionError failure) {
+                    var samples = history.find(new Document("pipelineId", PIPELINE))
+                            .projection(new Document("observedAt", 1).append("countingSince", 1)
+                                    .append("counters", 1).append("startupEvidence", 1))
+                            .sort(new Document("observedAt", 1)).into(new ArrayList<>());
+                    throw new AssertionError("History window [" + started + ", " + to + ") samples " + samples
+                            + ", segments " + response.get("segments") + ", gaps " + response.get("gaps"), failure);
+                }
             }
             var beforeNextRegular = new Document("pipelineId", PIPELINE).append("observedAt", new Document("$gt",
                     previous.getDate("observedAt")).append("$lt", Date.from(previous.getDate("observedAt").toInstant().plus(SAMPLE_INTERVAL))));

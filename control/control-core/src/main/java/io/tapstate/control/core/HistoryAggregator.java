@@ -127,6 +127,10 @@ public final class HistoryAggregator {
 
     /** Adds one in-window sample. Calls may span any number of store pages. */
     public void add(Entry current) {
+        add(current, false);
+    }
+
+    void add(Entry current, boolean continuousStartup) {
         Objects.requireNonNull(current, "current");
         if (previous != null && compare(previous.key(), current.key()) >= 0) {
             throw new IllegalStateException("rate-history entries are not in stable ascending order");
@@ -135,7 +139,7 @@ public final class HistoryAggregator {
             counterBoundary.advance(null, current.sample());
             addFrame(current, cdcForFrame(null, current.sample(), null));
         } else {
-            processPair(previous, current, true);
+            processPair(previous, current, true, continuousStartup);
         }
         previous = current;
         previousCounterStart = counterBoundary.cursorStart();
@@ -147,11 +151,15 @@ public final class HistoryAggregator {
      * its readings and key are never output or treated as consumed.
      */
     public Projection finish(Entry successor) {
+        return finish(successor, false);
+    }
+
+    Projection finish(Entry successor, boolean continuousStartup) {
         if (!full() && successor != null && previous != null) {
             if (compare(previous.key(), successor.key()) >= 0) {
                 throw new IllegalStateException("a history successor does not follow the last sample");
             }
-            processPair(previous, successor, false);
+            processPair(previous, successor, false, continuousStartup);
         }
         if (!full() && active != null && previous != null) {
             flush(previous.key(), min(to, max(resumeFrom, active.end)));
@@ -164,7 +172,7 @@ public final class HistoryAggregator {
         return emitted.size() >= outputCeiling;
     }
 
-    private void processPair(Entry left, Entry right, boolean includeRightFrame) {
+    private void processPair(Entry left, Entry right, boolean includeRightFrame, boolean continuousStartup) {
         RateSample a = left.sample();
         RateSample b = right.sample();
         Duration elapsed = Duration.between(a.observedAt(), b.observedAt());
@@ -172,7 +180,7 @@ public final class HistoryAggregator {
             throw new IllegalStateException("rate-history time moved backwards");
         }
 
-        StartReason boundary = counterBoundary.advance(a, b);
+        StartReason boundary = counterBoundary.advance(a, b, continuousStartup);
         Instant startup = startupBaseline(a, b, from, boundary);
         if (boundary != null) {
             // A cursor past the verified interval start has already emitted the reset on an earlier slice.
@@ -264,8 +272,12 @@ public final class HistoryAggregator {
         }
 
         StartReason advance(RateSample left, RateSample right) {
+            return advance(left, right, false);
+        }
+
+        StartReason advance(RateSample left, RateSample right, boolean continuousStartup) {
             Instant start = right.countingSince();
-            if (left != null && isGap(left.observedAt(), right.observedAt())) {
+            if (!continuousStartup && left != null && isGap(left.observedAt(), right.observedAt())) {
                 lastKnownStart = start;
                 earlierStart = null;
                 return StartReason.GAP;
@@ -331,6 +343,21 @@ public final class HistoryAggregator {
 
     static Long outboundGrowth(RateSample left, RateSample right, String name, Instant startup) {
         return startup == null ? growth(left, right, name) : right.counters().get(name);
+    }
+
+    static boolean verifiedZero(RateSample sample) {
+        return sample != null && sample.countingSince() == null && sample.startupEvidence() != null
+                && sample.startupEvidence().zeroAt() != null
+                && !sample.startupEvidence().zeroAt().isAfter(sample.observedAt())
+                && Long.valueOf(0L).equals(sample.counters().get(RECORDS_OUT))
+                && Long.valueOf(0L).equals(sample.counters().get(BYTES_OUT));
+    }
+
+    static boolean startupIdentityOnly(RateSample sample, RateSample.StartupEvidence evidence) {
+        return evidence != null && evidence.sameExecution(sample.startupEvidence())
+                && sample.startupEvidence().zeroAt() == null && sample.countingSince() == null
+                && sample.counters().size() == 1 && sample.counters().containsKey("recordCount")
+                && sample.lag().isEmpty();
     }
 
     /**
