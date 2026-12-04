@@ -531,12 +531,22 @@ class BatchRecoveryTest(unittest.TestCase):
                  'workflow_runs': [{'id': index, 'status': 'completed'} for index in range(100)]}
         second = {'total_count': 101, 'workflow_runs': [{'id': 100, 'status': 'queued'}]}
         with patch.object(chain, 'api', side_effect=[first, second]) as read:
-            self.assertTrue(batch_control.pending_dispatch('o/r', 'nightly-batch.yml', 'per_page=100',
-                                                           lambda run: run['id'] == 100))
+            self.assertTrue(batch_control.pending_dispatch('o/r', 'nightly-batch.yml', {},
+                                                           lambda run: run['id'] == 100,
+                                                           created_after=self.due.isoformat()))
         self.assertTrue(read.call_args.args[1].endswith('&page=2'))
         empty = {'total_count': 2, 'workflow_runs': []}
         with patch.object(chain, 'api', return_value=empty), self.assertRaisesRegex(ValueError, 'truncated'):
-            batch_control.pending_dispatch('o/r', 'nightly-batch.yml', 'per_page=100', lambda run: True)
+            batch_control.pending_dispatch('o/r', 'nightly-batch.yml', {}, lambda run: True,
+                                           created_after=self.due.isoformat())
+        right = dict(second, total_count=1)
+        left = {'total_count': 0, 'workflow_runs': []}
+        capped = dict(first, total_count=1001)
+        with patch.object(chain, 'api', side_effect=[capped, right, left]) as read:
+            self.assertFalse(batch_control.pending_dispatch('o/r', 'nightly-batch.yml', {},
+                                                            lambda run: False, created_after=self.due.isoformat(),
+                                                            now=self.due + timedelta(seconds=10)))
+            self.assertEqual(3, read.call_count)
 
     def test_old_completed_slot_still_recovers_its_unclaimed_performance_handoff(self):
         now = self.due + timedelta(days=3)

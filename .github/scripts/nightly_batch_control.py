@@ -153,21 +153,33 @@ def legacy_scheduled_run_exists(repo, repository, due):
                for run in result['workflow_runs'])
 
 
-def pending_dispatch(repo, workflow, query, matches):
-    seen = set()
-    promised = 0
-    for page in range(1, 11):
-        result = chain.api(repo, f'actions/workflows/{workflow}/runs?{query}&page={page}')
-        runs = result['workflow_runs']
-        if any(run['status'] != 'completed' and matches(run) for run in runs):
-            return True
-        promised = max(promised, result['total_count'])
-        seen.update(run['id'] for run in runs)
-        if len(seen) >= promised:
-            return False
-        if len(runs) < 100:
-            break
-    raise ValueError(f'Cannot reconcile a truncated dispatch list for {workflow}')
+def pending_dispatch(repo, workflow, query, matches, *, created_after, now=None):
+    start = datetime.fromisoformat(created_after.replace('Z', '+00:00')).replace(microsecond=0)
+    until = (now or datetime.now(timezone.utc)).replace(microsecond=0)
+    windows = [(start, max(start, until))]
+    while windows:
+        lower, upper = windows.pop()
+        bounds = urlencode({**query, 'created': f'{lower.isoformat()}..{upper.isoformat()}', 'per_page': 100})
+        seen = set()
+        promised = 0
+        for page in range(1, 11):
+            result = chain.api(repo, f'actions/workflows/{workflow}/runs?{bounds}&page={page}')
+            runs = result['workflow_runs']
+            if any(run['status'] != 'completed' and matches(run) for run in runs):
+                return True
+            promised = max(promised, result['total_count'])
+            seen.update(run['id'] for run in runs)
+            if len(seen) >= promised:
+                break
+            if promised > 1000 and lower < upper:
+                seconds = int((upper - lower).total_seconds())
+                middle = lower + timedelta(seconds=seconds // 2)
+                windows.append((lower, middle))
+                windows.append((middle + timedelta(seconds=1), upper))
+                break
+            if len(runs) < 100 or page == 10:
+                raise ValueError(f'Cannot reconcile a truncated dispatch list for {workflow}')
+    return False
 
 
 def reconcile_slot(repo, repository, due, health_id):
@@ -240,10 +252,10 @@ def reconcile_slot(repo, repository, due, health_id):
             publish(repo, owner_name(slot, generation), {'run': 0}, sha)
             continue
         health_run = chain.api(repo, f"actions/runs/{plan['health_run']}/attempts/1")
-        query = urlencode({'branch': repository['default_branch'], 'event': 'workflow_dispatch',
-                           'created': f">={health_run['created_at']}", 'per_page': 100})
+        query = {'branch': repository['default_branch'], 'event': 'workflow_dispatch'}
         if pending_dispatch(repo, 'nightly-batch.yml', query,
-                            lambda run: run_matches(run, repository, expected)):
+                            lambda run: run_matches(run, repository, expected),
+                            created_after=health_run['created_at']):
             return False
         result = chain.write_api(repo, 'actions/workflows/nightly-batch.yml/dispatches', {
             'ref': repository['default_branch'], 'return_run_details': True,
@@ -438,8 +450,7 @@ def request_performance(repo, repository, run_id):
         publish(repo, f'{PERFORMANCE_SETTLED}/{slot}', {**claim[0], 'outcome': 'preparation-exhausted'}, claim[1])
         print(f'::warning::Nightly {slot}: no Performance measurement started after {MAX_PERFORMANCE_RUNS} runs.')
         return
-    query = urlencode({'branch': repository['default_branch'], 'event': 'workflow_dispatch',
-                       'created': f">={upstream['updated_at']}", 'per_page': 100})
+    query = {'branch': repository['default_branch'], 'event': 'workflow_dispatch'}
     expected = f'Pipeline Performance | Nightly {run_id}/1'
 
     def matches(run):
@@ -447,7 +458,7 @@ def request_performance(repo, repository, run_id):
                 and (run.get('actor') or {}).get('login') == 'github-actions[bot]'
                 and run.get('display_title') == expected)
 
-    if pending_dispatch(repo, 'pipeline-performance.yml', query, matches):
+    if pending_dispatch(repo, 'pipeline-performance.yml', query, matches, created_after=upstream['updated_at']):
         return
     result = chain.write_api(repo, 'actions/workflows/pipeline-performance.yml/dispatches', {
         'ref': repository['default_branch'], 'return_run_details': True,
