@@ -214,8 +214,19 @@ class SuiteGate(NightlyGate):
                 and run.get('event') in {'schedule', 'workflow_run', 'workflow_dispatch'})
 
     def matching_runs(self):
-        return [(self.first_attempt(run), False, False)
-                for run in run_pages(f'{self.workflow}/runs', 'workflow_runs') if self.matches(run)]
+        candidates = []
+        for run in run_pages(f'{self.workflow}/runs', 'workflow_runs'):
+            if not self.matches(run):
+                continue
+            first = self.first_attempt(run)
+            if (self.lane == 'feature' and ' | Daily ' in first['display_title']
+                    and first['status'] == 'completed'
+                    and not any(job['name'] == 'source' and job['conclusion'] in {'success', 'failure'}
+                                for job in self.attempt_jobs(first))):
+                # A duplicate dispatch can end before the daily owner admits its source.
+                continue
+            candidates.append((first, False, False))
+        return candidates
 
     def passed(self, run, legacy=False):
         return (run['status'] == 'completed' and run.get('run_attempt') == 1 and self.matches(run)

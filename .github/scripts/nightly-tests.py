@@ -391,6 +391,21 @@ class ReleaseTest(unittest.TestCase):
         with patch.object(release,'run_pages',return_value=[run]):
             self.assertEqual(gate.matching_runs(),[])
 
+    def test_unadmitted_daily_dispatch_does_not_block_release(self):
+        gate = release.SuiteGate('o/r', 'main', 'a' * 40, Path('/unused'), 'feature')
+        daily = dict(id=1, run_attempt=1, event='workflow_dispatch', head_branch='main',
+                     path=chain.FEATURE, display_title=f'{gate.title} | Daily 2026-12-04',
+                     status='completed', conclusion='cancelled')
+        failed = dict(daily, id=2, conclusion='failure')
+        jobs = {
+            1: [{'name': 'claim-daily-slot', 'conclusion': 'success'},
+                {'name': 'source', 'conclusion': 'skipped'}],
+            2: [{'name': 'source', 'conclusion': 'failure'}],
+        }
+        with patch.object(release, 'run_pages', return_value=[daily, failed]), \
+                patch.object(gate, 'attempt_jobs', side_effect=lambda run: jobs[run['id']]):
+            self.assertEqual([(failed, False, False)], gate.matching_runs())
+
     def test_both_missing_suites_are_dispatched_before_polling(self):
         actions = []
         class Fake:

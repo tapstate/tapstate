@@ -534,7 +534,9 @@ has "Basic selects its reactor partition" reactor-regression 'nightly-lane: basi
 has "Basic selects its connector partition" real-connectors 'nightly-lane: basic'
 has "Basic independently requires its own test jobs" verify-full-basic 'needs:.*reactor-regression.*real-connectors'
 has "Basic requires every own dependency" verify-full-basic 'all.*result == "success"'
-has "Basic manual notification can resolve earlier source commits" notify-feishu 'fetch-depth: 0'
+has "Basic notification can resolve the scheduled source" notify-feishu 'fetch-depth: 0'
+has "Basic group notification requires the daily handoff" notify-feishu "if:.*github[.]event_name == 'workflow_run'"
+has "Basic group notification excludes reruns" notify-feishu "if:.*github[.]run_attempt == '1'"
 has "Basic notification has a bounded delivery budget" notify-feishu 'timeout-minutes: 5'
 has "Basic sends both test outcomes" notify-feishu 'if:.*always[(][)]'
 has "Basic publishes failure when its full check was prevented from running" notify-feishu "RESULT: .*verify-full-basic[.]result == 'skipped' && 'failure'"
