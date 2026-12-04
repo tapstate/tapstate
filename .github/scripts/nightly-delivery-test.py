@@ -72,6 +72,25 @@ class RoutingTest(DeliveryFixture):
         self.assertEqual(('both', 'owner'), (message['lane'], message['destination']))
         self.assertEqual({'basic', 'feature'}, set(message['results']))
 
+    def test_interrupted_manual_full_can_be_recovered_as_one_private_report(self):
+        sha = self.context['tested_sha']
+        run = {'id': 3, 'path': notifier.batch.WORKFLOW, 'head_branch': 'main', 'run_attempt': 1,
+               'head_repository': {'id': 1, 'full_name': 'o/r'}, 'event': 'workflow_dispatch',
+               'actor': {'type': 'User'}, 'status': 'completed', 'conclusion': 'cancelled',
+               'display_title': f'Nightly Test Batch (both) @ {sha}'}
+        jobs = [{'name': 'source', 'status': 'completed', 'conclusion': 'success'},
+                {'name': 'basic / verify-full-basic', 'status': 'completed', 'conclusion': 'success'}]
+        with patch.object(consumer, 'github_run', return_value=run), \
+                patch.object(consumer, 'invoke', return_value={'total_count': 0, 'artifacts': []}), \
+                patch.object(notifier.chain, 'api', return_value=run), \
+                patch.object(notifier.batch, 'jobs', return_value=jobs):
+            message, = consumer.validated_intents('o/r', 3, 'main')
+            self.assertEqual(('owner', 'both'), (message['destination'], message['lane']))
+            self.assertEqual('success', message['results']['basic']['conclusion'])
+            self.assertEqual('cancelled', message['results']['feature']['conclusion'])
+            jobs.pop(0)
+            self.assertEqual([], list(consumer.validated_intents('o/r', 3, 'main')))
+
     def test_single_manual_release_diagnostic_and_rerun_do_not_notify(self):
         for purpose, scope, attempt in [('manual', 'basic', 1), ('manual', 'feature', 1),
                                          ('release', 'both', 1), ('diagnostic', 'both', 1),

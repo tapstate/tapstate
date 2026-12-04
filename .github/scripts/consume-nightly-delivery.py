@@ -68,15 +68,20 @@ def validated_intents(repo, run_id, branch):
     planned = re.fullmatch(
         r'Nightly Test Batch \((both|basic|feature)\) @ ([a-f0-9]{40}) \| Daily (\d{4}-\d{2}-\d{2})/([1-9][0-9]*)',
         run.get('display_title', ''))
+    repository = {'full_name': repo, 'default_branch': branch, 'id': run['head_repository']['id']}
+    aliases = {'group': {'receive_id_type': 'chat_id', 'receive_id': 'nightly-basic-group'},
+               'owner': {'receive_id_type': 'open_id', 'receive_id': 'nightly-owner'}}
     if planned:
         scope, sha, slot, generation = planned.groups()
-        event = {'repository': {'full_name': repo, 'default_branch': branch, 'id': run['head_repository']['id']},
-                 'inputs': {'daily-slot': slot, 'generation': generation, 'scope': scope}}
-        aliases = {'group': {'receive_id_type': 'chat_id', 'receive_id': 'nightly-basic-group'},
-                   'owner': {'receive_id_type': 'open_id', 'receive_id': 'nightly-owner'}}
+        event = {'repository': repository, 'inputs': {'daily-slot': slot, 'generation': generation, 'scope': scope}}
         for lane in ('basic', 'feature'):
             if lane not in reported and scope in ('both', lane):
                 yield from message_plan(repo, event, run_id, sha, lane, aliases)
+        return
+    manual = re.fullmatch(r'Nightly Test Batch \(both\) @ ([a-f0-9]{40})', run.get('display_title', ''))
+    if manual and 'both' not in reported and run['status'] == 'completed':
+        event = {'repository': repository, 'inputs': {'scope': 'both'}}
+        yield from message_plan(repo, event, run_id, manual[1], 'both', aliases)
 
 
 def verify_message(message, lane, run_id):

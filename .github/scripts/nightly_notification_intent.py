@@ -44,19 +44,27 @@ def message_plan(repo, event, run_id, tested_sha, route, destinations):
     run = chain.api(repo, f'actions/runs/{run_id}/attempts/1')
     if not (chain.owned(run, repository, batch.WORKFLOW)
             and run['event'] == 'workflow_dispatch'
-            and (run.get('actor') or {}).get('type') == 'User'):
+            and (run.get('actor') or {}).get('type') == 'User'
+            and run.get('display_title') == f'Nightly Test Batch (both) @ {tested_sha}'):
         return []
     batch_id = f'manual-{run_id}'
     context = {'repository': repo, 'tested_sha': tested_sha, 'batch_id': batch_id, 'attempt': 1,
                'purpose': 'manual', 'scope': scope,
                'origin': {'verified': True, 'run_id': run_id, 'kind': 'user_dispatch'}}
     run_jobs = batch.jobs(repo, run_id)
+    if not any(job['name'] == 'source' and job['conclusion'] == 'success' for job in run_jobs):
+        return []
+    interrupted = (run['status'] == 'completed'
+                   and run['conclusion'] in ('cancelled', 'timed_out'))
     results = {}
     for lane in batch.LANES:
         job = next((job for job in run_jobs if job['name'] == f'{lane} / verify-full-{lane}'), None)
-        if job is None or job['status'] != 'completed':
+        conclusion = job['conclusion'] if job is not None and job['status'] == 'completed' else None
+        if interrupted and conclusion in (None, 'skipped'):
+            conclusion = run['conclusion']
+        if conclusion is None:
             return []
-        results[lane] = result(lane, run_id, batch_id, tested_sha, job['conclusion'] or 'unknown')
+        results[lane] = result(lane, run_id, batch_id, tested_sha, conclusion)
     return delivery.plan(context, results, destinations)
 
 
