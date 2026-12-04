@@ -2,9 +2,12 @@ package io.tapstate.adapters.pdk;
 
 import io.tapdata.pdk.apis.entity.ExecuteResult;
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.spi.sink.DdlPolicy;
+import io.tapstate.spi.sink.SinkConfig;
 import io.tapstate.spi.sink.TargetField;
 import io.tapstate.spi.sink.TargetIndex;
 import io.tapstate.spi.sink.TargetTable;
+import io.tapstate.spi.sink.WriteMode;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -32,7 +35,8 @@ class PdkSinkKeyConstraintsTest {
                         Map.of("$project", Map.of("_id", 0, "metadata", "$md"))));
                 out.accept(new ExecuteResult<>().result(rows));
             });
-            assertThat(PdkSinkKeyConstraints.read(connector, TARGET).exactScalarEquality()).isTrue();
+            assertThat(PdkSinkKeyConstraints.mongo(PdkSinkKeyConstraints.readCatalog(connector, TARGET.name()), TARGET)
+                    .exactScalarEquality()).isTrue();
         }
     }
 
@@ -49,6 +53,26 @@ class PdkSinkKeyConstraintsTest {
         var explicit = new TargetTable("orders", List.of(new TargetField("_id", "varchar", true, TapstateType.STRING)));
         assertThat(PdkSinkKeyConstraints.mongo(catalog(Map.of(), List.of(
                 index("_id_", Map.of("_id", 1), Map.of()))), explicit).generatedDocumentIdentity()).isFalse();
+    }
+
+    @Test
+    void streamsSharingATableEachHaveToProveCompatibleFieldTypes(@TempDir Path directory) {
+        var rows = catalog(Map.of(), List.of(
+                index("_id_", Map.of("_id", 1), Map.of()),
+                index("id_1", Map.of("id", 1), Map.of("unique", true))));
+        var ref = IdentityConnectorFixture.ref(directory);
+        var port = new PdkSinkPort(id -> ref);
+        var config = new SinkConfig("mongodb", Map.of("rows", rows), WriteMode.UPSERT, DdlPolicy.FAIL);
+        var unsupported = new TargetTable("orders", List.of(new TargetField("id", "double", true, TapstateType.DOUBLE)));
+        var streams = new LinkedHashMap<String, TargetTable>();
+        streams.put("integral", TARGET);
+        streams.put("double", unsupported);
+
+        var evidence = port.inspectTargetConstraints(config, streams);
+
+        assertThat(evidence.get("integral").exactScalarEquality()).isTrue();
+        assertThat(evidence.get("double").exactScalarEquality()).isFalse();
+        assertThat(port.inspectTargetConstraints(config, streams.reversed())).isEqualTo(evidence);
     }
 
     @ParameterizedTest

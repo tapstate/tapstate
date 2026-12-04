@@ -13,13 +13,12 @@ import java.util.Set;
 final class PdkSinkKeyConstraints {
     private PdkSinkKeyConstraints() { }
 
-    static TargetKeyConstraints read(PdkConnector connector, TargetTable target) throws Throwable {
+    static List<Map<Object, Object>> readCatalog(PdkConnector connector, String table) throws Throwable {
         if (!Set.of("mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb")
-                .contains(connector.connectorId())) return TargetKeyConstraints.unknown();
-        var rows = PdkIdentityIndexes.execute(connector, "aggregate", Map.of("collection", target.name(),
+                .contains(connector.connectorId())) return List.of();
+        return PdkIdentityIndexes.execute(connector, "aggregate", Map.of("collection", table,
                 "pipeline", List.of(Map.of("$listCatalog", Map.of()),
                         Map.of("$project", Map.of("_id", 0, "metadata", "$md")))));
-        return mongo(rows, target);
     }
 
     static TargetKeyConstraints mongo(List<? extends Map<?, ?>> rows, TargetTable target) {

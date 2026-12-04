@@ -15,6 +15,7 @@ import io.tapdata.entity.schema.TapTable;
 import io.tapdata.pdk.apis.functions.connector.target.WriteRecordFunction;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.spi.sink.TargetKeyConstraints;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -253,7 +254,7 @@ public final class PdkSinkPort implements SinkPort {
         }
     }
 
-    /** Reads target equality once, after preparation, for this execution's parallel write routing. */
+    /** Reads each physical catalog once and checks equality against each stream's own model. */
     public Map<String, TargetKeyConstraints> inspectTargetConstraints(
             SinkConfig config, Map<String, TargetTable> targets) {
         requireInputs(config);
@@ -265,25 +266,25 @@ public final class PdkSinkPort implements SinkPort {
         try {
             return connector.underLoader(() -> {
                 initialize(connector);
-                var byTable = new java.util.LinkedHashMap<String, TargetKeyConstraints>();
+                var byTable = new java.util.LinkedHashMap<String, List<Map<Object, Object>>>();
                 var byStream = new java.util.LinkedHashMap<String, TargetKeyConstraints>();
                 for (var entry : targets.entrySet()) {
                     TargetTable target = entry.getValue();
-                    var evidence = byTable.get(target.name());
-                    if (evidence == null) {
+                    var catalog = byTable.get(target.name());
+                    if (catalog == null) {
                         try {
-                            evidence = PdkSinkKeyConstraints.read(connector, target);
+                            catalog = PdkSinkKeyConstraints.readCatalog(connector, target.name());
                         } catch (InterruptedException interrupted) {
                             Thread.currentThread().interrupt();
                             throw interrupted;
                         } catch (Exception unavailable) {
                             // Unsupported server catalogs provide no proof to the ordering protocol.
-                            evidence = TargetKeyConstraints.unknown();
+                            catalog = List.of();
                         }
                         connector.requireActive();
-                        byTable.put(target.name(), evidence);
+                        byTable.put(target.name(), catalog);
                     }
-                    byStream.put(entry.getKey(), evidence);
+                    byStream.put(entry.getKey(), PdkSinkKeyConstraints.mongo(catalog, target));
                 }
                 return Map.copyOf(byStream);
             });
