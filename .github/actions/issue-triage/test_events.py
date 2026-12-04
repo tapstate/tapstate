@@ -336,6 +336,21 @@ class NativeEventTests(TestCase):
             self.run_event()
         self.assertEqual(self.api.comments, [])
 
+    @patch("triage.converse", return_value={"label": "bug", "evidence": "Save fails",
+                                           "needs_info": False, "reply": "   "})
+    def test_empty_mention_reply_is_acknowledged_once(self, ai):
+        self.api.issue["assignees"] = [{"login": "maintainer"}]
+        self.mention("@tapstate-triage I'll take a look")
+        self.run_event(850)
+        self.run_event(850)
+        ai.assert_called_once()
+        self.assertEqual(len(self.api.comments), 2)
+        posted = self.api.comments[-1]
+        self.assertEqual(posted["user"]["login"], triage.BOT)
+        self.assertIn("couldn't generate a reply", posted["body"])
+        self.assertTrue(posted["body"].endswith("<!-- tapstate-triage:850 -->"))
+        self.assertEqual(self.api.issue["assignees"], [{"login": "maintainer"}])
+
     @patch("triage.converse", return_value={"label": "needs-triage", "evidence": "",
                                            "needs_info": False, "reply": "Mention @tapstate-triage in an issue comment."})
     def test_reply_can_explain_its_own_mention(self, ai):
