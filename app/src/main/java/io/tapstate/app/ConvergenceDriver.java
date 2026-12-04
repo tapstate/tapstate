@@ -329,6 +329,7 @@ final class ConvergenceDriver implements AutoCloseable {
             }
             // No other scan admits work until this snapshot has been pruned. Workers may only
             // remove their own completed reservation, so an active claim cannot be pruned away.
+            runProgress.retainPipelines(retained);
             PipelineDiagnostics.measure(null, Phase.PIPELINE_RETAIN, () -> { retain(List.copyOf(retained)); return null; });
         } finally { scanning.set(false); }
     }
@@ -581,7 +582,9 @@ final class ConvergenceDriver implements AutoCloseable {
                     localPass = Objects.requireNonNull(actuation.enterPass(snapshot.get().scope()), "local convergence pass");
                     pass = new PipelineConvergencePass(snapshot.get(), permit.claim(),
                             scoped.stores(), scoped.requireActive(), this::expectingPublication);
-                    actuation.renewalFailure(snapshot.get().scope(), permit.claim()).ifPresent(pass::renewalFailed);
+                    var scope = pass.scope();
+                    runProgress.observeTransitions(scope, pass.metricState());
+                    actuation.renewalFailure(scope, permit.claim()).ifPresent(pass::renewalFailed);
                 }
             }
             if (!permit.granted()) {
