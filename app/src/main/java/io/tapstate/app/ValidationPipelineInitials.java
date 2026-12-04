@@ -27,7 +27,12 @@ final class ValidationPipelineInitials implements SourceInitialLoadObserver, Aut
     record Attempt(long job, long execution) implements Serializable {}
     private record Key(UUID token, Attempt attempt, String kind, String stream, String writer, int index, UUID producer) {}
     private record Packet(Original original, Attempt attempt, String kind, String stream, String writer,
-                          String mode, long epoch, Node producer, int index, SinkAckFactory.RunWriters roster) implements Serializable {
+                          String mode, long epoch, Node producer, int index, SinkAckFactory.RunWriters roster,
+                          long writerStart, SinkAck.Output output) implements Serializable {
+        Packet(Original original, Attempt attempt, String kind, String stream, String writer,
+                String mode, long epoch, Node producer, int index, SinkAckFactory.RunWriters roster) {
+            this(original, attempt, kind, stream, writer, mode, epoch, producer, index, roster, 0, null);
+        }
         Key key() { return new Key(original.token(), attempt, kind, stream, writer, index, producer == null ? null : producer.member()); }
         long bytes() {
             long size = 4096L + 2L * (text(stream).length() + text(writer).length() + text(mode).length() + original.fence().pipelineId().length());
@@ -44,6 +49,7 @@ final class ValidationPipelineInitials implements SourceInitialLoadObserver, Aut
     private final Consumer<ExecutionFence> requireRun, requireLocal;
     private final Node local;
     private final Function<ExecutionFence, Optional<Attempt>> currentExecution;
+    private final InitialLoadHistory history;
     private final ConcurrentMap<ExecutionFence, Entry> entries = new ConcurrentHashMap<>();
     private final ConcurrentMap<Key, Packet> pending = new ConcurrentHashMap<>();
     private final Set<UUID> failedSenders = ConcurrentHashMap.newKeySet();
@@ -52,8 +58,9 @@ final class ValidationPipelineInitials implements SourceInitialLoadObserver, Aut
     private final ScheduledExecutorService transport;
     private volatile boolean closed;
 
-    ValidationPipelineInitials(HazelcastInstance member, CacheBusinessScope scope, Runnable active, ExecutionAuthorization authorization) {
-        this(member, scope, active, authorization::require, authorization::requireLocal);
+    ValidationPipelineInitials(HazelcastInstance member, CacheBusinessScope scope, Runnable active,
+            ExecutionAuthorization authorization, InitialLoadHistory history) {
+        this(member, scope, active, authorization::require, authorization::requireLocal, null, history);
     }
     ValidationPipelineInitials(HazelcastInstance member, CacheBusinessScope scope, Runnable active,
             Consumer<ExecutionFence> requireRun, Consumer<ExecutionFence> requireLocal) {
@@ -61,9 +68,16 @@ final class ValidationPipelineInitials implements SourceInitialLoadObserver, Aut
     }
     ValidationPipelineInitials(HazelcastInstance member, CacheBusinessScope scope, Runnable active,
             Consumer<ExecutionFence> requireRun, Consumer<ExecutionFence> requireLocal, Function<ExecutionFence,Optional<Attempt>> currentExecution) {
+        this(member, scope, active, requireRun, requireLocal, currentExecution, null);
+    }
+
+    private ValidationPipelineInitials(HazelcastInstance member, CacheBusinessScope scope, Runnable active,
+            Consumer<ExecutionFence> requireRun, Consumer<ExecutionFence> requireLocal,
+            Function<ExecutionFence, Optional<Attempt>> currentExecution, InitialLoadHistory history) {
         this.member = Objects.requireNonNull(member); this.scope = Objects.requireNonNull(scope); this.active = Objects.requireNonNull(active);
         this.requireRun = Objects.requireNonNull(requireRun); this.requireLocal = Objects.requireNonNull(requireLocal); local = node(member);
         this.currentExecution=currentExecution;
+        this.history = history;
         if (member.getUserContext().putIfAbsent(CONTEXT, this) != null || member.getUserContext().putIfAbsent(SourceInitialLoadObserver.USER_CONTEXT_KEY, this) != null) throw invalid("initial.alreadyBound");
         transport = Executors.newSingleThreadScheduledExecutor(task -> { var thread = new Thread(task, "validation-initial-receipts"); thread.setDaemon(true); return thread; });
         transport.scheduleWithFixedDelay(this::flush, 10, 50, TimeUnit.MILLISECONDS);
@@ -94,7 +108,8 @@ final class ValidationPipelineInitials implements SourceInitialLoadObserver, Aut
             if (existing == null) {
                 if (entries.size() == 64) pruneKnownTerminal();
                 if (entries.size() == 64) return original;
-                existing = new Entry(new Original(fence, local, UUID.randomUUID())); entries.put(fence, existing);
+                existing = new Entry(new Original(fence, local, UUID.randomUUID()), original instanceof SnapshotLoadAcks);
+                entries.put(fence, existing);
             }
         }
         return new ObservedFactory(original, existing.original);
@@ -209,7 +224,12 @@ final class ValidationPipelineInitials implements SourceInitialLoadObserver, Aut
     private void enqueue(Packet packet) {
         if (closed || failedSenders.contains(packet.original().token())) return;
         var key = packet.key(); var previous = pending.get(key);
-        if (previous != null) { if (!previous.equals(packet)) fail(packet.original(), "initial.receipt-changed"); return; }
+        if (previous != null) {
+            // A repeated bound acknowledges the same coverage even if the writer's output has since grown.
+            if (!previous.equals(packet) && !(packet.kind().equals("BOUND") && previous.epoch() == packet.epoch()))
+                fail(packet.original(), "initial.receipt-changed");
+            return;
+        }
         long cost = packet.bytes();
         if (!reserve(pendingBytes, cost, MAX_PENDING_BYTES)) { fail(packet.original(), "initial.receipt-capacity"); return; }
         if (pending.putIfAbsent(key, packet) != null) pendingBytes.addAndGet(-cost);
@@ -234,6 +254,31 @@ final class ValidationPipelineInitials implements SourceInitialLoadObserver, Aut
                 if (delivered && pending.remove(packet.key(), packet)) pendingBytes.addAndGet(-packet.bytes());
             } catch (InterruptedException stopped) { Thread.currentThread().interrupt(); return; }
             catch (RuntimeException | ExecutionException | TimeoutException unavailable) { /* Retry only this original bounded fact. */ }
+        }
+        if (history != null) for (Entry entry : entries.values()) publishHistory(entry);
+    }
+
+    private void publishHistory(Entry entry) {
+        if (entry.closed || entry.failed != null || failedSenders.contains(entry.original.token())) return;
+        var attempt = entry.latestOrigin;
+        var witness = attempt == null ? null : entry.attempts.get(attempt);
+        if (witness == null) return;
+        if (!attempt.equals(entry.historyAttempt)) {
+            entry.historyAttempt = attempt;
+            entry.history = new InitialLoadHistory.Publication();
+        }
+        if (entry.history.finished) return;
+        try {
+            var window = witness.outputWindow();
+            if (window == null) return;
+            history.publish(entry.original.fence(), attempt, entry.bounded, entry.history, window, () -> {
+                if (entry.closed || entry.failed != null || !attempt.equals(entry.latestOrigin)) throw SnapshotLoadAcks.refused();
+            });
+        } catch (RuntimeException unavailable) {
+            // Initial-load telemetry must neither fail the receipt worker nor affect the Pipeline.
+            entry.history.finished = true;
+            System.getLogger(ValidationPipelineInitials.class.getName()).log(System.Logger.Level.DEBUG,
+                    "Could not report initial-load history for " + entry.original.fence().pipelineId(), unavailable);
         }
     }
     private boolean deliver(Packet packet) throws InterruptedException, ExecutionException, TimeoutException {
@@ -285,8 +330,8 @@ final class ValidationPipelineInitials implements SourceInitialLoadObserver, Aut
         switch (packet.kind()) {
             case "SOURCE" -> witness.source(attempt, packet.stream(), new ValidationInitialLoadState.Producer(packet.producer().node(), packet.producer().boot(), packet.producer().member(), packet.index()),
                     new ValidationInitialLoadState.Source(switch (packet.mode()) { case "SNAPSHOT" -> ValidationInitialLoadState.Mode.SNAPSHOT; case "NO_INITIAL_LOAD" -> ValidationInitialLoadState.Mode.NO_INITIAL_LOAD; default -> ValidationInitialLoadState.Mode.UNKNOWN; }, packet.epoch()));
-            case "STARTED" -> witness.writerStarted(attempt, packet.writer());
-            case "BOUND" -> witness.bound(attempt, packet.stream(), packet.writer(), SourceOrder.snapshotRow(packet.epoch()));
+            case "STARTED" -> witness.writerStarted(attempt, packet.writer(), packet.writerStart());
+            case "BOUND" -> witness.bound(attempt, packet.stream(), packet.writer(), SourceOrder.snapshotRow(packet.epoch()), packet.output());
             default -> entry.failed = "initial.unknown-receipt";
         }
         return true;
@@ -294,6 +339,7 @@ final class ValidationPipelineInitials implements SourceInitialLoadObserver, Aut
     private record Life(long order, boolean active, boolean completed) {}
     private static final class Entry {
         final Original original;
+        final boolean bounded;
         final ConcurrentMap<Attempt, ValidationInitialLoadState> attempts = new ConcurrentHashMap<>();
         final ConcurrentMap<Attempt, ConcurrentMap<String, Life>> sources = new ConcurrentHashMap<>();
         final Object originLock=new Object(),budgetLock=new Object();
@@ -307,7 +353,9 @@ final class ValidationPipelineInitials implements SourceInitialLoadObserver, Aut
         long rosterBytes;
         volatile boolean closed;
         volatile String failed;
-        Entry(Original original) { this.original = original; }
+        Attempt historyAttempt;
+        InitialLoadHistory.Publication history;
+        Entry(Original original, boolean bounded) { this.original = original; this.bounded = bounded; }
     }
     static SinkAckFactory underlying(SinkAckFactory factory) {
         return factory instanceof ObservedFactory observed ? observed.actual : factory;
@@ -343,9 +391,20 @@ final class ValidationPipelineInitials implements SourceInitialLoadObserver, Aut
             actual.started(job,execution);attempt=new Attempt(job,execution);
             service.enqueue(new Packet(original,attempt,"STARTED",null,writer,null,0,null,0,null));
         }
+        @Override public void started(long job, long execution, long countingSinceMillis) {
+            actual.started(job, execution, countingSinceMillis);
+            attempt = new Attempt(job, execution);
+            service.enqueue(new Packet(original, attempt, "STARTED", null, writer, null, 0, null, 0, null,
+                    countingSinceMillis, null));
+        }
         @Override public void bounded(String stream, SourceOrder through, WorkloadClaimFence fence) {
             actual.bounded(stream, through, fence);
             if (attempt != null && through.seq() == SourceOrder.SNAPSHOT_SEQ) service.enqueue(new Packet(original, attempt, "BOUND", stream, writer, null, through.epoch(), null, 0, null));
+        }
+        @Override public void snapshotBounded(String stream, SourceOrder through, Output output, WorkloadClaimFence fence) {
+            actual.snapshotBounded(stream, through, output, fence);
+            if (attempt != null) service.enqueue(new Packet(original, attempt, "BOUND", stream, writer, null,
+                    through.epoch(), null, 0, null, 0, output));
         }
         @Override public void flush(boolean complete) { actual.flush(complete); }
         @Override public void flushOnClose() { actual.flushOnClose(); }

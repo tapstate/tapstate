@@ -2,14 +2,24 @@ package io.tapstate.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.DockerGate;
+import java.math.BigDecimal;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -81,6 +91,32 @@ class ABoundedLoadKeepsItsMonitoringProgressIT {
             assertThat(orders.get("stage")).isEqualTo("LANDED");
             assertThat(((Number) orders.get("rowsRead")).longValue()).isEqualTo(2);
             assertThat(orders.get("rowsTotalEstimate")).as("no source estimate was measured").isNull();
+
+            Instant finished = Instant.now();
+            Duration elapsed = Duration.between(started, finished);
+            assertThat(elapsed).as("completion before the second default history sample")
+                    .isLessThan(Duration.ofSeconds(60));
+            String path = "/api/pipelines/" + PIPELINE + "/metrics/history?resolution=raw"
+                    + "&from=" + URLEncoder.encode(started.toString(), StandardCharsets.UTF_8)
+                    + "&to=" + URLEncoder.encode(finished.toString(), StandardCharsets.UTF_8);
+            var response = control.sourceRequest("GET", path, null, null, 200);
+            var history = (Map<?, ?>) JsonReader.parse(response.body());
+            var rates = ((List<?>) history.get("segments")).stream().map(Map.class::cast)
+                    .flatMap(segment -> ((List<?>) segment.get("points")).stream())
+                    .map(Map.class::cast).map(point -> point.get("recordsOut"))
+                    .filter(Map.class::isInstance).map(rate -> (Map<?, ?>) rate).toList();
+            try (var mongo = MongoClients.create(storage.cacheUri())) {
+                var samples = SystemCollections.CACHE_PIPELINE_RATE_HISTORY.on(mongo.getDatabase(storage.cacheDatabase()))
+                        .find(new Document("pipelineId", PIPELINE))
+                        .projection(new Document("_id", 0).append("observedAt", 1)
+                                .append("counters", 1).append("countingSince", 1).append("startupEvidence", 1));
+                assertThat(rates).as("Output rate for two target-confirmed rows after %s; retained samples=%s; HTTP=%s",
+                                elapsed, samples.into(new ArrayList<>()), response.body())
+                        .anySatisfy(rate -> {
+                            assertThat(new BigDecimal(rate.get("delta").toString())).isEqualByComparingTo("2");
+                            assertThat(new BigDecimal(rate.get("averageRate").toString())).isPositive();
+                        });
+            }
         }
     }
 }

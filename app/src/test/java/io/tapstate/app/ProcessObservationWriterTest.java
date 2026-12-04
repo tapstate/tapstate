@@ -345,6 +345,38 @@ class ProcessObservationWriterTest {
         }
     }
 
+    @Test void anInitialLoadAppendWakesImmediatelyAndCannotFailLifecyclePublication() throws Exception {
+        var cache = mock(MongoCacheDomain.class);
+        var history = mock(RateHistoryStore.class);
+        var pass = pass("orders");
+        var scope = pass.scope();
+        var claim = pass.claim();
+        var attempting = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var completed = new AtomicBoolean();
+        when(cache.pipelineRateHistory(any(), any(), any())).thenReturn(history);
+        doAnswer(call -> {
+            attempting.countDown();
+            assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+            throw StorageRuntime.unavailable();
+        }).when(history).appendWithin(any(), any());
+        try (var writer = new ProcessObservationWriter(cache, Duration.ofMinutes(1))) {
+            var sample = new RateSample("orders", AT, Map.of("records.out", 2L), Map.of(), AT.minusSeconds(1));
+            writer.offerInitialLoadHistory(scope, claim, () -> {}, sample);
+            try {
+                assertThat(attempting.await(5, TimeUnit.SECONDS)).isTrue();
+                writer.now("orders", () -> completed.set(true));
+                assertThat(completed).isTrue();
+            } finally {
+                release.countDown();
+            }
+            await().atMost(Duration.ofSeconds(5)).until(() -> writer.usage().inFlight() == 0);
+            assertThat(completed).isTrue();
+            org.mockito.Mockito.verify(cache).pipelineRateHistory(org.mockito.ArgumentMatchers.eq(scope),
+                    org.mockito.ArgumentMatchers.eq(claim), any());
+        }
+    }
+
     @Test void aScheduledObservationCommitsWhileAnotherPipelineWaitsToAppendHistory() throws Exception {
         var cache = mock(MongoCacheDomain.class);
         when(cache.writeObservations(anyList())).thenAnswer(call -> Collections.nCopies(((List<?>) call.getArgument(0)).size(), null));

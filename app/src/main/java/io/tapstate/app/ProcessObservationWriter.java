@@ -53,6 +53,7 @@ final class ProcessObservationWriter implements AutoCloseable {
     private final java.util.function.LongSupplier nanoTime;
     private long historySequence;
     private final AtomicBoolean drainingHistory = new AtomicBoolean();
+    private final AtomicBoolean historyWakeQueued = new AtomicBoolean();
     private final ScheduledThreadPoolExecutor observationTimer;
     private final ExecutorService observationWorkers;
     private final ScheduledThreadPoolExecutor historyTimer;
@@ -207,6 +208,16 @@ final class ProcessObservationWriter implements AutoCloseable {
 
     /** Already committed synchronous publications hand off only their compact sample. */
     void offerHistory(History sample) {
+        offerHistory(sample, false);
+    }
+
+    void offerInitialLoadHistory(PipelineIntentScope scope, WorkloadClaimFence original, Runnable guard, RateSample sample) {
+        var history = new History(sample, remaining ->
+                cache.pipelineRateHistory(scope, original, guard).appendWithin(sample, remaining));
+        offerHistory(history.guardedBy(guard), true);
+    }
+
+    private void offerHistory(History sample, boolean wake) {
         if (sample == null) return;
         synchronized (pending) {
             var terminal = terminals.get(sample.pipeline());
@@ -215,6 +226,12 @@ final class ProcessObservationWriter implements AutoCloseable {
             if (closed) return;
             if (pending.size() + pendingHistory.size() + inFlight < MAX_ENTRIES
                     && retainedBytes + sample.bytes() <= MAX_BYTES && enqueueHistory(sample)) {
+                if (wake && historyWakeQueued.compareAndSet(false, true)) {
+                    historyTimer.execute(() -> {
+                        historyWakeQueued.set(false);
+                        drainHistory();
+                    });
+                }
                 return;
             }
         }

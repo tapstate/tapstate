@@ -6,6 +6,7 @@ import com.mongodb.client.MongoCollection;
 import io.tapstate.adapters.mongostore.MongoRateHistoryStore;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.common.JsonReader;
+import io.tapstate.core.lifecycle.CdcDeliveryTotals;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.RateSample;
@@ -15,6 +16,8 @@ import io.tapstate.testsupport.DockerGate;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.net.URI;
@@ -50,6 +53,7 @@ class FirstSnapshotBatchAppearsInHistoryIT {
         Path target = Files.createDirectory(directory.resolve("target"));
         Path hold = Files.createDirectory(directory.resolve("hold")).resolve("read-" + TABLE);
         Files.createFile(hold);
+        Files.createFile(hold.resolveSibling("read-still_loading"));
         var existingMembers = Hazelcast.getAllHazelcastInstances();
         // Two intervals cover acknowledgement, Stop and the final write without crossing a history gap.
         var interval = Duration.ofMinutes(2);
@@ -60,9 +64,10 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                         "--tapstate.metrics.history.sample-interval=" + interval.toSeconds() + "s"));
                 var client = HttpClient.newHttpClient()) {
             endpoints.seed(EndpointAddress.uri(source.toString()), TABLE, SeedRows.generated(ROWS));
+            endpoints.seed(EndpointAddress.uri(source.toString()), "still_loading", SeedRows.generated(1));
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
-            configure(control, directory, source, target, hold);
+            configure(control, directory, source, target, hold.getParent(), List.of(TABLE, "still_loading"), null);
             control.lifecycle(PIPELINE, LifecycleVerb.START);
             var history = SystemCollections.CACHE_PIPELINE_RATE_HISTORY.on(mongo.getDatabase(storage.cacheDatabase()));
             var filter = new Document("pipelineId", PIPELINE);
@@ -91,6 +96,7 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                                     .flatMap(table -> table.values().stream()).mapToLong(Long::longValue).sum() == ROWS)
                             .filter(delivered -> delivered.bytesByTable().values().stream().anyMatch(bytes -> bytes > 0)));
             assertThat(endpoints.count(EndpointAddress.uri(target.toString()), TABLE)).isEqualTo(ROWS);
+            assertThat(endpoints.count(EndpointAddress.uri(target.toString()), "still_loading")).isZero();
             var positive = new Document(filter).append("countingSince", new Document("$exists", true));
             assertThat(history.countDocuments(positive)).isZero();
 
@@ -306,7 +312,7 @@ class FirstSnapshotBatchAppearsInHistoryIT {
                         "--tapstate.metrics.history.sample-interval=" + SAMPLE_INTERVAL.toSeconds() + "s"))) {
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
-            configure(control, directory, source, target, hold);
+            configure(control, directory, source, target, hold.getParent(), List.of(TABLE), null);
             control.lifecycle(PIPELINE, LifecycleVerb.START);
             var history = SystemCollections.CACHE_PIPELINE_RATE_HISTORY.on(mongo.getDatabase(storage.cacheDatabase()));
             var filter = new Document("pipelineId", PIPELINE);
@@ -364,8 +370,12 @@ class FirstSnapshotBatchAppearsInHistoryIT {
             assertThat(endpoints.count(EndpointAddress.uri(target.toString()), TABLE)).isEqualTo(ROWS);
 
             try (var client = HttpClient.newHttpClient()) {
-                String path = "/api/pipelines/" + PIPELINE + "/metrics";
-                Map<?, ?> metrics = (Map<?, ?>) get(client, server.baseUrl(), control.credential(), path).get("metrics");
+                var metrics = Await.answered("the latest metrics include the same confirmed rows", WAIT, () -> {
+                    var reading = (Map<?, ?>) JsonReader.parse(control.metricsJson(PIPELINE));
+                    var totals = (Map<?, ?>) reading.get("metrics");
+                    return totals != null && totals.get("records.out") instanceof Number out && out.longValue() == ROWS
+                            && totals.get("bytes.out") instanceof Number ? Optional.of(totals) : Optional.empty();
+                });
                 BigDecimal records = number(metrics.get("records.out"));
                 BigDecimal bytes = number(metrics.get("bytes.out"));
                 assertThat(records).isEqualByComparingTo(BigDecimal.valueOf(ROWS));
@@ -390,14 +400,119 @@ class FirstSnapshotBatchAppearsInHistoryIT {
         }
     }
 
-    private static void configure(ControlPlane control, Path directory, Path source, Path target, Path hold) throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void overlappingSnapshotsReportOneCompletionBetweenCdcSamples(boolean srs, @TempDir Path directory) throws Exception {
+        DockerGate.require();
+        var source = Files.createDirectory(directory.resolve("source"));
+        var betaSource = srs ? source : Files.createDirectory(directory.resolve("beta-source"));
+        var target = Files.createDirectory(directory.resolve("target"));
+        var hold = new Holds(directory.resolve("hold"));
+        hold.read("beta");
+        FileEndpoints.replaceTable(source.resolve("alpha.csv"), "id,seq\n10,1\n");
+        FileEndpoints.replaceTable(betaSource.resolve("beta.csv"), "id,seq\n20,1\n");
+        var input = EndpointAddress.uri(source.toString());
+        var output = EndpointAddress.uri(target.toString());
+
+        try (var endpoints = new FileEndpoints(); var storage = PreparedNativeStore.create();
+                var mongo = MongoClients.create(storage.cacheUri()); var http = HttpClient.newHttpClient();
+                var server = InProcessServer.startPrepared(storage, List.of(
+                        "--tapstate.metrics.history.sample-interval=" + SAMPLE_INTERVAL.toSeconds() + "s"))) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            if (srs) {
+                configure(control, directory, source, target, hold.directory(), List.of("alpha", "beta"), true);
+            } else {
+                configureIndependentSources(control, directory, source, betaSource, target, hold.directory());
+            }
+            Instant started = Instant.now();
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            Await.until("alpha lands with beta's snapshot still held", WAIT,
+                    () -> endpoints.count(output, "alpha") == 1 && hold.holderOfRead("beta").isPresent(),
+                    () -> control.logs(PIPELINE));
+            endpoints.insert(input, "alpha", List.of(Map.of("id", 11L, "seq", 2L)));
+            var history = SystemCollections.CACHE_PIPELINE_RATE_HISTORY.on(mongo.getDatabase(storage.cacheDatabase()));
+            Await.until("the first CDC row lands while beta is held", SAMPLE_INTERVAL.multipliedBy(2),
+                    () -> endpoints.count(output, "alpha") == 2, () -> control.logs(PIPELINE));
+            var previous = Await.answered("a regular history sample includes the first CDC row while beta is held",
+                    SAMPLE_INTERVAL.multipliedBy(2), () -> outputSample(history, 2));
+            assertThat(endpoints.count(output, "beta")).isZero();
+            assertThat(counters(previous).getLong(CdcDeliveryTotals.COUNT_METRIC)).isEqualTo(1L);
+
+            hold.releaseRead("beta");
+            var completion = Await.answered("one early output sample covers both initial tables", SAMPLE_INTERVAL,
+                    () -> outputSample(history, 3));
+            assertThat(endpoints.count(output, "beta")).isOne();
+            assertThat(completion.getDate("observedAt").toInstant())
+                    .isBefore(previous.getDate("observedAt").toInstant().plus(SAMPLE_INTERVAL));
+            assertThat(completion.getDate("countingSince")).isEqualTo(previous.getDate("countingSince"));
+            assertThat(counters(completion).getLong(CdcDeliveryTotals.COUNT_METRIC)).isEqualTo(1L);
+            assertThat(counters(completion).getLong(CdcDeliveryTotals.TOTAL_MILLIS_METRIC))
+                    .isEqualTo(counters(previous).getLong(CdcDeliveryTotals.TOTAL_MILLIS_METRIC));
+
+            endpoints.insert(input, "alpha", List.of(Map.of("id", 12L, "seq", 3L)));
+            var later = Await.answered("a subsequent regular sample includes both CDC rows", WAIT,
+                    () -> outputSample(history, 4));
+            assertThat(endpoints.count(output, "alpha")).isEqualTo(3);
+            assertThat(counters(later).getLong(CdcDeliveryTotals.COUNT_METRIC)).isEqualTo(2L);
+            for (String resolution : List.of("raw", "PT5M")) {
+                var response = history(http, server.baseUrl(), control.credential(), started, Instant.now(), resolution);
+                var points = points(response);
+                assertRates(points, resolution, "recordsOut", BigDecimal.valueOf(4));
+                var latency = points.stream().map(point -> point.get("cdcDelivery")).filter(Map.class::isInstance)
+                        .map(reading -> (Map<?, ?>) reading).toList();
+                assertThat(latency.stream().mapToLong(value -> number(value.get("sampleCount")).longValueExact()).sum())
+                        .as("%s measured CDC deliveries", resolution).isEqualTo(2L);
+                var totalMillis = latency.stream().map(value -> number(value.get("sampleCount"))
+                        .multiply(number(value.get("averageMillis")))).reduce(BigDecimal.ZERO, BigDecimal::add);
+                assertThat(totalMillis).isEqualByComparingTo(
+                        BigDecimal.valueOf(counters(later).getLong(CdcDeliveryTotals.TOTAL_MILLIS_METRIC)));
+            }
+            var beforeNextRegular = new Document("pipelineId", PIPELINE).append("observedAt", new Document("$gt",
+                    previous.getDate("observedAt")).append("$lt", Date.from(previous.getDate("observedAt").toInstant().plus(SAMPLE_INTERVAL))));
+            assertThat(history.countDocuments(beforeNextRegular)).as("one Pipeline completion write for both tables").isOne();
+        }
+    }
+
+    private static Optional<Document> outputSample(MongoCollection<Document> history, long count) {
+        return history.find(new Document("pipelineId", PIPELINE)).sort(new Document("observedAt", 1))
+                .into(new ArrayList<>()).stream().filter(sample -> Long.valueOf(count).equals(counters(sample).getLong("records.out")))
+                .findFirst();
+    }
+
+    private static Document counters(Document sample) {
+        return sample.get("counters", Document.class);
+    }
+
+    private static void configureIndependentSources(ControlPlane control, Path directory, Path alpha, Path beta,
+            Path target, Path hold) throws Exception {
+        control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+        var sourceIds = List.of("alpha_source", "beta_source");
+        var pipeline = Workspaces.pipelineYaml(PIPELINE,
+                sourceIds.stream().map(id -> "{ id: " + id + ", srs: false }").toList(),
+                "startup_target", List.of("alpha", "beta"));
+        control.apply(Map.of(
+                "alpha.tap.yml", Workspaces.cdcSourceYaml("alpha_source", alpha, List.of("alpha"),
+                        Map.of("start_after_existing_rows", "true")),
+                "beta.tap.yml", Workspaces.cdcSourceYaml("beta_source", beta, List.of("beta"),
+                        Map.of("hold", hold.toString(), "start_after_existing_rows", "true")),
+                "target.tap.yml", Workspaces.targetYaml("startup_target", target),
+                "pipeline.tap.yml", pipeline));
+        control.discoverSchema("alpha_source", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", alpha.toString()));
+        control.discoverSchema("beta_source", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", beta.toString()));
+    }
+
+    private static void configure(ControlPlane control, Path directory, Path source, Path target, Path hold,
+            List<String> tables, Boolean srs) throws Exception {
         control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
         control.discoverSchema("startup_source", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+        String pipeline = Workspaces.pipelineYaml(PIPELINE, "startup_source", "startup_target", tables);
+        if (srs != null) pipeline = pipeline.replace("source: startup_source", "source: [{ id: startup_source, srs: " + srs + " }]");
         control.apply(Map.of(
-                "source.tap.yml", Workspaces.cdcSourceYaml("startup_source", source, List.of(TABLE),
-                        Map.of("hold", hold.getParent().toString(), "start_after_existing_rows", "true")),
+                "source.tap.yml", Workspaces.cdcSourceYaml("startup_source", source, tables,
+                        Map.of("hold", hold.toString(), "start_after_existing_rows", "true")),
                 "target.tap.yml", Workspaces.targetYaml("startup_target", target),
-                "pipeline.tap.yml", Workspaces.pipelineYaml(PIPELINE, "startup_source", "startup_target", TABLE)));
+                "pipeline.tap.yml", pipeline));
     }
 
     private static Map<?, ?> history(HttpClient client, URI base, String token, Instant from, Instant to,

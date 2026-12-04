@@ -207,6 +207,14 @@ public final class RateSampler {
                 since, startupEvidence);
     }
 
+    /** A confirmed output sample for the same cumulative series used by ordinary observations. */
+    public static RateSample outputBoundary(String pipeline, Instant at, Instant countingSince,
+            RateSample.StartupEvidence evidence, long rows, long bytes, CdcDeliveryTotals cdc) {
+        return new RateSample(pipeline, at, Map.of("records.out", rows, "bytes.out", bytes,
+                CdcDeliveryTotals.COUNT_METRIC, cdc.count(), CdcDeliveryTotals.TOTAL_MILLIS_METRIC, cdc.totalMillis()),
+                Map.of(), countingSince, evidence);
+    }
+
     /**
      * What the counters accumulate from: the latest start among the confirmed-delivery points, which is
      * the start the engine already chose for the pipeline's totals; absent when nothing accumulates.
