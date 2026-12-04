@@ -207,6 +207,8 @@ class SuiteGate(NightlyGate):
         valid_title = title == self.title
         if self.lane == 'basic':
             valid_title |= bool(re.fullmatch(re.escape(self.title) + r' \| Feature [1-9][0-9]*/1', title))
+        else:
+            valid_title |= bool(re.fullmatch(re.escape(self.title) + r' \| Daily [0-9]{4}-[0-9]{2}-[0-9]{2}', title))
         return (valid_title and run.get('head_branch') == self.branch
                 and run.get('path', '').split('@', 1)[0] == f'.github/workflows/nightly-{self.lane}-test.yml'
                 and run.get('event') in {'schedule', 'workflow_run', 'workflow_dispatch'})

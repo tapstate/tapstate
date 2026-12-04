@@ -234,9 +234,29 @@ def stop_expiring_run(repository, performance, now):
     return {"run_attempt": 1, "requested_at": now.isoformat(), "deadline_at": deadline.isoformat()}
 
 
-def prepare(output, repository, branch, *, now=None):
+def daily_roots(repository, branch, now):
+    chain = actions_health.nightly_chain
+    due = chain.daily_due(now)
+    roots = {}
+    for day in (due, due - timedelta(days=1)):
+        slot = chain.business_date(day)
+        owner = chain.daily_claim(repository, slot)
+        if owner is None:
+            continue
+        run = api(repository, f"runs/{owner[0]}/attempts/1")
+        run_repo = run.get("repository") or {}
+        identity = {"id": run_repo.get("id"), "default_branch": branch}
+        if (run_repo.get("full_name") != repository or chain.dispatched_slot(run, identity) != slot
+                or (run["id"], run["head_sha"]) != owner):
+            raise ValueError(f"Cannot verify the Nightly root for {slot}")
+        roots[slot] = run
+    return roots
+
+
+def prepare(output, repository, branch, *, now=None, managed=False):
     now = now or datetime.now(timezone.utc)
     recent = (now - timedelta(days=2)).date().isoformat()
+    daily = daily_roots(repository, branch, now) if managed else None
     nightlies = workflow_runs(repository, f"workflows/nightly-test.yml/runs?branch={branch}&event=schedule"
                                 f"&created=%3E%3D{recent}&per_page=100")
     nightlies += workflow_runs(repository, f"workflows/nightly-feature-test.yml/runs?branch={branch}&event=schedule"
@@ -250,7 +270,7 @@ def prepare(output, repository, branch, *, now=None):
     # The attempt's original status and timestamps survive later reruns of the workflow.
     rerun_ids = {run["id"] for run in runs if run["run_attempt"] > 1}
     candidates = [first_attempt(repository, run) for run in runs]
-    observed = actions_health.observations(now, nightlies, candidates, {}, basics)
+    observed = actions_health.observations(now, nightlies, candidates, {}, basics, daily)
     cancellations = {}
     output.mkdir(parents=True)
     check = {"budget_cancellations": cancellations, "cancellation_errors": [], "report_errors": []}
@@ -289,7 +309,7 @@ def prepare(output, repository, branch, *, now=None):
         if removed:
             removed_reports.add(run_id)
 
-    observed = actions_health.observations(now, nightlies, candidates, reports, basics)
+    observed = actions_health.observations(now, nightlies, candidates, reports, basics, daily)
     for observation in observed:
         if observation["status"] != "report-missing":
             continue
@@ -448,7 +468,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "prepare":
-            prepare(args.output, os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF_NAME"])
+            prepare(args.output, os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF_NAME"], managed=True)
         elif args.command == "prepare-test":
             if args.report_run_id is None:
                 parser.error("prepare-test requires --report-run-id")

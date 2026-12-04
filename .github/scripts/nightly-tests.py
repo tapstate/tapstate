@@ -1,5 +1,6 @@
 """Behavioral controls for classification, daily lineage and release admission."""
 import copy
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 from pathlib import Path
@@ -26,6 +27,7 @@ policy = module('classification', '_test-classification.py')
 shards = module('shards', '_ci-shards.py')
 release = module('release_gate', 'release-nightly.py')
 source = module('nightly_source', 'nightly-source.py')
+dispatcher = module('nightly_dispatch', 'nightly-dispatch.py')
 
 
 class ClassificationTest(unittest.TestCase):
@@ -244,6 +246,81 @@ class LineageTest(unittest.TestCase):
                         dict(display_title=f'Full Nightly Basic Test @ {self.sha}')]:
             event = dict(self.event, workflow_run=dict(self.basic, **changes))
             self.assertIsNone(chain.performance_root(event, lambda number: self.root))
+
+
+class DailyDispatchTest(unittest.TestCase):
+    due = datetime(2026, 12, 4, 17, 6, tzinfo=timezone.utc)
+    slot = '2026-12-05'
+    repo = {'full_name': 'o/r', 'default_branch': 'main', 'id': 42}
+    sha = 'a' * 40
+
+    def feature(self, **changes):
+        return dict(dict(id=10, path=chain.FEATURE, run_attempt=1, head_branch='main',
+                         head_repository={'id': 42}, event='workflow_dispatch',
+                         actor={'login': 'github-actions[bot]'}, status='queued',
+                         head_sha=self.sha, display_title=f'Full Nightly Feature Test @ {self.sha} | Daily {self.slot}'),
+                    **changes)
+
+    def test_cron_cadence_across_the_full_local_day(self):
+        text = (HERE.parent / 'workflows/pipeline-performance-health.yml').read_text()
+        slots = []
+        for line in text.splitlines():
+            if '- cron:' not in line:
+                continue
+            minutes, hours, *_ = line.split('"')[1].split()
+            slots.extend((int(hour) * 60 + int(minute) - (17 * 60 + 6)) % 1440
+                         for hour in hours.split(',') for minute in minutes.split(','))
+        self.assertEqual(list(range(0, 1440, 7)), sorted(slots))
+        self.assertEqual(self.due, chain.daily_due(self.due + timedelta(minutes=1439)))
+        self.assertEqual(self.slot, chain.business_date(self.due))
+        self.assertEqual(self.due - timedelta(days=1), chain.daily_due(self.due - timedelta(seconds=1)))
+
+    def test_poll_leaves_a_queued_run_alone_even_after_thirty_minutes(self):
+        with patch.object(chain, 'daily_claim', return_value=None), \
+                patch.object(chain, 'api', return_value={'total_count': 1, 'workflow_runs': [self.feature()]}), \
+                patch.object(chain, 'write_api') as write:
+            dispatcher.dispatch('o/r', self.repo, self.due + timedelta(minutes=35))
+            write.assert_not_called()
+
+    def test_missing_or_terminal_unclaimed_run_can_be_replaced(self):
+        for runs in ([], [self.feature(status='completed')], [self.feature(actor={'login': 'manual'})]):
+            with self.subTest(runs=runs), patch.object(chain, 'daily_claim', return_value=None), \
+                    patch.object(chain, 'api', return_value={'total_count': len(runs), 'workflow_runs': runs}), \
+                    patch.object(chain, 'write_api', return_value={'workflow_run_id': 11}) as write:
+                dispatcher.dispatch('o/r', self.repo, self.due + timedelta(minutes=7))
+                write.assert_called_once_with('o/r', 'actions/workflows/nightly-feature-test.yml/dispatches',
+                                              {'ref': 'main', 'inputs': {'daily-slot': self.slot},
+                                               'return_run_details': True})
+
+    def test_claim_receipt_decides_race_and_lost_write_response(self):
+        failures = [subprocess.CalledProcessError(1, 'gh', stderr='Conflict (HTTP 422)'),
+                    subprocess.TimeoutExpired('gh', 30)]
+        for owner in (10, 11):
+            for failure in failures:
+                with self.subTest(owner=owner, failure=type(failure)), \
+                        patch.object(chain, 'api', return_value=self.feature()), \
+                        patch.object(chain, 'daily_claim', side_effect=[None, (owner, self.sha)]), \
+                        patch.object(chain, 'write_api', side_effect=[{'sha': 'b'*40}, failure]):
+                    self.assertEqual(owner == 10, dispatcher.claim('o/r', self.repo, 10, self.due))
+
+    def test_old_daily_dispatch_cannot_claim_the_next_day(self):
+        with patch.object(chain, 'api', return_value=self.feature()), patch.object(chain, 'write_api') as write:
+            self.assertFalse(dispatcher.claim('o/r', self.repo, 10, self.due + timedelta(days=1)))
+            write.assert_not_called()
+
+    def test_verified_claim_can_chain_after_failure_and_cancellation(self):
+        feature = self.feature(status='completed')
+        basic = dict(id=11, run_attempt=1, path=chain.BASIC, event='workflow_run', status='completed',
+                     head_branch='main', head_repository={'id': 42},
+                     display_title=f'Full Nightly Basic Test @ {self.sha} | Feature 10/1')
+        event = dict(action='completed', repository=self.repo, workflow_run=basic)
+        for conclusion in ('failure', 'cancelled'):
+            root = dict(feature, conclusion=conclusion)
+            with patch.object(chain, 'daily_claim', return_value=(10, self.sha)):
+                self.assertEqual(root, chain.performance_root(event, lambda _: root))
+                self.assertFalse(chain.feature_root(dict(root, actor={'login': 'manual'}), self.repo))
+            with patch.object(chain, 'daily_claim', return_value=(99, self.sha)):
+                self.assertIsNone(chain.performance_root(event, lambda _: root))
 
 
 class SourceIdentityTest(unittest.TestCase):

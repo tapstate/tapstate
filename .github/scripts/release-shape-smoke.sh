@@ -455,12 +455,12 @@ triggers() {
 feature="$here/../workflows/nightly-feature-test.yml"
 basic="$here/../workflows/nightly-basic-test.yml"
 if [ "$(triggers "$nightly")" = workflow_dispatch ] &&
-   [ "$(triggers "$feature")" = $'schedule\nworkflow_dispatch' ] &&
+   [ "$(triggers "$feature")" = workflow_dispatch ] &&
    [ "$(triggers "$basic")" = $'workflow_dispatch\nworkflow_run' ] &&
-   grep -qF -- '- cron: "0 10 * * *"' "$feature"; then
-  ok "Nightly is scheduled for 18:00 Shanghai time or manually dispatched"
+   grep -qF -- 'nightly-dispatch.py' "$here/../workflows/pipeline-performance-health.yml"; then
+  ok "Nightly is dispatched by health reconciliation or manually"
 else
-  bad "Nightly is scheduled for 18:00 Shanghai time or manually dispatched" "unexpected Nightly triggers"
+  bad "Nightly is dispatched by health reconciliation or manually" "unexpected Nightly triggers"
 fi
 for helper in release-images real-connectors; do
   if [ "$(triggers "$here/../workflows/$helper.yml")" = workflow_call ]; then
@@ -523,7 +523,7 @@ has "Feature selects its connector partition" real-connectors 'nightly-lane: fea
 has "Feature retains full build and distribution admission" verify-full-feature 'needs:.*cli-native.*release-images.*distribution'
 hasnt "Feature has no group notification job" notify-feishu '.'
 workflow="$basic"
-if sed -n '/^run-name:/,/^on:/p' "$basic" | grep -qF "github.event.workflow_run.event == 'schedule' && github.event.workflow_run.run_attempt == 1" &&
+if sed -n '/^run-name:/,/^on:/p' "$basic" | grep -qF "github.event.workflow_run.run_attempt == 1" &&
    grep -qF 'Nightly Basic Test (ineligible predecessor)' "$basic"; then
   ok "ineligible successors cannot acquire a full Basic release title"
 else

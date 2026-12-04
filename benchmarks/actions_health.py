@@ -3,7 +3,7 @@
 from datetime import timedelta
 import re
 
-from actions_run import BUDGET_SECONDS, timestamp
+from actions_run import BUDGET_SECONDS, nightly_chain, timestamp
 
 
 SCHEDULE_HOUR_UTC = 10
@@ -48,22 +48,31 @@ def select_observation(observed, settled_slots):
     return current
 
 
-def observations(now, nightly_attempts, performance_runs, reports, basic_runs=None):
-    due = scheduled_due(now)
-    return [assess_slot(now, slot, nightly_attempts, performance_runs, reports, basic_runs)
+def observations(now, nightly_attempts, performance_runs, reports, basic_runs=None, daily=None):
+    due = nightly_chain.daily_due(now) if daily is not None else scheduled_due(now)
+    return [assess_slot(now, slot, nightly_attempts, performance_runs, reports, basic_runs, daily)
             for slot in (due, due - timedelta(days=1))]
 
 
-def assess_slot(now, due, nightly_attempts, performance_runs, reports, basic_runs=None):
-    next_slot = due + timedelta(days=1)
-    expected = [
-        run for run in nightly_attempts
-        if run["event"] == "schedule" and run["run_attempt"] == 1
-        and due <= timestamp(run["created_at"]) < next_slot and timestamp(run["created_at"]) <= now
-    ]
-    if not expected:
-        return outcome(due, "awaiting-nightly" if now < due + SCHEDULE_GRACE else "missing-nightly")
-    nightly = min(expected, key=lambda run: timestamp(run["created_at"]))
+def assess_slot(now, due, nightly_attempts, performance_runs, reports, basic_runs=None, daily=None):
+    nightly = daily.get(nightly_chain.business_date(due)) if daily is not None else None
+    grace = timedelta(minutes=30) if daily is not None else SCHEDULE_GRACE
+    if nightly is None:
+        # During cutover an existing 18:00 root keeps its original slot and budget.
+        legacy_due = (due.astimezone(nightly_chain.SHANGHAI).replace(hour=18, minute=0)
+                      .astimezone(due.tzinfo) if daily is not None else due)
+        next_slot = legacy_due + timedelta(days=1)
+        expected = [
+            run for run in nightly_attempts
+            if run["event"] == "schedule" and run["run_attempt"] == 1
+            and legacy_due <= timestamp(run["created_at"]) < next_slot
+            and timestamp(run["created_at"]) <= now
+        ]
+        nightly = min(expected, key=lambda run: timestamp(run["created_at"]), default=None)
+        if nightly is not None:
+            due = legacy_due
+    if nightly is None:
+        return outcome(due, "awaiting-nightly" if now < due + grace else "missing-nightly")
     if nightly["status"] != "completed":
         return outcome(due, "nightly-running", nightly=nightly)
     if nightly.get('path', '').split('@', 1)[0] == '.github/workflows/nightly-feature-test.yml':

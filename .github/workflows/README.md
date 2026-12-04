@@ -68,8 +68,8 @@ admission.
 
 ## Nightly Basic Test and Nightly Feature Test
 
-`nightly-feature-test.yml` owns the 18:00 Asia/Shanghai daily schedule. It tests
-the Feature partition, then `nightly-basic-test.yml` tests the Basic partition
+`pipeline-performance-health.yml` reconciles daily Nightly beginning at 01:06
+Asia/Shanghai. Feature tests the Feature partition, then `nightly-basic-test.yml` tests the Basic partition
 on the same pinned source. Completed events continue the daily chain even after
 failure, timeout or cancellation; Pipeline Performance follows Basic with its
 existing version-selection and notification policy. Each suite prepares and
@@ -480,9 +480,14 @@ still produces the same verdict under the revised rules.
 
 ### Daily and manual execution
 
-The sole daily schedule starts **Nightly Feature Test at 18:00 Asia/Shanghai**,
-then runs Nightly Basic Test and Pipeline Performance through completed events,
-including failure, timeout and cancellation. Each step prepares its own inputs.
+The daily slot opens at **01:06 Asia/Shanghai**. Pipeline Performance Health
+checks every seven minutes and dispatches Feature when the slot has no active
+run or claim. Feature claims the slot before testing and then hands off to
+Nightly Basic Test and Pipeline Performance through completed events,
+including failure, timeout and cancellation after the slot is claimed. Each step
+prepares its own inputs. A queued dispatch is reconciled on later checks without
+creating another run. A run that ends before claiming the slot can be replaced.
+The `nightly-batches/YYYY-MM-DD` tag records the authoritative run and commit.
 Feature and Basic use the same pinned source revision and independent reports;
 performance retains its existing version-selection policy and seven-hour budget
 from its actual start. Manual dispatch runs only the selected suite. Reruns are

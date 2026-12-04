@@ -15,13 +15,21 @@ def source_record(event, environment, result):
                or bool(inputs.get('candidate-op-web-sha')) or inputs.get('connector-inputs') == 'release')
     lane = environment['NIGHTLY_LANE']
     parent = event.get('workflow_run') if environment['GITHUB_EVENT_NAME'] == 'workflow_run' else None
-    return {'schema': 1, 'repository': environment['GITHUB_REPOSITORY'],
+    record = {'schema': 1, 'repository': environment['GITHUB_REPOSITORY'],
             'run_id': int(environment['GITHUB_RUN_ID']), 'attempt': int(environment['GITHUB_RUN_ATTEMPT']),
             'workflow': chain.BASIC if lane == 'basic' else chain.FEATURE, 'lane': lane,
             'event': environment['GITHUB_EVENT_NAME'], 'profile': 'partial' if partial else 'full',
             'eligible': result['eligible'] == 'true', 'tested_sha': result['sha'],
             'head_sha': environment['GITHUB_SHA'], 'definition_sha': environment['GITHUB_WORKFLOW_SHA'],
             'parent_run': parent['id'] if parent else None}
+    if parent:
+        slot = chain.dispatched_slot(parent, event['repository'])
+    else:
+        slot = inputs.get('daily-slot') if lane == 'feature' else None
+    if slot:
+        record['daily_slot'] = slot
+    return record
+
 
 
 def main():

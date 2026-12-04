@@ -2,15 +2,18 @@ name: Nightly Feature Test
 run-name: >-
   ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
       && !inputs.reactor-only && !inputs.candidate-op-web-sha && inputs.connector-inputs != 'release'
-      && format('Full Nightly Feature Test @ {0}', inputs.source-sha || github.sha)
+      && (inputs.daily-slot
+          && format('Full Nightly Feature Test @ {0} | Daily {1}', github.sha, inputs.daily-slot)
+          || format('Full Nightly Feature Test @ {0}', inputs.source-sha || github.sha))
       || 'Nightly Feature Test (partial)' }}
 
 on:
-  schedule:
-    # 18:00 Asia/Shanghai.
-    - cron: "0 10 * * *"
   workflow_dispatch:
     inputs:
+      daily-slot:
+        description: Reserved for the scheduled Nightly health workflow
+        type: string
+        default: ''
       source-sha:
         description: Run the full suite against this exact default-branch commit
         type: string
@@ -33,7 +36,27 @@ permissions:
   contents: read
 
 jobs:
+  claim-daily-slot:
+    if: ${{ inputs.daily-slot && github.actor == 'github-actions[bot]' && github.run_attempt == '1' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      claimed: ${{ steps.claim.outputs.claimed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Claim the batch before starting tests
+        id: claim
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/nightly-dispatch.py claim
+
   source:
+    needs: claim-daily-slot
+    if: ${{ !cancelled() && (!inputs.daily-slot || needs.claim-daily-slot.outputs.claimed == 'true') }}
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.pin.outputs.sha }}
@@ -68,7 +91,7 @@ jobs:
       source-sha: ${{ needs.source.outputs.sha }}
 
   reactor-regression:
-    if: ${{ !inputs.candidate-op-web-sha }}
+    if: ${{ needs.source.outputs.eligible == 'true' && !inputs.candidate-op-web-sha }}
     needs: [source, maven-inputs]
     permissions:
       contents: read

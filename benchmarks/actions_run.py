@@ -22,7 +22,7 @@ import nightly_chain
 RUNNER_PROFILE = "ubuntu-24.04-x64-op"
 BUDGET_SECONDS = 7 * 60 * 60
 REPORT_RESERVE_SECONDS = 600
-# Health checks run every ten minutes and GitHub allows five minutes for cancellation.
+# Reserve ten minutes for health checks and five minutes for cancellation.
 CONTROL_RESERVE_SECONDS = REPORT_RESERVE_SECONDS + (10 + 5) * 60
 TEARDOWN_RESERVE_SECONDS = 120
 MEASUREMENT_RESERVE_SECONDS = CONTROL_RESERVE_SECONDS + TEARDOWN_RESERVE_SECONDS
@@ -140,8 +140,8 @@ def prepare(args, event_name, event, attempt, run):
         if daily_root is None:
             raise ValueError('Cannot verify the daily Feature root')
         timing['daily_root'] = {'run_id': daily_root['id'], 'attempt': 1, 'url': daily_root['html_url']}
-        timing['business_date'] = timestamp(daily_root['created_at']).astimezone(
-            timezone(timedelta(hours=8))).date().isoformat()
+        timing['business_date'] = (nightly_chain.dispatched_slot(daily_root, event['repository'])
+                                   or nightly_chain.business_date(timestamp(daily_root['created_at'])))
     output = args.output
     output.mkdir(parents=True)
     inputs = (event.get("inputs") or {}) if upstream is None else {}

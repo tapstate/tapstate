@@ -38,7 +38,7 @@ CASE_QUERY = """
 """
 LATER_RUNS_QUERY = """
     SELECT run, attempt FROM run_attempt
-    WHERE repository = ? AND attempt = 1 AND event IN ('schedule', 'workflow_run')
+    WHERE repository = ? AND attempt = 1 AND event IN ('schedule', 'workflow_run', 'workflow_dispatch')
       AND completed_at IS NOT NULL AND started_at > ?
     ORDER BY started_at DESC, id DESC
 """
@@ -95,6 +95,13 @@ def planned_lane(run):
     return run.get('lane') or 'legacy'
 
 
+def recorded_claim(record, slot):
+    claim = record.get('daily_claim') or {}
+    if claim.get('slot') == slot:
+        return claim.get('run_id'), claim.get('head_sha')
+    return None
+
+
 def planned_run(db, repository, run, run_records):
     if run['attempt'] != 1 or not run['completed_at'] or not tested_sha(run):
         return False
@@ -106,10 +113,12 @@ def planned_run(db, repository, run, run_records):
     expected = f'.github/workflows/nightly-{lane}-test.yml' if lane != 'legacy' else '.github/workflows/nightly-test.yml'
     if workflow != expected or run.get('workflow') and run['workflow'] != workflow:
         return False
-    if run['event'] == 'schedule':
-        return ((lane == 'legacy' and run['profile'] in (None, 'legacy', 'full'))
-                or (lane == 'feature' and run['profile'] == 'full' and run['scheduled_root'] == 1
-                    and chain.feature_root(record['run'], record['repository'])))
+    if lane == 'legacy' and run['event'] == 'schedule':
+        return run['profile'] in (None, 'legacy', 'full')
+    if lane == 'feature':
+        return (run['profile'] == 'full' and run['scheduled_root'] == 1
+                and chain.feature_root(record['run'], record['repository'],
+                                       lookup_claim=lambda repo, slot: recorded_claim(record, slot)))
     if not (run['event'] == 'workflow_run' and lane == 'basic' and run['profile'] == 'full'
             and run['scheduled_root'] == 1 and run['root_run'] and run['parent_run'] == run['root_run']):
         return False
@@ -118,7 +127,8 @@ def planned_run(db, repository, run, run_records):
     if not root_record:
         return False
     linked = chain.basic_root(record['run'], record['repository'],
-                              lambda number: root_record['run'] if str(number) == str(run['root_run']) else {})
+                              lambda number: root_record['run'] if str(number) == str(run['root_run']) else {},
+                              lookup_claim=lambda repo, slot: recorded_claim(root_record, slot))
     return bool(root and linked and root['lane'] == 'feature'
                 and planned_run(db, repository, root, run_records)
                 and root['plan_date'] == run['plan_date'] and tested_sha(root) == tested_sha(run))
