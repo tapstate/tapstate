@@ -3,6 +3,10 @@ name: Full reactor regression
 on:
   workflow_call:
     inputs:
+      artifact-lane:
+        description: Namespace for artifacts when multiple suites share one run
+        type: string
+        default: ''
       source-sha:
         description: Exact application commit to test
         required: true
@@ -19,6 +23,10 @@ on:
 permissions:
   contents: read
   actions: read
+
+env:
+  MAVEN_ARTIFACT_PREFIX: ${{ inputs.artifact-lane && format('{0}-', inputs.artifact-lane) || '' }}
+  NIGHTLY_ARTIFACT_PREFIX: ${{ inputs.artifact-lane && format('{0}-{1}-', inputs.artifact-lane, github.run_attempt) || '' }}
 
 jobs:
   plan:
@@ -45,7 +53,7 @@ jobs:
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
-          name: reactor-regression-plan
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-plan
           path: ${{ runner.temp }}/shards.json
           overwrite: true
           if-no-files-found: error
@@ -54,7 +62,7 @@ jobs:
         run: python3 deploy/cloud/prepare-test-inputs.py --mongodb-only --with-dummy --output "$RUNNER_TEMP/managed-mongo"
       - uses: actions/upload-artifact@v4
         with:
-          name: reactor-regression-mongo-dummy
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-mongo-dummy
           path: ${{ runner.temp }}/managed-mongo/
           overwrite: true
           if-no-files-found: error
@@ -94,18 +102,18 @@ jobs:
             /.github/scripts/connector-maven-inputs.py
       - uses: actions/download-artifact@v4
         with:
-          name: reactor-regression-plan
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-plan
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@v4
         with:
-          name: connector-maven-inputs
+          name: ${{ env.MAVEN_ARTIFACT_PREFIX }}connector-maven-inputs
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
           path: ${{ runner.temp }}/connector-maven/run
       - uses: actions/download-artifact@v4
         if: startsWith(matrix.shard, 'e2e-')
         with:
-          name: reactor-regression-mongo-dummy
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-mongo-dummy
           path: ${{ runner.temp }}/managed-mongo
       - name: Prepare pinned Cloud startup fixtures
         if: matrix.prepare_cloud_inputs
@@ -152,7 +160,7 @@ jobs:
         run: .github/scripts/ci-aggregate.sh pack --plan "$RUNNER_TEMP/shards.json" --shard "$SHARD" --output "$RUNNER_TEMP/regression-results/$SHARD"
       - uses: actions/upload-artifact@v4
         with:
-          name: reactor-regression-results-${{ matrix.shard }}
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-results-${{ matrix.shard }}
           path: ${{ runner.temp }}/regression-results/
           overwrite: true
           if-no-files-found: error
@@ -161,7 +169,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: reactor-regression-failure-${{ matrix.shard }}
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-failure-${{ matrix.shard }}
           path: |
             **/target/surefire-reports/
             **/target/failsafe-reports/
@@ -179,11 +187,11 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: reactor-regression-plan
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-plan
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@v4
         with:
-          pattern: reactor-regression-results-*
+          pattern: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}reactor-regression-results-*
           path: ${{ runner.temp }}/regression-results
           merge-multiple: true
       - name: Admit all source-selected reports

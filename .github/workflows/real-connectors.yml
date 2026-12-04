@@ -5,6 +5,10 @@ name: Real connectors
 on:
   workflow_call:
     inputs:
+      artifact-lane:
+        description: Namespace for artifacts when multiple suites share one run
+        type: string
+        default: ''
       source-sha:
         required: true
         type: string
@@ -26,6 +30,8 @@ permissions:
   contents: read
 
 env:
+  MAVEN_ARTIFACT_PREFIX: ${{ inputs.artifact-lane && format('{0}-', inputs.artifact-lane) || '' }}
+  NIGHTLY_ARTIFACT_PREFIX: ${{ inputs.artifact-lane && format('{0}-{1}-', inputs.artifact-lane, github.run_attempt) || '' }}
   CONNECTOR_INPUT_MODE: ${{ inputs.connector-inputs }}
   SOURCE_SHA: ${{ inputs.source-sha }}
   NIGHTLY_LANE: ${{ inputs.nightly-lane }}
@@ -56,7 +62,7 @@ jobs:
           test -n "$TAPSTATE_ATLAS_STANDARD_URI" || { echo "Missing required Actions secret: TAPSTATE_ATLAS_STANDARD_URI" >&2; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
-          name: connector-shard-plan
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-shard-plan
           path: ${{ runner.temp }}/connector-shards.json
           if-no-files-found: error
 
@@ -179,13 +185,13 @@ jobs:
         run: python3 -B .github/scripts/_connector-inputs.py verify --directory "$RUNNER_TEMP/connectors" --mode "$CONNECTOR_INPUT_MODE" --source-sha "$SOURCE_SHA"
       - uses: actions/upload-artifact@v4
         with:
-          name: connector-input-identity
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-input-identity
           path: ${{ runner.temp }}/connectors/connector-inputs.json
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
-          name: connector-jars
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-jars
           path: ${{ runner.temp }}/connectors
           if-no-files-found: error
           compression-level: 0
@@ -237,19 +243,19 @@ jobs:
       - uses: actions/download-artifact@v4
         timeout-minutes: 8
         with:
-          name: connector-maven-inputs
+          name: ${{ env.MAVEN_ARTIFACT_PREFIX }}connector-maven-inputs
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
           path: ${{ runner.temp }}/connector-maven/run
       - uses: actions/download-artifact@v4
         timeout-minutes: 2
         with:
-          name: connector-shard-plan
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-shard-plan
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@v4
         timeout-minutes: 2
         with:
-          name: connector-jars
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-jars
           path: ${{ runner.temp }}/connectors
       - name: Restore verified Maven dependencies
         timeout-minutes: 5
@@ -278,7 +284,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         timeout-minutes: 4
         with:
-          name: connector-results-${{ matrix.shard }}
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-results-${{ matrix.shard }}
           path: ${{ runner.temp }}/connector-results
           if-no-files-found: error
           retention-days: 7
@@ -287,7 +293,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: connector-failure-${{ matrix.shard }}
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-failure-${{ matrix.shard }}
           path: |
             e2e/target/failure-scenes/
             e2e/target/failsafe-reports/
@@ -309,15 +315,15 @@ jobs:
           ref: ${{ inputs.source-sha }}
       - uses: actions/download-artifact@v4
         with:
-          name: connector-input-identity
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-input-identity
           path: ${{ runner.temp }}/connector-input-identity
       - uses: actions/download-artifact@v4
         with:
-          name: connector-shard-plan
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-shard-plan
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@v4
         with:
-          pattern: connector-results-*
+          pattern: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-results-*
           merge-multiple: true
           path: ${{ runner.temp }}/connector-results
       - name: Globally admit every witness and its exact ledger
@@ -335,7 +341,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: connector-aggregate
+          name: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}connector-aggregate
           path: |
             e2e/target/failsafe-reports/
             e2e/target/witness-ledger.txt

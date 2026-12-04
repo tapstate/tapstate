@@ -15,6 +15,28 @@ maven=(root/'.github/workflows/nightly-maven.yml').read_text()
 prewarm=(root/'.github/workflows/nightly-maven-prewarm.yml').read_text()
 reactor=(root/'.github/workflows/reactor-regression.yml').read_text()
 
+def unscoped_artifacts(text):
+    return (text.replace('${{ env.MAVEN_ARTIFACT_PREFIX }}', '')
+                .replace('${{ env.NIGHTLY_ARTIFACT_PREFIX }}', ''))
+
+def check_artifact_names(text):
+    names = re.findall(r'^          (?:name|pattern): (.*(?:connector-(?:maven-inputs|shard-plan|input-identity|jars|results-|failure-|aggregate)|reactor-regression-(?:plan|mongo-dummy|results-|failure-)).*)$', text, re.M)
+    assert names
+    for name in names:
+        prefix = 'MAVEN' if 'connector-maven-inputs' in name else 'NIGHTLY'
+        assert name.startswith('${{ env.' + prefix + '_ARTIFACT_PREFIX }}'), name
+
+for text in (maven, reactor, workflow):
+    check_artifact_names(text)
+try:
+    check_artifact_names(workflow.replace('pattern: ${{ env.NIGHTLY_ARTIFACT_PREFIX }}', 'pattern: '))
+except AssertionError:
+    pass
+else:
+    raise AssertionError('A connector aggregate can read another lane or attempt')
+
+maven, reactor, workflow = map(unscoped_artifacts, (maven, reactor, workflow))
+
 def check_shared_maven(maven, prewarm, nightly, reactor):
     assert "options: [resume, clean]" in prewarm and "default: resume" in prewarm
     assert "GITHUB_REF" in prewarm and "github.event.repository.default_branch" in prewarm
