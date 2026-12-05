@@ -202,7 +202,9 @@ run and retains the pending intent so it does not send a possible duplicate.
 
 ### Player document step case
 
-`nest.live.player360.step` runs in the scheduled selection. Players and contacts
+`nest.live.player360.step` belongs to the scheduled selection but is paused in
+`cases/scheduled-pauses.json` while its readback still finds documents that keep a
+moved or deleted child; run it by exact ID until that is fixed. Players and contacts
 come from PostgreSQL and bets from MySQL. A filter drops soft-deleted contacts, a
 map removes `deleted_at`, and a Nest embeds the contacts as an array and rolls the
 bets up into a count, a sum and the latest game. Both embeds track key changes.
