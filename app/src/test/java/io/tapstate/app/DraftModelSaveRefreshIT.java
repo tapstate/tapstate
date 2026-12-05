@@ -10,6 +10,7 @@ import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.TableRef;
 import io.tapstate.spi.store.*;
+import io.tapstate.testsupport.RequiresCloudReleaseInputs;
 import io.tapstate.testsupport.RequiresDocker;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -30,6 +31,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Observe real derivation calls after ordinary saves; there is no Builder or node-model query driving the worker. */
 @RequiresDocker
+@RequiresCloudReleaseInputs
 class DraftModelSaveRefreshIT {
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"));
 
@@ -66,6 +68,134 @@ class DraftModelSaveRefreshIT {
                         + calls.get("salesFilter").get() + ", peopleFilter=0");
             }
         }
+    }
+
+    @Test void httpQueriesShareSavedSnapshotsAndKeepTwoUnsavedCandidatesSeparate(@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory)
+            throws Exception {
+        var storage = NativeAppStorage.create(MONGO, "draft_query", StorageBinding.Mode.OP, "draft-query-http");
+        var seeds = java.nio.file.Files.createDirectory(directory.resolve("seeds"));
+        java.nio.file.Files.copy(CloudConnectorTestInputs.seedDirectory().resolve("mongodb-connector.jar"), seeds.resolve("mongodb-connector.jar"));
+        try (var app = new org.springframework.boot.builder.SpringApplicationBuilder(Bootstrap.class, OpAuthenticationRequestCostIT.Measurements.class)
+                .environment(CloudFixtureEnvironment.isolated()).run("--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR",
+                        "--tapstate.store.mongo.uri=" + storage.configurationUri(), "--tapstate.control.auth.jwt-secret=local-draft-model-query-test-signing-key",
+                        "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2",
+                        "--tapstate.connectors.seed-dir=" + seeds, "--tapstate.connectors.plugins-dir=" + directory.resolve("plugins"));
+             var http = java.net.http.HttpClient.newHttpClient()) {
+            NativeAppStorage.awaitBusiness(app);
+            var store = NativeAppStorage.business(app).getBean(StorePort.class);
+            var inputDatabase = "draft_preview_input";
+            var inputUri = MONGO.getReplicaSetUrl(inputDatabase);
+            var config = Map.<String, Object>of("isUri", true, "uri", inputUri);
+            store.artifacts().save(new SourceResource("salesdb", null, "mongodb", config, SourceMode.CDC,
+                    List.of(TableRef.literal("orders"), TableRef.literal("returns")), null, null));
+            store.artifacts().save(new SourceResource("outputdb", null, "mongodb", config, null, null, null, null));
+            try (var data = com.mongodb.client.MongoClients.create(inputUri)) {
+                data.getDatabase(inputDatabase).getCollection("orders").insertOne(new org.bson.Document("_id", 1L).append("id", 42L));
+                data.getDatabase(inputDatabase).getCollection("returns").insertOne(new org.bson.Document("_id", 2L).append("id", 43L));
+            }
+            NativeAppStorage.business(app).getBean(io.tapstate.control.core.SchemaDiscoveryService.class)
+                    .discover("salesdb", "mongodb", config, NativeAppStorage.USERNAME);
+            seed(store, "people", List.of("contacts"));
+            String base = "http://127.0.0.1:" + ((org.springframework.boot.web.server.context.WebServerApplicationContext) app).getWebServer().getPort();
+            var login = OpAuthenticationRequestCostIT.request(http, base, "POST", "/auth/login", null,
+                    Map.of("username", NativeAppStorage.USERNAME, "password", NativeAppStorage.PASSWORD, "createSession", false));
+            assertThat(login.status()).isEqualTo(200);
+            String token = (String) login.body().get("token");
+            store.drafts().create(draft(1, "orders"));
+            var saved = awaitReady(store.draftModels(), 1);
+            String path = "/api/pipelines/sync/draft:node-models";
+            var query = Map.<String, Object>of("revision", 1, "nodeIds", List.of("salesTarget"));
+            var first = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, query);
+            assertThat(first.status()).as("%s", first.body()).isEqualTo(200);
+            var firstItem = firstOutput(first);
+            assertThat(firstItem.get("modelId")).isEqualTo(saved.get(new DraftModelStore.Output("salesTarget", "archive_sales", "orders")));
+            assertThat(writeCommands(first)).isZero();
+            assertThat(commands(first, "find", "pipeline_drafts")).isOne();
+            assertThat(commands(first, "find", "source_schemas")).isZero();
+            assertThat(commands(first, "find", "derived_schemas")).isLessThanOrEqualTo(4);
+            var left = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, candidate("order_no"));
+            var right = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, candidate("external_id"));
+            assertThat(left.status()).as("%s", left.body()).isEqualTo(200);
+            assertThat(right.status()).as("%s", right.body()).isEqualTo(200);
+            assertThat(firstOutput(left).get("model").toString()).contains("order_no").doesNotContain("external_id");
+            assertThat(firstOutput(right).get("model").toString()).contains("external_id").doesNotContain("order_no");
+            assertThat(firstOutput(left).get("modelId")).isNotEqualTo(firstOutput(right).get("modelId"));
+            assertThat(left.body().get("candidateFingerprint")).isNotEqualTo(right.body().get("candidateFingerprint"));
+            var repeated = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, candidate("external_id"));
+            assertThat(firstOutput(repeated).get("modelId")).isEqualTo(firstOutput(right).get("modelId"));
+            assertThat(writeCommands(repeated)).isZero();
+            assertThat(commands(left, "update", "derived_schemas")).isOne();
+            assertThat(commands(left, "find", "source_schemas")).isEqualTo(2); // CACHE envelope and its field shard.
+            assertThat(commands(repeated, "find", "pipeline_drafts")).isOne();
+            verifyBoundPreview(http, base, token, store, (String) firstOutput(right).get("modelId"));
+            assertThat(store.drafts().get("sync").orElseThrow().revision()).isOne();
+            assertThat(store.draftModels().current("sync").orElseThrow().revision()).isOne();
+            assertThat(OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
+                    Map.of("revision", 2, "nodeIds", List.of("salesTarget"))).status()).isEqualTo(412);
+        }
+    }
+
+    private static void verifyBoundPreview(java.net.http.HttpClient http, String base, String token, StorePort store,
+            String modelId) throws Exception {
+        var draft = store.drafts().get("sync").orElseThrow();
+        var payload = (Map<?, ?>) candidate("external_id").get("candidate");
+        var mapper = tools.jackson.databind.json.JsonMapper.builder().build();
+        var graph = mapper.convertValue(payload.get("graph"), PipelineDraft.Graph.class);
+        var nodes = new java.util.ArrayList<>(graph.nodes());
+        nodes.set(2, new PipelineDraft.Node("target", "target", "outputdb", "archive_sales", Map.of(), Map.of()));
+        var executable = new PipelineDraft(draft.pipelineId(), 1, 1, PipelineDraft.Mode.DAG, draft.name(), null,
+                new PipelineDraft.Graph(nodes, graph.edges(), graph.viewport()), null, null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+        var pipeline = new io.tapstate.control.core.PipelineDraftCompiler().compile(executable);
+        var writer = new io.tapstate.core.model.canonical.CanonicalWriter();
+        var docs = List.of(Map.of("source", "pipeline.tap.yml", "content", writer.write(pipeline)),
+                Map.of("source", "input.tap.yml", "content", writer.write(store.artifacts().get("salesdb").orElseThrow())),
+                Map.of("source", "output.tap.yml", "content", writer.write(store.artifacts().get("outputdb").orElseThrow())));
+        var body = Map.of("pipelineId", "sync", "outputId", "target", "rootLimit", 1,
+                "draftModel", Map.of("nodeId", "target", "revision", 1), "drafts", docs);
+        var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/api/artifacts:preview"))
+                .header("Authorization", "Bearer " + token).header("Content-Type", "application/json")
+                .header("Accept", "application/x-ndjson").timeout(Duration.ofSeconds(90))
+                .POST(java.net.http.HttpRequest.BodyPublishers.ofString(io.tapstate.core.common.JsonWriter.write(body))).build();
+        var response = http.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).as("%s", response.body()).isEqualTo(200);
+        var events = response.body().lines().filter(line -> !line.isBlank())
+                .map(io.tapstate.core.common.JsonReader::parse).map(Map.class::cast).toList();
+        var result = events.stream().filter(event -> "result.completed".equals(event.get("kind")))
+                .findFirst().orElseThrow(() -> new AssertionError(events.toString()));
+        var data = (Map<?, ?>) result.get("payload");
+        assertThat(data.get("models")).isEqualTo(List.of(Map.of(
+                "nodeId", "target", "table", "archive_sales", "stream", "orders", "modelId", modelId)));
+        var documents = (List<?>) data.get("logicalDocuments");
+        assertThat(documents).hasSize(1);
+        assertThat(((Map<?, ?>) documents.getFirst()).get("external_id")).isInstanceOfSatisfying(Number.class,
+                value -> assertThat(value.longValue()).isEqualTo(42L));
+    }
+
+    private static Map<?, ?> firstOutput(OpAuthenticationRequestCostIT.Response response) {
+        return (Map<?, ?>) ((List<?>) response.body().get("outputs")).getFirst();
+    }
+
+    private static int commands(OpAuthenticationRequestCostIT.Response response, String name, String collection) {
+        return ((List<?>) response.diagnostics().get("mongo_groups")).stream().map(Map.class::cast)
+                .filter(group -> name.equals(group.get("command")) && collection.equals(group.get("collection")))
+                .mapToInt(group -> ((Number) group.get("started")).intValue()).sum();
+    }
+
+    private static int writeCommands(OpAuthenticationRequestCostIT.Response response) {
+        var groups = (List<?>) response.diagnostics().get("mongo_groups");
+        return groups.stream().map(Map.class::cast).filter(group -> List.of("insert", "update", "delete", "findAndModify")
+                        .contains(group.get("command")))
+                .mapToInt(group -> ((Number) group.get("started")).intValue()).sum();
+    }
+
+    private static Map<String, Object> candidate(String renamed) {
+        var graph = Map.of("nodes", List.of(Map.of("id", "s", "type", "source", "sourceId", "salesdb", "table", "orders"),
+                Map.of("id", "project", "type", "map", "config", Map.of("fields", Map.of(renamed, Map.of("sourceField", "id")))),
+                Map.of("id", "target", "type", "target", "table", "archive_sales")),
+                "edges", List.of(Map.of("id", "1", "source", "s", "target", "project"), Map.of("id", "2", "source", "project", "target", "target")),
+                "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
+        return Map.of("revision", 1, "nodeIds", List.of("target"),
+                "candidate", Map.of("pipelineId", "sync", "schemaVersion", 1, "mode", "dag", "graph", graph));
     }
 
     private static PlannedOutput observed(PlannedOutput plan, ConcurrentHashMap<String, AtomicInteger> counts) {

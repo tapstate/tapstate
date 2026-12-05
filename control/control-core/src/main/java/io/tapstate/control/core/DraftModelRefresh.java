@@ -46,6 +46,10 @@ public final class DraftModelRefresh {
             if ((diagnostic == null) == (deriveJson == null)) throw new IllegalArgumentException("expected a derivation or a diagnostic");
         }
 
+        public Snapshot snapshot(String modelId, String json) {
+            return new Snapshot(modelId, output.node(), output.stream(), output.table(), inputFingerprint, RULE_VERSION, json);
+        }
+
         public String modelId() {
             return CanonicalHash.ofText(JsonWriter.write(Arrays.asList(RULE_VERSION, output.node(), output.table(),
                     output.stream(), inputFingerprint)));
@@ -111,8 +115,7 @@ public final class DraftModelRefresh {
                     }
                     continue;
                 }
-                store.put(pipeline, new Snapshot(entry.getKey(), plan.output().node(), plan.output().stream(), plan.output().table(),
-                        plan.inputFingerprint(), RULE_VERSION, json));
+                store.put(pipeline, plan.snapshot(entry.getKey(), json));
             }
             if (!store.recordProgress(pipeline, generation, predecessor, progress(plan, Phase.READY, entry.getKey(), null, null))) {
                 return clock.instant();

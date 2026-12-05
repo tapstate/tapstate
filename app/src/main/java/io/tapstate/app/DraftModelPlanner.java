@@ -11,7 +11,6 @@ import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.StorePort;
 
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Function;
@@ -29,17 +28,13 @@ final class DraftModelPlanner {
     }
 
     List<PlannedOutput> plan(PipelineDraft draft, Set<String> requested) {
-        var ids = new LinkedHashSet<String>();
+        var ids = PipelineDraftCompiler.modelNodeIds(draft);
         Function<String, ModelBranch> compile;
         if (draft.mode() == PipelineDraft.Mode.DAG) {
-            draft.graph().nodes().forEach(node -> ids.add(node.id()));
             compile = compiler.prepareGraphModelBranches(draft);
         } else {
             var wizard = draft.wizard();
-            if (wizard.root() != null) ids.add(wizard.root().id());
-            wizard.related().forEach(child -> ids.add(child.id()));
             String target = wizard.output() == null ? null : PipelineDraftCompiler.wizardSyncId(wizard.output().config());
-            if (target != null && !ids.add(target)) throw new IllegalArgumentException("duplicate wizard output identity");
             compile = id -> id.equals(target) ? compiler.compileWizardTargetModel(draft) : compiler.compileWizardRelationModel(draft, id);
         }
 

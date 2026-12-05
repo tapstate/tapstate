@@ -125,6 +125,8 @@ class MongoCacheDerivedSchemaStoreIT {
             assertThat(store.recordProgress(pipeline, first, retry.version(), done)).isTrue();
             assertThat(store.progress(pipeline, first, Set.of())).containsExactlyInAnyOrder(done, other);
             assertThat(store.progress(pipeline, first, Set.of(returns))).containsExactly(other);
+            assertThat(store.readNodes(pipeline, first.revision(), Set.of(orders.node())).orElseThrow().progress()).containsExactlyInAnyOrder(done, other);
+            assertThat(store.readNodes(pipeline, first.revision(), Set.of("missing")).orElseThrow().progress()).isEmpty();
             assertThat(store.current("other-pipeline")).isEmpty();
 
             assertThat(store.begin(pipeline, first, second)).isTrue();

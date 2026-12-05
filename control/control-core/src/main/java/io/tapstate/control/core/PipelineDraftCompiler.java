@@ -573,6 +573,23 @@ public final class PipelineDraftCompiler {
         return new GraphInputs(nodes, inputs, bindings);
     }
 
+    /** Node IDs accepted by the authoring model query. A Wizard target has a field selector once it names a table. */
+    public static Set<String> modelNodeIds(PipelineDraft draft) {
+        var ids = new LinkedHashSet<String>();
+        if (draft.mode() == PipelineDraft.Mode.DAG) {
+            draft.graph().nodes().forEach(node -> ids.add(node.id()));
+        } else {
+            var wizard = draft.wizard();
+            if (wizard.root() != null) ids.add(wizard.root().id());
+            wizard.related().forEach(child -> ids.add(child.id()));
+            if (wizard.output() != null && firstText(wizard.output().config(), "table", "destinationTable") != null
+                    && !ids.add(wizardSyncId(wizard.output().config()))) {
+                throw new IllegalArgumentException("duplicate wizard output identity");
+            }
+        }
+        return java.util.Collections.unmodifiableSet(ids);
+    }
+
     /** A selected node's logical output references and optional destination table mapping. */
     public record ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename) {
         public ModelBranch {

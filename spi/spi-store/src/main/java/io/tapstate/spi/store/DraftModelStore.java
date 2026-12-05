@@ -69,6 +69,16 @@ public interface DraftModelStore {
     /** Read progress for one generation. An empty selection asks for all of its outputs. */
     List<Progress> progress(String pipelineId, Refresh generation, Set<Output> outputs);
 
+    record ReadView(Refresh refresh, List<Progress> progress, Map<String, Snapshot> models) {
+        public ReadView {
+            progress = List.copyOf(progress);
+            models = Map.copyOf(models);
+        }
+    }
+
+    /** Read the revision, selected per-stream status and referenced immutable snapshots in one store observation. */
+    Optional<ReadView> readNodes(String pipelineId, long revision, Set<String> nodes);
+
     /** Repeated submissions of the same identity must agree with the stored model. */
     void put(String pipelineId, Snapshot snapshot);
 

@@ -1,0 +1,88 @@
+package io.tapstate.control.core;
+
+import io.tapstate.core.common.JsonReader;
+import io.tapstate.spi.store.DraftModelStore;
+import io.tapstate.spi.store.DraftModelStore.Output;
+import io.tapstate.spi.store.DraftModelStore.Phase;
+import io.tapstate.spi.store.DraftModelStore.Snapshot;
+import io.tapstate.spi.store.PipelineDraft;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.BiFunction;
+import java.util.function.Supplier;
+
+/** Saved reads only observe the worker. Unsaved proposals reuse or materialize the same immutable output models. */
+public final class DraftNodeModels {
+    private final Supplier<DraftModelStore> stores;
+    private final BiFunction<PipelineDraft, Set<String>, List<DraftModelRefresh.PlannedOutput>> planner;
+
+    public DraftNodeModels(Supplier<DraftModelStore> stores,
+            BiFunction<PipelineDraft, Set<String>, List<DraftModelRefresh.PlannedOutput>> planner) {
+        this.stores = stores;
+        this.planner = planner;
+    }
+
+    public record Item(String nodeId, String table, String stream, Phase phase, String inputFingerprint,
+            String modelId, String diagnostic, Object model) {}
+    public record Answer(long revision, String candidateFingerprint, UUID generation, List<Item> outputs) {
+        public Answer { outputs = List.copyOf(outputs); }
+    }
+
+    public Answer saved(PipelineDraft draft, Set<String> nodes, String fingerprint) {
+        var store = stores.get();
+        var view = store.readNodes(draft.pipelineId(), draft.revision(), nodes);
+        var results = new ArrayList<Item>();
+        var missing = new java.util.LinkedHashSet<>(nodes);
+        if (view.isPresent()) {
+            var captured = view.orElseThrow();
+            for (var row : captured.progress()) {
+                var snapshot = row.modelId() == null ? null : captured.models().get(row.modelId());
+                results.add(item(row.output(), row.phase(), row.inputFingerprint(), snapshot, row.diagnostic()));
+                missing.remove(row.output().node());
+            }
+        }
+        var known = PipelineDraftCompiler.modelNodeIds(draft);
+        for (String id : missing) {
+            boolean waiting = known.contains(id);
+            results.add(item(new Output(id, null, null), waiting ? Phase.QUEUED : Phase.BLOCKED, null, null,
+                    waiting ? null : "unknown-draft-node"));
+        }
+        return new Answer(draft.revision(), fingerprint, view.map(result -> result.refresh().generation()).orElse(null), results);
+    }
+
+    public Answer candidate(PipelineDraft draft, Set<String> nodes, String fingerprint) {
+        var outputs = materialize(stores.get(), draft.pipelineId(), planner.apply(draft, nodes));
+        return new Answer(draft.revision(), fingerprint, null, outputs);
+    }
+
+    /** Materialize the selected output models once, shared by an unsaved candidate query and a bounded data preview. */
+    public static List<Item> materialize(DraftModelStore store, String pipeline, List<DraftModelRefresh.PlannedOutput> selected) {
+        var plans = new LinkedHashMap<String, DraftModelRefresh.PlannedOutput>();
+        for (var plan : selected) plans.put(plan.modelId(), plan);
+        var found = store.get(pipeline, plans.keySet());
+        var results = new ArrayList<Item>();
+        for (var entry : plans.entrySet()) {
+            var plan = entry.getValue();
+            if (plan.diagnostic() != null) {
+                results.add(item(plan.output(), Phase.BLOCKED, plan.inputFingerprint(), null, plan.diagnostic()));
+            } else {
+                var snapshot = found.get(entry.getKey());
+                if (snapshot == null) {
+                    snapshot = plan.snapshot(entry.getKey(), plan.deriveJson().get());
+                    store.put(pipeline, snapshot);
+                }
+                results.add(item(plan.output(), Phase.READY, plan.inputFingerprint(), snapshot, null));
+            }
+        }
+        return List.copyOf(results);
+    }
+
+    private static Item item(Output output, Phase phase, String input, Snapshot model, String diagnostic) {
+        return new Item(output.node(), output.table(), output.stream(), phase, input, model == null ? null : model.modelId(),
+                diagnostic, model == null ? null : JsonReader.parse(model.modelJson()));
+    }
+}

@@ -121,6 +121,33 @@ final class MongoDraftModelStore implements DraftModelStore {
         });
     }
 
+    @Override public Optional<ReadView> readNodes(String pipeline, long revision, Set<String> nodes) {
+        var ids = List.copyOf(nodes);
+        return access(false, session -> {
+            var head = current(session, pipeline).filter(refresh -> refresh.revision() == revision);
+            if (head.isEmpty()) return Optional.empty();
+            var generation = head.orElseThrow();
+            var result = new ArrayList<Progress>();
+            for (int i = 0; i < ids.size(); i += KEYS_PER_QUERY) {
+                var ranges = new ArrayList<Document>();
+                for (String node : ids.subList(i, Math.min(i + KEYS_PER_QUERY, ids.size()))) {
+                    var low = new Document("node", node).append("table", new MinKey()).append("stream", new MinKey());
+                    var high = new Document("node", node).append("table", new MaxKey()).append("stream", new MaxKey());
+                    ranges.add(new Document("_id", new Document("$gte", progressKey(pipeline, generation, low))
+                            .append("$lte", progressKey(pipeline, generation, high))));
+                }
+                collectProgress(session, pipeline, new Document("$or", ranges), result);
+            }
+            var keys = new LinkedHashMap<Document, String>();
+            for (var row : result) {
+                if (row.modelId() != null) keys.put(key(pipeline, row.modelId()), row.modelId());
+            }
+            var models = lookup(session, pipeline, keys, null, (id, row) -> decode(pipeline, id, row));
+            if (keys.size() != models.size()) throw invalid(pipeline);
+            return Optional.of(new ReadView(generation, result, models));
+        });
+    }
+
     private void collectProgress(ClientSession session, String pipeline, Document query, List<Progress> result) {
         try (var cursor = rows.find(session, query).batchSize(64).iterator()) {
             while (cursor.hasNext()) {
@@ -206,23 +233,26 @@ final class MongoDraftModelStore implements DraftModelStore {
         if (modelIds.isEmpty()) return Map.of();
         var requested = new LinkedHashMap<Document, String>();
         for (String id : modelIds) requested.put(key(pipelineId, id), id);
-        return access(false, session -> {
-            var result = new LinkedHashMap<String, T>();
-            var keys = new ArrayList<>(requested.keySet());
-            for (int i = 0; i < keys.size(); i += KEYS_PER_QUERY) {
-                List<Document> page = keys.subList(i, Math.min(i + KEYS_PER_QUERY, keys.size()));
-                var filter = new Document("_id", new Document("$in", page));
-                try (var cursor = rows.find(session, filter).projection(projection).batchSize(64).iterator()) {
-                    while (cursor.hasNext()) {
-                        var row = cursor.next();
-                        var id = requested.get(row.get("_id"));
-                        if (id == null || cache != null && !cache.inScope(row, id)) throw invalid(pipelineId);
-                        result.put(id, decode.apply(id, row));
-                    }
+        return access(false, session -> lookup(session, pipelineId, requested, projection, decode));
+    }
+
+    private <T> Map<String, T> lookup(ClientSession session, String pipelineId, Map<Document, String> requested,
+            Document projection, java.util.function.BiFunction<String, Document, T> decode) {
+        var result = new LinkedHashMap<String, T>();
+        var keys = new ArrayList<>(requested.keySet());
+        for (int i = 0; i < keys.size(); i += KEYS_PER_QUERY) {
+            List<Document> page = keys.subList(i, Math.min(i + KEYS_PER_QUERY, keys.size()));
+            var filter = new Document("_id", new Document("$in", page));
+            try (var cursor = rows.find(session, filter).projection(projection).batchSize(64).iterator()) {
+                while (cursor.hasNext()) {
+                    var row = cursor.next();
+                    var id = requested.get(row.get("_id"));
+                    if (id == null || cache != null && !cache.inScope(row, id)) throw invalid(pipelineId);
+                    result.put(id, decode.apply(id, row));
                 }
             }
-            return Map.copyOf(result);
-        });
+        }
+        return Map.copyOf(result);
     }
 
     private static Snapshot decode(String pipeline, String id, Document row) {

@@ -15,7 +15,20 @@ public record PipelinePreviewRequest(
         String sampleId,
         String candidateHash,
         List<String> canonicalResources,
-        Instant deadline) implements Serializable {
+        Instant deadline,
+        DraftModelSelection draftModel) implements Serializable {
+
+    public record DraftModelSelection(String nodeId, long revision) implements Serializable {
+        public DraftModelSelection {
+            requireText(nodeId, "nodeId");
+            if (revision < 1) throw new IllegalArgumentException("draft model revision must be positive");
+        }
+    }
+
+    public PipelinePreviewRequest(String runId, String principal, String pipelineId, String outputId, int rootLimit,
+            String sampleId, String candidateHash, List<String> canonicalResources, Instant deadline) {
+        this(runId, principal, pipelineId, outputId, rootLimit, sampleId, candidateHash, canonicalResources, deadline, null);
+    }
 
     private static final long serialVersionUID = 1L;
 

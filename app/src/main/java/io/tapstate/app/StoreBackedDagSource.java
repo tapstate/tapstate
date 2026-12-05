@@ -757,6 +757,11 @@ final class StoreBackedDagSource implements DagSource {
     /** Builds the official topology with finite sources and run-scoped, no-external-write sinks. */
     DAG previewDag(PipelineResource pipeline, String sampleMap,
             String materializerMap, DagTraceBinding trace, String previewExecutionId) {
+        return previewDag(pipeline, sampleMap, materializerMap, trace, previewExecutionId, null);
+    }
+
+    DAG previewDag(PipelineResource pipeline, String sampleMap, String materializerMap, DagTraceBinding trace,
+            String previewExecutionId, DraftPreviewModels editModels) {
         if (pipeline.transforms() != null
                 && pipeline.transforms().stream().anyMatch(step -> AggregateSteps.of(step) != null)) {
             // A preview keeps no state behind it, and an aggregate step has nowhere else to keep its groups.
@@ -768,8 +773,8 @@ final class StoreBackedDagSource implements DagSource {
         Set<String> stepIds = stepIds(pipeline);
         Map<String, SourceVertex> sourceTables = sourceTablesByName(vertices);
         Map<String, CompiledJoin> compiled = compiledJoins(pipeline, sourceTables);
-        Map<String, List<String>> outputKeys = previewTargetKeys(pipeline, vertices,
-                sourceKeyByTable, sourceKeysById, stepIds, compiled);
+        Map<String, List<String>> outputKeys = editModels == null ? previewTargetKeys(pipeline, vertices,
+                sourceKeyByTable, sourceKeysById, stepIds, compiled) : editModels.keys();
         boolean viewOutput = pipeline.view() instanceof ViewBlock.Inline;
         Map<String, List<String>> viewKeys = viewOutput ? outputKeys : Map.of();
         Map<String, List<String>> sinkKeys = outputKeys;
