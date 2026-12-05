@@ -45,24 +45,43 @@ public final class JsOutputAnalysis {
     private static final Field NULL = new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NULL_ONLY, null);
     private static final Field UNKNOWN = new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.MAY_BE_NULL, null);
 
-    /** Parse once for a set of possible event/image combinations. */
+    @FunctionalInterface
+    public interface Prepared {
+        List<Analysis> analyze(List<Event> events);
+    }
+
     public static List<Analysis> analyze(String script, List<Event> events) {
-        if (events.size() > 16) throw new IllegalArgumentException("too many input event variants");
-        JsModelParser.Functions functions;
+        return prepare(script).analyze(events);
+    }
+
+    /** One parse and scope walk can serve distinct table models captured by the same edit. */
+    public static Prepared prepare(String script) {
         try {
-            functions = JsModelParser.parse(script);
+            var functions = JsModelParser.parse(script);
+            var process = Function.of(functions.process(), false);
+            var filter = functions.filter() == null ? null : Function.of(functions.filter(), true);
+            return events -> {
+                checkEventCount(events);
+                var results = new ArrayList<Analysis>();
+                for (var event : events) {
+                    try {
+                        results.add(new JsOutputAnalysis(event).run(functions, process, filter));
+                    } catch (JsModelParser.Refused problem) {
+                        results.add(refused(problem));
+                    }
+                }
+                return List.copyOf(results);
+            };
         } catch (JsModelParser.Refused problem) {
-            return java.util.Collections.nCopies(events.size(), refused(problem));
+            return events -> {
+                checkEventCount(events);
+                return java.util.Collections.nCopies(events.size(), refused(problem));
+            };
         }
-        var results = new ArrayList<Analysis>();
-        for (var event : events) {
-            try {
-                results.add(new JsOutputAnalysis(event).run(functions));
-            } catch (JsModelParser.Refused problem) {
-                results.add(refused(problem));
-            }
-        }
-        return List.copyOf(results);
+    }
+
+    private static void checkEventCount(List<Event> events) {
+        if (events.size() > 16) throw new IllegalArgumentException("too many input event variants");
     }
 
     private static Analysis refused(JsModelParser.Refused problem) {
@@ -155,14 +174,13 @@ public final class JsOutputAnalysis {
         }
     }
 
-    private Analysis run(JsModelParser.Functions functions) {
+    private Analysis run(JsModelParser.Functions functions, Function process, Function filter) {
         var initial = new Path(shape(event.before()), shape(event.after()));
         List<Path> active = List.of(initial);
         boolean canDrop = false;
-        if (functions.filter() != null) {
-            var filter = functions.filter();
+        if (filter != null) {
             var passing = new ArrayList<Path>();
-            for (var path : walk(filter.getBody(), active, Function.of(filter, true))) {
+            for (var path : walk(functions.filter().getBody(), active, filter)) {
                 if (!path.ended || !Boolean.TRUE.equals(path.filterVerdict)) canDrop = true;
                 if (path.ended && !Boolean.FALSE.equals(path.filterVerdict)) {
                     path.ended = false;
@@ -172,8 +190,7 @@ public final class JsOutputAnalysis {
             }
             active = passing;
         }
-        var process = functions.process();
-        var finished = walk(process.getBody(), active, Function.of(process, false));
+        var finished = walk(functions.process().getBody(), active, process);
         int min = canDrop || finished.isEmpty() ? 0 : Integer.MAX_VALUE;
         int max = 0;
         for (var path : finished) {

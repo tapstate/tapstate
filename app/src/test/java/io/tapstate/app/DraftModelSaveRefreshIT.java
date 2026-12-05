@@ -413,6 +413,7 @@ class DraftModelSaveRefreshIT {
                 assertThat(row.get("modelId")).isNull();
             });
             verifyCompoundIdentity(http, base, token, store, path);
+            verifyScriptOutputs(http, base, token, store, path);
             verifyFinalTableSelection(http, base, token, path, firstItem.get("modelId"));
             verifyBatchedSourceReads(http, base, token, store, path);
             verifyBoundPreview(http, base, token, store, (String) firstOutput(right).get("modelId"));
@@ -451,6 +452,46 @@ class DraftModelSaveRefreshIT {
         assertThat(projected.get("candidateKeys")).isEqualTo(List.of());
         var unavailable = (Map<?, ?>) ((List<?>) projected.get("unavailableKeys")).getFirst();
         assertThat(unavailable.get("unavailable")).isEqualTo("INCOMPLETE_COMPONENTS");
+    }
+
+    private static void verifyScriptOutputs(java.net.http.HttpClient http, String base, String token, StorePort store, String path) throws Exception {
+        var fanout = candidate("billing", "js", Map.of("script", """
+                function process(r,c) {
+                    if (!r.after) return r;
+                    r.after.status = 'new';
+                    if (r.after.id) {
+                        c.emit(r);
+                        r.after.vip_code = null;
+                    }
+                    return r;
+                }
+                """));
+        var response = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, fanout);
+        assertThat(response.status()).as("%s", response.body()).isEqualTo(200);
+        var row = firstOutput(response);
+        String modelId = (String) row.get("modelId");
+        assertThat(store.draftModels().get("sync", Set.of(modelId)).get(modelId).ruleVersion()).isEqualTo(3);
+        var model = (Map<?, ?>) row.get("model");
+        var fields = (Map<?, ?>) model.get("fieldEvidence");
+        var vip = (Map<?, ?>) fields.get("vip_code");
+        assertThat(vip.get("presence")).isEqualTo("CONDITIONAL");
+        assertThat(vip.get("nullability")).isEqualTo("NULL_ONLY");
+        assertThat(((Map<?, ?>) fields.get("status")).get("presence")).isEqualTo("REQUIRED");
+        assertThat(model.get("candidateKeys")).isEqualTo(List.of());
+        var script = (Map<?, ?>) ((Map<?, ?>) model.get("scriptExits")).get("project");
+        assertThat(((Number) ((Map<?, ?>) script.get("INSERT")).get("maxEmissions")).intValue()).isEqualTo(2);
+        var repeat = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, fanout);
+        assertThat(firstOutput(repeat).get("modelId")).isEqualTo(row.get("modelId"));
+        assertThat(writeCommands(repeat)).isZero();
+
+        var invalid = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
+                candidate("billing", "js", Map.of("script", "function process( {")));
+        var unknown = (Map<?, ?>) firstOutput(invalid).get("model");
+        assertThat(unknown.get("fields")).isEqualTo(List.of());
+        var problems = (Map<?, ?>) ((Map<?, ?>) unknown.get("scriptExits")).get("project");
+        var insert = (Map<?, ?>) problems.get("INSERT");
+        assertThat(insert.get("diagnostic")).isEqualTo("SYNTAX");
+        assertThat(insert.get("detail").toString()).contains("line", "column");
     }
 
     private static void verifyFinalTableSelection(java.net.http.HttpClient http, String base, String token,
@@ -596,8 +637,12 @@ class DraftModelSaveRefreshIT {
     }
 
     private static Map<String, Object> candidate(String source, Map<String, ?> fields) {
+        return candidate(source, "map", Map.of("fields", fields));
+    }
+
+    private static Map<String, Object> candidate(String source, String type, Map<String, ?> config) {
         var graph = Map.of("nodes", List.of(Map.of("id", "s", "type", "source", "sourceId", source, "table", "orders"),
-                Map.of("id", "project", "type", "map", "config", Map.of("fields", fields)),
+                Map.of("id", "project", "type", type, "config", config),
                 Map.of("id", "target", "type", "target", "table", "archive_sales")),
                 "edges", List.of(Map.of("id", "1", "source", "s", "target", "project"), Map.of("id", "2", "source", "project", "target", "target")),
                 "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
@@ -611,7 +656,7 @@ class DraftModelSaveRefreshIT {
             try (var calls = countRules(counts)) {
                 return plan.deriveJson().get();
             }
-        });
+        }, plan.members(), plan.rule());
     }
 
     private static org.mockito.MockedStatic<NodeColumns> countRules(ConcurrentHashMap<String, AtomicInteger> counts) {

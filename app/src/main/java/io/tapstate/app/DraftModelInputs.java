@@ -3,6 +3,8 @@ package io.tapstate.app;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.adapters.transform.JsOutputAnalysis;
+import io.tapstate.core.dsl.JsNodeModel;
 import io.tapstate.core.dsl.NodeModelEvidence;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.SourceResource;
@@ -32,12 +34,17 @@ final class DraftModelInputs implements ArtifactStore {
     record Materialized(TargetTable table, NodeModelEvidence evidence) {}
 
     private final Map<List<String>, Materialized> materialized = new HashMap<>();
+    private final Map<String, JsOutputAnalysis.Prepared> scripts = new HashMap<>();
     private final Optional<String> managedSource;
 
     DraftModelInputs(ArtifactStore artifacts, SchemaStore schemas) {
         this.artifacts = artifacts;
         this.schemas = schemas;
         this.managedSource = artifacts.managedDefaultSourceId();
+    }
+
+    List<JsNodeModel.Analysis> analyzeScript(String script, List<JsNodeModel.Event> events) {
+        return scripts.computeIfAbsent(script, JsOutputAnalysis::prepare).analyze(events);
     }
 
     void captureDefinitions(java.util.Set<String> ids) {
@@ -78,7 +85,8 @@ final class DraftModelInputs implements ArtifactStore {
         model.put("table", table.name());
         // Nest describes embedded output properties which the physical root table does not declare.
         var fields = new LinkedHashMap<String, TargetField>();
-        table.fields().forEach(field -> fields.put(field.name(), field));
+        table.fields().stream().filter(field -> evidence.scripts().isEmpty() || evidence.fields().containsKey(field.name()))
+                .forEach(field -> fields.put(field.name(), field));
         evidence.fields().forEach((name, field) -> fields.computeIfAbsent(name,
                 ignored -> new TargetField(name, null, false, field.type())));
         model.put("fields", fields.values());
@@ -86,6 +94,7 @@ final class DraftModelInputs implements ArtifactStore {
         model.put("fieldEvidence", evidence.fields());
         model.put("candidateKeys", evidence.identities().stream().filter(key -> key.unavailable() == null).toList());
         model.put("unavailableKeys", evidence.identities().stream().filter(key -> key.unavailable() != null).toList());
+        if (!evidence.scripts().isEmpty()) model.put("scriptExits", evidence.scripts());
         if (evidence.uncertainty() != null) model.put("modelUncertainty", evidence.uncertainty());
         model.put("physicalModelFingerprint", physicalFingerprint);
         model.put("sourceTables", sourceTables);

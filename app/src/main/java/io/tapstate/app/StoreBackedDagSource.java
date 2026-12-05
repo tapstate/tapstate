@@ -681,15 +681,15 @@ final class StoreBackedDagSource implements DagSource {
         var bindings = Set.copyOf(pipeline.sourceBindings());
         var edit = NodeModelDerivation.prepareEdit(pipeline, sources, bindings);
         var lineage = edit.streamDependencies(branch.outputs());
-        var streamModels = edit.evidenceStreams();
+        var streamModels = edit.evidenceStreams(inputs::analyzeScript);
         var fingerprints = new HashMap<String, String>();
         var logical = new HashMap<String, String>();
-        var js = new HashSet<String>();
+        var scripts = new HashSet<String>();
         for (Step step : pipeline.transforms()) {
             var isolated = new PipelineResource(pipeline.id(), null, List.of(io.tapstate.core.model.SourceRef.bare("input")),
                     List.of(step), null, null, null, null);
             logical.put(step.id(), CanonicalHash.of(isolated));
-            if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Js) js.add(step.id());
+            if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Js) scripts.add(step.id());
         }
         var result = new ArrayList<PlannedOutput>();
         for (var entry : renamed.entrySet()) {
@@ -717,9 +717,11 @@ final class StoreBackedDagSource implements DagSource {
             String physicalId = CanonicalHash.ofText(JsonWriter.write(physical));
             String fingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(physical, statements,
                     branch.outputs().stream().map(StoreBackedDagSource::referenceOf).toList())));
-            String diagnostic = missing ? "source-model-missing" : !java.util.Collections.disjoint(js, dependencies)
-                    ? "js-output-unknown" : null;
+            String diagnostic = missing ? "source-model-missing" : null;
             SourceVertex direct = origin;
+            var rule = java.util.Collections.disjoint(dependencies, scripts)
+                    ? io.tapstate.control.core.DraftModelRefresh.ModelRule.ORDERED_KEYS
+                    : io.tapstate.control.core.DraftModelRefresh.ModelRule.JAVASCRIPT;
             result.add(new PlannedOutput(output, fingerprint, diagnostic, diagnostic != null ? null : () -> {
                 var actual = inputs.materialize(fingerprint, stream, () -> {
                     TargetTable base;
@@ -746,7 +748,7 @@ final class StoreBackedDagSource implements DagSource {
                 var table = actual.table();
                 var target = new TargetTable(output.table(), table.fields(), table.indexes(), table.unwindIdentity());
                 return DraftModelInputs.render(target, actual.evidence(), physicalId, sourceTables);
-            }));
+            }, List.of(), rule));
         }
         if (renamed.isEmpty() || !unresolved.isEmpty()) {
             String diagnostic = unresolved.isEmpty() ? "unresolved-output" : unresolved.getFirst().code();
@@ -780,7 +782,8 @@ final class StoreBackedDagSource implements DagSource {
         var joins = compiledJoins(slice, sourceTablesByName(selected));
         var plans = new LinkedHashMap<String, io.tapstate.core.sql.JoinPlan>();
         joins.forEach((node, join) -> plans.put(node, join.plan()));
-        var result = NodeModelDerivation.deriveWithEvidence(slice, sources, Set.copyOf(slice.sourceBindings()), plans, false, constraints);
+        var result = NodeModelDerivation.deriveWithEvidence(slice, sources, Set.copyOf(slice.sourceBindings()), plans, false, constraints,
+                inputs::analyzeScript);
         throwResolutionFailures(result.derivation().resolutionFailures());
         var base = assembledTargets(slice, bases, selected, joins, result.derivation()).get(stream);
         var evidence = result.outputs().get(stream);

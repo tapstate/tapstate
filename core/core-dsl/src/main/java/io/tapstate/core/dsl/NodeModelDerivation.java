@@ -102,7 +102,7 @@ public final class NodeModelDerivation {
      */
     public static Result derive(PipelineResource pipeline, List<SourceNode> sourceNodes,
             Set<String> sourceIds, Map<String, JoinPlan> compiledJoins, boolean incompleteSources) {
-        return derive(pipeline, references(pipeline, sourceNodes, sourceIds), compiledJoins, incompleteSources, null, Map.of(), null);
+        return derive(pipeline, references(pipeline, sourceNodes, sourceIds), compiledJoins, incompleteSources, null, Map.of(), null, null);
     }
 
     public record EvidenceResult(Result derivation, Map<String, NodeModelEvidence> outputs) {
@@ -113,11 +113,17 @@ public final class NodeModelDerivation {
     public static EvidenceResult deriveWithEvidence(PipelineResource pipeline, List<SourceNode> sources,
             Set<String> sourceIds, Map<String, JoinPlan> joins, boolean incompleteSources,
             Map<String, List<NodeModelEvidence.SourceIdentity>> constraints) {
+        return deriveWithEvidence(pipeline, sources, sourceIds, joins, incompleteSources, constraints, null);
+    }
+
+    public static EvidenceResult deriveWithEvidence(PipelineResource pipeline, List<SourceNode> sources,
+            Set<String> sourceIds, Map<String, JoinPlan> joins, boolean incompleteSources,
+            Map<String, List<NodeModelEvidence.SourceIdentity>> constraints, JsNodeModel.Analyzer scripts) {
         var evidence = new LinkedHashMap<String, NodeModelEvidence>();
         for (var source : sources) {
             evidence.put(source.key(), NodeModelEvidence.source(source, constraints.getOrDefault(source.key(), List.of())));
         }
-        var result = derive(pipeline, references(pipeline, sources, sourceIds), joins, incompleteSources, null, Map.of(), evidence);
+        var result = derive(pipeline, references(pipeline, sources, sourceIds), joins, incompleteSources, null, Map.of(), evidence, scripts);
         return new EvidenceResult(result, evidence);
     }
 
@@ -197,7 +203,11 @@ public final class NodeModelDerivation {
         }
 
         public StreamEvidenceModels evidenceStreams() {
-            return evidenceStreamsFor(pipeline, graph);
+            return evidenceStreams(null);
+        }
+
+        public StreamEvidenceModels evidenceStreams(JsNodeModel.Analyzer scripts) {
+            return evidenceStreamsFor(pipeline, graph, scripts);
         }
 
         public StreamModels streamModels() {
@@ -226,7 +236,7 @@ public final class NodeModelDerivation {
             if (!Collections.disjoint(selected, unchangedInputs.keySet())) {
                 throw new IllegalArgumentException("a selected node cannot supply its previous output as input");
             }
-            return NodeModelDerivation.derive(pipeline, graph, compiledJoins, incompleteSources, selected, unchangedInputs, null);
+            return NodeModelDerivation.derive(pipeline, graph, compiledJoins, incompleteSources, selected, unchangedInputs, null, null);
         }
     }
 
@@ -236,7 +246,7 @@ public final class NodeModelDerivation {
 
     private static Result derive(PipelineResource pipeline, ReferenceGraph graph, Map<String, JoinPlan> compiledJoins,
             boolean incompleteSources, Set<String> selectedNodes, Map<String, NodeDerivation> unchangedInputs,
-            Map<String, NodeModelEvidence> evidence) {
+            Map<String, NodeModelEvidence> evidence, JsNodeModel.Analyzer scripts) {
         Objects.requireNonNull(compiledJoins, "compiledJoins");
         Map<String, NodeDerivation> derived = new LinkedHashMap<>(unchangedInputs);
         Map<String, Map<String, NodeColumns>> resolvedInputs = new LinkedHashMap<>();
@@ -272,7 +282,9 @@ public final class NodeModelDerivation {
                             DiagnosticKind.UNRESOLVED_PRODUCER, "nest root is not among the resolved inputs", step.id(), null)));
                     continue;
                 }
-                NodeColumns authored = NodeColumns.of(step.id(), step.body(), resolved.inputs(), join);
+                StreamOutput scripted = scripts != null && step.body() instanceof TransformBody.Js js
+                        ? JsStreamModel.derive(step.id(), js.script(), resolved.inputs(), resolved.evidence(), scripts) : null;
+                NodeColumns authored = scripted == null ? NodeColumns.of(step.id(), step.body(), resolved.inputs(), join) : scripted.columns();
                 boolean inherited = !authored.known();
                 NodeColumns output = inherited ? NodeColumns.merged(resolved.inputs().values()) : authored;
                 List<Diagnostic> diagnostics = new ArrayList<>(resolved.diagnostics());
@@ -282,7 +294,8 @@ public final class NodeModelDerivation {
                     diagnostics.add(diagnostic(step.id(), null, DiagnosticKind.UNKNOWN_OUTPUT,
                             authored.unknownBecause(), step.id(), null));
                 }
-                if (evidence != null) evidence.put(step.id(), NodeModelEvidence.transform(step.id(), step.body(), authored, resolved.evidence(), join));
+                if (evidence != null) evidence.put(step.id(), scripted == null
+                        ? NodeModelEvidence.transform(step.id(), step.body(), authored, resolved.evidence(), join) : scripted.evidence());
                 derived.put(step.id(), new NodeDerivation(output, authored, resolved.inputs(), step.body(), inherited, diagnostics));
                 progressed = true;
             }
@@ -365,12 +378,13 @@ public final class NodeModelDerivation {
 
     /** Reuse the captured reference index across stream selections. Shape and evidence advance in the same visit. */
     public static StreamEvidenceModels prepareEvidenceStreams(PipelineResource pipeline, List<SourceNode> sources, Set<String> sourceIds) {
-        return evidenceStreamsFor(pipeline, references(pipeline, sources, sourceIds));
+        return evidenceStreamsFor(pipeline, references(pipeline, sources, sourceIds), null);
     }
 
-    private static StreamEvidenceModels evidenceStreamsFor(PipelineResource pipeline, ReferenceGraph graph) {
+    private static StreamEvidenceModels evidenceStreamsFor(PipelineResource pipeline, ReferenceGraph graph, JsNodeModel.Analyzer scripts) {
+        var rules = scripts == null ? EVIDENCE : new EvidenceRules(scripts);
         return (stream, origin, terminal) -> {
-            var walk = new StreamDerivation<>(pipeline, graph, stream, origin, EVIDENCE);
+            var walk = new StreamDerivation<>(pipeline, graph, stream, origin, rules);
             return new StreamEvidenceResult(walk.inputs(terminal), distinctFailures(walk.failures));
         };
     }
@@ -428,7 +442,9 @@ public final class NodeModelDerivation {
         }
     };
 
-    private static final StreamRules<StreamOutput> EVIDENCE = new StreamRules<>() {
+    private static final EvidenceRules EVIDENCE = new EvidenceRules(null);
+
+    private record EvidenceRules(JsNodeModel.Analyzer scripts) implements StreamRules<StreamOutput> {
         @Override public StreamOutput merge(List<StreamOutput> inputs) {
             if (inputs.size() == 1) return inputs.getFirst();
             var columns = NodeColumns.merged(inputs.stream().map(StreamOutput::columns).toList());
@@ -449,10 +465,13 @@ public final class NodeModelDerivation {
                 inputs.put(name, input.columns());
                 evidence.add(new NodeModelEvidence.Input(name, input.evidence()));
             });
+            if (scripts != null && step.body() instanceof TransformBody.Js js) {
+                return JsStreamModel.derive(step.id(), js.script(), inputs, evidence, scripts);
+            }
             var output = NodeColumns.of(step.id(), step.body(), inputs, null);
             return new StreamOutput(output, NodeModelEvidence.transform(step.id(), step.body(), output, evidence, null));
         }
-    };
+    }
 
     private static final class StreamDerivation<T> {
         private final PipelineResource pipeline;

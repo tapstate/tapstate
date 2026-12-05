@@ -67,7 +67,7 @@ class SchemaRefreshAllNodesTest {
                   sync: [{ source: views }]
                 """;
         if (script) {
-            pipelineText = pipelineText.replace("transforms:\n", "transforms:\n  - { id: legacy_script, from: orders_src, type: js, script: 'function transform(record) { return record; }' }\n")
+            pipelineText = pipelineText.replace("transforms:\n", "transforms:\n  - { id: legacy_script, from: orders_src, type: js, script: 'function process(record) { return record; }' }\n")
                     .replace("id: mapped, from: orders_src", "id: mapped, from: legacy_script");
         }
         store.artifacts().save(parser.parse(pipelineText));
@@ -84,7 +84,20 @@ class SchemaRefreshAllNodesTest {
         var published = store.derivedSchemas().latest("shared_models", "mapped").orElseThrow();
         assertThat(published.schema()).containsKey("order_no").doesNotContainKey("id");
         var historicalScript = store.derivedSchemas().latest("shared_models", "legacy_script");
-        if (script) assertThat(historicalScript).get().extracting(DerivedSchema::derivedBy).isEqualTo("carried-through-1");
+        if (script) {
+            assertThat(historicalScript).get().extracting(DerivedSchema::derivedBy).isEqualTo("carried-through-1");
+            var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+            var saved = (io.tapstate.core.model.PipelineResource) store.artifacts().get("shared_models").orElseThrow();
+            var branch = new io.tapstate.control.core.PipelineDraftCompiler.ModelBranch(saved,
+                    List.of(io.tapstate.core.model.FromRef.literal("legacy_script")), null);
+            var plan = source.forDraftModels(inputs).draftModelOutputs("legacy_script", branch, inputs, null).getFirst();
+            var edit = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(plan.deriveJson().get());
+            assertThat(((Map<?, ?>) edit.get("fieldEvidence")).keySet()).isEqualTo(historicalScript.orElseThrow().schema().keySet());
+            var cases = (Map<?, ?>) ((Map<?, ?>) edit.get("scriptExits")).get("legacy_script");
+            assertThat(((Number) ((Map<?, ?>) cases.get("INSERT")).get("maxEmissions")).intValue()).isOne();
+            schemas.derive("shared_models");
+            assertThat(store.derivedSchemas().latest("shared_models", "legacy_script")).isEqualTo(historicalScript);
+        }
         assertThat(source.derivedNodesOf("shared_models").get("mapped").columns()).isEqualTo(published.schema());
         assertThat(store.derivedSchemas().latest("shared_models", "mapped")).contains(published);
         assertThat(store.derivedSchemas().pinned("shared_models", "mapped")).isEmpty();

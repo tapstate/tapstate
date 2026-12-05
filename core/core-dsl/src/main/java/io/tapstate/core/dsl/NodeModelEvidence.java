@@ -17,12 +17,19 @@ import java.util.Map;
 import java.util.Objects;
 
 /** Field provenance and row identity for an authored output. A candidate describes the source domain only. */
-public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> identities, Reason uncertainty) {
-    public enum Nullability { NON_NULL, MAY_BE_NULL, UNKNOWN }
+public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> identities, Reason uncertainty,
+        Map<String, Map<JsNodeModel.Case, ScriptExit>> scripts) {
+    public record ScriptExit(Integer minEmissions, Integer maxEmissions, JsNodeModel.Diagnostic diagnostic, String detail) {}
+
+    public NodeModelEvidence(Map<String, Field> fields, List<Candidate> identities, Reason uncertainty) {
+        this(fields, identities, uncertainty, Map.of());
+    }
+
+    public enum Nullability { NON_NULL, MAY_BE_NULL, NULL_ONLY, UNKNOWN }
     public enum Presence { REQUIRED, CONDITIONAL, UNKNOWN }
     public enum Kind { PRIMARY_KEY, UNIQUE_INDEX }
     public enum Reason { INCOMPLETE_COMPONENTS, NULLABILITY_UNPROVEN, PARTIAL_OR_UNVERIFIED_INDEX,
-        MULTIPLE_INPUTS, OPERATOR_IDENTITY_UNPROVEN, PARTIAL_EMBED_MODEL, ELEMENT_UNIQUENESS_UNPROVEN, UNKNOWN_OUTPUT }
+        MULTIPLE_INPUTS, OPERATOR_IDENTITY_UNPROVEN, PARTIAL_EMBED_MODEL, ELEMENT_UNIQUENESS_UNPROVEN, UNKNOWN_OUTPUT, JS_PARTIAL, JS_NO_ROWS }
 
     public record Origin(String source, String table, String field) {}
     public record Field(TapstateType type, Nullability nullability, Presence presence, Origin origin) {}
@@ -61,6 +68,9 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
     public NodeModelEvidence {
         fields = Collections.unmodifiableMap(new LinkedHashMap<>(fields));
         identities = List.copyOf(identities);
+        var exits = new LinkedHashMap<String, Map<JsNodeModel.Case, ScriptExit>>();
+        scripts.forEach((name, rows) -> exits.put(name, Map.copyOf(rows)));
+        scripts = Collections.unmodifiableMap(exits);
     }
 
     public static NodeModelEvidence source(NodeModelDerivation.SourceNode source, List<SourceIdentity> constraints) {
@@ -84,8 +94,23 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
     record Input(String name, NodeModelEvidence model) {}
 
     static NodeModelEvidence transform(String node, Object operator, NodeColumns output, List<Input> named, JoinPlan join) {
+        var derived = transfer(node, operator, output, named, join);
+        return withScriptHistory(derived, named);
+    }
+
+    static NodeModelEvidence withScriptHistory(NodeModelEvidence output, List<Input> inputs) {
+        if (inputs.stream().noneMatch(input -> !input.model.scripts.isEmpty())) return output;
+        var scripts = new LinkedHashMap<String, Map<JsNodeModel.Case, ScriptExit>>();
+        inputs.forEach(input -> scripts.putAll(input.model.scripts));
+        scripts.putAll(output.scripts);
+        return new NodeModelEvidence(output.fields, output.identities, output.uncertainty, scripts);
+    }
+
+    private static NodeModelEvidence transfer(String node, Object operator, NodeColumns output, List<Input> named, JoinPlan join) {
         var inputs = named.stream().map(Input::model).toList();
         if (!output.known()) return unknown();
+        if (inputs.size() == 1 && inputs.getFirst().uncertainty == Reason.JS_NO_ROWS
+                && !(operator instanceof TransformBody.Aggregate)) return inputs.getFirst();
         if (operator instanceof TransformBody.Nest nest) return nested(nest, named);
         if (operator instanceof TransformBody.Join && join != null) return joined(join, named);
         if (inputs.size() == 1 && operator instanceof TransformBody.Unwind unwind) {
@@ -243,7 +268,7 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
                 source == null ? Reason.OPERATOR_IDENTITY_UNPROVEN : source.uncertainty);
     }
 
-    private static List<Candidate> project(List<Candidate> input, Map<String, List<String>> copies) {
+    static List<Candidate> project(List<Candidate> input, Map<String, List<String>> copies) {
         var result = new ArrayList<Candidate>();
         for (var key : input) {
             var ordered = key.outputNames.stream().map(component -> component.stream()
