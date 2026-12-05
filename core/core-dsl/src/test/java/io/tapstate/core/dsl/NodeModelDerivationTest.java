@@ -163,10 +163,20 @@ class NodeModelDerivationTest {
         var node = derive(graph, List.of(left, right));
         assertThat(node.models().get("union").columns()).containsEntry("amount", "DECIMAL NULL").containsEntry("name", "STRING NULL");
 
-        var leftResult = NodeModelDerivation.streamInputs(graph, List.of(left, right), Set.of("left", "right"),
-                left.stream(), left.model(), FromClause.list(FromRef.literal("renamed")));
-        var rightResult = NodeModelDerivation.streamInputs(graph, List.of(left, right), Set.of("left", "right"),
-                right.stream(), right.model(), FromClause.list(FromRef.literal("renamed")));
+        var sources = List.of(left, right);
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        var counted = new java.util.AbstractList<NodeModelDerivation.SourceNode>() {
+            @Override public NodeModelDerivation.SourceNode get(int index) {
+                reads.incrementAndGet();
+                return sources.get(index);
+            }
+            @Override public int size() { return sources.size(); }
+        };
+        var models = NodeModelDerivation.prepareStreams(graph, counted, Set.of("left", "right"));
+        var terminal = FromClause.list(FromRef.literal("renamed"));
+        var leftResult = models.inputs(left.stream(), left.model(), terminal);
+        var rightResult = models.inputs(right.stream(), right.model(), terminal);
+        assertThat(reads.get()).isEqualTo(sources.size());
         assertThat(leftResult.inputs()).hasSize(1);
         assertThat(leftResult.inputs().get("0").columns()).containsExactlyInAnyOrderEntriesOf(
                 Map.of("order_no", "INT64 NOT NULL", "amount", "DECIMAL NULL"));

@@ -183,19 +183,35 @@ public final class NodeModelDerivation {
      */
     public static StreamResult streamInputs(PipelineResource pipeline, List<SourceNode> sourceNodes,
             Set<String> sourceIds, String stream, NodeColumns origin, FromClause terminal) {
-        var derivation = new StreamDerivation(pipeline, references(pipeline, sourceNodes, sourceIds), stream, origin);
-        return new StreamResult(derivation.inputs(terminal), distinctFailures(derivation.failures));
+        return prepareStreams(pipeline, sourceNodes, sourceIds).inputs(stream, origin, terminal);
+    }
+
+    /** One source index for all terminal streams of a captured graph. Each stream gets its own walk. */
+    @FunctionalInterface
+    public interface StreamModels {
+        StreamResult inputs(String stream, NodeColumns origin, FromClause terminal);
+    }
+
+    public static StreamModels prepareStreams(PipelineResource pipeline, List<SourceNode> sources,
+            Set<String> sourceIds) {
+        ReferenceGraph graph = references(pipeline, sources, sourceIds);
+        return (stream, origin, terminal) -> {
+            var walk = new StreamDerivation(pipeline, graph, stream, origin);
+            return new StreamResult(walk.inputs(terminal), distinctFailures(walk.failures));
+        };
     }
 
     private static ReferenceGraph references(PipelineResource pipeline, List<SourceNode> sources, Set<String> sourceIds) {
         Map<String, SourceNode> vertices = new LinkedHashMap<>();
         Map<String, List<String>> keysBySource = new LinkedHashMap<>();
         Map<String, List<String>> keysByTable = new LinkedHashMap<>();
+        Map<String, List<String>> keysByBinding = new LinkedHashMap<>();
         for (SourceNode source : sources) {
             if (vertices.putIfAbsent(source.key(), source) != null) {
                 throw new IllegalArgumentException("duplicate captured source vertex: " + source.key());
             }
             keysBySource.computeIfAbsent(source.sourceId(), ignored -> new ArrayList<>()).add(source.key());
+            keysByBinding.computeIfAbsent(source.binding(), ignored -> new ArrayList<>()).add(source.key());
             keysByTable.computeIfAbsent(source.table(), ignored -> new ArrayList<>()).add(source.key());
         }
         Set<String> declared = new LinkedHashSet<>(sourceIds);
@@ -203,7 +219,7 @@ public final class NodeModelDerivation {
             declared.add(source.id());
             declared.add(source.binding());
         });
-        return new ReferenceGraph(vertices, keysBySource, keysByTable, sourceKeysByBinding(sources), declared, stepIds(pipeline));
+        return new ReferenceGraph(vertices, keysBySource, keysByTable, keysByBinding, declared, stepIds(pipeline));
     }
 
     private record ReferenceGraph(Map<String, SourceNode> vertices, Map<String, List<String>> keysBySource,
@@ -286,15 +302,6 @@ public final class NodeModelDerivation {
             }
             return inputs;
         }
-    }
-
-    /** Resolved source ids and aliases remain bound to their own source vertices. */
-    private static Map<String, List<String>> sourceKeysByBinding(List<SourceNode> vertices) {
-        Map<String, List<String>> keys = new LinkedHashMap<>();
-        for (SourceNode source : vertices) {
-            keys.computeIfAbsent(source.binding(), ignored -> new ArrayList<>()).add(source.key());
-        }
-        return keys;
     }
 
     private static InputResolution inputs(String nodeId, List<InputRef> refs,

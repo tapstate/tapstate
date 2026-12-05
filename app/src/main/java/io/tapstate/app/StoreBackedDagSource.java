@@ -1625,24 +1625,28 @@ final class StoreBackedDagSource implements DagSource {
     private Map<String, TargetTable> publishedTargets(
             PipelineResource pipeline, FromClause from, Set<String> streams,
             Map<String, TargetTable> bases, Set<String> assemblies, Map<String, SourceVertex> sourceVertices,
-            Map<String, String> sourceKeyByTable, Map<String, List<String>> sourceKeysById,
-            Set<String> stepIds, Function<SourceVertex, NodeColumns> sourceColumns) {
-        var graph = new StreamGraph(pipeline, sourceVertices, sourceKeyByTable, sourceKeysById, stepIds);
+            Function<SourceVertex, NodeColumns> sourceColumns) {
+        var models = NodeModelDerivation.prepareStreams(pipeline, capturedSources(sourceVertices, ignored -> null),
+                Set.copyOf(pipeline.sourceBindings()));
+        Map<String, SourceVertex> sourcesByStream = new LinkedHashMap<>();
+        sourceVertices.values().forEach(vertex -> sourcesByStream.putIfAbsent(vertex.stream(), vertex));
         Map<String, TargetTable> published = new LinkedHashMap<>();
         for (String stream : streams) {
             TargetTable base = bases.get(stream);
             if (base != null) {
-                var target = publishedTarget(graph, from, stream, base, assemblies.contains(stream), sourceColumns);
+                SourceVertex vertex = sourcesByStream.get(stream);
+                NodeColumns original = assemblies.contains(stream) ? assembledColumns(base)
+                        : vertex == null ? null : sourceColumns.apply(vertex);
+                if (original == null) continue;
+                var target = publishedTarget(models, from, stream, base, assemblies.contains(stream), original);
                 if (target != null) published.put(stream, target);
             }
         }
         return published;
     }
 
-    private TargetTable publishedTarget(StreamGraph graph, FromClause from, String stream, TargetTable base,
-            boolean assembled, Function<SourceVertex, NodeColumns> sourceColumns) {
-        NodeColumns original = assembled ? assembledColumns(base) : atTheSource(stream, graph.vertices(), sourceColumns);
-        if (original == null) return null;
+    private TargetTable publishedTarget(NodeModelDerivation.StreamModels models, FromClause from, String stream,
+            TargetTable base, boolean assembled, NodeColumns original) {
         Map<String, io.tapstate.core.common.NumericType> numbers = new LinkedHashMap<>();
         Map<String, io.tapstate.core.common.StringType> strings = new LinkedHashMap<>();
         Map<String, String> legacyDecimals = new LinkedHashMap<>();
@@ -1655,9 +1659,7 @@ final class StoreBackedDagSource implements DagSource {
         }
         var origin = original.withNumericTypes(numbers).withStringTypes(strings)
                 .withLegacyDecimalDeclarations(legacyDecimals);
-        var streamModel = NodeModelDerivation.streamInputs(graph.pipeline(),
-                capturedSources(graph.vertices(), ignored -> null),
-                Set.copyOf(graph.pipeline().sourceBindings()), stream, origin, from);
+        var streamModel = models.inputs(stream, origin, from);
         throwResolutionFailures(streamModel.resolutionFailures());
         var inputs = streamModel.inputs();
         if (inputs.isEmpty()) return null;
@@ -1784,7 +1786,8 @@ final class StoreBackedDagSource implements DagSource {
                 compiled.put(step.id(), compileJoin(inline, join, sourceTablesByName(vertices), steps));
             }
         }
-        recordStepSchemas(pipelineId, deriveSteps(pipeline, vertices, compiled, copied, incomplete));
+        StepDerivations result = compiled.isEmpty() ? captured : deriveSteps(pipeline, vertices, compiled, copied, incomplete);
+        recordStepSchemas(pipelineId, result);
     }
 
     /** Keep publication's derivation local until all changes can share the original write fence. */
@@ -2064,21 +2067,6 @@ final class StoreBackedDagSource implements DagSource {
         String worked = produced.columns().get(column);
         return declared != null && worked != null
                 && JoinSchemaDrift.typeOf(declared) != JoinSchemaDrift.typeOf(worked);
-    }
-
-    /**
-     * This pipeline's own copy of what the source declared for one table it reads, or null where
-     * nothing has been copied yet. One vertex is one table, so the table name finds it.
-     */
-    private NodeColumns atTheSource(
-            String table, Map<String, SourceVertex> sourceVertices,
-            Function<SourceVertex, NodeColumns> sourceColumns) {
-        for (SourceVertex vertex : sourceVertices.values()) {
-            if (vertex.stream().equals(table)) {
-                return sourceColumns.apply(vertex);
-            }
-        }
-        return null;
     }
 
     /**
@@ -4187,7 +4175,7 @@ final class StoreBackedDagSource implements DagSource {
                 sourceKeysById, vertices, steps);
         if (!streams.isEmpty()) {
             targets.putAll(publishedTargets(pipeline, from, streams, targets, assembled.keySet(),
-                    vertices, sourceKeyByTable, sourceKeysById, steps, sourceColumns));
+                    vertices, sourceColumns));
         }
         Set<String> landed = landing(pipelineId, streams, targets,
                 passedOnStreams(pipeline, sourceKeyByTable, sourceKeysById, vertices, steps));
