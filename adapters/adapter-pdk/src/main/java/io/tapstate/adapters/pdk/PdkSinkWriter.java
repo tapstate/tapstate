@@ -430,6 +430,9 @@ final class PdkSinkWriter implements SinkWriter {
 
     private TapRecordEvent encode(Envelope env) {
         TargetTable target = projectedTarget(env.src(), targets.get(env.src()));
+        if (target != null && target.matchFields() != null && PdkTargetIdentityPlanner.hasFlexibleColumns(connector.connectorId())) {
+            requireImmutableDocumentId(target, env);
+        }
         var fields = target == null ? Map.<String, io.tapdata.entity.schema.TapField>of()
                 : tableModel(env.src(), target).write().getNameFieldMap();
         if (target != null && target.hasDeferredDecimal()) {
@@ -438,6 +441,17 @@ final class PdkSinkWriter implements SinkWriter {
                     PdkDeferredDecimal.fields(target, fields, env.after()));
         }
         return (TapRecordEvent) TapEventCodec.encode(env, connector.conversions(), fields);
+    }
+
+    /** Validate the whole batch before the connector can apply the preceding writes or modifier. */
+    private void requireImmutableDocumentId(TargetTable target, Envelope row) {
+        boolean changesId = row.op() == Op.UPDATE && row.before() != null && row.after() != null
+                && row.before().containsKey("_id") && row.after().containsKey("_id")
+                && !java.util.Objects.deepEquals(row.before().get("_id"), row.after().get("_id"));
+        if (!changesId && (row.op() == Op.DELETE || row.removed().isEmpty()
+                || row.removed().stream().noneMatch(field -> field.equals("_id") || field.startsWith("_id.")))) return;
+        throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED, Map.of(
+                "connector", connector.connectorId(), "table", target.name(), "detail", "cannot change or remove immutable _id"), null);
     }
 
     /** Reforge a row envelope into an insert (append mode): the row's payload becomes an inserted row. */

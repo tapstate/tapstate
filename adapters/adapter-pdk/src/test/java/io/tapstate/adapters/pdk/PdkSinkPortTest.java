@@ -90,6 +90,31 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void refusesDocumentIdMutationsBeforeAnySelectedBatchWrite(@TempDir Path dir) throws Throwable {
+        var jar = Synthetic.countingSink(dir);
+        var ref = provisioner(jar, "synthetic.CountingSink").resolve("demo");
+        var target = new TargetTable("orders", List.of(new TargetField("number", "int", true)), List.of(), null, List.of("number"));
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var connection = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        try (var writer = new PdkSinkWriter(connection, (context, events, table, result) -> {
+            calls.incrementAndGet();
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>((long) events.size(), 0L, 0L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, target)) {
+            var current = Map.<String,Object>of("number", 1, "_id", "old");
+            var ordinary = Envelope.update(1L, "orders", current, current, null);
+            var changed = Envelope.update(2L, "orders", current, Map.of("number", 1, "_id", "new"), null);
+            for (var event : List.of(ordinary.withRemoved(java.util.Set.of("_id")),
+                    ordinary.withRemoved(java.util.Set.of("_id.child")), changed)) {
+                assertThatThrownBy(() -> await(writer, List.of(ordinary, event)))
+                        .hasStackTraceContaining("cannot change or remove immutable _id");
+                assertThat(calls).hasValue(0);
+            }
+            await(writer, List.of(ordinary.withRemoved(java.util.Set.of("profile._id", "_id_label"))));
+            assertThat(calls).hasValue(1);
+        }
+    }
+
+    @Test
     void creationAndRepeatedWritesUseTheirOwnKeys(@TempDir Path dir) throws Throwable {
         var jar = Synthetic.countingSink(dir);
         var connector = PdkConnector.open("demo", provisioner(jar, "synthetic.CountingSink").resolve("demo"), Map.of());
