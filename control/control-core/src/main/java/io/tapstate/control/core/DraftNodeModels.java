@@ -65,6 +65,7 @@ public final class DraftNodeModels {
         for (var plan : selected) plans.put(plan.modelId(), plan);
         var found = new LinkedHashMap<>(store.get(pipeline, plans.keySet()));
         var results = new ArrayList<Item>();
+        var inProgress = new java.util.HashSet<String>();
         for (var entry : plans.entrySet()) {
             var plan = entry.getValue();
             if (plan.diagnostic() != null) {
@@ -73,19 +74,18 @@ public final class DraftNodeModels {
                 var snapshot = found.get(entry.getKey());
                 if (snapshot == null) {
                     if (!found.keySet().containsAll(plan.members())) {
-                        results.add(item(plan.output(), Phase.BLOCKED, plan.inputFingerprint(), null, "member-model-unavailable"));
+                        boolean waiting = plan.members().stream().anyMatch(inProgress::contains);
+                        results.add(item(plan.output(), waiting ? Phase.DERIVING : Phase.BLOCKED, plan.inputFingerprint(),
+                                null, waiting ? null : "member-model-unavailable"));
                         continue;
                     }
-                    String json;
-                    try {
-                        json = plan.members().isEmpty() ? plan.deriveJson().get() : DraftTableModels.render(plan, found);
-                    } catch (RuntimeException failure) {
-                        results.add(item(plan.output(), Phase.FAILED, plan.inputFingerprint(), null,
-                                DraftModelRefresh.failureCode(failure)));
+                    var result = DraftModelComputation.run(store, pipeline, plan, () -> found);
+                    if (result.phase() != Phase.READY) {
+                        if (result.phase() == Phase.DERIVING) inProgress.add(entry.getKey());
+                        results.add(item(plan.output(), result.phase(), plan.inputFingerprint(), null, result.diagnostic()));
                         continue;
                     }
-                    snapshot = plan.snapshot(entry.getKey(), json);
-                    store.put(pipeline, snapshot);
+                    snapshot = result.snapshot();
                     found.put(entry.getKey(), snapshot);
                 }
                 results.add(item(plan.output(), Phase.READY, plan.inputFingerprint(), snapshot, null));

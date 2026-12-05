@@ -140,6 +140,32 @@ class MongoCacheDerivedSchemaStoreIT {
         });
     }
 
+    @Test void sharedDraftCalculationsAdmitOneWorkerAndFenceExpiredAttempts() {
+        withFixture(f -> {
+            var one = f.domain.draftModels(BUSINESS, ACTIVE);
+            var two = f.domain.draftModels(BUSINESS, ACTIVE);
+            var snapshot = new DraftModelStore.Snapshot("4".repeat(64), "target", "orders", "directory", "a".repeat(64), 1, "{}");
+            String id = snapshot.modelId();
+            UUID first = UUID.randomUUID(), second = UUID.randomUUID();
+            var lease = Duration.ofMinutes(2);
+            assertThat(one.claim("p", id, first, lease)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(two.claim("p", id, second, lease)).isEqualTo(DraftModelStore.Claim.BUSY);
+            assertThat(two.get("p", Set.of(id))).isEmpty();
+            assertThat(two.existing("p", Set.of(id))).isEmpty();
+            assertThat(two.complete("p", snapshot, second)).isFalse();
+            // A crashed worker cannot release its slot. Move only its existing expiry into the past.
+            assertThat(f.rows().updateOne(new Document("calculation.attempt", first.toString()),
+                    new Document("$set", new Document("calculation.until", Date.from(Instant.EPOCH)))).getMatchedCount()).isOne();
+            assertThat(two.claim("p", id, second, lease)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(one.complete("p", snapshot, first)).isFalse();
+            assertThat(one.release("p", id, first)).isFalse();
+            assertThat(two.complete("p", snapshot, second)).isTrue();
+            assertThat(one.claim("p", id, first, lease)).isEqualTo(DraftModelStore.Claim.READY);
+            assertThat(two.release("p", id, second)).isFalse();
+            assertThat(one.get("p", Set.of(id))).containsEntry(id, snapshot);
+        });
+    }
+
     @Test void aStartupBatchPinsTheVersionsItRecords() {
         withFixture(f -> {
             var store = f.writer();

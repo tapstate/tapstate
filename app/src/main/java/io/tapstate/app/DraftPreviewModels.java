@@ -27,7 +27,7 @@ record DraftPreviewModels(List<DraftNodeModels.Item> outputs, Map<String, List<S
     }
 
     static DraftPreviewModels capture(StorePort store, StoreBackedDagSource source, DraftModelInputs inputs,
-            PipelineResource selected, String outputId, DraftModelSelection selection) {
+            PipelineResource selected, String outputId, DraftModelSelection selection, Runnable checkActive) throws InterruptedException {
         String id = selected.id();
         var draft = store.drafts().get(id).orElseThrow(() -> new TapstateException(PipelineDraftError.NOT_FOUND, Map.of("id", id), null));
         if (draft.revision() != selection.revision()) throw new TapstateException(PipelineDraftError.REVISION_CONFLICT, Map.of("id", id), null);
@@ -48,7 +48,16 @@ record DraftPreviewModels(List<DraftNodeModels.Item> outputs, Map<String, List<S
         var upstream = new PipelineResource(id, null, selected.sources(), selected.transforms() == null ? List.of() : selected.transforms(),
                 null, null, null, null);
         var plans = source.draftModelOutputs(selection.nodeId(), new ModelBranch(upstream, refs, rename), inputs);
-        var rows = DraftNodeModels.materialize(store.draftModels(), id, plans);
+        var models = store.draftModels();
+        var rows = DraftNodeModels.materialize(models, id, plans);
+        long delayMillis = 100;
+        while (rows.stream().anyMatch(row -> row.phase() == Phase.DERIVING)) {
+            checkActive.run();
+            Thread.sleep(delayMillis);
+            checkActive.run();
+            delayMillis = Math.min(1000, delayMillis * 2);
+            rows = DraftNodeModels.materialize(models, id, plans);
+        }
         var keys = new LinkedHashMap<String, List<String>>();
         for (var row : rows) {
             if (row.phase() != Phase.READY) throw refused("draft output model unavailable: " + row.diagnostic());

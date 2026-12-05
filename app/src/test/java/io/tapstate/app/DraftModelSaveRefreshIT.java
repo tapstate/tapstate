@@ -70,6 +70,47 @@ class DraftModelSaveRefreshIT {
         }
     }
 
+    @Test void twoQueriesAndASavedRefreshShareOneActualColdCalculation() throws Exception {
+        try (var left = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("shared_draft"),
+                     null, Duration.ofSeconds(5), "draft-calculation-one"));
+             var right = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("shared_draft"),
+                     null, Duration.ofSeconds(5), "draft-calculation-two"));
+             var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            left.verify();
+            right.verify();
+            var store1 = new MongoStorePort(left, "shared_draft_state").draftModels();
+            var store2 = new MongoStorePort(right, "shared_draft_state").draftModels();
+            var started = new java.util.concurrent.CountDownLatch(1);
+            var allowFinish = new java.util.concurrent.CountDownLatch(1);
+            var calls = new AtomicInteger();
+            var plan = new PlannedOutput(new DraftModelStore.Output("target", "archive", "orders"), "e".repeat(64), null, () -> {
+                calls.incrementAndGet();
+                started.countDown();
+                try {
+                    if (!allowFinish.await(15, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("missing release");
+                } catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
+                return io.tapstate.core.common.JsonWriter.write(Map.of("fields", List.of()));
+            });
+            var plans = List.of(plan);
+            var first = executor.submit(() -> io.tapstate.control.core.DraftNodeModels.materialize(store1, "sync", plans));
+            try {
+                assertThat(started.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                var second = io.tapstate.control.core.DraftNodeModels.materialize(store2, "sync", plans);
+                assertThat(second.getFirst().phase()).isEqualTo(DraftModelStore.Phase.DERIVING);
+                var saved = new io.tapstate.control.core.DraftModelRefresh(store2, ignored -> plans, Clock.systemUTC());
+                assertThat(saved.refresh(draft(1, "orders"))).isNotNull();
+                assertThat(calls).hasValue(1);
+            } finally { allowFinish.countDown(); }
+            var modelId = first.get(10, java.util.concurrent.TimeUnit.SECONDS).getFirst().modelId();
+            assertThat(modelId).isEqualTo(plan.modelId());
+            var retry = new io.tapstate.control.core.DraftModelRefresh(store2, ignored -> plans,
+                    Clock.offset(Clock.systemUTC(), Duration.ofSeconds(2)));
+            assertThat(retry.refresh(draft(1, "orders"))).isNull();
+            assertThat(store2.readNodes("sync", 1, Set.of("target")).orElseThrow().models()).containsOnlyKeys(modelId);
+            assertThat(calls).hasValue(1);
+        }
+    }
+
     @Test void normalStartDerivesAndPinsCurrentFieldsWithAndWithoutAnEditSnapshot() {
         try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_start"),
                 null, Duration.ofSeconds(5), "draft-start-it"))) {
@@ -274,6 +315,7 @@ class DraftModelSaveRefreshIT {
             assertThat(firstOutput(repeated).get("modelId")).isEqualTo(firstOutput(right).get("modelId"));
             assertThat(writeCommands(repeated)).isZero();
             assertThat(commands(left, "update", "derived_schemas")).isOne();
+            assertThat(commands(left, "findAndModify", "derived_schemas")).isOne();
             assertThat(commands(left, "find", "source_schemas")).isEqualTo(2); // CACHE envelope and its field shard.
             assertThat(commands(repeated, "find", "pipeline_drafts")).isOne();
             verifyBoundPreview(http, base, token, store, (String) firstOutput(right).get("modelId"));

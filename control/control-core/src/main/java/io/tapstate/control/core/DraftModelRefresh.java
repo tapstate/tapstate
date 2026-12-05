@@ -120,24 +120,16 @@ public final class DraftModelRefresh {
                 var working = progress(plan, Phase.DERIVING, null, null, clock.instant().plus(LEASE));
                 if (!store.recordProgress(pipeline, generation, predecessor, working)) return clock.instant();
                 predecessor = working.version();
-                // Transient storage errors remain recoverable through the lease; only rule failures are terminal.
-                var members = plan.members().isEmpty() ? java.util.Map.<String, Snapshot>of()
-                        : store.get(pipeline, Set.copyOf(plan.members()));
-                String json;
-                try {
-                    json = plan.members().isEmpty() ? Objects.requireNonNull(plan.deriveJson().get())
-                            : DraftTableModels.render(plan, members);
-                } catch (RuntimeException failure) {
-                    // Scripts and connection details can appear in exception messages. Persist only a bounded code.
-                    var diagnostic = failureCode(failure);
-                    var failed = progress(plan, Phase.FAILED, null, diagnostic, null);
-                    observed.put(plan.output(), failed);
-                    if (!store.recordProgress(pipeline, generation, predecessor, failed)) {
-                        return clock.instant();
-                    }
+                var result = DraftModelComputation.run(store, pipeline, plan,
+                        () -> store.get(pipeline, Set.copyOf(plan.members())));
+                if (result.phase() != Phase.READY) {
+                    Instant retry = result.phase() == Phase.DERIVING ? clock.instant().plusSeconds(1) : null;
+                    var state = progress(plan, result.phase(), null, result.diagnostic(), retry);
+                    if (!store.recordProgress(pipeline, generation, predecessor, state)) return clock.instant();
+                    observed.put(plan.output(), state);
+                    if (retry != null && (nextVisit == null || retry.isBefore(nextVisit))) nextVisit = retry;
                     continue;
                 }
-                store.put(pipeline, plan.snapshot(entry.getKey(), json));
             }
             var ready = progress(plan, Phase.READY, entry.getKey(), null, null);
             observed.put(plan.output(), ready);

@@ -344,7 +344,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                 if (request.draftModel() != null) {
                     var inputs = new DraftModelInputs(snapshot, storePort.schemas());
                     dagSource = dagSource.forDraftModels(inputs);
-                    editModels = DraftPreviewModels.capture(storePort, dagSource, inputs, pruned, request.outputId(), request.draftModel());
+                    editModels = DraftPreviewModels.capture(storePort, dagSource, inputs, pruned, request.outputId(), request.draftModel(), this::checkActive);
                 }
                 executionPipeline = isolatedPipeline(pruned);
                 String sampleId = request.sampleId() == null ? request.runId() : request.sampleId();

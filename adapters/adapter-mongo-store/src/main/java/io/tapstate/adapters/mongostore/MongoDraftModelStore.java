@@ -5,6 +5,8 @@ import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.UpdateOptions;
+import com.mongodb.client.model.FindOneAndUpdateOptions;
+import com.mongodb.client.model.ReturnDocument;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.DraftModelStore;
 import io.tapstate.spi.store.IoError;
@@ -180,10 +182,78 @@ final class MongoDraftModelStore implements DraftModelStore {
         return new Document("node", output.node()).append("table", output.table()).append("stream", output.stream());
     }
 
+    private static Document body(Snapshot model) {
+        return new Document("node", model.node()).append("stream", model.stream()).append("table", model.targetTable())
+                .append("input", model.inputFingerprint()).append("rule", model.ruleVersion()).append("model", model.modelJson());
+    }
+
+    @Override public Claim claim(String pipelineId, String id, UUID attempt, java.time.Duration lease) {
+        if (lease.toMillis() < 1) throw new IllegalArgumentException("positive model lease required");
+        var identity = new Document("_id", key(pipelineId, id));
+        if (cache != null) identity.append("cacheScope", cache.scopeDocument());
+        var available = new Document("$and", List.of(missing("editModel"), new Document("$or", List.of(
+                missing("calculation"), new Document("$lte", List.of("$calculation.until", "$$NOW"))))));
+        var work = new Document("attempt", attempt.toString()).append("until",
+                new Document("$add", List.of("$$NOW", lease.toMillis())));
+        var set = new Document("calculation", new Document("$cond", List.of(available, work, "$calculation")));
+        var projection = new Document("editModel.rule", 1).append("calculation", 1).append("cacheScope", 1);
+        try {
+            return access(true, session -> {
+                Document row;
+                try {
+                    row = rows.findOneAndUpdate(session, identity, List.of(new Document("$set", set)),
+                            new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER).projection(projection));
+                } catch (com.mongodb.MongoWriteException conflict) {
+                    if (conflict.getError().getCode() == 11000) throw new ConcurrentInsert();
+                    throw conflict;
+                } catch (com.mongodb.MongoCommandException conflict) {
+                    if (conflict.getErrorCode() == 11000) throw new ConcurrentInsert();
+                    throw conflict;
+                }
+                return claimState(pipelineId, attempt, row);
+            });
+        } catch (ConcurrentInsert race) {
+            return access(false, session -> {
+                var row = rows.find(session, new Document("_id", key(pipelineId, id))).projection(projection).first();
+                // A winning attempt may already have failed and released its slot. The caller can retry.
+                return row == null ? Claim.BUSY : claimState(pipelineId, attempt, row);
+            });
+        }
+    }
+
+    private static Document missing(String field) {
+        return new Document("$eq", List.of(new Document("$type", "$" + field), "missing"));
+    }
+
+    private Claim claimState(String pipeline, UUID attempt, Document row) {
+        requireScope(row, pipeline);
+        if (row.get("editModel") instanceof Document ready && ready.get("rule") instanceof Integer) return Claim.READY;
+        if (row.get("calculation") instanceof Document work && work.get("until") instanceof Date
+                && work.get("attempt") instanceof String holder) {
+            return attempt.toString().equals(holder) ? Claim.ACQUIRED : Claim.BUSY;
+        }
+        throw invalid(pipeline);
+    }
+
+    private Document held(String pipeline, String id, UUID attempt) {
+        var filter = new Document("_id", key(pipeline, id)).append("calculation.attempt", attempt.toString())
+                .append("editModel", new Document("$exists", false));
+        if (cache != null) filter.append("cacheScope", cache.scopeDocument());
+        return filter;
+    }
+
+    @Override public boolean complete(String pipeline, Snapshot model, UUID attempt) {
+        var change = new Document("$set", new Document("editModel", body(model))).append("$unset", new Document("calculation", ""));
+        return access(true, session -> rows.updateOne(session, held(pipeline, model.modelId(), attempt), change).getMatchedCount() == 1);
+    }
+
+    @Override public boolean release(String pipeline, String id, UUID attempt) {
+        return access(true, session -> rows.deleteOne(session, held(pipeline, id, attempt)).getDeletedCount() == 1);
+    }
+
     @Override public void put(String pipelineId, Snapshot model) {
         Document key = key(pipelineId, model.modelId());
-        var body = new Document("node", model.node()).append("stream", model.stream()).append("table", model.targetTable())
-                .append("input", model.inputFingerprint()).append("rule", model.ruleVersion()).append("model", model.modelJson());
+        var body = body(model);
         var expected = new Document("_id", key).append("editModel", body);
         if (cache != null) expected = cache.stamp(expected);
         Document stored = expected;
@@ -242,7 +312,7 @@ final class MongoDraftModelStore implements DraftModelStore {
         var keys = new ArrayList<>(requested.keySet());
         for (int i = 0; i < keys.size(); i += KEYS_PER_QUERY) {
             List<Document> page = keys.subList(i, Math.min(i + KEYS_PER_QUERY, keys.size()));
-            var filter = new Document("_id", new Document("$in", page));
+            var filter = new Document("_id", new Document("$in", page)).append("editModel", new Document("$exists", true));
             try (var cursor = rows.find(session, filter).projection(projection).batchSize(64).iterator()) {
                 while (cursor.hasNext()) {
                     var row = cursor.next();

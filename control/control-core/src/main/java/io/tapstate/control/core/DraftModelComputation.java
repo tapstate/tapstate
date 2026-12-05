@@ -1,0 +1,44 @@
+package io.tapstate.control.core;
+
+import io.tapstate.control.core.DraftModelRefresh.PlannedOutput;
+import io.tapstate.spi.store.DraftModelStore;
+import io.tapstate.spi.store.DraftModelStore.Phase;
+import io.tapstate.spi.store.DraftModelStore.Snapshot;
+
+import java.time.Duration;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.Supplier;
+
+/** Candidate queries, saved refreshes and previews compete for the same immutable output only on a cache miss. */
+final class DraftModelComputation {
+    private static final Duration LEASE = Duration.ofMinutes(2);
+    record Result(Phase phase, Snapshot snapshot, String diagnostic) {}
+
+    static Result run(DraftModelStore store, String pipeline, PlannedOutput plan, Supplier<Map<String, Snapshot>> inputs) {
+        var id = plan.modelId();
+        var attempt = UUID.randomUUID();
+        var claim = store.claim(pipeline, id, attempt, LEASE);
+        if (claim == DraftModelStore.Claim.READY) {
+            var model = store.get(pipeline, Set.of(id)).get(id);
+            if (model != null) return new Result(Phase.READY, model, null);
+        }
+        if (claim != DraftModelStore.Claim.ACQUIRED) return new Result(Phase.DERIVING, null, null);
+
+        // A store failure propagates so a recovered worker can retry after expiry.
+        var members = plan.members().isEmpty() ? Map.<String, Snapshot>of() : inputs.get();
+        Snapshot model;
+        try {
+            String json = plan.members().isEmpty() ? plan.deriveJson().get() : DraftTableModels.render(plan, members);
+            model = plan.snapshot(id, json);
+        } catch (RuntimeException failure) {
+            if (store.release(pipeline, id, attempt)) {
+                return new Result(Phase.FAILED, null, DraftModelRefresh.failureCode(failure));
+            }
+            return new Result(Phase.DERIVING, null, null);
+        }
+        return store.complete(pipeline, model, attempt)
+                ? new Result(Phase.READY, model, null) : new Result(Phase.DERIVING, null, null);
+    }
+}

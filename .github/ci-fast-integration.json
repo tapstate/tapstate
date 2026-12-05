@@ -1,6 +1,7 @@
 [
   {"module": "e2e", "class": "io.tapstate.app.AStorageTestExplainsItsOriginalFailureIT", "method": "authenticationAndPermissionsHaveDifferentEvidenceForTheSameSetup"},
   {"module": "e2e", "class": "io.tapstate.e2e.AuthoringRequiresItsOriginalGlobalScopeIT"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStoreIT", "method": "sharedDraftCalculationsAdmitOneWorkerAndFenceExpiredAttempts"},
   {"module": "app", "class": "io.tapstate.app.DraftModelSaveRefreshIT"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSchemaStoreIT", "method": "discoveryFeedOnlyEmitsPublishedEnvelopesForTheCurrentCacheOwner"},
   {"module": "app", "class": "io.tapstate.app.AlertNotificationPlannerIT", "method": "aLongCloudEpisodeSendsFaultAndRecoveryEmail"},

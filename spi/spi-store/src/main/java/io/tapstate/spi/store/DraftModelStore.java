@@ -79,6 +79,13 @@ public interface DraftModelStore {
     /** Read the revision, selected per-stream status and referenced immutable snapshots in one store observation. */
     Optional<ReadView> readNodes(String pipelineId, long revision, Set<String> nodes);
 
+    enum Claim { ACQUIRED, BUSY, READY }
+
+    /** Expiry is measured by the database. A later attempt fences both completion and release. */
+    Claim claim(String pipelineId, String modelId, UUID attempt, java.time.Duration lease);
+    boolean complete(String pipelineId, Snapshot snapshot, UUID attempt);
+    boolean release(String pipelineId, String modelId, UUID attempt);
+
     /** Repeated submissions of the same identity must agree with the stored model. */
     void put(String pipelineId, Snapshot snapshot);
 
