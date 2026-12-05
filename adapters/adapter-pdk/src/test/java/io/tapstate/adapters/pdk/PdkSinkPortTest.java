@@ -103,13 +103,24 @@ class PdkSinkPortTest {
             var current = Map.<String,Object>of("number", 1, "_id", "old");
             var ordinary = Envelope.update(1L, "orders", current, current, null);
             var changed = Envelope.update(2L, "orders", current, Map.of("number", 1, "_id", "new"), null);
+            var components = new java.util.LinkedHashMap<String, Integer>();
+            components.put("a", 1);
+            components.put("b", 2);
+            var reversed = new java.util.LinkedHashMap<>(components.reversed());
+            var initialId = new io.tapstate.core.event.ConvertedValue(Map.of("parts", List.of(components)), "document");
+            var differentId = new io.tapstate.core.event.ConvertedValue(Map.of("parts", List.of(reversed)), "document");
+            var initial = Map.<String, Object>of("number", 1, "_id", initialId);
+            var reordered = Envelope.update(3L, "orders", initial, Map.of("number", 1, "_id", differentId), null);
             for (var event : List.of(ordinary.withRemoved(java.util.Set.of("_id")),
-                    ordinary.withRemoved(java.util.Set.of("_id.child")), changed)) {
+                    ordinary.withRemoved(java.util.Set.of("_id.child")), changed, reordered)) {
                 assertThatThrownBy(() -> await(writer, List.of(ordinary, event)))
                         .hasStackTraceContaining("cannot change or remove immutable _id");
                 assertThat(calls).hasValue(0);
             }
-            await(writer, List.of(ordinary.withRemoved(java.util.Set.of("profile._id", "_id_label"))));
+            var equivalentId = Map.of("parts", List.of(new java.util.LinkedHashMap<>(components)));
+            var sameOrder = Envelope.update(4L, "orders", Map.of("number", 1, "_id", initialId.value()),
+                    Map.of("number", 1, "_id", equivalentId), null);
+            await(writer, List.of(ordinary.withRemoved(java.util.Set.of("profile._id", "_id_label")), sameOrder));
             assertThat(calls).hasValue(1);
         }
     }
