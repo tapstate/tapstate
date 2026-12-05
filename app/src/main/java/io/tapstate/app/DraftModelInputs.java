@@ -51,10 +51,11 @@ final class DraftModelInputs implements ArtifactStore {
     // Multiple bindings can share one captured discovery. Index it once without hashing its contents.
     private final Map<SourceModel, Map<String, SourceTable>> tables = new IdentityHashMap<>();
     private final Map<TableInput, String> physical = new HashMap<>();
-    record Materialized(TargetTable table, NodeModelEvidence evidence) {}
+    record Materialized(TargetTable table, StreamOutput output) {}
 
     private final Map<List<String>, Materialized> materialized = new HashMap<>();
     private final JsNodeModel.Analyzer scripts = JsOutputAnalysis.forDerivation();
+    final DraftModelCheckpoints<StreamOutput> checkpoints = new DraftModelCheckpoints<>(DraftStreamState::restore);
     final EditStreamCache<StreamOutput> stages = new EditStreamCache<>();
     private final Optional<String> managedSource;
 
@@ -117,6 +118,10 @@ final class DraftModelInputs implements ArtifactStore {
     /** A downstream target rename can reuse the exact producer model already calculated in this edit. */
     Materialized materialize(String fingerprint, String stream, java.util.function.Supplier<Materialized> derive) {
         return materialized.computeIfAbsent(List.of(fingerprint, stream), ignored -> derive.get());
+    }
+
+    String stageJson(String fingerprint, String stream) {
+        return DraftStreamState.encode(materialized.get(List.of(fingerprint, stream)).output());
     }
 
     static String render(TargetTable table, NodeModelEvidence evidence, String physicalFingerprint, List<String> sourceTables) {

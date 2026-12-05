@@ -13,6 +13,7 @@ import io.tapstate.control.core.PipelineWriteTargets;
 import io.tapstate.control.core.PipelineOutputNames;
 import io.tapstate.control.core.DraftModelRefresh.PlannedOutput;
 import io.tapstate.control.core.DraftModelRefresh.ModelRule;
+import io.tapstate.control.core.DraftModelRefresh.StageCheckpoint;
 import io.tapstate.control.core.PipelineDraftCompiler.ModelBranch;
 import io.tapstate.spi.store.DraftModelStore.Output;
 import io.tapstate.core.common.JsonWriter;
@@ -688,24 +689,26 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     List<PlannedOutput> draftModelOutputs(String node, ModelBranch branch, DraftModelInputs inputs, String requestedTable) {
-        return planStreamModels(node, branch, inputs, requestedTable).stream().map(StreamModelPlan::forEditor).toList();
+        return planStreamModels(node, branch, inputs, requestedTable, true).stream().map(plan -> plan.forEditor(inputs)).toList();
     }
 
     private record StreamModelPlan(Output output, String fingerprint, String diagnostic,
             Supplier<DraftModelInputs.Materialized> derive, String physicalId, List<String> sourceTables, ModelRule rule,
-            SourceVertex firstKeylessSource) {
-        PlannedOutput forEditor() {
-            return new PlannedOutput(output, fingerprint, diagnostic, derive == null ? null : () -> {
+            SourceVertex firstKeylessSource, String producer, StageCheckpoint checkpoint) {
+        PlannedOutput forEditor(DraftModelInputs inputs) {
+            var plan = new PlannedOutput(output, fingerprint, diagnostic, derive == null ? null : () -> {
                 var actual = derive.get();
                 var table = actual.table();
                 var target = new TargetTable(output.table(), table.fields(), table.indexes(), table.unwindIdentity());
-                return DraftModelInputs.render(target, actual.evidence(), physicalId, sourceTables);
-            }, List.of(), rule);
+                return DraftModelInputs.render(target, actual.output().evidence(), physicalId, sourceTables);
+            }, List.of(), rule, checkpoint);
+            if (producer != null && checkpoint != null) inputs.checkpoints.register(producer, output.stream(), fingerprint, plan.modelId());
+            return plan;
         }
     }
 
     private List<StreamModelPlan> planStreamModels(String node, ModelBranch branch, DraftModelInputs inputs,
-            String requestedTable) {
+            String requestedTable, boolean editor) {
         var pipeline = PipelineInlining.inline(branch.pipeline(), inputs);
         var terminal = new FromClause.Flow(branch.outputs());
         var unresolved = new ArrayList<PipelineOutputNames.Unresolved>();
@@ -785,6 +788,13 @@ final class StoreBackedDagSource implements DagSource {
             var rule = java.util.Collections.disjoint(dependencies, scripts)
                     ? ModelRule.ORDERED_KEYS
                     : ModelRule.JAVASCRIPT;
+            var restored = new HashMap<String, NodeModelDerivation.StreamOutput>();
+            String terminalStep = branch.producer() && branch.outputs().size() == 1 && branch.outputs().getFirst() instanceof FromRef.Literal ref
+                    && path.carriers().contains(ref.ref()) && logical.containsKey(ref.ref()) && !ref.ref().equals(path.assembly())
+                    ? ref.ref() : null;
+            var checkpoint = editor && diagnostic == null && !statements.isEmpty()
+                    ? inputs.checkpoints.checkpoint(edit, branch.outputs(), path, stream, physical, statements, restored,
+                            terminalStep == null ? null : () -> inputs.stageJson(fingerprint, stream)) : null;
             result.add(new StreamModelPlan(output, fingerprint, diagnostic, diagnostic != null ? null
                     : () -> inputs.materialize(fingerprint, stream, () -> {
                     TargetTable base;
@@ -797,7 +807,7 @@ final class StoreBackedDagSource implements DagSource {
                     } else {
                         var assembled = draftAssembly(pipeline, stream, edit.assemblyInputs(stream), graph.vertices, inputs);
                         base = assembled.table();
-                        originModel = new NodeModelDerivation.StreamOutput(assembledColumns(base), assembled.evidence());
+                        originModel = assembled.output();
                     }
                     var original = declaredOutputColumns(base, originModel.columns());
                     String originFingerprint = physicalId;
@@ -806,20 +816,20 @@ final class StoreBackedDagSource implements DagSource {
                         assembly.keySet().removeIf(id -> path.carriers().contains(id) && !id.equals(path.assembly()));
                         originFingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(physicalId, assembly)));
                     }
-                    var streamModels = edit.evidenceStreams(inputs::analyzeScript, inputs.stages, originFingerprint, logical);
+                    var streamModels = edit.evidenceStreams(inputs::analyzeScript, inputs.stages, originFingerprint, logical, restored);
                     var derived = streamModels.inputs(stream,
                             new NodeModelDerivation.StreamOutput(original, originModel.evidence()), terminal);
                     throwResolutionFailures(derived.resolutionFailures());
                     var produced = derived.merged();
                     if (produced == null) throw previewRefused("stream output schema unavailable");
                     var target = targetAfterSteps(base, direct == null, original, produced.columns());
-                    return new DraftModelInputs.Materialized(target == null ? base : target, produced.evidence());
-                }), physicalId, List.copyOf(sourceTables), rule, firstKeyless));
+                    return new DraftModelInputs.Materialized(target == null ? base : target, produced);
+                }), physicalId, List.copyOf(sourceTables), rule, firstKeyless, terminalStep, checkpoint));
         }
         if (renamed.isEmpty() || !unresolved.isEmpty()) {
             String diagnostic = unresolved.isEmpty() ? "unresolved-output" : unresolved.getFirst().code();
             result.add(new StreamModelPlan(new Output(node, null, null), CanonicalHash.ofText(diagnostic), diagnostic,
-                    null, null, List.of(), ModelRule.ORDERED_KEYS, null));
+                    null, null, List.of(), ModelRule.ORDERED_KEYS, null, null, null));
         }
         return List.copyOf(result);
     }
@@ -842,7 +852,7 @@ final class StoreBackedDagSource implements DagSource {
             if (!(serve.from() instanceof FromClause.Flow flow)) {
                 throw MatchFieldsRules.unavailableOutput(node, null, "unresolved target input");
             }
-            var plans = source.planStreamModels(node, new ModelBranch(upstream, flow.refs(), sync.rename()), inputs, null);
+            var plans = source.planStreamModels(node, new ModelBranch(upstream, flow.refs(), sync.rename()), inputs, null, false);
             var unmatched = new LinkedHashSet<String>();
             if (sync.matchFieldsByTable() != null) unmatched.addAll(sync.matchFieldsByTable().keySet());
             var seen = new HashSet<String>();
@@ -859,7 +869,7 @@ final class StoreBackedDagSource implements DagSource {
                 // Row identity on one stream cannot prove uniqueness over another stream's rows.
                 if (!seen.add(table)) throw MatchFieldsRules.unavailableOutput(node, table, "cross-stream-uniqueness-unproven");
                 if (plan.diagnostic() != null) throw MatchFieldsRules.unavailableOutput(node, table, plan.diagnostic());
-                MatchFieldsRules.validateOutput(node, table, fields.orElseThrow(), plan.derive().get().evidence());
+                MatchFieldsRules.validateOutput(node, table, fields.orElseThrow(), plan.derive().get().output().evidence());
             }
             if (!unmatched.isEmpty()) throw new TapstateException(ActuationError.SYNC_MATCH_TABLE_UNKNOWN,
                     Map.of("node", node, "table", unmatched.iterator().next()), null);
@@ -902,7 +912,7 @@ final class StoreBackedDagSource implements DagSource {
         var base = assembledTargets(slice, bases, selected, joins, result.derivation()).get(stream);
         var evidence = result.outputs().get(stream);
         if (base == null || base.fields().isEmpty() || evidence == null) throw previewRefused("assembly output schema unavailable");
-        return new DraftModelInputs.Materialized(base, evidence);
+        return new DraftModelInputs.Materialized(base, new NodeModelDerivation.StreamOutput(assembledColumns(base), evidence));
     }
 
     /** Builds the official topology with finite sources and run-scoped, no-external-write sinks. */

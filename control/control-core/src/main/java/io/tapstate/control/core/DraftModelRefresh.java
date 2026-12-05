@@ -16,11 +16,14 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -43,9 +46,19 @@ public final class DraftModelRefresh {
         this.clock = Objects.requireNonNull(clock);
     }
 
+    public interface StageCheckpoint {
+        Map<String, Consumer<DraftModelStore.SavedStage>> upstream(Set<String> available);
+        String encode();
+    }
+
     /** The fingerprint covers the model's logical dependencies and physical key evidence for this one stream. */
     public record PlannedOutput(Output output, String inputFingerprint, String diagnostic, Supplier<String> deriveJson,
-            List<String> members, ModelRule rule) {
+            List<String> members, ModelRule rule, StageCheckpoint checkpoint) {
+        public PlannedOutput(Output output, String inputFingerprint, String diagnostic, Supplier<String> deriveJson,
+                List<String> members, ModelRule rule) {
+            this(output, inputFingerprint, diagnostic, deriveJson, members, rule, null);
+        }
+
         public PlannedOutput(Output output, String inputFingerprint, String diagnostic, Supplier<String> deriveJson) {
             this(output, inputFingerprint, diagnostic, deriveJson, List.of(), ModelRule.ORDERED_KEYS);
         }
@@ -117,6 +130,7 @@ public final class DraftModelRefresh {
         }
         if (!store.sealManifest(pipeline, generation)) return clock.instant();
         var existing = store.existing(pipeline, pending.keySet());
+        restoreUpstream(pipeline, observed, existing, pending);
         for (var entry : pending.entrySet()) {
             var plan = entry.getValue();
             var predecessor = observed.get(plan.output()).version();
@@ -151,6 +165,22 @@ public final class DraftModelRefresh {
             }
         }
         return nextVisit;
+    }
+
+    private void restoreUpstream(String pipeline, Map<Output, Progress> observed, Set<String> existing,
+            Map<String, PlannedOutput> pending) {
+        var available = new HashSet<>(existing);
+        observed.values().stream().filter(row -> row.phase() == Phase.READY).forEach(row -> available.add(row.modelId()));
+        if (available.isEmpty()) return;
+        var readers = new LinkedHashMap<String, List<Consumer<DraftModelStore.SavedStage>>>();
+        pending.forEach((id, plan) -> {
+            if (!existing.contains(id) && plan.checkpoint() != null) {
+                plan.checkpoint().upstream(available).forEach((source, accept) ->
+                        readers.computeIfAbsent(source, ignored -> new ArrayList<>()).add(accept));
+            }
+        });
+        if (!readers.isEmpty()) store.stages(pipeline, readers.keySet()).forEach((id, stage) ->
+                readers.get(id).forEach(reader -> reader.accept(stage)));
     }
 
     static String failureCode(RuntimeException failure) {

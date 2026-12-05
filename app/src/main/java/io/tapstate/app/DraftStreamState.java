@@ -1,0 +1,66 @@
+package io.tapstate.app;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.tapstate.core.dsl.JsNodeModel;
+import io.tapstate.core.dsl.NodeColumns;
+import io.tapstate.core.dsl.NodeModelDerivation.StreamOutput;
+import io.tapstate.core.dsl.NodeModelEvidence;
+import io.tapstate.spi.store.DraftModelStore.SavedStage;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** The public model carries field and key evidence. Store only the remaining state needed by the next rule. */
+final class DraftStreamState {
+    private static final ObjectMapper JSON = new ObjectMapper().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+    private record State(NodeColumns columns, List<Integer> unavailableAt) {}
+
+    private DraftStreamState() {}
+
+    static String encode(StreamOutput output) {
+        var positions = new ArrayList<Integer>();
+        var keys = output.evidence().identities();
+        for (int i = 0; i < keys.size(); i++) {
+            if (keys.get(i).unavailable() != null) positions.add(i);
+        }
+        try {
+            return JSON.writeValueAsString(new State(output.columns(), positions));
+        } catch (JsonProcessingException failure) {
+            throw new IllegalStateException("cannot encode draft stream state", failure);
+        }
+    }
+
+    static StreamOutput restore(SavedStage saved) {
+        try {
+            var state = JSON.readValue(saved.stateJson(), State.class);
+            var model = JSON.readTree(saved.modelJson());
+            var fields = JSON.convertValue(model.required("fieldEvidence"),
+                    new TypeReference<LinkedHashMap<String, NodeModelEvidence.Field>>() {});
+            var accepted = JSON.convertValue(model.required("candidateKeys"), new TypeReference<List<NodeModelEvidence.Candidate>>() {}).iterator();
+            var unavailable = JSON.convertValue(model.required("unavailableKeys"), new TypeReference<List<NodeModelEvidence.Candidate>>() {}).iterator();
+            var positions = state.unavailableAt().iterator();
+            Integer next = positions.hasNext() ? positions.next() : null;
+            var keys = new ArrayList<NodeModelEvidence.Candidate>();
+            while (accepted.hasNext() || unavailable.hasNext()) {
+                if (next != null && next == keys.size()) {
+                    keys.add(unavailable.next());
+                    next = positions.hasNext() ? positions.next() : null;
+                } else keys.add(accepted.next());
+            }
+            if (next != null) return null;
+            var scripts = model.has("scriptExits") ? JSON.convertValue(model.get("scriptExits"),
+                    new TypeReference<Map<String, Map<JsNodeModel.Case, NodeModelEvidence.ScriptExit>>>() {})
+                    : Map.<String, Map<JsNodeModel.Case, NodeModelEvidence.ScriptExit>>of();
+            var reason = model.has("modelUncertainty") ? JSON.treeToValue(model.get("modelUncertainty"), NodeModelEvidence.Reason.class) : null;
+            return new StreamOutput(state.columns(), new NodeModelEvidence(fields, keys, reason, scripts));
+        } catch (JsonProcessingException | RuntimeException incompatible) {
+            // This auxiliary state is optional. The caller can derive from the captured inputs.
+            return null;
+        }
+    }
+}
