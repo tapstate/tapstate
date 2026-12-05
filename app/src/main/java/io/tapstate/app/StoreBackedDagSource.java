@@ -736,11 +736,16 @@ final class StoreBackedDagSource implements DagSource {
             String terminalStep = branch.producer() && branch.outputs().size() == 1 && branch.outputs().getFirst() instanceof FromRef.Literal ref
                     && path.carriers().contains(ref.ref()) && logical.containsKey(ref.ref())
                     ? ref.ref() : null;
+            var assemblyRows = new DraftAssemblyRows<NodeColumns>(rows -> {
+                if (path.assembly() != null && pipeline.transforms().stream().anyMatch(step -> AggregateSteps.of(step) != null)) {
+                    prepareAssemblyRows(rows, edit, path.assembly(), graph.vertices, inputs, physical, logical, statements);
+                }
+            });
             var checkpoint = diagnostic == null && !statements.isEmpty()
                     ? inputs.checkpoints.checkpoint(edit, branch.outputs(), path, stream, physical, statements, (step, saved) -> {
                         if (saved.assemblyBase() != null && step.equals(path.assembly())) assemblyBase.put(step, saved.assemblyBase());
                         else if (saved.columns() != null) restored.put(step, saved.columns());
-                    }, terminalStep == null ? null : () -> inputs.stageJson(fingerprint, stream, terminalStep.equals(path.assembly())))
+                    }, terminalStep == null ? null : () -> inputs.stageJson(fingerprint, stream, terminalStep.equals(path.assembly())), assemblyRows::checkpoints)
                     : null;
             var plan = new PlannedOutput(output, fingerprint, diagnostic, diagnostic != null ? null : () -> {
                 var actual = inputs.materialize(fingerprint, stream, () -> {
@@ -757,7 +762,7 @@ final class StoreBackedDagSource implements DagSource {
                         originFingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(physicalId, assembly)));
                         base = assemblyBase.get(stream);
                         if (base == null) base = inputs.assembly(originFingerprint, stream, () ->
-                                draftAssembly(pipeline, stream, edit.assemblyInputs(stream), graph.vertices, inputs));
+                                draftAssembly(pipeline, stream, edit, graph.vertices, inputs, assemblyRows));
                         columns = base == null ? null : assembledColumns(base);
                         if (columns == null) throw previewRefused("assembly output schema unavailable");
                     }
@@ -781,8 +786,33 @@ final class StoreBackedDagSource implements DagSource {
         return List.copyOf(result);
     }
 
-    private TargetTable draftAssembly(PipelineResource pipeline, String stream, Set<String> ancestors,
-            Map<String, SourceVertex> vertices, DraftModelInputs inputs) {
+    private void prepareAssemblyRows(DraftAssemblyRows<NodeColumns> rows, NodeModelDerivation.EditGraph edit,
+            String assembly, Map<String, SourceVertex> vertices, DraftModelInputs inputs, Map<String, String> physical,
+            Map<String, String> logical, Map<String, Object> statements) {
+        var restored = new HashMap<String, NodeColumns>();
+        edit.assemblyRowInputs(assembly).forEach((step, key) -> {
+            var source = vertices.get(key);
+            String name = source.sourceId() + "." + source.table();
+            var singleton = Map.of(name, physical.get(name));
+            String fingerprint = CanonicalHash.ofText(JsonWriter.write(singleton));
+            var output = List.<FromRef>of(FromRef.literal(step));
+            var boundary = inputs.checkpoints.checkpoint(edit, output, edit.streamPaths(output).apply(source.stream()),
+                    source.stream(), singleton, statements, (id, saved) -> {
+                        if (saved.columns() != null) restored.put(id, saved.columns());
+                    }, null);
+            rows.add(step, boundary, () -> {
+                var table = inputs.table(source.artifactId(), source.table());
+                var origin = declaredOutputColumns(TargetModelResolver.toTargetTable(table), NodeColumns.known(SourceSchemaCopy.columnsOf(table)));
+                var models = edit.streamModels(inputs.stages, fingerprint, logical, restored);
+                var columns = streamColumns(models, new FromClause.Flow(output), source.stream(), origin);
+                return columns != null && columns.known() ? columns.withoutStorageDeclarations() : null;
+            });
+        });
+    }
+
+    private TargetTable draftAssembly(PipelineResource pipeline, String stream, NodeModelDerivation.EditGraph edit,
+            Map<String, SourceVertex> vertices, DraftModelInputs inputs, DraftAssemblyRows<NodeColumns> rows) {
+        var ancestors = edit.assemblyInputs(stream);
         var selected = new LinkedHashMap<>(vertices);
         selected.keySet().retainAll(ancestors);
         var steps = pipeline.transforms().stream().filter(step -> ancestors.contains(step.id())).toList();
@@ -791,7 +821,19 @@ final class StoreBackedDagSource implements DagSource {
         selected.values().forEach(source -> bases.put(source.stream(),
                 TargetModelResolver.toTargetTable(inputs.table(source.artifactId(), source.table()))));
         var joins = compiledJoins(slice, sourceTablesByName(selected));
-        return assembledTargets(slice, bases, selected, joins).get(stream);
+        NodeModelDerivation.Result captured = null;
+        var boundaries = new LinkedHashMap<String, NodeModelDerivation.NodeDerivation>();
+        rows.evaluate().forEach((id, columns) -> boundaries.put(id, new NodeModelDerivation.NodeDerivation(
+                columns, columns, Map.of(), null, false, List.of())));
+        if (!boundaries.isEmpty()) {
+            var sources = capturedSources(selected, this::discoveredColumns);
+            var plans = new LinkedHashMap<String, io.tapstate.core.sql.JoinPlan>();
+            joins.forEach((id, compiled) -> plans.put(id, compiled.plan()));
+            captured = NodeModelDerivation.prepareEdit(slice, sources, Set.copyOf(slice.sourceBindings()))
+                    .derive(edit.neededFor(stream, boundaries.keySet()), boundaries, plans, false);
+            throwResolutionFailures(captured.resolutionFailures());
+        }
+        return assembledTargets(slice, bases, selected, joins, captured).get(stream);
     }
 
     /** Builds the official topology with finite sources and run-scoped, no-external-write sinks. */
@@ -1680,6 +1722,13 @@ final class StoreBackedDagSource implements DagSource {
     private Map<String, TargetTable> assembledTargets(
             PipelineResource pipeline, Map<String, TargetTable> bySourceTable,
             Map<String, SourceVertex> sourceVertices, Map<String, CompiledJoin> compiledJoins) {
+        return assembledTargets(pipeline, bySourceTable, sourceVertices, compiledJoins, null);
+    }
+
+    private Map<String, TargetTable> assembledTargets(
+            PipelineResource pipeline, Map<String, TargetTable> bySourceTable,
+            Map<String, SourceVertex> sourceVertices, Map<String, CompiledJoin> compiledJoins,
+            NodeModelDerivation.Result captured) {
         Map<String, TargetTable> assembled = new LinkedHashMap<>();
         if (pipeline.transforms() == null) {
             return assembled;
@@ -1710,7 +1759,7 @@ final class StoreBackedDagSource implements DagSource {
         // An aggregate step publishes a table of its own, named by the step and keyed by its group names.
         // One whose input cannot be described yet still contributes the name, for the reason a nest does.
         Map<String, AggregateStepSpec> aggregates =
-                compiledAggregates(pipeline, bySourceTable, sourceVertices, compiledJoins);
+                compiledAggregates(pipeline, bySourceTable, sourceVertices, compiledJoins, captured);
         for (Step step : pipeline.transforms()) {
             if (AggregateSteps.of(step) != null) {
                 AggregateStepSpec spec = aggregates.get(step.id());
@@ -1729,12 +1778,18 @@ final class StoreBackedDagSource implements DagSource {
     private Map<String, AggregateStepSpec> compiledAggregates(
             PipelineResource pipeline, Map<String, TargetTable> bySourceTable,
             Map<String, SourceVertex> sourceVertices, Map<String, CompiledJoin> compiledJoins) {
+        return compiledAggregates(pipeline, bySourceTable, sourceVertices, compiledJoins, null);
+    }
+
+    private Map<String, AggregateStepSpec> compiledAggregates(
+            PipelineResource pipeline, Map<String, TargetTable> bySourceTable,
+            Map<String, SourceVertex> sourceVertices, Map<String, CompiledJoin> compiledJoins, NodeModelDerivation.Result captured) {
         Map<String, AggregateStepSpec> byStep = new LinkedHashMap<>();
         if (pipeline.transforms() == null
                 || pipeline.transforms().stream().noneMatch(step -> AggregateSteps.of(step) != null)) {
             return byStep;
         }
-        StepDerivations derivations = deriveSteps(pipeline, sourceVertices, compiledJoins, this::discoveredColumns);
+        var derivations = captured == null ? deriveSteps(pipeline, sourceVertices, compiledJoins, this::discoveredColumns).result() : captured;
         Map<String, String> sourceKeyByTable = sourceKeyByTable(sourceVertices);
         Map<String, List<String>> sourceKeysById = sourceKeysById(sourceVertices);
         Set<String> stepIds = stepIds(pipeline);
@@ -1743,7 +1798,7 @@ final class StoreBackedDagSource implements DagSource {
             if (aggregate == null) {
                 continue;
             }
-            Map<String, NodeColumns> inputs = derivations.result().resolvedInputs().get(step.id());
+            Map<String, NodeColumns> inputs = derivations.resolvedInputs().get(step.id());
             NodeColumns input = inputs == null ? null : NodeColumns.merged(inputs.values());
             if (input == null || !input.known()) {
                 continue;

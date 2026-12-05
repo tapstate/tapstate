@@ -37,10 +37,16 @@ final class DraftModelCheckpoints<T> {
 
     StageCheckpoint checkpoint(EditGraph edit, List<FromRef> outputs, EditGraph.StreamPath path, String stream,
             Map<String, String> physical, Map<String, Object> statements, BiConsumer<String, T> restore, Supplier<String> encode) {
+        return checkpoint(edit, outputs, path, stream, physical, statements, restore, encode, List::of);
+    }
+
+    StageCheckpoint checkpoint(EditGraph edit, List<FromRef> outputs, EditGraph.StreamPath path, String stream,
+            Map<String, String> physical, Map<String, Object> statements, BiConsumer<String, T> restore, Supplier<String> encode,
+            Supplier<List<StageCheckpoint>> assemblyInputs) {
         return new StageCheckpoint() {
             @Override public Map<String, Consumer<SavedStage>> upstream(Set<String> available) {
                 var selected = new LinkedHashMap<String, Consumer<SavedStage>>();
-                edit.visitUpstreamStages(outputs, path, step -> {
+                boolean hasAssembly = edit.visitUpstreamStages(outputs, path, step -> {
                     var candidates = producers.get(new Producer(step, stream));
                     if (candidates == null || candidates.values().stream().noneMatch(ids -> ids.stream().anyMatch(available::contains))) {
                         return false;
@@ -64,6 +70,9 @@ final class DraftModelCheckpoints<T> {
                     }
                     return false;
                 });
+                if (!hasAssembly) {
+                    for (var input : assemblyInputs.get()) selected.putAll(input.upstream(available));
+                }
                 return selected;
             }
 
