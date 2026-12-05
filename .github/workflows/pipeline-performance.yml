@@ -69,6 +69,7 @@ jobs:
       actions: read
     outputs:
       eligible: ${{ steps.check.outputs.eligible }}
+      scheduled: ${{ steps.check.outputs.scheduled }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -78,21 +79,39 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PYTHON'
+          from datetime import datetime
           import json, os, sys
           from pathlib import Path
           sys.path.insert(0, '.github/scripts')
           import nightly_chain as chain
           import nightly_batch_control as batch
           event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          repository = event['repository']
+          run_id = int(os.environ['GITHUB_RUN_ID'])
           eligible = os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+          nightly = None
+          business_date = None
           if eligible and (event.get('inputs') or {}).get('daily-batch-run'):
-              eligible = batch.performance_parent(os.environ['GITHUB_REPOSITORY'], event,
-                                                  int(os.environ['GITHUB_RUN_ID']), claim=True) is not None
+              nightly = batch.performance_parent(repository['full_name'], event, run_id, claim=True)
+              eligible = nightly is not None
+              if eligible:
+                  business_date = nightly['daily_slot']
           if os.environ['GITHUB_EVENT_NAME'] == 'workflow_run':
-              eligible = chain.performance_root(event, lambda run_id: chain.api(
-                  event['repository']['full_name'], f'actions/runs/{run_id}/attempts/1')) is not None
+              root = chain.performance_root(event, lambda parent_id: chain.api(
+                  repository['full_name'], f'actions/runs/{parent_id}/attempts/1'))
+              eligible = root is not None
+              if eligible:
+                  nightly = event['workflow_run']
+                  business_date = (chain.dispatched_slot(root, repository)
+                                   or datetime.fromisoformat(root['created_at']).astimezone(chain.SHANGHAI).date().isoformat())
+          scheduled = nightly is not None and os.environ['GITHUB_REF'] == f"refs/heads/{repository['default_branch']}"
+          if scheduled:
+              sys.path.insert(0, 'benchmarks')
+              from actions_delivery import register
+              register(repository['full_name'], run_id, nightly['id'], business_date, os.environ['GITHUB_SHA'])
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write('eligible=' + str(eligible).lower() + '\n')
+              output.write('scheduled=' + str(scheduled).lower() + '\n')
           PYTHON
 
   prepare:
@@ -428,11 +447,11 @@ jobs:
 
   report:
     if: always() && (github.event_name != 'workflow_dispatch' || inputs.review_pr == '') && (github.run_attempt != '1' || needs.prepare.result != 'skipped')
-    needs: [prepare, maven-seed, measure]
+    needs: [eligibility, prepare, maven-seed, measure]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: read
+      contents: write
       actions: read
     steps:
       - name: Direct the operator to a new run
@@ -486,6 +505,11 @@ jobs:
             --inputs "$RUNNER_TEMP/performance-inputs" --artifacts "$RUNNER_TEMP/performance-batches" \
             --output "$RUNNER_TEMP/performance-report" --jobs "$RUNNER_TEMP/performance-jobs.json" \
             --artifact-index "$RUNNER_TEMP/performance-artifacts.json" --defer-summary
+      - name: Save the scheduled notification result
+        if: ${{ !cancelled() && needs.eligibility.outputs.scheduled == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B benchmarks/actions_delivery.py --report "$RUNNER_TEMP/performance-report/report.json"
       - name: Upload the report
         uses: actions/upload-artifact@v4
         id: report-artifact

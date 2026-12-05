@@ -80,7 +80,8 @@ def plan(context, results, destinations):
         require(target.get('receive_id_type') == expected_type, 'Invalid notification destination type')
         require(isinstance(target.get('receive_id'), str) and bool(target['receive_id'].strip()),
                 'Missing notification destination')
-        lines = [f"Nightly {lane.title()} | {context['repository']} | {context['batch_id']}",
+        title = 'Nightly Test | Basic' if lane == 'basic' else f'Nightly {lane.title()}'
+        lines = [f"{title} | {context['repository']} | {context['batch_id']}",
                  f"Source: {context['tested_sha']}"]
         for name, result in selected.items():
             lines.extend((f"{name.title()}: {result['conclusion']}",

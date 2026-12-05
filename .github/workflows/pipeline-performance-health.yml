@@ -21,11 +21,17 @@ on:
         description: Optional earlier performance run for recovery or escalation
         type: string
         required: false
+  workflow_run:
+    workflows: [Pipeline Performance]
+    types: [completed]
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.event_name == 'workflow_dispatch' && 'pipeline-performance-health-test' || 'pipeline-performance-health' }}
+  group: >-
+    ${{ github.event_name == 'workflow_dispatch' && 'pipeline-performance-health-test'
+        || github.event_name == 'workflow_run' && format('pipeline-performance-health-completed-{0}', github.run_id)
+        || 'pipeline-performance-health' }}
   cancel-in-progress: false
 
 jobs:
@@ -95,6 +101,39 @@ jobs:
           path: ${{ runner.temp }}/performance-health/health.json
           if-no-files-found: ignore
           retention-days: 30
+
+  deliver-results:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.run_attempt == 1 &&
+        github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+        github.event.workflow_run.head_repository.id == github.event.repository.id))
+    concurrency:
+      group: pipeline-performance-result-delivery
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Deliver the completed result or reconcile unacknowledged runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PERFORMANCE_FEISHU_WEBHOOK: ${{ secrets.PERFORMANCE_FEISHU_WEBHOOK }}
+          COMPLETED_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          args=()
+          if [[ -n "$COMPLETED_RUN_ID" ]]; then
+            args+=(--run-id "$COMPLETED_RUN_ID")
+          fi
+          python3 -B benchmarks/actions_delivery.py "${args[@]}"
 
   test-delivery:
     if: >-
