@@ -147,11 +147,11 @@ final class RoutingKeys {
         for (String column : target.keyColumns()) {
             Object currentValue = last == null ? null : last.get(column);
             Object previousValue = update && row.before() != null ? row.before().get(column) : null;
-            if (isNativeObjectId(currentValue) || isNativeObjectId(previousValue)) {
-                throw unknownTargetOrder(node, row.src());
-            }
             Object current = ConvertedValue.unwrap(currentValue);
             Object previous = ConvertedValue.unwrap(previousValue);
+            if (hasUnprovenTargetEquality(currentValue, current) || hasUnprovenTargetEquality(previousValue, previous)) {
+                throw unknownTargetOrder(node, row.src());
+            }
             if (current == null || update && previous == null) {
                 throw new TapstateException(EngineError.ROUTING_KEY_MISSING,
                         Map.of("node", node, "stream", row.src(), "columns", String.join(", ", target.keyColumns())), null);
@@ -162,9 +162,17 @@ final class RoutingKeys {
         return changed && changesKey(row, target.keyColumns());
     }
 
-    // The connector can restore this carrier to a BSON ObjectId even though its portable value is text.
-    static boolean isNativeObjectId(Object value) {
-        return value instanceof ConvertedValue carried && "OBJECT_ID".equals(carried.originType());
+    static boolean hasUnprovenTargetEquality(Object original, Object portable) {
+        // The connector can restore this carrier to a BSON ObjectId even though its portable value is text.
+        if (original instanceof ConvertedValue carried && "OBJECT_ID".equals(carried.originType())) return true;
+        if (!(portable instanceof String text)) return false;
+        // Encoding replaces unpaired UTF-16 surrogates, which can change the target key.
+        for (int offset = 0; offset < text.length();) {
+            int codePoint = text.codePointAt(offset);
+            if (codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE) return true;
+            offset += Character.charCount(codePoint);
+        }
+        return false;
     }
 
     static TapstateException unknownTargetOrder(String node, String stream) {

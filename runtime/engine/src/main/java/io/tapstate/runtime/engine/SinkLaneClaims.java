@@ -83,6 +83,18 @@ final class SinkLaneClaims implements java.io.Serializable {
 
     /** Checks the actual output's reservation before dispatch. An update can need a recovery interval. */
     boolean validateAdmission(Envelope row) {
+        if (row.op() == Op.READ) {
+            // Snapshot rows have no old image and bypass CDC reservations.
+            if (target.explicitMatchFields()) {
+                for (var index : secondary) {
+                    for (var column : index) {
+                        Object value = row.after().get(column);
+                        if (RoutingKeys.hasUnprovenTargetEquality(value, ConvertedValue.unwrap(value))) throw unsupported(row);
+                    }
+                }
+            }
+            return false;
+        }
         if (!requiresReservation(row)) return false;
         describe(row, true);
         return row.op() == Op.UPDATE;
@@ -205,8 +217,8 @@ final class SinkLaneClaims implements java.io.Serializable {
     private boolean known(Map<String, Object> image, String column, boolean allowExplicitNull) {
         if (image == null) return false;
         Object value = image.get(column);
-        if (target.explicitMatchFields() && RoutingKeys.isNativeObjectId(value)) return false;
         Object v = ConvertedValue.unwrap(value);
+        if (target.explicitMatchFields() && RoutingKeys.hasUnprovenTargetEquality(value, v)) return false;
         var type = constraints.fieldTypes().get(column);
         // An explicit null occupies a unique index entry. An omitted column has no known value.
         if (v == null) return allowExplicitNull && !column.equals("_id") && image.containsKey(column)

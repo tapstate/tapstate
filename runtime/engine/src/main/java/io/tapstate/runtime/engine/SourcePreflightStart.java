@@ -68,15 +68,20 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     @Override public void init(Context context) throws Exception {
         this.context = context;
         var claims = new ArrayList<Map<String, SinkLaneClaims>>();
-        var explicitMoves = new LinkedHashSet<String>();
+        var explicitStreams = new LinkedHashSet<String>();
+        for (var sink : selected) {
+            sink.streams().forEach((stream, target) -> {
+                if (target.explicitMatchFields()) explicitStreams.add(stream);
+            });
+        }
         for (var target : targets) {
             var byStream = prepareClaims(context, target);
             claims.add(byStream);
             byStream.forEach((stream, claim) -> {
-                if (claim.explicitMatchFields()) explicitMoves.add(stream);
+                if (claim.explicitMatchFields()) explicitStreams.add(stream);
             });
         }
-        prepared = new Prepared(routes, List.copyOf(claims), selected, sourceImages, Set.copyOf(explicitMoves));
+        prepared = new Prepared(routes, List.copyOf(claims), selected, sourceImages, Set.copyOf(explicitStreams));
         var projected = new ArrayList<SelectedFilterBranches.PreparedTarget>();
         for (var branch : filterBranches) {
             var coordination = branch.coordination();
@@ -128,22 +133,19 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
             List<Map<String, SinkLaneClaims>> targets,
             List<Selected> selected,
             SourceKeyMovePreflight.Check sourceImages,
-            Set<String> explicitMoves) implements SourceKeyMovePreflight.Check {
+            Set<String> explicitStreams) implements SourceKeyMovePreflight.Check {
         @Override public void validate(Envelope row) {
             inspect(row);
         }
 
         @Override public boolean prepare(Envelope row, boolean sourceCandidate) {
-            if (!sourceCandidate && (row.op() != Op.UPDATE || !explicitMoves.contains(row.src()))) return false;
+            // Validate selected keys before the first network edge can encode their values.
+            if (!sourceCandidate && (row.op() == Op.DDL || !explicitStreams.contains(row.src()))) return false;
             return inspect(row) || sourceCandidate;
         }
 
         boolean hasSelectedKey(String stream) {
-            for (var target : selected) {
-                var sinkTarget = target.streams().get(stream);
-                if (sinkTarget != null && sinkTarget.explicitMatchFields()) return true;
-            }
-            return false;
+            return explicitStreams.contains(stream);
         }
 
         boolean inspect(Envelope row) {

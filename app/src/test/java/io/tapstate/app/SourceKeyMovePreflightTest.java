@@ -596,17 +596,50 @@ class SourceKeyMovePreflightTest {
     @CsvSource({"false,true,external_id", "true,true,external_id", "true,true,secondary",
             "false,true,payload", "true,true,payload", "true,false,external_id"})
     void aSelectedKeyNeedsItsNativeValueRepresentation(boolean parallel, boolean explicit, String field) throws Exception {
+        String text = "0123456789abcdef12345678";
+        var objectId = new ConvertedValue(text, "OBJECT_ID", "TapStringValue", null, null);
+        verifyTargetKeyRepresentation(parallel, explicit, field, Op.UPDATE, objectId, text, explicit && !field.equals("payload"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,true,external_id,UPDATE,high,true", "true,true,external_id,UPDATE,low,true",
+            "true,true,secondary,UPDATE,high,true", "true,true,payload,UPDATE,low,false",
+            "true,false,external_id,UPDATE,high,false", "true,true,external_id,UPDATE,pair,false",
+            "false,true,external_id,INSERT,high,true", "false,true,external_id,DELETE,low,true",
+            "false,true,external_id,READ,low,true", "true,true,secondary,READ,high,true",
+            "true,true,external_id,READ,pair,false"})
+    void anExplicitKeyRequiresWellFormedUnicode(boolean parallel, boolean explicit, String field, Op op,
+            String surrogate, boolean rejected) throws Exception {
+        String key = switch (surrogate) {
+            case "high" -> "A\uD800B";
+            case "low" -> "A\uDC00B";
+            case "pair" -> "A\uD83D\uDE00B";
+            default -> throw new IllegalArgumentException(surrogate);
+        };
+        verifyTargetKeyRepresentation(parallel, explicit, field, op, key, key, rejected);
+    }
+
+    private void verifyTargetKeyRepresentation(boolean parallel, boolean explicit, String field, Op op, Object oldValue,
+            Object newValue, boolean rejected) throws Exception {
         var fixture = new Fixture();
         WRITES.set(0);
         targetWrite = new CompletableFuture<>();
-        String text = "0123456789abcdef12345678";
-        var after = Map.<String, Object>of("tenant", "A", "id", 1L,
-                "external_id", text, "secondary", text, "payload", text);
+        var after = new java.util.LinkedHashMap<>(Map.<String, Object>of("tenant", "A", "id", 1L,
+                "external_id", "key", "secondary", "secondary", "payload", "payload"));
+        after.put(field, newValue);
         var before = new java.util.LinkedHashMap<>(after);
-        before.put(field, new ConvertedValue(text, "OBJECT_ID", "TapStringValue", null, null));
+        before.put(field, oldValue);
         var frontier = new FrontierBinding(Map.of("input", "orders"));
         byte axis = frontier.axes().axisOf("orders");
-        var source = fixture.source(List.of("id"), List.of(nativeUpdate(1, before, after)),
+        var event = switch (op) {
+            case INSERT -> Envelope.insert(1, "orders", after, null);
+            case UPDATE -> Envelope.update(1, "orders", before, after, null);
+            case DELETE -> Envelope.delete(1, "orders", before, null);
+            case READ -> Envelope.read(1, "orders", after, null);
+            default -> throw new IllegalArgumentException(op.name());
+        };
+        var row = event.withPosition(new ChainPosition(new SourceOrder(1, 1), "p1"));
+        var source = fixture.source(List.of("id"), List.of(row),
                 order -> new Watermark(FrontierOrders.pack("orders", order), axis));
         var match = List.of("tenant", "external_id");
         var constraints = new TargetKeyConstraints(List.of(match, List.of("secondary")), true, false,
@@ -621,7 +654,7 @@ class SourceKeyMovePreflightTest {
         var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline(true), bindings, null, frontier, shape));
         try {
             var outcome = CompletableFuture.anyOf(job.getFuture(), targetWrite);
-            if (explicit && !field.equals("payload")) {
+            if (rejected) {
                 assertThatThrownBy(() -> outcome.get(20, TimeUnit.SECONDS))
                         .hasStackTraceContaining("TS0440017").hasStackTraceContaining(sink);
                 assertThat(WRITES).hasValue(0);
