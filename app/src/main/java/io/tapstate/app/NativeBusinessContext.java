@@ -656,8 +656,11 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             return new SnapshotLoadReceipts(member,owner.memberStorage::requireNode,authorization);
         }
         @Bean(destroyMethod = "close") ValidationPipelineInitials validationPipelineInitials(HazelcastInstance member,
-                NativeBusinessContext owner, ExecutionAuthorization authorization) {
-            return new ValidationPipelineInitials(member, owner.original.preparation().businessScope(), owner.memberStorage::requireNode, authorization);
+                NativeBusinessContext owner, ExecutionAuthorization authorization, Engine engine,
+                ProcessObservationWriter observationWriter) {
+            var history = new InitialLoadHistory(member, engine, owner.original.cache(), observationWriter, authorization);
+            return new ValidationPipelineInitials(member, owner.original.preparation().businessScope(),
+                    owner.memberStorage::requireNode, authorization, history);
         }
         @Bean PipelineActuationOwnership pipelineActuationOwnership(HazelcastInstance member,
                 NativeBusinessContext owner, ClusterProperties cluster, ClusterMembershipGate membership, ClusterWorkloadClaims claims,

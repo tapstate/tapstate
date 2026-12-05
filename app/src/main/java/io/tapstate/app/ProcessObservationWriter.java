@@ -53,6 +53,7 @@ final class ProcessObservationWriter implements AutoCloseable {
     private final java.util.function.LongSupplier nanoTime;
     private long historySequence;
     private final AtomicBoolean drainingHistory = new AtomicBoolean();
+    private final AtomicBoolean historyWakeQueued = new AtomicBoolean();
     private final ScheduledThreadPoolExecutor observationTimer;
     private final ExecutorService observationWorkers;
     private final ScheduledThreadPoolExecutor historyTimer;
@@ -102,14 +103,19 @@ final class ProcessObservationWriter implements AutoCloseable {
         synchronized (pending) { return new Usage(pending.size() + pendingHistory.size(), inFlight, retainedBytes); }
     }
 
-    record History(String pipeline, Instant observedAt, long bytes, Runnable requireActive, Consumer<Duration> append) {
+    record History(String pipeline, Instant observedAt, long bytes, Runnable requireActive, Consumer<Duration> append,
+            boolean optional) {
+        History(String pipeline, Instant observedAt, long bytes, Runnable requireActive, Consumer<Duration> append) {
+            this(pipeline, observedAt, bytes, requireActive, append, false);
+        }
+
         History(RateSample sample, Consumer<Duration> append) {
             this(sample.pipelineId(), sample.observedAt(), historyBytes(sample), () -> {}, append);
         }
 
         History guardedBy(Runnable guard) {
             Runnable prior = requireActive;
-            return new History(pipeline, observedAt, bytes, () -> { guard.run(); prior.run(); }, append);
+            return new History(pipeline, observedAt, bytes, () -> { guard.run(); prior.run(); }, append, optional);
         }
     }
 
@@ -171,6 +177,10 @@ final class ProcessObservationWriter implements AutoCloseable {
         synchronized (pending) { var terminal = terminals.get(pipeline); if (terminal != null && !terminal.sealed) terminal.failed = true; }
     }
 
+    private void failTerminal(History sample) {
+        if (!sample.optional()) failTerminal(sample.pipeline());
+    }
+
     boolean submit(Stage stage, Runnable committed, Runnable failed) {
         return submit(stage, committed, null, failed);
     }
@@ -207,14 +217,31 @@ final class ProcessObservationWriter implements AutoCloseable {
 
     /** Already committed synchronous publications hand off only their compact sample. */
     void offerHistory(History sample) {
+        offerHistory(sample, false);
+    }
+
+    void offerInitialLoadHistory(PipelineIntentScope scope, WorkloadClaimFence original, Runnable guard, RateSample sample) {
+        // Initial-load history can drain during Stop without becoming part of its completion evidence.
+        var history = new History(sample.pipelineId(), sample.observedAt(), historyBytes(sample), guard,
+                remaining -> cache.pipelineRateHistory(scope, original, guard).appendWithin(sample, remaining), true);
+        offerHistory(history, true);
+    }
+
+    private void offerHistory(History sample, boolean wake) {
         if (sample == null) return;
         synchronized (pending) {
             var terminal = terminals.get(sample.pipeline());
             if (terminal != null && terminal.sealed) return;
-            failTerminal(sample.pipeline());
+            failTerminal(sample);
             if (closed) return;
             if (pending.size() + pendingHistory.size() + inFlight < MAX_ENTRIES
                     && retainedBytes + sample.bytes() <= MAX_BYTES && enqueueHistory(sample)) {
+                if (wake && historyWakeQueued.compareAndSet(false, true)) {
+                    historyTimer.execute(() -> {
+                        historyWakeQueued.set(false);
+                        drainHistory();
+                    });
+                }
                 return;
             }
         }
@@ -272,7 +299,7 @@ final class ProcessObservationWriter implements AutoCloseable {
             while (history.hasNext()) {
                 History sample = history.next();
                 if (!pipelines.contains(sample.pipeline())) {
-                    failTerminal(sample.pipeline());
+                    failTerminal(sample);
                     releaseHistory(sample);
                     history.remove();
                 }
@@ -350,7 +377,7 @@ final class ProcessObservationWriter implements AutoCloseable {
             if (closed) return;
             // Each completed Stage already reserved one entry and the bytes of its compact sample.
             for (History sample : history) {
-                if (!enqueueHistory(sample)) { failTerminal(sample.pipeline()); dropped++; }
+                if (!enqueueHistory(sample)) { failTerminal(sample); dropped++; }
             }
         }
         if (dropped > 0) LOG.warn("History write capacity is exhausted; dropped {} committed observation samples", dropped);
@@ -440,7 +467,7 @@ final class ProcessObservationWriter implements AutoCloseable {
             LOG.warn("Could not sample the history of pipeline {}", sample.pipeline(), failure);
         } finally {
             synchronized (pending) {
-                if (!appended.get()) failTerminal(sample.pipeline());
+                if (!appended.get()) failTerminal(sample);
                 releaseHistory(sample);
                 inFlight--;
                 activeHistory.computeIfPresent(sample.pipeline(), (id, count) -> count == 1 ? null : count - 1);

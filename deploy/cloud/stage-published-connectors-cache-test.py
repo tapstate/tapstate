@@ -28,6 +28,18 @@ CACHE = load("connector_cache", "stage-published-connectors-cache.py")
 FIXTURES = load("connector_cache_fixtures", "stage-published-connectors-test.py")
 
 
+class RepositoryApiTest(unittest.TestCase):
+    def test_repository_metadata_uses_the_route_without_a_trailing_slash(self):
+        with patch.object(CACHE, "command", return_value='{"default_branch":"main"}') as command:
+            self.assertEqual({"default_branch": "main"}, CACHE.api("owner/repo", ""))
+        command.assert_called_once_with(["gh", "api", "repos/owner/repo"], input_text=None)
+
+    def test_repository_subresource_keeps_its_path(self):
+        with patch.object(CACHE, "command", return_value='{"id":7}') as command:
+            self.assertEqual({"id": 7}, CACHE.api("owner/repo", "actions/runs/7"))
+        command.assert_called_once_with(["gh", "api", "repos/owner/repo/actions/runs/7"], input_text=None)
+
+
 class CacheFillTest(unittest.TestCase):
     def setUp(self):
         self.fixture = FIXTURES.PublishedConnectorsTest(methodName="runTest")

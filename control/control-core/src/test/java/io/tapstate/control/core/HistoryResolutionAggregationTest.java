@@ -186,6 +186,115 @@ class HistoryResolutionAggregationTest {
 
     @ParameterizedTest
     @EnumSource(value = HistoryResolution.class, names = {"RAW", "PT5M"})
+    void aProvenStartupIntervalSurvivesIdentityOnlySamplesAndPagination(HistoryResolution resolution) {
+        Instant zeroAt = Instant.parse("2026-09-21T10:04:40Z");
+        Instant confirmedAt = zeroAt.plusSeconds(110);
+        Instant to = confirmedAt.plusSeconds(31);
+        var pending = new RateSample.StartupEvidence(1, 2, null);
+        var verified = new RateSample.StartupEvidence(1, 2, zeroAt);
+        var store = new HistoryTestSupport.MutableHistory();
+        store.add(new RateSample("orders", zeroAt, Map.of("records.out", 0L, "bytes.out", 0L,
+                CdcDeliveryTotals.COUNT_METRIC, 0L, CdcDeliveryTotals.TOTAL_MILLIS_METRIC, 0L),
+                Map.of(), null, verified));
+        for (int seconds = 10; seconds <= 80; seconds += 10) {
+            store.add(new RateSample("orders", zeroAt.plusSeconds(seconds), Map.of("recordCount", 0L),
+                    Map.of(), null, pending));
+        }
+        store.add(new RateSample("orders", confirmedAt, Map.of("records.out", 4L, "bytes.out", 120L,
+                CdcDeliveryTotals.COUNT_METRIC, 1L, CdcDeliveryTotals.TOTAL_MILLIS_METRIC, 25L),
+                Map.of(), zeroAt, verified));
+        store.add(new RateSample("orders", confirmedAt.plusSeconds(10), Map.of("recordCount", 0L),
+                Map.of(), null, pending));
+        store.add(new RateSample("orders", confirmedAt.plusSeconds(20), Map.of("records.out", 6L, "bytes.out", 180L),
+                Map.of(), zeroAt, verified));
+        var history = service(store, 2, 25_000);
+
+        var whole = history.query(new PipelineHistoryQuery("orders", zeroAt, to, resolution, 20, List.of(), null));
+        assertThat(whole.gaps()).isEmpty();
+        assertThat(cdcCount(whole)).isEqualTo(1);
+        var measured = points(whole).stream().filter(point -> point.recordsOut() != null).toList();
+        assertThat(measured).isNotEmpty();
+        assertThat(measured.getFirst().intervalStart()).isEqualTo(zeroAt);
+        assertThat(measured.stream().map(point -> point.recordsOut().delta()).reduce(BigDecimal.ZERO, BigDecimal::add))
+                .isEqualByComparingTo("4");
+        assertThat(measured.stream().map(point -> point.bytesOut().delta()).reduce(BigDecimal.ZERO, BigDecimal::add))
+                .isEqualByComparingTo("120");
+        if (resolution == HistoryResolution.RAW) {
+            assertThat(points(whole).subList(1, 9)).allSatisfy(point -> assertThat(point.recordsOut()).isNull());
+            assertThat(points(whole).getLast().recordsOut()).isNull();
+        }
+        List<PipelineMetricsHistory.Point> paged = new ArrayList<>();
+        String cursor = null;
+        for (int page = 0; page < points(whole).size(); page++) {
+            var next = history.query(new PipelineHistoryQuery("orders", zeroAt, to, resolution, 1, List.of(), cursor));
+            paged.addAll(points(next));
+            cursor = next.nextCursor();
+            if (cursor == null) break;
+        }
+        assertThat(cursor).isNull();
+        assertThat(paged).containsExactlyElementsOf(points(whole));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = HistoryResolution.class, names = {"RAW", "PT5M"})
+    void longIdentityOnlyHistoryKeepsItsOrdinaryQueryBudget(HistoryResolution resolution) {
+        Instant at = HistoryTestSupport.NOW.minus(Duration.ofHours(3));
+        var store = new HistoryTestSupport.MutableHistory();
+        var verified = new RateSample.StartupEvidence(1, 2, at);
+        var marker = new RateSample.StartupEvidence(1, 2, null);
+        store.add(new RateSample("orders", at, Map.of("records.out", 0L, "bytes.out", 0L),
+                Map.of(), null, verified));
+        int markerCount = resolution == HistoryResolution.RAW ? 122 : 82;
+        for (int minute = 1; minute <= markerCount; minute++) {
+            store.add(new RateSample("orders", at.plus(Duration.ofMinutes(minute)), Map.of("recordCount", 0L),
+                    Map.of(), null, marker));
+        }
+        Instant confirmedAt = at.plus(Duration.ofMinutes(markerCount + 1));
+        store.add(new RateSample("orders", confirmedAt, Map.of("records.out", 4L, "bytes.out", 120L),
+                Map.of(), at, verified));
+        var history = service(store, 16, 100);
+        int limit = resolution == HistoryResolution.RAW ? 1 : 400;
+        Instant to = confirmedAt.plusSeconds(1);
+        var response = history.query(new PipelineHistoryQuery("orders", at, to, resolution, limit, List.of(), null));
+        if (resolution == HistoryResolution.RAW) {
+            assertThat(response.nextCursor()).isNotNull();
+            response = history.query(new PipelineHistoryQuery("orders", at, to, resolution, limit, List.of(),
+                    response.nextCursor()));
+        }
+        assertThat(response.status()).isEqualTo(PipelineMetricsHistory.Status.OK);
+        assertThat(points(response)).isNotEmpty().allSatisfy(point -> {
+            assertThat(point.recordsOut() == null || point.recordsOut().delta().signum() == 0).isTrue();
+        });
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = HistoryResolution.class, names = {"RAW", "PT5M"})
+    void anIdentityOnlySampleCannotRestoreAStartupIntervalAfterAGapOrExecutionChange(HistoryResolution resolution) {
+        Instant origin = Instant.parse("2026-09-21T10:00:00Z");
+        var verified = new RateSample.StartupEvidence(1, 2, origin);
+        for (var gap : List.of(false, true)) {
+            var history = new HistoryTestSupport.MutableHistory();
+            history.add(new RateSample("orders", origin, Map.of("records.out", 0L, "bytes.out", 0L),
+                    Map.of(), null, verified));
+            Instant incompleteAt = origin.plusSeconds(gap ? 120 : 10);
+            history.add(new RateSample("orders", incompleteAt, Map.of("recordCount", 0L), Map.of(), null,
+                    new RateSample.StartupEvidence(1, gap ? 2 : 3, null)));
+            Instant confirmedAt = incompleteAt.plusSeconds(10);
+            history.add(new RateSample("orders", confirmedAt, Map.of("records.out", 4L, "bytes.out", 120L),
+                    Map.of(), origin, verified));
+
+            var answer = service(history, 2, 25_000).query(new PipelineHistoryQuery("orders", origin,
+                    confirmedAt.plusSeconds(1), resolution, 20, List.of(), null));
+            assertThat(answer.gaps()).hasSize(gap ? 1 : 0);
+            assertThat(points(answer)).isNotEmpty().allSatisfy(point -> {
+                assertThat(point.recordsOut()).isNull();
+                assertThat(point.bytesOut()).isNull();
+            });
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = HistoryResolution.class, names = {"RAW", "PT5M"})
     void aRetainedStartupBaselineRequiresBothObservedZeros(HistoryResolution resolution) {
         Instant first = Instant.parse("2026-09-21T10:00:00Z");
         Instant origin = first.minusSeconds(40);

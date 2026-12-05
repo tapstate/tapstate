@@ -168,10 +168,12 @@ target-acknowledged event proves that the source is caught up.
 
 ## What history measures
 
-History contains samples, not stored rates. By default the server samples no more often than once per
-minute, when convergence publishes an observation, and keeps samples for 15 days. Both intervals are
-configurable. A stopped pipeline does not produce an artificial grid of zero-valued samples, so a time
-range may contain gaps.
+History stores samples and calculates rates at query time. By default convergence takes regular samples
+at most once per minute and keeps samples for 15 days. Both intervals are configurable. A verified
+initial load can add its counting baseline and target-confirmed output to history before the next regular
+sample. These samples belong to the same cumulative output series as regular samples, including CDC
+output in mixed runs. A stopped pipeline does not produce an artificial grid of zero-valued samples,
+so a time range may contain gaps.
 
 The history projection deliberately exposes only:
 
