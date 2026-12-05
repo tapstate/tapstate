@@ -67,6 +67,35 @@ class JsOutputAnalysisTest {
         assertThat(output.after().fields().get("tag").type()).isEqualTo(TapstateType.STRING);
     }
 
+    @Test void boundedAliasesAndConversionAgreeWithActualEmissions() {
+        String script = """
+                function process(r,c){
+                    const doc = r.after;
+                    if(doc.vip){ let image = r.after; image.price = Number(doc.id); }
+                    c.emit({op:r.op,ts:r.ts,src:r.src,before:r.before,after:doc,schema:null});
+                    doc.label = String(doc.id);
+                    return r;
+                }
+                """;
+        var model = JsOutputAnalysis.analyze(script, List.of(UPDATE)).getFirst();
+        assertThat(model.diagnostic()).as("%s", model.detail()).isNull();
+        var fields = model.output().after().fields();
+        assertThat(fields.get("price")).isEqualTo(new Field(TapstateType.UNKNOWN, Presence.CONDITIONAL, Nulls.NON_NULL, null));
+        assertThat(fields.get("label")).isEqualTo(new Field(TapstateType.STRING, Presence.CONDITIONAL, Nulls.NON_NULL, null));
+        var row = io.tapstate.core.event.Envelope.insert(1L, "orders", Map.of("id", 42L, "vip", true), null);
+        var actual = StatelessTransforms.js(script).transform(row);
+        assertThat(actual).hasSize(2);
+        assertThat(actual.getFirst().after()).containsEntry("price", 42L).doesNotContainKey("label");
+        assertThat(actual.getLast().after()).containsEntry("label", "42");
+    }
+
+    @Test void hoistedLocalCanNeverBeMistakenForTheGlobalNumberConversion() {
+        var script = "function process(r,c){r.after.id=Number(r.after.id);return r;var Number=r.after;}";
+        var result = JsOutputAnalysis.analyze(script, List.of(UPDATE)).getFirst();
+        assertThat(result.diagnostic()).isEqualTo(Diagnostic.UNSUPPORTED);
+        assertThat(result.output()).isNull();
+    }
+
     @Test void opaqueCallsAndExcessPathsDoNotBecomeInputIdentity() {
         var problems = List.of("function process(r,c){helper(r);return r;}",
                 "function process(r,c){" + "if(r.after.vip){r.after.v=true;}".repeat(8) + "return r;}");

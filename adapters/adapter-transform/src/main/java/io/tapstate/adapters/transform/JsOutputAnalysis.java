@@ -1,9 +1,29 @@
 package io.tapstate.adapters.transform;
 
 import com.oracle.js.parser.TokenType;
-import com.oracle.js.parser.ir.*;
+import com.oracle.js.parser.ir.AccessNode;
+import com.oracle.js.parser.ir.BaseNode;
+import com.oracle.js.parser.ir.BinaryNode;
+import com.oracle.js.parser.ir.Block;
+import com.oracle.js.parser.ir.BlockStatement;
+import com.oracle.js.parser.ir.CallNode;
+import com.oracle.js.parser.ir.EmptyNode;
+import com.oracle.js.parser.ir.Expression;
+import com.oracle.js.parser.ir.ExpressionStatement;
+import com.oracle.js.parser.ir.FunctionNode;
+import com.oracle.js.parser.ir.IdentNode;
+import com.oracle.js.parser.ir.IfNode;
+import com.oracle.js.parser.ir.IndexNode;
+import com.oracle.js.parser.ir.LexicalContext;
+import com.oracle.js.parser.ir.LiteralNode;
+import com.oracle.js.parser.ir.ObjectNode;
+import com.oracle.js.parser.ir.PropertyNode;
+import com.oracle.js.parser.ir.ReturnNode;
+import com.oracle.js.parser.ir.Statement;
+import com.oracle.js.parser.ir.UnaryNode;
+import com.oracle.js.parser.ir.VarNode;
+import com.oracle.js.parser.ir.visitor.NodeVisitor;
 import io.tapstate.core.common.TapstateType;
-import io.tapstate.core.dsl.JsNodeModel;
 import io.tapstate.core.dsl.JsNodeModel.*;
 
 import java.util.ArrayList;
@@ -12,6 +32,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.HashSet;
+import java.util.Set;
 
 import static io.tapstate.adapters.transform.JsModelParser.limit;
 import static io.tapstate.adapters.transform.JsModelParser.unsupported;
@@ -106,14 +128,28 @@ public final class JsOutputAnalysis {
         return next;
     }
 
-    private record Function(String record, String context, boolean filter) {
+    private record Function(String record, String context, boolean filter, Set<String> bindings) {
         static Function of(FunctionNode function, boolean filter) {
             var params = function.getParameters();
             if (params.size() > (filter ? 1 : 2)) throw unsupported("extra function parameters");
             String record = params.isEmpty() ? null : params.getFirst().getName();
             String context = params.size() == 2 ? params.get(1).getName() : null;
             if (context != null && context.equals(record)) throw unsupported("duplicate parameters");
-            return new Function(record, context, filter);
+            // Collect declarations before walking exits. Function-local var and function names are hoisted.
+            var names = new HashSet<String>();
+            params.forEach(param -> names.add(param.getName()));
+            function.getBody().accept(new NodeVisitor<LexicalContext>(new LexicalContext()) {
+                @Override public boolean enterVarNode(VarNode var) {
+                    if (!names.add(var.getName().getName()) || var.isDestructuring() || var.isFunctionDeclaration()) {
+                        throw unsupported("shadowed or unsupported local binding");
+                    }
+                    return true;
+                }
+                @Override public boolean enterFunctionNode(FunctionNode nested) {
+                    throw unsupported("nested function");
+                }
+            });
+            return new Function(record, context, filter, Set.copyOf(names));
         }
     }
 
@@ -147,7 +183,9 @@ public final class JsOutputAnalysis {
 
     private List<Path> walk(Block block, List<Path> paths, Function fn) {
         if (block == null) return paths;
+        var scoped = new ArrayList<String>();
         for (var statement : block.getStatements()) {
+            if (statement instanceof VarNode var && var.isBlockScoped()) scoped.add(var.getName().getName());
             var next = new ArrayList<Path>();
             for (var path : paths) {
                 charge(1);
@@ -167,6 +205,7 @@ public final class JsOutputAnalysis {
             }
             paths = next;
         }
+        for (var path : paths) scoped.forEach(path.aliases::remove);
         return paths;
     }
 
@@ -182,8 +221,6 @@ public final class JsOutputAnalysis {
             if (image == null || name.equals(fn.record) || name.equals(fn.context) || path.aliases.containsKey(name)) {
                 throw unsupported("unsupported or shadowed alias");
             }
-            // Only function-scoped aliases survive nested blocks without a lexical scope environment.
-            if (var.isBlockScoped()) throw unsupported("block-scoped alias");
             path.aliases.put(name, image);
         } else if (statement instanceof ExpressionStatement expr) {
             expression(expr.getExpression(), path, fn);
@@ -269,6 +306,23 @@ public final class JsOutputAnalysis {
             };
             return new Field(type, Presence.REQUIRED, input.presence() == Presence.CONDITIONAL ? Nulls.MAY_BE_NULL : input.nulls(), null);
         }
+        if (expr instanceof CallNode call && call.getFunction() instanceof IdentNode id
+                && !fn.bindings.contains(id.getName()) && call.getArgs().size() == 1) {
+            var argument = call.getArgs().getFirst();
+            var input = member(argument, path, fn);
+            if (input != null && input.name != null && input.shape.fields.containsKey(input.name)) {
+                var type = input.shape.fields.get(input.name).type();
+                if (type == TapstateType.BOOLEAN || type == TapstateType.STRING || type == TapstateType.INT64
+                        || type == TapstateType.DOUBLE || type == TapstateType.DECIMAL) {
+                    return switch (id.getName()) {
+                        case "String" -> definite(TapstateType.STRING);
+                        case "Boolean" -> definite(TapstateType.BOOLEAN);
+                        case "Number" -> definite(TapstateType.UNKNOWN);
+                        default -> throw unsupported("unresolved conversion");
+                    };
+                }
+            }
+        }
         if (expr instanceof ObjectNode object) {
             objectFields(object, path, fn);
             return definite(TapstateType.MAP);
@@ -325,7 +379,15 @@ public final class JsOutputAnalysis {
                 switch (key) {
                     case "before" -> oldImage = imageValue(property.getValue(), path, fn);
                     case "after" -> newImage = imageValue(property.getValue(), path, fn);
-                    default -> throw unsupported("constructed record metadata");
+                    case "op", "src", "ts", "schema" -> {
+                        // Rebuilding the event can copy its metadata verbatim. A changed op has different image semantics.
+                        var value = property.getValue();
+                        if (!(value instanceof AccessNode access && direct(access) && named(access.getBase(), fn.record)
+                                && key.equals(access.getProperty())) && !nullLiteral(value)) {
+                            throw unsupported("computed record metadata");
+                        }
+                    }
+                    default -> read(property.getValue(), path, fn);
                 }
             }
             before.add(oldImage);
