@@ -204,6 +204,7 @@ class SrsReplicaRuntimeQualificationIT {
             assertThat(control.srsDetails(SOURCE, suffix(ITEMS, capture)).get("generation"))
                     .isEqualTo(sibling.get("generation"));
 
+
         }
     }
 
@@ -319,15 +320,31 @@ class SrsReplicaRuntimeQualificationIT {
     }
 
     private static void verifyBoundedStatistics(ControlPlane control, MongoDatabase cache, String capture, String collection) {
-        var tracked = List.of("srs_events", collection);
+        String logCollection = SystemCollections.SRS_EVENTS.collectionName();
+        var tracked = List.of(logCollection, collection);
+        var controls = SystemCollections.SRS_REPLICA_CONTROL.on(cache);
+        var controlKey = new Document("collection", collection);
+        var before = Await.answered("the replica to durably acknowledge its inserted row", WAIT, () ->
+                java.util.Optional.ofNullable(controls.find(controlKey).first())
+                        .filter(row -> row.getLong("acknowledgedThrough") >= 0));
+        var logs = SystemCollections.SRS_EVENTS.on(cache);
+        Await.until("records from both fixture rings in the physical shared log", WAIT,
+                () -> logs.distinct("_id.ring", String.class).into(new java.util.ArrayList<>()).size() >= 2,
+                () -> logs.distinct("_id.ring", String.class).into(new java.util.ArrayList<>()).toString());
+
+        // The observers run with profiling disabled so the command evidence covers only the HTTP reads.
+        var expectedLog = cache.runCommand(new Document("collStats", logCollection));
+        var expectedReplica = cache.runCommand(new Document("collStats", collection));
         var commands = new Document("$or", List.of(
                 new Document("command.collStats", new Document("$in", tracked)),
-                new Document("command.find", "srs_events").append("command.projection.ts", 1),
+                new Document("command.find", logCollection).append("command.projection.ts", 1),
                 new Document("command.count", new Document("$in", tracked))));
+        Map<String, Object> replica;
+        Map<String, Object> log;
         cache.runCommand(new Document("profile", 1).append("filter", commands));
         try {
-            control.srsDetails(SOURCE, suffix(ORDERS, capture));
-            control.srsDetails(SOURCE, "/logs/" + ORDERS + "?capture=" + capture + "&days=30");
+            replica = control.srsDetails(SOURCE, suffix(ORDERS, capture));
+            log = control.srsDetails(SOURCE, "/logs/" + ORDERS + "?capture=" + capture + "&days=30");
         } finally {
             cache.runCommand(new Document("profile", 0).append("filter", "unset"));
         }
@@ -345,8 +362,19 @@ class SrsReplicaRuntimeQualificationIT {
                     assertThat(((Number) row.get("docsExamined")).intValue()).isLessThanOrEqualTo(2);
                     assertThat(row.getString("planSummary")).doesNotContain("COLLSCAN");
                 });
+        assertThat(log).containsEntry("collection", logCollection);
+        assertThat(((Number) log.get("collectionRows")).longValue()).isEqualTo(expectedLog.get("count", Number.class).longValue());
+        assertThat(((Number) log.get("collectionBytes")).longValue()).isEqualTo(expectedLog.get("size", Number.class).longValue());
+
+        assertThat(replica).containsEntry("collection", collection).containsEntry("state", "READY");
+        var statistics = (Map<?, ?>) replica.get("statistics");
+        assertThat(((Number) statistics.get("numOfRows")).longValue()).isEqualTo(expectedReplica.get("count", Number.class).longValue());
+        assertThat(((Number) statistics.get("storageSize")).longValue()).isEqualTo(expectedReplica.get("size", Number.class).longValue());
+        assertThat(controls.find(controlKey).first()).isEqualTo(before);
         System.out.printf("SRS T5 statistics commands: %d collection stats + %d sequence query%n",
                 tracked.size(), endpoints.size());
+        System.out.printf("SRS statistics match MongoDB: shared log %s rows/%s bytes, replica %s rows/%s bytes%n",
+                expectedLog.get("count"), expectedLog.get("size"), expectedReplica.get("count"), expectedReplica.get("size"));
     }
 
     @Test

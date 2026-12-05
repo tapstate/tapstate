@@ -5,6 +5,7 @@ import static io.tapstate.e2e.SrsLogJobRecoveryIT.B;
 import static io.tapstate.e2e.SrsLogJobRecoveryIT.SOURCE;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.mongodb.client.model.UpdateOneModel;
 import com.sun.jdi.ThreadReference;
 import com.sun.jdi.VirtualMachine;
 import com.sun.jdi.event.BreakpointEvent;
@@ -152,13 +153,13 @@ class SrsReplicaCatchUpRecoveryIT {
             long firstUpdate;
             long lastUpdate;
             Document cut;
+            var input = f.source.getCollection(A);
+            input.insertOne(row(id, "initial").append("oid", id).append("nullable", "supplied")
+                    .append("untouched", "keep").append("rank", 1).append("retired", "remove-me")
+                    .append("nested", new Document("retired", "also-remove").append("keep", "keep")));
             try (var process = f.debuggableProcess()) {
                 var control = f.configure(process);
                 chain = f.warm(control);
-                var input = f.source.getCollection(A);
-                input.insertOne(row(id, "initial").append("oid", id).append("nullable", "supplied")
-                        .append("untouched", "keep").append("rank", 1).append("retired", "remove-me")
-                        .append("nested", new Document("retired", "also-remove").append("keep", "keep")));
                 Await.until("the original Copy to deliver the row before opening the replica", WAIT,
                         () -> f.target.getCollection(A).countDocuments(new Document("oid", id)) == 1,
                         () -> control.failure(SrsLogJobRecoveryIT.pipeline(A)).toString());
@@ -194,12 +195,16 @@ class SrsReplicaCatchUpRecoveryIT {
                 var held = await(vm, point, System.nanoTime() + WAIT.toNanos()).events();
                 try {
                     point.disable();
+                    var sameRow = new Document("_id", id);
+                    var rapid = input.bulkWrite(List.of(
+                            new UpdateOneModel<>(sameRow, new Document("$set", new Document("name", "rapid"))),
+                            new UpdateOneModel<>(sameRow, new Document("$set", new Document("rank", 2)))));
+                    assertThat(rapid.getModifiedCount()).isEqualTo(2);
+                    long rapidName = loggedUpdate(f, chain, id, "name", "rapid");
+                    long rapidRank = loggedUpdate(f, chain, id, "rank", 2);
                     assertThat(input.updateOne(new Document("_id", id),
                             new Document("$set", new Document("nullable", null))).getModifiedCount()).isOne();
                     long nullUpdate = loggedUpdate(f, chain, id, "nullable", new Document("$type", 10));
-                    assertThat(input.updateOne(new Document("_id", id),
-                            new Document("$set", new Document("rank", 2))).getModifiedCount()).isOne();
-                    long rankUpdate = loggedUpdate(f, chain, id, "rank", 2);
                     assertThat(input.updateOne(new Document("_id", id), new Document("$unset",
                             new Document("retired", "").append("nested.retired", ""))).getModifiedCount()).isOne();
                     var removal = Await.answered("both removed paths to enter the durable log", WAIT,
@@ -207,9 +212,10 @@ class SrsReplicaCatchUpRecoveryIT {
                                     .append("op", "u").append("after._id", id)
                                     .append("rowDelta.unset", new Document("$all", List.of("retired", "nested.retired")))).first()));
                     lastUpdate = SrsLogJobRecoveryIT.logSequence(removal);
-                    assertThat(nullUpdate).isEqualTo(firstUpdate + 1);
-                    assertThat(rankUpdate).isEqualTo(nullUpdate + 1);
-                    assertThat(lastUpdate).isEqualTo(rankUpdate + 1);
+                    assertThat(rapidName).isEqualTo(firstUpdate + 1);
+                    assertThat(rapidRank).isEqualTo(rapidName + 1);
+                    assertThat(nullUpdate).isEqualTo(rapidRank + 1);
+                    assertThat(lastUpdate).isEqualTo(nullUpdate + 1);
                     Await.until("the source checkpoint to cover the queued assignments and removal", WAIT,
                             () -> SrsLogJobRecoveryIT.frontier(f.checkpoint(chain), A) >= lastUpdate,
                             () -> f.checkpoint(chain).toJson());
@@ -244,15 +250,29 @@ class SrsReplicaCatchUpRecoveryIT {
                 assertThat(replica.find(new Document("_id", id)).first())
                         .containsEntry("nullable", null).containsEntry("untouched", "keep").doesNotContainKey("retired")
                         .containsEntry("nested", new Document("keep", "keep"));
+                Await.until("the independent Copy to confirm through the same source changes", WAIT,
+                        () -> f.sequence(chain, A) >= lastUpdate,
+                        () -> f.confirmed(chain) + " " + control.failure(SrsLogJobRecoveryIT.pipeline(A)));
+                var sourceRow = input.find(new Document("_id", id)).first();
+                var targetRow = f.target.getCollection(A).find(new Document("oid", id)).first();
+                assertThat(targetRow).containsEntry("name", sourceRow.get("name"))
+                        .containsEntry("nullable", sourceRow.get("nullable"))
+                        .containsEntry("untouched", sourceRow.get("untouched"));
+                assertThat(targetRow.get("rank", Number.class).longValue())
+                        .isEqualTo(sourceRow.get("rank", Number.class).longValue());
             }
         }
     }
 
     private static long loggedUpdate(SrsLogJobRecoveryIT.Fixture f, String chain, int id, String field, Object value) {
         var filter = new Document("_id.ring", SrsRingbuffer.ringName(chain, A))
-                .append("op", "u").append("after._id", id).append("after." + field, value);
+                .append("op", "u").append("after._id", id).append("after." + field, value).append("rowDelta.set", field);
         var event = Await.answered("the assignment of " + field + " to enter the durable log", WAIT,
                 () -> java.util.Optional.ofNullable(f.events.find(filter).first()));
+        var delta = event.get("rowDelta", Document.class);
+        assertThat(delta).containsEntry("key", "_id");
+        assertThat(delta.getList("set", String.class)).containsExactly(field);
+        assertThat(delta.getList("unset", String.class)).isEmpty();
         return SrsLogJobRecoveryIT.logSequence(event);
     }
 
