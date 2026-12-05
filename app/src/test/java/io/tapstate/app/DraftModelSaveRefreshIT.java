@@ -95,6 +95,63 @@ class DraftModelSaveRefreshIT {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void restartedWorkerPublishesLatestSaveBeforeOldAttemptReturns(boolean oldAttemptFails) throws Exception {
+        String database = oldAttemptFails ? "late_failure" : "late_success";
+        try (var left = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl(database),
+                     null, Duration.ofSeconds(5), "original-worker"));
+             var right = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl(database),
+                     null, Duration.ofSeconds(5), "restarted-worker"));
+             var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            left.verify();
+            right.verify();
+            var original = new MongoStorePort(left, database + "_state");
+            var resumed = new MongoStorePort(right, database + "_state");
+            seed(original, "salesdb", List.of("orders", "returns", "invoices"));
+            seed(original, "people", List.of("contacts"));
+            var oldDraft = draft(1, "orders");
+            assertThat(original.drafts().create(oldDraft)).isEqualTo(PipelineDraftMutation.CREATED);
+            var plan = new DraftModelPlanner(original).plan(oldDraft, Set.of("salesTarget")).getFirst();
+            var entered = new java.util.concurrent.CountDownLatch(1);
+            var release = new java.util.concurrent.CountDownLatch(1);
+            var delayed = new PlannedOutput(plan.output(), plan.inputFingerprint(), null, () -> {
+                entered.countDown();
+                try {
+                    if (!release.await(30, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("missing release");
+                } catch (InterruptedException stopped) { throw new AssertionError(stopped); }
+                if (oldAttemptFails) throw new IllegalStateException("old derivation failed");
+                return plan.deriveJson().get();
+            });
+            var old = executor.submit(() -> new io.tapstate.control.core.DraftModelRefresh(original.draftModels(),
+                    ignored -> List.of(delayed), Clock.systemUTC()).refresh(oldDraft));
+            var planner = new DraftModelPlanner(resumed);
+            try (var worker = new DraftModelWorker(resumed, draft -> planner.plan(draft, null), Clock.systemUTC())) {
+                try {
+                    assertThat(entered.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                    assertThat(original.drafts().replace("sync", 1, draft(2, "returns"))).isEqualTo(PipelineDraftMutation.REPLACED);
+                    assertThat(original.drafts().replace("sync", 2, draft(3, "invoices"))).isEqualTo(PipelineDraftMutation.REPLACED);
+                    worker.start();
+                    var ids = awaitReady(resumed.draftModels(), 3);
+                    var current = new DraftModelStore.Output("salesTarget", "archive_sales", "invoices");
+                    assertThat(ids).containsKey(current);
+                    release.countDown();
+                    assertThat(old.get(10, java.util.concurrent.TimeUnit.SECONDS)).isNotNull();
+                    var reader = new io.tapstate.control.core.DraftNodeModels(original::draftModels, planner::plan);
+                    var saved = original.drafts().get("sync").orElseThrow();
+                    var answer = reader.saved(saved, Set.of("salesTarget"), "saved", "archive_sales");
+                    assertThat(answer.revision()).isEqualTo(3);
+                    assertThat(answer.outputs()).singleElement().satisfies(item -> {
+                        assertThat(item.phase()).isEqualTo(DraftModelStore.Phase.READY);
+                        assertThat(item.stream()).isEqualTo("invoices");
+                        assertThat(item.modelId()).isEqualTo(ids.get(current));
+                        assertThat(item.diagnostic()).isNull();
+                    });
+                } finally { release.countDown(); }
+            }
+        }
+    }
+
     @Test void twoQueriesAndASavedRefreshShareOneActualColdCalculation() throws Exception {
         try (var left = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("shared_draft"),
                      null, Duration.ofSeconds(5), "draft-calculation-one"));
