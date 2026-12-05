@@ -699,6 +699,13 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         return new Document("_id", 1).append("formatVersion", 1).append("scope", 1).append("identity", 1).append("state", 1)
                 .append("retired", 1).append("endedAt",1).append("validationSubject", 1).append("admission", 1).append("delayRequested", 1).append("delayApplied", 1);
     }
+    static void requireDrained(MongoDatabase database, CacheBusinessScope scope) {
+        var filter = new Document("_id.clusterId", scope.clusterId()).append("_id.kind", "run")
+                .append("retired", new Document("$ne", true));
+        if (SystemCollections.VALIDATION_RUNS.on(database).find(filter)
+                .projection(new Document("_id", 1)).first() != null) throw MongoValidationSchema.refused();
+    }
+
     static Document runId(Run run) { var id = run.identity(); return new Document("kind", "run").append("clusterId", id.owner().clusterId()).append("pipelineId", id.owner().pipelineId()).append("taskId", id.taskId()).append("mode", id.mode().name()).append("runId", id.runId()); }
     private static String slotKey(ValidationRunIdentity run) { return slotKey(run.taskId(), run.mode().name()); }
     private static String slotKey(String task, String mode) { return Base64.getUrlEncoder().withoutPadding().encodeToString(task.getBytes(StandardCharsets.UTF_8)) + ":" + mode; }

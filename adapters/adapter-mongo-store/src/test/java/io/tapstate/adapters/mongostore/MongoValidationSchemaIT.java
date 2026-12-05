@@ -1040,6 +1040,196 @@ class MongoValidationSchemaIT {
         }
     }
 
+
+    @Test void successHandoffPreparationResumesOnlyTheOriginalOperation() {
+        try (var f = new Fixture(0)) {
+            f.configuration.prepareInitialValidationSchema(f.configuration.bindings().cachePreparation().orElseThrow(),
+                    f.cache, () -> {});
+            var table = SystemCollections.VALIDATION_SUCCESS_HANDOFFS;
+            var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(f.configDb);
+            var before = f.configSchema();
+            var version = f.configuration.configurationRevision();
+            assertThat(MongoConfigurationDomain.inspectValidationSuccessHandoff(f.settings, "cluster"))
+                    .isEqualTo(new MongoConfigurationDomain.ValidationSuccessHandoffStatus(null, false));
+            assertThat(f.configDb.listCollectionNames()).doesNotContain(table.collectionName());
+            assertThat(f.configSchema()).isEqualTo(before);
+
+            var operation = UUID.randomUUID();
+            var marker = new Document("formatVersion", 1).append("operationId", operation.toString()).append("phase", "PREPARING");
+            schemas.updateOne(new Document("_id", "config"), new Document("$set", new Document("validation.successHandoff", marker)));
+            assertThat(MongoConfigurationDomain.inspectValidationSuccessHandoff(f.settings, "cluster"))
+                    .isEqualTo(new MongoConfigurationDomain.ValidationSuccessHandoffStatus(operation, false));
+            assertThatThrownBy(() -> MongoConfigurationDomain.open(f.settings, "cluster")).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> MongoConfigurationDomain.prepareValidationSuccessHandoff(f.settings, "cluster", UUID.randomUUID()))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(f.configDb.listCollectionNames()).doesNotContain(table.collectionName());
+
+            var ready = MongoConfigurationDomain.prepareValidationSuccessHandoff(f.settings, "cluster", operation);
+            assertThat(ready).isEqualTo(new MongoConfigurationDomain.ValidationSuccessHandoffStatus(operation, true));
+            var after = f.configSchema();
+            assertThat(MongoConfigurationDomain.prepareValidationSuccessHandoff(f.settings, "cluster", operation)).isEqualTo(ready);
+            assertThat(f.configSchema()).isEqualTo(after);
+            assertThat(f.configuration.configurationRevision()).isEqualTo(version);
+            assertThat(table.on(f.configDb).countDocuments()).isOne();
+            var original = new Document(after.get("validation", Document.class));
+            original.remove("successHandoff");
+            assertThat(original).isEqualTo(before.get("validation"));
+            try (var open = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                assertThat(open.inspectStructure(new MongoReadBudget(Duration.ofSeconds(5))))
+                        .noneMatch(difference -> table.collectionName().equals(difference.collection()));
+                table.on(f.configDb).dropIndex(MongoValidationSuccessHandoffStore.SCAN_INDEX);
+                assertThat(open.inspectStructure(new MongoReadBudget(Duration.ofSeconds(5))))
+                        .anyMatch(difference -> MongoValidationSuccessHandoffStore.SCAN_INDEX.equals(difference.index()));
+            }
+            assertThatThrownBy(() -> MongoConfigurationDomain.inspectValidationSuccessHandoff(f.settings, "cluster"))
+                    .isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> MongoConfigurationDomain.prepareValidationSuccessHandoff(f.settings, "cluster", operation))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(table.on(f.configDb).listIndexes()).noneMatch(index -> MongoValidationSuccessHandoffStore.SCAN_INDEX.equals(index.getString("name")));
+        }
+    }
+
+    @Test void successHandoffRefusesAnUnownedNamespaceAndUnknownCapability() {
+        try (var f = new Fixture(0)) {
+            f.configuration.prepareInitialValidationSchema(f.configuration.bindings().cachePreparation().orElseThrow(),
+                    f.cache, () -> {});
+            var before = f.configSchema();
+            var table = SystemCollections.VALIDATION_SUCCESS_HANDOFFS;
+            f.configDb.createCollection(table.collectionName());
+            assertThatThrownBy(() -> MongoConfigurationDomain.prepareValidationSuccessHandoff(f.settings, "cluster", UUID.randomUUID()))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(f.configSchema()).isEqualTo(before);
+            assertThat(table.on(f.configDb).countDocuments()).isZero();
+            table.on(f.configDb).drop();
+            var unknown = new Document("formatVersion", 2).append("operationId", UUID.randomUUID().toString()).append("phase", "READY");
+            SystemCollections.SCHEMA_MIGRATIONS.on(f.configDb).updateOne(new Document("_id", "config"),
+                    new Document("$set", new Document("validation.successHandoff", unknown)));
+            assertThatThrownBy(() -> MongoConfigurationDomain.open(f.settings, "cluster")).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> MongoConfigurationDomain.inspectValidationSuccessHandoff(f.settings, "cluster"))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(f.configDb.listCollectionNames()).doesNotContain(table.collectionName());
+        }
+    }
+
+    @Test void successHandoffSerializesTheLastReservationAndKeepsReplayFree() throws Exception {
+        try (var f = new Fixture(0)) {
+            f.configuration.prepareInitialValidationSchema(f.configuration.bindings().cachePreparation().orElseThrow(),
+                    f.cache, () -> {});
+            MongoConfigurationDomain.prepareValidationSuccessHandoff(f.settings, "cluster", UUID.randomUUID());
+            var table = SystemCollections.VALIDATION_SUCCESS_HANDOFFS.on(f.configDb);
+            var quota = new Document("_id", "quota");
+            var store = new MongoValidationSuccessHandoffStore(f.configDb, "cluster");
+            var start = MongoValidationSuccessHandoffStoreTest.start("cluster", "already-held");
+            assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.reserve(session, start))).isTrue();
+            table.updateOne(quota, new Document("$set", new Document("reservations", MongoValidationSuccessHandoffStore.RESERVATION_SLOTS - 1)));
+            int contenders = MongoValidationControlStore.MAX_ACTIVE_RUNS;
+            var waiting = new CountDownLatch(contenders);
+            var release = new CountDownLatch(1);
+            var attempted = new ArrayList<ValidationReportAdmission.Start>();
+            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                var futures = new ArrayList<java.util.concurrent.Future<Boolean>>();
+                for (int i = 0; i < contenders; i++) {
+                    var candidate = MongoValidationSuccessHandoffStoreTest.start("cluster", "candidate-" + i);
+                    attempted.add(candidate);
+                    futures.add(executor.submit(() -> {
+                        waiting.countDown();
+                        assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
+                        try {
+                            return handoffTransaction(f, session -> store.reserve(session, candidate));
+                        } catch (TapstateException refused) {
+                            assertThat(refused.code()).isEqualTo(io.tapstate.core.validation.ValidationError.VALUE_LIMIT_EXCEEDED);
+                            assertThat(refused.args()).containsEntry("limit", "validation.successHandoffReservations");
+                            return false;
+                        }
+                    }));
+                }
+                assertThat(waiting.await(5, TimeUnit.SECONDS)).isTrue();
+                release.countDown();
+                var winners = new ArrayList<ValidationReportAdmission.Start>();
+                for (int i = 0; i < contenders; i++) if (futures.get(i).get(20, TimeUnit.SECONDS)) winners.add(attempted.get(i));
+                assertThat(winners).hasSize(1);
+                assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.reserve(session, winners.getFirst()))).isFalse();
+            }
+            assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.reserve(session, start))).isFalse();
+            assertThat(table.find(quota).first().getInteger("reservations")).isEqualTo(MongoValidationSuccessHandoffStore.RESERVATION_SLOTS);
+            var page = handoffTransaction(f, session -> store.pending(session, null, 1));
+            assertThat(page).hasSize(1);
+            var next = handoffTransaction(f, session -> store.pending(session, MongoValidationSuccessHandoffStore.key(page.getFirst()), 1));
+            assertThat(next).hasSize(1).doesNotContainAnyElementsOf(page);
+            var foreign = MongoValidationSuccessHandoffStoreTest.start("other-cluster", "already-held");
+            assertThatThrownBy(() -> handoffTransaction(f, session -> store.reserve(session, foreign))).isInstanceOf(TapstateException.class);
+            assertThat(table.countDocuments()).isEqualTo(3);
+        }
+    }
+
+    @Test void successHandoffBatchAccountingRollsBackAndReplaysWithoutCharging() {
+        try (var f = new Fixture(0)) {
+            f.configuration.prepareInitialValidationSchema(f.configuration.bindings().cachePreparation().orElseThrow(),
+                    f.cache, () -> {});
+            MongoConfigurationDomain.prepareValidationSuccessHandoff(f.settings, "cluster", UUID.randomUUID());
+            var table = SystemCollections.VALIDATION_SUCCESS_HANDOFFS.on(f.configDb);
+            var quotaId = new Document("_id", "quota");
+            var store = new MongoValidationSuccessHandoffStore(f.configDb, "cluster");
+            var original = MongoValidationSuccessHandoffStoreTest.start("cluster", "run");
+            assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.reserve(session, original))).isTrue();
+            var targets = java.util.stream.IntStream.range(0, 101).mapToObj(i -> new Document("target", "receiver-" + i)).toList();
+            var first = targets.subList(0, 100);
+            var last = targets.subList(100, 101);
+            int bytes = MongoValidationTaskCodec.bsonBytes(MongoValidationSuccessHandoffStore.batch(original, 0, first))
+                    + MongoValidationTaskCodec.bsonBytes(MongoValidationSuccessHandoffStore.batch(original, 1, last));
+            assertThatThrownBy(() -> handoffTransaction(f, session -> {
+                store.putBatch(session, original, 0, first);
+                throw new IllegalStateException("controlled transaction abort");
+            })).isInstanceOf(IllegalStateException.class);
+            assertThat(table.find(quotaId).first()).containsEntry("batches", 0).containsEntry("batchBytes", 0L);
+            assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.putBatch(session, original, 0, first))).isTrue();
+            assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.putBatch(session, original, 0, first))).isFalse();
+            assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.putBatch(session, original, 1, last))).isTrue();
+            assertThat(table.find(quotaId).first()).containsEntry("batches", 2).containsEntry("batchBytes", (long) bytes);
+            assertThat(table.countDocuments()).isEqualTo(4);
+
+            table.updateOne(quotaId, new Document("$set", new Document("batchBytes", MongoValidationSuccessHandoffStore.BATCH_BUDGET)));
+            assertThatThrownBy(() -> handoffTransaction(f, session -> store.putBatch(session, original, 2, last)))
+                    .isInstanceOfSatisfying(TapstateException.class, refused ->
+                            assertThat(refused.args()).containsEntry("limit", "validation.successHandoffBatches"));
+            assertThat(table.countDocuments()).isEqualTo(4);
+        }
+    }
+
+
+    @Test void successHandoffRequiresDrainedPermissionsAndRuns() {
+        try (var f = new Fixture(0)) {
+            f.configuration.prepareInitialValidationSchema(f.configuration.bindings().cachePreparation().orElseThrow(),
+                    f.cache, () -> {});
+            var operation = UUID.randomUUID();
+            var schema = f.configSchema();
+            var start = MongoValidationSuccessHandoffStoreTest.start("cluster", "pending-start");
+            var tasks = SystemCollections.VALIDATION_TASKS.on(f.configDb);
+            var pending = new Document("phase", "OPEN").append("identity", MongoValidationAdmissionStore.identity(start));
+            var taskId = MongoValidationAdmissionStore.taskId(start.task());
+            tasks.insertOne(new Document("_id", taskId).append("modes", new Document("full", new Document("permission", pending))));
+            assertThatThrownBy(() -> MongoConfigurationDomain.prepareValidationSuccessHandoff(f.settings, "cluster", operation))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(f.configSchema()).isEqualTo(schema);
+            tasks.deleteOne(new Document("_id", taskId));
+
+            var runs = SystemCollections.VALIDATION_RUNS.on(f.cacheDb);
+            var runId = MongoValidationControlStore.runId(new ValidationControlStore.Run(start.run(), 1, start));
+            runs.insertOne(new Document("_id", runId).append("retired", false));
+            assertThatThrownBy(() -> MongoConfigurationDomain.prepareValidationSuccessHandoff(f.settings, "cluster", operation))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(f.configSchema()).isEqualTo(schema);
+            assertThat(f.configDb.listCollectionNames()).doesNotContain(SystemCollections.VALIDATION_SUCCESS_HANDOFFS.collectionName());
+            runs.updateOne(new Document("_id", runId), new Document("$set", new Document("retired", true)));
+            assertThat(MongoConfigurationDomain.prepareValidationSuccessHandoff(f.settings, "cluster", operation).ready()).isTrue();
+            assertThat(runs.find(new Document("_id", runId)).first()).containsEntry("retired", true);
+        }
+    }
+
+    private static <T> T handoffTransaction(Fixture f, java.util.function.Function<com.mongodb.client.ClientSession, T> action) {
+        return new MongoReadBudget(Duration.ofSeconds(10)).transaction(f.configClient, action);
+    }
+
     static final class Fixture implements AutoCloseable {
         final MongoClient configClient = MongoClients.create(CONFIG.getReplicaSetUrl()), cacheClient = MongoClients.create(CACHE.getReplicaSetUrl());
         final String suffix = UUID.randomUUID().toString().replace("-", "");

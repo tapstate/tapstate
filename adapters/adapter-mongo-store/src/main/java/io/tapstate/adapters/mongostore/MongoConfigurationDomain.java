@@ -285,9 +285,11 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             if (Integer.valueOf(2).equals(installed) && !schema.containsKey("validation")
                     || Integer.valueOf(MongoValidationSchema.COMPOSED_CONFIGURATION_VERSION).equals(installed))
                 required.add(SystemCollections.CONFIG_AI_PROVIDER_SETTINGS);
-            if (schema.get("validation") instanceof Document marker && "READY".equals(marker.getString("phase")))
+            if (schema.get("validation") instanceof Document marker && "READY".equals(marker.getString("phase"))) {
                 required.addAll(MongoValidationSchema.CONFIG);
-            else skipped.addAll(MongoValidationSchema.CONFIG);
+                if (MongoValidationSuccessHandoffPreparation.ready(marker))
+                    required.add(SystemCollections.VALIDATION_SUCCESS_HANDOFFS);
+            } else skipped.addAll(MongoValidationSchema.CONFIG);
             if (schema.get(MongoAlertStorageSchema.FIELD) instanceof Document marker
                     && Integer.valueOf(MongoAlertStorageSchema.VERSION).equals(marker.get("installedVersion")))
                 required.addAll(MongoAlertStorageSchema.COLLECTIONS);
@@ -447,6 +449,20 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             }
             return alertTransaction(budget, fallback);
         });
+    }
+
+    public record ValidationSuccessHandoffStatus(java.util.UUID operationId, boolean ready) {}
+
+    /** Reads the original CONFIG capability, namespace and quota without preparing anything. */
+    public static ValidationSuccessHandoffStatus inspectValidationSuccessHandoff(MongoConnectionSettings settings,
+            String clusterId) {
+        return MongoValidationSuccessHandoffPreparation.inspect(settings, clusterId);
+    }
+
+    /** Offline preparation after the installation owner stops and isolates the original writers. */
+    public static ValidationSuccessHandoffStatus prepareValidationSuccessHandoff(MongoConnectionSettings settings,
+            String clusterId, java.util.UUID operationId) {
+        return MongoValidationSuccessHandoffPreparation.prepare(settings, clusterId, operationId);
     }
 
     /** Load-only progress. Absence does not authorize a normal access path to create identities. */

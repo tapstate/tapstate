@@ -464,6 +464,15 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         facts(original.authScope()).verifyStoppedBusiness(original.businessScope());
     }
 
+    void verifyValidationSuccessHandoffDrain(CachePreparation original, MongoReadBudget budget) {
+        verifyStoppedBusiness(original);
+        StoreIo.run(() -> {
+            var bounded = budget.database(database);
+            MongoValidationSchema.requireReady(bounded, false);
+            MongoValidationControlStore.requireDrained(bounded, original.businessScope());
+        });
+    }
+
     void verifyStoppedValidationMaintenance(io.tapstate.spi.store.CachePreparation original, String originalOperation) {
         businessActive(); new MongoCacheMetadataStructure(database, rateRetention).verifyBusiness();
         facts(original.authScope()).verifyStoppedValidationMaintenance(original.businessScope(), originalOperation);
