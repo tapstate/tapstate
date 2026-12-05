@@ -14,6 +14,7 @@ import uuid
 import baseline
 import catalog as definitions
 import report
+import pressure
 import workloads
 
 
@@ -179,6 +180,9 @@ def checked_entries(entries):
         if not implemented(case):
             raise ValueError(f"{case['id']}: execution is pending")
         for name in LOAD_DEFAULTS:
+            if (name == "backlog_events" and case["mode"] == "backlog-throughput"
+                    and entry.get("scale") == "formal" and type(entry[name]) is int and entry[name] == 0):
+                continue
             if name != "mix" and (type(entry[name]) is not int or not 1 <= entry[name] <= MAX_FIXTURE_INTEGER):
                 raise ValueError(f"--{name.replace('_', '-')} must fit a positive signed 32-bit integer")
         if case["id"] == JOIN_LATE_DIMENSION and entry["rows"] < late_dimension_minimum_rows(entry):
@@ -217,11 +221,23 @@ def require_clean_manifest_checkout(catalog):
         raise ValueError("Manifest allocation and replay require a clean checkout")
 
 
+def record_measurement_entry(state):
+    workflow_output = os.environ.get("PERFORMANCE_ENTRY_OUTPUT")
+    if workflow_output:
+        with Path(workflow_output).open("a") as output:
+            output.write(f"entry={state}\n")
+
+
+def require_measurement_window(deadline):
+    if deadline is not None and deadline <= time.time():
+        record_measurement_entry("expired")
+        raise ValueError("The batch measurement deadline has already expired")
+
+
 def run_entries(entries, binding, args, manifest=None):
     checked_entries(entries)
     deadline = getattr(args, "stop_at_epoch_seconds", None)
-    if deadline is not None and deadline <= time.time():
-        raise ValueError("The batch measurement deadline has already expired")
+    require_measurement_window(deadline)
     boot_jar = args.boot_jar
     if boot_jar is None:
         packaged = [path for path in (ROOT / "app/target").glob("app-*-boot.jar") if path.is_file()]
@@ -266,6 +282,7 @@ def run_entries(entries, binding, args, manifest=None):
     started = time.monotonic()
     started_wall_ns = time.time_ns()
     with (output / "maven.log").open("w", encoding="utf-8") as log:
+        require_measurement_window(deadline)
         process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         done = threading.Event()
         memory_intervals = {
@@ -278,6 +295,7 @@ def run_entries(entries, binding, args, manifest=None):
         sampler.start()
         code = 1
         try:
+            record_measurement_entry("launched")
             code = wait_for_fixture(process, output, upper_bound, manifest, started, started_wall_ns,
                                     stop_at_epoch_seconds=deadline)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
@@ -291,6 +309,7 @@ def run_entries(entries, binding, args, manifest=None):
                 done.set()
                 sampler.join(timeout=8)
     results = []
+    pressure_limits = definitions.read_json(pressure.LIMITS)["limits"]
     for entry in entries:
         case = entry["case"]
         for repeat in range(1, entry["repeats"] + 1):
@@ -298,7 +317,10 @@ def run_entries(entries, binding, args, manifest=None):
             file = output / relative
             if file.is_file():
                 try:
-                    results.append(definitions.read_json(file))
+                    row = definitions.read_json(file)
+                    pressure.evaluate(row, entry, pressure_limits,
+                                      manifest["environment"] if manifest else row.get("environment_profile"))
+                    results.append(row)
                     continue
                 except (OSError, ValueError):
                     status, reason = "measurement-incomplete", "Could not read the raw result file"
@@ -488,6 +510,8 @@ def main():
     add_load(execute)
     execute.add_argument("--manifest", type=Path)
     execute.add_argument("--batch", type=int, default=0)
+    execute.add_argument("--application-source", type=Path,
+                         help="Clean application checkout for a boot JAR measured by the current case harness.")
     execute.add_argument("--connectors", type=Path, required=True)
     execute.add_argument("--boot-jar", type=Path, help="Select the candidate boot JAR when more than one is present.")
     execute.add_argument("--output", type=Path, required=True)
@@ -526,7 +550,20 @@ def main():
             print(json.dumps({"identity": binding, "case": case_listing(selected)}, indent=2)
                   if args.format == "json" else definitions.render_markdown(catalog, selected))
             return 0
+        if args.command == "run" and args.application_source and (not args.manifest or not args.boot_jar):
+            raise ValueError("An external application checkout requires a manifest and explicit boot JAR")
         if args.command == "run" and args.manifest:
+            if args.application_source:
+                source = args.application_source.resolve()
+                if not args.boot_jar.resolve().is_relative_to(source / "app/target"):
+                    raise ValueError("The boot JAR must come from the selected application checkout")
+                source_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+                source_dirty = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"],
+                                                       cwd=source, text=True).strip()
+                if source_dirty:
+                    raise ValueError("The application checkout must be clean")
+                catalog["code_sha"] = source_sha
+                binding = identity(catalog)
             if args.id or args.where or args.suite != "all" or args.formal_workloads:
                 raise ValueError("Select the cases and workloads in the manifest or on the command line")
             manifest = definitions.read_json(args.manifest)

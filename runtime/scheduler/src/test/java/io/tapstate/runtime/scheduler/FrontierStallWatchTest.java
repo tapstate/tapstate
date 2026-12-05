@@ -159,9 +159,8 @@ class FrontierStallWatchTest {
 
         watch.saw("orders", Map.of("order_items", 90_000L), Map.of());
 
-        // No distance is reported for a chain that never advanced at all, and that absence is not a zero:
-        // zero means a frontier sitting exactly on its bound, which is a chain that has been advancing.
-        // Defaulting the absence to zero would file the worst case under the milder one.
+        // An absent distance is unmeasured. The alert needs to distinguish it from a measured zero,
+        // which means the frontier has reached its bound.
         assertThat(alert.gaps).containsExactly("order_items=absent");
     }
 

@@ -5,6 +5,7 @@ from statistics import median
 import baseline as baseline_schema
 import catalog
 import verdict
+import pressure
 
 CASE_CONDITIONS = baseline_schema.CASE_CONDITIONS
 ARM_CONDITIONS = ("effective_input_rows", "mongo_topology", "target_delay_millis", "database_conditions",
@@ -64,6 +65,7 @@ def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch
             else:
                 rows[key] = row
     results = []
+    pressure_limits = catalog.read_json(pressure.LIMITS)["limits"]
     for key, entry in expected.items():
         fallback = {"case_id": key[0], "case_version": entry["case"]["case_version"],
                     "repeat": key[1], "status": "missing"}
@@ -84,6 +86,7 @@ def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch
                 if row.get("reason"):
                     row["reason_before_memory_failure"] = row["reason"]
                 row.update(status="failed", last_stage="memory", reason=failures[0]["reason"])
+        pressure.evaluate(row, entry, pressure_limits, manifest["environment"])
         if observed is not None and observed["status"] != row["status"]:
             observed["status"] = row["status"]
         comparison = compare(observed, baseline, manifest["environment"])

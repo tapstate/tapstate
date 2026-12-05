@@ -111,6 +111,9 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition CLEARING_PIPELINE_INPUT_CONFLICT =
             DEFINITIONS.define(48, Severity.ERROR, Set.of(PIPELINE, "id"));
 
+    public static final ProductErrorDefinition SHARED_CDC_START_CHECKPOINT_UNPROVEN =
+            DEFINITIONS.define(49, Severity.ERROR, Set.of("chain"));
+
     private IoErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

@@ -4,7 +4,7 @@ import io.tapstate.benchmarks.PerfCase;
 
 @PerfCase(
         id = "union.snapshot.basic.small",
-        version = 1,
+        version = 2,
         description = "Merge two disjoint input streams and verify both contributions.",
         group = "union",
         operators = {"union"},
@@ -22,7 +22,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "union.snapshot.basic.standard",
-        version = 1,
+        version = 2,
         description = "Merge two disjoint input streams and verify both contributions.",
         group = "union",
         operators = {"union"},
@@ -40,7 +40,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "union.snapshot.basic.wide",
-        version = 1,
+        version = 2,
         description = "Merge two disjoint input streams and verify both contributions.",
         group = "union",
         operators = {"union"},
@@ -58,7 +58,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "union.snapshot.basic.large",
-        version = 1,
+        version = 2,
         description = "Merge two disjoint input streams and verify both contributions.",
         group = "union",
         operators = {"union"},
@@ -76,7 +76,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "union.live.basic.standard",
-        version = 1,
+        version = 2,
         description = "Measure event-to-acknowledgement latency for union with live insert, update and delete.",
         group = "union",
         operators = {"union"},
@@ -94,7 +94,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "union.backlog.basic.standard",
-        version = 1,
+        version = 2,
         description = "Measure catch-up for union against a fixed insert, update and delete backlog.",
         group = "union",
         operators = {"union"},

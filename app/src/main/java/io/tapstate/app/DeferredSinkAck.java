@@ -47,19 +47,31 @@ final class DeferredSinkAck implements SinkAck {
         delegate.started(jobId, executionId);
     }
 
+    @Override public void started(long jobId, long executionId, long countingSinceMillis) {
+        delegate.started(jobId, executionId, countingSinceMillis);
+    }
+
     @Override public void bounded(String stream, SourceOrder through) {
         // Initial-load readiness needs this exact boundary even if newer CDC progress is pending.
         if (through.seq() == SourceOrder.SNAPSHOT_SEQ) {
-            if (failed) return;
-            try {
-                delegate.bounded(stream, through);
-            } catch (RuntimeException | Error failure) {
-                failed = true;
-                throw failure;
-            }
+            reportSnapshot(() -> delegate.bounded(stream, through));
             return;
         }
         pending(stream).bound(through);
+    }
+
+    @Override public void snapshotBounded(String stream, SourceOrder through, Output output) {
+        reportSnapshot(() -> delegate.snapshotBounded(stream, through, output));
+    }
+
+    private void reportSnapshot(Runnable report) {
+        if (failed) return;
+        try {
+            report.run();
+        } catch (RuntimeException | Error failure) {
+            failed = true;
+            throw failure;
+        }
     }
 
     private Progress pending(String stream) {

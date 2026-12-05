@@ -4,6 +4,8 @@ import io.tapstate.app.Bootstrap;
 import io.tapstate.app.IsolatedConnectionDiagnostics;
 import io.tapstate.app.ObservationWorkerFixture;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
+import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.testsupport.MongoRenewedTopology;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
@@ -281,6 +283,16 @@ final class InProcessServer implements ServerHandle {
                 .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList());
     }
 
+    void rejectInitialLoadSample(PipelineIntentScope scope, WorkloadClaimFence claim, Runnable beforeRejection) {
+        ObservationWorkerFixture.rejectInitialLoadSample(refreshedContexts.stream()
+                .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList(), scope, claim, beforeRejection);
+    }
+
+    void awaitStopWorkerIdle(String pipeline) {
+        ObservationWorkerFixture.awaitStopIdle(refreshedContexts.stream()
+                .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList(), pipeline);
+    }
+
     /** The real scheduled pass, for a case that controls its storage interleaving. */
     Runnable publishingObservations() {
         return synchronousPublishingPass(convergenceDriver());
@@ -371,6 +383,14 @@ final class InProcessServer implements ServerHandle {
         }
         if (publishers.size() != 1) throw new AssertionError("expected one native publisher: " + publishers.size());
         return publishers.getFirst();
+    }
+
+    /** Forces the next scheduled sample to exercise the normal position reader. */
+    void forgetCombinedObservation(String pipeline) throws ReflectiveOperationException {
+        Object sampling = field(field(convergenceDriver(), "scoped"), "observations");
+        var forget = sampling.getClass().getDeclaredMethod("forget", String.class);
+        forget.setAccessible(true);
+        forget.invoke(sampling, pipeline);
     }
 
     /** Hold one real start between committing capture preparation and opening the shared origin. */

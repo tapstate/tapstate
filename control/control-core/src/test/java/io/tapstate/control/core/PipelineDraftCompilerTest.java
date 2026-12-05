@@ -366,6 +366,37 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void compilesWizardSoftDeleteWithAndWithoutFieldRules() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Root input = template.wizard().root();
+        var root = new PipelineDraft.Root(input.id(), input.sourceId(), input.table(), input.key(), List.of(
+                new PipelineDraft.Transform("normalise", "map", Map.of("name", "$customer_name"), "root_deleted")));
+        PipelineDraft draft = withWizard(template, root, List.of(), List.of(
+                new PipelineDraft.Transform("empty-map", "map", Map.of()),
+                new PipelineDraft.Transform("mark-deleted", "map", Map.of(), "is_deleted")),
+                template.wizard().output());
+
+        PipelineResource compiled = compiler.compile(draft);
+        assertThat(compiled.transforms()).extracting(Step::id).containsExactly("orders__pre", "mark-deleted");
+        assertThat(((Step.Inline) compiled.transforms().getFirst()).body())
+                .isEqualTo(new TransformBody.MapProjection(Map.of("name", FieldRule.rename("customer_name")),
+                        "root_deleted"));
+        assertThat(((Step.Inline) compiled.transforms().getLast()).body())
+                .isEqualTo(new TransformBody.MapProjection(Map.of(), "is_deleted"));
+        String canonical = new CanonicalWriter().write(compiled);
+        assertThat(canonical).contains("soft_delete: is_deleted", "soft_delete: root_deleted");
+        assertThat(new CanonicalWriter().write(compiler.compileCandidate(draft))).isEqualTo(canonical);
+    }
+
+    @Test
+    void rejectsWizardSoftDeleteWhenTheMarkerIsAlsoDeclaredUnderFields() {
+        PipelineDraft template = wizardDraft();
+        assertCompileFails(withWizard(template, template.wizard().root(), List.of(),
+                List.of(new PipelineDraft.Transform("map", "map", Map.of("is_deleted", "$status"), "is_deleted")),
+                template.wizard().output()), "soft_delete names a column also declared under fields");
+    }
+
+    @Test
     void compilesOnPremWizardOutputToTheExistingGenericServeSyncShape() {
         PipelineDraft template = wizardDraft();
         PipelineDraft.Wizard wizard = template.wizard();
@@ -780,6 +811,26 @@ class PipelineDraftCompilerTest {
         assertThat(serve.sync().getFirst().rename())
                 .isEqualTo(new RenameSpec(Map.of("orders", "orders_archive"), null, null, null));
         assertThat(map.experimental()).containsEntry("field-mode", "permissive");
+    }
+
+    @Test
+    void targetRenameAfterAnAggregateUsesTheStepOutputName() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "mysql", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("aggregate-node", "aggregate", null, null,
+                        Map.of("key", List.of("id"), "groupBy", Map.of("region", "$region"),
+                                "fields", Map.of("order_count", Map.of("count", true))),
+                        Map.of("editorKind", "transform", "stepId", "orders_by_region")),
+                new PipelineDraft.Node("target", "target", "mongo", "orders_summary", Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("source-aggregate", "source", "aggregate-node"),
+                        new PipelineDraft.Edge("aggregate-target", "aggregate-node", "target")),
+                new PipelineDraft.Viewport(0, 0, 1));
+
+        var serve = (ServeBlock.Inline) compiler.compile(dagDraft(graph)).serve();
+
+        assertThat(serve.from()).isEqualTo(FromClause.list(FromRef.literal("orders_by_region")));
+        assertThat(TableRename.apply("orders_by_region", serve.sync().getFirst().rename()))
+                .isEqualTo("orders_summary");
     }
 
     @org.junit.jupiter.params.ParameterizedTest

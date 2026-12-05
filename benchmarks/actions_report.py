@@ -29,7 +29,7 @@ def missing_batch_reason(folder, job):
     if (folder / "expired.txt").is_file():
         return "batch expired before measurement"
     failed_steps = job.get("failed_steps", [])
-    if failed_steps and failed_steps[0] not in {"Build and measure the fixed batch", "Upload batch evidence"}:
+    if failed_steps and failed_steps[0] not in {"Build and measure the fixed batch", "Measure the fixed batch", "Upload batch evidence"}:
         return f"batch setup failed ({failed_steps[0]})"
     if "Upload batch evidence" in failed_steps:
         return "batch evidence upload failed"
@@ -419,6 +419,16 @@ def summary(result, repository):
                            case.get("execution"), case.get("comparison"), case.get("comparison_reasons") or "-",
                            measurements or None, sync_rate_label(rates.get(case_id, {}), context.get("repeats"))))
     lines.extend(["", "</details>"])
+    pressure_rows = [(row, check) for row in result["results"] for check in row.get("pressure_checks", [])]
+    if pressure_rows:
+        lines.extend(["", "<details><summary>Fixed CDC pressure</summary>", "",
+                      "| Case | Repeat | Arm / cycle | Offered/s | Actual/s | Seconds | Peak lag | Result |",
+                      "|---|---:|---|---:|---:|---:|---:|---|"])
+        for row, check in pressure_rows:
+            lines.append(table(row["case_id"], row["repeat"], f"{check['arm']} / {check.get('cycle', '-')} {check.get('phase', '')}",
+                               check.get("offered_per_second", "-"), round(check.get("achieved_per_second", 0), 2),
+                               check.get("seconds", "-"), check.get("peak_lag", "-"), check["status"]))
+        lines.extend(["", "</details>"])
     lines.extend(execution_failures(result, repository, run_id))
     lines.extend(other_execution_outcomes(result, repository, run_id))
     lines.extend(regressions(result, repository, run_id))

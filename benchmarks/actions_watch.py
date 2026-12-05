@@ -6,6 +6,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from zipfile import BadZipFile, ZipFile
 
 import actions_health
 import catalog
-from actions_run import CONTROL_RESERVE_SECONDS
+from actions_run import CONTROL_RESERVE_SECONDS, nightly_batch_control
 import notifications
 import runner
 
@@ -234,9 +235,67 @@ def stop_expiring_run(repository, performance, now):
     return {"run_attempt": 1, "requested_at": now.isoformat(), "deadline_at": deadline.isoformat()}
 
 
-def prepare(output, repository, branch, *, now=None):
+def daily_roots(repository, branch, now):
+    chain = actions_health.nightly_chain
+    due = chain.daily_due(now)
+    roots = {}
+    repo_meta = catalog.read_json(Path(os.environ['GITHUB_EVENT_PATH']))['repository']
+    for day in (due, due - timedelta(days=1)):
+        slot = chain.business_date(day)
+        try:
+            batch = nightly_batch_control.track_batch(repository, repo_meta, slot)
+            if batch is not None:
+                roots[slot] = batch
+                continue
+            owner = chain.daily_claim(repository, slot)
+            if owner is None:
+                continue
+            run = api(repository, f"runs/{owner[0]}/attempts/1")
+            run_repo = run.get("repository") or {}
+            identity = {"id": run_repo.get("id"), "default_branch": repo_meta["default_branch"]}
+            if (run_repo.get("full_name") != repository or chain.dispatched_slot(run, identity) != slot
+                    or (run["id"], run["head_sha"]) != owner):
+                raise ValueError(f"Cannot verify the Nightly root for {slot}")
+            roots[slot] = run
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            reason = f'{type(error).__name__}: {error}'
+            print(f"::warning::Nightly root {slot} could not be verified: {reason}")
+            roots[slot] = {'status': 'unknown', 'lookup_error': reason}
+    return roots
+
+
+def recovered_daily_roots(repository, repo_meta, now, performance_runs, recent_roots=()):
+    control = nightly_batch_control
+    chain = actions_health.nightly_chain
+    recent_due = chain.business_date(chain.daily_due(now) - timedelta(days=1))
+    roots = {}
+    recent_ids = {run['id'] for run in recent_roots if run.get('id') is not None}
+    for performance in performance_runs:
+        if (performance.get('event') != 'workflow_dispatch'
+                or (performance.get('actor') or {}).get('login') != 'github-actions[bot]'
+                or not chain.owned(performance, repo_meta, control.PERFORMANCE)):
+            continue
+        title = re.fullmatch(r'Pipeline Performance \| Nightly ([1-9][0-9]*)/1',
+                             performance.get('display_title', ''))
+        if title is None or int(title[1]) in recent_ids:
+            continue
+        try:
+            nightly = control.basic_terminal(repository, repo_meta, int(title[1]))
+            if nightly is None or nightly['daily_slot'] >= recent_due:
+                continue
+            slot = nightly['daily_slot']
+            identity = {'run': performance['id'], 'basic': nightly['id']}, nightly['tested_sha']
+            if control.latest_performance_claim(repository, slot)[1] == identity:
+                roots[slot] = {**nightly, 'status': 'completed', 'performance_run_id': performance['id']}
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"::warning::Recovered Performance run {performance['id']} deferred: {type(error).__name__}")
+    return roots
+
+
+def prepare(output, repository, branch, *, now=None, managed=False):
     now = now or datetime.now(timezone.utc)
     recent = (now - timedelta(days=2)).date().isoformat()
+    daily = daily_roots(repository, branch, now) if managed else None
     nightlies = workflow_runs(repository, f"workflows/nightly-test.yml/runs?branch={branch}&event=schedule"
                                 f"&created=%3E%3D{recent}&per_page=100")
     nightlies += workflow_runs(repository, f"workflows/nightly-feature-test.yml/runs?branch={branch}&event=schedule"
@@ -246,14 +305,22 @@ def prepare(output, repository, branch, *, now=None):
     basics = [first_attempt(repository, run) for run in basics]
     runs = workflow_runs(repository, f"workflows/pipeline-performance.yml/runs?branch={branch}&event=workflow_run"
                             f"&created=%3E%3D{recent}&per_page=100")
+    if managed:
+        runs += workflow_runs(repository, f"workflows/pipeline-performance.yml/runs?branch={branch}&event=workflow_dispatch"
+                              f"&created=%3E%3D{recent}&per_page=100")
     nightlies = [first_attempt(repository, run) for run in nightlies]
     # The attempt's original status and timestamps survive later reruns of the workflow.
     rerun_ids = {run["id"] for run in runs if run["run_attempt"] > 1}
     candidates = [first_attempt(repository, run) for run in runs]
-    observed = actions_health.observations(now, nightlies, candidates, {}, basics)
+    if daily is not None:
+        repo_meta = catalog.read_json(Path(os.environ['GITHUB_EVENT_PATH']))['repository']
+        daily.update(recovered_daily_roots(repository, repo_meta, now, candidates, daily.values()))
+    observed = actions_health.observations(now, nightlies, candidates, {}, basics, daily)
     cancellations = {}
     output.mkdir(parents=True)
-    check = {"budget_cancellations": cancellations, "cancellation_errors": [], "report_errors": []}
+    check = {"budget_cancellations": cancellations, "cancellation_errors": [], "report_errors": [],
+             "root_errors": [{"slot": slot, "reason": root["lookup_error"]}
+                             for slot, root in (daily or {}).items() if root.get("status") == "unknown"]}
     for observation in observed:
         run = observation["performance"]
         if observation["status"] in {"performance-running", "performance-expired"} and run["status"] != "completed":
@@ -270,7 +337,7 @@ def prepare(output, repository, branch, *, now=None):
         cancellations.update(previous_budget_cancellations(repository, branch, observed, now))
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         check["cancellation_history_error"] = str(error)
-    reports, removed_reports = {}, set()
+    reports, removed_reports, unreadable_reports = {}, set(), set()
     for observation in observed:
         performance = observation["performance"]
         if observation["status"] not in {"report-missing", "performance-expired"} or performance["status"] != "completed":
@@ -278,23 +345,25 @@ def prepare(output, repository, branch, *, now=None):
         run_id = performance["id"]
         try:
             reports[run_id], removed = read_scheduled_report(repository, performance, run_id in rerun_ids)
-        except (OSError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             check["report_errors"].append({"run_id": run_id, "reason": str(error)})
-            if observation["status"] != "performance-expired":
-                observation["status"] = "report-unreadable"
-                check["observations"] = [observe_run(item, now) for item in observed]
-                runner.write_json(output / "health.json", check)
-                raise
+            unreadable_reports.add(run_id)
+            print(f"::warning::Performance report {run_id} could not be read: {type(error).__name__}")
             continue
         if removed:
             removed_reports.add(run_id)
 
-    observed = actions_health.observations(now, nightlies, candidates, reports, basics)
+    observed = actions_health.observations(now, nightlies, candidates, reports, basics, daily)
     for observation in observed:
-        if observation["status"] != "report-missing":
-            continue
         run = observation["performance"]
-        if run["id"] in removed_reports:
+        if run is not None and run["id"] in unreadable_reports:
+            observation["status"] = "report-unreadable"
+        elif run is not None and reports.get(run["id"]) and observation["report"] is None:
+            observation["status"] = "report-unreadable"
+            check["report_errors"].append({"run_id": run["id"], "reason": "Report evidence could not be verified"})
+        elif observation["status"] != "report-missing":
+            continue
+        elif run["id"] in removed_reports:
             observation["status"] = "report-removed-after-rerun"
         elif run.get("conclusion") == "cancelled" and str(run["id"]) in cancellations:
             observation["status"] = "performance-budget-cancelled"
@@ -304,13 +373,18 @@ def prepare(output, repository, branch, *, now=None):
     previous = latest_state(repository, branch, now)
     legacy = previous.get("observation", {})
     prior_slots = previous.get("settled_slots", {legacy["due_at"]: legacy} if legacy.get("due_at") else {})
-    slots = {item["due_at"]: prior_slots[item["due_at"]] for item in observed if item["due_at"] in prior_slots}
+    observed_slots = {item["due_at"] for item in observed}
+    candidate_ids = {run["id"] for run in candidates}
+    slots = {due_at: marker for due_at, marker in prior_slots.items()
+             if due_at in observed_slots or marker.get("run_id") in candidate_ids}
     health = actions_health.select_observation(observed, slots)
     performance = health["performance"]
     health["observed_at"] = now.isoformat()
     slot = health["due_at"]
     marker = actions_health.observation_marker(health)
-    if slots.get(slot) == marker:
+    registered = (managed and performance is not None and nightly_batch_control.record(
+        repository, f"{nightly_batch_control.PERFORMANCE_ALERTS}/registered/{performance['id']}/1") is not None)
+    if registered or slots.get(slot) == marker:
         active, healthy = {}, set()
     else:
         active, healthy = notifications.signals(health)
@@ -398,20 +472,11 @@ def prepare_test(output, repository, run_id, previous_id):
     })
 
 
-def send(output, webhook):
-    card = output / "card.json"
-    if not card.exists():
-        return
-    proposed = catalog.read_json(output / "next-state.json")
-    intent_sha = catalog.digest(proposed)
-
-    def save_receipt(status):
-        runner.write_json(output / "delivery.json", {"status": status, "intent_sha256": intent_sha})
-
+def post_card(card, webhook, save_receipt):
     if not webhook.startswith("https://"):
         save_receipt("rejected")
         raise ValueError("Configure the scheduled Feishu webhook")
-    request = Request(webhook, card.read_bytes(), {"Content-Type": "application/json"}, method="POST")
+    request = Request(webhook, card, {"Content-Type": "application/json"}, method="POST")
     try:
         with urlopen(request, timeout=15) as response:
             receipt = json.loads(response.read(4096))
@@ -433,6 +498,19 @@ def send(output, webhook):
         save_receipt("rejected")
         raise ValueError("Feishu did not accept the notification")
     save_receipt("accepted")
+
+
+def send(output, webhook):
+    card = output / "card.json"
+    if not card.exists():
+        return
+    proposed = catalog.read_json(output / "next-state.json")
+    intent_sha = catalog.digest(proposed)
+
+    def save_receipt(status):
+        runner.write_json(output / "delivery.json", {"status": status, "intent_sha256": intent_sha})
+
+    post_card(card.read_bytes(), webhook, save_receipt)
     committed = output / "accepted-state.json"
     runner.write_json(committed, state_from_intent(proposed))
     committed.replace(output / "state.json")
@@ -448,7 +526,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "prepare":
-            prepare(args.output, os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF_NAME"])
+            prepare(args.output, os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF_NAME"], managed=True)
         elif args.command == "prepare-test":
             if args.report_run_id is None:
                 parser.error("prepare-test requires --report-run-id")

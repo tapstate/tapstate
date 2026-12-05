@@ -140,6 +140,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     // many rows arrived and how much data they were are different questions, and a table whose rows
     // doubled in width answers the first identically.
     private final Map<String, Long> settledBytes = new LinkedHashMap<>();
+    private long settledRowTotal;
+    private long settledByteTotal;
     // How long each settled row took, from the source's stamp to the confirmed write, bucketed per table
     // over the registered bounds and accumulated since this processor started. A distribution and not an
     // average: the slow rows are the ones anybody reading a delivery time came for, and an average is
@@ -465,7 +467,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         }
         this.failureRegistry = JobFailureRegistry.forProcessor(instance, context);
         configureJobGauges(instance);
-        if (ack != null) ack.started(context.jobId(), context.executionId());
+        if (ack != null) ack.started(context.jobId(), context.executionId(), countingSince);
         notifyReadyAssembledSnapshots();
     }
 
@@ -807,12 +809,16 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     private void releaseBound(Watermark bound) {
         String chain = frontier.chainOf(bound);
         SourceOrder through = chain == null ? null : FrontierOrders.unpack(bound.timestamp());
-        if (through != null && through.seq() == SourceOrder.SNAPSHOT_SEQ) {
+        boolean snapshot = through != null && through.seq() == SourceOrder.SNAPSHOT_SEQ;
+        if (snapshot) {
             notifySnapshotDelivered(chain, through);
         }
         frontier.bound(bound, frontierAck);
         // A writer can acknowledge coverage through a bound even when it received none of the chain's rows.
-        if (chain != null) {
+        if (snapshot) {
+            ack.snapshotBounded(chain, through, new SinkAck.Output(clock.getAsLong(), settledRowTotal,
+                    settledByteTotal, cdcDelivery.count(), cdcDelivery.totalMillis()));
+        } else if (chain != null) {
             ack.bounded(chain, through);
         }
     }
@@ -939,6 +945,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             // counted again when a failed write was retried, and would already have been counted for a
             // write that never succeeded at all.
             batch.delivered().foldInto(deliveredByTableAndOp, settledBytes, newestSettledEventTime);
+            settledRowTotal += batch.delivered().outputRows();
+            settledByteTotal += batch.delivered().outputBytes();
             // Measured against the clock at this line and no earlier one: a row's delivery is how long it
             // was from the source's stamp until its write was known to have succeeded, and the wait in
             // this processor's queue and in flight at the target is part of that, not noise around it.
@@ -1086,7 +1094,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
      */
     private record DeliveredRows(Map<String, Map<String, Long>> rows, Map<String, Long> bytes,
             Map<String, Long> newestEventTime, Map<String, List<Long>> eventTimes, List<Long> cdcTimes,
-            int rowCount, long oldestCdcTimestamp) {
+            int rowCount, long oldestCdcTimestamp, int outputRows, long outputBytes) {
 
         /** The tables this batch settled rows of, which are the ones whose readings have moved. */
         Set<String> tables() {
@@ -1101,6 +1109,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             List<Long> cdcTimes = new ArrayList<>();
             int rowCount = 0;
             long oldestCdcTimestamp = Long.MAX_VALUE;
+            long outputBytes = 0;
             for (Envelope event : batch) {
                 if (event.op() != Op.DDL) {
                     rowCount++;
@@ -1110,7 +1119,9 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
                 // Weighed while the batch still holds the envelopes, alongside the count, so that what
                 // settles later adds a figure taken from the rows themselves rather than from whatever
                 // is still reachable by then.
-                bytes.merge(event.src(), PayloadBytes.of(event), Long::sum);
+                long size = PayloadBytes.of(event);
+                bytes.merge(event.src(), size, Long::sum);
+                outputBytes += size;
                 newest.merge(event.src(), event.ts(), Math::max);
                 // Every row's stamp, not only the newest: a delivery time is measured per row when the
                 // write settles, and a batch that kept only its newest stamp would report the whole batch
@@ -1121,7 +1132,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
                     oldestCdcTimestamp = Math.min(oldestCdcTimestamp, event.ts());
                 }
             }
-            return new DeliveredRows(rows, bytes, newest, stamps, cdcTimes, rowCount, oldestCdcTimestamp);
+            return new DeliveredRows(rows, bytes, newest, stamps, cdcTimes, rowCount, oldestCdcTimestamp,
+                    batch.size(), outputBytes);
         }
 
         private static boolean hasCdcTimestamp(Envelope event) {
