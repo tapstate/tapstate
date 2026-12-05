@@ -532,6 +532,9 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     return owner.original.cache().clusterMembership(owner.original.preparation().businessScope(), node, owner.memberStorage::requireNode);
                 }
                 @Override public Optional<ClusterMembership> read(String id) { return read.read(id); }
+                @Override public Observation observe(String id, List<NativeMember> local, boolean completeSample) {
+                    return read.observe(id, local, completeSample);
+                }
                 @Override public ClusterMembership createIfAbsent(String id, Set<String> nodes) { return writer().createIfAbsent(id, nodes); }
                 @Override public Optional<ClusterMembership> compareAndSet(String id, long revision, Set<String> nodes) { return writer().compareAndSet(id, revision, nodes); }
                 @Override public void publishNativeView(ClusterMembership membership, List<NativeMember> members, Duration ttl) {
@@ -744,6 +747,9 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         }
         @Bean io.tapstate.spi.store.ClusterCapacityStore clusterCapacityStore(NativeBusinessContext owner) {
             return owner.original.cache().clusterCapacity(owner.original.preparation().businessScope());
+        }
+        @Bean io.tapstate.spi.store.ClusterRecoveryStore clusterRecoveryStore(NativeBusinessContext owner) {
+            return owner.original.cache().clusterRecovery(owner.original.preparation().businessScope(), owner.original::requireBusiness);
         }
         @Bean HazelcastExecutionPlans executionPlans(HazelcastInstance member) { return new HazelcastExecutionPlans(member); }
         @Bean EngineLifecycleActuator lifecycleActuator(NativeBusinessContext owner, Engine engine, DagSource dags,

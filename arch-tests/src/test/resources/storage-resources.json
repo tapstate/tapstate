@@ -3179,14 +3179,14 @@
     {
       "id": "mongo.cache.cluster_execution_profiles",
       "resourceVersion": 2,
-      "proposalVersion": 8,
+      "proposalVersion": 9,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "cluster_execution_profiles"
       ],
-      "responsibility": "Current Cluster execution profile and admission authority. Initial genesis is generation zero, with no observed profile or prior authorization. The pre-join NODE_SESSION transaction installs the canonical profile hash and ordered inputs, advances its generation only after old authority retires, and fences renewal and release by touching the original profile revision. Capacity admission and retirement contend on the profile revision and publish a bounded per-member aggregate plus the latest refusal. A versioned native-membership protocol and rebuild ceiling are part of the immutable profile. The recovery queue allocates its monotonic ordering sequence through the same profile revision.",
+      "responsibility": "Current Cluster execution profile and admission authority. Initial genesis is generation zero, with no observed profile or prior authorization. The pre-join NODE_SESSION transaction installs the canonical profile hash and ordered inputs, advances its generation only after old authority retires, and fences renewal and release by touching the original profile revision. Capacity admission and retirement contend on the profile revision and publish a bounded per-member aggregate plus the latest refusal. A versioned native-membership protocol and rebuild ceiling are part of the immutable profile. The recovery queue allocates its monotonic ordering sequence through the same profile revision. It also retains the latest pre-join profile rejection for the current generation as an observational diagnostic.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
         "io.tapstate.adapters.mongostore.MongoCacheClusterCapacityStore",
@@ -3198,23 +3198,24 @@
       ],
       "recovery": "cluster-recovery-preparation",
       "consistency": "cluster-recovery-preparation",
-      "growth": "One version-2 aggregate per CACHE business scope. Keep its generation, authority and counters; no TTL or history of superseded profiles.",
+      "growth": "One version-2 aggregate per CACHE business scope. Keep its generation, authority and counters; no TTL or history of superseded profiles. A rejection replaces the prior rejection, allocates no NODE registration, and is cleared on profile advancement.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java",
+        "app/src/test/java/io/tapstate/app/ClusterProjectionReadBudgetIT.java",
         "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java"
       ]
     },
     {
       "id": "mongo.cache.cluster_node_registry",
       "resourceVersion": 2,
-      "proposalVersion": 7,
+      "proposalVersion": 8,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "cluster_node_registry"
       ],
-      "responsibility": "Stable Cluster member registration and integrity root. The original preparation creates the root with revision zero and zero observed rows. Each retained row captures the exact stable node, boot, claim generation and profile generation in the same transaction as reservation; root counters prove registration completeness. A live NODE session publishes its joined native coordinates and one latest complete native observation with its profile, committed revision, publisher fence, server-timed deadline and deterministic content hash. Capacity, recovery and allocation compare and conditionally touch the matching observations across the actual cohort.",
+      "responsibility": "Stable Cluster member registration and integrity root. The original preparation creates the root with revision zero and zero observed rows. Each retained row captures the exact stable node, boot, claim generation and profile generation in the same transaction as reservation; root counters prove registration completeness. A live NODE session publishes its joined native coordinates and one latest complete native observation with its profile, committed revision, publisher fence, server-timed deadline and deterministic content hash. Capacity, recovery and allocation compare and conditionally touch the matching observations across the actual cohort. A joined boot may retain its advertised control URL so an observational reader can report a departed member.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
         "io.tapstate.adapters.mongostore.MongoCacheNativeCohort"
@@ -3225,9 +3226,10 @@
       ],
       "recovery": "cluster-recovery-preparation",
       "consistency": "cluster-recovery-preparation",
-      "growth": "One joined native identity and one latest observation per registered member. Each observation contains one member tuple per member of its complete native sample and expires with the original publisher's lease or earlier.",
+      "growth": "One joined native identity and one latest observation per registered member. Each observation contains one member tuple per member of its complete native sample and expires with the original publisher's lease or earlier. The optional control URL is part of the single retained boot, with no separate address history.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java",
+        "app/src/test/java/io/tapstate/app/ClusterProjectionReadBudgetIT.java",
         "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java"
       ]
     },
@@ -3262,14 +3264,14 @@
     {
       "id": "mongo.cache.cluster_recovery_queue",
       "resourceVersion": 2,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "cluster_recovery_queue"
       ],
-      "responsibility": "Single Pipeline recovery aggregate containing the known initial IDLE state, current item and latest terminal outcome. Enqueue order is assigned under the CACHE profile revision. A recovery claim fences capacity-backed permits. The existing Pipeline allocator atomically records the exact successor and start authority. A later holder observes or retires that successor, preserving the original failure or unknown result.",
+      "responsibility": "Single Pipeline recovery aggregate containing the known initial IDLE state, current item and latest terminal outcome. Enqueue order is assigned under the CACHE profile revision. A recovery claim fences capacity-backed permits. The existing Pipeline allocator atomically records the exact successor and start authority. A later holder observes or retires that successor, preserving the original failure or unknown result. The cluster read face retrieves bounded batches by the returned Pipeline scopes and publishes the current reason and named diagnostic parameters.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
         "io.tapstate.adapters.mongostore.MongoRetiredPipelinePayloads",
@@ -3281,9 +3283,10 @@
       ],
       "recovery": "cluster-recovery-preparation",
       "consistency": "cluster-recovery-preparation",
-      "growth": "One version-2 root per prepared Pipeline scope with one active item and a bounded terminal result. Missing roots refuse admission. Ready-source observations are bounded by the compiled source roster.",
+      "growth": "One version-2 root per prepared Pipeline scope with one active item and a bounded terminal result. Missing roots refuse admission. Ready-source observations are bounded by the compiled source roster. Named failure parameters are limited to the coded error schema and kept with the same outcome.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java",
+        "app/src/test/java/io/tapstate/app/ClusterProjectionReadBudgetIT.java",
         "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java"
       ]
     },

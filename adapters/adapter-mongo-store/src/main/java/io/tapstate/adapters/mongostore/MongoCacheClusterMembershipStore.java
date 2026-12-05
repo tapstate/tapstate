@@ -60,6 +60,16 @@ final class MongoCacheClusterMembershipStore implements ClusterMembershipStore {
         return access.read(READ_BUDGET, session -> Optional.ofNullable(read(session)));
     }
 
+    @Override public Observation observe(String clusterId, List<NativeMember> local, boolean completeSample) {
+        requireCluster(clusterId);
+        return access.read(READ_BUDGET, session -> {
+            var membership = read(session);
+            var identity = new MongoCacheBusinessIdentity(database, scope).readReadyIdentity(session);
+            var profile = new MongoCacheClusterHistory(database).profile(session, scope, identity.getString("businessPreparationId"));
+            return new MongoCacheNativeCohort(database, scope).observe(session, profile, membership, local, completeSample);
+        });
+    }
+
     @Override public ClusterMembership createIfAbsent(String clusterId, Set<String> activeNodeIds) {
         requireCluster(clusterId); List<String> captured = nodes(activeNodeIds);
         return access.write(session -> {

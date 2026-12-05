@@ -482,7 +482,18 @@ class MongoCacheClusterHistoryIT {
                     peerMembership.publishNativeView(committed, observed, Duration.ofSeconds(40));
                     lastMembership.publishNativeView(committed, observed, Duration.ofSeconds(40));
                 }
+                assertThat(membership.observe("cluster", observed, true).nativeView().qualified()).isTrue();
+                var joining = new java.util.ArrayList<>(observed);
+                joining.add(nativeMember(new WorkloadOwner("joining", "new-boot"), 18004));
+                var fullButUncommitted = membership.observe("cluster", joining, true).nativeView();
+                assertThat(fullButUncommitted.quorumPresent()).isTrue();
+                assertThat(fullButUncommitted.qualified()).isFalse();
+                assertThat(membership.observe("cluster", observed, false).nativeView().qualified()).isFalse();
+                assertThat(membership.observe("cluster", observed.subList(0, 1), true).nativeView().quorumPresent()).isFalse();
                 peerMembership.publishNativeView(committed, observed.subList(0, 2), Duration.ofSeconds(40));
+                var divergent = membership.observe("cluster", observed, true).nativeView();
+                assertThat(divergent.quorumPresent()).isTrue();
+                assertThat(divergent.qualified()).isFalse();
                 queue.coordinate(WorkloadClaimFence.from(holder), nodes, 1, Duration.ZERO);
                 assertThat(queue.ready(firstIntent, aFence, members, demand)).isFalse();
                 assertThat(queue.read(poisoned.scope()).orElseThrow().attempts()).isZero();

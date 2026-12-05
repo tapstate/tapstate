@@ -161,17 +161,18 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
     }
 
     @Override public Optional<View> view() {
-        return transaction(session -> {
-            var profile = profile(session);
-            if (profile.getLong(PROFILE) == 0) return Optional.empty();
-            var used = new TreeMap<String, ClusterCapacity>();
-            if (profile.containsKey(USAGE)) for (var row : profile.getList(USAGE, Document.class))
-                if (used.put(row.getString("member"), amount(row.get(DEMAND, Document.class))) != null) throw unreadable();
-            var refusal = profile.get(REFUSAL, Document.class);
-            return Optional.of(new View(profile.getLong(PROFILE), profile.getString("profileHash"), inputs(profile),
-                    ceiling(profile), used, refusal == null ? null
-                            : new Refusal(refusal.getString("pipeline"), refusal.getString("member"), refusal.getString("dimension"))));
-        });
+        return transaction(session -> Optional.ofNullable(view(profile(session))));
+    }
+
+    static View view(Document profile) {
+        if (profile.getLong(PROFILE) == 0) return null;
+        var used = new TreeMap<String, ClusterCapacity>();
+        if (profile.containsKey(USAGE)) for (var row : profile.getList(USAGE, Document.class))
+            if (used.put(row.getString("member"), amount(row.get(DEMAND, Document.class))) != null) throw unreadable();
+        var refusal = profile.get(REFUSAL, Document.class);
+        return new View(profile.getLong(PROFILE), profile.getString("profileHash"), inputs(profile),
+                ceiling(profile), used, refusal == null ? null
+                        : new Refusal(refusal.getString("pipeline"), refusal.getString("member"), refusal.getString("dimension")));
     }
 
     String fence(ClientSession session, PipelineIntentScope scope, WorkloadClaimFence command) {

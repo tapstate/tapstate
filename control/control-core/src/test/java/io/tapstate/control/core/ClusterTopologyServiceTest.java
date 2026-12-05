@@ -4,10 +4,12 @@ import io.tapstate.spi.store.ClusterMembership;
 import io.tapstate.spi.store.ClusterMembershipStore;
 import io.tapstate.spi.store.ClusterCapacity;
 import io.tapstate.spi.store.ClusterCapacityStore;
+import io.tapstate.spi.store.ClusterRecoveryStore;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -23,6 +25,23 @@ import static org.assertj.core.api.Assertions.tuple;
  * exactly what a reader is looking at when something is wrong.
  */
 class ClusterTopologyServiceTest {
+
+    @Test
+    void queueStateAndAdmissionReasonRemainIndependentOfQuorum() {
+        var cold = new ClusterRecoveryStore.Item(ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART,
+                ClusterRecoveryStore.State.WAITING_PERMIT, 4, 7, 0, 11, 0, null);
+        var held = new ClusterRecoveryStore.Reading(cold, 2L, Instant.EPOCH, Map.of());
+        assertThat(ClusterRecoveryView.of(held, 2, true).status()).isEqualTo(ClusterRecoveryView.Status.WAITING_QUORUM);
+        assertThat(ClusterRecoveryView.of(held, 2, false).status()).isEqualTo(ClusterRecoveryView.Status.WAITING_PERMIT);
+
+        var retry = new ClusterRecoveryStore.Item(ClusterRecoveryStore.Cause.MEMBER_LOSS,
+                ClusterRecoveryStore.State.RETRY_BACKOFF, 3, 8, 0, 4, 2, "processors");
+        var view = ClusterRecoveryView.of(new ClusterRecoveryStore.Reading(retry, 2L, Instant.EPOCH, Map.of()), 1, true);
+        assertThat(view.status()).isEqualTo(ClusterRecoveryView.Status.RETRY_BACKOFF);
+        assertThat(view.attempt()).isEqualTo(2);
+        assertThat(view.reason()).isEqualTo(new ClusterRecoveryView.Reason(ClusterRecoveryView.ReasonKind.CAPACITY_REFUSED,
+                "TS0370002", Map.of("dimension", "processors")));
+    }
 
     @Test
     void theTopologyCarriesTheStoresProfileBudgetAndLatestCapacityRefusal() {

@@ -259,7 +259,15 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
             var registry = history.registry(session, scope, preparation);
             long generation = original.getLong("profileGeneration");
             boolean advance = history.canAdvanceProfile(session, original, scope);
-            if (!advance && (generation == 0 || !candidate.hash().equals(original.get("profileHash")))) return Optional.empty();
+            if (!advance && (generation == 0 || !candidate.hash().equals(original.get("profileHash")))) {
+                if (generation > 0) {
+                    var now = SystemCollections.CACHE_CLUSTER_EXECUTION_PROFILES.on(database).aggregate(session, List.of(
+                            new Document("$match", new Document("_id", scope.clusterId())),
+                            new Document("$project", new Document("at", "$$NOW")))).first();
+                    history.recordProfileRejection(session, original, owner, candidate, now.getDate("at"));
+                }
+                return Optional.empty();
+            }
             if (advance && generation == Long.MAX_VALUE) throw claimFenced();
             var scoped = raw.inStrictSession(session);
             var previous = scoped.read(key);

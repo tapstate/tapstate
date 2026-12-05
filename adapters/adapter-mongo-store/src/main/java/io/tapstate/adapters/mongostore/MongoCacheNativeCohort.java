@@ -7,6 +7,10 @@ import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.ClusterMembership;
 import io.tapstate.spi.store.ClusterMembershipStore.NativeMember;
+import io.tapstate.spi.store.ClusterMembershipStore.NativeObservation;
+import io.tapstate.spi.store.ClusterMembershipStore.Observation;
+import io.tapstate.spi.store.ClusterMembershipStore.ProfileRejection;
+import io.tapstate.spi.store.ClusterMembershipStore.RegisteredNode;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
@@ -14,10 +18,12 @@ import io.tapstate.spi.store.WorkloadClaimType;
 import org.bson.Document;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -66,9 +72,12 @@ final class MongoCacheNativeCohort {
             peers.add(peer);
         }
         var previous = ownRow.get(VIEW, Document.class);
+        var controlUrl = members.stream().filter(member -> publisher.owner().nodeId().equals(member.nodeId()))
+                .findFirst().orElseThrow().controlUrl();
         var next = new Document(ownRow).append(JOINED, self);
+        if (controlUrl != null) next.put("controlUrl", controlUrl);
         if (peers.size() != tuples.size() - 1) {
-            if (!self.equals(ownRow.get(JOINED))) {
+            if (!next.equals(ownRow)) {
                 next.remove(VIEW);
                 touchClaim(session, ownClaim);
                 replaceRegistry(session, ownRow, next);
@@ -87,6 +96,75 @@ final class MongoCacheNativeCohort {
                 .append("publisher", WorkloadClaimDocuments.stored(publisher))
                 .append("content", content).append("hash", hash(content)));
         replaceRegistry(session, ownRow, next);
+    }
+
+    Observation observe(ClientSession session, Document profile, ClusterMembership committed, List<NativeMember> local,
+            boolean completeSample) {
+        var capacity = MongoCacheClusterCapacityStore.view(profile);
+        if (capacity == null) return new Observation(committed, List.of(), null, null, null);
+        var filter = new Document("_id.nodeId", new Document("$exists", true)).append("scope", profile.get("scope"))
+                .append("preparationId", profile.get("preparationId")).append("formatVersion", profile.get("formatVersion"));
+        var rows = CACHE_CLUSTER_NODE_REGISTRY.on(database).find(session, filter).into(new ArrayList<>());
+        var keys = rows.stream().map(row -> new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.NODE_SESSION,
+                row.get("_id", Document.class).getString("nodeId"))).toList();
+        var claims = new MongoWorkloadClaimStore(CACHE_WORKLOAD_CLAIMS.on(database)).inStrictSession(session).readAll(keys);
+        var nodes = new ArrayList<RegisteredNode>();
+        var byNode = new HashMap<String, Document>();
+        for (Document row : rows) {
+            String nodeId = row.get("_id", Document.class).getString("nodeId");
+            String bootId = row.getString("bootId");
+            var reading = claims.get(new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.NODE_SESSION, nodeId));
+            if (reading != null && (!nodeId.equals(reading.claim().owner().nodeId())
+                    || !bootId.equals(reading.claim().owner().bootId())
+                    || !row.getLong("claimGeneration").equals(reading.claim().claimGeneration()))) reading = null;
+            var joined = row.get(JOINED, Document.class);
+            var nativeMember = joined == null ? null : new NativeMember(nodeId, bootId, joined.getString("uuid"),
+                    joined.getString("address"), row.getString("controlUrl"));
+            Instant deadline = reading == null ? null : reading.claim().leaseUntil();
+            nodes.add(new RegisteredNode(nodeId, bootId, row.getLong("profileGeneration"), nativeMember,
+                    deadline == null || deadline.isBefore(Instant.EPOCH) ? null : deadline,
+                    reading == null ? null : reading.leased()));
+            byNode.put(nodeId, row);
+        }
+        var observed = enabled(profile) ? observedNative(session, profile, committed, local, completeSample, byNode, claims) : null;
+        var rejected = profile.get(MongoCacheClusterHistory.PROFILE_REJECTION, Document.class);
+        var diagnostic = rejected == null ? null : new ProfileRejection(rejected.getString("nodeId"),
+                rejected.getString("bootId"), rejected.getString("candidateProfileHash"), rejected.getDate("observedAt").toInstant());
+        return new Observation(committed, nodes, observed, capacity, diagnostic);
+    }
+
+    private NativeObservation observedNative(ClientSession session, Document profile, ClusterMembership committed,
+            List<NativeMember> local, boolean completeSample, Map<String, Document> rows,
+            Map<WorkloadClaimKey, io.tapstate.spi.store.WorkloadClaimReading> claims) {
+        var noQuorum = new NativeObservation(null, null, false, false);
+        if (committed == null) return noQuorum;
+        var data = local.stream().filter(member -> committed.activeNodeIds().contains(member.nodeId())).toList();
+        int minimum = MongoCacheClusterCapacityStore.singleSurvivorProfile(profile) ? 1 : committed.majoritySize();
+        if (data.stream().map(NativeMember::nodeId).distinct().count() < minimum) return noQuorum;
+        var unqualified = new NativeObservation(null, null, true, false);
+        if (!completeSample || data.size() != local.size()
+                || data.stream().map(NativeMember::nodeId).distinct().count() != data.size()
+                || data.stream().map(NativeMember::uuid).distinct().count() != data.size()
+                || data.stream().map(NativeMember::address).distinct().count() != data.size()) return unqualified;
+        var tuples = sample(data);
+        var expected = content(profile, committed.revision(), tuples);
+        var now = now(session);
+        Instant measured = null;
+        for (var tuple : tuples) {
+            var nodeId = tuple.getString("node");
+            var row = rows.get(nodeId);
+            var reading = claims.get(new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.NODE_SESSION, nodeId));
+            if (row == null || reading == null || !reading.claim().leaseUntil().isAfter(now.toInstant())
+                    || !tuple.equals(row.get(JOINED)) || !profile.get("profileGeneration").equals(row.get("profileGeneration"))
+                    || !row.getLong("claimGeneration").equals(reading.claim().claimGeneration())) return unqualified;
+            var view = validView(row, profile, committed.revision(), now);
+            if (view == null || !expected.equals(view.get("content"))
+                    || !WorkloadClaimDocuments.stored(WorkloadClaimFence.from(reading.claim())).equals(view.get("publisher")))
+                return unqualified;
+            var at = view.getDate("at").toInstant();
+            if (measured == null || at.isBefore(measured)) measured = at;
+        }
+        return new NativeObservation(hash(expected), measured, true, true);
     }
 
     boolean qualify(ClientSession session, Document profile, long revision, WorkloadClaimFence requester, Set<String> planned) {

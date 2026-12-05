@@ -536,7 +536,8 @@ final class ControlPlane {
         }
         List<String> nodeIds = new ArrayList<>();
         for (Object member : members) {
-            if (member instanceof Map<?, ?> one && one.get("nodeId") instanceof String nodeId) {
+            if (member instanceof Map<?, ?> one && one.get("nodeId") instanceof String nodeId
+                    && !"LOST".equals(one.get("state")) && !"INCOMPATIBLE".equals(one.get("state"))) {
                 nodeIds.add(nodeId);
             }
         }

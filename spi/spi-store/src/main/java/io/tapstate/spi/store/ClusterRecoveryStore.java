@@ -2,6 +2,7 @@ package io.tapstate.spi.store;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -19,6 +20,17 @@ public interface ClusterRecoveryStore {
 
     record Item(Cause cause, State state, long intentRevision, long originalExecution, long successor,
                 long sequence, int attempts, String reason) { }
+
+    record Reading(Item item, Long profileGeneration, java.time.Instant eligibleAt, Map<String, Object> reasonParams) {
+        public Reading {
+            reasonParams = java.util.Collections.unmodifiableMap(new java.util.LinkedHashMap<>(reasonParams));
+        }
+    }
+
+    /** Reads current queue facts by exact physical scope. Unprepared intents have no queue row. */
+    default Map<PipelineIntentScope, Reading> readAll(Set<PipelineIntentScope> scopes) {
+        return Map.of();
+    }
 
     /** Called for an actual orphan or classified topology failure under the Pipeline claim. */
     Optional<Item> discover(PipelineIntentSnapshot intent, WorkloadClaimFence pipeline, Cause cause);
@@ -38,6 +50,11 @@ public interface ClusterRecoveryStore {
 
     /** Records matching native startup evidence or a confirmed failure of the allocated execution. */
     boolean result(PipelineIntentSnapshot intent, WorkloadClaimFence execution, boolean started, String reason, Duration backoff);
+
+    default boolean result(PipelineIntentSnapshot intent, WorkloadClaimFence execution, boolean started, String reason,
+            Map<String, Object> reasonParams, Duration backoff) {
+        return result(intent, execution, started, reason, backoff);
+    }
 
     /** Reconciles a durable item when the exact original intent has been replaced. */
     void cancelObsolete(PipelineIntentSnapshot intent, WorkloadClaimFence pipeline);

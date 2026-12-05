@@ -24,6 +24,7 @@ final class MongoCacheClusterHistory {
     static final List<SystemCollections> TABLES = List.of(CACHE_CLUSTER_EXECUTION_PROFILES, CACHE_CLUSTER_NODE_REGISTRY,
             CACHE_CLUSTER_CAPACITY_OCCUPANCY, CACHE_CLUSTER_RECOVERY_QUEUE);
     private static final int FORMAT_VERSION = 2;
+    static final String PROFILE_REJECTION = "lastProfileRejection";
     private final MongoDatabase database;
 
     MongoCacheClusterHistory(MongoDatabase database) {
@@ -120,9 +121,19 @@ final class MongoCacheClusterHistory {
         }
         var next = new Document(original).append("phase", "ACTIVE").append("profileGeneration", generation)
                 .append("profileHash", candidate.hash()).append("inputs", new Document(candidate.inputs()));
-        if (generation != original.getLong("profileGeneration")) next.remove("authorizationUntil");
+        if (generation != original.getLong("profileGeneration")) {
+            next.remove("authorizationUntil");
+            next.remove(PROFILE_REJECTION);
+        }
         recordAuthorization(next, claim);
         replaceRoot(session, CACHE_CLUSTER_EXECUTION_PROFILES, original, next);
+    }
+
+    void recordProfileRejection(ClientSession session, Document profile, io.tapstate.spi.store.WorkloadOwner owner,
+            ClusterExecutionProfile candidate, Date now) {
+        var rejection = new Document("nodeId", owner.nodeId()).append("bootId", owner.bootId())
+                .append("candidateProfileHash", candidate.hash()).append("observedAt", now);
+        replaceRoot(session, CACHE_CLUSTER_EXECUTION_PROFILES, profile, new Document(profile).append(PROFILE_REJECTION, rejection));
     }
 
     void touchNode(ClientSession session, CacheBusinessScope scope, String preparationId, WorkloadClaim claim) {

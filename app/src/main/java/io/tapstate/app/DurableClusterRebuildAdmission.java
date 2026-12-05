@@ -103,7 +103,7 @@ final class DurableClusterRebuildAdmission implements RebuildAdmission {
                 ownership.recordFailure(pass.scope(), pass.claim(), backoff().toNanos() * 3, detectionNanos);
                 var item = current(pass);
                 if (item.filter(value -> value.state() == State.STARTING && value.successor() == pass.claim().executionGeneration()).isPresent())
-                    queue.result(pass.intent(), pass.claim(), false, code(failure), backoff());
+                    queue.result(pass.intent(), pass.claim(), false, code(failure), publicParams(failure), backoff());
                 starting.remove(pass.scope(), pass.claim());
             }
         };
@@ -147,6 +147,17 @@ final class DurableClusterRebuildAdmission implements RebuildAdmission {
 
     static String code(Throwable failure) {
         return failure instanceof TapstateException coded ? coded.code().code() : failure.getClass().getName();
+    }
+
+    private static java.util.Map<String, Object> publicParams(Throwable failure) {
+        if (!(failure instanceof TapstateException coded)) return java.util.Map.of();
+        var params = new java.util.TreeMap<String, Object>();
+        for (String name : coded.code().placeholders()) {
+            Object value = coded.args().get(name);
+            if (value instanceof String || value instanceof Integer || value instanceof Long
+                    || value instanceof Boolean || value instanceof Double) params.put(name, value);
+        }
+        return params;
     }
 
     @Scheduled(fixedDelayString = "${tapstate.converge.interval-ms:1000}")

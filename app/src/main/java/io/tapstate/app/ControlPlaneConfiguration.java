@@ -276,7 +276,8 @@ class ControlPlaneConfiguration {
             ObjectProvider<HazelcastInstance> member,
             ObjectProvider<WorkloadClaimStore> claims,
             StorePort storePort,
-            ClusterProperties clusterProperties) {
+            ClusterProperties clusterProperties,
+            ObjectProvider<io.tapstate.spi.store.ClusterRecoveryStore> recovery) {
         HazelcastInstance engine = member.getIfAvailable();
         return new ClusterPipelineTopologyService(
                 engine == null ? LivePipelineRuns.none() : new HazelcastLivePipelineRuns(engine),
@@ -284,7 +285,8 @@ class ControlPlaneConfiguration {
                 claims.getIfAvailable(),
                 storePort.desired(),
                 clusterProperties.getId(),
-                executionPlans(engine));
+                executionPlans(engine),
+                clusterProperties.getProfile() == ClusterProperties.Profile.SINGLE ? null : recovery.getIfAvailable());
     }
 
     /**

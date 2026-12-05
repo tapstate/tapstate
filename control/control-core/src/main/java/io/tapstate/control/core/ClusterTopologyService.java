@@ -1,40 +1,27 @@
 package io.tapstate.control.core;
 
+import io.tapstate.spi.store.ClusterCapacityStore;
 import io.tapstate.spi.store.ClusterMembership;
+import io.tapstate.spi.store.ClusterMembershipStore.RegisteredNode;
+import io.tapstate.spi.store.ClusterRecoveryStore;
 import io.tapstate.spi.store.ClusterMembershipStore;
 
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Set;
 
-/**
- * Joins what the engine sees right now with what the cluster has committed, and answers with the pair.
- *
- * <p>Neither half is the topology on its own. The engine's member list says who is reachable, which
- * includes a node that has just arrived and has not been committed by anybody; the committed set says
- * who is entitled to do work, which includes a node that has gone away and whose removal has not been
- * committed yet. Reporting either alone is reporting a cluster that does not exist, and the difference
- * between them is precisely what a reader is looking for when something is wrong.
- *
- * <p>A member the committed set names but the engine cannot see is deliberately not listed: this
- * answers what is here, and a node that is gone is absent from it. That it was committed is readable
- * from the claims it still holds, which outlive it by exactly one lease.
- *
- * <p>The pipeline half is joined on here rather than asked for separately, because the two halves answer
- * one question between them: a pipeline's work is reported against members, and a reader given the
- * pipelines without the members they run on would have to take a second reading to make sense of the
- * first -- by which time the cluster may have changed underneath both.
- */
+/** Joins live Hazelcast membership, durable identity, and the existing pipeline read model. */
 public final class ClusterTopologyService {
 
     private final LiveClusterMembers live;
     private final ClusterMembershipStore committed;
     private final ClusterPipelineTopologyService pipelines;
     private final String clusterId;
-    private final io.tapstate.spi.store.ClusterCapacityStore capacity;
+    private final ClusterCapacityStore capacity;
 
     /**
      * @param committed the committed-membership store, or null on a build that keeps no membership --
@@ -49,7 +36,7 @@ public final class ClusterTopologyService {
     }
 
     public ClusterTopologyService(LiveClusterMembers live, ClusterMembershipStore committed,
-            ClusterPipelineTopologyService pipelines, String clusterId, io.tapstate.spi.store.ClusterCapacityStore capacity) {
+            ClusterPipelineTopologyService pipelines, String clusterId, ClusterCapacityStore capacity) {
         this.live = Objects.requireNonNull(live, "live");
         this.committed = committed;
         this.pipelines = Objects.requireNonNull(pipelines, "pipelines");
@@ -59,36 +46,80 @@ public final class ClusterTopologyService {
 
     /** The cluster as the answering node can see it right now. */
     public ClusterTopologyView topology() {
-        Optional<ClusterMembership> membership = committed == null || clusterId == null
-                ? Optional.empty()
-                : committed.read(clusterId);
-        // Absent membership is not an empty membership: with nothing committed there is no set to be
-        // outside of, so nobody is reported as still joining one.
-        Set<String> active = membership.map(ClusterMembership::activeNodeIds).orElse(null);
-        List<ClusterMemberView> members = new ArrayList<>();
-        for (LiveClusterMember member : live.members()) {
-            members.add(new ClusterMemberView(
-                    member.nodeId(), member.memberUuid(), member.bootId(),
-                    member.hzAddress(), member.controlUrl(), stateOf(member, active)));
-        }
-        members.sort(Comparator.comparing(
-                ClusterMemberView::nodeId, Comparator.nullsLast(Comparator.naturalOrder())));
-        return new ClusterTopologyView(
-                clusterId,
-                membership.map(ClusterMembership::revision).orElse(null),
-                members,
-                // The member half goes into the pipeline half: a processor is reported under the
-                // engine's identity for this run of a member while a claim names the stable one, and
-                // which members a run is carrying no part of is a question about both.
-                pipelines.pipelines(members), capacity == null ? null : capacity.view().orElse(null));
+        List<LiveClusterMember> liveMembers = live.members();
+        var local = liveMembers.stream()
+                .filter(member -> member.nodeId() != null && member.bootId() != null
+                        && member.memberUuid() != null && member.hzAddress() != null)
+                .map(member -> new ClusterMembershipStore.NativeMember(member.nodeId(), member.bootId(),
+                        member.memberUuid(), member.hzAddress(), member.controlUrl())).toList();
+        var observed = committed == null || clusterId == null
+                ? new ClusterMembershipStore.Observation(null, List.of(), null, null, null)
+                : committed.observe(clusterId, local, local.size() == liveMembers.size());
+        ClusterMembership membership = observed.membership();
+        ClusterCapacityStore.View limits = observed.capacity();
+        if (limits == null && capacity != null) limits = capacity.view().orElse(null);
+        var nativeView = observed.nativeView();
+        var memberObservation = nativeView == null
+                ? new ClusterTopologyView.MembershipObservation(null, null, null, null,
+                        ClusterTopologyView.MembershipObservation.Source.HAZELCAST)
+                : new ClusterTopologyView.MembershipObservation(nativeView.revision(), nativeView.measuredAt(),
+                        nativeView.quorumPresent(), nativeView.qualified(), nativeView.qualified()
+                                ? ClusterTopologyView.MembershipObservation.Source.QUALIFIED_NATIVE_VIEW
+                                : ClusterTopologyView.MembershipObservation.Source.HAZELCAST);
+        var members = members(liveMembers, observed.nodes(), membership, limits);
+        var pipelineViews = pipelines.pipelines(members, nativeView != null && !nativeView.quorumPresent());
+        boolean recovering = pipelineViews.stream().map(ClusterPipelineView::recovery).filter(Objects::nonNull)
+                .anyMatch(item -> item.cause() == ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART && !item.phase().terminal());
+        var rejected = observed.lastProfileRejection();
+        var diagnostic = rejected == null ? null : new ClusterTopologyView.ProfileRejection(rejected.nodeId(),
+                rejected.bootId(), rejected.candidateProfileHash(), rejected.observedAt(), ClusterMemberState.INCOMPATIBLE,
+                io.tapstate.core.common.BootErrorDefinitions.CLUSTER_PROFILE_INVALID.code());
+        return new ClusterTopologyView(clusterId, membership == null ? null : membership.revision(), members, pipelineViews,
+                limits, limits == null ? null : limits.profileGeneration(), limits == null ? null : limits.profileHash(),
+                memberObservation, recovering ? new ClusterTopologyView.Recovery(
+                        ClusterTopologyView.Recovery.Status.RECOVERING, ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART) : null,
+                diagnostic);
     }
 
-    private static ClusterMemberState stateOf(LiveClusterMember member, Set<String> active) {
-        if (active == null) {
-            return ClusterMemberState.ACTIVE;
+    private static List<ClusterMemberView> members(List<LiveClusterMember> live, List<RegisteredNode> registered,
+            ClusterMembership membership, ClusterCapacityStore.View profile) {
+        Set<String> active = membership == null ? null : membership.activeNodeIds();
+        Map<String, RegisteredNode> remaining = new HashMap<>();
+        registered.forEach(node -> remaining.put(node.nodeId(), node));
+        List<ClusterMemberView> members = new ArrayList<>();
+        for (var member : live) {
+            var node = remaining.get(member.nodeId());
+            if (node != null && node.bootId().equals(member.bootId())) {
+                remaining.remove(member.nodeId());
+            } else {
+                node = null;
+            }
+            var state = stateOf(member, active, profile);
+            members.add(new ClusterMemberView(member.nodeId(), member.memberUuid(), member.bootId(), member.hzAddress(),
+                    member.controlUrl(), state, node == null ? null : node.leaseUntil(), node == null ? null : node.leased(),
+                    ClusterMemberView.Source.HAZELCAST));
         }
+        for (var node : remaining.values()) {
+            var joined = node.joined();
+            if (joined == null && !Boolean.TRUE.equals(node.leased())) continue;
+            members.add(new ClusterMemberView(node.nodeId(), joined == null ? null : joined.uuid(), node.bootId(),
+                    joined == null ? null : joined.address(), joined == null ? null : joined.controlUrl(),
+                    joined == null ? ClusterMemberState.JOINING : ClusterMemberState.LOST, node.leaseUntil(), node.leased(),
+                    ClusterMemberView.Source.CACHE_NODE_REGISTRY));
+        }
+        members.sort(Comparator.comparing(ClusterMemberView::nodeId, Comparator.nullsLast(Comparator.naturalOrder()))
+                .thenComparing(ClusterMemberView::bootId, Comparator.nullsLast(Comparator.naturalOrder()))
+                .thenComparing(ClusterMemberView::memberUuid, Comparator.nullsLast(Comparator.naturalOrder())));
+        return List.copyOf(members);
+    }
+
+    private static ClusterMemberState stateOf(LiveClusterMember member, Set<String> active, ClusterCapacityStore.View profile) {
+        if (profile != null && (!profile.profileHash().equals(member.profileHash())
+                || !Long.toString(profile.profileGeneration()).equals(member.profileGeneration()))) {
+            return ClusterMemberState.INCOMPATIBLE;
+        }
+        if (active == null) return profile == null ? ClusterMemberState.ACTIVE : ClusterMemberState.JOINING;
         return member.nodeId() != null && active.contains(member.nodeId())
-                ? ClusterMemberState.ACTIVE
-                : ClusterMemberState.JOINING;
+                ? ClusterMemberState.ACTIVE : ClusterMemberState.JOINING;
     }
 }

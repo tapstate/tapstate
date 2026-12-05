@@ -39,6 +39,7 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
     private static final String PROPOSAL = "proposal";
     private static final String AUTHORITY = "executionAuthority";
     private static final String REASON = "reason";
+    private static final String REASON_PARAMS = "reasonParams";
     private static final String ATTEMPTS = "attempts";
     private static final String INTENT = "intentRevision";
     private static final String ELIGIBLE = "eligibleAt";
@@ -100,6 +101,36 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
             var row = CACHE_CLUSTER_RECOVERY_QUEUE.on(database).find(session, new Document("_id", id)).first();
             if (row == null || !id.equals(row.get("scope"))) throw unreadable();
             return Optional.ofNullable(decode(row));
+        });
+    }
+
+    @Override public Map<PipelineIntentScope, Reading> readAll(Set<PipelineIntentScope> scopes) {
+        if (scopes.isEmpty()) return Map.of();
+        var keys = scopes.stream().filter(scope -> business.clusterId().equals(scope.clusterId())
+                && business.bindingVersion() == scope.bindingVersion()
+                && business.cacheIncarnation().equals(scope.cacheIncarnation()))
+                .map(MongoPipelinePreparationFacts::scope).toList();
+        if (keys.isEmpty()) return Map.of();
+        return capacity.transaction(session -> {
+            new MongoCacheBusinessIdentity(database, business).requireAdmissionState(session);
+            var readings = new java.util.HashMap<PipelineIntentScope, Reading>();
+            var queue = CACHE_CLUSTER_RECOVERY_QUEUE.on(database);
+            for (int start = 0; start < keys.size(); start += 128) {
+                var batch = keys.subList(start, Math.min(start + 128, keys.size()));
+                var filter = new Document("_id", new Document("$in", batch));
+                var projection = new Document("scope", 1).append(STATE, 1).append("cause", 1).append(INTENT, 1)
+                        .append(ORIGINAL, 1).append(SUCCESSOR, 1).append(SEQUENCE, 1).append(ATTEMPTS, 1)
+                        .append(REASON, 1).append(REASON_PARAMS, 1).append(PROFILE, 1).append(ELIGIBLE, 1);
+                for (var row : queue.find(session, filter).projection(projection).batchSize(64)) {
+                    if (!row.get("_id").equals(row.get("scope"))) throw unreadable();
+                    var item = decode(row);
+                    var eligible = row.getDate(ELIGIBLE);
+                    if (item != null) readings.put(MongoPipelinePreparationFacts.scope(row.get("scope", Document.class)),
+                            new Reading(item, row.getLong(PROFILE), eligible == null ? null : eligible.toInstant(),
+                                    row.get(REASON_PARAMS, new Document())));
+                }
+            }
+            return Map.copyOf(readings);
         });
     }
 
@@ -181,6 +212,7 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
             return sequence;
         }
         next.remove(REASON);
+        next.remove(REASON_PARAMS);
         next.put("coordinator", WorkloadClaimDocuments.stored(recovery));
         next.put("permitUntil", coordinatorLease);
         save(session, row, next, State.PERMITTED, now);
@@ -282,6 +314,11 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
     }
 
     @Override public boolean result(PipelineIntentSnapshot intent, WorkloadClaimFence execution, boolean started, String reason, Duration backoff) {
+        return result(intent, execution, started, reason, Map.of(), backoff);
+    }
+
+    @Override public boolean result(PipelineIntentSnapshot intent, WorkloadClaimFence execution, boolean started, String reason,
+            Map<String, Object> reasonParams, Duration backoff) {
         return capacity.transaction(session -> {
             var row = startupRow(session, intent, execution);
             if (row == null) return true;
@@ -301,18 +338,23 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
             var roots = history.requirePipeline(session, intent.scope(), row.getString("preparationId"));
             var reservation = MongoCacheClusterCapacityStore.reservation(roots.capacity());
             String failure = previousFailure == null ? reason : previousFailure;
+            var evidence = new Document(row);
+            if (previousFailure == null && !reasonParams.isEmpty()) evidence.put(REASON_PARAMS, new Document(reasonParams));
             if (reservation != null && Long.valueOf(execution.executionGeneration()).equals(reservation.get("executionGeneration"))) {
                 if (previousFailure == null)
-                    save(session, row, new Document(row).append("startupFailure", failure).append(REASON, failure), State.STARTING, now);
+                    save(session, row, evidence.append("startupFailure", failure).append(REASON, failure), State.STARTING, now);
                 return false;
             }
-            finishFailed(session, row, item, failure, now, backoff);
+            finishFailed(session, row, evidence, item, failure, now, backoff);
             return true;
         });
     }
 
     private void finishFailed(ClientSession session, Document row, Item item, String reason, Date now, Duration backoff) {
-        var next = new Document(row);
+        finishFailed(session, row, new Document(row), item, reason, now, backoff);
+    }
+
+    private void finishFailed(ClientSession session, Document row, Document next, Item item, String reason, Date now, Duration backoff) {
         next.remove(PROPOSAL);
         if (item.cause() == Cause.FULL_CLUSTER_RESTART) {
             save(session, row, next.append(REASON, reason), State.REBUILD_FAILED, now);
@@ -327,7 +369,9 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
             if (item != null && !item.state().terminal() && item.intentRevision() != intent.intentRevision()) {
                 if (item.state() == State.PERMITTED)
                     capacity.release(session, intent.scope(), preparation, Math.incrementExact(frontier(item)), false);
-                save(session, row, new Document(row).append(REASON, "intent-replaced"), State.CANCELLED, storeTime(session));
+                var next = new Document(row).append(REASON, "intent-replaced");
+                next.remove(REASON_PARAMS);
+                save(session, row, next, State.CANCELLED, storeTime(session));
             }
             return null;
         });
@@ -443,7 +487,8 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
 
     private static Document terminal(Document row) {
         return new Document(STATE, row.get(STATE)).append(INTENT, row.get(INTENT)).append(ORIGINAL, row.get(ORIGINAL))
-                .append(SUCCESSOR, row.get(SUCCESSOR)).append(REASON, row.get(REASON)).append(ATTEMPTS, row.get(ATTEMPTS));
+                .append(SUCCESSOR, row.get(SUCCESSOR)).append(REASON, row.get(REASON)).append(REASON_PARAMS, row.get(REASON_PARAMS))
+                .append(ATTEMPTS, row.get(ATTEMPTS));
     }
 
     private static Item decode(Document row) {

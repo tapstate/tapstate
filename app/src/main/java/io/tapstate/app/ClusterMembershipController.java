@@ -107,7 +107,7 @@ final class ClusterMembershipController implements AutoCloseable {
         var members = sample.stream().map(peer -> new ClusterMembershipStore.NativeMember(
                 peer.getAttribute(ClusterMembershipGate.NODE_ID_ATTRIBUTE),
                 peer.getAttribute(ClusterMembershipGate.BOOT_ID_ATTRIBUTE), peer.getUuid().toString(),
-                peer.getAddress().toString())).toList();
+                peer.getAddress().toString(), peer.getAttribute(ClusterMembershipGate.CONTROL_URL_ATTRIBUTE))).toList();
         var local = member.getCluster().getLocalMember().getUuid().toString();
         if (members.stream().filter(peer -> peer.uuid().equals(local)).count() != 1
                 || members.stream().map(ClusterMembershipStore.NativeMember::uuid).distinct().count() != members.size()

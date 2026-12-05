@@ -4072,6 +4072,9 @@ final class Repl {
             putIfPresent(row, "hzAddress", member.hzAddress());
             putIfPresent(row, "controlUrl", member.controlUrl());
             putIfPresent(row, "state", member.state());
+            putIfPresent(row, "heartbeatDeadline", member.heartbeatDeadline());
+            putIfPresent(row, "sessionLeased", member.sessionLeased());
+            putIfPresent(row, "source", member.source());
             rows.add(row);
         }
         List<Object> pipelines = new ArrayList<>();
@@ -4086,7 +4089,57 @@ final class Repl {
         }
         map.put("members", rows);
         map.put("pipelines", pipelines);
+        if (listed.details() != null) clusterDetailsMap(map, listed.details());
         return map;
+    }
+
+    private static void clusterDetailsMap(Map<String, Object> map, RemoteClusterDetails details) {
+        putIfPresent(map, "profileGeneration", details.profileGeneration());
+        putIfPresent(map, "profileHash", details.profileHash());
+        if (details.capacity() != null) {
+            var capacity = details.capacity();
+            Map<String, Object> fields = new LinkedHashMap<>();
+            putIfPresent(fields, "profileGeneration", capacity.profileGeneration());
+            putIfPresent(fields, "profileHash", capacity.profileHash());
+            fields.put("inputs", capacity.inputs());
+            fields.put("limits", capacity.limits());
+            fields.put("used", capacity.used());
+            if (capacity.lastRefusal() != null) {
+                Map<String, Object> refusal = new LinkedHashMap<>();
+                putIfPresent(refusal, "pipeline", capacity.lastRefusal().pipeline());
+                putIfPresent(refusal, "member", capacity.lastRefusal().member());
+                putIfPresent(refusal, "dimension", capacity.lastRefusal().dimension());
+                fields.put("lastRefusal", refusal);
+            }
+            map.put("capacity", fields);
+        }
+        if (details.observation() != null) {
+            var observation = details.observation();
+            Map<String, Object> fields = new LinkedHashMap<>();
+            putIfPresent(fields, "revision", observation.revision());
+            putIfPresent(fields, "measuredAt", observation.measuredAt());
+            putIfPresent(fields, "quorumPresent", observation.quorumPresent());
+            putIfPresent(fields, "qualified", observation.qualified());
+            putIfPresent(fields, "source", observation.source());
+            map.put("observation", fields);
+        }
+        if (details.recovery() != null) {
+            Map<String, Object> fields = new LinkedHashMap<>();
+            putIfPresent(fields, "status", details.recovery().status());
+            putIfPresent(fields, "cause", details.recovery().cause());
+            map.put("recovery", fields);
+        }
+        if (details.lastProfileRejection() != null) {
+            var rejected = details.lastProfileRejection();
+            Map<String, Object> fields = new LinkedHashMap<>();
+            putIfPresent(fields, "nodeId", rejected.nodeId());
+            putIfPresent(fields, "bootId", rejected.bootId());
+            putIfPresent(fields, "candidateProfileHash", rejected.candidateProfileHash());
+            putIfPresent(fields, "observedAt", rejected.observedAt());
+            putIfPresent(fields, "state", rejected.state());
+            putIfPresent(fields, "code", rejected.code());
+            map.put("lastProfileRejection", fields);
+        }
     }
 
     /**
@@ -4168,6 +4221,10 @@ final class Repl {
         putIfPresent(row, "measuredAt", pipeline.measuredAt());
         row.put("measuredFrom", pipeline.measuredFrom());
         row.put("awaitingRebalance", pipeline.awaitingRebalance());
+        putIfPresent(row, "participating", pipeline.participating());
+        putIfPresent(row, "participationSource", pipeline.participationSource());
+        putIfPresent(row, "executionGeneration", pipeline.executionGeneration());
+        if (pipeline.recovery() != null) row.put("recovery", queueItemMap(pipeline.recovery()));
         List<Object> vertices = new ArrayList<>();
         for (RemoteVertex vertex : pipeline.vertices()) {
             Map<String, Object> entry = new LinkedHashMap<>();
@@ -4196,6 +4253,15 @@ final class Repl {
                 if (!processor.inFlightByTable().isEmpty()) {
                     one.put("inFlightByTable", new java.util.TreeMap<>(processor.inFlightByTable()));
                 }
+                if (processor.context() != null) {
+                    var context = processor.context();
+                    Map<String, Object> reading = new LinkedHashMap<>();
+                    putIfPresent(reading, "source", context.source());
+                    putIfPresent(reading, "measuredAt", context.measuredAt());
+                    putIfPresent(reading, "measuredFrom", context.measuredFrom());
+                    putIfPresent(reading, "localIndexSource", context.localIndexSource());
+                    one.put("context", reading);
+                }
                 processors.add(one);
             }
             entry.put("processors", processors);
@@ -4213,6 +4279,32 @@ final class Repl {
         putIfPresent(row, "claimGeneration", claim.claimGeneration());
         putIfPresent(row, "executionGeneration", claim.executionGeneration());
         putIfPresent(row, "leased", claim.leased());
+        putIfPresent(row, "topologyRevision", claim.topologyRevision());
+        putIfPresent(row, "leaseUntil", claim.leaseUntil());
+        return row;
+    }
+
+    private static Map<String, Object> queueItemMap(RemoteClusterDetails.QueueItem item) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        putIfPresent(row, "cause", item.cause());
+        putIfPresent(row, "status", item.status());
+        putIfPresent(row, "phase", item.phase());
+        putIfPresent(row, "sequence", item.sequence());
+        putIfPresent(row, "queuePosition", item.queuePosition());
+        putIfPresent(row, "attempt", item.attempt());
+        putIfPresent(row, "intentRevision", item.intentRevision());
+        putIfPresent(row, "profileGeneration", item.profileGeneration());
+        putIfPresent(row, "oldExecutionGeneration", item.oldExecutionGeneration());
+        putIfPresent(row, "newExecutionGeneration", item.newExecutionGeneration());
+        putIfPresent(row, "retryEligibleAt", item.retryEligibleAt());
+        putIfPresent(row, "source", item.source());
+        if (item.reason() != null) {
+            Map<String, Object> reason = new LinkedHashMap<>();
+            putIfPresent(reason, "kind", item.reason().kind());
+            putIfPresent(reason, "code", item.reason().code());
+            putIfPresent(reason, "params", item.reason().params());
+            row.put("reason", reason);
+        }
         return row;
     }
 
@@ -7094,7 +7186,8 @@ final class Repl {
         }
         List<URI> candidates = new ArrayList<>();
         for (RemoteClusterMember member : listed.members()) {
-            addCandidate(candidates, member.controlUrl());
+            if (!"LOST".equals(member.state()) && !"INCOMPATIBLE".equals(member.state()))
+                addCandidate(candidates, member.controlUrl());
         }
         for (URI seed : session.seeds()) {
             if (!candidates.contains(seed)) {

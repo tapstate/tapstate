@@ -1192,6 +1192,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.ClusterProjectionReadBudgetIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L3/F-DESIGN under 2026-12-03-r1. Authenticated recovery projection and CLI parity across real HTTP endpoints, with bounded Mongo enrichment by returned Pipeline scope."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.NativeAlertReadBudgetIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. alertListReadsStayBoundedAcrossPagesAndUnrelatedRowsAndKeepRevocation"
