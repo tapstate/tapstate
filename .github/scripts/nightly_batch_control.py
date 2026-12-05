@@ -24,6 +24,7 @@ EXHAUSTED = 'nightly-control/exhausted'
 MAX_BATCH_GENERATIONS = 3
 PERFORMANCE_CLAIMS = 'nightly-control/performance'
 PERFORMANCE_SETTLED = 'nightly-control/performance-settled'
+PERFORMANCE_ALERTS = 'nightly-control/performance-alerts'
 MAX_PERFORMANCE_RUNS = 2
 
 
