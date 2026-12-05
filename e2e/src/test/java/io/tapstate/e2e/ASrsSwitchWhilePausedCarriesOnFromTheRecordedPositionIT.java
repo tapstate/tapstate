@@ -315,6 +315,9 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                 var index = SystemCollections.SRS_BATCH_CHECKPOINTS.on(stored);
                 var directFilter = new Document("_id.scope.pipelineId", pipeline);
 
+                Await.until("the original connector to open both physical source change streams", TIMEOUT,
+                        () -> sourceChangeStreams(source, database) >= 2,
+                        () -> "open source change streams: " + sourceChangeStreams(source, database));
                 rename(source, database, 1, "older-match");
                 awaitName(mongo, target, 1, "older-match", "original marker before stalling the index");
                 var shared = Await.answered("an older committed shared table boundary", TIMEOUT, () ->
@@ -372,6 +375,25 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                         .get("scope", Document.class).getLong("stateGeneration")).isEqualTo(1L);
             }
         }
+    }
+
+    private static long sourceChangeStreams(MongoClient source, String database) {
+        var streams = source.getDatabase("admin").aggregate(List.of(
+                new Document("$currentOp", new Document("allUsers", true).append("idleCursors", true)),
+                new Document("$match", new Document("$or", List.of(
+                        new Document("cursor.originatingCommand.$db", database)
+                                .append("cursor.originatingCommand.pipeline.0.$changeStream", new Document("$exists", true)),
+                        new Document("originatingCommand.$db", database)
+                                .append("originatingCommand.pipeline.0.$changeStream", new Document("$exists", true)))))));
+        var ids = new java.util.HashSet<Long>();
+        for (Document stream : streams) {
+            Document cursor = stream.get("cursor", Document.class);
+            Document command = stream.get("command", Document.class);
+            Number id = cursor != null ? cursor.get("cursorId", Number.class)
+                    : command == null ? null : command.get("getMore", Number.class);
+            if (id != null) ids.add(id.longValue());
+        }
+        return ids.size();
     }
 
     private static String directToken(Document offset) {
