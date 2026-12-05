@@ -659,7 +659,7 @@ public final class PipelineDagBuilder {
                 var port = covered ? null : path.factory(sink.name(), bindings.transformPorts(), targets);
                 sourceBranches.computeIfAbsent(path.source(), ignored -> new ArrayList<>()).add(
                         path.preflight(sink.name(), targets, port, shape.isNative(sink.name()) && !covered,
-                                covered ? null : sink.coordination()));
+                                sink.coordination()));
             }
         }
     }

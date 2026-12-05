@@ -402,6 +402,74 @@ class SourceKeyMovePreflightTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"serial,false", "forked,false", "filtered,false", "serial,true", "forked,true", "filtered,true"})
+    void aComputedSecondaryUniqueValueRequiresItsEarlierSourceField(String path, boolean complete) throws Exception {
+        var fixture = new Fixture();
+        var run = new NativeProjectionRun();
+        nativeProjection = run;
+        TRANSFORMED_WRITES.clear();
+        INTERVALS_AT_WRITE.clear();
+        targetWrite = new CompletableFuture<>();
+        transformedWrite = new CountDownLatch(1);
+
+        var before = new java.util.LinkedHashMap<String, Object>(Map.of("id", 1L, "tenant", "A",
+                "external_id", 10L, "visible", true));
+        var after = new java.util.LinkedHashMap<>(before);
+        if (complete) before.put("raw_email", "old");
+        after.put("raw_email", "new");
+        var frontier = new FrontierBinding(Map.of("input", "orders"));
+        byte axis = frontier.axes().axisOf("orders");
+        var source = fixture.source(List.of("id"), List.of(nativeUpdate(1, before, after)),
+                order -> new Watermark(FrontierOrders.pack("orders", order), axis));
+        var steps = new ArrayList<Step>();
+        String renameInput = "input";
+        if (path.equals("filtered")) {
+            steps.add(Step.inline("filter", FromClause.list(FromRef.literal("input")),
+                    new TransformBody.Filter("after.visible == true"), null));
+            renameInput = "filter";
+        }
+        steps.add(Step.inline("rename", FromClause.list(FromRef.literal(renameInput)),
+                new TransformBody.MapProjection(Map.of("input_email", FieldRule.rename("raw_email"))), null));
+        steps.add(Step.inline("map", FromClause.list(FromRef.literal("rename")), new TransformBody.MapProjection(Map.of(
+                "email", FieldRule.computed("has(after.input_email) ? after.input_email : 'guessed'"))), null));
+        var view = path.equals("forked") ? new ViewBlock.Inline("legacy", FromRef.literal("input"), "id", null) : null;
+        var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")), steps, view,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("map")),
+                        List.of(new SyncElement("s", "target", null, null, null)), null, null), null, null);
+        var bindings = new DagBindings(key -> source, step -> StoreBackedDagSource.transformPort(step, List.of()),
+                element -> new NativeFilterTargetFactory(), ref -> List.of(((FromRef.Literal) ref).ref()),
+                List::of, ignored -> new ObservingTargetFactory(false, true), null, null, null);
+        String sink = "serve.s";
+        var width = new NodeParallelism(sink, 4, NodeParallelism.Origin.EXPLICIT,
+                NodeParallelism.Scope.NATIVE, 2, 2, 4, List.of());
+        var shape = new ExecutionShape(2, Map.of(sink, width), Map.of(), Map.of(sink, Map.of(
+                "orders", new SinkTarget("orders", List.of("tenant", "external_id"), true))));
+        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, ignored -> new NativeFilterAck(""),
+                frontier, shape));
+        try {
+            var outcome = CompletableFuture.anyOf(job.getFuture(), run.moving, targetWrite);
+            if (!complete) {
+                assertThatThrownBy(() -> outcome.get(20, TimeUnit.SECONDS))
+                        .hasStackTraceContaining("TS0440012").hasStackTraceContaining("raw_email");
+                assertThat(run.writes).isEmpty();
+                assertThat(TRANSFORMED_WRITES).isEmpty();
+                assertThat(fixture.pending.get()).isNull();
+                return;
+            }
+            CompletableFuture.anyOf(job.getFuture(), run.moving).get(20, TimeUnit.SECONDS);
+            assertThat(run.writes).singleElement().satisfies(row -> {
+                assertThat(row.before()).containsEntry("email", "old");
+                assertThat(row.after()).containsEntry("email", "new");
+                assertThat(row.position().token()).isEqualTo("p1");
+            });
+            assertThat(fixture.pending.get().ranges()).containsValue(new PipelineKeyMoveWindows.Range(1, 1, 1));
+            run.receipt.complete(new WriteResult(1, 1));
+        } finally {
+            if (!job.getFuture().isDone()) job.cancel();
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({"true,false", "true,true", "false,false"})
     void aSingleWriterRequiresTargetUniquenessOnlyForExplicitMatchFields(
             boolean explicitKey, boolean compatibleIndex) throws Exception {

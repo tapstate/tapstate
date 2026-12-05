@@ -43,23 +43,44 @@ final class SelectedFilterBranches {
                 boolean rowPartitioned, SourcePreflightStart.Target coordination) {
             var keyInputs = new LinkedHashMap<String, List<String>>();
             targets.forEach((stream, target) -> {
-                if (target.explicitMatchFields()) keyInputs.put(stream, earlierKeyInputs(target.keyColumns()));
+                if (target.explicitMatchFields()) keyInputs.put(stream, earlierInputs(target.keyColumns()).columns());
             });
             var partitionCheck = rowPartitioned && coordination == null ? RoutingKeys.forSink(sink, targets, false) : null;
-            return new SourceTarget(sink, targets, port, partitionCheck, coordination, filtersRows(), Map.copyOf(keyInputs));
+            var computedInputs = coordination == null ? Map.<String, List<String>>of() : earlierComputedInputs();
+            return new SourceTarget(sink, targets, port, partitionCheck, coordination, filtersRows(),
+                    Map.copyOf(keyInputs), computedInputs);
         }
 
-        private List<String> earlierKeyInputs(List<String> targetColumns) {
+        private EarlierInputs earlierInputs(List<String> targetColumns) {
             List<String> columns = targetColumns;
+            boolean computed = false;
             for (Step.Inline step : steps.reversed()) {
                 if (step.body() instanceof TransformBody.MapProjection map) {
                     Set<String> inputs = new LinkedHashSet<>();
-                    columns.forEach(column -> inputs.addAll(SelectedFilterSourceImages.inputsOf(map, column)));
+                    for (String column : columns) {
+                        computed |= map.fields().get(column) instanceof FieldRule.Computed;
+                        inputs.addAll(SelectedFilterSourceImages.inputsOf(map, column));
+                    }
                     columns = List.copyOf(inputs);
                 }
             }
-            return columns;
+            return new EarlierInputs(columns, computed);
         }
+
+        private Map<String, List<String>> earlierComputedInputs() {
+            Set<String> mappedColumns = new LinkedHashSet<>();
+            for (var step : steps) {
+                if (step.body() instanceof TransformBody.MapProjection map) mappedColumns.addAll(map.fields().keySet());
+            }
+            Map<String, List<String>> inputs = new LinkedHashMap<>();
+            for (String column : mappedColumns) {
+                var earlier = earlierInputs(List.of(column));
+                if (earlier.computed() && !earlier.columns().isEmpty()) inputs.put(column, earlier.columns());
+            }
+            return Map.copyOf(inputs);
+        }
+
+        private record EarlierInputs(List<String> columns, boolean computed) {}
     }
 
     static List<Path> plan(DAG dag, List<String> upstream, Set<String> rawSources,
@@ -173,10 +194,29 @@ final class SelectedFilterBranches {
 
     record SourceTarget(String sink, Map<String, SinkTarget> targets, SupplierEx<TransformPort> factory,
             FunctionEx<Object, Object> partitionCheck, SourcePreflightStart.Target coordination,
-            boolean filtersRows, Map<String, List<String>> earlierKeyInputs)
+            boolean filtersRows, Map<String, List<String>> earlierKeyInputs, Map<String, List<String>> earlierComputedInputs)
             implements Serializable {}
 
-    record PreparedTarget(SourceTarget target, Map<String, SinkLaneClaims> claims) implements Serializable {}
+    record PreparedTarget(SourceTarget target, Map<String, SinkLaneClaims> claims,
+            Map<String, List<String>> earlierKeyInputs) implements Serializable {
+        PreparedTarget(SourceTarget target, Map<String, SinkLaneClaims> claims) {
+            this(target, claims, requiredEarlierInputs(target, claims));
+        }
+
+        private static Map<String, List<String>> requiredEarlierInputs(SourceTarget target, Map<String, SinkLaneClaims> claims) {
+            if (target.earlierComputedInputs().isEmpty()) return target.earlierKeyInputs();
+            Map<String, List<String>> required = new LinkedHashMap<>(target.earlierKeyInputs());
+            claims.forEach((stream, claim) -> {
+                if (!claim.explicitMatchFields()) return;
+                Set<String> columns = new LinkedHashSet<>(required.getOrDefault(stream, List.of()));
+                // A computed fallback can hide a missing old secondary key from the prepared router.
+                claim.secondaryKeys().stream().flatMap(List::stream).forEach(column ->
+                        columns.addAll(target.earlierComputedInputs().getOrDefault(column, List.of())));
+                required.put(stream, List.copyOf(columns));
+            });
+            return Map.copyOf(required);
+        }
+    }
 
     /** Checks a covered branch while the whole source batch is still in admission. */
     static final class Preflight implements SourceKeyMovePreflight.PreparedRows {
@@ -196,7 +236,7 @@ final class SelectedFilterBranches {
             for (var branch : targets) {
                 var target = branch.target();
                 if (!target.filtersRows()) SelectedFilterSourceImages.requireBefore(row, target.sink(),
-                        target.earlierKeyInputs().getOrDefault(row.src(), List.of()));
+                        branch.earlierKeyInputs().getOrDefault(row.src(), List.of()));
             }
             boolean moves = base.prepare(row, sourceCandidate);
             for (int i = 0; i < targets.size(); i++) {
@@ -206,7 +246,7 @@ final class SelectedFilterBranches {
                 var selected = target.targets().get(row.src());
                 var claims = branch.claims().get(row.src());
                 if (selected == null || (!selected.explicitMatchFields() && claims == null)) continue;
-                var earlierKeyInputs = target.earlierKeyInputs().getOrDefault(row.src(), List.of());
+                var earlierKeyInputs = branch.earlierKeyInputs().getOrDefault(row.src(), List.of());
                 if (ports == null) ports = new ArrayList<>(java.util.Collections.nCopies(targets.size(), null));
                 var port = ports.get(i);
                 if (port == null) {

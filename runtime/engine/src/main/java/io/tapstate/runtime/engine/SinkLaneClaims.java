@@ -79,6 +79,8 @@ final class SinkLaneClaims implements java.io.Serializable {
 
     boolean explicitMatchFields() { return target.explicitMatchFields(); }
 
+    List<List<String>> secondaryKeys() { return secondary; }
+
     /** Checks the actual output's reservation before dispatch. An update can need a recovery interval. */
     boolean validateAdmission(Envelope row) {
         if (!requiresReservation(row)) return false;
