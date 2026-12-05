@@ -41,18 +41,30 @@ final class DraftModelPlanner {
 
         var result = new ArrayList<PlannedOutput>();
         var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
-        var captured = dag.forDraftModels(inputs);
+        var branches = new java.util.LinkedHashMap<String, ModelBranch>();
+        var sourceIds = new java.util.LinkedHashSet<String>();
         for (String id : requested == null ? ids : requested) {
             if (!ids.contains(id)) {
                 result.add(unresolved(id, "unknown-draft-node"));
                 continue;
             }
             try {
-                result.addAll(captured.draftModelOutputs(id, compile.apply(id), inputs));
+                var branch = compile.apply(id);
+                branches.put(id, branch);
+                sourceIds.addAll(branch.pipeline().sourceIds());
             } catch (IllegalArgumentException incomplete) {
                 result.add(unresolved(id, "incomplete-draft-node"));
             }
         }
+        inputs.captureDefinitions(sourceIds);
+        var captured = dag.forDraftModels(inputs);
+        branches.forEach((id, branch) -> {
+            try {
+                result.addAll(captured.draftModelOutputs(id, branch, inputs));
+            } catch (IllegalArgumentException incomplete) {
+                result.add(unresolved(id, "incomplete-draft-node"));
+            }
+        });
         return DraftTableModels.withSummaries(result);
     }
 

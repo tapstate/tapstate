@@ -330,12 +330,45 @@ class DraftModelSaveRefreshIT {
                 assertThat(row.get("diagnostic")).isEqualTo(io.tapstate.core.dsl.DslError.MISSING_REFERENCE.code());
                 assertThat(row.get("modelId")).isNull();
             });
+            verifyBatchedSourceReads(http, base, token, store, path);
             verifyBoundPreview(http, base, token, store, (String) firstOutput(right).get("modelId"));
             assertThat(store.drafts().get("sync").orElseThrow().revision()).isOne();
             assertThat(store.draftModels().current("sync").orElseThrow().revision()).isOne();
             assertThat(OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
                     Map.of("revision", 2, "nodeIds", List.of("salesTarget"))).status()).isEqualTo(412);
         }
+    }
+
+    private static void verifyBatchedSourceReads(java.net.http.HttpClient http, String base, String token,
+            StorePort store, String path) throws Exception {
+        var nodes = new java.util.ArrayList<Map<String, Object>>();
+        var edges = new java.util.ArrayList<Map<String, String>>();
+        var targets = new java.util.ArrayList<String>();
+        for (int i = 0; i < 8; i++) {
+            String source = "connection" + i;
+            String target = "target" + i;
+            // The first physical model is large enough for a Mongo cursor continuation.
+            var tables = i == 0 ? java.util.stream.IntStream.range(0, 130).mapToObj(n -> "table" + n).toList()
+                    : List.of("table0");
+            seed(store, source, tables);
+            nodes.add(Map.of("id", source, "type", "source", "sourceId", source, "table", "table0"));
+            nodes.add(Map.of("id", target, "type", "target", "table", "archive" + i));
+            edges.add(Map.of("id", "edge" + i, "source", source, "target", target));
+            targets.add(target);
+        }
+        var graph = Map.of("nodes", nodes, "edges", edges, "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
+        var response = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, Map.of("revision", 1,
+                "nodeIds", targets, "candidate", Map.of("pipelineId", "sync", "mode", "dag", "graph", graph)));
+        assertThat(response.status()).as("%s", response.body()).isEqualTo(200);
+        var outputs = ((List<?>) response.body().get("outputs")).stream().map(Map.class::cast).toList();
+        assertThat(outputs).hasSize(8).allSatisfy(row -> {
+            assertThat(row.get("modelId")).isNotNull();
+            assertThat(row.get("model").toString()).contains("id");
+        });
+        assertThat(commands(response, "aggregate", "sources")).isOne();
+        assertThat(commands(response, "find", "pipeline_drafts")).isOne();
+        assertThat(commands(response, "find", "source_schemas")).isEqualTo(16);
+        assertThat(commands(response, "getMore", "source_schemas")).isOne();
     }
 
     private static void verifyBoundPreview(java.net.http.HttpClient http, String base, String token, StorePort store,

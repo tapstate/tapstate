@@ -36,6 +36,11 @@ final class DraftModelInputs implements ArtifactStore {
         this.managedSource = artifacts.managedDefaultSourceId();
     }
 
+    void captureDefinitions(java.util.Set<String> ids) {
+        var loaded = artifacts.getAll(ids);
+        ids.forEach(id -> definitions.put(id, Optional.ofNullable(loaded.get(id))));
+    }
+
     SourceModel model(SourceResource source) {
         return models.computeIfAbsent(source.id(), id -> Optional.ofNullable(SourceDiscovery.matched(schemas.get(id), source)))
                 .orElse(null);
