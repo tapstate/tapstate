@@ -102,6 +102,11 @@ final class DraftModelInputs implements ArtifactStore {
         return snapshot == null ? null : tables.computeIfAbsent(snapshot, TargetModelResolver::tablesByName).get(name);
     }
 
+    SourceTableSelection.Names outputNames(SourceResource source, SourceModel model) {
+        return SourceTableSelection.forIndexedOutputNames(source, model == null ? null
+                : tables.computeIfAbsent(model, TargetModelResolver::tablesByName).keySet());
+    }
+
     String physicalFingerprint(String binding, String source, String name) {
         var selected = new TableInput(new SourceInput(source, bindingSpecific ? binding : null), name);
         return physical.computeIfAbsent(selected, key -> {

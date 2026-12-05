@@ -9,6 +9,9 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.dsl.Workspace;
+import io.tapstate.control.core.PipelineDraftCompiler.ModelBranch;
+import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.Resource;
 import io.tapstate.spi.sink.DdlPolicy;
@@ -26,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -44,6 +48,33 @@ import org.junit.jupiter.params.provider.CsvSource;
  * a null that a SQL target silently duplicates on rather than converges on.
  */
 class JoinOutputTargetTest {
+
+    @Test
+    void editingAJoinIndexesTheDiscoveredCatalogOnceForBothAliases() {
+        var pipeline = JOIN_PIPELINE.replace("[ orders_src, customers_src ]", "orders_src");
+        var store = new InMemoryStorePort();
+        var parser = new DslParser();
+        var definition = (PipelineResource) parser.parse(pipeline);
+        store.artifacts().save(parser.parse(ORDERS_SRC.replace("[ orders ]", "[ orders, customers ]")));
+        var tables = new ArrayList<SourceTable>();
+        for (int i = 0; i < 100; i++) {
+            tables.add(new SourceTable("unrelated_" + i, List.of(field("id", "bigint")), List.of("id"), List.of()));
+        }
+        tables.add(new SourceTable("orders", List.of(field("id", "bigint"), field("customer_ref", "bigint")),
+                List.of("id"), List.of()));
+        tables.add(new SourceTable("customers", List.of(field("id", "bigint"), field("cust_ref", "bigint"),
+                field("name", "varchar")), List.of("id"), List.of()));
+        var discovery = Mockito.spy(new SourceModel(tables));
+        store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 1L, discovery));
+        var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+        var draft = new StoreBackedDagSource(store, capturing(new LinkedHashMap<>())).forDraftModels(inputs);
+        var branch = new ModelBranch(definition, List.of(FromRef.literal("widen")), null);
+
+        var model = draft.draftModelOutputs("target", branch, inputs, null).getFirst();
+        assertThat(model.diagnostic()).isNull();
+        assertThat(model.deriveJson().get()).contains("order_id", "customer_name");
+        Mockito.verify(discovery).tables();
+    }
 
     @Test
     void theJoinsOutputReachesTheSinkKeyedOnTheFactTablesPublishedKey() {
