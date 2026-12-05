@@ -169,15 +169,17 @@ class AMemberJoiningARunningPipelineIsNamedAwaitingRebalanceIT {
                     assertThat(control.executionGenerationOf(PIPELINE))
                             .as("exactly one successor after a cross-member resume, status %s", control.pipelineStatus(PIPELINE))
                             .contains(generation + 1);
-                    Await.until("the successor to carry the committed three-member plan", Duration.ofMinutes(1),
-                            () -> control.executionPlan(PIPELINE).filter(plan -> plan.members().contains(JOINING)).isPresent(),
-                            () -> control.pipelineStatus(PIPELINE).toString());
-                    assertThat(spectator.executionGenerationOf(PIPELINE)).contains(generation + 1);
                     long beforeResumedChange = files.count(targetAddress, TABLE);
+                    // The CSV source supplies offsets with new batches. Send the proof batch before
+                    // waiting for status publication, which follows acknowledgement of the resume.
                     files.cdc(sourceAddress, TABLE, CdcOp.INSERT, 1);
                     Await.until("a new change after the resume to arrive", Duration.ofMinutes(1),
                             () -> files.count(targetAddress, TABLE) == beforeResumedChange + 1,
                             () -> control.pipelineStatus(PIPELINE).toString());
+                    Await.until("the successor to carry the committed three-member plan", Duration.ofMinutes(1),
+                            () -> control.executionPlan(PIPELINE).filter(plan -> plan.members().contains(JOINING)).isPresent(),
+                            () -> control.pipelineStatus(PIPELINE).toString());
+                    assertThat(spectator.executionGenerationOf(PIPELINE)).contains(generation + 1);
                     try (var mongo = MongoClients.create(storage.cacheUri())) {
                         var state = SystemCollections.CACHE_PIPELINE_STATE.on(mongo.getDatabase(storage.cacheDatabase()));
                         var key = new Document("_id", PIPELINE);
