@@ -209,7 +209,10 @@ class MongoPipelineDraftStoreTest {
         PipelineDraft draft = new PipelineDraft("orders", 1, 3, PipelineDraft.Mode.DAG,
                 "Orders", "draft", new PipelineDraft.Graph(
                         List.of(new PipelineDraft.Node("source", "source", "crm", "orders",
-                                Map.of("selected", true), Map.of("label", "Orders"))),
+                                Map.of("selected", true), Map.of("label", "Orders")),
+                                new PipelineDraft.Node("target", "target", "warehouse", "archive",
+                                        Map.of("matchFields", List.of("tenant", "ref"), "matchFieldsByTable",
+                                                Map.of("archive", List.of("tenant", "serial"))), Map.of())),
                         List.of(), new PipelineDraft.Viewport(1, 2, 0.75), Map.of("crm", Map.of("preImage", false))), null,
                 "hash-1", 2L, "hash-1", Instant.parse("2026-09-21T00:00:00Z"),
                 Instant.parse("2026-09-21T01:00:00Z"), "author");

@@ -2,6 +2,7 @@ package io.tapstate.control.core;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.dsl.MatchFieldsRules;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.FieldRule;
@@ -226,9 +227,7 @@ public final class PipelineDraftCompiler {
         RenameSpec rename = wizardRename(inputTable, destinationTable);
         String serveId = "atlas".equals(output.kind()) ? "atlas" : "target";
         return new ServeBlock.Inline(serveId, FromClause.list(FromRef.literal(from)),
-                List.of(new SyncElement(syncId, destinationId,
-                        outputWriteMode(output.config()), rename, null,
-                        onFullLoad(output.config(), syncId))), null, null);
+                List.of(syncTarget(syncId, destinationId, outputWriteMode(output.config()), rename, output.config())), null, null);
     }
 
     /**
@@ -258,6 +257,55 @@ public final class PipelineDraftCompiler {
             }
         }
         return null;
+    }
+
+    private static SyncElement syncTarget(String id, String destination, WriteMode mode, RenameSpec rename,
+            Map<String, Object> config) {
+        Object fields = targetOption(config, "matchFields", "match_fields");
+        Object overrides = targetOption(config, "matchFieldsByTable", "match_fields_by_table");
+        Map<String, List<String>> byTable = null;
+        if (overrides != null) {
+            if (!(overrides instanceof Map<?, ?> tables)) {
+                throw new IllegalArgumentException("target matchFieldsByTable must be an object: " + id);
+            }
+            byTable = new LinkedHashMap<>();
+            for (var entry : tables.entrySet()) {
+                if (!(entry.getKey() instanceof String table)) {
+                    throw new IllegalArgumentException("target matchFieldsByTable requires a table name: " + id);
+                }
+                byTable.put(table, fieldNames(entry.getValue(), id + ".matchFieldsByTable." + table));
+            }
+        }
+        var element = new SyncElement(id, destination, mode, rename, null, onFullLoad(config, id), null,
+                fields == null ? null : fieldNames(fields, id + ".matchFields"), byTable);
+        MatchFieldsRules.validateElement(element, id);
+        return element;
+    }
+
+    private static Object targetOption(Map<String, Object> config, String name, String alias) {
+        if (config.containsKey(name) && config.containsKey(alias)
+                && !Objects.equals(config.get(name), config.get(alias))) {
+            throw new IllegalArgumentException("conflicting target options: " + name + " and " + alias);
+        }
+        Object value = config.getOrDefault(name, config.get(alias));
+        if (value == null && (config.containsKey(name) || config.containsKey(alias))) {
+            throw new IllegalArgumentException("target " + name + " cannot be null");
+        }
+        return value;
+    }
+
+    private static List<String> fieldNames(Object value, String path) {
+        if (!(value instanceof List<?> list)) {
+            throw new IllegalArgumentException(path + " must be a list of field names");
+        }
+        List<String> fields = new ArrayList<>(list.size());
+        for (Object item : list) {
+            if (!(item instanceof String field)) {
+                throw new IllegalArgumentException(path + " must contain string field names");
+            }
+            fields.add(field);
+        }
+        return fields;
     }
 
     private static WriteMode outputWriteMode(Map<String, Object> config) {
@@ -675,8 +723,7 @@ public final class PipelineDraftCompiler {
                 }
                 serve = new ServeBlock.Inline(serveId,
                         new FromClause.Flow(refs.stream().map(PipelineDraftCompiler::graphFromRef).toList()),
-                        List.of(new SyncElement(node.id(), targetSource, writeMode(node.config(), node.id()), rename,
-                                null, onFullLoad(node.config(), node.id()))), null, null);
+                        List.of(syncTarget(node.id(), targetSource, writeMode(node.config(), node.id()), rename, node.config())), null, null);
             } else {
                 graphOutputs(node.id(), nodes, inputs, outputs, visiting, steps, bindings);
             }

@@ -13,7 +13,7 @@ import java.util.List;
 import java.util.Map;
 
 /** Validates explicit target match-field declarations that can be judged from the DSL alone. */
-final class MatchFieldsRules {
+public final class MatchFieldsRules {
 
     private MatchFieldsRules() {
     }
@@ -35,33 +35,36 @@ final class MatchFieldsRules {
             return;
         }
         for (int index = 0; index < sync.size(); index++) {
-            SyncElement element = sync.get(index);
-            String elementPath = path + "[" + index + "]";
-            boolean declaresMatchFields = element.matchFields() != null || element.matchFieldsByTable() != null;
-            if (!declaresMatchFields) {
-                continue;
+            validateElement(sync.get(index), path + "[" + index + "]");
+        }
+    }
+
+    /** Checks an authored selection before canonical serialization can omit an empty collection. */
+    public static void validateElement(SyncElement element, String elementPath) {
+        boolean declaresMatchFields = element.matchFields() != null || element.matchFieldsByTable() != null;
+        if (!declaresMatchFields) {
+            return;
+        }
+        if (element.writeMode() != null && element.writeMode() != WriteMode.UPSERT) {
+            throw invalid(elementPath + ".write_mode", element.writeMode().yaml(), "upsert");
+        }
+        validateFields(element.matchFields(), elementPath + ".match_fields");
+        Map<String, List<String>> byTable = element.matchFieldsByTable();
+        if (byTable != null) {
+            if (byTable.isEmpty()) {
+                throw invalid(elementPath + ".match_fields_by_table", "{}", "a nonempty table map");
             }
-            if (element.writeMode() != null && element.writeMode() != WriteMode.UPSERT) {
-                throw invalid(elementPath + ".write_mode", element.writeMode().yaml(), "upsert");
-            }
-            validateFields(element.matchFields(), elementPath + ".match_fields");
-            Map<String, List<String>> byTable = element.matchFieldsByTable();
-            if (byTable != null) {
-                if (byTable.isEmpty()) {
-                    throw invalid(elementPath + ".match_fields_by_table", "{}", "a nonempty table map");
+            for (Map.Entry<String, List<String>> entry : byTable.entrySet()) {
+                String table = entry.getKey();
+                if (table == null || table.isBlank()) {
+                    throw invalid(elementPath + ".match_fields_by_table", String.valueOf(table),
+                            "a nonblank final table name");
                 }
-                for (Map.Entry<String, List<String>> entry : byTable.entrySet()) {
-                    String table = entry.getKey();
-                    if (table == null || table.isBlank()) {
-                        throw invalid(elementPath + ".match_fields_by_table", String.valueOf(table),
-                                "a nonblank final table name");
-                    }
-                    if (entry.getValue() == null) {
-                        throw invalid(elementPath + ".match_fields_by_table." + table, "(absent)",
-                                "a nonempty ordered field list");
-                    }
-                    validateFields(entry.getValue(), elementPath + ".match_fields_by_table." + table);
+                if (entry.getValue() == null) {
+                    throw invalid(elementPath + ".match_fields_by_table." + table, "(absent)",
+                            "a nonempty ordered field list");
                 }
+                validateFields(entry.getValue(), elementPath + ".match_fields_by_table." + table);
             }
         }
     }

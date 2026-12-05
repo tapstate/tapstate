@@ -958,7 +958,9 @@ class PipelineDraftCompilerTest {
                 new PipelineDraft.Node("target", "target", "mongo", "orders_out",
                         Map.of("tableMappings", List.of(
                                 Map.of("sourceTable", "orders", "targetTable", "orders_out"),
-                                Map.of("sourceTable", "archive_orders", "targetTable", "archive_out"))), Map.of())),
+                                Map.of("sourceTable", "archive_orders", "targetTable", "archive_out")),
+                                "matchFields", List.of("tenant", "order_no"),
+                                "matchFieldsByTable", Map.of("archive_out", List.of("ref", "tenant"))), Map.of())),
                 List.of(new PipelineDraft.Edge("source-to-target", "source", "target")),
                 new PipelineDraft.Viewport(0, 0, 1));
 
@@ -968,6 +970,43 @@ class PipelineDraftCompilerTest {
                 FromRef.literal("mysql.orders"), FromRef.literal("mysql.archive_orders"));
         assertThat(serve.sync().getFirst().rename().map())
                 .containsExactlyInAnyOrderEntriesOf(Map.of("orders", "orders_out", "archive_orders", "archive_out"));
+        var canonical = new CanonicalWriter().write(compiler.compile(dagDraft(graph)));
+        var stored = (PipelineResource) new DslParser().parse(canonical);
+        var sync = ((ServeBlock.Inline) stored.serve()).sync().getFirst();
+        assertThat(sync.matchFieldsForTable("orders_out")).contains(List.of("tenant", "order_no"));
+        assertThat(sync.matchFieldsForTable("archive_out")).contains(List.of("ref", "tenant"));
+    }
+
+    @Test
+    void wizardCandidateAndPublicationKeepTheSameOrderedTargetFields() {
+        var template = wizardDraft();
+        var output = new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "archive",
+                "match_fields", List.of("tenant", "ref")));
+        var wizard = withWizard(template, template.wizard().root(), List.of(), List.of(), output);
+        var candidate = compiler.compileCandidate(wizard);
+        var published = compiler.compile(wizard);
+        assertThat(((ServeBlock.Inline) candidate.serve()).sync()).isEqualTo(((ServeBlock.Inline) published.serve()).sync());
+        assertThat(((ServeBlock.Inline) published.serve()).sync().getFirst().matchFields()).containsExactly("tenant", "ref");
+    }
+
+    @Test
+    void malformedTargetSelectionsCannotDisappearDuringCompilation() {
+        var template = wizardDraft();
+        for (var invalid : List.<Map<String, Object>>of(
+                Map.of("matchFields", "ref"),
+                Map.of("matchFields", List.of(7)),
+                Map.of("matchFieldsByTable", List.of("ref")),
+                Map.of("matchFieldsByTable", Map.of("archive", 7)),
+                Map.of("matchFields", List.of("ref"), "match_fields", List.of("tenant")),
+                java.util.Collections.singletonMap("matchFields", null))) {
+            var config = new java.util.LinkedHashMap<>(invalid);
+            config.put("sourceId", "atlas");
+            config.put("table", "archive");
+            var draft = withWizard(template, template.wizard().root(), List.of(), List.of(),
+                    new PipelineDraft.Output("atlas", config));
+            assertThatThrownBy(() -> compiler.compile(draft)).isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("matchFields");
+        }
     }
 
     @Test
@@ -1099,6 +1138,21 @@ class PipelineDraftCompilerTest {
         assertCompileFails(withWizard(template, template.wizard().root(), List.of(), List.of(),
                 new PipelineDraft.Output("source", Map.of("sourceId", "warehouse"))),
                 "wizard output requires sourceId and table");
+    }
+
+    @Test
+    void emptyOrDuplicateMatchFieldsCannotBecomeInferredKeys() {
+        var template = wizardDraft();
+        for (var selection : List.<Map<String, Object>>of(Map.of("matchFields", List.of()),
+                Map.of("matchFieldsByTable", Map.of()), Map.of("matchFields", List.of("ref", "ref")),
+                Map.of("matchFieldsByTable", Map.of("archive", List.of())))) {
+            var config = new java.util.LinkedHashMap<>(selection);
+            config.put("sourceId", "atlas");
+            config.put("table", "archive");
+            var draft = withWizard(template, template.wizard().root(), List.of(), List.of(),
+                    new PipelineDraft.Output("atlas", config));
+            assertThatThrownBy(() -> compiler.compile(draft)).isInstanceOf(io.tapstate.core.dsl.DslException.class);
+        }
     }
 
     @Test
