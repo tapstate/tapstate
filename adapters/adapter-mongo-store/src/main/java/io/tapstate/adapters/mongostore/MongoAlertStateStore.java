@@ -266,6 +266,7 @@ final class MongoAlertStateStore {
                 && io.tapstate.core.alerting.AlertLifecycle.tick(before.snapshot(),now).snapshot().equals(next)
                 && Objects.equals(candidate.episode(),before.episode()) && Objects.equals(candidate.binding(),before.binding())
                 && Objects.equals(candidate.operationalEvidence(),before.operationalEvidence())
+                && Objects.equals(candidate.validationFault(),before.validationFault())
                 && Objects.equals(candidate.retiredAt(),before.retiredAt()) && candidate.summariesHandedOff()==before.summariesHandedOff();
         if (!retainedClock && next.lastObservedAt() != null && next.lastObservedAt().isAfter(now) || candidate.retiredAt() != null && candidate.retiredAt().isAfter(now)) {
             throw new IllegalArgumentException("state evidence is in the future");

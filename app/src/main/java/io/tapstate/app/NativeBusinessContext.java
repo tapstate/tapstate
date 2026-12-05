@@ -46,6 +46,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     private NativeMemberStorage memberStorage;
     private RetiredPipelinePayloadCleanup payloadCleanup;
     private ManagedStorageInspection storageInspection;
+    private NodeEngineAlertSource nodeEngineAlerts;
     private final java.util.concurrent.atomic.AtomicReference<PipelineAlertRuntime> alertRuntime = new java.util.concurrent.atomic.AtomicReference<>();
     private final ShutdownAwait shutdown = new ShutdownAwait();
     private ShutdownOwners shutdownOwners;
@@ -134,6 +135,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         AnnotationAwareOrderComparator.sort(ordered); handlers = List.copyOf(ordered);
         original.requireBusiness(); active.set(true);
         context.getBean(NativeValidationScheduler.class).start();
+        nodeEngineAlerts = context.getBean(NodeEngineAlertSource.class);
+        nodeEngineAlerts.start();
         startStorageInspection();
     }
 
@@ -345,6 +348,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         shutdown.complete(deadline, () -> closeOwned(deadline));
     }
     private void closeOwned(long deadline) {
+        if (nodeEngineAlerts != null) nodeEngineAlerts.orderlyShutdown();
         active.set(false); handlers = List.of();
         boolean retrying = shutdownOwners != null;
         var owners = shutdownOwners;
@@ -422,6 +426,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         if (pipelines != null) drain.add(pipelines::stopForShutdown);
         if (convergence != null) drain.add(convergence::close);
         if (periodic != null) drain.add(periodic::close);
+        if (nodeEngineAlerts != null) {
+            drain.add(nodeEngineAlerts::close);
+            drain.add(() -> nodeEngineAlerts.awaitStopped(deadline));
+        }
         if (storageInspection != null) {
             drain.add(storageInspection::close);
             drain.add(() -> storageInspection.awaitStopped(deadline));
@@ -802,6 +810,23 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             return new BuiltinResourceSignals(runtime::getObject,owner.original::binding,owner.original.preparation().authScope(),
                     owner::requireAlertHost,clock,diagnostics);
         }
+        @Bean(destroyMethod = "close") NodeEngineAlertSource nodeEngineAlertSource(NativeBusinessContext owner,
+                HazelcastInstance member, NodeSessionLease session, ClusterMembershipGate membership,
+                PipelineAlertRuntime runtime, BuiltinResourceSignals signals, CloudRuntimeSettings cloud, Clock clock) {
+            return new NodeEngineAlertSource(member, session, membership, runtime, signals, owner::requireAlertHost, clock,
+                    () -> owner.configuration.alertNodeLifecycles(alertScope(owner, cloud), owner.original.binding().setup(),
+                            owner::requireAlertHost),
+                    fence -> {
+                        var committed = membership.committed();
+                        if (committed == null) throw ThreeLayerStorePort.refused();
+                        var setup = owner.original.binding().setup();
+                        return new io.tapstate.spi.store.AlertNodeLifecycleStore.Registration(
+                                new io.tapstate.spi.store.AlertNodeLifecycleStore.Key(alertScope(owner, cloud),
+                                        fence.owner().nodeId(), fence.owner().bootId()),
+                                setup, owner.original.preparation().authScope(), fence,
+                                member.getCluster().getLocalMember().getUuid().toString(), committed.revision());
+                    });
+        }
         @Bean ScopedSinkStateProvider scopedSinkResourceAlerts(NativeBusinessContext owner, HazelcastInstance member,
                 PipelineAlertRuntime runtime, BuiltinResourceSignals signals) {
             var provider = ScopedSinkStateProvider.of(member);
@@ -836,7 +861,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     :new io.tapstate.core.alerting.AlarmKey.Scope(setup.installationId(),setup.clusterId());
         }
         @Bean(initMethod = "start",destroyMethod = "close") PipelineAlertRuntime pipelineAlertRuntime(NativeBusinessContext owner,
-                PipelineActuationOwnership ownership, NodeSessionLease node, CloudRuntimeSettings cloud, Clock clock,BuiltinResourceSignals signals, MetricsExport export,AlertRetentionSettings retentions,AlertDiagnosticMessages diagnostics) {
+                PipelineActuationOwnership ownership, NodeSessionLease node, CloudRuntimeSettings cloud, Clock clock,BuiltinResourceSignals signals, MetricsExport export,AlertRetentionSettings retentions,AlertDiagnosticMessages diagnostics,
+                NativeValidationAlertFacts validationFacts) {
             var types=owner.parent.getBeanProvider(AlertTypeAssembly.class).getIfAvailable(AlertTypeAssembly::builtin);
             String evaluatorId = java.util.UUID.randomUUID().toString();
             Runnable active=owner::requireAlertHost;
@@ -865,6 +891,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                                 owner.root.authentication()::continueAlertTest),types.providers(),types.descriptions(),maintenance);
             }, owner.configuration.intents(), ownership::evaluationProof, active, clock,
                     diagnostics);
+            runtime.validationFacts(validationFacts);
             owner.alertRuntime.set(runtime);
             return runtime;
         }

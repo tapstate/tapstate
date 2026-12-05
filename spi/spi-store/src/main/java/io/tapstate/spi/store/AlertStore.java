@@ -42,11 +42,19 @@ public interface AlertStore {
         public Access { if((actor==null)!=(cloudSubject!=null)||actor==null&&(cloudSubject.isBlank()||cloudOrganization==null||cloudOrganization.isBlank()||cloudGrantedScope==null))throw new IllegalArgumentException("missing verified caller");Objects.requireNonNull(revalidate);Objects.requireNonNull(locallyActive);Objects.requireNonNull(currentVerifierBinding); }
     }
     /** Ephemeral producer proof. The guard is pure; its lease was read before entering CONFIG. */
-    record EvaluationProof(PipelineIntentSnapshot pipeline,Runnable requireCurrent) {
+    record EvaluationProof(PipelineIntentSnapshot pipeline,Runnable requireCurrent,ValidationEvaluation validation) {
+        public EvaluationProof(PipelineIntentSnapshot pipeline,Runnable requireCurrent) { this(pipeline,requireCurrent,null); }
         /** Pure local guard retained by an original Pipeline-owned operational producer. */
         public interface PipelineOperationGuard extends Runnable { }
         public static EvaluationProof operation(Runnable pureOriginal){return new EvaluationProof(null,pureOriginal);}
         public EvaluationProof { Objects.requireNonNull(requireCurrent);if(pipeline!=null && pipeline.deleted())throw new IllegalArgumentException("deleted producer intent"); }
+    }
+    record ValidationEvaluation(AlertInput.Validation input, ValidationReportAdmission.Start completion, Instant completedAt) {
+        public ValidationEvaluation {
+            Objects.requireNonNull(input);
+            if (input.completed() ? completion == null || completedAt == null : completion != null || completedAt != null)
+                throw new IllegalArgumentException("invalid validation evaluation proof");
+        }
     }
     record StateChange(long revision,AlertStateRecord.Head before,AlertStateRecord.Head after,List<AlertStateRecord.Transition> transitions,AlertSignal diagnosticSignal,EvaluationProof proof,Long expectedRuleRevision) {
         public StateChange(long revision,AlertStateRecord.Head before,AlertStateRecord.Head after,List<AlertStateRecord.Transition> transitions,AlertSignal signal,EvaluationProof proof){this(revision,before,after,transitions,signal,proof,null);}

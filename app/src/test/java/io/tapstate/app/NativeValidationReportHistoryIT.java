@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.core.alerting.*;
 import io.tapstate.core.validation.*;
 import io.tapstate.spi.store.*;
 import io.tapstate.testsupport.RequiresDocker;
@@ -125,12 +126,14 @@ class NativeValidationReportHistoryIT {
             var access=f.configuration.loadValidationAccess("flow",f.scope,f.cache,()->{});
             var full1=begin(f,access,accepted.owner(),f.task,1,1,ValidationMode.FULL);
             var first=failIncremental(f,access,accepted.owner(),1);
+            var faultRule=new SharedValidationFault(f);
             var diagnosis=NativeValidationReportFailure.capture(new io.tapstate.core.common.TapstateException(
                     ValidationError.READ_FAILED,Map.of("table","orders"),null),new io.tapstate.core.logging.SecretRedactor());
             facts.retired(first,diagnosis);
             await(()->facts.snapshot().complete()&&facts.snapshot().failures().size()==1);
             var opened=facts.snapshot().failures().getFirst();
             assertThat(opened.firstLaterFullSequence()).isEqualTo(2);
+            assertThat(faultRule.failure(opened)).isEqualTo(AlertEvaluationHost.Result.ACCEPTED);
             completeFull(access,full1);
             f.configuration.reconcileValidationSuccessHandoffs(f.cache,f.scope,null,8,()->{});
             var success1=facts.successes(null,8).getFirst();
@@ -145,6 +148,11 @@ class NativeValidationReportHistoryIT {
             var second=failIncremental(f,access,owner2,2);
             facts.retired(second,diagnosis);
             await(()->facts.snapshot().complete()&&facts.snapshot().failures().size()==2);
+            var secondFailure=facts.snapshot().failures().getLast();
+            assertThat(faultRule.failure(secondFailure)).isEqualTo(AlertEvaluationHost.Result.ACCEPTED);
+            assertThat(faultRule.failure(opened)).isEqualTo(AlertEvaluationHost.Result.IGNORED);
+            assertThat(faultRule.head().validationFault().occurrences()).hasSize(2);
+            assertThat(faultRule.head().validationFault().recoveryFloor()).isEqualTo(3);
             completeFull(access,full2);
             var owner3=nextOwner(f,access);
             var full3=begin(f,access,owner3,f.task,1,3,ValidationMode.FULL);
@@ -160,6 +168,14 @@ class NativeValidationReportHistoryIT {
                 assertThat(success3.completedAt()).isEqualTo(access.history().terminal(node,full3).orElseThrow().endedAt());
                 assertThat(facts.snapshot().provesRecovery(opened.occurrence(),opened.errorCode(),success2)).isFalse();
                 assertThat(facts.snapshot().provesRecovery(opened.occurrence(),opened.errorCode(),success3)).isTrue();
+                assertThat(faultRule.success(success2)).isEqualTo(AlertEvaluationHost.Result.IGNORED);
+                assertThat(faultRule.head().snapshot().status()).isEqualTo(AlertSnapshot.Status.FIRING);
+                var invented=new io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationSuccessCompletion(
+                        success3.key(),success3.original(),success3.completedAt().plusMillis(1));
+                assertThatThrownBy(()->faultRule.success(invented)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+                assertThat(faultRule.success(success3)).isEqualTo(AlertEvaluationHost.Result.ACCEPTED);
+                assertThat(faultRule.head().snapshot().status()).isEqualTo(AlertSnapshot.Status.RESOLVED);
+                assertThat(faultRule.failure(opened)).isEqualTo(AlertEvaluationHost.Result.IGNORED);
                 var recreated=new ValidationReportAdmission.Task("cluster","flow","task",UUID.randomUUID());
                 var replacement=new NativeValidationAlertFacts.Occurrence(recreated,opened.occurrence().mode(),opened.occurrence().command(),null,null);
                 assertThat(facts.snapshot().provesRecovery(replacement,opened.errorCode(),success3)).isFalse();
@@ -176,6 +192,63 @@ class NativeValidationReportHistoryIT {
                 assertThat(f.configuration.validationFullRecoveryFloor(recreated,null,()->{})).contains(1L);
             }
         }
+    }
+
+    private static final class SharedValidationFault {
+        private static final Runnable ACTIVE=()->{};
+        private final AlertStore store;
+        private final AlertEvaluationHost evaluator;
+        private final AlertConfiguration.Rule rule;
+        private final Clock clock;
+        private AlertEvaluationHost.Binding last;
+
+        SharedValidationFault(NativeValidationOwnerReservationsIT.Fixture f){
+            var setup=f.configuration.bindings().load().orElseThrow().setup();
+            var scope=new AlarmKey.Scope(setup.installationId(),setup.clusterId());
+            var deployment=AlertChannelPolicy.Deployment.ON_PREM;
+            var catalog=BuiltinAlarmTypes.catalog();
+            clock=Clock.systemUTC();
+            store=f.configuration.alerts(new AlertStore.Host(scope,setup,deployment,ACTIVE),catalog,clock);
+            var token=new TokenRecord("operator","ADMIN","isolated-validation-alert-hash",false,Instant.ofEpochMilli(clock.millis()));
+            f.configuration.tokens().save(token);
+            var authority=new AlertTestAuthority(AlertTestAuthority.Mechanism.MACHINE_TOKEN,setup.installationId(),"operator",
+                    "ADMIN",token.authenticationBinding(),null);
+            var access=new AlertStore.Access(authority,ACTIVE,ACTIVE,()->"");
+            var identity=AlertConfiguration.Identity.create(AlertConfiguration.Kind.RULE,scope,"validation-fault");
+            var header=AlertConfiguration.Header.create(identity,deployment,clock.instant(),"operator");
+            var created=new AlertConfiguration.Rule(header,"Validation failed",BuiltinAlarmTypes.VALIDATION_FAILED,1,
+                    new AlertConfiguration.Resources(Set.of(ValidationFaultEvidence.RESOURCE_KIND),true,Set.of()),
+                    Map.of(),null,true,null).validated(catalog);
+            assertThat(store.saveDefinition(null,created,access)).isEqualTo(AlertStore.Outcome.STAGED);
+            rule=(AlertConfiguration.Rule)store.definition(AlertConfiguration.Kind.RULE,identity.id(),access).orElseThrow();
+            evaluator=new AlertEvaluationHost(store,catalog,deployment,clock,"validation-test",ACTIVE);
+        }
+
+        AlertEvaluationHost.Result failure(NativeValidationAlertFacts.Failure failure){
+            var occurrence=failure.occurrence();
+            var task=new ValidationFaultEvidence.Task(occurrence.task().pipelineId(),occurrence.task().taskId(),
+                    occurrence.task().generation(),failure.errorCode());
+            var input=new AlertInput.Validation(clock.instant(),task,ValidationFaultEvidence.digest(List.of(occurrence.command())),
+                    failure.runId(),failure.occurredAt(),failure.firstLaterFullSequence(),false);
+            return accept(input,null,null);
+        }
+
+        AlertEvaluationHost.Result success(io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationSuccessCompletion receipt){
+            var start=receipt.original();
+            var input=new AlertInput.Validation(clock.instant(),head().validationFault().task(),null,start.run().runId(),
+                    receipt.completedAt(),start.sequence(),true);
+            return accept(input,start,receipt.completedAt());
+        }
+
+        private AlertEvaluationHost.Result accept(AlertInput.Validation input,ValidationReportAdmission.Start start,Instant completedAt){
+            var proof=new AlertStore.ValidationEvaluation(input,start,completedAt);
+            last=new AlertEvaluationHost.Binding(rule,input.task().resource(),"validation-task",0,ACTIVE,
+                    ()->new AlertStore.EvaluationProof(null,ACTIVE,proof));
+            var retained=store.state(last.key(),new AlertStore.ReadAccess(true,Set.of(),ACTIVE));
+            return evaluator.accept(last,0,input,true,retained);
+        }
+
+        AlertStateRecord.Head head(){return store.state(last.key(),new AlertStore.ReadAccess(true,Set.of(),ACTIVE)).orElseThrow().value();}
     }
 
     private static ValidationOwner nextOwner(NativeValidationOwnerReservationsIT.Fixture f,

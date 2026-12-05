@@ -51,6 +51,58 @@ class AlertEvaluationHostIT {
             }
         });
     }
+    @Test void theOriginalEngineStopCanBeRecordedAfterItsReadySuccessorRegisters() {
+        withFixture(f->{
+            var setup=f.storeHost().setup();
+            var cache=f.configuration().bindings().cachePreparation().orElseThrow().authScope();
+            var lifecycles=f.configuration().alertNodeLifecycles(SCOPE,setup,ACTIVE);
+            var key=new AlertNodeLifecycleStore.Key(SCOPE,"engine-node","original-boot");
+            var nextKey=new AlertNodeLifecycleStore.Key(SCOPE,"engine-node","replacement-boot");
+            var claimKey=new WorkloadClaimKey(SCOPE.clusterId(),WorkloadClaimType.NODE_SESSION,"engine-node");
+            var original=lifecycles.register(new AlertNodeLifecycleStore.Registration(key,setup,cache,
+                    new WorkloadClaimFence(claimKey,new WorkloadOwner(key.nodeId(),key.bootId()),1,0,1),
+                    UUID.randomUUID().toString(),1),T,ACTIVE);
+            lifecycles.register(new AlertNodeLifecycleStore.Registration(nextKey,setup,cache,
+                    new WorkloadClaimFence(claimKey,new WorkloadOwner(nextKey.nodeId(),nextKey.bootId()),2,0,1),
+                    UUID.randomUUID().toString(),1),T,ACTIVE);
+            var producer=original.registration().producerIncarnation();
+            var proof=new AtomicReference<>(new AlertStore.NodeEvidence(key.resource(),key.nodeId(),key.bootId(),1,
+                    producer,ACTIVE,true,original.revision(),null));
+            var deployment=AlertChannelPolicy.Deployment.ON_PREM;
+            var catalog=BuiltinAlarmTypes.catalog();
+            var store=f.configuration().alerts(new AlertStore.Host(SCOPE,setup,deployment,ACTIVE,null,null,
+                    resource->key.resource().equals(resource)?Optional.of(proof.get()):Optional.empty(),Set.of()),catalog,f.clock());
+            var header=AlertConfiguration.Header.create(AlertConfiguration.Identity.create(AlertConfiguration.Kind.RULE,SCOPE,"engine-rule"),deployment,T,"operator");
+            var rule=new AlertConfiguration.Rule(header,"Node execution engine unavailable",BuiltinAlarmTypes.ENGINE_UNAVAILABLE,1,
+                    new AlertConfiguration.Resources(Set.of("cluster-node"),true,Set.of()),Map.of(),null,true,null)
+                    .validated(catalog).enrolled(null);
+            assertThat(store.saveDefinition(null,rule,AlertNotificationPlannerIT.access())).isEqualTo(AlertStore.Outcome.STAGED);
+            var evaluator=new AlertEvaluationHost(store,catalog,deployment,f.clock(),"engine-source",ACTIVE);
+            var binding=new AlertEvaluationHost.Binding(rule,key.resource(),producer,0,ACTIVE);
+            var bad=new AlarmDiagnostics.SafeTrace("out-of-memory",1,false,false);
+            assertThat(evaluator.accept(binding,0,new AlertInput.Conditions(T,AlertSignal.Condition.BAD,bad)))
+                    .isEqualTo(AlertEvaluationHost.Result.ACCEPTED);
+            var fault=store.state(binding.key(),f.reads()).orElseThrow().value();
+            assertThat(fault.snapshot().status()).isEqualTo(AlertSnapshot.Status.FIRING);
+            assertThat(fault.episode().diagnostics().history().first().trace().text()).isEqualTo("out-of-memory");
+
+            f.now().set(T.plusSeconds(1));
+            var firstProof=proof.get();
+            proof.set(new AlertStore.NodeEvidence(key.resource(),key.nodeId(),key.bootId(),1,
+                    producer,ACTIVE,false,original.revision(),nextKey.bootId()));
+            assertThat(evaluator.accept(binding,1,new AlertInput.Conditions(f.clock().instant(),AlertSignal.Condition.GOOD,null)))
+                    .isEqualTo(AlertEvaluationHost.Result.ACCEPTED);
+            var recovered=store.state(binding.key(),f.reads()).orElseThrow().value();
+            assertThat(recovered.snapshot().status()).isEqualTo(AlertSnapshot.Status.RESOLVED);
+            assertThat(recovered.snapshot().episodeSequence()).isEqualTo(fault.snapshot().episodeSequence());
+
+            f.now().set(T.plusSeconds(2));
+            proof.set(firstProof);
+            assertThatThrownBy(()->evaluator.accept(binding,2,new AlertInput.Conditions(f.clock().instant(),AlertSignal.Condition.BAD,bad)))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(store.state(binding.key(),f.reads()).orElseThrow().value()).isEqualTo(recovered);
+        });
+    }
     @Test void hotReadsCheckTheLiveMarkerAndBackgroundVerificationDetectsIndexDrift() {
         withFixture(f->{
             var key=f.binding(()->null).key();

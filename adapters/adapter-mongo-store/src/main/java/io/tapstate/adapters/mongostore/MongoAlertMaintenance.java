@@ -262,7 +262,7 @@ final class MongoAlertMaintenance implements AlertMaintenance {
     }
     private static Document candidateHeader(SystemCollections collection) {
         var tests=new ArrayList<Object>();
-        var versions=collection==SystemCollections.ALERT_INSTANCES?List.of(2,3,4):collection==SystemCollections.ALERT_DELIVERY_INTENTS?List.of(1,2,3):collection==SystemCollections.ALERT_RULES||collection==SystemCollections.ALERT_SUBSCRIPTIONS||collection==SystemCollections.ALERT_RECEIVERS?List.of(1,2):
+        var versions=collection==SystemCollections.ALERT_INSTANCES?List.of(2,3,4,MongoAlertStateEnvelope.VALIDATION_HEAD):collection==SystemCollections.ALERT_DELIVERY_INTENTS?List.of(1,2,3):collection==SystemCollections.ALERT_RULES||collection==SystemCollections.ALERT_SUBSCRIPTIONS||collection==SystemCollections.ALERT_RECEIVERS?List.of(1,2):
                 collection==SystemCollections.ALERT_EPISODES||collection==SystemCollections.ALERT_TRANSITIONS?List.of(2):List.of(1);
         tests.add(new Document("$lte",List.of(new Document("$bsonSize",new Document("key","$_id")),16*1024)));
         if(collection!=SystemCollections.ALERT_NODE_LIFECYCLES){
@@ -364,7 +364,7 @@ final class MongoAlertMaintenance implements AlertMaintenance {
                 var h=MongoAlertStateEnvelope.read(key,head,row);var a=h.value();var x=a.snapshot();
                 if(x.status()==AlertSnapshot.Status.FIRING)return "active";
                 var snapshot=new AlertSnapshot(x.rule(),x.enabled(),x.status(),x.quality(),x.lastSequence(),x.lastObservedAt(),x.pendingSince(),x.recoverySince(),x.episodeSequence(),null);
-                var next=new AlertStateRecord.Head(snapshot,a.deployment(),a.owner(),a.retiredAt(),a.summariesHandedOff(),null,a.binding(),a.operationalEvidence());
+                var next=new AlertStateRecord.Head(snapshot,a.deployment(),a.owner(),a.retiredAt(),a.summariesHandedOff(),null,a.binding(),a.operationalEvidence(),a.validationFault());
                 if(replace(s,SystemCollections.ALERT_INSTANCES,head,MongoAlertStateEnvelope.head(next,Math.incrementExact(h.revision())),b).equals("conflict"))return "conflict";
             }
             return remove(s,c,row,b);
@@ -499,7 +499,7 @@ final class MongoAlertMaintenance implements AlertMaintenance {
     private boolean unknown(ClientSession s,SystemCollections c,Budget b) {
         if(c==SystemCollections.ALERT_DELIVERY_INTENTS)return exists(s,c,new Document("$nor",List.of(MongoAlertEnvelopeSupport.intentFilter())),b);
         if(c==SystemCollections.ALERT_RECEIVERS)return exists(s,c,new Document("$nor",List.of(MongoAlertEnvelopeSupport.receiverFilter())),b);
-        var versions=c==SystemCollections.ALERT_INSTANCES?List.of(2,3,4):c==SystemCollections.ALERT_RULES||c==SystemCollections.ALERT_SUBSCRIPTIONS?List.of(1,2):
+        var versions=c==SystemCollections.ALERT_INSTANCES?List.of(2,3,4,MongoAlertStateEnvelope.VALIDATION_HEAD):c==SystemCollections.ALERT_RULES||c==SystemCollections.ALERT_SUBSCRIPTIONS?List.of(1,2):
                 c==SystemCollections.ALERT_EPISODES||c==SystemCollections.ALERT_TRANSITIONS?List.of(2):List.of(1);
         return exists(s,c,new Document("formatVersion",new Document("$nin",versions)),b);
     }

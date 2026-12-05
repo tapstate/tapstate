@@ -87,7 +87,7 @@ final class AlertEvaluationHost {
                 var after = head(binding, before, replaced, ownership, null, null,input instanceof AlertInput.Operational);
                 if(before.binding().sourceBindingRevision()!=binding.sourceBindingRevision()
                         || !before.snapshot().rule().producerIncarnation().equals(binding.producer()))
-                    after=new AlertStateRecord.Head(after.snapshot(),after.deployment(),after.owner(),after.retiredAt(),after.summariesHandedOff(),after.episode(),after.binding(),null);
+                    after=new AlertStateRecord.Head(after.snapshot(),after.deployment(),after.owner(),after.retiredAt(),after.summariesHandedOff(),after.episode(),after.binding(),null,after.validationFault());
                 var outcome = commit(retained, before, after, replaced, null, binding);
                 if (outcome == AlertStore.Outcome.CONFLICT) continue;
                 points.remove(binding.key());
@@ -99,12 +99,21 @@ final class AlertEvaluationHost {
             MetricPoint point = null;
             AlarmDiagnostics.SafeTrace trace = null;
             OperationalEvidence operation = before == null ? null : before.operationalEvidence();
+            ValidationFaultEvidence validation = before == null ? null : before.validationFault();
             if (input instanceof AlertInput.Discontinuity) {
                 update = AlertLifecycle.discontinuity(original, now);
             } else {
                 AlertSignal.Condition condition;
                 Instant observed = input.observedAt();
-                if (input instanceof AlertInput.Conditions c) {
+                if (input instanceof AlertInput.Validation fact) {
+                    if (!BuiltinAlarmTypes.VALIDATION_FAILED.equals(rule.key().typeId())
+                            || !fact.task().resource().equals(rule.key().resource())) return Result.IGNORED;
+                    var next = fact.apply(validation);
+                    if (next == null || (fact.completed() ? original.status()!=AlertSnapshot.Status.FIRING
+                            : next.equals(validation))) return Result.IGNORED;
+                    validation=next;
+                    condition=fact.completed()?AlertSignal.Condition.GOOD:AlertSignal.Condition.BAD;
+                } else if (input instanceof AlertInput.Conditions c) {
                     condition = AlertConditionGroup.evaluate(c.operator(), c.values()); trace = c.trace();
                 } else if (input instanceof AlertInput.Operational op) {
                     trace = op.trace();
@@ -151,7 +160,7 @@ final class AlertEvaluationHost {
             if (update.ignored()) return Result.IGNORED;
             var after = head(binding, before, update, ownership, signal, trace,input instanceof AlertInput.Operational);
             after = new AlertStateRecord.Head(after.snapshot(),after.deployment(),after.owner(),after.retiredAt(),
-                    after.summariesHandedOff(),after.episode(),after.binding(),operation);
+                    after.summariesHandedOff(),after.episode(),after.binding(),operation,validation);
             var outcome = commit(retained, before, after, update, signal, binding);
             if (outcome == AlertStore.Outcome.CONFLICT) continue;
             if (input instanceof AlertInput.Discontinuity) points.remove(binding.key());
@@ -261,7 +270,7 @@ final class AlertEvaluationHost {
                     update.snapshot().episode(), before.episode().policy(), before.episode().diagnostics(), before.episode().summariesHandedOff());
             var after = new AlertStateRecord.Head(update.snapshot(), deployment, ownership,
                     retire ? clock.instant() : before.retiredAt(),
-                    before.summariesHandedOff(), episode, before.binding(),before.operationalEvidence());
+                    before.summariesHandedOff(), episode, before.binding(),before.operationalEvidence(),before.validationFault());
             var changes = transitions(update, episode, policy);
             requireCurrent.run();
             var outcome = persist(new AlertStore.Commit(AlertStore.CommitKind.END,
@@ -327,7 +336,7 @@ final class AlertEvaluationHost {
         var member = new AlertIntent.Member(update.snapshot().rule(), update.snapshot().episodeSequence(),
                 b.definition().header().identity(), b.sourceBindingRevision());
         return new AlertStateRecord.Head(update.snapshot(), deployment, ownership, before == null ? null : before.retiredAt(),
-                before != null && before.summariesHandedOff(), episode, member,before == null ? null : before.operationalEvidence());
+                before != null && before.summariesHandedOff(), episode, member,before == null ? null : before.operationalEvidence(),before == null ? null : before.validationFault());
     }
     private AlertStore.Outcome commit(Optional<AlertStore.Stored<AlertStateRecord.Head>> retained,
             AlertStateRecord.Head before, AlertStateRecord.Head after, AlertUpdate update, AlertSignal signal, Binding binding) {

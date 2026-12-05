@@ -426,6 +426,11 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         slots.keySet().retainAll(Set.copyOf(ids));
     }
     /** Independent of convergence and of exporter callbacks; ordinary startup never prepares old storage. */
+    private volatile NativeValidationAlertFacts validationFacts;
+    private int validationOffset;
+
+    void validationFacts(NativeValidationAlertFacts facts){ validationFacts=Objects.requireNonNull(facts); }
+
     void start(){
         if(closed.get()||!started.compareAndSet(false,true))throw new IllegalStateException("evaluation host already started or closed");
         freshness.setRemoveOnCancelPolicy(true);freshness.scheduleWithFixedDelay(this::tick,0,1,TimeUnit.SECONDS);
@@ -588,6 +593,9 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         if(legacyBindingUnavailable)legacyBindingsUnavailable=true;
         if(retained.next()==null){legacyBindingsUnavailable=legacyBindingsInScan;legacyScanComplete=true;}
         reconciliationCursor.set(retained.next());
+        if (validationFacts != null && all.stream().anyMatch(rule -> rule.enabled()
+                && BuiltinAlarmTypes.VALIDATION_FAILED.equals(rule.typeId())))
+            publishValidationFailures();
         boolean missing=all.stream().anyMatch(r->r.header().active()&&r.enabled()&&r.metric()==null
                 &&!resolved.providers().contains(resolved.catalog().types().stream().filter(t->t.id().equals(r.typeId())).findFirst().orElseThrow().providerId()));
         if(!unavailableRules.isEmpty())failure.compareAndSet(previousFailure,new Failure(AlertError.INVALID_CONFIGURATION.code(),Map.of("field","evaluationHost","reason","rule-capability-unavailable")));
@@ -651,20 +659,48 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         }
         return new AlertInput.Conditions(observedAt, condition, trace);
     }
+    private void publishValidationFailures() {
+        var facts = validationFacts.snapshot();
+        var failures = facts.failures();
+        if (!failures.isEmpty()) {
+            for (int i=0; i<Math.min(8,failures.size()); i++) {
+                var failure=failures.get(Math.floorMod(validationOffset++,failures.size()));
+                var original=failure.occurrence();
+                var task=new ValidationFaultEvidence.Task(original.task().pipelineId(),original.task().taskId(),
+                        original.task().generation(),failure.errorCode());
+                var id=ValidationFaultEvidence.digest(original.command()==null
+                        ? List.of(original.mode().name(),"discovery",Long.toString(failure.revision()),failure.errorCode())
+                        : List.of(original.mode().name(),"command",original.command()));
+                var input=new AlertInput.Validation(clock.instant(),task,id,failure.runId(),failure.occurredAt(),
+                        failure.firstLaterFullSequence(),false);
+                validationInput(input,null,null);
+            }
+        }
+    }
+
+    void validationInput(AlertInput.Validation input,io.tapstate.spi.store.ValidationReportAdmission.Start completion,Instant completedAt) {
+        if(!inputAdmission.enter())return;
+        try {
+            var proof=new AlertStore.ValidationEvaluation(input,completion,completedAt);
+            resourceInputAdmitted(input.task().resource(),BuiltinAlarmTypes.VALIDATION_FAILED,0,input.task().resource().incarnation(),
+                    active,active,input,()->{},true,null,proof);
+        } finally {inputAdmission.leave();}
+    }
     void cacheInput(AlarmKey.Resource resource, String producer, Runnable guard, AlertInput.Operational input) {
         if(!inputAdmission.enter())return;
         try {
-            resourceInputAdmitted(resource,"cluster.storage-unavailable",0,producer,guard,active,input,()->{},false,input);
+            resourceInputAdmitted(resource,"cluster.storage-unavailable",0,producer,guard,active,input,()->{},false,input,null);
         } finally {inputAdmission.leave();}
     }
     private void resourceInput(AlarmKey.Resource resource,String typeId,long sourceRevision,String producer,
             Runnable originalGuard,Runnable localProof,AlertInput input,Runnable settled,boolean shared) {
         if(!inputAdmission.enter()){if(originalGuard instanceof PipelineGuard owner)owner.failed();settled.run();return;}
-        try {resourceInputAdmitted(resource,typeId,sourceRevision,producer,originalGuard,localProof,input,settled,shared,null);}
+        try {resourceInputAdmitted(resource,typeId,sourceRevision,producer,originalGuard,localProof,input,settled,shared,null,null);}
         finally{inputAdmission.leave();}
     }
     private void resourceInputAdmitted(AlarmKey.Resource resource,String typeId,long sourceRevision,String producer,
-            Runnable originalGuard,Runnable localProof,AlertInput input,Runnable settled,boolean shared,AlertInput.Operational cacheSample) {
+            Runnable originalGuard,Runnable localProof,AlertInput input,Runnable settled,boolean shared,
+            AlertInput.Operational cacheSample,AlertStore.ValidationEvaluation validation) {
         var owner=originalGuard instanceof PipelineGuard owned ? owned : null;
         var successful=new AtomicBoolean();var released=new AtomicBoolean();
         if(owner!=null && !owner.admission.enter()){settled.run();return;}
@@ -697,8 +733,16 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
                 java.util.function.Supplier<AlertStore.EvaluationProof> proof=domain==null?()->null:()->AlertStore.EvaluationProof.operation(current);
                 if(owner!=null&&domain!=null)proof=()->AlertStore.EvaluationProof.operation(
                         (AlertStore.EvaluationProof.PipelineOperationGuard)()->{active.run();originalGuard.run();localProof.run();});
+                if(validation!=null)proof=()->new AlertStore.EvaluationProof(null,current,validation);
                 var binding=new AlertEvaluationHost.Binding(rule,resource,producer,sourceRevision,current,proof,domain);
                 var before=resolved.store().state(binding.key(),new AlertStore.ReadAccess(true,Set.of(),active));
+                if(BuiltinAlarmTypes.ENGINE_UNAVAILABLE.equals(typeId) && input instanceof AlertInput.Conditions condition) {
+                    var observed=AlertConditionGroup.evaluate(condition.operator(),condition.values());
+                    if(observed==AlertSignal.Condition.GOOD
+                            && before.filter(value->value.value().snapshot().status()==AlertSnapshot.Status.FIRING).isEmpty())continue;
+                    if(observed==AlertSignal.Condition.BAD
+                            && before.filter(value->value.value().snapshot().status()==AlertSnapshot.Status.RESOLVED).isPresent())continue;
+                }
                 if(before.isEmpty() && input instanceof AlertInput.Operational op && op.domainToken()!=null && op.succeeded())continue;
                 if (before.isEmpty() && AlertEvaluationHost.structureInspection(typeId)
                         && input instanceof AlertInput.Conditions conditions

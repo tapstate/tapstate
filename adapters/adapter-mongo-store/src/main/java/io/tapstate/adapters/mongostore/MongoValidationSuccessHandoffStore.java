@@ -100,6 +100,14 @@ final class MongoValidationSuccessHandoffStore {
         return List.copyOf(result);
     }
 
+    boolean confirmsCompletion(ClientSession session, Start original, Instant completedAt) {
+        if (!enabled(session)) return false;
+        var row=rows.find(session,new Document("_id",key(original)).append("phase",COMPLETED)).first();
+        if(row==null)return false;
+        var retained=entry(row);
+        return original.equals(retained.original()) && completedAt.equals(retained.completedAt());
+    }
+
     boolean awaitingTerminal(ClientSession session, Start original) {
         var row = rows.find(session, new Document("_id", key(original))).first();
         if (row == null) return false;

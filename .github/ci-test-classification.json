@@ -1318,6 +1318,18 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.NodeEngineAlertSourceIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: F-DESIGN, L2 collaboration. A ready idle node reports the confirmed engine stop under its original identity. CONFIG accepts lease-loss evidence and a ready successor can recover the original fault."
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.NodeEnginePartitionIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: F-COLLAB, L2 collaboration. A real two-to-one partition refuses minority writes without inventing an engine stop, and network healing restores admission."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.NodeSessionLeaseStartupIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aLateAdoptedLiveClaimIsRenewedBeforeItsOriginalProofExpires, aClaimExpiredBeforeAdoptionCannotBeResurrected"

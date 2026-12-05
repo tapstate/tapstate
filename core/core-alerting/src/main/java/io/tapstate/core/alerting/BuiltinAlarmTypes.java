@@ -6,6 +6,8 @@ import java.util.Set;
 
 /** The built-in type descriptions. Actual provider capabilities must be supplied separately. */
 public final class BuiltinAlarmTypes {
+    public static final String ENGINE_UNAVAILABLE = "cluster.engine-unavailable";
+    public static final String VALIDATION_FAILED = "validation.failed";
     private static final String RETIRED_NODE_UNAVAILABLE = "cluster.node-unavailable";
 
     private BuiltinAlarmTypes() { }
@@ -24,7 +26,9 @@ public final class BuiltinAlarmTypes {
                 state("source.connection-failed", "source", "source-operational-health", "condition", AlarmSeverity.MAJOR),
                 state("cluster.storage-unavailable", "cluster-storage", "cluster-storage-health", "condition", AlarmSeverity.CRITICAL),
                 state("cluster.config-structure-drift", "cluster", "cluster-structure-inspection", "condition", AlarmSeverity.MAJOR),
-                state("cluster.cache-structure-drift", "cluster", "cluster-structure-inspection", "condition", AlarmSeverity.MAJOR)));
+                state("cluster.cache-structure-drift", "cluster", "cluster-structure-inspection", "condition", AlarmSeverity.MAJOR),
+                state(ENGINE_UNAVAILABLE, "cluster-node", "node-engine-health", "condition", AlarmSeverity.MAJOR),
+                state(VALIDATION_FAILED, "validation-task", "validation-run-health", "condition", AlarmSeverity.MAJOR)));
     }
     private static AlarmTypeCatalog.Type state(String id, String resource, String provider, String evaluator, AlarmSeverity severity) {
         return new AlarmTypeCatalog.Type(id, 1, AlarmTypeCatalog.Kind.STATEFUL, Set.of(resource), provider, evaluator,

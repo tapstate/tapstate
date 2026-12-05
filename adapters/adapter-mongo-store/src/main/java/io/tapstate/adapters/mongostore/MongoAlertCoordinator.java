@@ -303,7 +303,9 @@ final class MongoAlertCoordinator implements AlertStore {
             };
             Document captured = table == null ? null : pages.computeIfAbsent(table,
                     selected -> evaluationResources(s, resources, resource.kind(), selected)).get(resource.id());
-            if(resourceRemoved(s,resource,captured))removed.add(resource);
+            if(BuiltinAlarmTypes.ENGINE_UNAVAILABLE.equals(key.typeId()) ? engineResourceRetired(s,resource)
+                    : BuiltinAlarmTypes.VALIDATION_FAILED.equals(key.typeId()) ? validationResourceRemoved(s,row.value())
+                    : resourceRemoved(s,resource,captured))removed.add(resource);
             else if(sourceBindingChanged(s,row.value(),captured))superseded.add(key);
         }
         return new EvaluationPage(page.rows(),page.next(),removed,superseded);
@@ -428,7 +430,9 @@ final class MongoAlertCoordinator implements AlertStore {
                 if(!recovery && c.kind()!=CommitKind.END && !v.transitions().isEmpty())admission("alert_transitions",v.transitions().size());scope(v.after().snapshot().rule().key().scope());
                 if(v.proof()!=null){
                     v.proof().requireCurrent().run();var original=v.proof().pipeline();var key=v.after().snapshot().rule().key();
-                    if(original==null) {
+                    if(v.proof().validation()!=null) {
+                        if(original!=null || !BuiltinAlarmTypes.VALIDATION_FAILED.equals(key.typeId()))throw stale("validation-proof-resource");
+                    }else if(original==null) {
                         if(!Set.of("source","cluster-storage").contains(key.resource().kind()))throw stale("operational-proof-resource");
                     }else if(!key.resource().kind().equals("pipeline")||!key.resource().id().equals(original.scope().pipelineId())
                             ||!key.resource().incarnation().equals(Long.toString(original.scope().stateGeneration()))
@@ -439,6 +443,7 @@ final class MongoAlertCoordinator implements AlertStore {
                 if(c.kind()!=CommitKind.STATE_AND_PLAN&&c.kind()!=CommitKind.END)throw stale("state-command");
                 if(c.kind()==CommitKind.END){
                     if(v.after().snapshot().enabled()||v.after().snapshot().status()==AlertSnapshot.Status.FIRING||v.before()==null||v.before().binding()==null)throw stale("administrative-end");
+                    if(!Objects.equals(v.before().validationFault(),v.after().validationFault()))throw stale("validation-fault-substitution");
                     if(v.after().retiredAt()==null){
                         var previous=v.before().binding();var current=definitions.load(s,Kind.RULE,previous.ruleIdentity().id());
                         if(current.isPresent()&&current.get().definition() instanceof Rule rule&&rule.header().identity().equals(previous.ruleIdentity())
@@ -447,7 +452,14 @@ final class MongoAlertCoordinator implements AlertStore {
                         var previous=v.before().binding();
                         var rule=definitions.load(s,Kind.RULE,previous.ruleIdentity().id());
                         boolean retiredRule=retiredRule(v.before(),previous.ruleIdentity(),rule);
-                        if(!retiredRule && !(sourceBindingSuperseded(s,v.before())))requireResourceRemoved(s,v.before().snapshot().rule().key().resource());
+                        if(!retiredRule && !sourceBindingSuperseded(s,v.before())) {
+                            var key=v.before().snapshot().rule().key();
+                            if(BuiltinAlarmTypes.ENGINE_UNAVAILABLE.equals(key.typeId())) {
+                                if(!engineResourceRetired(s,key.resource()))throw stale("engine-node-still-expected");
+                            }else if(BuiltinAlarmTypes.VALIDATION_FAILED.equals(key.typeId())){
+                                if(!validationResourceRemoved(s,v.before()))throw stale("validation-task-still-current");
+                            }else requireResourceRemoved(s,key.resource());
+                        }
                     }
                 }
                 else {
@@ -458,8 +470,20 @@ final class MongoAlertCoordinator implements AlertStore {
                         throw unreadable("rule-capability");
                     long expected=v.expectedRuleRevision()==null?member.evaluation().revision():v.expectedRuleRevision();
                     if(rule.definition().header().revision()!=expected)throw stale("rule-authoring-revision");
-                    if(access==null)validateMember(s,member,true,rule,checkedHost.facts(),true);
-                    else validateMember(s,member,true);
+                    if(BuiltinAlarmTypes.VALIDATION_FAILED.equals(member.evaluation().key().typeId())){
+                        if(access!=null)throw stale("validation-evaluation-authority");
+                        validateValidationChange(s,v);
+                    }
+                    boolean engineStop=BuiltinAlarmTypes.ENGINE_UNAVAILABLE.equals(member.evaluation().key().typeId())
+                            && v.diagnosticSignal()!=null && v.diagnosticSignal().condition()==AlertSignal.Condition.BAD;
+                    if(engineStop && v.before()!=null && v.before().snapshot().status()==AlertSnapshot.Status.RESOLVED)
+                        throw stale("resolved-engine-boot");
+                    if(access==null)validateMember(s,member,true,rule,checkedHost.facts(),true,
+                            recovery && v.diagnosticSignal()!=null && v.diagnosticSignal().condition()==AlertSignal.Condition.GOOD
+                                    || v.diagnosticSignal()==null && v.after().episode()!=null
+                                    && v.after().episode().value().endReason()==AlertSnapshot.EndReason.RECOVERED,
+                            engineStop,v.after().validationFault());
+                    else validateMember(s,member,true,false,false);
                 }
                 if(v.before()==null){admission("alert_instances",1);if(v.after().binding()!=null)requireDomainCapacity(s,v.after());}
                 changed|=outcome(states.compareAndSetEnvelope(s,v.revision(),v.before(),v.after(),v.transitions(),v.diagnosticSignal(),clock,checkedHost.facts()))==Outcome.STAGED;
@@ -670,8 +694,10 @@ final class MongoAlertCoordinator implements AlertStore {
                     ||((AlertIntent.Test)f.identity()).command().parameters().receiver().expectedRevision()!=saved.receiver().header().revision()
                     ||!definitions.fenceReceiverUse(s,saved))throw stale("candidate-receiver-binding");}
         } else if(!f.route().equals(host.managedRoute())||!f.target().equals(host.managedTarget())||host.deployment()!=AlertChannelPolicy.Deployment.CLOUD_MANAGED)throw stale("managed-sdk-profile");
+        var notificationKind=f.identity() instanceof AlertIntent.Business business?business.key().notification().kind():null;
         for(var member:f.members()){
-            validateMember(s,member,grant);
+            validateMember(s,member,grant,notificationKind==DeliveryKey.Kind.RECOVERY,
+                    notificationKind==DeliveryKey.Kind.FAULT||notificationKind==DeliveryKey.Kind.REMINDER);
             if(member.episode()>0){var episode=states.episodeEnvelope(s,member.evaluation().key(),member.episode()).orElseThrow(()->stale("episode"));
                 if(!episode.originalBinding().equals(member.evaluation()))throw stale("episode-binding");
                 requireCloudNotificationSeverity(episode.value().severity());
@@ -690,15 +716,61 @@ final class MongoAlertCoordinator implements AlertStore {
         if(grant&&!clock.instant().isBefore(f.deadline()))throw stale("intent-deadline");
         target(f);
     }
-    private void validateMember(ClientSession s,AlertIntent.Member member,boolean fence) {
-        validateMember(s,member,fence,definitions.load(s,Kind.RULE,member.ruleIdentity().id()).orElseThrow(()->stale("rule")),null,false);
+    private void validateMember(ClientSession s,AlertIntent.Member member,boolean fence,boolean recovery,boolean engineStop) {
+        validateMember(s,member,fence,definitions.load(s,Kind.RULE,member.ruleIdentity().id()).orElseThrow(()->stale("rule")),
+                null,false,recovery,engineStop,null);
     }
-    private void validateMember(ClientSession s,AlertIntent.Member member,boolean fence,MongoAlertConfigurationCodec.Stored current,MongoAlertWriteFacts facts,boolean reuse) {
+    private void validateMember(ClientSession s,AlertIntent.Member member,boolean fence,MongoAlertConfigurationCodec.Stored current,
+            MongoAlertWriteFacts facts,boolean reuse,boolean recovery,boolean engineStop,ValidationFaultEvidence proposedValidation) {
         if(!(current.definition() instanceof Rule r)||BuiltinAlarmTypes.retired(r.typeId())||!r.header().identity().equals(member.ruleIdentity())||!r.header().active()||!r.enabled()
                 ||!AlertOperationDomain.belongs(member.ruleIdentity().incarnation(),member.evaluation().key())||r.evaluationRevision()!=member.evaluation().revision()||!r.matches(member.evaluation().key())||!(reuse?definitions.fenceChecked(s,r,current):definitions.fence(s,r)))throw stale("rule-binding");
-        resource(s,member.evaluation().key().resource(),member.sourceBindingRevision(),fence,facts);
-        if(member.evaluation().key().resource().kind().equals("cluster-node")){var proof=host.resourceEvidence().apply(member.evaluation().key().resource()).orElseThrow(()->stale("member-proof"));
-            if(!(proof instanceof NodeEvidence n)||!n.producerIncarnation().equals(member.evaluation().producerIncarnation()))throw stale("member-producer");nodeResource(s,member.evaluation().key().resource(),n);}
+        var key=member.evaluation().key();
+        if(key.resource().kind().equals(CLUSTER_NODE_KIND)){
+            var proof=host.resourceEvidence().apply(key.resource()).orElseThrow(()->stale("member-proof"));
+            if(!(proof instanceof NodeEvidence node)||!node.producerIncarnation().equals(member.evaluation().producerIncarnation()))
+                throw stale("member-producer");
+            if(!node.expected() && recovery && BuiltinAlarmTypes.ENGINE_UNAVAILABLE.equals(key.typeId()))
+                requireEngineSuccessor(s,node);
+            else {
+                if(!node.expected())throw stale("retired-member");
+                nodeResource(s,key.resource(),node,engineStop && BuiltinAlarmTypes.ENGINE_UNAVAILABLE.equals(key.typeId()));
+            }
+        }else if(BuiltinAlarmTypes.VALIDATION_FAILED.equals(key.typeId())){
+            var validation=proposedValidation;
+            if(validation==null)validation=states.loadEnvelope(s,key).map(value->value.value().validationFault()).orElse(null);
+            if(validation==null||!key.resource().equals(validation.task().resource())
+                    || !MongoValidationAdmissionStore.currentAlertTask(db,s,host.scope().clusterId(),validation.task()))
+                throw stale("validation-task-generation");
+        }else resource(s,key.resource(),member.sourceBindingRevision(),fence,facts);
+    }
+    private boolean validationResourceRemoved(ClientSession session,AlertStateRecord.Head head){
+        var original=head.validationFault();
+        return original!=null&&!MongoValidationAdmissionStore.currentAlertTask(db,session,host.scope().clusterId(),original.task());
+    }
+    private void validateValidationChange(ClientSession session,StateChange change){
+        var after=change.after().validationFault();
+        var before=change.before()==null?null:change.before().validationFault();
+        var proof=change.proof()==null?null:change.proof().validation();
+        if(after==null)throw stale("missing-validation-fault");
+        var handoffs=new MongoValidationSuccessHandoffStore(db,host.scope().clusterId());
+        if(!handoffs.enabled(session))throw stale("validation-handoff-not-prepared");
+        var signal=change.diagnosticSignal();
+        if(signal==null){
+            if(!after.equals(before))throw stale("validation-fault-substitution");
+            return;
+        }
+        if(proof==null || !after.equals(proof.input().apply(before))
+                || signal.condition()!=(proof.input().completed()?AlertSignal.Condition.GOOD:AlertSignal.Condition.BAD)
+                || !signal.observedAt().equals(proof.input().observedAt()))throw stale("validation-evidence-mismatch");
+        if(!proof.input().completed())return;
+        var original=proof.completion();
+        var task=after.task();
+        if(!original.task().clusterId().equals(host.scope().clusterId()) || !original.task().pipelineId().equals(task.pipelineId())
+                || !original.task().taskId().equals(task.taskId()) || !original.task().generation().equals(task.generation())
+                || original.run().mode()!=io.tapstate.core.validation.ValidationMode.FULL || original.sequence()!=proof.input().sequence()
+                || !original.run().runId().equals(proof.input().runId()) || !proof.completedAt().equals(proof.input().originalAt())
+                || !handoffs.confirmsCompletion(session,original,proof.completedAt()))
+            throw stale("unproven-validation-completion");
     }
     private void requireCloudNotificationSeverity(AlarmSeverity severity){
         if(host.deployment()==AlertChannelPolicy.Deployment.CLOUD_MANAGED&&severity==AlarmSeverity.WARNING)
@@ -761,7 +833,30 @@ final class MongoAlertCoordinator implements AlertStore {
         }
         else throw stale("unsupported-resource-proof");
     }
+    private boolean engineResourceRetired(ClientSession session,AlarmKey.Resource original) {
+        return nodes.load(session,new AlertNodeLifecycleStore.Key(host.scope(),original.id(),original.incarnation()))
+                .filter(row->nodes.currentRegistration(session,row.registration()))
+                .filter(row->row.phase()==AlertNodeLifecycleStore.Phase.RETIRING).isPresent();
+    }
+    private void requireEngineSuccessor(ClientSession session,NodeEvidence evidence) {
+        nodeResource(session,evidence.resource(),evidence);
+        var original=nodes.load(session,new AlertNodeLifecycleStore.Key(host.scope(),evidence.nodeId(),evidence.bootId()))
+                .orElseThrow(()->stale("missing-original-node"));
+        if(original.phase()!=AlertNodeLifecycleStore.Phase.EXPECTED || evidence.supersedingBootId()==null)
+            throw stale("engine-predecessor");
+        var successor=nodes.load(session,new AlertNodeLifecycleStore.Key(host.scope(),evidence.nodeId(),evidence.supersedingBootId()))
+                .orElseThrow(()->stale("missing-successor-node"));
+        if(successor.phase()!=AlertNodeLifecycleStore.Phase.EXPECTED || !nodes.currentRegistration(session,successor.registration())
+                || !original.registration().setup().equals(successor.registration().setup())
+                || !original.registration().cache().equals(successor.registration().cache())
+                || successor.registration().session().claimGeneration()<=original.registration().session().claimGeneration()
+                || nodes.successor(session,successor).isPresent())throw stale("engine-successor-not-current");
+        evidence.requireCurrent().run();
+    }
     private void nodeResource(ClientSession session,AlarmKey.Resource resource,NodeEvidence evidence) {
+        nodeResource(session,resource,evidence,false);
+    }
+    private void nodeResource(ClientSession session,AlarmKey.Resource resource,NodeEvidence evidence,boolean originalEngineStop) {
         evidence.requireCurrent().run();
         var row=nodes.load(session,new AlertNodeLifecycleStore.Key(host.scope(),resource.id(),resource.incarnation()))
                 .orElseThrow(()->stale("missing-node-lifecycle"));
@@ -769,7 +864,9 @@ final class MongoAlertCoordinator implements AlertStore {
         if(evidence.lifecycleRevision()!=row.revision() || !evidence.producerIncarnation().equals(registration.producerIncarnation())
                 || !nodes.currentRegistration(session,registration))throw stale("node-lifecycle-binding");
         if(evidence.expected()) {
-            if(nodes.successor(session,row).isPresent())throw stale("superseded-node");
+            if(originalEngineStop) {
+                if(row.phase()!=AlertNodeLifecycleStore.Phase.EXPECTED)throw stale("retired-engine-boot");
+            }else if(nodes.successor(session,row).isPresent())throw stale("superseded-node");
         }else if(row.phase()!=AlertNodeLifecycleStore.Phase.RETIRING) {
             if(evidence.supersedingBootId()==null)throw stale("unproven-node-retirement");
             var successor=nodes.load(session,new AlertNodeLifecycleStore.Key(host.scope(),resource.id(),evidence.supersedingBootId()))

@@ -65,7 +65,9 @@ final class MongoAlertConfigurationStore {
                 "source.connection-failed", "Source connection failed",
                 "cluster.storage-unavailable", "Required storage unavailable",
                 "cluster.config-structure-drift", "CONFIG collection or index changed",
-                "cluster.cache-structure-drift", "CACHE collection or index changed");
+                "cluster.cache-structure-drift", "CACHE collection or index changed",
+                "cluster.engine-unavailable", "Node execution engine unavailable",
+                "validation.failed", "Validation failed");
         return catalog.types().stream().map(type -> {
             var identity = AlertConfiguration.Identity.create(Kind.RULE, scope, "builtin-" + type.id());
             var header = AlertConfiguration.Header.create(identity, deployment, at, "system:cluster-initialization");

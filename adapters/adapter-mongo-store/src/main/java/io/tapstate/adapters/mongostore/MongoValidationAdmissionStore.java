@@ -82,6 +82,14 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         });
     }
 
+    static boolean currentAlertTask(MongoDatabase database, ClientSession session, String cluster,
+            io.tapstate.core.alerting.ValidationFaultEvidence.Task task) {
+        var identity=new Task(cluster,task.pipelineId(),task.taskId(),task.generation());
+        var row=SystemCollections.VALIDATION_TASKS.on(database).find(session,new Document("_id",taskId(identity)))
+                .projection(new Document("taskGeneration",1).append("closed",1)).first();
+        return row!=null && Boolean.FALSE.equals(row.get("closed")) && task.generation().toString().equals(row.get("taskGeneration"));
+    }
+
     static ValidationTaskStore taskDefinitions(MongoClient client, MongoDatabase database, String cluster, Runnable active,
             MongoConfigurationArtifactStore artifacts) {
         return nativeTaskDefinitions(client, database, cluster, active, artifacts);
