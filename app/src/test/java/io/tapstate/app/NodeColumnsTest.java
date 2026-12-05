@@ -1,5 +1,7 @@
 package io.tapstate.app;
 
+import io.tapstate.core.dsl.NodeColumns;
+
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.JoinEngine;
