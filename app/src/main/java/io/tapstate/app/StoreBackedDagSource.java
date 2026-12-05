@@ -12,6 +12,9 @@ import io.tapstate.adapters.transform.UnwindSpec;
 import io.tapstate.control.core.PipelineWriteTargets;
 import io.tapstate.control.core.PipelineOutputNames;
 import io.tapstate.core.dsl.PipelineInputs;
+import io.tapstate.core.dsl.KeyProjection;
+import io.tapstate.core.dsl.NodeColumns;
+import io.tapstate.core.dsl.NodeModelDerivation;
 import io.tapstate.core.dsl.aggregate.AggregateStepSpec;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
@@ -869,8 +872,7 @@ final class StoreBackedDagSource implements DagSource {
         // between - so a reader asking what it produces at one of those cannot tell a step whose model
         // was never derived from a step that could not be described.
         derivedSteps.addAll(recordStepSchemas(pipelineId,
-                deriveSteps(pipeline, sourceVertices, sourceKeyByTable, sourceKeysById, stepIds,
-                        compiledJoins, sourceColumns), stepRecorder));
+                deriveSteps(pipeline, sourceVertices, compiledJoins, sourceColumns), stepRecorder));
         if (staged == null) pinWhatThisRunHolds(pipelineId, derivedSteps);
         else modelRecords.recordAndPinMany(pipelineId, staged.changes);
         // An assembly emits under its step id. Seed its output model before resolving the rows that
@@ -1579,18 +1581,16 @@ final class StoreBackedDagSource implements DagSource {
                 || pipeline.transforms().stream().noneMatch(step -> AggregateSteps.of(step) != null)) {
             return byStep;
         }
+        StepDerivations derivations = deriveSteps(pipeline, sourceVertices, compiledJoins, this::discoveredColumns);
         Map<String, String> sourceKeyByTable = sourceKeyByTable(sourceVertices);
         Map<String, List<String>> sourceKeysById = sourceKeysById(sourceVertices);
         Set<String> stepIds = stepIds(pipeline);
-        Map<String, NodeColumns> derived = deriveSteps(pipeline, sourceVertices, sourceKeyByTable,
-                sourceKeysById, stepIds, compiledJoins, this::discoveredColumns).columns();
         for (Step step : pipeline.transforms()) {
             TransformBody.Aggregate aggregate = AggregateSteps.of(step);
             if (aggregate == null) {
                 continue;
             }
-            Map<String, NodeColumns> inputs = inputsOf(refsOf(step.from()), sourceVertices, sourceKeyByTable,
-                    sourceKeysById, stepIds, derived, this::discoveredColumns, false);
+            Map<String, NodeColumns> inputs = derivations.result().resolvedInputs().get(step.id());
             NodeColumns input = inputs == null ? null : NodeColumns.merged(inputs.values());
             if (input == null || !input.known()) {
                 continue;
@@ -1656,7 +1656,11 @@ final class StoreBackedDagSource implements DagSource {
         }
         var origin = original.withNumericTypes(numbers).withStringTypes(strings)
                 .withLegacyDecimalDeclarations(legacyDecimals);
-        var inputs = new StreamColumnResolver(graph, stream, origin).inputs(from);
+        var streamModel = NodeModelDerivation.streamInputs(graph.pipeline(),
+                capturedSources(graph.vertices(), ignored -> null),
+                Set.copyOf(graph.pipeline().sourceBindings()), stream, origin, from);
+        throwResolutionFailures(streamModel.resolutionFailures());
+        var inputs = streamModel.inputs();
         if (inputs.isEmpty()) return null;
         NodeColumns produced = inputs.size() == 1 ? inputs.values().iterator().next()
                 : NodeColumns.of(new TransformBody.Union(), inputs, null);
@@ -1689,166 +1693,62 @@ final class StoreBackedDagSource implements DagSource {
         return NodeColumns.known(columns);
     }
 
-    /**
-     * What one stream's rows carry where a terminal reference reads them, or null when that
-     * stream does not reach it as itself.
-     *
-     * <p><b>Worked out per stream rather than per node.</b> A step that merges several streams has one
-     * model, but the sink resolves a target by the table a row came from - and a merge forwards each
-     * row as it arrives rather than reshaping it to the merged model - so the shape that matters here
-     * is what this one table's rows look like at that point, which is the merged model's answer only
-     * when the merge has one input.
-     *
-     * <p>An assembly publishes its own stream under its step id. Its model starts there, and the
-     * streams it consumes stop there.
-     */
-    private static final class StreamColumnResolver {
-        private final StreamGraph graph;
-        private final String stream;
-        private final NodeColumns origin;
-        private final Set<String> visiting = new HashSet<>();
-        private final Map<String, NodeColumns> completed = new HashMap<>();
-
-        private StreamColumnResolver(StreamGraph graph, String stream, NodeColumns origin) {
-            this.graph = graph;
-            this.stream = stream;
-            this.origin = origin;
-        }
-
-        private NodeColumns at(FromRef from) {
-            ViewBlock.Inline view = inlineViewNamed(graph.pipeline(), from);
-            if (view != null) {
-                NodeColumns upstream = at(view.from());
-                return upstream == null ? null : NodeColumns.of(view, upstream);
-            }
-            List<NodeColumns> reached = new ArrayList<>();
-            for (String key : graph.upstreamsOf(from)) {
-                NodeColumns columns = atKey(key);
-                if (columns != null) reached.add(columns);
-            }
-            return reached.isEmpty() ? null : NodeColumns.merged(reached);
-        }
-
-        private NodeColumns atKey(String key) {
-            // A completed null means this producer does not carry the stream.
-            if (completed.containsKey(key)) return completed.get(key);
-            if (!visiting.add(key)) return null;
-            try {
-                NodeColumns columns = resolve(key);
-                completed.put(key, columns);
-                return columns;
-            } finally {
-                visiting.remove(key);
-            }
-        }
-
-        private NodeColumns resolve(String key) {
-            SourceVertex vertex = graph.vertices().get(key);
-            if (vertex != null) return vertex.stream().equals(stream) ? origin : null;
-            if (!(stepOf(graph.pipeline(), key) instanceof Step.Inline inline)) return null;
-            if (publishesOwnStream(inline.body())) return inline.id().equals(stream) ? origin : null;
-            var upstream = inputs(inline.from());
-            return upstream.isEmpty() ? null : NodeColumns.of(inline.id(), inline.body(), upstream, null);
-        }
-
-        private Map<String, NodeColumns> inputs(FromClause from) {
-            Map<String, NodeColumns> inputs = new LinkedHashMap<>();
-            for (FromRef ref : refsOf(from)) {
-                NodeColumns columns = at(ref);
-                if (columns != null) inputs.put(Integer.toString(inputs.size()), columns);
-            }
-            return inputs;
-        }
+    /** Derives models from captured inputs; recording and pinning remain owned by the caller. */
+    private StepDerivations deriveSteps(PipelineResource pipeline, Map<String, SourceVertex> sourceVertices,
+            Map<String, CompiledJoin> compiledJoins, Function<SourceVertex, NodeColumns> sourceColumns) {
+        return deriveSteps(pipeline, sourceVertices, compiledJoins, sourceColumns, false);
     }
 
-    /**
-     * Derives what every transform step of this pipeline produces and files it beside the pipeline,
-     * answering the step ids that got a record.
-     *
-     * <p><b>A second walk over the same graph, deliberately.</b> The one above answers what a single
-     * stream's rows look like where a terminal reads them, because that is what a target table is
-     * built to; this one answers what a node produces, which is what a reader asking about the
-     * pipeline's shape is asking. A step merging two streams has one answer to this question and one
-     * per stream to the other, so neither walk can be made to serve both without one of them becoming
-     * wrong.
-     *
-     * <p><b>A join is derived here and recorded elsewhere.</b> The drift check above records it, having
-     * first held it to what it produced before; recording it again here would append a second version
-     * of a shape that did not move. It is still derived, because a step reading a join needs its
-     * columns.
-     *
-     * <p><b>Fixed point rather than a topological sort.</b> Steps are declared in whatever order the
-     * author wrote them, so a single pass can meet a step before its upstream. Passing until nothing
-     * new resolves reaches the same answer without anything having to order the graph, and leaves a
-     * step whose inputs never resolve simply unrecorded - which is the same reading a source table
-     * nothing has discovered gets.
-     */
-    // ponytail: O(steps^2) worst case; a pipeline with enough steps for that to be felt wants a
-    // topological order instead.
-    private StepDerivations deriveSteps(
-            PipelineResource pipeline, Map<String, SourceVertex> sourceVertices,
-            Map<String, String> sourceKeyByTable, Map<String, List<String>> sourceKeysById,
-            Set<String> stepIds, Map<String, CompiledJoin> compiledJoins,
-            Function<SourceVertex, NodeColumns> sourceColumns) {
-        return deriveSteps(pipeline, sourceVertices, sourceKeyByTable, sourceKeysById,
-                stepIds, compiledJoins, sourceColumns, false);
-    }
-
-    private StepDerivations deriveSteps(
-            PipelineResource pipeline, Map<String, SourceVertex> sourceVertices,
-            Map<String, String> sourceKeyByTable, Map<String, List<String>> sourceKeysById,
-            Set<String> stepIds, Map<String, CompiledJoin> compiledJoins,
-            Function<SourceVertex, NodeColumns> sourceColumns, boolean incompleteSources) {
-        List<Step.Inline> steps = new ArrayList<>();
-        for (Step step : pipeline.transforms() == null ? List.<Step>of() : pipeline.transforms()) {
-            if (step instanceof Step.Inline inline) {
-                steps.add(inline);
-            }
+    private StepDerivations deriveSteps(PipelineResource pipeline, Map<String, SourceVertex> sourceVertices,
+            Map<String, CompiledJoin> compiledJoins, Function<SourceVertex, NodeColumns> sourceColumns,
+            boolean incompleteSources) {
+        List<NodeModelDerivation.SourceNode> sources = capturedSources(sourceVertices, sourceColumns);
+        Set<String> sourceIds = new LinkedHashSet<>();
+        if (pipeline.sources() != null) {
+            pipeline.sources().forEach(source -> {
+                sourceIds.add(source.id());
+                sourceIds.add(source.binding());
+            });
         }
-        Map<String, NodeColumns> derived = new LinkedHashMap<>();
-        // Seeded with the joins so that a step reading one can be worked out; they carry no entry in
-        // the inputs below and so are not recorded again here.
-        compiledJoins.forEach((stepId, compiled) ->
-                derived.put(stepId, NodeColumns.of(compiled.body(), Map.of(), compiled.plan())));
+        Map<String, io.tapstate.core.sql.JoinPlan> plans = new LinkedHashMap<>();
+        compiledJoins.forEach((step, join) -> plans.put(step, join.plan()));
+        NodeModelDerivation.Result result = NodeModelDerivation.derive(
+                pipeline, sources, sourceIds, plans, incompleteSources);
+        throwResolutionFailures(result.resolutionFailures());
+
         Map<String, Recordable> recordable = new LinkedHashMap<>();
-        boolean progressed = true;
-        while (progressed) {
-            progressed = false;
-            for (Step.Inline step : steps) {
-                if (derived.containsKey(step.id()) || step.body() instanceof TransformBody.Join) {
-                    continue;
-                }
-                Map<String, NodeColumns> inputs = inputsOf(refsOf(step.from()), sourceVertices,
-                        sourceKeyByTable, sourceKeysById, stepIds, derived, sourceColumns, incompleteSources);
-                if (inputs == null
-                        || (step.body() instanceof TransformBody.Nest nest
-                                && !inputs.containsKey(nest.root().from()))) {
-                    continue;
-                }
-                NodeColumns columns = NodeColumns.of(step.id(), step.body(), inputs, null);
-                // A node that cannot say what it emits carries what reached it, so the chain of models
-                // does not stop here and take everything below it with it. Only where the answer is
-                // unknown: a node that did work its columns out keeps them.
-                boolean carried = !columns.known();
-                derived.put(step.id(), carried ? NodeColumns.merged(inputs.values()) : columns);
-                recordable.put(step.id(), new Recordable(inputs, step.body(), carried));
-                progressed = true;
-            }
+        result.nodes().forEach((nodeId, node) -> {
+            if (node.authored() instanceof TransformBody.Join) return;
+            recordable.put(nodeId, new Recordable(node.inputs(), node.authored(), node.inherited()));
+        });
+        return new StepDerivations(result.models(), recordable, result);
+    }
+
+    private static void throwResolutionFailures(List<NodeModelDerivation.ResolutionFailure> failures) {
+        if (failures.isEmpty()) return;
+        NodeModelDerivation.ResolutionFailure failure = failures.getFirst();
+        switch (failure.kind()) {
+            case SOURCE_TABLE_NOT_DISCOVERED -> throw new TapstateException(
+                    ActuationError.SOURCE_TABLE_NOT_DISCOVERED,
+                    Map.of("source", failure.sourceId(), "table", failure.table()), null);
+            case SOURCE_TABLE_AMBIGUOUS -> throw new TapstateException(
+                    ActuationError.SOURCE_TABLE_AMBIGUOUS,
+                    Map.of("table", failure.table(), "sources", String.join(", ", failure.sources())), null);
+            case FROM_REGEX_INVALID -> throw new TapstateException(
+                    ActuationError.FROM_REGEX_INVALID, Map.of("regex", failure.reference()),
+                    new java.util.regex.PatternSyntaxException(failure.detail(), failure.reference(), -1));
+            case FROM_REGEX_EMPTY -> throw new TapstateException(
+                    ActuationError.FROM_REGEX_EMPTY, Map.of("regex", failure.reference()), null);
         }
-        // The view is a block beside the steps rather than one of them, so the loop above never
-        // reaches it - and it stores the rows it is handed, which is a model of its own. Worked out
-        // after the loop because every step it could read from has settled by then.
-        if (pipeline.view() instanceof ViewBlock.Inline view) {
-            Map<String, NodeColumns> inputs = inputsOf(List.of(view.from()), sourceVertices,
-                    sourceKeyByTable, sourceKeysById, stepIds, derived, sourceColumns, incompleteSources);
-            if (inputs != null) {
-                derived.put(view.id(), NodeColumns.of(view, NodeColumns.merged(inputs.values())));
-                recordable.put(view.id(), new Recordable(inputs, view, false));
-            }
-        }
-        // Push delivery is not assembled, so serve.push definitions have no executing node to record.
-        // Its format rules in NodeColumns do not imply runtime model coverage.
-        return new StepDerivations(derived, recordable);
+    }
+
+    private static List<NodeModelDerivation.SourceNode> capturedSources(
+            Map<String, SourceVertex> vertices, Function<SourceVertex, NodeColumns> sourceColumns) {
+        return vertices.entrySet().stream().map(entry -> {
+            SourceVertex vertex = entry.getValue();
+            return new NodeModelDerivation.SourceNode(entry.getKey(), vertex.sourceId(), vertex.sourceId(),
+                    vertex.table(), vertex.stream(), sourceColumns.apply(vertex));
+        }).toList();
     }
 
     /**
@@ -1866,9 +1766,7 @@ final class StoreBackedDagSource implements DagSource {
     private void refreshStepSchemas(PipelineResource pipeline) {
         String pipelineId = pipeline.id();
         Map<String, SourceVertex> vertices = sourceVertices(pipeline, true);
-        Map<String, String> keysByTable = sourceKeyByTable(vertices);
         Map<String, List<String>> keysBySource = sourceKeysById(vertices);
-        Set<String> steps = stepIds(pipeline);
         boolean incomplete = keysBySource.size() < pipeline.sourceBindings().size();
         Map<String,io.tapstate.spi.store.DerivedSchema> sourceModels = vertices.isEmpty() ? Map.of() : modelRecords.latestMany(pipelineId,vertices.values().stream()
                 .map(vertex -> SourceSchemaCopy.nodeId(vertex.sourceId(),vertex.table())).collect(java.util.stream.Collectors.toSet()));
@@ -1876,16 +1774,18 @@ final class StoreBackedDagSource implements DagSource {
             var recorded = sourceModels.get(SourceSchemaCopy.nodeId(vertex.sourceId(),vertex.table()));
             return recorded == null ? null : NodeColumns.known(recorded.schema());
         };
+        StepDerivations captured = deriveSteps(pipeline, vertices, Map.of(), copied, incomplete);
         Map<String, CompiledJoin> compiled = new LinkedHashMap<>();
+        Set<String> steps = stepIds(pipeline);
         for (Step step : pipeline.transforms() == null ? List.<Step>of() : pipeline.transforms()) {
+            // Legacy joins over step outputs stay unresolved here so independent models can refresh.
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join join
-                    && inputsOf(refsOf(inline.from()), vertices, keysByTable, keysBySource, steps,
-                            Map.of(), copied, incomplete) != null) {
+                    && captured.result().resolvedInputs().containsKey(step.id())
+                    && refsOf(inline.from()).stream().noneMatch(ref -> referencesStep(ref, steps))) {
                 compiled.put(step.id(), compileJoin(inline, join, sourceTablesByName(vertices), steps));
             }
         }
-        recordStepSchemas(pipelineId, deriveSteps(pipeline, vertices, keysByTable, keysBySource,
-                steps, compiled, copied, incomplete));
+        recordStepSchemas(pipelineId, deriveSteps(pipeline, vertices, compiled, copied, incomplete));
     }
 
     /** Keep publication's derivation local until all changes can share the original write fence. */
@@ -1944,9 +1844,7 @@ final class StoreBackedDagSource implements DagSource {
                 StoredArtifacts.requirePipeline(artifacts(), pipelineId), artifacts());
         Map<String, SourceVertex> sourceVertices = sourceVertices(pipeline);
         Map<String, NodeColumns> steps = deriveSteps(pipeline, sourceVertices,
-                sourceKeyByTable(sourceVertices), sourceKeysById(sourceVertices), stepIds(pipeline),
-                compiledJoins(pipeline, sourceTablesByName(sourceVertices)), this::discoveredColumns)
-                .columns();
+                compiledJoins(pipeline, sourceTablesByName(sourceVertices)), this::discoveredColumns).columns();
         Map<String, NodeColumns> nodes = new LinkedHashMap<>();
         for (SourceVertex vertex : sourceVertices.values()) {
             NodeColumns columns = discoveredColumns(vertex);
@@ -1983,8 +1881,8 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     /** What every node of a pipeline derives, and how the ones this walk worked out were reached. */
-    private record StepDerivations(
-            Map<String, NodeColumns> columns, Map<String, Recordable> recordable) {
+    private record StepDerivations(Map<String, NodeColumns> columns, Map<String, Recordable> recordable,
+            NodeModelDerivation.Result result) {
     }
 
     /**
@@ -2026,36 +1924,7 @@ final class StoreBackedDagSource implements DagSource {
      * only writes down what the assembly already works out, and a recorder is not the thing that should
      * refuse an assembly that otherwise builds.
      */
-    private Map<String, NodeColumns> inputsOf(
-            List<FromRef> refs, Map<String, SourceVertex> sourceVertices,
-            Map<String, String> sourceKeyByTable, Map<String, List<String>> sourceKeysById,
-            Set<String> stepIds, Map<String, NodeColumns> derived,
-            Function<SourceVertex, NodeColumns> sourceColumns, boolean incompleteSources) {
-        Map<String, NodeColumns> inputs = new LinkedHashMap<>();
-        for (FromRef ref : refs) {
-            // A regex could include tables not discovered yet. Recording only its known matches
-            // would turn an incomplete input into a falsely complete model.
-            if (incompleteSources && ref instanceof FromRef.Regex) {
-                return null;
-            }
-            List<NodeColumns> reached = new ArrayList<>();
-            for (String key : upstreams(ref, sourceKeyByTable, sourceKeysById, sourceVertices, stepIds)) {
-                SourceVertex vertex = sourceVertices.get(key);
-                NodeColumns columns = vertex != null ? sourceColumns.apply(vertex) : derived.get(key);
-                if (columns == null) {
-                    return null;
-                }
-                reached.add(columns);
-            }
-            if (reached.isEmpty()) {
-                return null;
-            }
-            inputs.put(referenceOf(ref), NodeColumns.merged(reached));
-        }
-        return inputs.isEmpty() ? null : inputs;
-    }
-
-    /** The text a reference was written as, which is the name a nest's root is declared under. */
+    /** The authored reference names the input used by Nest and Aggregate rules. */
     private static String referenceOf(FromRef ref) {
         return ref instanceof FromRef.Literal literal ? literal.ref() : ((FromRef.Regex) ref).pattern();
     }
@@ -3629,6 +3498,10 @@ final class StoreBackedDagSource implements DagSource {
         return compiled;
     }
 
+    private static boolean referencesStep(FromRef ref, Set<String> stepIds) {
+        return ref instanceof FromRef.Literal literal && stepIds.contains(literal.ref());
+    }
+
     /**
      * One join step's plan and the source-declared keys that identify its driving and dimension rows.
      *
@@ -3652,9 +3525,9 @@ final class StoreBackedDagSource implements DagSource {
                 // its columns and the refusal would arrive as a column-resolution error on every start.
                 // Validation refuses this shape; a pipeline stored before it did is refused here, coded,
                 // so the start fails with the reason rather than being retried for ever.
-                if (ref instanceof FromRef.Literal literal && stepIds.contains(literal.ref())) {
+                if (referencesStep(ref, stepIds)) {
                     throw new TapstateException(ActuationError.JOIN_INPUT_NOT_A_TABLE,
-                            Map.of("step", step.id(), "alias", alias, "ref", literal.ref()), null);
+                            Map.of("step", step.id(), "alias", alias, "ref", referenceOf(ref)), null);
                 }
                 NestTable resolved = nestTable(ref, sourceTables);
                 List<io.tapstate.core.sql.SourceColumn> columns =
@@ -3882,9 +3755,8 @@ final class StoreBackedDagSource implements DagSource {
         if (stepColumns[0] == null) {
             try {
                 Map<String, SourceVertex> vertices = sourceVertices(pipeline);
-                stepColumns[0] = deriveSteps(pipeline, vertices, sourceKeyByTable(vertices), sourceKeysById(vertices),
-                        stepIds(pipeline), compiledJoins(pipeline, sourceTablesByName(vertices)),
-                        this::discoveredColumns).columns();
+                stepColumns[0] = deriveSteps(pipeline, vertices,
+                        compiledJoins(pipeline, sourceTablesByName(vertices)), this::discoveredColumns).columns();
             } catch (RuntimeException underivable) {
                 stepColumns[0] = Map.of();
             }

@@ -48,6 +48,54 @@ import static org.mockito.Mockito.when;
 
 class SchemaRefreshAllNodesTest {
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void publicationQueryAndStartUseTheSameMapModelAndRetainLegacyScriptHistory(boolean script) {
+        InMemoryStorePort store = new InMemoryStorePort();
+        DslParser parser = new DslParser();
+        DRAFTS.subList(0, 2).forEach(draft -> store.artifacts().save(parser.parse(draft.content())));
+        String pipelineText = """
+                version: tapstate/v1
+                kind: pipeline
+                id: shared_models
+                source: orders_src
+                transforms:
+                  - { id: mapped, from: orders_src, type: map, fields: { order_no: "$id" } }
+                serve:
+                  from: mapped
+                  sync: [{ source: views }]
+                """;
+        if (script) {
+            pipelineText = pipelineText.replace("transforms:\n", "transforms:\n  - { id: legacy_script, from: orders_src, type: js, script: 'function transform(record) { return record; }' }\n")
+                    .replace("id: mapped, from: orders_src", "id: mapped, from: legacy_script");
+        }
+        store.artifacts().save(parser.parse(pipelineText));
+        discover(store, false);
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var schemas = new StoreBackedDerivedSchemas(store, audit);
+        var source = new StoreBackedDagSource(store);
+
+        schemas.derive("shared_models");
+        var published = store.derivedSchemas().latest("shared_models", "mapped").orElseThrow();
+        assertThat(published.schema()).containsKey("order_no").doesNotContainKey("id");
+        var historicalScript = store.derivedSchemas().latest("shared_models", "legacy_script");
+        if (script) assertThat(historicalScript).get().extracting(DerivedSchema::derivedBy).isEqualTo("carried-through-1");
+        assertThat(source.derivedNodesOf("shared_models").get("mapped").columns()).isEqualTo(published.schema());
+        assertThat(store.derivedSchemas().latest("shared_models", "mapped")).contains(published);
+        assertThat(store.derivedSchemas().pinned("shared_models", "mapped")).isEmpty();
+
+        OpenRingGenerations.forSources(store, "orders_src");
+        source.dagFor("shared_models");
+
+        assertThat(store.derivedSchemas().latest("shared_models", "mapped")).contains(published);
+        assertThat(store.derivedSchemas().pinned("shared_models", "mapped")).contains(published);
+        assertThat(source.derivedNodesOf("shared_models").get("mapped").columns()).isEqualTo(published.schema());
+        if (script) {
+            assertThat(store.derivedSchemas().latest("shared_models", "legacy_script")).isEqualTo(historicalScript);
+            assertThat(store.derivedSchemas().pinned("shared_models", "legacy_script")).isEqualTo(historicalScript);
+        }
+    }
+
     @Test
     void aRealMidRefreshStoreFailureIsVisibleAndAnUnchangedApplyRepairsIt() {
         InMemoryStorePort backing = new InMemoryStorePort();

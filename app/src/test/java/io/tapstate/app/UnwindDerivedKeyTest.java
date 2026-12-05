@@ -1,5 +1,7 @@
 package io.tapstate.app;
 
+import io.tapstate.core.dsl.NodeColumns;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.tapstate.core.model.FieldRule;

@@ -813,6 +813,26 @@ class PipelineDraftCompilerTest {
         assertThat(map.experimental()).containsEntry("field-mode", "permissive");
     }
 
+    @Test
+    void targetRenameAfterAnAggregateUsesTheStepOutputName() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "mysql", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("aggregate-node", "aggregate", null, null,
+                        Map.of("key", List.of("id"), "groupBy", Map.of("region", "$region"),
+                                "fields", Map.of("order_count", Map.of("count", true))),
+                        Map.of("editorKind", "transform", "stepId", "orders_by_region")),
+                new PipelineDraft.Node("target", "target", "mongo", "orders_summary", Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("source-aggregate", "source", "aggregate-node"),
+                        new PipelineDraft.Edge("aggregate-target", "aggregate-node", "target")),
+                new PipelineDraft.Viewport(0, 0, 1));
+
+        var serve = (ServeBlock.Inline) compiler.compile(dagDraft(graph)).serve();
+
+        assertThat(serve.from()).isEqualTo(FromClause.list(FromRef.literal("orders_by_region")));
+        assertThat(TableRename.apply("orders_by_region", serve.sync().getFirst().rename()))
+                .isEqualTo("orders_summary");
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void targetRenameAfterANestUsesTheConfiguredRootTable(boolean reopened) {
