@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "graph": [
     {
       "id": "nest_customers",
@@ -72,7 +72,7 @@
     "generator": "deterministic-relational-v1",
     "allow_manual_mix_override": false,
     "business_arrival_rate": 400,
-    "scoring_seconds": 600,
+    "scoring_seconds": 900,
     "seed": 1206,
     "postgres_weights": {
       "acct_mst_update": 52,

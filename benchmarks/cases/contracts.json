@@ -112,5 +112,13 @@
     "unfrozen": ["formal scale", "concurrency", "hard timeout", "cache and warm-up conditions", "resource quotas", "applicable memory windows"],
     "timeout_or_missing_boundary": "Keep partial evidence and mark the sample incomplete. Check target contents independently of measurement eligibility.",
     "comparison": "Bind runtime, code, connector lock, machine, configuration, case version and effective recipe. Keep unsupported byte, resource and timing readings missing."
+  },
+  "fixed_pressure": {
+    "version": 1,
+    "source_unit": "business changes per second",
+    "lag_unit": "unconfirmed source changes per input table",
+    "minimum_offered_rate_fraction": 0.98,
+    "backlog_seed": "Pace writes for the warmup window while stopped. Resume and continue at the same rate for the scoring window.",
+    "eligibility": "Observe target-confirmed progress under sustained source load. Qualify lag and recovery limits on a matching reference."
   }
 }

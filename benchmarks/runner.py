@@ -14,6 +14,7 @@ import uuid
 import baseline
 import catalog as definitions
 import report
+import pressure
 import workloads
 
 
@@ -179,6 +180,9 @@ def checked_entries(entries):
         if not implemented(case):
             raise ValueError(f"{case['id']}: execution is pending")
         for name in LOAD_DEFAULTS:
+            if (name == "backlog_events" and case["mode"] == "backlog-throughput"
+                    and entry.get("scale") == "formal" and type(entry[name]) is int and entry[name] == 0):
+                continue
             if name != "mix" and (type(entry[name]) is not int or not 1 <= entry[name] <= MAX_FIXTURE_INTEGER):
                 raise ValueError(f"--{name.replace('_', '-')} must fit a positive signed 32-bit integer")
         if case["id"] == JOIN_LATE_DIMENSION and entry["rows"] < late_dimension_minimum_rows(entry):
@@ -305,6 +309,7 @@ def run_entries(entries, binding, args, manifest=None):
                 done.set()
                 sampler.join(timeout=8)
     results = []
+    pressure_limits = definitions.read_json(pressure.LIMITS)["limits"]
     for entry in entries:
         case = entry["case"]
         for repeat in range(1, entry["repeats"] + 1):
@@ -312,7 +317,10 @@ def run_entries(entries, binding, args, manifest=None):
             file = output / relative
             if file.is_file():
                 try:
-                    results.append(definitions.read_json(file))
+                    row = definitions.read_json(file)
+                    pressure.evaluate(row, entry, pressure_limits,
+                                      manifest["environment"] if manifest else row.get("environment_profile"))
+                    results.append(row)
                     continue
                 except (OSError, ValueError):
                     status, reason = "measurement-incomplete", "Could not read the raw result file"
