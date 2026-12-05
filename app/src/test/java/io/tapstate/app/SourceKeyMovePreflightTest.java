@@ -751,7 +751,9 @@ class SourceKeyMovePreflightTest {
     @ParameterizedTest
     @CsvSource({"true,false,missing", "true,true,missing", "false,false,missing", "false,true,missing",
             "true,false,row", "true,true,row", "true,false,event", "true,true,event", "false,false,event",
-            "true,false,clock", "true,true,clock", "false,false,clock"})
+            "true,false,clock", "true,true,clock", "false,false,clock",
+            "true,false,direct-clock", "true,true,direct-clock", "false,false,direct-clock",
+            "true,false,whole-image", "false,false,whole-image"})
     void aSelectedFilterRequiresItsOriginalImageBeforeEitherTargetReceivesTheBatch(
             boolean selected, boolean deletion, String evidence) throws Exception {
         var fixture = new Fixture();
@@ -774,8 +776,13 @@ class SourceKeyMovePreflightTest {
                         "audit", FieldRule.computed("ts"))), null);
         var rename = Step.inline("rename", FromClause.list(FromRef.literal("project")),
                 new TransformBody.MapProjection(Map.of("eligible", FieldRule.rename("projected_eligibility"))), null);
+        String predicate = switch (evidence) {
+            case "direct-clock" -> "now() > timestamp('2000-01-01T00:00:00Z')";
+            case "whole-image" -> "op == 'd' ? size(before) > 0 : size(after) > 0";
+            default -> "op == 'd' ? !has(before.eligible) || before.eligible : after.eligible";
+        };
         var filter = Step.inline("visible", FromClause.list(FromRef.literal("rename")),
-                new TransformBody.Filter("op == 'd' ? !has(before.eligible) || before.eligible : after.eligible"), null);
+                new TransformBody.Filter(predicate), null);
         var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")), List.of(map, rename, filter), null,
                 new ServeBlock.Inline(null, FromClause.list(FromRef.literal("visible")),
                         List.of(new SyncElement("legacy", "target", null, null, null),
@@ -792,10 +799,13 @@ class SourceKeyMovePreflightTest {
         try {
             var outcome = CompletableFuture.anyOf(job.getFuture(), targetWrite);
             if (selected && !evidence.equals("row")) {
-                assertThatThrownBy(() -> outcome.get(20, TimeUnit.SECONDS))
-                        .hasStackTraceContaining("TS0440012")
+                boolean predicateNeedsHistory = evidence.equals("direct-clock") || evidence.equals("whole-image");
+                var failure = assertThatThrownBy(() -> outcome.get(20, TimeUnit.SECONDS))
                         .hasStackTraceContaining("visible")
-                        .hasStackTraceContaining(evidence.equals("missing") ? "active" : "projected_eligibility");
+                        .hasStackTraceContaining(predicateNeedsHistory ? "TS0440019" : "TS0440012");
+                if (!predicateNeedsHistory) {
+                    failure.hasStackTraceContaining(evidence.equals("missing") ? "active" : "projected_eligibility");
+                }
                 assertThat(WRITES.get()).as("the entire source batch is checked before it can reach the two writers").isZero();
             } else {
                 outcome.get(20, TimeUnit.SECONDS);

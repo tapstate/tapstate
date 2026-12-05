@@ -36,7 +36,7 @@ final class SelectedFilterSourceImages {
                     // A branch without replay still needs to prove the context of its computed old match fields.
                     var reads = coveredSinks.contains(sink) ? EarlierInputs.NONE
                             : new EarlierInputs(target.keyColumns(), List.of());
-                    for (String input : inputs) merge(byNode, input, new Demand(stream, sink, false), reads);
+                    for (String input : inputs) merge(byNode, input, new Demand(stream, sink, Need.MATCH_FIELDS), reads);
                 }));
         if (byNode.isEmpty()) return Map.of();
 
@@ -47,9 +47,10 @@ final class SelectedFilterSourceImages {
             switch (inline.body()) {
                 case TransformBody.Filter filter -> {
                     input.putAll(demands);
-                    // Filter reads the current envelope directly, but its old projected row fields need evidence.
-                    var reads = new EarlierInputs(List.copyOf(RowExpressions.rowColumns(filter.expr())), List.of());
-                    demands.keySet().forEach(demand -> input.put(new Demand(demand.stream(), step.id(), true), reads));
+                    var predicate = RowExpressions.rowInputs(filter.expr());
+                    var reads = new EarlierInputs(List.copyOf(predicate.columns()), List.of());
+                    var need = predicate.supportsImageReplay() ? Need.FILTER_FIELDS : Need.PREVIOUS_FILTER_RESULT;
+                    demands.keySet().forEach(demand -> input.put(new Demand(demand.stream(), step.id(), need), reads));
                 }
                 case TransformBody.MapProjection map -> {
                     Map<String, RowExpressions.RowInputs> sourceInputs = new LinkedHashMap<>();
@@ -78,10 +79,11 @@ final class SelectedFilterSourceImages {
             Map<String, List<RequiredFields>> streams = new LinkedHashMap<>();
             byNode.getOrDefault(source, Map.of()).forEach((demand, inputs) -> {
                 // Match field checks at the projected sink still own validation of the actual old key.
-                var columns = demand.filter() ? inputs.columns() : List.<String>of();
-                if (!columns.isEmpty() || !inputs.contextFields().isEmpty()) {
+                var columns = demand.need() == Need.MATCH_FIELDS ? List.<String>of() : inputs.columns();
+                boolean needsResult = demand.need() == Need.PREVIOUS_FILTER_RESULT;
+                if (needsResult || !columns.isEmpty() || !inputs.contextFields().isEmpty()) {
                     streams.computeIfAbsent(demand.stream(), ignored -> new ArrayList<>())
-                            .add(new RequiredFields(demand.node(), new EarlierInputs(columns, inputs.contextFields())));
+                            .add(new RequiredFields(demand.node(), new EarlierInputs(columns, inputs.contextFields()), needsResult));
                 }
             });
             if (!streams.isEmpty()) {
@@ -144,10 +146,12 @@ final class SelectedFilterSourceImages {
                 Map.of("node", node, "stream", row.src(), "columns", String.join(", ", columns)), null);
     }
 
-    private record Demand(String stream, String node, boolean filter) {
+    private enum Need { MATCH_FIELDS, FILTER_FIELDS, PREVIOUS_FILTER_RESULT }
+
+    private record Demand(String stream, String node, Need need) {
     }
 
-    private record RequiredFields(String node, EarlierInputs inputs) implements Serializable {
+    private record RequiredFields(String node, EarlierInputs inputs, boolean needsPreviousResult) implements Serializable {
     }
 
     private record InputRows(Map<String, List<RequiredFields>> streams) implements SourceKeyMovePreflight.Check {
@@ -156,6 +160,10 @@ final class SelectedFilterSourceImages {
         public void validate(Envelope row) {
             if (row.op() != Op.UPDATE && row.op() != Op.DELETE) return;
             for (RequiredFields fields : streams.getOrDefault(row.src(), List.of())) {
+                if (fields.needsPreviousResult()) {
+                    throw new TapstateException(EngineError.FILTER_VISIBILITY_UNPROVEN,
+                            Map.of("node", fields.node(), "stream", row.src()), null);
+                }
                 fields.inputs().requireBefore(row, fields.node());
             }
         }
