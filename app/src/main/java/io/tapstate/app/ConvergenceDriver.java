@@ -498,7 +498,7 @@ final class ConvergenceDriver implements AutoCloseable {
                 || !stopOperation && pipelineConvergences != null && pipelineConvergences.stopping(pipelineId)) return;
         var previousTerminal = terminalPasses.remove(pipelineId);
         boolean refreshTerminal = previousTerminal != null && previousTerminal.stopped() != null;
-        if (scoped != null && scoped.stoppedRecheck() != null && !actuation.finishStoppedRelease(pipelineId)) return;
+        if (scoped != null && !actuation.finishStoppedRelease(pipelineId)) return;
         if (initialStart && candidate.equals(waitingStarts.get(pipelineId)) && actuation.awaitingNextAcquisition(candidate.scope())) return;
         waitingStarts.remove(pipelineId);
         // Attribute every line logged while reconciling this pipeline to it, so the logs read face can

@@ -965,7 +965,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     }), original -> localCapturePreparationLease(cloud.cloud(), cluster.getProfile(), hz.getDiscovery().getMode(), owner.original.binding().mode(),
                             member, membership, ownership, original), connectorExecutions,
                     cluster.getProfile() == ClusterProperties.Profile.SINGLE ? null : owner.original.cache().clusterCapacity(scope),
-                    admission instanceof DurableClusterRebuildAdmission durable ? durable : null);
+                    admission instanceof DurableClusterRebuildAdmission durable ? durable : null,
+                    previous -> ClusterMembershipController.sameCohort(member, membership, previous));
             var observationSampling = new NativeObservationSampling(owner.configuration, owner.original.cache(), scopedCaptures,
                     pipeline -> engine.captureRun(pipeline).map(run -> {
                         if (!(run.operatorManifest().executionIdentity() instanceof ExecutionFence original)) throw ThreeLayerStorePort.refused();

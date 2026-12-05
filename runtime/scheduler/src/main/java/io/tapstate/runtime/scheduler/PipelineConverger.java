@@ -200,11 +200,23 @@ public final class PipelineConverger {
 
     private ConvergeResult convergeRunning(
             String pipelineId, CheckpointDoc current, boolean purgeState, boolean rebuild, DesiredState intent, long intentRevision) {
+        var pending = state.pendingResume(current).filter(value -> value.matches(current.epoch(), intentRevision, intent));
+        if (pending.isPresent()) {
+            var continuation = continueResume(pipelineId, current, pending.orElseThrow());
+            if (continuation != null) return continuation;
+        }
         var saved = current.leaseRecovery();
         var recovery = saved != null && saved.intentRevision() == intentRevision ? saved : null;
         // Establish presence before reading the outcome. A job can become terminal during the
         // pass, and an earlier empty outcome would then make a terminal job look absent.
         boolean carrying = actuator.isCarryingAJob(pipelineId);
+        if (carrying && rebuilds.durable() && intent.rebuiltAtStateEpoch() != null) {
+            try {
+                if (actuator.continueStampedStart(current)) return ConvergeResult.recovering(current);
+            } catch (TapstateException refused) {
+                return failedWith(pipelineId, current, refused);
+            }
+        }
         if (intentRevision > 0) {
             var terminalLeaseFailure = actuator.terminalLeaseFailure(pipelineId);
             if (terminalLeaseFailure.isPresent()) {
@@ -253,7 +265,7 @@ public final class PipelineConverger {
         // resuming the job. Submitting is absent-safe, and the guard is "no job is carrying it"
         // rather than "this process did not start it", so the next tick actuates nothing.
         if (!carrying) {
-            var orphan = rebuilds.orphan(pipelineId);
+            var orphan = rebuilds.orphan(pipelineId, current);
             if (orphan == RebuildAdmission.Orphan.WAIT) return ConvergeResult.recovering(current);
             if (orphan == RebuildAdmission.Orphan.REBUILD) return startRecovery(pipelineId, current);
             if (recovery != null) {
@@ -274,6 +286,24 @@ public final class PipelineConverger {
         }
         if (recovery != null && !actuator.recoveredJobRunning(pipelineId)) return ConvergeResult.recovering(current);
         return driveTo(pipelineId, PipelineState.RUNNING, true, current, purgeState, rebuild, false);
+    }
+
+    /** A completed continuation can only acknowledge the checkpoint whose CAS accepted it. */
+    private ConvergeResult continueResume(String pipeline, CheckpointDoc current,
+            io.tapstate.spi.store.PendingPipelineResume resume) {
+        if (!stillOriginalIntent.getAsBoolean()) return ConvergeResult.superseded();
+        try {
+            return switch (actuator.continueResume(resume)) {
+                case WAITING -> ConvergeResult.recovering(current);
+                case PROVED -> stillOriginalIntent.getAsBoolean() && state.acknowledgeResume(pipeline, resume)
+                        ? ConvergeResult.converged(current) : ConvergeResult.superseded();
+                case YIELD -> null;
+            };
+        } catch (TapstateException refused) {
+            if (refused.code() == IoError.WORKLOAD_CLAIM_FENCED || refused.code() == IoError.STORE_UNAVAILABLE
+                    || refused.code() == IoError.PIPELINE_INTENT_FENCED) return ConvergeResult.recovering(current);
+            return failedWith(pipeline, current, refused);
+        }
     }
 
     private ConvergeResult recoverLease(String pipelineId, CheckpointDoc current, long intentRevision,
@@ -416,13 +446,27 @@ public final class PipelineConverger {
         }
         for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
             PipelineState from = StateJson.parse(current.stateJson());
-            var transition = !rebuild && !purgeState && (target == PipelineState.PAUSED && from == PipelineState.RUNNING
-                    || target == PipelineState.RUNNING && from == PipelineState.PAUSED)
-                    ? actuator.resumeMetricTransition(from, target) : null;
-            CasOutcome outcome = transition == null
-                    ? state.compareAndSwap(pipelineId, current.epoch(), targetJson, clock.instant())
-                    : state.transitionMetrics(pipelineId, current.epoch(), targetJson, clock.instant(), transition);
+            Optional<io.tapstate.spi.store.PendingPipelineResume> pending = Optional.empty();
+            io.tapstate.spi.store.ResumeMetrics.Transition transition = null;
+            try {
+                if (requirePreparedState && from == PipelineState.PAUSED && target == PipelineState.RUNNING) {
+                    pending = actuator.prepareResume(current);
+                }
+                if (!rebuild && !purgeState && (target == PipelineState.PAUSED && from == PipelineState.RUNNING
+                        || target == PipelineState.RUNNING && from == PipelineState.PAUSED))
+                    transition = actuator.resumeMetricTransition(from, target);
+            } catch (TapstateException refused) {
+                return failedWith(pipelineId, current, refused);
+            }
+            CasOutcome outcome;
+            if (pending.isPresent()) outcome = state.acceptResume(pipelineId, current.epoch(), clock.instant(),
+                    transition, pending.orElseThrow());
+            else if (transition == null) outcome = state.compareAndSwap(pipelineId, current.epoch(), targetJson, clock.instant());
+            else outcome = state.transitionMetrics(pipelineId, current.epoch(), targetJson, clock.instant(), transition);
             if (outcome instanceof CasOutcome.Applied applied) {
+                if (pending.isPresent())
+                    return Objects.requireNonNullElseGet(continueResume(pipelineId, applied.next(), pending.orElseThrow()),
+                            () -> ConvergeResult.recovering(applied.next()));
                 if (stopBeforePublication && !purgeState) return ConvergeResult.converged(applied.next());
                 // Record first, then actuate: the store is the source of truth and Jet is subordinate, so the
                 // fenced write lands the intent durably before the job side is driven to match it.

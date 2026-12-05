@@ -174,6 +174,10 @@ final class PipelineActuationOwnership {
 
         /** Ends only the settled original tenure. Ambiguous release stays registered for readback. */
         StopRelease relinquishStopped(PipelineIntentScope scope, WorkloadClaimFence expected) {
+            return relinquishSettled(scope, expected, true);
+        }
+
+        private StopRelease relinquishSettled(PipelineIntentScope scope, WorkloadClaimFence expected, boolean singleMember) {
             if (Thread.currentThread() != thread || !pipeline.equals(scope.pipelineId()) || !admission.enter()) return null;
             try {
                 PendingRelease release;
@@ -183,7 +187,7 @@ final class PipelineActuationOwnership {
                             || passes.get(pipeline) != this || controls.containsKey(pipeline) || waitingControls.contains(pipeline)
                             || acquisitions.containsKey(pipeline) || pendingReleases.containsKey(pipeline) || state == null
                             || state.executionAdvancing || !scope.equals(state.scope) || state.claim == null
-                            || state.runMembers != null && !state.runMembers.equals(Set.of(owner.nodeId()))
+                            || singleMember && state.runMembers != null && !state.runMembers.equals(Set.of(owner.nodeId()))
                             || !owner.equals(expected.owner()) || !expected.equals(WorkloadClaimFence.from(state.claim))) return null;
                     // A dispatched worker takes this lease by CAS. Never race an in-flight renewal.
                     var lease = state.scopedLease.get();
@@ -204,6 +208,14 @@ final class PipelineActuationOwnership {
             }
         }
     }
+
+    /** The scoped actuator has already stopped the exact Job and its capture. */
+    boolean relinquishResumeOrigin(PipelineIntentScope scope, WorkloadClaimFence expected) {
+        Pass pass;
+        synchronized (this) { pass = passes.get(scope.pipelineId()); }
+        return pass != null && pass.relinquishSettled(scope, expected, false) != null;
+    }
+
     synchronized Pass enterPass(PipelineIntentScope scope) {
         if (closing || !accepts(scope) || controls.containsKey(scope.pipelineId()) || passes.containsKey(scope.pipelineId())
                 || advancing(scope.pipelineId())

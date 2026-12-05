@@ -1,5 +1,6 @@
 package io.tapstate.runtime.scheduler;
 
+import io.tapstate.core.lifecycle.CheckpointDoc;
 import java.util.Collection;
 
 /**
@@ -28,6 +29,8 @@ public interface RebuildAdmission {
 
     /** A profiled cluster resolves the orphan against durable execution history. */
     default Orphan orphan(String pipelineId) { return Orphan.ORDINARY; }
+
+    default Orphan orphan(String pipelineId, CheckpointDoc checkpoint) { return orphan(pipelineId); }
 
     default boolean durable() { return false; }
 

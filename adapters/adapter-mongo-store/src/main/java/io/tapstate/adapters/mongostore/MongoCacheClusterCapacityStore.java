@@ -11,13 +11,18 @@ import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.ClusterCapacity;
 import io.tapstate.spi.store.ClusterCapacityStore;
 import io.tapstate.spi.store.ClusterExecutionProfile;
+import io.tapstate.spi.store.ClusterMembershipStore.NativeMember;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
+import io.tapstate.spi.store.PendingPipelineResume;
+import io.tapstate.spi.store.WorkloadClaim;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimType;
 import org.bson.Document;
 
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -41,6 +46,13 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
     private static final String MEMBERS = "members";
     private static final String USAGE = "capacityUsage";
     private static final String REFUSAL = "lastCapacityRefusal";
+    private static final String SUBMITTED = "submitted";
+    private static final String START_INTENT = "startIntent";
+    private static final String COHORT = "nativeCohort";
+    private static final String RETIREMENT = "authorizationUntil";
+    private static final String RESUME_EPOCH = "acceptedResumeEpoch";
+    private static final String RESUME_AUTHORITY = "resumeAuthority";
+    private static final String RESUME_ISSUED = "resumeIssued";
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
 
@@ -73,8 +85,18 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
         return transaction(session -> reserve(session, scope, command, execution, members, demand));
     }
 
+    @Override public Optional<Refusal> reserve(PipelineIntentSnapshot intent, WorkloadClaimFence command,
+            long execution, List<String> members, ClusterCapacity demand) {
+        return transaction(session -> reserve(session, intent.scope(), command, execution, members, demand, intent));
+    }
+
     Optional<Refusal> reserve(ClientSession session, PipelineIntentScope scope, WorkloadClaimFence command,
             long execution, List<String> members, ClusterCapacity demand) {
+        return reserve(session, scope, command, execution, members, demand, null);
+    }
+
+    Optional<Refusal> reserve(ClientSession session, PipelineIntentScope scope, WorkloadClaimFence command,
+            long execution, List<String> members, ClusterCapacity demand, PipelineIntentSnapshot intent) {
         var planned = members.stream().sorted().toList();
         if (planned.isEmpty() || Set.copyOf(planned).size() != planned.size() || planned.stream().anyMatch(String::isBlank)
                 || execution < 1 || execution - 1 != command.executionGeneration() || demand.processors() == 0) throw fenced();
@@ -83,13 +105,34 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
         long generation = profile.getLong(PROFILE);
         if (generation < 1) throw fenced();
         requireCommittedMembers(session, command, planned, profile);
-        if (!new MongoCacheNativeCohort(database, business).qualify(session, profile, command.topologyRevision(), command, Set.copyOf(planned)))
+        var cohort = new MongoCacheNativeCohort(database, business)
+                .qualifiedMembers(session, profile, command.topologyRevision(), command, Set.copyOf(planned));
+        if (cohort.isEmpty())
             return Optional.of(new Refusal(scope.pipelineId(), null, "native-view-unproven"));
         requireActiveRoots(session);
         var original = history.requirePipeline(session, scope, preparation).capacity();
         var receipt = new Document(PROFILE, generation).append(EXECUTION, execution)
                 .append(MEMBERS, planned).append(DEMAND, new Document(demand.amounts()));
         if (MongoCacheNativeCohort.enabled(profile)) receipt.put("requiresRunningProof", true);
+        if (!cohort.orElseThrow().isEmpty()) receipt.put(COHORT, cohort.orElseThrow());
+        if (intent != null && receipt.containsKey(COHORT)) {
+            receipt.put(START_INTENT, new Document("revision", intent.intentRevision())
+                    .append("desired", MongoDesiredStore.toDocument(intent.desired())));
+            var pending = pending(session, scope);
+            if (pending != null) {
+                if (!pending.matches(pending.acceptedEpoch(), intent.intentRevision(), intent.desired())
+                        || pending.successor() != 0
+                        || command.executionGeneration() != pending.original().executionGeneration()) throw fenced();
+                var previous = original.get(SUBMITTED, Document.class);
+                if (previous == null || !WorkloadClaimDocuments.stored(pending.original()).equals(previous.get("authority"))
+                        || !Long.valueOf(pending.jobId()).equals(previous.get("job"))) throw fenced();
+                if (!authorizationRetired(command, pending.original(), previous.getDate(RETIREMENT),
+                        new MongoCacheNativeCohort(database, business).now(session))) {
+                    return Optional.of(new Refusal(scope.pipelineId(), null, "resume-authorization-pending"));
+                }
+                receipt.append(RESUME_EPOCH, pending.acceptedEpoch());
+            }
+        }
         var retained = reservation(original);
         if (retained != null && !retained.equals(receipt)) throw fenced();
         var used = occupancy(session, profile, original.get("_id"));
@@ -112,23 +155,237 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
     }
 
 
+    @Override public void recordSubmitted(PipelineIntentSnapshot intent, WorkloadClaimFence execution, long jobId) {
+        recordJob(intent.scope(), execution, jobId, false, intent);
+    }
+
     @Override public void recordRunning(PipelineIntentScope scope, WorkloadClaimFence execution, long jobId) {
+        recordJob(scope, execution, jobId, true, null);
+    }
+
+    private void recordJob(PipelineIntentScope scope, WorkloadClaimFence execution, long jobId, boolean running,
+            PipelineIntentSnapshot submittedIntent) {
         transaction(session -> {
             String preparation = fence(session, scope, execution);
-            var original = history.requirePipeline(session, scope, preparation).capacity();
+            var roots = history.requirePipeline(session, scope, preparation);
+            var original = roots.capacity();
             var retained = reservation(original);
             if (retained == null || !Long.valueOf(execution.executionGeneration()).equals(retained.get(EXECUTION)))
                 throw fenced();
-            var evidence = new Document(EXECUTION, execution.executionGeneration()).append("job", jobId)
+            if (retained.containsKey(RESUME_EPOCH) && (!Boolean.TRUE.equals(retained.get(RESUME_ISSUED))
+                    || !WorkloadClaimDocuments.stored(execution).equals(retained.get(RESUME_AUTHORITY)))) throw fenced();
+            var next = new Document(original);
+            var nativeJob = new Document(EXECUTION, execution.executionGeneration()).append("job", jobId)
                     .append(PROFILE, retained.get(PROFILE));
-            var saved = original.get("nativeRunning", Document.class);
-            if (saved != null && evidence.get(EXECUTION).equals(saved.get(EXECUTION)) && !evidence.equals(saved))
-                throw fenced();
-            if (!evidence.equals(saved))
-                history.replaceRoot(session, CACHE_CLUSTER_CAPACITY_OCCUPANCY, original,
-                        new Document(original).append("nativeRunning", evidence));
+            if (running) rememberJob(next, "nativeRunning", nativeJob);
+            var intent = retained.get(START_INTENT, Document.class);
+            if (intent == null && submittedIntent != null
+                    && Long.valueOf(submittedIntent.intentRevision()).equals(roots.queue().get("intentRevision"))
+                    && Long.valueOf(execution.executionGeneration()).equals(roots.queue().get("successor"))) {
+                intent = new Document("revision", submittedIntent.intentRevision())
+                        .append("desired", MongoDesiredStore.toDocument(submittedIntent.desired()));
+                next.put(RECEIPT, new Document(retained).append(START_INTENT, intent));
+            }
+            if (intent != null && retained.containsKey(COHORT)) {
+                rememberJob(next, SUBMITTED, new Document(nativeJob)
+                        .append("authority", WorkloadClaimDocuments.stored(execution))
+                        .append(START_INTENT, intent).append(COHORT, retained.get(COHORT)));
+            }
+            if (!next.equals(original)) history.replaceRoot(session, CACHE_CLUSTER_CAPACITY_OCCUPANCY, original, next);
             return null;
         });
+    }
+
+    private static void rememberJob(Document next, String field, Document evidence) {
+        var saved = next.get(field, Document.class);
+        if (saved != null && evidence.get(EXECUTION).equals(saved.get(EXECUTION)) && !evidence.equals(saved))
+            throw fenced();
+        next.put(field, evidence);
+    }
+
+    @Override public Optional<Submitted> submitted(PipelineIntentScope scope, WorkloadClaimFence command) {
+        return transaction(session -> {
+            var claim = CACHE_WORKLOAD_CLAIMS.on(database).find(session,
+                    WorkloadClaimDocuments.livePipeline(session, database, command)
+                            .append("pipelineScope", MongoPipelinePreparationFacts.scope(scope))
+                            .append("pipelinePreparation.phase", "PREPARED")).first();
+            if (claim == null) throw fenced();
+            var current = MongoWorkloadClaimStore.decodeStrict(claim);
+            var preparation = claim.get("pipelinePreparation", Document.class).getString("preparationId");
+            var profile = profile(session);
+            var capacity = history.requirePipeline(session, scope, preparation).capacity();
+            var saved = capacity.get(SUBMITTED, Document.class);
+            if (saved == null || !Long.valueOf(current.executionGeneration()).equals(saved.get(EXECUTION))
+                    || !profile.get(PROFILE).equals(saved.get(PROFILE))) return Optional.empty();
+            var authority = WorkloadClaimDocuments.readPipeline(saved.get("authority", Document.class));
+            if (!authority.key().equals(command.key()) || authority.executionGeneration() != current.executionGeneration()
+                    || current.contextExecutionGeneration() != current.executionGeneration()
+                    || authority.claimGeneration() != current.executionClaimGeneration()) return Optional.empty();
+            var intent = saved.get(START_INTENT, Document.class);
+            if (intent == null || !(intent.get("revision") instanceof Long revision) || revision <= 0
+                    || !(saved.get("job") instanceof Long job) || job == 0
+                    || !(intent.get("desired") instanceof Document desired)) return Optional.empty();
+            var cohort = saved.getList(COHORT, Document.class);
+            if (cohort == null) return Optional.empty();
+            var members = cohort.stream()
+                    .map(member -> new NativeMember(member.getString("node"), member.getString("boot"),
+                            member.getString("uuid"), member.getString("address"), null)).toList();
+            var savedIntent = MongoDesiredStore.toDesired(desired);
+            if (members.isEmpty() || members.stream().map(NativeMember::uuid).distinct().count() != members.size()
+                    || members.stream().map(NativeMember::nodeId).distinct().count() != members.size()
+                    || !savedIntent.pipelineId().equals(scope.pipelineId())
+                    || !Set.copyOf(members.stream().map(NativeMember::nodeId).toList())
+                            .equals(current.executionNodeIds())) return Optional.empty();
+            boolean retired = authorizationRetired(command, authority, saved.getDate(RETIREMENT),
+                    new MongoCacheNativeCohort(database, business).now(session));
+            boolean jobRetired = saved.get(EXECUTION).equals(capacity.get("lastExecutionGeneration"));
+            return Optional.of(new Submitted(revision, savedIntent, authority,
+                    saved.getLong(PROFILE), job, members, jobRetired, retired));
+        });
+    }
+
+    private static boolean authorizationRetired(WorkloadClaimFence current, WorkloadClaimFence original,
+            Date deadline, Date now) {
+        return (!original.owner().equals(current.owner()) || original.claimGeneration() != current.claimGeneration())
+                && deadline != null && !deadline.after(now);
+    }
+
+    private PendingPipelineResume pending(ClientSession session, PipelineIntentScope scope) {
+        return MongoPendingPipelineResume.read(new MongoCachePipelineAccess(client, database, scope, null, active)
+                .stateRow(session));
+    }
+
+    void bindResumeAllocation(ClientSession session, PipelineIntentScope scope, WorkloadClaimFence execution,
+            PendingPipelineResume accepted) {
+        String preparation = fence(session, scope, execution);
+        var row = history.requirePipeline(session, scope, preparation).capacity();
+        var reservation = resumeReservation(row, execution, accepted);
+        if (reservation == null || reservation.containsKey(RESUME_AUTHORITY)) throw fenced();
+        var bound = new Document(reservation).append(RESUME_AUTHORITY, WorkloadClaimDocuments.stored(execution))
+                .append(RESUME_ISSUED, false);
+        history.replaceRoot(session, CACHE_CLUSTER_CAPACITY_OCCUPANCY, row, new Document(row).append(RECEIPT, bound));
+    }
+
+    @Override public boolean prepareResumeSuccessor(PipelineIntentScope scope, WorkloadClaimFence command,
+            PendingPipelineResume accepted, List<String> members) {
+        return transaction(session -> {
+            String preparation = fence(session, scope, command);
+            var row = history.requirePipeline(session, scope, preparation).capacity();
+            var current = pending(session, scope);
+            var reservation = resumeReservation(row, command, accepted);
+            if (current == null || !current.equals(accepted) || reservation == null
+                    || !Boolean.FALSE.equals(reservation.get(RESUME_ISSUED))) return false;
+            var profile = profile(session);
+            if (!profile.get(PROFILE).equals(reservation.get(PROFILE))) return false;
+            var nativeView = new MongoCacheNativeCohort(database, business);
+            var cohort = nativeView.qualifiedMembers(session, profile, command.topologyRevision(), command, Set.copyOf(members));
+            if (cohort.isEmpty() || !reservation.get(COHORT).equals(cohort.orElseThrow()))
+                return false;
+            var admitted = WorkloadClaimDocuments.readPipeline(reservation.get(RESUME_AUTHORITY, Document.class));
+            if (admitted.equals(command)) return true;
+            if (!admitted.key().equals(command.key()) || admitted.executionGeneration() != command.executionGeneration()
+                    || admitted.topologyRevision() > command.topologyRevision()) return false;
+            if (admitted.owner().equals(command.owner()) && admitted.claimGeneration() == command.claimGeneration()) {
+                history.replaceRoot(session, CACHE_CLUSTER_CAPACITY_OCCUPANCY, row, new Document(row).append(RECEIPT,
+                        new Document(reservation).append(RESUME_AUTHORITY, WorkloadClaimDocuments.stored(command))));
+                return true;
+            }
+            var until = reservation.getDate(RETIREMENT);
+            if (until == null || until.after(nativeView.now(session))
+                    || admitted.claimGeneration() >= command.claimGeneration()) return false;
+            var claim = CACHE_WORKLOAD_CLAIMS.on(database).updateOne(session,
+                    WorkloadClaimDocuments.livePipeline(session, database, command)
+                            .append("contextExecutionGeneration", command.executionGeneration())
+                            .append("executionClaimGeneration", admitted.claimGeneration()),
+                    new Document("$set", new Document("executionClaimGeneration", command.claimGeneration())));
+            if (claim.getMatchedCount() != 1) throw fenced();
+            var next = new Document(reservation).append(RESUME_AUTHORITY, WorkloadClaimDocuments.stored(command));
+            next.remove(RETIREMENT);
+            history.replaceRoot(session, CACHE_CLUSTER_CAPACITY_OCCUPANCY, row, new Document(row).append(RECEIPT, next));
+            return true;
+        });
+    }
+
+    @Override public boolean resumeSuccessorUnissued(PipelineIntentScope scope, WorkloadClaimFence command,
+            PendingPipelineResume accepted) {
+        return transaction(session -> {
+            var claim = CACHE_WORKLOAD_CLAIMS.on(database).find(session, WorkloadClaimDocuments.livePipeline(session, database, command)
+                    .append("pipelineScope", MongoPipelinePreparationFacts.scope(scope))
+                    .append("pipelinePreparation.phase", "PREPARED")).first();
+            if (claim == null) return false;
+            var preparation = claim.get("pipelinePreparation", Document.class).getString("preparationId");
+            var row = history.requirePipeline(session, scope, preparation).capacity();
+            var receipt = resumeReservation(row, command, accepted);
+            return receipt != null && Boolean.FALSE.equals(receipt.get(RESUME_ISSUED));
+        });
+    }
+
+    @Override public boolean issueResumeSubmission(PipelineIntentScope scope, WorkloadClaimFence command,
+            PendingPipelineResume accepted) {
+        return transaction(session -> {
+            String preparation = fence(session, scope, command);
+            var row = history.requirePipeline(session, scope, preparation).capacity();
+            var current = pending(session, scope);
+            var reservation = resumeReservation(row, command, accepted);
+            if (current == null || !current.equals(accepted) || reservation == null
+                    || !Boolean.FALSE.equals(reservation.get(RESUME_ISSUED))
+                    || !WorkloadClaimDocuments.stored(command).equals(reservation.get(RESUME_AUTHORITY))) return false;
+            history.replaceRoot(session, CACHE_CLUSTER_CAPACITY_OCCUPANCY, row, new Document(row).append(RECEIPT,
+                    new Document(reservation).append(RESUME_ISSUED, true)));
+            return true;
+        });
+    }
+
+    @Override public boolean repairResumeSubmission(PipelineIntentScope scope, WorkloadClaimFence reader,
+            PendingPipelineResume accepted, WorkloadClaimFence issuer, long jobId) {
+        return transaction(session -> {
+            String preparation = fence(session, scope, reader);
+            var row = history.requirePipeline(session, scope, preparation).capacity();
+            var reservation = resumeReservation(row, reader, accepted);
+            if (jobId == 0 || reservation == null || !accepted.equals(pending(session, scope))
+                    || !Boolean.TRUE.equals(reservation.get(RESUME_ISSUED))
+                    || !WorkloadClaimDocuments.stored(issuer).equals(reservation.get(RESUME_AUTHORITY))) return false;
+            var saved = new Document(EXECUTION, issuer.executionGeneration()).append("job", jobId)
+                    .append(PROFILE, reservation.get(PROFILE)).append("authority", WorkloadClaimDocuments.stored(issuer))
+                    .append(START_INTENT, reservation.get(START_INTENT)).append(COHORT, reservation.get(COHORT));
+            if (reservation.containsKey(RETIREMENT)) saved.append(RETIREMENT, reservation.get(RETIREMENT));
+            var next = new Document(row);
+            rememberJob(next, SUBMITTED, saved);
+            if (!next.equals(row)) history.replaceRoot(session, CACHE_CLUSTER_CAPACITY_OCCUPANCY, row, next);
+            return true;
+        });
+    }
+
+    private static Document resumeReservation(Document row, WorkloadClaimFence execution, PendingPipelineResume accepted) {
+        var reservation = reservation(row);
+        if (reservation == null || !Long.valueOf(accepted.acceptedEpoch()).equals(reservation.get(RESUME_EPOCH))
+                || !Long.valueOf(execution.executionGeneration()).equals(reservation.get(EXECUTION))
+                || !Long.valueOf(accepted.profileGeneration()).equals(reservation.get(PROFILE))) return null;
+        var intent = reservation.get(START_INTENT, Document.class);
+        return intent != null && Long.valueOf(accepted.intentRevision()).equals(intent.get("revision"))
+                && MongoDesiredStore.toDocument(accepted.intent()).equals(intent.get("desired")) ? reservation : null;
+    }
+
+    /** Retains the last server-issued promise when the pipeline lease is actually relinquished. */
+    void noteAuthorizationEnd(ClientSession session, PipelineIntentScope scope, WorkloadClaim original,
+            String preparation) {
+        var row = history.requirePipeline(session, scope, preparation).capacity();
+        var next = new Document(row);
+        noteDeadline(next, SUBMITTED, "authority", original);
+        noteDeadline(next, RECEIPT, RESUME_AUTHORITY, original);
+        if (!next.equals(row)) history.replaceRoot(session, CACHE_CLUSTER_CAPACITY_OCCUPANCY, row, next);
+    }
+
+    private static void noteDeadline(Document row, String field, String owner, WorkloadClaim original) {
+        var job = row.get(field, Document.class);
+        if (job == null || !Long.valueOf(original.executionGeneration()).equals(job.get(EXECUTION))
+                || !(job.get(owner) instanceof Document identity)) return;
+        var authority = WorkloadClaimDocuments.readPipeline(identity);
+        if (!authority.owner().equals(original.owner()) || authority.claimGeneration() != original.claimGeneration()) return;
+        var observedDeadline = Date.from(original.leaseUntil());
+        var saved = job.getDate(RETIREMENT);
+        if (saved == null || observedDeadline.after(saved))
+            row.put(field, new Document(job).append(RETIREMENT, observedDeadline));
     }
 
     @Override public void release(PipelineIntentScope scope, WorkloadClaimFence command, long execution) {

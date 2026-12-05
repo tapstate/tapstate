@@ -168,42 +168,47 @@ final class MongoCacheNativeCohort {
     }
 
     boolean qualify(ClientSession session, Document profile, long revision, WorkloadClaimFence requester, Set<String> planned) {
-        if (!enabled(profile)) return true;
+        return qualifiedMembers(session, profile, revision, requester, planned).isPresent();
+    }
+
+    java.util.Optional<List<Document>> qualifiedMembers(ClientSession session, Document profile, long revision,
+            WorkloadClaimFence requester, Set<String> planned) {
+        if (!enabled(profile)) return java.util.Optional.of(List.of());
         var membership = CACHE_CLUSTER_MEMBERSHIP.on(database).find(session, new Document("_id", scope.clusterId())
                 .append("cacheScope", MongoValidationControlStore.scope(scope)).append("phase", "COMMITTED")
                 .append("revision", revision)).first();
-        if (membership == null) return false;
+        if (membership == null) return java.util.Optional.empty();
         var committed = Set.copyOf(membership.getList("activeNodeIds", String.class));
         int minimum = MongoCacheClusterCapacityStore.singleSurvivorProfile(profile) ? 1 : committed.size() / 2 + 1;
         if (planned.size() < minimum || !committed.containsAll(planned) || !planned.contains(requester.owner().nodeId()))
-            return false;
+            return java.util.Optional.empty();
         var now = now(session);
         var publisher = CACHE_CLUSTER_NODE_REGISTRY.on(database).find(session,
                 new Document("_id", new Document("nodeId", requester.owner().nodeId()))
                         .append("bootId", requester.owner().bootId()).append("profileGeneration", profile.getLong("profileGeneration"))).first();
-        if (publisher == null) return false;
+        if (publisher == null) return java.util.Optional.empty();
         var ownerView = validView(publisher, profile, revision, now);
-        if (ownerView == null) return false;
+        if (ownerView == null) return java.util.Optional.empty();
         var expected = ownerView.get("content", Document.class);
         var members = expected.getList("members", Document.class);
         var actual = members.stream().map(member -> member.getString("node")).collect(java.util.stream.Collectors.toUnmodifiableSet());
-        if (!planned.equals(actual)) return false;
+        if (!planned.equals(actual)) return java.util.Optional.empty();
         var peers = new ArrayList<Peer>();
         for (var member : members) {
             var peer = peer(session, profile, member, now);
-            if (peer == null) return false;
+            if (peer == null) return java.util.Optional.empty();
             var view = validView(peer.registry(), profile, revision, now);
             if (view == null || !expected.equals(view.get("content"))
                     || !WorkloadClaimDocuments.stored(WorkloadClaimFence.from(MongoWorkloadClaimStore.decodeStrict(peer.claim())))
-                            .equals(view.get("publisher"))) return false;
+                            .equals(view.get("publisher"))) return java.util.Optional.empty();
             peers.add(peer);
         }
         for (var peer : peers) {
-            if (!protect(session, peer, true)) return false;
+            if (!protect(session, peer, true)) return java.util.Optional.empty();
         }
         if (CACHE_CLUSTER_MEMBERSHIP.on(database).updateOne(session, membership,
                 new Document("$inc", new Document("nativeQualificationFence", 1L))).getMatchedCount() != 1) throw fenced();
-        return true;
+        return java.util.Optional.of(members);
     }
 
     private Document validView(Document node, Document profile, long revision, Date now) {
@@ -263,7 +268,7 @@ final class MongoCacheNativeCohort {
         if (CACHE_CLUSTER_NODE_REGISTRY.on(database).replaceOne(session, previous, next).getMatchedCount() != 1) throw fenced();
     }
 
-    private Date now(ClientSession session) {
+    Date now(ClientSession session) {
         var row = CACHE_CLUSTER_EXECUTION_PROFILES.on(database).aggregate(session, List.of(
                 new Document("$match", new Document("_id", scope.clusterId())),
                 new Document("$project", new Document("at", "$$NOW")))).first();

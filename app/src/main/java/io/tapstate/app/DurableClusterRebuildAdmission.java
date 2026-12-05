@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.runtime.engine.Engine;
 import io.tapstate.runtime.scheduler.RebuildAdmission;
@@ -56,6 +57,15 @@ final class DurableClusterRebuildAdmission implements RebuildAdmission {
 
     boolean awaitingProof(PipelineConvergencePass pass) { return pass.claim().equals(starting.get(pass.scope())); }
 
+    /** A same-intent recovery item keeps its admission even when a caller reaches ordinary start directly. */
+    boolean permitsOrdinaryStart(PipelineConvergencePass pass) {
+        pass.requireCurrentIntent();
+        if (queue.read(pass.scope()).filter(item -> item.intentRevision() == pass.intent().intentRevision()
+                && item.state() != State.RECOVERED).isPresent()) return false;
+        queue.cancelObsolete(pass.intent(), pass.claim());
+        return true;
+    }
+
     void startupProved(PipelineConvergencePass pass) {
         if (queue.result(pass.intent(), pass.claim(), true, null, backoff()))
             starting.remove(pass.scope(), pass.claim());
@@ -85,14 +95,15 @@ final class DurableClusterRebuildAdmission implements RebuildAdmission {
                 }).orElse(false);
             }
 
-            @Override public Orphan orphan(String pipelineId) {
+            @Override public Orphan orphan(String pipelineId, CheckpointDoc checkpoint) {
                 if (pass.claim().executionGeneration() == 0) return Orphan.ORDINARY;
                 var item = current(pass);
                 if (item.isEmpty() || item.orElseThrow().state() == State.RECOVERED) {
                     item = queue.discover(pass.intent(), pass.claim(), Cause.FULL_CLUSTER_RESTART);
                     if (item.isEmpty() && memberLoss(pass)) item = queue.discover(pass.intent(), pass.claim(), Cause.MEMBER_LOSS);
                 }
-                if (item.isEmpty()) return pass.displacedExecution() == 0 ? Orphan.ORDINARY : Orphan.WAIT;
+                if (item.isEmpty()) return pass.displacedExecution() == 0 || acceptedStampedStart(pass, checkpoint)
+                        ? Orphan.ORDINARY : Orphan.WAIT;
                 var value = item.orElseThrow();
                 if (!awaitsStart(value)) return Orphan.WAIT;
                 pass.recovering(value);
@@ -107,6 +118,14 @@ final class DurableClusterRebuildAdmission implements RebuildAdmission {
                 starting.remove(pass.scope(), pass.claim());
             }
         };
+    }
+
+    static boolean acceptedStampedStart(PipelineConvergencePass pass, CheckpointDoc checkpoint) {
+        var desired = pass.intent().desired();
+        Long stamp = desired.rebuiltAtStateEpoch();
+        return desired.targetState() == PipelineState.RUNNING && desired.reassemble() && !desired.purgeState()
+                && stamp != null && checkpoint.epoch() > 0 && stamp == checkpoint.epoch() - 1
+                && io.tapstate.core.lifecycle.StateJson.parse(checkpoint.stateJson()) == PipelineState.RUNNING;
     }
 
     private boolean currentJobRunning(PipelineConvergencePass pass) {

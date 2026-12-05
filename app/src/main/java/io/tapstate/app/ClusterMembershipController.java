@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -104,10 +105,7 @@ final class ClusterMembershipController implements AutoCloseable {
 
     private void publish(java.util.Collection<com.hazelcast.cluster.Member> sample) {
         if (sample.stream().noneMatch(peer -> peer.getAttribute(ClusterMembershipGate.PROFILE_HASH_ATTRIBUTE) != null)) return;
-        var members = sample.stream().map(peer -> new ClusterMembershipStore.NativeMember(
-                peer.getAttribute(ClusterMembershipGate.NODE_ID_ATTRIBUTE),
-                peer.getAttribute(ClusterMembershipGate.BOOT_ID_ATTRIBUTE), peer.getUuid().toString(),
-                peer.getAddress().toString(), peer.getAttribute(ClusterMembershipGate.CONTROL_URL_ATTRIBUTE))).toList();
+        var members = nativeMembers(sample);
         var local = member.getCluster().getLocalMember().getUuid().toString();
         if (members.stream().filter(peer -> peer.uuid().equals(local)).count() != 1
                 || members.stream().map(ClusterMembershipStore.NativeMember::uuid).distinct().count() != members.size()
@@ -118,6 +116,26 @@ final class ClusterMembershipController implements AutoCloseable {
         } catch (RuntimeException unavailable) {
             LOG.debug("Could not publish this member's complete native observation", unavailable);
         }
+    }
+
+    static List<ClusterMembershipStore.NativeMember> nativeMembers(java.util.Collection<com.hazelcast.cluster.Member> sample) {
+        return sample.stream().map(peer -> new ClusterMembershipStore.NativeMember(
+                peer.getAttribute(ClusterMembershipGate.NODE_ID_ATTRIBUTE),
+                peer.getAttribute(ClusterMembershipGate.BOOT_ID_ATTRIBUTE), peer.getUuid().toString(),
+                peer.getAddress().toString(), peer.getAttribute(ClusterMembershipGate.CONTROL_URL_ATTRIBUTE))).toList();
+    }
+
+    static boolean sameCohort(HazelcastInstance member, ClusterMembershipGate gate,
+            List<ClusterMembershipStore.NativeMember> original) {
+        var sample = member.getCluster().getMembers();
+        gate.requireCompatibleProfile(sample);
+        return original.size() == sample.size() && !original.isEmpty()
+                && cohortIds(original).equals(cohortIds(nativeMembers(sample)));
+    }
+
+    private static Set<List<String>> cohortIds(List<ClusterMembershipStore.NativeMember> members) {
+        return members.stream().map(member -> List.of(member.nodeId(), member.bootId(), member.uuid()))
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
 
     /**

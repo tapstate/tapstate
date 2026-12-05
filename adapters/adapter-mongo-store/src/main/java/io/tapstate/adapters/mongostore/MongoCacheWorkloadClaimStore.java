@@ -340,7 +340,12 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
         requireScope(original);
         var key = pipelineKey(original);
         return MongoCachePipelineStateStore.writeTransaction(client, original.pipelineId(), () -> transaction(true, original, (store, session) -> {
+            var previous = store.read(key);
             var acquired = store.acquireExisting(key, owner, topologyRevision, ttl);
+            if (acquired.acquired()) {
+                previous.filter(reading -> reading.claim().claimGeneration() < acquired.claim().claimGeneration())
+                        .ifPresent(reading -> noteAuthorizationEnd(session, original, reading.claim()));
+            }
             revokePriorNestWriter(session, original, acquired);
             return acquired;
         }));
@@ -545,9 +550,14 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
             if (knownRetiredPipeline(session, expected.key())) return false;
             var capture = expected.key().type() == WorkloadClaimType.CAPTURE ? captureClaim(session, expected.key()) : null;
             var retained = expected.key().type() == WorkloadClaimType.CAPTURE ? null : storedScope(session, expected.key());
+            var previous = retained != null && expected.executionGeneration() > 0
+                    ? store.read(expected.key()).filter(reading ->
+                            WorkloadClaimFence.from(expected).equals(WorkloadClaimFence.from(reading.claim())))
+                    : Optional.<WorkloadClaimReading>empty();
             boolean released = store.release(expected);
             if (released) touchProfileNode(session, expected);
             if (released && retained != null) {
+                previous.ifPresent(reading -> noteAuthorizationEnd(session, retained, reading.claim()));
                 fenceProgress(session, retained);
                 MongoLocalNestWrites.revoke(session, database, retained);
             }
@@ -567,6 +577,16 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
         if (released && expected.key().type() == WorkloadClaimType.CAPTURE)
             operations.srsAppendFences.closed(WorkloadClaimFence.from(expected));
         return released;
+    }
+
+    private void noteAuthorizationEnd(ClientSession session, PipelineIntentScope original, WorkloadClaim previous) {
+        if (previous.executionGeneration() == 0 || ProcessNodeSession.isProcessIdentity(previous)) return;
+        var row = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)
+                .find(session, new Document("_id", MongoWorkloadClaimStore.id(previous.key()))).first();
+        if (row == null || !(row.get("pipelinePreparation") instanceof Document prepared)
+                || !"PREPARED".equals(prepared.get("phase"))) return;
+        new MongoCacheClusterCapacityStore(client, database, scope, requireActive)
+                .noteAuthorizationEnd(session, original, previous, prepared.getString("preparationId"));
     }
     private boolean knownRetiredPipeline(ClientSession session, WorkloadClaimKey key) {
         if (key.type() != WorkloadClaimType.PIPELINE_ACTUATION) return false;
@@ -609,8 +629,8 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
                         var retained = storedScope(session, expected.key());
                         var access = new MongoCachePipelineAccess(client, database, retained, null, requireActive);
                         var row = access.state(session, true);
-                        access.updateState(session, row, MongoResumeMetrics.advance(row, WorkloadClaimFence.from(expected),
-                                WorkloadClaimFence.from(advanced.orElseThrow()), revision), false);
+                        access.updateState(session, row, resumeAfterAdvance(session, retained, row,
+                                expected, advanced.orElseThrow(), revision), false);
                         recordRecoveryAdvance(session, retained, expected, advanced.orElseThrow(), nodeIds);
                         MongoLocalNestWrites.revoke(session, database, retained);
                     }
@@ -622,8 +642,8 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
                 var access = new MongoCachePipelineAccess(client, database, retained, null, requireActive);
                 var state = access.stateRow(session);
                 access.requirePreparedClaim(advanced.row());
-                access.updateState(session, state, MongoResumeMetrics.advance(state, WorkloadClaimFence.from(expected),
-                        WorkloadClaimFence.from(advanced.claim()), revision), false);
+                access.updateState(session, state, resumeAfterAdvance(session, retained, state,
+                        expected, advanced.claim(), revision), false);
                 recordRecoveryAdvance(session, retained, expected, advanced.claim(), nodeIds);
                 MongoLocalNestWrites.revoke(session, database, retained);
                 return Optional.of(advanced.claim());
@@ -636,6 +656,20 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
                 fenceProgress(session, storedScope(session, expected.key()));
             return advanced;
         });
+    }
+
+    private Document resumeAfterAdvance(ClientSession session, PipelineIntentScope retained, Document row,
+            WorkloadClaim before, WorkloadClaim after, long revision) {
+        var original = WorkloadClaimFence.from(before);
+        var successor = WorkloadClaimFence.from(after);
+        var writes = MongoResumeMetrics.advance(row, original, successor, revision);
+        var pending = MongoPendingPipelineResume.read(row);
+        if (revision != 0 && pending != null) {
+            MongoPendingPipelineResume.advanced(row, writes, original, successor, revision);
+            new MongoCacheClusterCapacityStore(client, database, scope, requireActive)
+                    .bindResumeAllocation(session, retained, successor, pending);
+        }
+        return writes;
     }
     private void recordRecoveryAdvance(ClientSession session, PipelineIntentScope retained, WorkloadClaim before, WorkloadClaim after,
             Set<String> nodeIds) {

@@ -415,7 +415,8 @@ class MongoCacheClusterHistoryIT {
                 var waiting = preparedPipeline(original, "c-unknown-demand");
                 var completed = preparedPipeline(original, "d-completed");
                 var poisoned = preparedPipeline(original, "e-poisoned");
-                var entries = List.of(first, second, waiting, completed, poisoned);
+                var ordinary = preparedPipeline(original, "f-ordinary");
+                var entries = List.of(first, second, waiting, completed, poisoned, ordinary);
                 entries.forEach(item -> insertLegacyPipeline(db, item));
                 SystemCollections.CACHE_PIPELINE_STATE.on(db).updateOne(new Document("_id", completed.pipelineId()),
                         new Document("$set", new Document("stateJson", "COMPLETED")));
@@ -501,6 +502,7 @@ class MongoCacheClusterHistoryIT {
                 membership.publishNativeView(committed, observed, Duration.ofSeconds(2));
                 assertExpiredCohortIsRefused(client, db, business, WorkloadClaimFence.from(holder), nodes);
                 membership.publishNativeView(committed, observed, Duration.ofSeconds(40));
+                verifyOrdinarySubmissionAndResume(cache, business, claims, ordinary, node, peer, ttl, members, observed);
                 queue.coordinate(WorkloadClaimFence.from(holder), nodes, 1, Duration.ZERO);
                 assertThat(queue.ready(firstIntent, aFence, members, demand)).isTrue();
                 assertThat(queue.ready(secondIntent, bFence, members, demand)).isFalse();
@@ -547,6 +549,77 @@ class MongoCacheClusterHistoryIT {
                 db.drop();
             }
         }
+    }
+
+    private static void verifyOrdinarySubmissionAndResume(MongoCacheDomain cache, CacheBusinessScope business,
+            io.tapstate.spi.store.WorkloadClaimStore claims, PipelinePreparation ordinary, WorkloadOwner owner,
+            WorkloadOwner replacementOwner, Duration ttl, List<String> members,
+            List<io.tapstate.spi.store.ClusterMembershipStore.NativeMember> cohort) throws InterruptedException {
+        var scope = ordinary.scope();
+        var first = running(ordinary);
+        var previous = claims.acquirePipeline(scope, owner, 1, ttl).claim();
+        var capacity = cache.clusterCapacity(business);
+        var demand = new ClusterCapacity(1, 1, 1, 1, 1, 1);
+        assertThat(capacity.reserve(first, WorkloadClaimFence.from(previous), previous.executionGeneration() + 1,
+                members, demand)).isEmpty();
+        var job = claims.advanceExecution(previous, 1, Set.copyOf(members)).orElseThrow();
+        var original = WorkloadClaimFence.from(job);
+        capacity.recordSubmitted(first, original, 123);
+        var saved = capacity.submitted(scope, original).orElseThrow();
+        assertThat(saved.intentRevision()).isEqualTo(first.intentRevision());
+        assertThat(saved.intent()).isEqualTo(first.desired());
+        assertThat(saved.members()).containsExactlyInAnyOrderElementsOf(cohort);
+        assertThat(saved.authorizationRetired()).isFalse();
+
+        var state = cache.pipelineStates(scope, original, () -> {});
+        assertThat(state.compareAndSwap(scope.pipelineId(), 3, "PAUSED", java.time.Instant.now()))
+                .isInstanceOf(io.tapstate.core.lifecycle.CasOutcome.Applied.class);
+        var resumed = new PipelineIntentSnapshot(scope, first.intentRevision() + 2, first.desired());
+        var accepted = new io.tapstate.spi.store.PendingPipelineResume(5, resumed.intentRevision(), resumed.desired(),
+                original, saved.intent().revision(), saved.profileGeneration(), saved.jobId(), 456, saved.members(), true, 0);
+        assertThat(state.acceptResume(scope.pipelineId(), 4, java.time.Instant.now(), null, accepted))
+                .isInstanceOf(io.tapstate.core.lifecycle.CasOutcome.Applied.class);
+        assertThat(((io.tapstate.spi.store.StateStore.MetricReader) state).readForMetrics(scope.pipelineId()).orElseThrow().resume())
+                .isEqualTo(accepted);
+
+        capacity.release(scope, original, original.executionGeneration());
+        var plannedExecution = original.executionGeneration() + 1;
+        assertThat(capacity.reserve(resumed, original, plannedExecution, members, demand))
+                .hasValueSatisfying(refusal -> assertThat(refusal.dimension()).isEqualTo("resume-authorization-pending"));
+        var originRenewal = claims.renew(job, Duration.ofSeconds(5)).orElseThrow();
+        assertThat(claims.release(originRenewal)).isTrue();
+        var current = claims.acquirePipeline(scope, owner, 1, ttl).claim();
+        long reservationDeadline = System.nanoTime() + Duration.ofSeconds(8).toNanos();
+        while (capacity.reserve(resumed, WorkloadClaimFence.from(current), plannedExecution, members, demand).isPresent()) {
+            if (System.nanoTime() >= reservationDeadline) throw new AssertionError("the original execution did not retire");
+            Thread.sleep(50);
+        }
+        var next = claims.advanceResumeExecution(current, 1, Set.copyOf(members), resumed.intentRevision()).orElseThrow();
+        var execution = WorkloadClaimFence.from(next);
+        var advanced = accepted.withSuccessor(execution.executionGeneration());
+        assertThat(capacity.resumeSuccessorUnissued(scope, execution, advanced)).isTrue();
+        var renewed = claims.renew(next, Duration.ofSeconds(5)).orElseThrow();
+        assertThat(claims.release(renewed)).isTrue();
+        var takeover = WorkloadClaimFence.from(claims.acquirePipeline(scope, replacementOwner, 1, ttl).claim());
+        assertThat(takeover.executionGeneration()).isEqualTo(execution.executionGeneration());
+        assertThat(capacity.prepareResumeSuccessor(scope, takeover, advanced, members))
+                .as("the issued lease remains a promise until its original Mongo deadline").isFalse();
+        long deadline = System.nanoTime() + Duration.ofSeconds(8).toNanos();
+        while (!capacity.prepareResumeSuccessor(scope, takeover, advanced, members)) {
+            if (System.nanoTime() >= deadline) throw new AssertionError("the exact successor could not be adopted");
+            Thread.sleep(50);
+        }
+        var nextState = cache.pipelineStates(scope, takeover, () -> {});
+        assertThat(nextState.acknowledgeResume(scope.pipelineId(), accepted)).isFalse();
+        assertThat(capacity.issueResumeSubmission(scope, takeover, advanced)).isTrue();
+        assertThat(capacity.resumeSuccessorUnissued(scope, takeover, advanced)).isFalse();
+        assertThat(capacity.issueResumeSubmission(scope, takeover, advanced)).isFalse();
+        assertThat(capacity.repairResumeSubmission(scope, takeover, advanced, execution, 124)).isFalse();
+        assertThat(capacity.repairResumeSubmission(scope, takeover, advanced, takeover, 124)).isTrue();
+        assertThat(capacity.submitted(scope, takeover).orElseThrow().intentRevision()).isEqualTo(resumed.intentRevision());
+        assertThat(nextState.acknowledgeResume(scope.pipelineId(), advanced)).isTrue();
+        assertThat(nextState.read(scope.pipelineId()).orElseThrow().epoch()).isEqualTo(5);
+        capacity.release(scope, takeover, takeover.executionGeneration());
     }
 
     private static void assertExpiredCohortIsRefused(com.mongodb.client.MongoClient clock, com.mongodb.client.MongoDatabase db,

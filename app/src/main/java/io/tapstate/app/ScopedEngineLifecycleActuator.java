@@ -12,6 +12,8 @@ import io.tapstate.runtime.engine.OperatorRunManifest;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.ResumeMetrics;
+import io.tapstate.spi.store.ClusterMembershipStore.NativeMember;
+import io.tapstate.spi.store.PendingPipelineResume;
 import io.tapstate.runtime.scheduler.ObservationPublisher;
 import java.util.List;
 import io.tapstate.spi.store.WorkloadClaimFence;
@@ -38,7 +40,17 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             BiConsumer<PipelineConvergencePass,Optional<OperatorRunManifest>> rebuild,
             BiFunction<ExecutionFence,WorkloadClaimFence,ExecutionPlanRecorder> plans,
             java.util.function.Predicate<ExecutionFence> capturePreparationLease, PipelineConnectorExecutions connectorExecutions,
-            io.tapstate.spi.store.ClusterCapacityStore capacity, DurableClusterRebuildAdmission recovery) {
+            io.tapstate.spi.store.ClusterCapacityStore capacity, DurableClusterRebuildAdmission recovery,
+            java.util.function.Predicate<List<NativeMember>> sameCohort) {
+        Ports(Operators operators, Consumer<OperatorRunManifest> releaseHot,
+                BiConsumer<PipelineConvergencePass,Optional<OperatorRunManifest>> rebuild,
+                BiFunction<ExecutionFence,WorkloadClaimFence,ExecutionPlanRecorder> plans,
+                java.util.function.Predicate<ExecutionFence> capturePreparationLease,
+                PipelineConnectorExecutions connectorExecutions, io.tapstate.spi.store.ClusterCapacityStore capacity,
+                DurableClusterRebuildAdmission recovery) {
+            this(operators, releaseHot, rebuild, plans, capturePreparationLease, connectorExecutions, capacity, recovery,
+                    ignored -> false);
+        }
         Ports(Operators operators, Consumer<OperatorRunManifest> releaseHot,
                 BiConsumer<PipelineConvergencePass,Optional<OperatorRunManifest>> rebuild,
                 BiFunction<ExecutionFence,WorkloadClaimFence,ExecutionPlanRecorder> plans,
@@ -67,6 +79,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             Objects.requireNonNull(operators,"operators"); Objects.requireNonNull(releaseHot,"releaseHot");
             Objects.requireNonNull(rebuild,"rebuild"); Objects.requireNonNull(plans,"plans");
             Objects.requireNonNull(capturePreparationLease,"capturePreparationLease");
+            Objects.requireNonNull(sameCohort, "sameCohort");
         }
     }
     /** At most one unresolved submission per Pipeline in this assembly; no absence is inferred from a timeout. */
@@ -114,6 +127,8 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     private boolean recoveringSource;
     private long progressStartRevision;
     private Boolean coldResume;
+    private boolean stoppedForStampedStart;
+    private PendingPipelineResume activeResume;
     private Engine.OrdinaryResume ordinaryResume;
 
     ScopedEngineLifecycleActuator(PipelineConvergencePass pass,Engine engine,DagSource dags,
@@ -246,7 +261,8 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             pass.rebasedForStart(aligned);
             command = aligned;
         }
-        if (recovery != null && item == null) recovery.queue().cancelObsolete(pass.intent(), command);
+        if (recovery != null && item == null && (!recovery.permitsOrdinaryStart(pass) || !qualifiedStampedStart())) return;
+        boolean continuingAllocation = activeResume != null && activeResume.successor() != 0;
         progressStartRevision = progress.startRevision(pass.intent());
         StartupPrerequisites startup;
         DagSource.PlannedStart capacityPlan;
@@ -276,22 +292,34 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             pass.requireCurrentIntent();
             if (!recovery.queue().ready(pass.intent(), command, capacityPlan.members(), capacityPlan.capacityDemand())) return;
             pass.requireCurrentIntent();
-        } else {
+        } else if (!continuingAllocation && !stoppedForStampedStart) {
             stopPreviousStart();
         }
-        if (capacityPlan != null && item == null) {
+        if (continuingAllocation && !ports.capacity().prepareResumeSuccessor(pass.scope(), command, activeResume,
+                capacityPlan.members())) return;
+        if (capacityPlan != null && item == null && !continuingAllocation) {
             reservedExecution = Math.incrementExact(command.executionGeneration());
-            var refusal = ports.capacity().reserve(pass.scope(), command, reservedExecution, capacityPlan.members(),
-                    capacityPlan.capacityDemand().orElseThrow());
+            var demand = capacityPlan.capacityDemand().orElseThrow();
+            var refusal = recovery == null
+                    ? ports.capacity().reserve(pass.scope(), command, reservedExecution, capacityPlan.members(), demand)
+                    : ports.capacity().reserve(pass.intent(), command, reservedExecution, capacityPlan.members(), demand);
             if (refusal.isPresent()) {
-                if ("native-view-unproven".equals(refusal.orElseThrow().dimension())) return;
+                if (Set.of("native-view-unproven", "resume-authorization-pending")
+                        .contains(refusal.orElseThrow().dimension())) return;
                 ownership.startRefusedBeforeItsRun(pass.scope(), command);
                 throw capacityRefused(refusal.orElseThrow().dimension());
             }
         }
         PipelineActuationOwnership.Execution execution;
         try {
-            execution = advanceStartClaim(prepared, originalBeforeStart);
+            if (continuingAllocation) {
+                execution = new PipelineActuationOwnership.Execution(
+                        true, new ExecutionFence(pass.scope(), command), command.topologyRevision(), command);
+                bindExecution(prepared, originalBeforeStart, execution);
+            } else {
+                execution = advanceStartClaim(prepared, originalBeforeStart);
+                if (activeResume != null) activeResume = activeResume.withSuccessor(command.executionGeneration());
+            }
         } catch (RuntimeException | Error failure) {
             if (reservedExecution != 0 && command.executionGeneration() < reservedExecution) {
                 try { ports.capacity().release(pass.scope(), command, reservedExecution); }
@@ -310,7 +338,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             bindStartProgress(pipeline, startup);
             if (!prepareConnectorBindings(prepared)) {
                 if (item != null) throw recoveryPrerequisiteLost();
-                releaseCapacity();
+                if (activeResume == null) releaseCapacity();
                 return;
             }
             prepareOperatorDatabases(prepared);
@@ -319,7 +347,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             var members = planned.members();
             if (!openCapture(prepared, members)) {
                 if (item != null) throw recoveryPrerequisiteLost();
-                releaseCapacity();
+                if (activeResume == null) releaseCapacity();
                 return;
             }
             var built = buildAndRecordPlan(prepared, planned, members, execution, startup.shared());
@@ -328,6 +356,10 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             checkingStart = false;
             try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_JET_SUBMIT)) {
                 require();
+                if (activeResume != null) {
+                    pass.requireCurrentIntent();
+                    if (!ports.capacity().issueResumeSubmission(pass.scope(), command, activeResume)) return;
+                }
                 submissions.attempting(manifest); submissionAttempted = true;
                 run = during(PipelineRunStage.ENGINE_JOB_SUBMITTING,
                         () -> engine.submitRun(id(), built.dag(), prepared.capacity().mapDatabases(), prepared.capacity().settings(), manifest));
@@ -344,6 +376,38 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             }
             throw failed;
         }
+        if (ports.capacity() != null && recovery != null) {
+            try {
+                ports.capacity().recordSubmitted(pass.intent(), command, run.jobId());
+            } catch (TapstateException unavailable) {
+                // This Job already exists and may be serving. Re-observation can repair an unknown receipt.
+                if (unavailable.code() != IoError.STORE_UNAVAILABLE) throw unavailable;
+            }
+        }
+    }
+
+    private boolean qualifiedStampedStart() {
+        if (ports.capacity() == null || command.executionGeneration() == 0 || stoppedForStampedStart) return true;
+        var intent = pass.intent().desired();
+        if (intent.rebuiltAtStateEpoch() == null || !intent.reassemble() || intent.purgeState()) return true;
+        if (pass.state().read(id()).filter(checkpoint -> DurableClusterRebuildAdmission.acceptedStampedStart(pass, checkpoint))
+                .isEmpty()) return true;
+        var previous = ports.capacity().submitted(pass.scope(), command)
+                .orElseThrow(() -> capacityRefused("submitted-execution-unproven"));
+        return !previous.intent().equals(intent) && previous.authorizationRetired();
+    }
+
+    @Override public synchronized boolean continueStampedStart(io.tapstate.core.lifecycle.CheckpointDoc accepted) {
+        if (ports.capacity() == null || ports.recovery() == null || run == null || !isCurrentRun()
+                || !DurableClusterRebuildAdmission.acceptedStampedStart(pass, accepted)) return false;
+        var previous = ports.capacity().submitted(pass.scope(), command)
+                .filter(receipt -> receipt.jobId() == run.jobId()
+                        && original.equals(new ExecutionFence(pass.scope(), receipt.execution())))
+                .orElseThrow(() -> capacityRefused("submitted-execution-unproven"));
+        if (previous.intent().equals(pass.intent().desired()) || !ports.recovery().permitsOrdinaryStart(pass)) return false;
+        stop(id(), false);
+        start(id());
+        return true;
     }
 
     private TapstateException capacityRefused(String dimension) {
@@ -423,15 +487,20 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                     : ownership.beginExecution(pass.scope(), command));
             if (!execution.allowed()) throw fenced();
             pass.advancedSubmission(execution); command = execution.claimFence(); requireLocal();
-            original = execution.fence(); manifest = prepared.operatorPlan().orElseThrow().bind(original);
-            if (captures instanceof ScopedPipelineCaptureCoordinator scoped) {
-                if (recoveringSource) scoped.carryDirectRetries(originalBeforeStart, original);
-                else scoped.clearDirectRetries(pass.scope());
-            }
-            run = null; capture = boundCapture(original);
-            PipelineDiagnostics.execution(original);
+            bindExecution(prepared, originalBeforeStart, execution);
         }
         return execution;
+    }
+
+    private void bindExecution(DagSource.StartPreparation prepared, ExecutionFence originalBeforeStart,
+            PipelineActuationOwnership.Execution execution) {
+        original = execution.fence(); manifest = prepared.operatorPlan().orElseThrow().bind(original);
+        if (captures instanceof ScopedPipelineCaptureCoordinator scoped) {
+            if (recoveringSource) scoped.carryDirectRetries(originalBeforeStart, original);
+            else scoped.clearDirectRetries(pass.scope());
+        }
+        run = null; capture = boundCapture(original);
+        PipelineDiagnostics.execution(original);
     }
 
     private boolean shouldResumeExecution() {
@@ -705,6 +774,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         boolean requestedStop = pass.intent().desired().targetState() == PipelineState.STOPPED;
         try {
             stopOriginal(requestedStop);
+            stoppedForStampedStart = !requestedStop && !purge && pass.intent().desired().rebuiltAtStateEpoch() != null;
             if (ports.connectorExecutions() != null) ports.connectorExecutions().stopped(pass.intent(), command, this::require);
         } finally { if (purge) invalidated = true; }
         if (purge) rebuildStopped();
@@ -741,7 +811,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         var desired = pass.intent().desired();
         if (desired.reassemble() || desired.rebuiltAtStateEpoch() != null) return null;
         requireLocal();
-        boolean rebuild = capture == null || !capture.loadDelivered(id());
+        boolean rebuild = coldResume != null ? coldResume : capture == null || !capture.loadDelivered(id());
         coldResume = rebuild;
         ordinaryResume = rebuild ? null : pass.metricState().pauseCandidate(run.jobId())
                 .map(candidate -> run.prepareMetricResume(
@@ -769,6 +839,121 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         run.activateMetricResume(ordinaryResume);
         run.resume();
         require();
+    }
+
+    @Override public synchronized Optional<PendingPipelineResume> prepareResume(
+            io.tapstate.core.lifecycle.CheckpointDoc paused) {
+        var intent = pass.intent().desired();
+        if (ports.recovery() == null || ports.capacity() == null || intent.purgeState()
+                || intent.rebuiltAtStateEpoch() != null) return Optional.empty();
+        requireRead(id());
+        if (run == null || !isCurrentRun()) throw capacityRefused("submitted-execution-unproven");
+        var previous = ports.capacity().submitted(pass.scope(), command)
+                .filter(receipt -> receipt.jobId() == run.jobId()
+                        && original.equals(new ExecutionFence(pass.scope(), receipt.execution())))
+                .orElseThrow(() -> capacityRefused("submitted-execution-unproven"));
+        var nativeExecution = run.suspendedNativeExecution();
+        if (nativeExecution.isEmpty()) throw capacityRefused("paused-execution-unproven");
+        boolean recompile = intent.reassemble() || capture == null || !capture.loadDelivered(id())
+                || !ports.sameCohort().test(previous.members());
+        coldResume = recompile;
+        return Optional.of(new PendingPipelineResume(Math.incrementExact(paused.epoch()),
+                pass.intent().intentRevision(), intent, previous.execution(), previous.intent().revision(), previous.profileGeneration(),
+                previous.jobId(), nativeExecution.orElseThrow(), previous.members(), recompile, 0));
+    }
+
+    @Override public synchronized ResumeProgress continueResume(PendingPipelineResume accepted) {
+        requireId(id());
+        pass.requireCurrentIntent();
+        var profile = ports.capacity().view();
+        if (profile.isEmpty()) return ResumeProgress.WAITING;
+        if (profile.orElseThrow().profileGeneration() != accepted.profileGeneration()) return ResumeProgress.YIELD;
+        if (accepted.successor() > 0) return resumedSuccessor(accepted);
+        if (command.executionGeneration() != accepted.original().executionGeneration()) return ResumeProgress.YIELD;
+        boolean sameAuthority = command.owner().equals(accepted.original().owner())
+                && command.claimGeneration() == accepted.original().claimGeneration();
+        boolean exactJob = run != null && run.jobId() == accepted.jobId()
+                && new ExecutionFence(pass.scope(), accepted.original()).equals(original);
+        if (!exactJob || !command.equals(accepted.original()) || accepted.rebuild()
+                || !ports.sameCohort().test(accepted.members())) {
+            var previous = ports.capacity().submitted(pass.scope(), command)
+                    .filter(receipt -> receipt.execution().equals(accepted.original())
+                            && receipt.intent().revision().equals(accepted.originalRevision())
+                            && receipt.jobId() == accepted.jobId());
+            if (sameAuthority) {
+                if (exactJob) stopOriginal();
+                else if (previous.filter(io.tapstate.spi.store.ClusterCapacityStore.Submitted::jobRetired).isEmpty())
+                    return ResumeProgress.WAITING;
+                ownership.relinquishResumeOrigin(pass.scope(), command);
+                return ResumeProgress.WAITING;
+            }
+            if (previous.filter(io.tapstate.spi.store.ClusterCapacityStore.Submitted::authorizationRetired).isEmpty())
+                return ResumeProgress.WAITING;
+            if (run != null && !exactJob) throw capacityRefused("paused-execution-unproven");
+            coldResume = true;
+            activeResume = accepted;
+            start(id());
+            return ResumeProgress.WAITING;
+        }
+        if (run.status() == com.hazelcast.jet.core.JobStatus.SUSPENDED) {
+            if (run.suspendedNativeExecution().orElse(0) != accepted.nativeExecution())
+                throw capacityRefused("paused-execution-unproven");
+            if (ordinaryResume == null) {
+                var metrics = pass.metricState();
+                var binding = metrics.latestBinding();
+                if (binding != null && binding.revision() == accepted.intentRevision() && binding.fence().equals(command))
+                    ordinaryResume = run.prepareMetricResume(binding);
+            }
+            coldResume = false;
+            resume(id());
+            return ResumeProgress.WAITING;
+        }
+        return resumeProof(accepted, accepted.members(), true);
+    }
+
+    private ResumeProgress resumedSuccessor(PendingPipelineResume accepted) {
+        if (command.executionGeneration() != accepted.successor()) return ResumeProgress.YIELD;
+        var submitted = resumeSubmission(accepted);
+        if (run == null || !isCurrentRun()) {
+            if (submitted.isPresent()) return ResumeProgress.YIELD;
+            if (run != null && original != null && pass.scope().equals(original.scope())
+                    && original.executionGeneration() == accepted.successor()) {
+                var issuer = new WorkloadClaimFence(command.key(), new io.tapstate.spi.store.WorkloadOwner(
+                        original.ownerNodeId(), original.ownerBootId()), original.claimGeneration(),
+                        original.executionGeneration(), original.topologyRevision());
+                return ports.capacity().repairResumeSubmission(pass.scope(), command, accepted, issuer, run.jobId())
+                        ? ResumeProgress.YIELD : ResumeProgress.WAITING;
+            }
+            if (run != null && run.isCarryingAJob()) return ResumeProgress.WAITING;
+            if (!ports.capacity().resumeSuccessorUnissued(pass.scope(), command, accepted))
+                return ResumeProgress.WAITING;
+            activeResume = accepted;
+            start(id());
+            return ResumeProgress.WAITING;
+        }
+        if (submitted.isEmpty()) {
+            ports.capacity().recordSubmitted(pass.intent(), command, run.jobId());
+            submitted = resumeSubmission(accepted);
+        }
+        return submitted.filter(receipt -> receipt.jobId() == run.jobId())
+                .map(receipt -> resumeProof(accepted, receipt.members(), false)).orElse(ResumeProgress.WAITING);
+    }
+
+    private Optional<io.tapstate.spi.store.ClusterCapacityStore.Submitted> resumeSubmission(PendingPipelineResume accepted) {
+        return ports.capacity().submitted(pass.scope(), command)
+                .filter(receipt -> receipt.intentRevision() == accepted.intentRevision()
+                        && receipt.intent().equals(accepted.intent()) && receipt.profileGeneration() == accepted.profileGeneration());
+    }
+
+    private ResumeProgress resumeProof(PendingPipelineResume accepted, List<NativeMember> members, boolean sameJob) {
+        // The existing terminal path confirms bounded delivery and clears the marker with its own exact CAS.
+        if (run.failureFact().isPresent() || successfulBoundedJob(id())
+                || capture != null && capture.captureFailure(id()).isPresent()) return ResumeProgress.YIELD;
+        var expected = members.stream().map(NativeMember::address).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        boolean nativeReady = run.initializedAfter(accepted.nativeExecution(), sameJob, expected);
+        boolean ready = nativeReady && capture != null
+                && (capture.recoveryStreams(id()).isEmpty() || capture.recoverySourcesAccepted(id()));
+        return ready ? ResumeProgress.PROVED : ResumeProgress.WAITING;
     }
     @Override public synchronized Optional<SourceRecovery> recoverSource(
             String pipeline, java.util.function.BooleanSupplier currentIntent) {
