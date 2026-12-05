@@ -9,17 +9,21 @@ import io.tapstate.spi.sink.TargetKeyConstraints;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /** All values a row releases or acquires in its physical target, under proven simple equality. */
 final class SinkLaneClaims implements java.io.Serializable {
     private static final long serialVersionUID = 1L;
     record Key(String table, List<String> columns, List<Object> value) {}
-    record Row(Envelope event, Set<Key> keys, List<String> fences, String destination, boolean reserved, boolean tableOrdered) {}
+    record Row(Envelope event, String table, Set<Key> keys, List<String> fences, String destination,
+            boolean reserved, boolean tableOrdered) {}
 
     private final String node;
     private final SinkTarget target;
@@ -39,6 +43,39 @@ final class SinkLaneClaims implements java.io.Serializable {
         }
         secondary = List.copyOf(keys);
     }
+
+    static Map<String, SinkLaneClaims> prepare(String node, Map<String, SinkTarget> targets,
+            Map<String, TargetKeyConstraints> evidence) {
+        var byStream = new LinkedHashMap<String, SinkLaneClaims>();
+        var byTable = new HashMap<String, SinkLaneClaims>();
+        targets.forEach((stream, target) -> {
+            if (!target.keyed()) return;
+            var claims = new SinkLaneClaims(node, stream, target,
+                    evidence.getOrDefault(stream, TargetKeyConstraints.unknown()));
+            var previous = byTable.putIfAbsent(target.table(), claims);
+            if (previous != null && (!sharesSelectedKey(previous.target, target) || !claims.samePhysicalProof(previous))) {
+                throw unknownOrder(node, stream);
+            }
+            byStream.put(stream, claims);
+        });
+        return Map.copyOf(byStream);
+    }
+
+    static boolean sharesSelectedKey(SinkTarget first, SinkTarget next) {
+        return first.explicitMatchFields() && next.explicitMatchFields() && first.keyed()
+                && first.keyColumns().equals(next.keyColumns());
+    }
+
+    private boolean samePhysicalProof(SinkLaneClaims other) {
+        var indexes = Set.copyOf(constraints.uniqueKeys());
+        return constraints.exactScalarEquality() && other.constraints.exactScalarEquality()
+                && constraints.generatedDocumentIdentity() == other.constraints.generatedDocumentIdentity()
+                && indexes.equals(Set.copyOf(other.constraints.uniqueKeys()))
+                && indexes.stream().flatMap(List::stream).allMatch(column -> Objects.equals(
+                        constraints.fieldTypes().get(column), other.constraints.fieldTypes().get(column)));
+    }
+
+    String table() { return target.table(); }
 
     static void requireSelectedKey(String node, String stream, SinkTarget target, TargetKeyConstraints constraints) {
         List<String> columns = target.keyColumns();
@@ -128,7 +165,8 @@ final class SinkLaneClaims implements java.io.Serializable {
         }
         if (e.op() == Op.UPDATE && (hasId(e.before()) || hasId(e.after()))
                 && !java.util.Objects.equals(e.before().get("_id"), e.after().get("_id"))) throw unsupported(e);
-        return new Row(e, keys, List.copyOf(fences), RoutingKeys.writerLane(node, target, e, last), reserved, tableOrdered);
+        return new Row(e, table(), keys, List.copyOf(fences), RoutingKeys.writerLane(node, target, e, last),
+                reserved, tableOrdered);
     }
 
     private Collection<Map<String, Object>> images(Envelope e) {

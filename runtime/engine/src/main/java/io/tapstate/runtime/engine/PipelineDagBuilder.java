@@ -635,12 +635,17 @@ public final class PipelineDagBuilder {
             List<SelectedFilterBranches.Path> paths, PipelineChains chains, ExecutionShape shape,
             Map<String, SinkTarget> targets) {
         if (chains == null || !shape.isNative(sink.name()) || paths.size() != targets.size()
-                || !canCoordinateMoves(sink, targets)) return null;
-        // Each serial path preserves one raw source's order. Each physical table must have exactly one path.
+                || !(sink.writers() instanceof PreparesTargets preparation) || !preparation.supportsParallelKeyMoves()) return null;
+        // Each serial path preserves one raw source's order. Shared tables need the same ordered match key.
         var streams = new LinkedHashSet<String>();
         paths.forEach(path -> streams.addAll(chains.of(path.source())));
         if (!streams.equals(targets.keySet())) return null;
-        return new SourcePreflightStart.Target(sink.name(), targets, (PreparesTargets) sink.writers());
+        var byTable = new HashMap<String, SinkTarget>();
+        for (var target : targets.values()) {
+            var previous = byTable.putIfAbsent(target.table(), target);
+            if (previous != null && !SinkLaneClaims.sharesSelectedKey(previous, target)) return null;
+        }
+        return new SourcePreflightStart.Target(sink.name(), targets, preparation);
     }
 
     private static void bindSourcePreflights(DAG dag, PipelineResource pipeline, Set<String> rawSources, List<SinkNode> sinks,

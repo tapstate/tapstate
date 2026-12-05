@@ -14,14 +14,13 @@ import io.tapstate.spi.sink.TargetKeyConstraints;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
-/** Orders moves before the first row-key fan-out of a direct copy. All CDC for a physical table enters in FIFO order. */
+/** Orders moves before row-key fan-out, with one dispatcher receiving all CDC for a physical table. */
 final class SinkLaneRouter extends AbstractProcessor implements Staged {
     private StageTimer timer = StageTimer.none(Stage.SINK);
     private static final int MAX_HELD = 32;
@@ -37,7 +36,7 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
     }
 
     private final Set<String> spread;
-    private final Map<String, SinkLaneClaims> claims = new HashMap<>();
+    private final Map<String, SinkLaneClaims> claims;
     private final List<SinkLaneClaims.Row> waiting = new ArrayList<>();
     private final List<Pending> active = new ArrayList<>();
     private final ArrayDeque<Output> outbound = new ArrayDeque<>();
@@ -49,10 +48,7 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
     SinkLaneRouter(String node, Map<String, SinkTarget> targets, Map<String, TargetKeyConstraints> evidence,
             ChainAxes axes, Map<Integer, List<String>> chains) {
         spread = SinkRouter.spreadStreamsOf(targets);
-        targets.forEach((stream, target) -> {
-            if (target.keyed()) claims.put(stream, new SinkLaneClaims(node, stream, target,
-                    evidence.getOrDefault(stream, TargetKeyConstraints.unknown())));
-        });
+        claims = SinkLaneClaims.prepare(node, targets, evidence);
         bounds = axes == null ? null : new LevelBounds(chains, axes, this::lowestHeld);
     }
 
@@ -97,18 +93,17 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
         if (domain == null) return send(SinkRouter.BY_KEY, row);
         boolean reserve = domain.requiresReservation(row);
         // Key-stable updates remain plain rows on their usual writer edge.
-        if (!reserve && !hasPending(row.src())) return send(SinkRouter.BY_KEY, row);
+        if (!reserve && !hasPending(domain.table())) return send(SinkRouter.BY_KEY, row);
         if (active.size() + waiting.size() >= MAX_HELD) return false;
         waiting.add(domain.describe(row, reserve));
         pump();
         return true;
     }
 
-    // Each coordinated stream is the only direct source for its physical target.
-    private boolean hasPending(String stream) {
+    private boolean hasPending(String table) {
         if (active.isEmpty() && waiting.isEmpty()) return false;
-        for (var move : active) if (move.row.event().src().equals(stream)) return true;
-        for (var row : waiting) if (row.event().src().equals(stream)) return true;
+        for (var move : active) if (move.row.table().equals(table)) return true;
+        for (var row : waiting) if (row.table().equals(table)) return true;
         return false;
     }
 
@@ -131,8 +126,8 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
         if (!flush()) return false;
         if (active.isEmpty() && waiting.isEmpty()) return true;
         Set<SinkLaneClaims.Key> blocked = new HashSet<>();
-        Set<String> pendingStreams = new HashSet<>();
-        Set<String> orderedStreams = new HashSet<>();
+        Set<String> pendingTables = new HashSet<>();
+        Set<String> orderedTables = new HashSet<>();
         for (var it = active.iterator(); it.hasNext();) {
             var move = it.next();
             if (move.applied != null && replies.take(move.applied)) {
@@ -142,7 +137,7 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
             }
             if (System.nanoTime() - move.started >= ACK_TIMEOUT) throw SinkLaneAcks.unconfirmed();
             blocked.addAll(move.row.keys());
-            holdStream(move.row, pendingStreams, orderedStreams);
+            holdTable(move.row, pendingTables, orderedTables);
             move.fences.removeIf(replies::take);
             if (move.fences.isEmpty() && move.applied == null) {
                 move.applied = replies.reserve();
@@ -151,11 +146,11 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
         }
         for (var it = waiting.iterator(); it.hasNext();) {
             var row = it.next();
-            String stream = row.event().src();
-            if (orderedStreams.contains(stream) || (row.tableOrdered() && pendingStreams.contains(stream))
+            String table = row.table();
+            if (orderedTables.contains(table) || (row.tableOrdered() && pendingTables.contains(table))
                     || !Collections.disjoint(blocked, row.keys())) {
                 blocked.addAll(row.keys());
-                holdStream(row, pendingStreams, orderedStreams);
+                holdTable(row, pendingTables, orderedTables);
                 continue;
             }
             it.remove();
@@ -163,7 +158,7 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
                 var move = new Pending(row);
                 active.add(move);
                 blocked.addAll(row.keys());
-                holdStream(row, pendingStreams, orderedStreams);
+                holdTable(row, pendingTables, orderedTables);
                 for (var lane : row.fences()) {
                     var ticket = replies.reserve();
                     move.fences.add(ticket);
@@ -177,10 +172,9 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
         return flush();
     }
 
-    private static void holdStream(SinkLaneClaims.Row row, Set<String> pending, Set<String> ordered) {
-        String stream = row.event().src();
-        pending.add(stream);
-        if (row.tableOrdered()) ordered.add(stream);
+    private static void holdTable(SinkLaneClaims.Row row, Set<String> pending, Set<String> ordered) {
+        pending.add(row.table());
+        if (row.tableOrdered()) ordered.add(row.table());
     }
 
     private void enqueue(Object item) {

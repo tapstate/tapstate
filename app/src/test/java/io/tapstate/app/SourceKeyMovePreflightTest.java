@@ -582,6 +582,77 @@ class SourceKeyMovePreflightTest {
         return Map.of("id", 1L, "tenant", tenant, "order_no", number, "email", email, "first", visible);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void nativeProjectionKeepsTwoInputsToTheSameTableInConflictOrder(boolean confirmed) throws Exception {
+        var fixture = new Fixture();
+        var run = new NativeProjectionRun();
+        nativeProjection = run;
+        var frontier = new FrontierBinding(Map.of("input", "orders", "archive", "archive"));
+        var axes = frontier.axes();
+        byte ordersAxis = axes.axisOf("orders");
+        byte archiveAxis = axes.axisOf("archive");
+        var orders = fixture.feed("input", "orders", List.of("id"),
+                order -> new Watermark(FrontierOrders.pack("orders", order), ordersAxis));
+        orders.append(List.of(nativeUpdate(1, nativeImage("A", 10, "old", true),
+                nativeImage("A", 11, "new", true))));
+        var archive = fixture.feed("archive", "archive", List.of("id"),
+                order -> new Watermark(FrontierOrders.pack("archive", order), archiveAxis));
+        var union = Step.inline("merge", FromClause.list(FromRef.literal("input"), FromRef.literal("archive")),
+                new TransformBody.Union(), null);
+        var filter = Step.inline("visible", FromClause.list(FromRef.literal("merge")),
+                new TransformBody.Filter("after.first == true"), null);
+        var map = Step.inline("map", FromClause.list(FromRef.literal("visible")),
+                new TransformBody.MapProjection(Map.of("external_id", FieldRule.rename("order_no"))), null);
+        var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input"), SourceRef.bare("archive")),
+                List.of(union, filter, map), null, new ServeBlock.Inline(null, FromClause.list(FromRef.literal("map")),
+                        List.of(new SyncElement("s", "target", null, null, null)), null, null), null, null);
+        var sources = Map.of("input", orders.supplier(), "archive", archive.supplier());
+        var bindings = new DagBindings(sources::get, step -> StoreBackedDagSource.transformPort(step, List.of()),
+                element -> new NativeFilterTargetFactory(List.of("orders", "archive")),
+                ref -> List.of(((FromRef.Literal) ref).ref()));
+        String sink = "serve.s";
+        var width = new NodeParallelism(sink, 4, NodeParallelism.Origin.EXPLICIT,
+                NodeParallelism.Scope.NATIVE, 2, 2, 4, List.of());
+        var target = new SinkTarget("merged", List.of("tenant", "external_id"), true);
+        var shape = new ExecutionShape(2, Map.of(sink, width), Map.of(), Map.of(sink,
+                Map.of("orders", target, "archive", target)));
+        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings,
+                ignored -> new NativeFilterAck("", "archive"), frontier, shape));
+        try {
+            CompletableFuture.anyOf(job.getFuture(), run.moving).get(20, TimeUnit.SECONDS);
+            var archiveRows = new ArrayList<Envelope>();
+            for (long i = 3; i <= 15; i++) {
+                var stable = i == 3 ? nativeImage("A", 10, "old", true)
+                        : nativeImage("B", 100 + i, "independent-" + i, true);
+                archiveRows.add(Envelope.update(i, "archive", stable, stable, null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, i), "archive-" + i)));
+            }
+            archive.append(archiveRows);
+            CompletableFuture.anyOf(job.getFuture(), run.independent).get(20, TimeUnit.SECONDS);
+            assertThat(run.writes).noneMatch(row -> row.ts() == 3);
+            assertThat(run.bounds.values()).noneMatch(order -> order.seq() >= 3);
+
+            run.receipt.complete(new WriteResult(1, confirmed ? 1 : 0));
+            if (!confirmed) {
+                assertThatThrownBy(() -> job.getFuture().get(20, TimeUnit.SECONDS)).hasStackTraceContaining("TS0440016");
+                assertThat(run.writes).noneMatch(row -> row.ts() == 3);
+                assertThat(run.bounds.values()).noneMatch(order -> order.seq() >= 3);
+                return;
+            }
+            CompletableFuture.anyOf(job.getFuture(), run.allThrough).get(20, TimeUnit.SECONDS);
+            assertThat(run.allThrough.isDone()).isTrue();
+            assertThat(run.writes).hasSize(14);
+            assertThat(run.writes.stream().filter(row -> row.ts() == 3)).singleElement().satisfies(row -> {
+                assertThat(row.src()).isEqualTo("archive");
+                assertThat(row.position().token()).isEqualTo("archive-3");
+                assertThat(row.after()).containsEntry("external_id", 10L);
+            });
+        } finally {
+            if (!job.getFuture().isDone()) job.cancel();
+        }
+    }
+
     private static final class NativeProjectionRun {
         private final ConcurrentLinkedQueue<Envelope> writes = new ConcurrentLinkedQueue<>();
         private final Map<String, SourceOrder> bounds = new ConcurrentHashMap<>();
@@ -591,12 +662,15 @@ class SourceKeyMovePreflightTest {
         private final CompletableFuture<WriteResult> receipt = new CompletableFuture<>();
     }
 
-    private record NativeFilterAck(String writer) implements SinkAck {
+    private record NativeFilterAck(String writer, String observedChain) implements SinkAck {
+        NativeFilterAck(String writer) { this(writer, "orders"); }
+
         @Override public void advance(String chain, ChainPosition position) {}
 
-        @Override public SinkAck forWriter(String id) { return new NativeFilterAck(id); }
+        @Override public SinkAck forWriter(String id) { return new NativeFilterAck(id, observedChain); }
 
         @Override public void bounded(String chain, SourceOrder through) {
+            if (!chain.equals(observedChain)) return;
             var run = nativeProjection;
             run.bounds.put(writer, through);
             if (run.bounds.size() == 4 && run.bounds.values().stream().allMatch(order -> order.seq() == 15)) {
@@ -605,14 +679,19 @@ class SourceKeyMovePreflightTest {
         }
     }
 
-    private record NativeFilterTargetFactory() implements SupplierEx<SinkWriter>, PreparesTargets {
+    private record NativeFilterTargetFactory(List<String> streams) implements SupplierEx<SinkWriter>, PreparesTargets {
+        NativeFilterTargetFactory() { this(List.of("orders")); }
+
         @Override public void prepareTargets(HazelcastInstance member) {}
         @Override public boolean supportsParallelKeyMoves() { return true; }
 
         @Override public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance member) {
-            return Map.of("orders", new TargetKeyConstraints(List.of(List.of("tenant", "external_id"), List.of("email")),
+            var constraints = new TargetKeyConstraints(List.of(List.of("tenant", "external_id"), List.of("email")),
                     true, false, Map.of("tenant", TapstateType.STRING, "external_id", TapstateType.INT64,
-                            "email", TapstateType.STRING)));
+                            "email", TapstateType.STRING));
+            var byStream = new java.util.LinkedHashMap<String, TargetKeyConstraints>();
+            streams.forEach(stream -> byStream.put(stream, constraints));
+            return byStream;
         }
 
         @Override public SinkWriter getEx() {
@@ -718,6 +797,7 @@ class SourceKeyMovePreflightTest {
 
     private static final class Fixture {
         private final AtomicReference<PipelineKeyMoveWindows.Window> pending = new AtomicReference<>();
+        private final SnapshotBuffer buffer = new SnapshotBuffer();
         private final PipelineIntentScope scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 1);
         private final ExecutionFence fence = new ExecutionFence("flow", 1, 1, scope, "owner", "boot", 1L);
 
@@ -743,8 +823,11 @@ class SourceKeyMovePreflightTest {
         }
 
         ScopedKeyMoveGuard guard(List<String> keys) {
-            return new ScopedKeyMoveGuard(fence, keys,
-                    new PipelineKeyMoveWindows.Stream("chain", "input", "orders", null));
+            return guard("input", "orders", keys);
+        }
+
+        ScopedKeyMoveGuard guard(String input, String stream, List<String> keys) {
+            return new ScopedKeyMoveGuard(fence, keys, new PipelineKeyMoveWindows.Stream("chain", input, stream, null));
         }
 
         ProcessorMetaSupplier source(List<String> keys, List<Envelope> rows) {
@@ -752,12 +835,22 @@ class SourceKeyMovePreflightTest {
         }
 
         ProcessorMetaSupplier source(List<String> keys, List<Envelope> rows, SourceBoundStamp stamp) {
-            var buffer = new SnapshotBuffer();
+            var source = feed("input", "orders", keys, stamp);
+            source.append(rows);
+            return source.supplier();
+        }
+
+        SourceFeed feed(String input, String stream, List<String> keys, SourceBoundStamp stamp) {
             String ring = "source-preflight." + UUID.randomUUID();
-            for (var row : rows) buffer.append("flow", ring, row);
             first.getUserContext().put(SnapshotBuffer.USER_CONTEXT_KEY, buffer);
-            return SrsSourceProcessor.directMetaSupplier("flow", ring, "orders", 1, stamp,
-                    SourcePlacement.on(first.getCluster().getLocalMember().getAddress()), 32, guard(keys));
+            return new SourceFeed(buffer, ring, SrsSourceProcessor.directMetaSupplier("flow", ring, stream, 1, stamp,
+                    SourcePlacement.on(first.getCluster().getLocalMember().getAddress()), 32, guard(input, stream, keys)));
+        }
+    }
+
+    private record SourceFeed(SnapshotBuffer buffer, String ring, ProcessorMetaSupplier supplier) {
+        void append(List<Envelope> rows) {
+            for (var row : rows) buffer.append("flow", ring, row);
         }
     }
 

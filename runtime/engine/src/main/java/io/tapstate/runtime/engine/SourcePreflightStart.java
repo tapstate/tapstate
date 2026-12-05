@@ -8,7 +8,6 @@ import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.ProcessorSupplier;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.SourceKeyMovePreflight;
-import io.tapstate.spi.sink.TargetKeyConstraints;
 import io.tapstate.spi.transform.TransformPort;
 import java.io.Serializable;
 import java.security.Permission;
@@ -80,12 +79,7 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
 
     private static Map<String, SinkLaneClaims> prepareClaims(Context context, Target target) {
         var evidence = PreparedSinkLaneRouters.evidence(context, target.node(), target.preparation());
-        var byStream = new java.util.LinkedHashMap<String, SinkLaneClaims>();
-        target.streams().forEach((stream, table) -> {
-            if (table.keyed()) byStream.put(stream, new SinkLaneClaims(target.node(), stream, table,
-                    evidence.getOrDefault(stream, TargetKeyConstraints.unknown())));
-        });
-        return Map.copyOf(byStream);
+        return SinkLaneClaims.prepare(target.node(), target.streams(), evidence);
     }
 
     @Override public boolean initIsCooperative() {

@@ -431,6 +431,85 @@ class SinkLaneRouterTest {
     }
 
     @Test
+    void aMoveFencesItsOldKeyOnAnotherInputToTheSamePhysicalTable() throws Exception {
+        var target = new SinkTarget("merged", List.of("id"), true);
+        var columns = Map.of("id", TapstateType.INT64, "email", TapstateType.STRING);
+        var evidence = new TargetKeyConstraints(List.of(List.of("id"), List.of("email")), true, false, columns);
+        var axes = ChainAxes.assign(List.of("orders", "archive"));
+        var chains = Map.of(0, List.of("orders"), 1, List.of("archive"));
+        try (var f = fixture(Map.of("orders", target, "archive", target), Map.of("orders", evidence, "archive", evidence),
+                axes, chains, 16)) {
+            var move = update(10, 1, "old", 2, "new");
+            var conflict = Envelope.update(4, "archive", image(1, "old"), image(1, "old"), null)
+                    .withOrder(new SourceOrder(1, 4));
+            var independent = Envelope.update(5, "archive", image(9, "other"), image(9, "other"), null)
+                    .withOrder(new SourceOrder(1, 5));
+            f.router.process(0, new TestInbox(List.of(move)));
+            f.router.process(1, new TestInbox(List.of(conflict, independent)));
+
+            var dispatched = f.drain(SinkRouter.BY_KEY);
+            assertThat(dispatched).hasSize(3);
+            assertThat(dispatched.getLast()).isSameAs(independent);
+            var fences = dispatched.subList(0, 2).stream().map(SinkLaneCommand.Fence.class::cast).toList();
+            var ordersBound = new Watermark(FrontierOrders.pack("orders", new SourceOrder(1, 10)), axes.axisOf("orders"));
+            var archiveBound = new Watermark(FrontierOrders.pack("archive", new SourceOrder(1, 5)), axes.axisOf("archive"));
+            f.router.tryProcessWatermark(0, ordersBound);
+            f.router.tryProcessWatermark(1, archiveBound);
+            assertThat(f.drain(SinkRouter.BY_KEY)).containsExactly(
+                    new Watermark(ordersBound.timestamp() - 1, ordersBound.key()),
+                    new Watermark(FrontierOrders.pack("archive", new SourceOrder(1, 4)) - 1, archiveBound.key()));
+            f.drain(SinkRouter.SPREAD);
+
+            fences.forEach(f::ack);
+            var applying = f.onlyMove();
+            assertThat(applying.row()).isSameAs(move);
+            assertThat(f.router.complete()).isFalse();
+            f.ack(applying);
+            var released = f.drain(SinkRouter.BY_KEY);
+            assertThat(released.getFirst()).isSameAs(conflict);
+            assertThat(released.subList(1, released.size())).containsExactlyInAnyOrder(ordersBound, archiveBound);
+            assertThat(f.router.complete()).isTrue();
+        }
+    }
+
+    @Test
+    void anUnknownOldUniqueValueOrdersOtherInputsToTheSameTable() throws Exception {
+        var target = new SinkTarget("merged", List.of("id"), true);
+        var columns = Map.of("id", TapstateType.INT64, "email", TapstateType.STRING);
+        var evidence = new TargetKeyConstraints(List.of(List.of("id"), List.of("email")), true, false, columns);
+        var separate = new SinkTarget("other", List.of("id"));
+        try (var f = fixture(Map.of("orders", target, "archive", target, "elsewhere", separate),
+                Map.of("orders", evidence, "archive", evidence, "elsewhere", evidence), 16)) {
+            var partial = Envelope.update(10, "orders", Map.of("id", 1), image(1, "new"), null);
+            var sameTable = Envelope.update(4, "archive", image(9, "other"), image(9, "other"), null);
+            var otherTable = Envelope.update(5, "elsewhere", image(9, "other"), image(9, "other"), null);
+            f.router.process(0, new TestInbox(List.of(partial, sameTable, otherTable)));
+
+            var dispatched = f.drain(SinkRouter.BY_KEY);
+            assertThat(dispatched).hasSize(2);
+            assertThat(dispatched.getLast()).isSameAs(otherTable);
+            f.ack((SinkLaneCommand.Fence) dispatched.getFirst());
+            var applying = f.onlyMove();
+            assertThat(applying.row()).isSameAs(partial);
+            assertThat(f.router.complete()).isFalse();
+            f.ack(applying);
+            assertThat(f.drain(SinkRouter.BY_KEY)).containsExactly(sameTable);
+        }
+    }
+
+    @Test
+    void inputsWithDifferentUniqueConstraintsCannotCoordinateOnePhysicalTable() {
+        var target = new SinkTarget("merged", List.of("id"), true);
+        var columns = Map.of("id", TapstateType.INT64, "email", TapstateType.STRING);
+        var full = new TargetKeyConstraints(List.of(List.of("id"), List.of("email")), true, false, columns);
+        var incomplete = new TargetKeyConstraints(List.of(List.of("id")), true, false, columns);
+        assertThatThrownBy(() -> fixture(Map.of("orders", target, "archive", target),
+                Map.of("orders", full, "archive", incomplete), 16))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN));
+    }
+
+    @Test
     void aCommandAndItsAcknowledgmentCrossActualMemberBoundaries() throws Exception {
         try (var f = fixture(false, 32)) {
             var move = update(10, 1, "one", 2, "one");
@@ -469,7 +548,12 @@ class SinkLaneRouterTest {
 
     private static Fixture fixture(Map<String, SinkTarget> targets, Map<String, TargetKeyConstraints> constraints,
             int capacity) throws Exception {
-        var router = new SinkLaneRouter("copy", targets, constraints, AXES, Map.of(0, List.of("orders")));
+        return fixture(targets, constraints, AXES, Map.of(0, List.of("orders")), capacity);
+    }
+
+    private static Fixture fixture(Map<String, SinkTarget> targets, Map<String, TargetKeyConstraints> constraints,
+            ChainAxes axes, Map<Integer, List<String>> chains, int capacity) throws Exception {
+        var router = new SinkLaneRouter("copy", targets, constraints, axes, chains);
         var out = new TestOutbox(new int[] {capacity, capacity}, capacity);
         router.openReplies(first);
         router.init(out, new TestProcessorContext());
