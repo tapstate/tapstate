@@ -293,6 +293,48 @@ class SinkLaneRouterTest {
     }
 
     @Test
+    void aLateFenceReceiptCannotForgetOrdinaryWritesAfterTheOldPrefixWasCleared() {
+        var prior = new PriorSinkWrites(first.getPartitionService());
+        var claims = new SinkLaneClaims("copy", "orders", TARGET, new TargetKeyConstraints(
+                List.of(List.of("id"), List.of("email")), true, true, Map.of("id", TapstateType.INT64, "email", TapstateType.STRING)));
+        var ordinary = update(1, 10, "claimed", 10, "claimed");
+        var lane = RoutingKeys.writerLane("copy", TARGET, ordinary, ordinary.after());
+        var firstAck = new SinkLaneAcks.Ticket(UUID.randomUUID(), UUID.randomUUID(), 1);
+        var late = new SinkLaneAcks.Ticket(firstAck.member(), firstAck.mailbox(), 2);
+        claims.rememberOrdinary(ordinary, prior);
+        prior.sent(lane, firstAck);
+        prior.sent(lane, late);
+        prior.confirmed(firstAck);
+        var move = claims.describe(update(3, 22, "old", 22, "claimed"), true);
+        assertThat(prior.fences(move)).doesNotContain(lane);
+        claims.rememberOrdinary(ordinary, prior);
+        prior.confirmed(late);
+        assertThat(prior.fences(move)).contains(lane);
+    }
+
+    @Test
+    void aLaterMoveCannotClaimTheSecondaryValueOfAnEarlierOrdinaryWriter() throws Exception {
+        var prior = update(1, 10, "claimed", 10, "claimed");
+        var move = update(2, 22, "old", 22, "claimed");
+        String ordinaryLane = RoutingKeys.writerLane("copy", TARGET, prior, prior.after());
+        String movingLane = RoutingKeys.writerLane("copy", TARGET, move, move.after());
+        assertThat(first.getPartitionService().getPartition(ordinaryLane).getPartitionId())
+                .isNotEqualTo(first.getPartitionService().getPartition(movingLane).getPartitionId());
+        try (var f = fixture(true, 32)) {
+            f.router.process(0, new TestInbox(List.of(prior, move)));
+            var sent = f.drain(SinkRouter.BY_KEY);
+            assertThat(sent.getFirst()).isSameAs(prior);
+            var fences = sent.stream().filter(SinkLaneCommand.Fence.class::isInstance)
+                    .map(SinkLaneCommand.Fence.class::cast).toList();
+            assertThat(fences).extracting(SinkLaneCommand.Fence::lane).containsExactlyInAnyOrder(ordinaryLane, movingLane);
+            f.ack(fences.stream().filter(fence -> movingLane.equals(fence.lane())).findFirst().orElseThrow());
+            assertThat(f.drain(SinkRouter.BY_KEY)).isEmpty();
+            f.ack(fences.stream().filter(fence -> ordinaryLane.equals(fence.lane())).findFirst().orElseThrow());
+            assertThat(f.onlyMove().row()).isSameAs(move);
+        }
+    }
+
+    @Test
     void bothKeyOwnersMustConfirmBeforeAMoveAndItsFollowersCanWrite() throws Exception {
         try (var f = fixture(false, 32)) {
             var move = update(10, 1, "one", 2, "one");

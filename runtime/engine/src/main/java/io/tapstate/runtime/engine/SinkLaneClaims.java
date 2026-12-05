@@ -21,7 +21,13 @@ import java.util.Set;
 /** All values a row releases or acquires in its physical target, under proven simple equality. */
 final class SinkLaneClaims implements java.io.Serializable {
     private static final long serialVersionUID = 1L;
-    record Key(String table, List<String> columns, List<Object> value) {}
+    record Key(String table, List<String> columns, List<Object> value) {
+        int fingerprint() { return fingerprint(table, columns, value.hashCode()); }
+
+        static int fingerprint(String table, List<String> columns, int tupleHash) {
+            return 31 * (31 * table.hashCode() + columns.hashCode()) + tupleHash;
+        }
+    }
     record Row(Envelope event, String table, Set<Key> keys, List<String> fences, String destination,
             boolean reserved, boolean tableOrdered) {}
 
@@ -169,6 +175,26 @@ final class SinkLaneClaims implements java.io.Serializable {
             }
         }
         return omitted;
+    }
+
+    /** An UPDATE that preserves a unique value can still acquire it through an ordinary upsert. */
+    void rememberOrdinary(Envelope row, PriorSinkWrites prior) {
+        if (!constraints.exactScalarEquality() || row.op() != Op.UPDATE) return;
+        PriorSinkWrites.Prefix prefix = null;
+        for (var columns : secondary) {
+            if (generated(columns, row)) continue;
+            if (prefix == null) {
+                prefix = prior.append(RoutingKeys.writerLane(node, target, row, row.after()));
+                prefix.add(table().hashCode());
+            }
+            int tupleHash = 1;
+            for (var column : columns) {
+                Object value = ConvertedValue.unwrap(row.after().get(column));
+                int hash = value instanceof Number number ? Long.hashCode(number.longValue()) : Objects.hashCode(value);
+                tupleHash = 31 * tupleHash + hash;
+            }
+            prefix.add(Key.fingerprint(table(), columns, tupleHash));
+        }
     }
 
     Row describe(Envelope e, boolean reserved) {

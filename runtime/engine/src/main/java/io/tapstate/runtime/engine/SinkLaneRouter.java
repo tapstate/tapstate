@@ -42,6 +42,7 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
     private final ArrayDeque<Output> outbound = new ArrayDeque<>();
     private final LevelBounds bounds;
     private SinkLaneAcks replies;
+    private PriorSinkWrites ordinary;
     private boolean retryBound;
     private boolean boundsChanged;
 
@@ -61,6 +62,7 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
 
     void openReplies(HazelcastInstance member) {
         replies = new SinkLaneAcks(member);
+        ordinary = new PriorSinkWrites(member.getPartitionService());
     }
 
     @Override public void process(int ordinal, Inbox inbox) {
@@ -93,7 +95,10 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
         if (domain == null) return send(SinkRouter.BY_KEY, row);
         boolean reserve = domain.requiresReservation(row);
         // Key-stable updates remain plain rows on their usual writer edge.
-        if (!reserve && !hasPending(domain.table())) return send(SinkRouter.BY_KEY, row);
+        if (!reserve && !hasPending(domain.table())) {
+            domain.rememberOrdinary(row, ordinary);
+            return send(SinkRouter.BY_KEY, row);
+        }
         if (active.size() + waiting.size() >= MAX_HELD) return false;
         waiting.add(domain.describe(row, reserve));
         pump();
@@ -138,7 +143,11 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
             if (System.nanoTime() - move.started >= ACK_TIMEOUT) throw SinkLaneAcks.unconfirmed();
             blocked.addAll(move.row.keys());
             holdTable(move.row, pendingTables, orderedTables);
-            move.fences.removeIf(replies::take);
+            move.fences.removeIf(ticket -> {
+                if (!replies.take(ticket)) return false;
+                ordinary.confirmed(ticket);
+                return true;
+            });
             if (move.fences.isEmpty() && move.applied == null) {
                 move.applied = replies.reserve();
                 enqueue(new SinkLaneCommand.Move(move.row.destination(), move.row.event(), move.applied));
@@ -159,12 +168,14 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
                 active.add(move);
                 blocked.addAll(row.keys());
                 holdTable(row, pendingTables, orderedTables);
-                for (var lane : row.fences()) {
+                for (var lane : ordinary.fences(row)) {
                     var ticket = replies.reserve();
                     move.fences.add(ticket);
+                    ordinary.sent(lane, ticket);
                     enqueue(new SinkLaneCommand.Fence(lane, ticket));
                 }
             } else {
+                claims.get(row.event().src()).rememberOrdinary(row.event(), ordinary);
                 enqueue(row.event());
                 boundsChanged = true;
             }
