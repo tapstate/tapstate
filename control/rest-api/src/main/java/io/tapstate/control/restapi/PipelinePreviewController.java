@@ -173,20 +173,23 @@ class PipelinePreviewController {
                     content,
                     optionalText(draft.get("expectedContentHash"), "expectedContentHash must be a string")));
         }
-        io.tapstate.runtime.probe.PipelinePreviewRequest.DraftModelSelection model = null;
-        if (body.containsKey("draftModel")) {
-            if (!(body.get("draftModel") instanceof Map<?, ?> selected)) throw MalformedRequest.rejecting("draftModel must be an object", null);
-            rejectUnknown(selected, Set.of("nodeId", "revision"), "draftModel");
-            String node = text(selected.get("nodeId"), "draftModel.nodeId is required");
-            if (!(selected.get("revision") instanceof Number revision)) throw MalformedRequest.rejecting("draftModel.revision is required", null);
-            try {
-                model = new io.tapstate.runtime.probe.PipelinePreviewRequest.DraftModelSelection(node,
-                        new java.math.BigDecimal(revision.toString()).longValueExact());
-            } catch (IllegalArgumentException | ArithmeticException invalid) {
-                throw MalformedRequest.rejecting("draftModel.revision must be a positive integer", null);
-            }
+        if (!body.containsKey("draftModel")) {
+            return new PipelinePreviewCommand(pipelineId, outputId, rootLimit, sampleId, drafts);
         }
-        return new PipelinePreviewCommand(pipelineId, outputId, rootLimit, sampleId, drafts, model);
+        if (!(body.get("draftModel") instanceof Map<?, ?> selected)) {
+            throw MalformedRequest.rejecting("draftModel must be an object", null);
+        }
+        rejectUnknown(selected, Set.of("nodeId", "revision"), "draftModel");
+        String node = text(selected.get("nodeId"), "draftModel.nodeId is required");
+        if (!(selected.get("revision") instanceof Number revision)) {
+            throw MalformedRequest.rejecting("draftModel.revision is required", null);
+        }
+        try {
+            return new PipelinePreviewCommand(pipelineId, outputId, rootLimit, sampleId, drafts, node,
+                    new BigDecimal(revision.toString()).longValueExact());
+        } catch (IllegalArgumentException | ArithmeticException invalid) {
+            throw MalformedRequest.rejecting("draftModel.revision must be a positive integer", null);
+        }
     }
 
     private static void rejectUnknown(Map<?, ?> body, Set<String> allowed, String label) {
