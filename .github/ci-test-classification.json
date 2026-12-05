@@ -358,6 +358,12 @@
     },
     {
       "module": "adapters/adapter-mongo-store",
+      "class": "io.tapstate.adapters.mongostore.MongoCacheLatencyProbeIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: CACHE latency sampling sends only ping on complete, partial, and deliberately slowed rounds."
+    },
+    {
+      "module": "adapters/adapter-mongo-store",
       "class": "io.tapstate.adapters.mongostore.MongoInitialAlertRulesIT",
       "nightly": "basic",
       "reason": "R-BASIC: Reviewed normal Pipeline lifecycle or supporting store/session/configuration guarantee. creationUsesCatalogDefaultsAndRetryNeverRepairsOrOverwritesRules"

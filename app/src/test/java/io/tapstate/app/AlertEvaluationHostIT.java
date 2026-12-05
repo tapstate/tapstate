@@ -137,7 +137,7 @@ class AlertEvaluationHostIT {
                         5, readings[i] * 1_000_000, i == 0 || i == 5))).isEqualTo(AlertEvaluationHost.Result.ACCEPTED);
             }
             try (var reopened = MongoConfigurationDomain.open(f.settings, original.scope().clusterId())) {
-                var retained = reopened.alerts(storeHost, catalog, f.clock).history(binding.key(), 0, 10, f.reads()).rows();
+                var retained = reopened.alerts(storeHost, catalog, f.clock).history(binding.key(), 0L, 10, f.reads()).rows();
                 assertThat(retained).hasSize(1);
                 var episode = retained.getFirst();
                 assertThat(episode.value().number()).isOne();
