@@ -24,6 +24,8 @@ def result(lane, run, batch_id, sha, conclusion):
 
 def message_plan(repo, event, run_id, tested_sha, route, destinations):
     inputs = event.get('inputs') or {}
+    if inputs.get('automation-key'):
+        return []
     repository = event['repository']
     scope = inputs.get('scope', 'both')
     if inputs.get('daily-slot'):
