@@ -101,6 +101,28 @@ public final class NodeModelDerivation {
      */
     public static Result derive(PipelineResource pipeline, List<SourceNode> sourceNodes,
             Set<String> sourceIds, Map<String, JoinPlan> compiledJoins, boolean incompleteSources) {
+        return derive(pipeline, sourceNodes, sourceIds, compiledJoins, incompleteSources, null);
+    }
+
+    public record EvidenceResult(Result derivation, Map<String, NodeModelEvidence> outputs) {
+        public EvidenceResult { outputs = immutableMap(outputs); }
+    }
+
+    /** Captured constraints use the resolved source vertex key. Evidence follows the same graph walk as the shapes. */
+    public static EvidenceResult deriveWithEvidence(PipelineResource pipeline, List<SourceNode> sources,
+            Set<String> sourceIds, Map<String, JoinPlan> joins, boolean incompleteSources,
+            Map<String, List<NodeModelEvidence.SourceIdentity>> constraints) {
+        var evidence = new LinkedHashMap<String, NodeModelEvidence>();
+        for (var source : sources) {
+            evidence.put(source.key(), NodeModelEvidence.source(source, constraints.getOrDefault(source.key(), List.of())));
+        }
+        var result = derive(pipeline, sources, sourceIds, joins, incompleteSources, evidence);
+        return new EvidenceResult(result, evidence);
+    }
+
+    private static Result derive(PipelineResource pipeline, List<SourceNode> sourceNodes,
+            Set<String> sourceIds, Map<String, JoinPlan> compiledJoins, boolean incompleteSources,
+            Map<String, NodeModelEvidence> evidence) {
         Objects.requireNonNull(pipeline, "pipeline");
         Objects.requireNonNull(sourceNodes, "sourceNodes");
         Objects.requireNonNull(sourceIds, "sourceIds");
@@ -124,7 +146,7 @@ public final class NodeModelDerivation {
             progressed = false;
             for (Step.Inline step : steps) {
                 if (derived.containsKey(step.id())) continue;
-                InputResolution resolved = inputs(step.id(), inputsOf(step.from()), graph, derived, incompleteSources, failures);
+                InputResolution resolved = inputs(step.id(), inputsOf(step.from()), graph, derived, incompleteSources, failures, evidence);
                 if (!resolved.complete()) {
                     if (!resolved.diagnostics().isEmpty()) unresolved.put(step.id(), resolved.diagnostics());
                     continue;
@@ -150,6 +172,7 @@ public final class NodeModelDerivation {
                     diagnostics.add(diagnostic(step.id(), null, DiagnosticKind.UNKNOWN_OUTPUT,
                             authored.unknownBecause(), step.id(), null));
                 }
+                if (evidence != null) evidence.put(step.id(), NodeModelEvidence.transform(step.body(), authored, resolved.evidence()));
                 derived.put(step.id(), new NodeDerivation(output, authored, resolved.inputs(), step.body(), inherited, diagnostics));
                 progressed = true;
             }
@@ -157,9 +180,10 @@ public final class NodeModelDerivation {
 
         if (pipeline.view() instanceof ViewBlock.Inline view) {
             InputResolution resolved = inputs(view.id(), List.of(flowInput(view.from())), graph, derived,
-                    incompleteSources, failures);
+                    incompleteSources, failures, evidence);
             if (resolved.complete()) {
                 NodeColumns output = NodeColumns.of(view, NodeColumns.merged(resolved.inputs().values()));
+                if (evidence != null) evidence.put(view.id(), NodeModelEvidence.transform(view, output, resolved.evidence()));
                 derived.put(view.id(), new NodeDerivation(output, output, resolved.inputs(), view, false, resolved.diagnostics()));
                 resolvedInputs.put(view.id(), resolved.inputs());
             } else if (!resolved.diagnostics().isEmpty()) {
@@ -299,7 +323,8 @@ public final class NodeModelDerivation {
 
     private static InputResolution inputs(String nodeId, List<InputRef> refs,
             ReferenceGraph graph, Map<String, NodeDerivation> derived,
-            boolean incompleteSources, List<ResolutionFailure> failures) {
+            boolean incompleteSources, List<ResolutionFailure> failures, Map<String, NodeModelEvidence> evidence) {
+        List<NodeModelEvidence> inputEvidence = evidence == null ? List.of() : new ArrayList<>();
         Map<String, NodeColumns> inputs = new LinkedHashMap<>();
         List<Diagnostic> diagnostics = new ArrayList<>();
         boolean complete = true;
@@ -335,6 +360,7 @@ public final class NodeModelDerivation {
                         complete = false;
                     } else {
                         reached.add(source.model());
+                        if (evidence != null) inputEvidence.add(evidence.get(key));
                         if (!source.model().known()) {
                             diagnostics.add(diagnostic(nodeId, referenceOf(ref), DiagnosticKind.UNKNOWN_OUTPUT,
                                     source.model().unknownBecause(), source.key(), source.key()));
@@ -356,6 +382,7 @@ public final class NodeModelDerivation {
                     continue;
                 }
                 reached.add(upstream.output());
+                if (evidence != null) inputEvidence.add(evidence.get(key));
                 for (Diagnostic prior : upstream.diagnostics()) {
                     diagnostics.add(diagnostic(nodeId, prior.reference(), prior.kind(), prior.detail(),
                             prior.originNode(), key));
@@ -364,7 +391,7 @@ public final class NodeModelDerivation {
             if (!reached.isEmpty()) inputs.put(input.key(), NodeColumns.merged(reached));
             else complete = false;
         }
-        return new InputResolution(complete && !inputs.isEmpty(), inputs, diagnostics);
+        return new InputResolution(complete && !inputs.isEmpty(), inputs, diagnostics, inputEvidence);
     }
 
     private static List<String> upstreams(FromRef ref, Map<String, SourceNode> vertices,
@@ -489,7 +516,7 @@ public final class NodeModelDerivation {
     }
 
     private record InputResolution(boolean complete, Map<String, NodeColumns> inputs,
-            List<Diagnostic> diagnostics) { }
+            List<Diagnostic> diagnostics, List<NodeModelEvidence> evidence) { }
 
     private record DiagnosticOrigin(String reference, DiagnosticKind kind, String detail, String originNode) { }
 }

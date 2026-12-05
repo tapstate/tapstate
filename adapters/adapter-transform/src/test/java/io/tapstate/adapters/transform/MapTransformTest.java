@@ -2,14 +2,24 @@ package io.tapstate.adapters.transform;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.tapstate.core.dsl.NodeColumns;
+import io.tapstate.core.dsl.NodeModelDerivation;
+import io.tapstate.core.dsl.NodeModelEvidence;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.model.FieldRule;
+import io.tapstate.core.model.FromClause;
+import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.spi.transform.TransformPort;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -21,6 +31,33 @@ import org.junit.jupiter.api.Test;
  * no row at all, bypasses untouched.
  */
 class MapTransformTest {
+
+    @Test
+    void identityEvidenceAgreesWithTheCarriersInBothProjectedCdcImages() {
+        var rules = fields("order_no", FieldRule.rename("id"), "evaluated", FieldRule.computed("after.id"),
+                "maybe", FieldRule.computed("null"));
+        var projection = new TransformBody.MapProjection(rules);
+        var pipeline = new PipelineResource("orders_sync", null, List.of(SourceRef.bare("db")),
+                List.of(Step.inline("mapped", FromClause.list(FromRef.literal("db")), projection, null)), null, null, null, null);
+        var source = new NodeModelDerivation.SourceNode("db", "db", "db", "orders", "orders",
+                NodeColumns.known(Map.of("tenant", "STRING NULL", "id", "INT64 NULL")));
+        var key = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("tenant", "id"), true);
+        var evidence = NodeModelDerivation.deriveWithEvidence(pipeline, List.of(source), Set.of("db"), Map.of(), false,
+                Map.of("db", List.of(key))).outputs().get("mapped");
+
+        var oldId = new ConvertedValue(9_007_199_254_740_992L, "source_int64");
+        var newId = new ConvertedValue(9_007_199_254_740_993L, "source_int64");
+        var event = new Envelope(Op.UPDATE, 1L, "orders", Map.of("tenant", "t", "id", oldId),
+                Map.of("tenant", "t", "id", newId), null);
+        var actual = map(rules).transform(event).getFirst();
+        assertThat(actual.before()).containsEntry("order_no", oldId).containsEntry("evaluated", oldId.value());
+        assertThat(actual.after()).containsEntry("order_no", newId).containsEntry("evaluated", newId.value()).containsEntry("maybe", null);
+        assertThat(evidence.identities().getFirst().matches(List.of("tenant", "order_no"))).isTrue();
+        assertThat(evidence.identities().getFirst().matches(List.of("tenant", "evaluated"))).isFalse();
+        assertThat(evidence.fields().get("evaluated").origin()).isNull();
+        assertThat(evidence.fields().get("maybe").presence()).isEqualTo(NodeModelEvidence.Presence.REQUIRED);
+        assertThat(evidence.fields().get("maybe").nullability()).isEqualTo(NodeModelEvidence.Nullability.MAY_BE_NULL);
+    }
 
     private static TransformPort map(LinkedHashMap<String, FieldRule> fields) {
         return StatelessTransforms.map(MapSpec.from(new TransformBody.MapProjection(fields)));
