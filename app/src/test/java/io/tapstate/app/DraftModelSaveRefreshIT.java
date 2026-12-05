@@ -355,6 +355,7 @@ class DraftModelSaveRefreshIT {
                 assertThat(row.get("diagnostic")).isEqualTo(io.tapstate.core.dsl.DslError.MISSING_REFERENCE.code());
                 assertThat(row.get("modelId")).isNull();
             });
+            verifyFinalTableSelection(http, base, token, path, firstItem.get("modelId"));
             verifyBatchedSourceReads(http, base, token, store, path);
             verifyBoundPreview(http, base, token, store, (String) firstOutput(right).get("modelId"));
             assertThat(store.drafts().get("sync").orElseThrow().revision()).isOne();
@@ -362,6 +363,46 @@ class DraftModelSaveRefreshIT {
             assertThat(OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
                     Map.of("revision", 2, "nodeIds", List.of("salesTarget"))).status()).isEqualTo(412);
         }
+    }
+
+    private static void verifyFinalTableSelection(java.net.http.HttpClient http, String base, String token,
+            String path, Object savedModelId) throws Exception {
+        var saved = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
+                Map.of("revision", 1, "nodeIds", List.of("salesTarget"), "table", "archive_sales"));
+        assertThat(firstOutput(saved).get("modelId")).isEqualTo(savedModelId);
+        assertThat(writeCommands(saved)).isZero();
+        var absent = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
+                Map.of("revision", 1, "nodeIds", List.of("salesTarget"), "table", "removed_table"));
+        assertThat(absent.body().get("outputs")).isEqualTo(List.of());
+        assertThat(writeCommands(absent)).isZero();
+
+        var graph = Map.of("nodes", List.of(
+                Map.of("id", "sales", "type", "source", "sourceId", "salesdb", "table", "orders"),
+                Map.of("id", "people", "type", "source", "sourceId", "people", "table", "contacts"),
+                Map.of("id", "multi", "type", "target", "config", Map.of("tableMappings", List.of(
+                        Map.of("sourceTable", "orders", "targetTable", "order_archive"),
+                        Map.of("sourceTable", "contacts", "targetTable", "contact_archive"))))),
+                "edges", List.of(Map.of("id", "1", "source", "sales", "target", "multi"),
+                        Map.of("id", "2", "source", "people", "target", "multi")),
+                "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
+        var query = new java.util.LinkedHashMap<String, Object>(Map.of("revision", 1, "nodeIds", List.of("multi"),
+                "candidate", Map.of("pipelineId", "sync", "mode", "dag", "graph", graph), "table", "order_archive"));
+        var selected = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, query);
+        assertThat(selected.status()).as("%s", selected.body()).isEqualTo(200);
+        assertThat((List<?>) selected.body().get("outputs")).hasSize(1);
+        var row = firstOutput(selected);
+        assertThat(row.get("table")).isEqualTo("order_archive");
+        assertThat(row.get("stream")).isEqualTo("orders");
+        assertThat(row.get("modelId")).isNotNull();
+        assertThat(commands(selected, "findAndModify", "derived_schemas")).isOne();
+        assertThat(commands(selected, "update", "derived_schemas")).isOne();
+
+        query.remove("table");
+        var all = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, query);
+        var outputs = ((List<?>) all.body().get("outputs")).stream().map(Map.class::cast).toList();
+        assertThat(outputs).hasSize(2).anySatisfy(item -> assertThat(item.get("modelId")).isEqualTo(row.get("modelId")))
+                .anySatisfy(item -> assertThat(item.get("table")).isEqualTo("contact_archive"));
+        assertThat(commands(all, "findAndModify", "derived_schemas")).isOne();
     }
 
     private static void verifyBatchedSourceReads(java.net.http.HttpClient http, String base, String token,

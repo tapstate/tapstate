@@ -341,20 +341,26 @@ final class MongoDraftModelStore implements DraftModelStore {
         });
     }
 
-    @Override public Optional<ReadView> readNodes(String pipeline, long revision, Set<String> nodes) {
+    @Override public Optional<ReadView> readNodes(String pipeline, long revision, Set<String> nodes, String table) {
         var ids = List.copyOf(nodes);
         return access(false, session -> {
-            var head = current(session, pipeline).filter(refresh -> !refresh.retired() && refresh.revision() == revision);
-            if (head.isEmpty()) return Optional.empty();
-            var generation = head.orElseThrow();
+            var current = head(session, pipeline).filter(head -> !head.refresh().retired() && head.refresh().revision() == revision);
+            if (current.isEmpty()) return Optional.empty();
+            var head = current.orElseThrow();
+            var generation = head.refresh();
             var result = new ArrayList<Progress>();
             for (int i = 0; i < ids.size(); i += KEYS_PER_QUERY) {
                 var ranges = new ArrayList<Document>();
                 for (String node : ids.subList(i, Math.min(i + KEYS_PER_QUERY, ids.size()))) {
-                    var low = new Document("node", node).append("table", new MinKey()).append("stream", new MinKey());
-                    var high = new Document("node", node).append("table", new MaxKey()).append("stream", new MaxKey());
+                    var low = new Document("node", node).append("table", table == null ? new MinKey() : table).append("stream", new MinKey());
+                    var high = new Document("node", node).append("table", table == null ? new MaxKey() : table).append("stream", new MaxKey());
                     ranges.add(new Document("_id", new Document("$gte", progressKey(pipeline, generation, low))
                             .append("$lte", progressKey(pipeline, generation, high))));
+                    if (table != null) {
+                        // A branch can report a missing source before discovering its final table.
+                        var unresolved = progressKey(pipeline, generation, output(new Output(node, null, null)));
+                        ranges.add(new Document("_id", unresolved));
+                    }
                 }
                 collectProgress(session, pipeline, new Document("$or", ranges), result);
             }
@@ -364,7 +370,7 @@ final class MongoDraftModelStore implements DraftModelStore {
             }
             var models = lookup(session, pipeline, keys, null, (id, row) -> decode(pipeline, id, row));
             if (keys.size() != models.size()) throw invalid(pipeline);
-            return Optional.of(new ReadView(generation, result, models));
+            return Optional.of(new ReadView(generation, head.sealed(), result, models));
         });
     }
 

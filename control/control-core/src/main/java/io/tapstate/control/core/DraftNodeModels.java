@@ -12,16 +12,20 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
-import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 /** Saved reads only observe the worker. Unsaved proposals reuse or materialize the same immutable output models. */
 public final class DraftNodeModels {
     private final Supplier<DraftModelStore> stores;
-    private final BiFunction<PipelineDraft, Set<String>, List<DraftModelRefresh.PlannedOutput>> planner;
+    @FunctionalInterface
+    public interface Planner {
+        List<DraftModelRefresh.PlannedOutput> plan(PipelineDraft draft, Set<String> nodes, String table);
+    }
+
+    private final Planner planner;
 
     public DraftNodeModels(Supplier<DraftModelStore> stores,
-            BiFunction<PipelineDraft, Set<String>, List<DraftModelRefresh.PlannedOutput>> planner) {
+            Planner planner) {
         this.stores = stores;
         this.planner = planner;
     }
@@ -32,9 +36,9 @@ public final class DraftNodeModels {
         public Answer { outputs = List.copyOf(outputs); }
     }
 
-    public Answer saved(PipelineDraft draft, Set<String> nodes, String fingerprint) {
+    public Answer saved(PipelineDraft draft, Set<String> nodes, String fingerprint, String table) {
         var store = stores.get();
-        var view = store.readNodes(draft.pipelineId(), draft.revision(), nodes);
+        var view = store.readNodes(draft.pipelineId(), draft.revision(), nodes, table);
         var results = new ArrayList<Item>();
         var missing = new java.util.LinkedHashSet<>(nodes);
         if (view.isPresent()) {
@@ -48,14 +52,15 @@ public final class DraftNodeModels {
         var known = PipelineDraftCompiler.modelNodeIds(draft);
         for (String id : missing) {
             boolean waiting = known.contains(id);
-            results.add(item(new Output(id, null, null), waiting ? Phase.QUEUED : Phase.BLOCKED, null, null,
+            if (table != null && waiting && view.map(DraftModelStore.ReadView::manifestComplete).orElse(false)) continue;
+            results.add(item(new Output(id, table, null), waiting ? Phase.QUEUED : Phase.BLOCKED, null, null,
                     waiting ? null : "unknown-draft-node"));
         }
         return new Answer(draft.revision(), fingerprint, view.map(result -> result.refresh().generation()).orElse(null), results);
     }
 
-    public Answer candidate(PipelineDraft draft, Set<String> nodes, String fingerprint) {
-        var outputs = materialize(stores.get(), draft.pipelineId(), draft.revision(), planner.apply(draft, nodes));
+    public Answer candidate(PipelineDraft draft, Set<String> nodes, String fingerprint, String table) {
+        var outputs = materialize(stores.get(), draft.pipelineId(), draft.revision(), planner.plan(draft, nodes, table));
         return new Answer(draft.revision(), fingerprint, null, outputs);
     }
 

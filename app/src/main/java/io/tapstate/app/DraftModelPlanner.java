@@ -29,6 +29,10 @@ final class DraftModelPlanner {
     }
 
     List<PlannedOutput> plan(PipelineDraft draft, Set<String> requested) {
+        return plan(draft, requested, null);
+    }
+
+    List<PlannedOutput> plan(PipelineDraft draft, Set<String> requested, String table) {
         var ids = PipelineDraftCompiler.modelNodeIds(draft);
         Function<String, ModelBranch> compile;
         if (draft.mode() == PipelineDraft.Mode.DAG) {
@@ -60,7 +64,7 @@ final class DraftModelPlanner {
         var captured = dag.forDraftModels(inputs);
         branches.forEach((id, branch) -> {
             try {
-                result.addAll(captured.draftModelOutputs(id, branch, inputs));
+                result.addAll(captured.draftModelOutputs(id, branch, inputs, table));
             } catch (IllegalArgumentException incomplete) {
                 result.add(unresolved(id, "incomplete-draft-node"));
             }

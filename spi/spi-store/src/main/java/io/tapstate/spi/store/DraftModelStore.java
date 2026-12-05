@@ -82,7 +82,7 @@ public interface DraftModelStore {
     /** Read progress for one generation. An empty selection asks for all of its outputs. */
     List<Progress> progress(String pipelineId, Refresh generation, Set<Output> outputs);
 
-    record ReadView(Refresh refresh, List<Progress> progress, Map<String, Snapshot> models) {
+    record ReadView(Refresh refresh, boolean manifestComplete, List<Progress> progress, Map<String, Snapshot> models) {
         public ReadView {
             progress = List.copyOf(progress);
             models = Map.copyOf(models);
@@ -90,7 +90,11 @@ public interface DraftModelStore {
     }
 
     /** Read the revision, selected per-stream status and referenced immutable snapshots in one store observation. */
-    Optional<ReadView> readNodes(String pipelineId, long revision, Set<String> nodes);
+    default Optional<ReadView> readNodes(String pipelineId, long revision, Set<String> nodes) {
+        return readNodes(pipelineId, revision, nodes, null);
+    }
+
+    Optional<ReadView> readNodes(String pipelineId, long revision, Set<String> nodes, String table);
 
     record SweepCursor(String pipeline, String modelId) {}
     /** One bounded snapshot-header page. Null starts or completes a full sweep of the current store owner. */

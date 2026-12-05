@@ -137,6 +137,11 @@ class PipelineDraftController {
             if (!(value instanceof String node) || node.isBlank() || node.length() > 512) throw malformed("invalid node id");
             ids.add(node);
         }
+        String table = null;
+        if (body.containsKey("table")) {
+            if (!(body.get("table") instanceof String name) || name.isBlank()) throw malformed("table must be a nonblank name");
+            table = name;
+        }
         boolean unsaved = body.containsKey("candidate");
         var candidate = unsaved ? parseCandidate(id, revision, body.get("candidate")) : null;
         var draft = service().modelCandidate(id, revision, candidate);
@@ -144,7 +149,7 @@ class PipelineDraftController {
         var identity = unsaved ? body.get("candidate") : Map.of("pipelineId", id, "revision", revision);
         String fingerprint = io.tapstate.core.model.canonical.CanonicalHash.ofText(json.writer()
                 .with(tools.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS).writeValueAsString(identity));
-        return unsaved ? models.getObject().candidate(draft, ids, fingerprint) : models.getObject().saved(draft, ids, fingerprint);
+        return unsaved ? models.getObject().candidate(draft, ids, fingerprint, table) : models.getObject().saved(draft, ids, fingerprint, table);
     }
 
     private PipelineDraft parseCandidate(String id, long revision, Object value) {

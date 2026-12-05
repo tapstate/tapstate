@@ -665,7 +665,7 @@ final class StoreBackedDagSource implements DagSource {
                 inputs, requireMarkedStore, members, parallelismBudget, modelRecords, inputs::model);
     }
 
-    List<PlannedOutput> draftModelOutputs(String node, ModelBranch branch, DraftModelInputs inputs) {
+    List<PlannedOutput> draftModelOutputs(String node, ModelBranch branch, DraftModelInputs inputs, String requestedTable) {
         var pipeline = PipelineInlining.inline(branch.pipeline(), inputs);
         var terminal = new FromClause.Flow(branch.outputs());
         var unresolved = new ArrayList<PipelineOutputNames.Unresolved>();
@@ -694,6 +694,7 @@ final class StoreBackedDagSource implements DagSource {
         for (var entry : renamed.entrySet()) {
             String stream = entry.getKey();
             var output = new Output(node, entry.getValue().name(), stream);
+            if (requestedTable != null && !requestedTable.equals(output.table())) continue;
             var dependencies = lineage.apply(stream);
             var sourceTables = new ArrayList<String>();
             var physical = new java.util.TreeMap<String, String>();
@@ -747,7 +748,7 @@ final class StoreBackedDagSource implements DagSource {
                 return DraftModelInputs.render(target, physicalId, sourceTables);
             }));
         }
-        if (result.isEmpty() || !unresolved.isEmpty()) {
+        if (renamed.isEmpty() || !unresolved.isEmpty()) {
             String diagnostic = unresolved.isEmpty() ? "unresolved-output" : unresolved.getFirst().code();
             result.add(new PlannedOutput(new Output(node, null, null), CanonicalHash.ofText(diagnostic), diagnostic, null));
         }
