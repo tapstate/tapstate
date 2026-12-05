@@ -42,11 +42,13 @@ class PdkSinkKeyConstraintsTest {
 
     @Test
     void includesEveryActualUniqueKeyAndIdentifiesOnlyGeneratedDocumentIdentity() {
+        var nonUniqueArray = index("other", Map.of("value", 1), Map.of());
+        nonUniqueArray.put("multikey", true);
         var result = PdkSinkKeyConstraints.mongo(catalog(Map.of(), List.of(
                 index("_id_", Map.of("_id", 1), Map.of()),
                 index("owner_1", Map.of("owner", 1), Map.of("unique", true)),
                 index("id_1", Map.of("id", 1), Map.of("unique", true)),
-                index("other", Map.of("value", 1), Map.of()))), TARGET);
+                nonUniqueArray)), TARGET);
         assertThat(result.exactScalarEquality()).isTrue();
         assertThat(result.generatedDocumentIdentity()).isTrue();
         assertThat(result.uniqueKeys()).containsExactly(List.of("_id"), List.of("owner"), List.of("id"));
@@ -78,7 +80,7 @@ class PdkSinkKeyConstraintsTest {
     @ParameterizedTest
     @ValueSource(strings = {"folded-index", "folded-collection", "sparse", "partial", "building",
             "expression", "dotted", "missing-identity", "duplicate-index", "missing-options", "two-catalogs",
-            "prepare-unique", "malformed-unique", "external-unique"})
+            "prepare-unique", "malformed-unique", "external-unique", "multikey", "missing-multikey", "malformed-multikey"})
     void refusesAnIncompleteCatalogOrUnsupportedEquality(String condition) {
         var options = new LinkedHashMap<String, Object>();
         var specOptions = new LinkedHashMap<String, Object>(Map.of("unique", true));
@@ -100,6 +102,9 @@ class PdkSinkKeyConstraintsTest {
         }
         var unique = index("owner_1", fields, specOptions);
         if (condition.equals("building")) unique.put("ready", false);
+        if (condition.equals("multikey")) unique.put("multikey", true);
+        if (condition.equals("missing-multikey")) unique.remove("multikey");
+        if (condition.equals("malformed-multikey")) unique.put("multikey", "false");
         var indexes = new ArrayList<Map<String, Object>>();
         if (!condition.equals("missing-identity")) indexes.add(index("_id_", Map.of("_id", 1), Map.of()));
         indexes.add(unique);
@@ -116,7 +121,7 @@ class PdkSinkKeyConstraintsTest {
         var spec = new LinkedHashMap<String, Object>(extra);
         spec.put("name", name);
         spec.put("key", fields);
-        return new LinkedHashMap<>(Map.of("ready", true, "spec", spec));
+        return new LinkedHashMap<>(Map.of("ready", true, "multikey", false, "spec", spec));
     }
 
     private static List<Map<String, Object>> catalog(Map<String, Object> options, List<Map<String, Object>> indexes) {

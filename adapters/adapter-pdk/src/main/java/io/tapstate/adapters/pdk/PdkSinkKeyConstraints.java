@@ -42,7 +42,9 @@ final class PdkSinkKeyConstraints {
                 return TargetKeyConstraints.unknown();
             }
             if (!name.equals("_id_") && !Boolean.TRUE.equals(spec.get("unique"))) continue;
-            if (Boolean.TRUE.equals(spec.get("sparse")) || spec.containsKey("partialFilterExpression")
+            // A scalar query can match an array element in a multikey index.
+            if (!Boolean.FALSE.equals(index.get("multikey"))
+                    || Boolean.TRUE.equals(spec.get("sparse")) || spec.containsKey("partialFilterExpression")
                     || !simpleCollation(spec.get("collation"))
                     || !(spec.get("key") instanceof Map<?, ?> fields) || fields.isEmpty()) {
                 return TargetKeyConstraints.unknown();
