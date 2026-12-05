@@ -14,6 +14,11 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.DerivedSchemaStore;
+import io.tapstate.spi.store.DraftModelStore;
+import io.tapstate.spi.store.DraftModelStore.Output;
+import io.tapstate.spi.store.DraftModelStore.Phase;
+import io.tapstate.spi.store.DraftModelStore.Progress;
+import io.tapstate.spi.store.DraftModelStore.Refresh;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.StorageBinding;
@@ -30,6 +35,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.LinkedHashMap;
@@ -63,9 +69,9 @@ class MongoCacheDerivedSchemaStoreIT {
     @Test void editModelsAreImmutableAndOutsideRuntimeHistoryAndCleanup() {
         withFixture(f -> {
             var edits = f.domain.draftModels(BUSINESS, ACTIVE);
-            var first = new io.tapstate.spi.store.DraftModelStore.Snapshot("1".repeat(64), "target", "orders", "archive",
+            var first = new DraftModelStore.Snapshot("1".repeat(64), "target", "orders", "archive",
                     "a".repeat(64), 1, "{\"field\":\"id\"}");
-            var second = new io.tapstate.spi.store.DraftModelStore.Snapshot("2".repeat(64), "target", "returns", "archive",
+            var second = new DraftModelStore.Snapshot("2".repeat(64), "target", "returns", "archive",
                     "b".repeat(64), 1, "{\"field\":\"refund_id\"}");
             edits.put("orders", first);
             edits.put("orders", first);
@@ -80,10 +86,55 @@ class MongoCacheDerivedSchemaStoreIT {
             f.writer().delete("orders");
             assertThat(edits.get("orders", keys)).containsExactlyInAnyOrderEntriesOf(
                     Map.of(first.modelId(), first, second.modelId(), second));
-            var changed = new io.tapstate.spi.store.DraftModelStore.Snapshot(first.modelId(), "target", "orders", "archive",
+            var changed = new DraftModelStore.Snapshot(first.modelId(), "target", "orders", "archive",
                     first.inputFingerprint(), 1, "{}");
             assertCode(() -> edits.put("orders", changed), IoError.DOCUMENT_UNREADABLE);
             assertThat(edits.get("orders", keys)).containsEntry(first.modelId(), first);
+        });
+    }
+
+    @Test void targetProgressFencesSupersededWorkersAndOnlyPublishesMatchingStoredModels() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var pipeline = "sales";
+            var first = new Refresh(1, UUID.randomUUID());
+            var second = new Refresh(2, UUID.randomUUID());
+            var orders = new Output("warehouse", "archive", "orders");
+            var returns = new Output("warehouse", "archive", "returns");
+            var input = "a".repeat(64);
+            var model = new DraftModelStore.Snapshot("1".repeat(64), orders.node(), orders.stream(), orders.table(), input, 1, "{}");
+            var queued = new Progress(orders, input, UUID.randomUUID(), Phase.QUEUED, null, null, null);
+            var other = new Progress(returns, input, UUID.randomUUID(), Phase.BLOCKED, null, "discovery missing", null);
+            var working = new Progress(orders, input, UUID.randomUUID(), Phase.DERIVING, null, null, Instant.ofEpochMilli(1000));
+            var retry = new Progress(orders, input, UUID.randomUUID(), Phase.DERIVING, null, null, Instant.ofEpochMilli(2000));
+            var done = new Progress(orders, input, UUID.randomUUID(), Phase.READY, model.modelId(), null, null);
+            var failed = new Progress(orders, input, UUID.randomUUID(), Phase.FAILED, null, "late failure", null);
+
+            assertThat(store.begin(pipeline, null, first)).isTrue();
+            assertThat(store.begin(pipeline, null, second)).isFalse();
+            assertThat(store.recordProgress(pipeline, first, null, queued)).isTrue();
+            assertThat(store.recordProgress(pipeline, first, null, other)).isTrue();
+            assertThat(store.recordProgress(pipeline, first, queued.version(), working)).isTrue();
+            assertThat(store.recordProgress(pipeline, first, working.version(), retry)).isTrue();
+            assertThat(store.recordProgress(pipeline, first, working.version(), failed)).isFalse();
+            assertCode(() -> store.recordProgress(pipeline, first, retry.version(), done), IoError.DOCUMENT_UNREADABLE);
+            store.put(pipeline, model);
+            var wrongStream = new Progress(returns, input, UUID.randomUUID(), Phase.READY, model.modelId(), null, null);
+            assertCode(() -> store.recordProgress(pipeline, first, other.version(), wrongStream), IoError.DOCUMENT_UNREADABLE);
+            assertThat(store.recordProgress(pipeline, first, working.version(), done)).isFalse();
+            assertThat(store.recordProgress(pipeline, first, retry.version(), done)).isTrue();
+            assertThat(store.progress(pipeline, first, Set.of())).containsExactlyInAnyOrder(done, other);
+            assertThat(store.progress(pipeline, first, Set.of(returns))).containsExactly(other);
+            assertThat(store.current("other-pipeline")).isEmpty();
+
+            assertThat(store.begin(pipeline, first, second)).isTrue();
+            assertThat(store.begin(pipeline, second, first)).isFalse();
+            assertThat(store.recordProgress(pipeline, first, done.version(), failed)).isFalse();
+            assertThat(store.progress(pipeline, first, Set.of())).isEmpty();
+            assertThat(store.current(pipeline)).contains(second);
+            assertThat(store.progress(pipeline, second, Set.of())).isEmpty();
+            assertThat(store.recordProgress(pipeline, second, null, done)).isTrue();
+            assertThat(store.progress(pipeline, second, Set.of())).containsExactly(done);
         });
     }
 

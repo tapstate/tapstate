@@ -1,7 +1,6 @@
 package io.tapstate.adapters.mongostore;
 
 import com.mongodb.ErrorCategory;
-import com.mongodb.MongoException;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
@@ -10,13 +9,18 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.DraftModelStore;
 import io.tapstate.spi.store.IoError;
 import org.bson.Document;
+import org.bson.types.MaxKey;
+import org.bson.types.MinKey;
 
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Function;
 
 /** BSON document keys keep edit snapshots out of runtime history and its pipeline-prefix cleanup. */
@@ -38,6 +42,115 @@ final class MongoDraftModelStore implements DraftModelStore {
         this.rows = Objects.requireNonNull(rows);
     }
 
+    @Override public Optional<Refresh> current(String pipelineId) {
+        return access(false, session -> current(session, pipelineId));
+    }
+
+    private Optional<Refresh> current(ClientSession session, String pipeline) {
+        Document row = rows.find(session, new Document("_id", scope("editHead", pipeline))).first();
+        if (row == null) return Optional.empty();
+        requireScope(row, pipeline);
+        try {
+            return Optional.of(new Refresh(row.getLong("revision"), UUID.fromString(row.getString("generation"))));
+        } catch (IllegalArgumentException | ClassCastException | NullPointerException error) {
+            throw invalid(pipeline);
+        }
+    }
+
+    @Override public boolean begin(String pipeline, Refresh previous, Refresh next) {
+        Objects.requireNonNull(next);
+        if (previous != null && (next.revision() < previous.revision() || previous.generation().equals(next.generation()))) {
+            return false;
+        }
+        Document key = scope("editHead", pipeline);
+        var data = new Document("_id", key).append("revision", next.revision()).append("generation", next.generation().toString());
+        return replace(previous == null ? null : new Document("_id", key).append("revision", previous.revision())
+                .append("generation", previous.generation().toString()), data, session -> true);
+    }
+
+    @Override public boolean recordProgress(String pipeline, Refresh generation, UUID previousVersion, Progress next) {
+        if (next.version().equals(previousVersion)) throw new IllegalArgumentException("each transition needs a new version");
+        Document key = progressKey(pipeline, generation, output(next.output()));
+        var row = new Document("_id", key).append("input", next.inputFingerprint()).append("version", next.version().toString())
+                .append("phase", next.phase().name()).append("modelId", next.modelId()).append("diagnostic", next.diagnostic())
+                .append("leaseUntil", next.leaseUntil() == null ? null : Date.from(next.leaseUntil()));
+        return replace(previousVersion == null ? null : new Document("_id", key).append("version", previousVersion.toString()),
+                row, session -> {
+                    if (current(session, pipeline).filter(generation::equals).isEmpty()) return false;
+                    if (next.phase() == Phase.READY) {
+                        var query = new Document("_id", key(pipeline, next.modelId())).append("editModel.input", next.inputFingerprint())
+                                .append("editModel.node", next.output().node()).append("editModel.stream", next.output().stream())
+                                .append("editModel.table", next.output().table());
+                        if (rows.find(session, query).projection(new Document("_id", 1)).first() == null) throw invalid(pipeline);
+                    }
+                    return true;
+                });
+    }
+
+    private boolean replace(Document compare, Document row, Function<ClientSession, Boolean> admitted) {
+        var data = cache == null ? row : cache.stamp(row);
+        try {
+            return access(true, session -> {
+                if (!admitted.apply(session)) return false;
+                if (compare != null) return rows.replaceOne(session, compare, data).getMatchedCount() == 1;
+                return insertIfMissing(session, new Document("_id", data.get("_id")), data);
+            });
+        } catch (ConcurrentInsert conflict) {
+            return false;
+        }
+    }
+
+    @Override public List<Progress> progress(String pipeline, Refresh generation, Set<Output> outputs) {
+        return access(false, session -> {
+            if (current(session, pipeline).filter(generation::equals).isEmpty()) return List.of();
+            var result = new ArrayList<Progress>();
+            if (outputs.isEmpty()) {
+                var range = new Document("$gte", progressKey(pipeline, generation, new MinKey()))
+                        .append("$lte", progressKey(pipeline, generation, new MaxKey()));
+                collectProgress(session, pipeline, new Document("_id", range), result);
+            } else {
+                var keys = outputs.stream().map(item -> progressKey(pipeline, generation, output(item))).toList();
+                for (int i = 0; i < keys.size(); i += KEYS_PER_QUERY) {
+                    var page = keys.subList(i, Math.min(i + KEYS_PER_QUERY, keys.size()));
+                    collectProgress(session, pipeline, new Document("_id", new Document("$in", page)), result);
+                }
+            }
+            return List.copyOf(result);
+        });
+    }
+
+    private void collectProgress(ClientSession session, String pipeline, Document query, List<Progress> result) {
+        try (var cursor = rows.find(session, query).batchSize(64).iterator()) {
+            while (cursor.hasNext()) {
+                var row = cursor.next();
+                requireScope(row, pipeline);
+                try {
+                    var slot = row.get("_id", Document.class).get("slot", Document.class);
+                    var output = new Output(slot.getString("node"), slot.getString("table"), slot.getString("stream"));
+                    var lease = row.getDate("leaseUntil");
+                    result.add(new Progress(output, row.getString("input"), UUID.fromString(row.getString("version")),
+                            Phase.valueOf(row.getString("phase")), row.getString("modelId"), row.getString("diagnostic"),
+                            lease == null ? null : lease.toInstant()));
+                } catch (IllegalArgumentException | ClassCastException | NullPointerException error) {
+                    throw invalid(pipeline);
+                }
+            }
+        }
+    }
+
+    private Document scope(String kind, String pipeline) {
+        var key = new Document("kind", kind).append("pipeline", Objects.requireNonNull(pipeline));
+        return cache == null ? key : key.append("owner", cache.scopeDocument());
+    }
+
+    private Document progressKey(String pipeline, Refresh generation, Object slot) {
+        return scope("editProgress", pipeline).append("generation", generation.generation().toString()).append("slot", slot);
+    }
+
+    private static Document output(Output output) {
+        return new Document("node", output.node()).append("table", output.table()).append("stream", output.stream());
+    }
+
     @Override public void put(String pipelineId, Snapshot model) {
         Document key = key(pipelineId, model.modelId());
         var body = new Document("node", model.node()).append("stream", model.stream()).append("table", model.targetTable())
@@ -48,24 +161,34 @@ final class MongoDraftModelStore implements DraftModelStore {
         var filter = new Document("_id", key);
         try {
             access(true, session -> {
-                var result = rows.updateOne(session, filter, new Document("$setOnInsert", stored), new UpdateOptions().upsert(true));
-                if (result.getMatchedCount() > 0 && !stored.equals(rows.find(session, filter).first())) throw invalid(pipelineId);
+                if (!insertIfMissing(session, filter, stored) && !stored.equals(rows.find(session, filter).first())) {
+                    throw invalid(pipelineId);
+                }
                 return null;
             });
-        } catch (RuntimeException failure) {
-            // Concurrent first submissions can both observe a missing key before the unique insert.
-            if (!duplicate(failure)) throw failure;
+        } catch (ConcurrentInsert conflict) {
             if (!model.equals(get(pipelineId, Set.of(model.modelId())).get(model.modelId()))) throw invalid(pipelineId);
         }
     }
 
-    private static boolean duplicate(RuntimeException failure) {
-        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-            if (cause instanceof MongoException mongo && ErrorCategory.fromErrorCode(mongo.getCode()) == ErrorCategory.DUPLICATE_KEY) {
-                return true;
-            }
+    private static final class ConcurrentInsert extends RuntimeException {}
+
+    private boolean insertIfMissing(ClientSession session, Document key, Document row) {
+        try {
+            return rows.updateOne(session, key, new Document("$setOnInsert", row), new UpdateOptions().upsert(true))
+                    .getUpsertedId() != null;
+        } catch (com.mongodb.MongoWriteException error) {
+            // Abort the transaction before inspecting a winning insert. Other unique constraints remain errors.
+            var details = error.getError().getDetails();
+            if (ErrorCategory.fromErrorCode(error.getCode()) == ErrorCategory.DUPLICATE_KEY
+                    && details != null && details.getDocument("keyPattern", new org.bson.BsonDocument())
+                            .keySet().equals(Set.of("_id"))) throw new ConcurrentInsert();
+            throw error;
         }
-        return false;
+    }
+
+    private void requireScope(Document row, String id) {
+        if (cache != null && !cache.inScope(row, id)) throw invalid(id);
     }
 
     @Override public Map<String, Snapshot> get(String pipelineId, Set<String> modelIds) {

@@ -1,8 +1,12 @@
 package io.tapstate.spi.store;
 
+import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 /** Immutable authoring models addressed within a Pipeline. The caller owns the versioned model encoding. */
@@ -21,6 +25,46 @@ public interface DraftModelStore {
             Objects.requireNonNull(modelJson, "modelJson");
         }
     }
+
+    /** A revision can be refreshed again when its discovered source model changes. */
+    record Refresh(long revision, UUID generation) {
+        public Refresh {
+            if (revision < 1) throw new IllegalArgumentException("draft revision must be positive");
+            Objects.requireNonNull(generation, "generation");
+        }
+    }
+
+    record Output(String node, String table, String stream) {
+        public Output {
+            if (Objects.requireNonNull(node, "node").isBlank()) throw new IllegalArgumentException("node is blank");
+        }
+    }
+
+    enum Phase { QUEUED, DERIVING, READY, BLOCKED, FAILED }
+
+    record Progress(Output output, String inputFingerprint, UUID version, Phase phase,
+            String modelId, String diagnostic, Instant leaseUntil) {
+        public Progress {
+            Objects.requireNonNull(output);
+            Objects.requireNonNull(version);
+            Objects.requireNonNull(phase);
+            if (!Snapshot.HASH.matcher(inputFingerprint).matches()) throw new IllegalArgumentException("invalid input fingerprint");
+            if ((phase == Phase.READY) != (modelId != null)) throw new IllegalArgumentException("only ready outputs have a model");
+            if ((phase == Phase.DERIVING) != (leaseUntil != null)) throw new IllegalArgumentException("only working outputs have a lease");
+            if (modelId != null && !Snapshot.HASH.matcher(modelId).matches()) throw new IllegalArgumentException("invalid model ID");
+        }
+    }
+
+    Optional<Refresh> current(String pipelineId);
+
+    /** Install a new generation only if the observed predecessor still owns this Pipeline. */
+    boolean begin(String pipelineId, Refresh previous, Refresh next);
+
+    /** Compare the per-output attempt version. A new edit or another attempt invalidates a stale worker. */
+    boolean recordProgress(String pipelineId, Refresh generation, UUID previousVersion, Progress next);
+
+    /** Read progress for one generation. An empty selection asks for all of its outputs. */
+    List<Progress> progress(String pipelineId, Refresh generation, Set<Output> outputs);
 
     /** Repeated submissions of the same identity must agree with the stored model. */
     void put(String pipelineId, Snapshot snapshot);
