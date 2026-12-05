@@ -102,7 +102,7 @@ def operator_scope(case):
 
 def implemented(case):
     return (case["id"] in BASE_CASES or operator_scope(case) or "memory-regression" in case["tags"]
-            or specification(case) in {"nest-relational-snapshot", "nest-relational-cdc"})
+            or specification(case) in {"nest-relational-snapshot", "nest-relational-cdc", "nest-player360-step"})
 
 
 def case_listing(case):
