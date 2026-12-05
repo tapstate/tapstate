@@ -54,7 +54,7 @@ final class SinkLaneClaims implements java.io.Serializable {
                     evidence.getOrDefault(stream, TargetKeyConstraints.unknown()));
             var previous = byTable.putIfAbsent(target.table(), claims);
             if (previous != null && (!sharesSelectedKey(previous.target, target) || !claims.samePhysicalProof(previous))) {
-                throw unknownOrder(node, stream);
+                throw RoutingKeys.unknownTargetOrder(node, stream);
             }
             byStream.put(stream, claims);
         });
@@ -94,7 +94,7 @@ final class SinkLaneClaims implements java.io.Serializable {
                 || !constraints.exactScalarEquality()
                 || !columns.stream().allMatch(column -> supportsEquality(constraints.fieldTypes().get(column)))
                 || constraints.uniqueKeys().stream().noneMatch(key -> sameKeyColumns(key, columns))) {
-            throw unknownOrder(node, stream);
+            throw RoutingKeys.unknownTargetOrder(node, stream);
         }
     }
 
@@ -204,7 +204,9 @@ final class SinkLaneClaims implements java.io.Serializable {
 
     private boolean known(Map<String, Object> image, String column, boolean allowExplicitNull) {
         if (image == null) return false;
-        Object v = ConvertedValue.unwrap(image.get(column));
+        Object value = image.get(column);
+        if (target.explicitMatchFields() && RoutingKeys.isNativeObjectId(value)) return false;
+        Object v = ConvertedValue.unwrap(value);
         var type = constraints.fieldTypes().get(column);
         // An explicit null occupies a unique index entry. An omitted column has no known value.
         if (v == null) return allowExplicitNull && !column.equals("_id") && image.containsKey(column)
@@ -227,11 +229,6 @@ final class SinkLaneClaims implements java.io.Serializable {
     }
 
     private TapstateException unsupported(Envelope row) {
-        return unknownOrder(node, row.src());
-    }
-
-    private static TapstateException unknownOrder(String node, String stream) {
-        return new TapstateException(EngineError.TARGET_KEY_ORDER_UNKNOWN,
-                Map.of("node", node, "stream", stream), null);
+        return RoutingKeys.unknownTargetOrder(node, row.src());
     }
 }

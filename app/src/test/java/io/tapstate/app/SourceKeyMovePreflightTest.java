@@ -18,6 +18,7 @@ import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.Watermark;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
@@ -586,6 +587,49 @@ class SourceKeyMovePreflightTest {
                 assertThat(WRITES.get()).isEqualTo(1);
             }
             assertThat(PREPARATIONS.get()).isEqualTo(explicitKey ? 1 : 0);
+        } finally {
+            if (!job.getFuture().isDone()) job.cancel();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,true,external_id", "true,true,external_id", "true,true,secondary",
+            "false,true,payload", "true,true,payload", "true,false,external_id"})
+    void aSelectedKeyNeedsItsNativeValueRepresentation(boolean parallel, boolean explicit, String field) throws Exception {
+        var fixture = new Fixture();
+        WRITES.set(0);
+        targetWrite = new CompletableFuture<>();
+        String text = "0123456789abcdef12345678";
+        var after = Map.<String, Object>of("tenant", "A", "id", 1L,
+                "external_id", text, "secondary", text, "payload", text);
+        var before = new java.util.LinkedHashMap<>(after);
+        before.put(field, new ConvertedValue(text, "OBJECT_ID", "TapStringValue", null, null));
+        var frontier = new FrontierBinding(Map.of("input", "orders"));
+        byte axis = frontier.axes().axisOf("orders");
+        var source = fixture.source(List.of("id"), List.of(nativeUpdate(1, before, after)),
+                order -> new Watermark(FrontierOrders.pack("orders", order), axis));
+        var match = List.of("tenant", "external_id");
+        var constraints = new TargetKeyConstraints(List.of(match, List.of("secondary")), true, false,
+                Map.of("tenant", TapstateType.STRING, "external_id", TapstateType.STRING, "secondary", TapstateType.STRING));
+        var bindings = new DagBindings(ignored -> source, step -> () -> original -> List.of(original),
+                ignored -> new TargetFactory(constraints, true), ref -> List.of(((FromRef.Literal) ref).ref()));
+        String sink = "serve.s";
+        var width = new NodeParallelism(sink, 4, NodeParallelism.Origin.EXPLICIT,
+                NodeParallelism.Scope.NATIVE, 2, 2, 4, List.of());
+        var shape = new ExecutionShape(2, parallel ? Map.of(sink, width) : Map.of(), Map.of(), Map.of(sink,
+                Map.of("orders", new SinkTarget("orders", match, explicit))));
+        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline(true), bindings, null, frontier, shape));
+        try {
+            var outcome = CompletableFuture.anyOf(job.getFuture(), targetWrite);
+            if (explicit && !field.equals("payload")) {
+                assertThatThrownBy(() -> outcome.get(20, TimeUnit.SECONDS))
+                        .hasStackTraceContaining("TS0440017").hasStackTraceContaining(sink);
+                assertThat(WRITES).hasValue(0);
+            } else {
+                outcome.get(20, TimeUnit.SECONDS);
+                assertThat(WRITES).hasValue(1);
+            }
+            assertThat(fixture.pending.get()).isNull();
         } finally {
             if (!job.getFuture().isDone()) job.cancel();
         }

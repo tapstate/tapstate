@@ -145,8 +145,13 @@ final class RoutingKeys {
         boolean update = row.op() == Op.UPDATE;
         boolean changed = false;
         for (String column : target.keyColumns()) {
-            Object current = last == null ? null : ConvertedValue.unwrap(last.get(column));
-            Object previous = update && row.before() != null ? ConvertedValue.unwrap(row.before().get(column)) : null;
+            Object currentValue = last == null ? null : last.get(column);
+            Object previousValue = update && row.before() != null ? row.before().get(column) : null;
+            if (isNativeObjectId(currentValue) || isNativeObjectId(previousValue)) {
+                throw unknownTargetOrder(node, row.src());
+            }
+            Object current = ConvertedValue.unwrap(currentValue);
+            Object previous = ConvertedValue.unwrap(previousValue);
             if (current == null || update && previous == null) {
                 throw new TapstateException(EngineError.ROUTING_KEY_MISSING,
                         Map.of("node", node, "stream", row.src(), "columns", String.join(", ", target.keyColumns())), null);
@@ -155,6 +160,16 @@ final class RoutingKeys {
         }
         // Use the same tuple encoding as the parallel router only when the raw values differ.
         return changed && changesKey(row, target.keyColumns());
+    }
+
+    // The connector can restore this carrier to a BSON ObjectId even though its portable value is text.
+    static boolean isNativeObjectId(Object value) {
+        return value instanceof ConvertedValue carried && "OBJECT_ID".equals(carried.originType());
+    }
+
+    static TapstateException unknownTargetOrder(String node, String stream) {
+        return new TapstateException(EngineError.TARGET_KEY_ORDER_UNKNOWN,
+                Map.of("node", node, "stream", stream), null);
     }
 
     /** The key {@code columns} spell on {@code image}, or null where a column is absent or holds nothing. */
