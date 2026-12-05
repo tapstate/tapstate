@@ -162,6 +162,44 @@ class SchemaRefreshAllNodesTest {
     }
 
     @Test
+    void explicitTableMatchesAllowANonPrimaryUniqueKeyAndKeepTheDefaultGateOnEveryOtherTable() {
+        var store = new InMemoryStorePort();
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var apply = new ApplyService(TapstateCatalog::load, store.artifacts(), audit, store.schemas(),
+                PlanAdvisories.none(), new StoreBackedDerivedSchemas(store, audit));
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse(DRAFTS.getFirst().content().replace("[orders]", "[orders, customers]")));
+        store.artifacts().save(parser.parse(DRAFTS.get(1).content()));
+        var fields = List.of(new SourceField("id", "bigint", TapstateType.INT64));
+        var key = List.of("id");
+        var unique = List.of(new io.tapstate.spi.store.SourceIndex("uq_id", key, true));
+        var orders = new SourceTable("orders", fields, List.of(), unique, null, List.of(key));
+        var customers = new SourceTable("customers", fields, key, List.of());
+        store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 1, new SourceModel(List.of(orders, customers))));
+        String text = """
+                version: tapstate/v1
+                kind: pipeline
+                id: mixed_keys
+                source: orders_src
+                serve:
+                  from: [orders, customers]
+                  sync:
+                    - { id: out, source: views, rename: { prefix: archive_ }, match_fields_by_table: { archive_orders: [id] } }
+                """;
+        var pipeline = parser.parse(text);
+        assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
+        var implicit = parser.parse(text.replace(", match_fields_by_table: { archive_orders: [id] }", ""));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.planDraftPublication("alice", implicit))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, error ->
+                        assertThat(error.args()).containsEntry("table", "orders"));
+        store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 2,
+                new SourceModel(List.of(orders, new SourceTable("customers", fields, List.of(), unique, null, List.of(key))))));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.planDraftPublication("alice", pipeline))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, error ->
+                        assertThat(error.args()).containsEntry("table", "customers"));
+    }
+
+    @Test
     void publicationChecksTheRenamedKeyAgainstCurrentSourceEvidenceBeforeWriting() {
         var store = new InMemoryStorePort();
         var audit = new AuditGate(record -> {}, Clock.systemUTC());

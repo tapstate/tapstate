@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.tapstate.core.common.JsonWriter;
@@ -26,7 +27,16 @@ import java.util.function.Function;
 
 /** One captured source definition and physical model per connection for the entire edit or candidate. */
 final class DraftModelInputs implements ArtifactStore {
-    private static final ObjectMapper JSON = new ObjectMapper();
+    // Older discoveries fingerprint exactly as before. A new positive observation changes the model ID.
+    private interface TableJson {
+        @JsonInclude(JsonInclude.Include.NON_EMPTY) List<List<String>> requiredUniqueKeys();
+    }
+    private interface IdentityJson {
+        @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean requiredComponents();
+    }
+    private static final ObjectMapper JSON = new ObjectMapper()
+            .addMixIn(SourceTable.class, TableJson.class)
+            .addMixIn(NodeModelEvidence.SourceIdentity.class, IdentityJson.class);
     private final ArtifactStore artifacts;
     private final Function<String, Optional<DiscoveredSourceModel>> schemas;
     private final Map<String, Optional<Resource>> definitions = new HashMap<>();
@@ -76,7 +86,11 @@ final class DraftModelInputs implements ArtifactStore {
         return physical.computeIfAbsent(List.of(source, name), key -> {
             var table = table(source, name);
             if (table == null) return CanonicalHash.ofText(JsonWriter.write(List.of(source, name, "undiscovered")));
-            var shape = new SourceTable(name, table.fields(), table.primaryKey(), table.indexes());
+            var shape = new SourceTable(name, table.fields(), table.primaryKey(), table.indexes(), null, table.requiredUniqueKeys());
+            // Older snapshots could trust a unique index solely because of this user-controlled name.
+            if (table.indexes().stream().anyMatch(index -> index.unique() && index.name().startsWith("__t__"))) {
+                return CanonicalHash.ofText(json(List.of(source, shape, "observed-index-coverage-v1")));
+            }
             return CanonicalHash.ofText(json(List.of(source, shape)));
         });
     }

@@ -690,7 +690,8 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private record StreamModelPlan(Output output, String fingerprint, String diagnostic,
-            Supplier<DraftModelInputs.Materialized> derive, String physicalId, List<String> sourceTables, ModelRule rule) {
+            Supplier<DraftModelInputs.Materialized> derive, String physicalId, List<String> sourceTables, ModelRule rule,
+            SourceVertex firstKeylessSource) {
         PlannedOutput forEditor() {
             return new PlannedOutput(output, fingerprint, diagnostic, derive == null ? null : () -> {
                 var actual = derive.get();
@@ -738,6 +739,7 @@ final class StoreBackedDagSource implements DagSource {
             var statements = new java.util.TreeMap<String, String>();
             boolean missing = dependencies.isEmpty();
             SourceVertex origin = null;
+            SourceVertex firstKeyless = null;
             for (String id : dependencies) {
                 if (logical.containsKey(id)) statements.put(id, logical.get(id));
                 var source = graph.vertices.get(id);
@@ -747,7 +749,9 @@ final class StoreBackedDagSource implements DagSource {
                 sourceTables.add(table);
                 String identity = fingerprints.computeIfAbsent(id, key -> inputs.physicalFingerprint(source.artifactId(), source.table()));
                 physical.put(source.sourceId() + "." + source.table(), identity);
-                missing |= inputs.table(source.artifactId(), source.table()) == null;
+                var captured = inputs.table(source.artifactId(), source.table());
+                missing |= captured == null;
+                if (firstKeyless == null && captured != null && captured.primaryKey().isEmpty()) firstKeyless = source;
             }
             sourceTables.sort(String::compareTo);
             String physicalId = CanonicalHash.ofText(JsonWriter.write(physical));
@@ -780,12 +784,12 @@ final class StoreBackedDagSource implements DagSource {
                     if (produced == null) throw previewRefused("stream output schema unavailable");
                     var target = targetAfterSteps(base, direct == null, original, produced.columns());
                     return new DraftModelInputs.Materialized(target == null ? base : target, produced.evidence());
-                }), physicalId, List.copyOf(sourceTables), rule));
+                }), physicalId, List.copyOf(sourceTables), rule, firstKeyless));
         }
         if (renamed.isEmpty() || !unresolved.isEmpty()) {
             String diagnostic = unresolved.isEmpty() ? "unresolved-output" : unresolved.getFirst().code();
             result.add(new StreamModelPlan(new Output(node, null, null), CanonicalHash.ofText(diagnostic), diagnostic,
-                    null, null, List.of(), ModelRule.ORDERED_KEYS));
+                    null, null, List.of(), ModelRule.ORDERED_KEYS, null));
         }
         return List.copyOf(result);
     }
@@ -813,7 +817,11 @@ final class StoreBackedDagSource implements DagSource {
                 if (table == null) throw MatchFieldsRules.unavailableOutput(node, null, plan.diagnostic());
                 unmatched.remove(table);
                 var fields = sync.matchFieldsForTable(table);
-                if (fields.isEmpty()) continue;
+                if (fields.isEmpty()) {
+                    var keyless = plan.firstKeylessSource();
+                    if (keyless != null) throw io.tapstate.core.dsl.WriteKeyRules.noKey(keyless.table(), keyless.artifactId());
+                    continue;
+                }
                 // Row identity on one stream cannot prove uniqueness over another stream's rows.
                 if (!seen.add(table)) throw MatchFieldsRules.unavailableOutput(node, table, "cross-stream-uniqueness-unproven");
                 if (plan.diagnostic() != null) throw MatchFieldsRules.unavailableOutput(node, table, plan.diagnostic());

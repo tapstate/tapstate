@@ -91,7 +91,7 @@ class TargetModelResolverTest {
         var physical = new SourceTable("orders", fields, List.of("tenant", "id"), List.of(
                 new SourceIndex("duplicate_pk", List.of("tenant", "id"), true),
                 new SourceIndex("ordinary", List.of("external"), false),
-                new SourceIndex("__t__{\"unique\":true}", List.of("external"), true),
+                new SourceIndex("__t__{\"unique\":true}", List.of("tenant"), true),
                 new SourceIndex("__t__{\"unique\":true,\"sparse\":true}", List.of("external", "id"), true)));
         var columns = NodeColumns.known(SourceSchemaCopy.columnsOf(physical));
         var orders = new NodeModelDerivation.SourceNode("orders", "sales", "sales", "orders", "orders", columns);
@@ -113,7 +113,7 @@ class TargetModelResolverTest {
             assertThat(answer.evidence().identities()).hasSize(3);
             var keys = answer.evidence().identities();
             assertThat(keys.getFirst().matches(List.of("tenant", "id"))).isTrue();
-            assertThat(keys.get(1).unavailable()).isEqualTo(NodeModelEvidence.Reason.NULLABILITY_UNPROVEN);
+            assertThat(keys.get(1).unavailable()).isEqualTo(NodeModelEvidence.Reason.PARTIAL_OR_UNVERIFIED_INDEX);
             assertThat(keys.get(2).unavailable()).isEqualTo(NodeModelEvidence.Reason.PARTIAL_OR_UNVERIFIED_INDEX);
         }
     }

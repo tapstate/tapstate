@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -200,12 +201,15 @@ final class TargetModelResolver {
         var constraints = new ArrayList<NodeModelEvidence.SourceIdentity>();
         var primary = physical.primaryKey();
         if (!primary.isEmpty()) constraints.add(new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, primary, true));
+        var required = Set.copyOf(physical.requiredUniqueKeys());
         for (var index : physical.indexes()) {
             if (!index.unique() || index.fields().isEmpty() || index.fields().equals(primary)
                     || new java.util.HashSet<>(index.fields()).size() != index.fields().size()) continue;
-            var normalized = discoveredIndex(index);
+            // A database user can name an index like the Mongo connector's retained descriptor.
+            // Explicit matching needs observed coverage on this physical table.
+            boolean attested = required.contains(index.fields());
             constraints.add(new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, index.fields(),
-                    normalized.unique() && normalized.constrainsEveryRow()));
+                    attested, attested));
         }
         return List.copyOf(constraints);
     }
