@@ -107,8 +107,12 @@ final class SelectedFilterSourceImages {
         var before = row.before();
         if (columns.isEmpty() || before != null && before.keySet().containsAll(columns)) return;
         List<String> missing = columns.stream().filter(column -> before == null || !before.containsKey(column)).toList();
-        throw new TapstateException(EngineError.ROUTING_KEY_MISSING,
-                Map.of("node", node, "stream", row.src(), "columns", String.join(", ", missing)), null);
+        throw missingEarlierImage(row, node, missing);
+    }
+
+    static TapstateException missingEarlierImage(Envelope row, String node, List<String> columns) {
+        return new TapstateException(EngineError.ROUTING_KEY_MISSING,
+                Map.of("node", node, "stream", row.src(), "columns", String.join(", ", columns)), null);
     }
 
     private record Demand(String stream, String node) {

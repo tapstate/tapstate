@@ -10,6 +10,7 @@ import dev.cel.common.CelValidationException;
 import dev.cel.common.CelValidationResult;
 import dev.cel.common.ast.CelExpr;
 import dev.cel.common.navigation.CelNavigableAst;
+import dev.cel.common.navigation.CelNavigableExpr;
 import dev.cel.common.types.CelType;
 import dev.cel.common.types.CelTypeProvider;
 import dev.cel.common.types.ListType;
@@ -224,20 +225,49 @@ public final class RowExpressions {
      * indexed read of the row, leaving a named access the only way an expression reaches a column.
      */
     public static Set<String> rowColumns(String expr) {
+        return rowInputs(expr).columns();
+    }
+
+    /** Named row fields and whether a previous output can only be evaluated with its original event. */
+    public record RowInputs(Set<String> columns, boolean requiresOriginalEvent) {}
+
+    public static RowInputs rowInputs(String expr) {
         Set<String> columns = new LinkedHashSet<>();
-        CelNavigableAst.fromAst(ast(VALUE, expr)).getRoot().allNodes()
-                .filter(node -> node.getKind() == CelExpr.ExprKind.Kind.SELECT)
-                .forEach(node -> {
-                    CelExpr.CelSelect select = node.expr().select();
-                    CelExpr operand = select.operand();
-                    if (operand.getKind() == CelExpr.ExprKind.Kind.IDENT) {
-                        String root = operand.ident().name();
-                        if (root.equals(AFTER) || root.equals(BEFORE)) {
-                            columns.add(select.field());
-                        }
+        boolean requiresOriginalEvent = false;
+        for (var node : CelNavigableAst.fromAst(ast(VALUE, expr)).getRoot().allNodes().toList()) {
+            if (node.getKind() == CelExpr.ExprKind.Kind.IDENT) {
+                String name = node.expr().ident().name();
+                boolean eventInput = switch (name) {
+                    case BEFORE, "op", "ts", "schema" -> true;
+                    default -> false;
+                };
+                requiresOriginalEvent |= eventInput && !isComprehensionVariable(node, name);
+            } else if (node.getKind() == CelExpr.ExprKind.Kind.SELECT) {
+                CelExpr.CelSelect select = node.expr().select();
+                CelExpr operand = select.operand();
+                if (operand.getKind() == CelExpr.ExprKind.Kind.IDENT) {
+                    String root = operand.ident().name();
+                    if ((root.equals(AFTER) || root.equals(BEFORE)) && !isComprehensionVariable(node, root)) {
+                        columns.add(select.field());
                     }
-                });
-        return columns;
+                }
+            }
+        }
+        return new RowInputs(columns, requiresOriginalEvent);
+    }
+
+    private static boolean isComprehensionVariable(CelNavigableExpr node, String name) {
+        for (var parent = node.parent().orElse(null); parent != null; parent = node.parent().orElse(null)) {
+            if (parent.getKind() == CelExpr.ExprKind.Kind.COMPREHENSION) {
+                var comprehension = parent.expr().comprehension();
+                long child = node.expr().id();
+                boolean inLoop = child == comprehension.loopCondition().id() || child == comprehension.loopStep().id();
+                if (inLoop && comprehension.iterVar().equals(name)) return true;
+                if ((inLoop || child == comprehension.result().id()) && comprehension.accuVar().equals(name)) return true;
+            }
+            node = parent;
+        }
+        return false;
     }
 
     /** Whether replay can evaluate the expression with the same named row fields and event metadata. */
@@ -257,7 +287,8 @@ public final class RowExpressions {
             }
             if (node.getKind() == CelExpr.ExprKind.Kind.IDENT) {
                 var name = expression.ident().name();
-                if ((name.equals(BEFORE) || name.equals(AFTER)) && !fieldRoots.contains(expression.id())) return false;
+                if ((name.equals(BEFORE) || name.equals(AFTER)) && !fieldRoots.contains(expression.id())
+                        && !isComprehensionVariable(node, name)) return false;
             }
         }
         return true;

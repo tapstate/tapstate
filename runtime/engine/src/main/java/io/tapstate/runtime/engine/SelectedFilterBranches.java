@@ -42,46 +42,63 @@ final class SelectedFilterBranches {
 
         SourceTarget preflight(String sink, Map<String, SinkTarget> targets, SupplierEx<TransformPort> port,
                 boolean rowPartitioned, SourcePreflightStart.Target coordination) {
-            var keyInputs = new LinkedHashMap<String, List<String>>();
+            var keyInputs = new LinkedHashMap<String, EarlierInputs>();
             targets.forEach((stream, target) -> {
-                if (target.explicitMatchFields()) keyInputs.put(stream, earlierInputs(target.keyColumns()).columns());
+                if (target.explicitMatchFields()) keyInputs.put(stream, earlierInputs(target.keyColumns(), false));
             });
             var partitionCheck = rowPartitioned && coordination == null ? RoutingKeys.forSink(sink, targets, false) : null;
-            var computedInputs = coordination == null ? Map.<String, List<String>>of() : earlierComputedInputs();
+            var computedInputs = coordination == null ? Map.<String, EarlierInputs>of() : earlierComputedInputs();
             return new SourceTarget(sink, targets, port, partitionCheck, coordination, filtersRows(),
                     Map.copyOf(keyInputs), computedInputs);
         }
 
-        private EarlierInputs earlierInputs(List<String> targetColumns) {
+        private EarlierInputs earlierInputs(List<String> targetColumns, boolean computedOnly) {
             List<String> columns = targetColumns;
             boolean computed = false;
+            Set<String> eventFields = new LinkedHashSet<>();
             for (Step.Inline step : steps.reversed()) {
                 if (step.body() instanceof TransformBody.MapProjection map) {
                     Set<String> inputs = new LinkedHashSet<>();
                     for (String column : columns) {
-                        computed |= map.fields().get(column) instanceof FieldRule.Computed;
-                        inputs.addAll(SelectedFilterSourceImages.inputsOf(map, column));
+                        if (map.fields().get(column) instanceof FieldRule.Computed rule) {
+                            computed = true;
+                            var reads = RowExpressions.rowInputs(rule.celExpr());
+                            if (reads.requiresOriginalEvent()) eventFields.add(column);
+                            inputs.addAll(reads.columns());
+                        } else {
+                            inputs.addAll(SelectedFilterSourceImages.inputsOf(map, column));
+                        }
                     }
                     columns = List.copyOf(inputs);
                 }
             }
-            return new EarlierInputs(columns, computed);
+            if (computedOnly && !computed) return EarlierInputs.NONE;
+            return new EarlierInputs(columns, List.copyOf(eventFields));
         }
 
-        private Map<String, List<String>> earlierComputedInputs() {
+        private Map<String, EarlierInputs> earlierComputedInputs() {
             Set<String> mappedColumns = new LinkedHashSet<>();
             for (var step : steps) {
                 if (step.body() instanceof TransformBody.MapProjection map) mappedColumns.addAll(map.fields().keySet());
             }
-            Map<String, List<String>> inputs = new LinkedHashMap<>();
+            Map<String, EarlierInputs> inputs = new LinkedHashMap<>();
             for (String column : mappedColumns) {
-                var earlier = earlierInputs(List.of(column));
-                if (earlier.computed() && !earlier.columns().isEmpty()) inputs.put(column, earlier.columns());
+                var earlier = earlierInputs(List.of(column), true);
+                if (!earlier.columns().isEmpty() || !earlier.eventFields().isEmpty()) {
+                    inputs.put(column, earlier);
+                }
             }
             return Map.copyOf(inputs);
         }
+    }
 
-        private record EarlierInputs(List<String> columns, boolean computed) {}
+    private record EarlierInputs(List<String> columns, List<String> eventFields) implements Serializable {
+        private static final EarlierInputs NONE = new EarlierInputs(List.of(), List.of());
+
+        void requireBefore(Envelope row, String sink) {
+            if (!eventFields.isEmpty()) throw SelectedFilterSourceImages.missingEarlierImage(row, sink, eventFields);
+            SelectedFilterSourceImages.requireBefore(row, sink, columns);
+        }
     }
 
     static List<Path> plan(DAG dag, List<String> upstream, Set<String> rawSources,
@@ -206,27 +223,36 @@ final class SelectedFilterBranches {
 
     record SourceTarget(String sink, Map<String, SinkTarget> targets, SupplierEx<TransformPort> factory,
             FunctionEx<Object, Object> partitionCheck, SourcePreflightStart.Target coordination,
-            boolean filtersRows, Map<String, List<String>> earlierKeyInputs, Map<String, List<String>> earlierComputedInputs)
+            boolean filtersRows, Map<String, EarlierInputs> earlierKeyInputs, Map<String, EarlierInputs> earlierComputedInputs)
             implements Serializable {}
 
     record PreparedTarget(SourceTarget target, Map<String, SinkLaneClaims> claims,
-            Map<String, List<String>> earlierKeyInputs) implements Serializable {
+            Map<String, EarlierInputs> earlierKeyInputs) implements Serializable {
         PreparedTarget(SourceTarget target, Map<String, SinkLaneClaims> claims) {
             this(target, claims, requiredEarlierInputs(target, claims));
         }
 
-        private static Map<String, List<String>> requiredEarlierInputs(SourceTarget target, Map<String, SinkLaneClaims> claims) {
+        private static Map<String, EarlierInputs> requiredEarlierInputs(SourceTarget target, Map<String, SinkLaneClaims> claims) {
             if (target.earlierComputedInputs().isEmpty()) return target.earlierKeyInputs();
-            Map<String, List<String>> required = new LinkedHashMap<>(target.earlierKeyInputs());
+            Map<String, EarlierInputs> required = new LinkedHashMap<>(target.earlierKeyInputs());
             claims.forEach((stream, claim) -> {
                 if (!claim.explicitMatchFields()) return;
-                Set<String> columns = new LinkedHashSet<>(required.getOrDefault(stream, List.of()));
-                // A computed fallback can hide a missing old secondary key from the prepared router.
-                claim.secondaryKeys().stream().flatMap(List::stream).forEach(column ->
-                        columns.addAll(target.earlierComputedInputs().getOrDefault(column, List.of())));
-                required.put(stream, List.copyOf(columns));
+                var match = required.getOrDefault(stream, EarlierInputs.NONE);
+                Set<String> columns = new LinkedHashSet<>(match.columns());
+                Set<String> eventFields = new LinkedHashSet<>(match.eventFields());
+                // A computed value can hide missing evidence for an old secondary key from the prepared router.
+                claim.secondaryKeys().stream().flatMap(List::stream).forEach(column -> {
+                    var dependency = target.earlierComputedInputs().getOrDefault(column, EarlierInputs.NONE);
+                    columns.addAll(dependency.columns());
+                    eventFields.addAll(dependency.eventFields());
+                });
+                required.put(stream, new EarlierInputs(List.copyOf(columns), List.copyOf(eventFields)));
             });
             return Map.copyOf(required);
+        }
+
+        EarlierInputs inputsOf(Envelope row) {
+            return earlierKeyInputs.getOrDefault(row.src(), EarlierInputs.NONE);
         }
     }
 
@@ -247,8 +273,7 @@ final class SelectedFilterBranches {
             if (row.op() != Op.UPDATE && row.op() != Op.DELETE) return base.prepare(row, sourceCandidate);
             for (var branch : targets) {
                 var target = branch.target();
-                if (!target.filtersRows()) SelectedFilterSourceImages.requireBefore(row, target.sink(),
-                        branch.earlierKeyInputs().getOrDefault(row.src(), List.of()));
+                if (!target.filtersRows()) branch.inputsOf(row).requireBefore(row, target.sink());
             }
             boolean moves = base.prepare(row, sourceCandidate);
             for (int i = 0; i < targets.size(); i++) {
@@ -258,7 +283,6 @@ final class SelectedFilterBranches {
                 var selected = target.targets().get(row.src());
                 var claims = branch.claims().get(row.src());
                 if (selected == null || (!selected.explicitMatchFields() && claims == null)) continue;
-                var earlierKeyInputs = branch.earlierKeyInputs().getOrDefault(row.src(), List.of());
                 if (ports == null) ports = new ArrayList<>(java.util.Collections.nCopies(targets.size(), null));
                 var port = ports.get(i);
                 if (port == null) {
@@ -267,7 +291,7 @@ final class SelectedFilterBranches {
                 }
                 for (var output : port.transform(row)) {
                     if (target.filtersRows() && output.before() != null) {
-                        SelectedFilterSourceImages.requireBefore(row, target.sink(), earlierKeyInputs);
+                        branch.inputsOf(row).requireBefore(row, target.sink());
                     }
                     if (target.partitionCheck() != null) target.partitionCheck().apply(output);
                     moves |= RoutingKeys.selectedKeyChanges(target.sink(), selected, output);
