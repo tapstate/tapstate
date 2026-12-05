@@ -8,9 +8,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.sun.jdi.event.BreakpointEvent;
 import com.sun.jdi.event.EventSet;
 import com.sun.jdi.request.EventRequest;
-import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.DockerGate;
+import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -32,15 +32,11 @@ class SrsInterruptedReplicaScanIT {
             String collection;
             int deleted;
             Document started;
+            Map<String, Long> copiesAtCrash;
             try (var process = f.debuggableProcess()) {
                 var control = f.configure(process);
                 chain = f.warm(control);
                 capture = f.documents.chain(chain).getString("captureId");
-                for (String table : List.of(A, B)) control.lifecycle(SrsLogJobRecoveryIT.pipeline(table), LifecycleVerb.PAUSE);
-                Await.until("the unrelated Copy readers to pause", WAIT, () -> List.of(A, B).stream()
-                        .allMatch(table -> control.state(SrsLogJobRecoveryIT.pipeline(table)).filter(PipelineState.PAUSED::equals).isPresent()),
-                        () -> List.of(A, B).stream().map(table -> control.state(SrsLogJobRecoveryIT.pipeline(table))).toList().toString());
-
                 var rows = new ArrayList<Document>();
                 for (int id = 1; id <= 400; id++) rows.add(new Document("_id", id).append("name", "seed-" + id));
                 f.source.getCollection(D).insertMany(rows);
@@ -74,6 +70,19 @@ class SrsInterruptedReplicaScanIT {
                                 assertThat(started).containsEntry("phase", "BUILDING").containsEntry("write", null);
                                 assertThat(target.countDocuments()).isBetween(1L, 399L);
                                 deleted = ((Number) sample.get("_id")).intValue();
+                                var beforeMarker = f.confirmed(chain);
+                                f.writeMixedBatch(3);
+                                f.awaitTargets(control, chain, 3, beforeMarker);
+                                var atCrash = f.confirmed(chain);
+                                copiesAtCrash = atCrash;
+                                Await.until("both A/B durable log frontiers to cover the Copy ACKs during D's held scan", WAIT,
+                                        () -> atCrash.entrySet().stream().allMatch(entry ->
+                                                SrsLogJobRecoveryIT.frontier(f.checkpoint(chain), entry.getKey()) >= entry.getValue()),
+                                        () -> f.checkpoint(chain).toJson());
+                                for (String table : List.of(A, B))
+                                    assertThat(control.state(SrsLogJobRecoveryIT.pipeline(table))).contains(PipelineState.RUNNING);
+                                assertThat(replica(f)).isEqualTo(started);
+                                System.out.printf("SRS Copies advanced during D's held scan: %s -> %s%n", beforeMarker, copiesAtCrash);
                                 System.out.printf("SRS interrupted scan partial=%d deleted=%d generation=%d%n",
                                         target.countDocuments(), deleted, started.getLong("generation"));
                                 process.kill();
@@ -89,9 +98,11 @@ class SrsInterruptedReplicaScanIT {
             }
 
             assertThat(replica(f)).isEqualTo(started);
+            assertThat(f.confirmed(chain)).isEqualTo(copiesAtCrash);
             f.source.getCollection(D).deleteOne(new Document("_id", deleted));
             f.source.getCollection(D).insertOne(new Document("_id", 999).append("name", "during-downtime"));
-            try (var process = Tiers.REAL_PROCESS.launch(f.storage)) {
+            f.writeMixedBatch(4);
+            try (var process = (RealProcessServer) Tiers.REAL_PROCESS.launch(f.storage)) {
                 var control = new ControlPlane(process.baseUrl());
                 f.storage.loginAndAwaitBusiness(control);
                 var rows = f.cache.getCollection(collection);
@@ -102,6 +113,15 @@ class SrsInterruptedReplicaScanIT {
                 System.out.printf("SRS interrupted scan capture resumed before replica validation, epoch=%d%n",
                         f.documents.chain(chain).getLong("epoch"));
                 long loggedThrough = SrsLogJobRecoveryIT.logSequence(f.events.find(marker).first());
+                f.awaitTargets(control, chain, 4, copiesAtCrash);
+                var recoveredCopies = f.confirmed(chain);
+                Await.until("both recovered A/B checkpoints to cover their new Copy ACKs", WAIT,
+                        () -> recoveredCopies.entrySet().stream().allMatch(entry ->
+                                SrsLogJobRecoveryIT.frontier(f.checkpoint(chain), entry.getKey()) >= entry.getValue()),
+                        () -> f.checkpoint(chain).toJson());
+                for (String table : List.of(A, B))
+                    assertThat(control.state(SrsLogJobRecoveryIT.pipeline(table))).contains(PipelineState.RUNNING);
+                System.out.printf("SRS Copies advanced after D's process restarted: %s -> %s%n", copiesAtCrash, recoveredCopies);
                 long recoveredGeneration = started.getLong("generation") + 1;
                 Await.until("D to rebuild and confirm the downtime marker", WAIT, () -> {
                     var current = replica(f);
@@ -118,6 +138,8 @@ class SrsInterruptedReplicaScanIT {
                 var actual = rows.find().sort(new Document("_id", 1))
                         .map(SrsInterruptedReplicaScanIT::identity).into(new ArrayList<>());
                 assertThat(actual).containsExactlyElementsOf(expected);
+                assertThat(Files.readString(process.output())).contains("Snapshot read started for table " + D)
+                        .doesNotContain("Snapshot read started for table " + A, "Snapshot read started for table " + B);
                 assertThat(f.documents.miningChainIds()).containsExactly(chain);
                 System.out.printf("SRS scan recovered generation=%d ack=%d rows=%d%n",
                         recovered.getLong("generation"), recovered.getLong("acknowledgedThrough"), actual.size());

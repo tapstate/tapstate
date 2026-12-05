@@ -1305,6 +1305,80 @@ class MongoConfigurationArtifactStoreIT {
         });
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void publishedReplicaDependentAndRowKeyChangeUseTheSameConfigurationRevision(boolean publishFirst) {
+        withBound((domain, database) -> {
+            var input = PARSER.parse("""
+                    version: tapstate/v1
+                    kind: source
+                    id: src
+                    connector: mongodb
+                    mode: cdc
+                    tables: [orders]
+                    srs: {enabled: true}
+                    """);
+            var dependent = (io.tapstate.core.model.PipelineResource) PARSER.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: replica_dependent
+                    source: [{id: src, srs: true}]
+                    settings: {read_mode: snapshot_and_cdc}
+                    transforms:
+                      - id: totals
+                        from: [orders]
+                        type: aggregate
+                        key: [oid]
+                        groupBy: {name: $name}
+                        fields:
+                          event_count: {count: true}
+                    serve: {from: totals, sync: [{source: views, write_mode: append}]}
+                    """);
+            assertThat(domain.artifacts().create(input)).isEqualTo(ArtifactMutation.CREATED);
+            domain.prepareSrsReplicaSettings();
+            var settings = domain.srsReplicaSettings();
+            var identity = new io.tapstate.spi.store.SrsReplicaSettingsStore.Identity("src", "capture", "sales", "", "orders");
+            var oldKey = new io.tapstate.spi.store.SrsReplicaSettingsStore.RowKey(
+                    io.tapstate.spi.store.SrsReplicaSettingsStore.KeyKind.DISCOVERED, List.of("_id"));
+            var newKey = new io.tapstate.spi.store.SrsReplicaSettingsStore.RowKey(
+                    io.tapstate.spi.store.SrsReplicaSettingsStore.KeyKind.SELECTED, List.of("oid", "name"));
+            var original = settings.compareAndSave(identity, settings.configurationRevision(), true, oldKey).orElseThrow();
+            long readRevision = settings.configurationRevision();
+            var rows = SystemCollections.SRS_REPLICA_SETTINGS.on(database);
+            var before = rows.find().first();
+
+            try (var publisher = MongoConfigurationDomain.open(settings(configurationUri(database)), "cluster-a")) {
+                var observedSettings = publisher.srsReplicaSettings();
+                assertThat(observedSettings.configurationRevision()).isEqualTo(readRevision);
+                assertThat(observedSettings.get(identity)).contains(original);
+                assertThat(publisher.artifacts().get(dependent.id())).isEmpty();
+                if (publishFirst) {
+                    assertThat(publisher.artifacts().create(dependent)).isEqualTo(ArtifactMutation.CREATED);
+                    assertThat(settings.configurationRevision()).isEqualTo(readRevision + 1);
+                    assertThat(settings.compareAndSave(identity, readRevision, true, newKey)).isEmpty();
+                    assertThat(settings.configurationRevision()).isEqualTo(readRevision + 1);
+                    assertThat(observedSettings.get(identity)).contains(original);
+                    assertThat(rows.find().first()).isEqualTo(before);
+                } else {
+                    var accepted = settings.compareAndSave(identity, readRevision, true, newKey).orElseThrow();
+                    assertThat(accepted.keyVersion()).isEqualTo(original.keyVersion() + 1);
+                    assertThat(accepted.rowKey()).isEqualTo(newKey);
+                    assertThat(observedSettings.configurationRevision()).isEqualTo(readRevision + 1);
+                    assertThat(observedSettings.get(identity)).contains(accepted);
+                    assertThat(publisher.artifacts().create(dependent)).isEqualTo(ArtifactMutation.CREATED);
+                    assertThat(settings.configurationRevision()).isEqualTo(readRevision + 2);
+                    assertThat(observedSettings.get(identity)).contains(accepted);
+                }
+
+                var saved = (io.tapstate.core.model.PipelineResource) publisher.artifacts().get(dependent.id()).orElseThrow();
+                var savedInput = publisher.artifacts().get(input.id()).orElseThrow();
+                assertThat(io.tapstate.core.dsl.SharedReplicaInputs.resolve(saved, Map.of(input.id(), savedInput)))
+                        .containsExactly(new io.tapstate.core.dsl.SharedReplicaInputs.Dependency("src", "orders", "aggregate"));
+                assertThat(rows.countDocuments()).isOne();
+            }
+        });
+    }
+
     private static Resource capturePipeline(String id) {
         return PARSER.parse("version: tapstate/v1\nkind: pipeline\nid: " + id + "\nsource: src\n");
     }
