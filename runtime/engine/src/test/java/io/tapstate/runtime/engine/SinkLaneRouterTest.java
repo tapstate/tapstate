@@ -13,6 +13,7 @@ import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
@@ -392,6 +393,40 @@ class SinkLaneRouterTest {
             f.ack(applying);
             var after = f.drain(SinkRouter.BY_KEY);
             assertThat(after).containsExactly(mark);
+        }
+    }
+
+    @Test
+    void aFilteredPositionLetsUnrelatedWritesThroughWithoutAdvancingPastThePendingMove() throws Exception {
+        try (var f = fixture(false, 16)) {
+            var move = update(10, 1, "one", 2, "one");
+            var filtered = new SettledPositions(Map.of("orders", new ChainPosition(new SourceOrder(1, 11), "p11")));
+            var independent = update(12, 9, "nine", 9, "nine");
+            var reuse = insert(13, 1, "replacement");
+            var input = new TestInbox(List.of(move, filtered, independent, reuse));
+            f.router.process(0, input);
+
+            assertThat(input).as("the position-only message must not block following rows").isEmpty();
+            var dispatched = f.drain(SinkRouter.BY_KEY);
+            assertThat(dispatched).hasSize(4);
+            assertThat(dispatched.subList(2, 4)).containsExactly(filtered, independent);
+            var fences = dispatched.subList(0, 2).stream().map(SinkLaneCommand.Fence.class::cast).toList();
+            byte axis = AXES.axisOf("orders");
+            var bound = new Watermark(FrontierOrders.pack("orders", new SourceOrder(1, 13)), axis);
+            assertThat(f.router.tryProcessWatermark(0, bound)).isTrue();
+            assertThat(f.drain(SinkRouter.BY_KEY)).containsExactly(new Watermark(
+                    FrontierOrders.pack("orders", new SourceOrder(1, 10)) - 1, axis));
+            f.drain(SinkRouter.SPREAD);
+
+            fences.forEach(f::ack);
+            var applying = f.onlyMove();
+            assertThat(applying.row()).isSameAs(move);
+            assertThat(f.router.complete()).isFalse();
+            assertThat(f.drain(SinkRouter.BY_KEY)).isEmpty();
+
+            f.ack(applying);
+            assertThat(f.drain(SinkRouter.BY_KEY)).containsExactly(reuse, bound);
+            assertThat(f.router.complete()).isTrue();
         }
     }
 

@@ -82,6 +82,11 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
 
     @Override protected boolean tryProcess(int ordinal, Object item) {
         if (!pump()) return false;
+        if (bounds != null && item instanceof SettledPositions) {
+            // The writers can use this position only when the bound reaches it. Keep the bound below
+            // pending moves while allowing later, unrelated rows to reach their writers.
+            return send(SinkRouter.BY_KEY, item);
+        }
         if (!(item instanceof Envelope row) || row.op() == Op.DDL || row.op() == Op.READ) {
             if (!active.isEmpty() || !waiting.isEmpty()) return false;
             int edge = item instanceof Envelope e && e.op() == Op.READ && spread.contains(e.src())
