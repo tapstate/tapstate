@@ -609,7 +609,9 @@ public final class PipelineDagBuilder {
                 continue;
             }
             var projected = new ArrayList<String>();
-            var partitionCheck = shape.isNative(sink.name()) ? RoutingKeys.forSink(sink.name(), targets, false) : null;
+            var coordination = projectedMoveTarget(sink, paths, chains, shape, targets);
+            var partitionCheck = shape.isNative(sink.name()) && coordination == null
+                    ? RoutingKeys.forSink(sink.name(), targets, false) : null;
             for (var path : paths) {
                 String branch = "selected-filter." + sink.name() + "." + projected.size();
                 var input = List.of(path.source());
@@ -621,11 +623,24 @@ public final class PipelineDagBuilder {
                 connect(dag, verticesOf(input, byKey), vertex, outboundOrdinal, inboundOrdinal, shape);
                 projected.add(branch);
                 sourceBranches.computeIfAbsent(path.source(), ignored -> new ArrayList<>())
-                        .add(new SelectedFilterBranches.SourceTarget(sink.name(), targets, port, partitionCheck));
+                        .add(new SelectedFilterBranches.SourceTarget(sink.name(), targets, port, partitionCheck,
+                                coordination));
             }
-            wired.add(new SinkNode(sink.name(), List.copyOf(projected), sink.writers(), sink.batch()));
+            wired.add(new SinkNode(sink.name(), List.copyOf(projected), sink.writers(), sink.batch(), coordination));
         }
         return List.copyOf(wired);
+    }
+
+    private static SourcePreflightStart.Target projectedMoveTarget(SinkNode sink,
+            List<SelectedFilterBranches.Path> paths, PipelineChains chains, ExecutionShape shape,
+            Map<String, SinkTarget> targets) {
+        if (chains == null || !shape.isNative(sink.name()) || paths.size() != targets.size()
+                || !canCoordinateMoves(sink, targets)) return null;
+        // Each serial path preserves one raw source's order. Each physical table must have exactly one path.
+        var streams = new LinkedHashSet<String>();
+        paths.forEach(path -> streams.addAll(chains.of(path.source())));
+        if (!streams.equals(targets.keySet())) return null;
+        return new SourcePreflightStart.Target(sink.name(), targets, (PreparesTargets) sink.writers());
     }
 
     private static void bindSourcePreflights(DAG dag, PipelineResource pipeline, Set<String> rawSources, List<SinkNode> sinks,
@@ -658,12 +673,15 @@ public final class PipelineDagBuilder {
                     }
                 }
             }
+            var projections = sourceBranches.getOrDefault(source, List.of());
+            boolean preparesTargets = !targets.isEmpty()
+                    || projections.stream().anyMatch(branch -> branch.coordination() != null);
             dag.getVertex(source).updateMetaSupplier(delegate -> {
                 var checked = SourcePreflightStart.of(delegate, routes, targets, selected,
                         prefix.ports().isEmpty() || routes.isEmpty() && targets.isEmpty() && selected.isEmpty()
                                 ? null : prefix,
-                        sourceImages.get(source), sourceBranches.getOrDefault(source, List.of()));
-                return targets.isEmpty() ? checked : PlannedMembersGuard.of(checked, shape.plannedMembers());
+                        sourceImages.get(source), projections);
+                return preparesTargets ? PlannedMembersGuard.of(checked, shape.plannedMembers()) : checked;
             });
         }
     }
@@ -738,7 +756,10 @@ public final class PipelineDagBuilder {
 
     /** One sink a graph draws: its vertex, the producers it reads, the writers it opens and the batch it forms. */
     private record SinkNode(String name, List<String> upstream, SupplierEx<? extends SinkWriter> writers,
-            BatchSpec batch) {
+            BatchSpec batch, SourcePreflightStart.Target projectedMoves) {
+        SinkNode(String name, List<String> upstream, SupplierEx<? extends SinkWriter> writers, BatchSpec batch) {
+            this(name, upstream, writers, batch, null);
+        }
     }
 
     private static void attachTrace(DAG dag, String nodeId, Vertex source, DagTraceBinding trace,
@@ -826,8 +847,12 @@ public final class PipelineDagBuilder {
     }
 
     private static boolean coordinatesMoves(SinkNode sink, Set<String> rawSources, Map<String, SinkTarget> targets) {
+        return sink.projectedMoves() != null || rawSources.containsAll(sink.upstream()) && canCoordinateMoves(sink, targets);
+    }
+
+    private static boolean canCoordinateMoves(SinkNode sink, Map<String, SinkTarget> targets) {
         return sink.writers() instanceof PreparesTargets preparation && preparation.supportsParallelKeyMoves()
-                && rawSources.containsAll(sink.upstream()) && targets.values().stream().map(SinkTarget::table)
+                && targets.values().stream().map(SinkTarget::table)
                         .distinct().count() == targets.size();
     }
 

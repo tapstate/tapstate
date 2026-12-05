@@ -15,9 +15,11 @@ import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.function.SupplierEx;
 import com.hazelcast.jet.core.DAG;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
+import com.hazelcast.jet.core.Watermark;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.lifecycle.NodeParallelism;
 import io.tapstate.core.model.FieldRule;
@@ -32,10 +34,14 @@ import io.tapstate.core.model.TransformBody;
 import io.tapstate.runtime.engine.DagBindings;
 import io.tapstate.runtime.engine.EnvelopeSerializer;
 import io.tapstate.runtime.engine.ExecutionShape;
+import io.tapstate.runtime.engine.FrontierBinding;
+import io.tapstate.runtime.engine.FrontierOrders;
 import io.tapstate.runtime.engine.PipelineDagBuilder;
 import io.tapstate.runtime.engine.PreparesTargets;
+import io.tapstate.runtime.engine.SinkAck;
 import io.tapstate.runtime.engine.SinkTarget;
 import io.tapstate.runtime.srs.SnapshotBuffer;
+import io.tapstate.runtime.srs.SourceBoundStamp;
 import io.tapstate.runtime.srs.SourcePlacement;
 import io.tapstate.runtime.srs.SrsSourceProcessor;
 import io.tapstate.spi.sink.SinkWriter;
@@ -88,6 +94,7 @@ class SourceKeyMovePreflightTest {
     private static CompletableFuture<Void> filteredWritesDone;
     private static CompletableFuture<Void> expansionObserved;
     private static CompletableFuture<WriteResult> expansionAcknowledged;
+    private static volatile NativeProjectionRun nativeProjection;
 
     @BeforeAll static void start() {
         String name = "source-preflight-" + UUID.randomUUID();
@@ -499,6 +506,135 @@ class SourceKeyMovePreflightTest {
         return Map.of("id", 1L, "tenant", "A", "order_no", number, "first", first, "second", second);
     }
 
+    @ParameterizedTest
+    @CsvSource({"true,false,false", "false,false,false", "true,true,false", "true,false,true"})
+    void nativeWritersCoordinateProjectedMovesBeforeOldKeyReuse(
+            boolean confirmed, boolean missingSecondary, boolean secondaryOnly) throws Exception {
+        var fixture = new Fixture();
+        var run = new NativeProjectionRun();
+        nativeProjection = run;
+        var before = new java.util.LinkedHashMap<>(nativeImage("A", 10, "old", true));
+        if (missingSecondary) before.remove("email");
+        var rows = new ArrayList<Envelope>();
+        rows.add(nativeUpdate(1, before, nativeImage("A", secondaryOnly ? 10 : 11, "moved", true)));
+        rows.add(nativeUpdate(2, nativeImage("A", 20, "hidden", false), nativeImage("A", 21, "hidden", false)));
+        rows.add(nativeUpdate(3, nativeImage("A", 30, "new", false),
+                nativeImage("A", secondaryOnly ? 13 : 10, "old", true)));
+        for (long i = 4; i <= 15; i++) {
+            var stable = nativeImage("B", 100 + i, "independent-" + i, true);
+            rows.add(nativeUpdate(i, stable, stable));
+        }
+        var frontier = new FrontierBinding(Map.of("input", "orders"));
+        byte axis = frontier.axes().axisOf("orders");
+        var source = fixture.source(List.of("id"), rows,
+                order -> new Watermark(FrontierOrders.pack("orders", order), axis));
+        var filter = Step.inline("visible", FromClause.list(FromRef.literal("input")),
+                new TransformBody.Filter("after.first == true"), null);
+        var map = Step.inline("map", FromClause.list(FromRef.literal("visible")),
+                new TransformBody.MapProjection(Map.of("external_id", FieldRule.rename("order_no"))), null);
+        var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")),
+                List.of(filter, map), null, new ServeBlock.Inline(null, FromClause.list(FromRef.literal("map")),
+                        List.of(new SyncElement("s", "target", null, null, null)), null, null), null, null);
+        var bindings = new DagBindings(key -> source, step -> StoreBackedDagSource.transformPort(step, List.of()),
+                element -> new NativeFilterTargetFactory(), ref -> List.of(((FromRef.Literal) ref).ref()));
+        String sink = "serve.s";
+        var width = new NodeParallelism(sink, 4, NodeParallelism.Origin.EXPLICIT,
+                NodeParallelism.Scope.NATIVE, 2, 2, 4, List.of());
+        var shape = new ExecutionShape(2, Map.of(sink, width), Map.of(), Map.of(sink, Map.of(
+                "orders", new SinkTarget("orders", List.of("tenant", "external_id"), true))));
+        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, ignored -> new NativeFilterAck(""),
+                frontier, shape));
+        try {
+            if (missingSecondary) {
+                assertThatThrownBy(() -> job.getFuture().get(20, TimeUnit.SECONDS)).hasStackTraceContaining("TS0440017");
+                assertThat(run.writes).isEmpty();
+                assertThat(fixture.pending.get()).isNull();
+                return;
+            }
+            CompletableFuture.anyOf(job.getFuture(), run.moving).get(20, TimeUnit.SECONDS);
+            CompletableFuture.anyOf(job.getFuture(), run.independent).get(20, TimeUnit.SECONDS);
+            assertThat(run.writes).noneMatch(row -> row.ts() == 2 || row.ts() == 3);
+            assertThat(run.bounds.values()).noneMatch(order -> order.seq() >= 1);
+            assertThat(fixture.pending.get().ranges()).containsValue(new PipelineKeyMoveWindows.Range(1, 1, 1));
+            run.receipt.complete(new WriteResult(1, confirmed ? 1 : 0));
+            if (confirmed) {
+                CompletableFuture.anyOf(job.getFuture(), run.allThrough).get(20, TimeUnit.SECONDS);
+                assertThat(run.allThrough.isDone()).isTrue();
+                assertThat(run.writes).hasSize(14).noneMatch(row -> row.ts() == 2);
+                assertThat(run.writes.stream().filter(row -> row.ts() == 3)).singleElement()
+                        .satisfies(row -> assertThat(row.op()).isEqualTo(Op.INSERT));
+            } else {
+                assertThatThrownBy(() -> job.getFuture().get(20, TimeUnit.SECONDS)).hasStackTraceContaining("TS0440016");
+                assertThat(run.writes).noneMatch(row -> row.ts() == 2 || row.ts() == 3);
+                assertThat(run.bounds.values()).noneMatch(order -> order.seq() >= 1);
+            }
+        } finally {
+            if (!job.getFuture().isDone()) job.cancel();
+        }
+    }
+
+    private static Envelope nativeUpdate(long seq, Map<String, Object> before, Map<String, Object> after) {
+        return Envelope.update(seq, "orders", before, after, null)
+                .withPosition(new ChainPosition(new SourceOrder(1, seq), "p" + seq));
+    }
+
+    private static Map<String, Object> nativeImage(String tenant, long number, String email, boolean visible) {
+        return Map.of("id", 1L, "tenant", tenant, "order_no", number, "email", email, "first", visible);
+    }
+
+    private static final class NativeProjectionRun {
+        private final ConcurrentLinkedQueue<Envelope> writes = new ConcurrentLinkedQueue<>();
+        private final Map<String, SourceOrder> bounds = new ConcurrentHashMap<>();
+        private final CompletableFuture<Void> moving = new CompletableFuture<>();
+        private final CompletableFuture<Void> independent = new CompletableFuture<>();
+        private final CompletableFuture<Void> allThrough = new CompletableFuture<>();
+        private final CompletableFuture<WriteResult> receipt = new CompletableFuture<>();
+    }
+
+    private record NativeFilterAck(String writer) implements SinkAck {
+        @Override public void advance(String chain, ChainPosition position) {}
+
+        @Override public SinkAck forWriter(String id) { return new NativeFilterAck(id); }
+
+        @Override public void bounded(String chain, SourceOrder through) {
+            var run = nativeProjection;
+            run.bounds.put(writer, through);
+            if (run.bounds.size() == 4 && run.bounds.values().stream().allMatch(order -> order.seq() == 15)) {
+                run.allThrough.complete(null);
+            }
+        }
+    }
+
+    private record NativeFilterTargetFactory() implements SupplierEx<SinkWriter>, PreparesTargets {
+        @Override public void prepareTargets(HazelcastInstance member) {}
+        @Override public boolean supportsParallelKeyMoves() { return true; }
+
+        @Override public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance member) {
+            return Map.of("orders", new TargetKeyConstraints(List.of(List.of("tenant", "external_id"), List.of("email")),
+                    true, false, Map.of("tenant", TapstateType.STRING, "external_id", TapstateType.INT64,
+                            "email", TapstateType.STRING)));
+        }
+
+        @Override public SinkWriter getEx() {
+            return new SinkWriter() {
+                @Override public java.util.concurrent.CompletionStage<WriteResult> write(List<Envelope> rows) {
+                    var run = nativeProjection;
+                    run.writes.addAll(rows);
+                    if (rows.stream().anyMatch(row -> row.ts() == 1)) {
+                        assertThat(rows).hasSize(1);
+                        assertThat(currentInterval.get()).isNotNull();
+                        run.moving.complete(null);
+                        return run.receipt;
+                    }
+                    if (rows.stream().anyMatch(row -> row.ts() >= 4)) run.independent.complete(null);
+                    return CompletableFuture.completedFuture(new WriteResult(rows.size()));
+                }
+
+                @Override public void close() {}
+            };
+        }
+    }
+
     @Test
     void aSecondSerialExpansionStartsOnlyAfterTheOriginalIntervalIsArmed() throws Exception {
         var fixture = new Fixture();
@@ -612,11 +748,15 @@ class SourceKeyMovePreflightTest {
         }
 
         ProcessorMetaSupplier source(List<String> keys, List<Envelope> rows) {
+            return source(keys, rows, null);
+        }
+
+        ProcessorMetaSupplier source(List<String> keys, List<Envelope> rows, SourceBoundStamp stamp) {
             var buffer = new SnapshotBuffer();
             String ring = "source-preflight." + UUID.randomUUID();
             for (var row : rows) buffer.append("flow", ring, row);
             first.getUserContext().put(SnapshotBuffer.USER_CONTEXT_KEY, buffer);
-            return SrsSourceProcessor.directMetaSupplier("flow", ring, "orders", 1, null,
+            return SrsSourceProcessor.directMetaSupplier("flow", ring, "orders", 1, stamp,
                     SourcePlacement.on(first.getCluster().getLocalMember().getAddress()), 32, guard(keys));
         }
     }

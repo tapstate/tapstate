@@ -30,6 +30,7 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     private final SourceKeyMovePreflight.Check sourceImages;
     private final List<SelectedFilterBranches.SourceTarget> filterBranches;
     private transient Prepared prepared;
+    private transient List<SelectedFilterBranches.PreparedTarget> preparedBranches;
     private transient Context context;
 
     record Target(String node, Map<String, SinkTarget> streams, PreparesTargets preparation) implements Serializable {}
@@ -65,26 +66,38 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     @Override public void init(Context context) throws Exception {
         this.context = context;
         var claims = new ArrayList<Map<String, SinkLaneClaims>>();
-        for (var target : targets) {
-            var evidence = PreparedSinkLaneRouters.evidence(context, target.node(), target.preparation());
-            var byStream = new java.util.LinkedHashMap<String, SinkLaneClaims>();
-            target.streams().forEach((stream, table) -> {
-                if (table.keyed()) byStream.put(stream, new SinkLaneClaims(target.node(), stream, table,
-                        evidence.getOrDefault(stream, TargetKeyConstraints.unknown())));
-            });
-            claims.add(Map.copyOf(byStream));
-        }
+        for (var target : targets) claims.add(prepareClaims(context, target));
         prepared = new Prepared(routes, List.copyOf(claims), selected, sourceImages);
+        var projected = new ArrayList<SelectedFilterBranches.PreparedTarget>();
+        for (var branch : filterBranches) {
+            var coordination = branch.coordination();
+            projected.add(new SelectedFilterBranches.PreparedTarget(branch,
+                    coordination == null ? Map.of() : prepareClaims(context, coordination)));
+        }
+        preparedBranches = List.copyOf(projected);
         delegate.init(context);
     }
 
-    @Override public boolean initIsCooperative() { return targets.isEmpty() && delegate.initIsCooperative(); }
+    private static Map<String, SinkLaneClaims> prepareClaims(Context context, Target target) {
+        var evidence = PreparedSinkLaneRouters.evidence(context, target.node(), target.preparation());
+        var byStream = new java.util.LinkedHashMap<String, SinkLaneClaims>();
+        target.streams().forEach((stream, table) -> {
+            if (table.keyed()) byStream.put(stream, new SinkLaneClaims(target.node(), stream, table,
+                    evidence.getOrDefault(stream, TargetKeyConstraints.unknown())));
+        });
+        return Map.copyOf(byStream);
+    }
+
+    @Override public boolean initIsCooperative() {
+        return targets.isEmpty() && filterBranches.stream().noneMatch(branch -> branch.coordination() != null)
+                && delegate.initIsCooperative();
+    }
 
     @Override public Function<? super Address, ? extends ProcessorSupplier> get(List<Address> addresses) {
         var suppliers = delegate.get(addresses);
         var check = Objects.requireNonNull(prepared, "source preflight is unprepared");
         var serial = prefix;
-        var branches = filterBranches;
+        var branches = Objects.requireNonNull(preparedBranches, "filter branch preflight is unprepared");
         return address -> new Checked(suppliers.apply(address), check, serial, branches);
     }
 
@@ -98,7 +111,12 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
         try {
             delegate.close(failure);
         } finally {
-            if (context != null) targets.forEach(target -> PreparedSinkLaneRouters.forget(context, target.node()));
+            if (context != null) {
+                targets.forEach(target -> PreparedSinkLaneRouters.forget(context, target.node()));
+                filterBranches.forEach(branch -> {
+                    if (branch.coordination() != null) PreparedSinkLaneRouters.forget(context, branch.sink());
+                });
+            }
         }
     }
 
@@ -137,10 +155,10 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
         private final ProcessorSupplier delegate;
         private final Prepared check;
         private final Prefix prefix;
-        private final List<SelectedFilterBranches.SourceTarget> filterBranches;
+        private final List<SelectedFilterBranches.PreparedTarget> filterBranches;
 
         private Checked(ProcessorSupplier delegate, Prepared check, Prefix prefix,
-                List<SelectedFilterBranches.SourceTarget> filterBranches) {
+                List<SelectedFilterBranches.PreparedTarget> filterBranches) {
             this.delegate = delegate;
             this.check = check;
             this.prefix = prefix;

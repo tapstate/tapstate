@@ -146,15 +146,18 @@ final class SelectedFilterBranches {
     }
 
     record SourceTarget(String sink, Map<String, SinkTarget> targets, SupplierEx<TransformPort> factory,
-            FunctionEx<Object, Object> partitionCheck) implements Serializable {}
+            FunctionEx<Object, Object> partitionCheck, SourcePreflightStart.Target coordination)
+            implements Serializable {}
+
+    record PreparedTarget(SourceTarget target, Map<String, SinkLaneClaims> claims) implements Serializable {}
 
     /** Checks a covered branch while the whole source batch is still in admission. */
     static final class Preflight implements SourceKeyMovePreflight.PreparedRows {
         private final SourceKeyMovePreflight.Check base;
-        private final List<SourceTarget> targets;
+        private final List<PreparedTarget> targets;
         private transient List<TransformPort> ports;
 
-        Preflight(SourceKeyMovePreflight.Check base, List<SourceTarget> targets) {
+        Preflight(SourceKeyMovePreflight.Check base, List<PreparedTarget> targets) {
             this.base = base;
             this.targets = targets;
         }
@@ -166,9 +169,11 @@ final class SelectedFilterBranches {
             if (row.op() != Op.UPDATE && row.op() != Op.DELETE) return moves;
             if (ports == null) ports = new ArrayList<>(java.util.Collections.nCopies(targets.size(), null));
             for (int i = 0; i < targets.size(); i++) {
-                var target = targets.get(i);
+                var branch = targets.get(i);
+                var target = branch.target();
                 var selected = target.targets().get(row.src());
-                if (selected == null || !selected.explicitMatchFields()) continue;
+                var claims = branch.claims().get(row.src());
+                if (selected == null || (!selected.explicitMatchFields() && claims == null)) continue;
                 var port = ports.get(i);
                 if (port == null) {
                     port = target.factory().get();
@@ -177,6 +182,10 @@ final class SelectedFilterBranches {
                 for (var output : port.transform(row)) {
                     if (target.partitionCheck() != null) target.partitionCheck().apply(output);
                     moves |= RoutingKeys.selectedKeyChanges(target.sink(), selected, output);
+                    if (claims != null && claims.requiresReservation(output)) {
+                        claims.describe(output, true);
+                        moves |= output.op() == Op.UPDATE;
+                    }
                 }
             }
             return moves;
