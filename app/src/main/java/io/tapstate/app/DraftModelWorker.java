@@ -23,7 +23,9 @@ final class DraftModelWorker implements AutoCloseable {
     private final Clock clock;
     private final Map<String, Instant> due = new LinkedHashMap<>();
     private volatile boolean closed;
+    private final DraftSourceDependencies sources = new DraftSourceDependencies();
     private Thread watcher;
+    private Thread discoveries;
     private Thread worker;
 
     DraftModelWorker(StorePort store, Function<PipelineDraft, List<DraftModelRefresh.PlannedOutput>> planner, Clock clock) {
@@ -33,35 +35,56 @@ final class DraftModelWorker implements AutoCloseable {
     }
 
     void start() {
-        watcher = Thread.ofVirtual().name("draft-model-saves").start(this::watch);
+        watcher = Thread.ofVirtual().name("draft-model-saves").start(() -> watch("draft revisions", this::followSaves));
+        discoveries = Thread.ofVirtual().name("draft-source-discoveries").start(() -> watch("source discoveries", this::followDiscoveries));
         worker = Thread.ofVirtual().name("draft-model-derive").start(this::work);
     }
 
-    private void watch() {
+    @FunctionalInterface
+    private interface Subscription { void follow() throws InterruptedException; }
+
+    private void followSaves() throws InterruptedException {
+        try (var feed = store.drafts().watchRevisions()) {
+            while (!closed) {
+                for (var notice : feed.poll()) enqueue(notice.pipelineId());
+            }
+        }
+    }
+
+    private void followDiscoveries() throws InterruptedException {
+        try (var feed = store.schemas().watchPublications()) {
+            // Subscribe first. Existing definitions cover a missed event, new drafts register before reading schemas.
+            for (var id : sources.pipelines()) enqueue(id);
+            while (!closed) {
+                for (var id : sources.consumers(feed.poll())) enqueue(id);
+            }
+        }
+    }
+
+    private void enqueue(String id) throws InterruptedException {
+        synchronized (due) {
+            while (!closed && !due.containsKey(id) && due.size() >= CAPACITY) due.wait();
+            if (!closed) {
+                due.put(id, Instant.MIN);
+                due.notifyAll();
+            }
+        }
+    }
+
+    private void watch(String name, Subscription subscription) {
         long retryMillis = 1000;
         while (!closed) {
-            try (var feed = store.drafts().watchRevisions()) {
-                while (!closed) {
-                    var notices = feed.poll();
-                    retryMillis = 1000;
-                    for (var notice : notices) {
-                        synchronized (due) {
-                            while (!closed && !due.containsKey(notice.pipelineId()) && due.size() >= CAPACITY) due.wait();
-                            if (closed) return;
-                            due.put(notice.pipelineId(), Instant.MIN);
-                            due.notifyAll();
-                        }
-                    }
-                }
+            try {
+                subscription.follow();
             } catch (UnsupportedOperationException unavailable) {
-                LOG.info("Draft model refresh feed unavailable for this store");
+                LOG.info("Draft model feed unavailable for this store ({})", name);
                 return;
             } catch (InterruptedException stopped) {
                 Thread.currentThread().interrupt();
                 return;
             } catch (RuntimeException failure) {
                 if (closed) return;
-                LOG.warn("Draft revision feed will reconnect ({})", code(failure));
+                LOG.warn("Draft model feed {} will reconnect ({})", name, code(failure));
                 try {
                     Thread.sleep(retryMillis);
                 } catch (InterruptedException stopped) {
@@ -81,6 +104,7 @@ final class DraftModelWorker implements AutoCloseable {
                 Instant retry = null;
                 try {
                     var draft = store.drafts().get(id);
+                    sources.update(id, draft.orElse(null));
                     if (draft.isPresent()) retry = new DraftModelRefresh(store.draftModels(), planner, clock).refresh(draft.get());
                 } catch (RuntimeException failure) {
                     if (closed) return;
@@ -125,6 +149,7 @@ final class DraftModelWorker implements AutoCloseable {
     @Override public void close() {
         closed = true;
         if (watcher != null) watcher.interrupt();
+        if (discoveries != null) discoveries.interrupt();
         if (worker != null) worker.interrupt();
         synchronized (due) { due.notifyAll(); }
     }

@@ -45,6 +45,10 @@ final class MongoCacheSchemaStore implements SchemaStore {
         this.startPlanning = startPlanning;
     }
 
+    @Override public PublicationFeed watchPublications() {
+        return new MongoSchemaPublicationFeed(rows, access);
+    }
+
     @Override public void save(DiscoveredSourceModel discovered) {
         Objects.requireNonNull(discovered, "discovered");
         String id = discovered.connectionId(); ownedKeys(id);

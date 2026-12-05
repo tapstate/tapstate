@@ -70,6 +70,52 @@ class DraftModelSaveRefreshIT {
         }
     }
 
+    @Test void publishingRediscoveryWithoutTheOnlyUniqueIndexRefreshesSavedModelsWithoutAnotherEdit() throws Exception {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_discovery"),
+                null, Duration.ofSeconds(5), "draft-discovery-it"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, "draft_discovery_state");
+            seed(store, "salesdb", List.of("orders"));
+            seed(store, "people", List.of("contacts"));
+            var fields = List.of(new SourceField("id", "bigint", TapstateType.INT64),
+                    new SourceField("order_no", "bigint", TapstateType.INT64));
+            var indexed = new SourceTable("orders", fields, List.of("id"),
+                    List.of(new SourceIndex("unique_order", List.of("order_no"), true)));
+            var unindexed = new SourceTable("orders", fields, List.of("id"), List.of());
+            store.schemas().save(new DiscoveredSourceModel("salesdb", "mysql", 2, new SourceModel(List.of(indexed))));
+            var planner = new DraftModelPlanner(store);
+            var calls = new ConcurrentHashMap<String, AtomicInteger>();
+            try (var worker = new DraftModelWorker(store, draft -> planner.plan(draft, null).stream()
+                    .map(plan -> observed(plan, calls)).toList(), Clock.systemUTC())) {
+                worker.start();
+                assertThat(store.drafts().create(draft(1, "orders"))).isEqualTo(PipelineDraftMutation.CREATED);
+                var initial = awaitReady(store.draftModels(), 1);
+                var generation = store.draftModels().current("sync").orElseThrow();
+                calls.clear();
+                store.schemas().save(new DiscoveredSourceModel("salesdb", "mysql", 3, new SourceModel(List.of(unindexed))));
+                long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+                while (store.draftModels().current("sync").orElseThrow().equals(generation) && System.nanoTime() < deadline) {
+                    Thread.sleep(100);
+                }
+                assertThat(store.draftModels().current("sync").orElseThrow()).isNotEqualTo(generation);
+                var next = awaitReady(store.draftModels(), 1);
+                var sales = new DraftModelStore.Output("salesTarget", "archive_sales", "orders");
+                var people = new DraftModelStore.Output("contactsTarget", "archive_people", "contacts");
+                assertThat(next.get(people)).isEqualTo(initial.get(people));
+                assertThat(next.get(sales)).isNotEqualTo(initial.get(sales));
+                var versions = store.draftModels().get("sync", Set.of(initial.get(sales), next.get(sales)));
+                var before = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(versions.get(initial.get(sales)).modelJson());
+                var after = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(versions.get(next.get(sales)).modelJson());
+                assertThat(after.get("fields")).isEqualTo(before.get("fields"));
+                assertThat(before.get("indexes").toString()).contains("order_no");
+                assertThat(after.get("indexes").toString()).doesNotContain("order_no");
+                assertThat(after.get("physicalModelFingerprint")).isNotEqualTo(before.get("physicalModelFingerprint"));
+                assertThat(calls).doesNotContainKey("peopleFilter");
+                assertThat(calls.get("salesFilter").get()).isOne();
+            }
+        }
+    }
+
     @Test void streamsLandingInOneTableKeepTheirOwnModelsAndShareOnlyProvenFields() throws Exception {
         try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_table_merge"),
                 null, Duration.ofSeconds(5), "draft-table-summary-it"))) {

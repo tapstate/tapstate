@@ -1963,18 +1963,19 @@
     {
       "id": "mongo.store.source_schemas",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "source_schemas"
       ],
-      "responsibility": "Discovered source schemas for authoring.",
+      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSchemaStore"
       ],
       "readers": [
+        "io.tapstate.adapters.mongostore.MongoSchemaPublicationFeed",
         "io.tapstate.adapters.mongostore.MongoSchemaStore"
       ],
       "recovery": "legacy-preserve",
@@ -3641,18 +3642,19 @@
     {
       "id": "mongo.cache.source_schemas",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "source_schemas"
       ],
-      "responsibility": "Discovered source schemas for authoring.",
+      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheSchemaStore"
       ],
       "readers": [
+        "io.tapstate.adapters.mongostore.MongoSchemaPublicationFeed",
         "io.tapstate.adapters.mongostore.MongoCacheSchemaStore"
       ],
       "recovery": "derived-cache",
