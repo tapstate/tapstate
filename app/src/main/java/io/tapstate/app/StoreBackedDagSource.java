@@ -719,7 +719,7 @@ final class StoreBackedDagSource implements DagSource {
         var sources = capturedSources(graph.vertices, ignored -> null);
         var bindings = Set.copyOf(pipeline.sourceBindings());
         var edit = NodeModelDerivation.prepareEdit(pipeline, sources, bindings);
-        var lineage = edit.streamDependencies(branch.outputs());
+        var lineage = edit.streamPaths(branch.outputs());
         var terminals = edit.projectedInputs(branch.outputs());
         var streamModels = edit.evidenceStreams(inputs::analyzeScript);
         var fingerprints = new HashMap<String, String>();
@@ -753,7 +753,8 @@ final class StoreBackedDagSource implements DagSource {
             String stream = entry.getKey();
             var output = new Output(node, entry.getValue().name(), stream);
             if (requestedTable != null && !requestedTable.equals(output.table())) continue;
-            var dependencies = lineage.apply(stream);
+            var path = lineage.apply(stream);
+            var dependencies = path.dependencies();
             var sourceTables = new ArrayList<String>();
             var physical = new java.util.TreeMap<String, String>();
             var statements = new java.util.TreeMap<String, Object>();
@@ -763,7 +764,7 @@ final class StoreBackedDagSource implements DagSource {
             for (String id : dependencies) {
                 if (logical.containsKey(id)) {
                     var flow = flowInputs.get(id);
-                    statements.put(id, flow == null ? logical.get(id) : List.of(logical.get(id), flow.apply(dependencies)));
+                    statements.put(id, flow == null ? logical.get(id) : List.of(logical.get(id), flow.apply(path.inputsTo(id))));
                 }
                 var source = graph.vertices.get(id);
                 if (source == null) continue;
@@ -779,7 +780,7 @@ final class StoreBackedDagSource implements DagSource {
             sourceTables.sort(String::compareTo);
             String physicalId = CanonicalHash.ofText(JsonWriter.write(physical));
             String fingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(physical, statements,
-                    terminals.apply(dependencies))));
+                    terminals.apply(path.carriers()))));
             String diagnostic = missing ? "source-model-missing" : null;
             SourceVertex direct = origin;
             var rule = java.util.Collections.disjoint(dependencies, scripts)

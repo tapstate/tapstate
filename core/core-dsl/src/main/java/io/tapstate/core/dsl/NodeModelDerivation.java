@@ -227,28 +227,44 @@ public final class NodeModelDerivation {
             }
         }
 
+        public record StreamPath(Set<String> dependencies, Set<String> carriers, String assembly) {
+            /** Assembly inputs build the stream; downstream row operators see only nodes carrying it. */
+            public Set<String> inputsTo(String node) {
+                return carriers.contains(node) && !node.equals(assembly) ? carriers : dependencies;
+            }
+        }
+
         /**
          * Prepare the dependencies of each arriving stream without deriving columns. A stream created by
          * Nest, Join or Aggregate depends on every input to that assembly. Row-wise operators after it
          * depend on the branch carrying that stream. Resolve regex terminals once for the whole selection.
          */
-        public java.util.function.Function<String, Set<String>> streamDependencies(List<FromRef> terminals) {
+        public java.util.function.Function<String, StreamPath> streamPaths(List<FromRef> terminals) {
             var roots = new LinkedHashSet<String>();
             for (var ref : terminals) roots.addAll(producers(ref));
             var upstream = ancestors(roots);
             return stream -> {
                 String origin = assemblies.contains(stream) ? stream : sourceByStream.get(stream);
-                if (origin == null || !upstream.contains(origin)) return Set.of();
-                var result = assemblies.contains(origin) ? ancestors(Set.of(origin)) : new LinkedHashSet<>(Set.of(origin));
+                if (origin == null || !upstream.contains(origin)) return new StreamPath(Set.of(), Set.of(), null);
+                var carriers = new LinkedHashSet<>(Set.of(origin));
                 var walk = new ArrayDeque<String>();
                 walk.add(origin);
                 while (!walk.isEmpty()) {
                     for (String next : consumers.getOrDefault(walk.removeFirst(), Set.of())) {
-                        if (upstream.contains(next) && !assemblies.contains(next) && result.add(next)) walk.addLast(next);
+                        if (upstream.contains(next) && !assemblies.contains(next) && carriers.add(next)) walk.addLast(next);
                     }
                 }
-                return Collections.unmodifiableSet(result);
+                var path = Collections.unmodifiableSet(carriers);
+                if (!assemblies.contains(origin)) return new StreamPath(path, path, null);
+                var dependencies = ancestors(Set.of(origin));
+                dependencies.addAll(carriers);
+                return new StreamPath(Collections.unmodifiableSet(dependencies), path, origin);
             };
+        }
+
+        public java.util.function.Function<String, Set<String>> streamDependencies(List<FromRef> terminals) {
+            var paths = streamPaths(terminals);
+            return stream -> paths.apply(stream).dependencies();
         }
 
         /**
