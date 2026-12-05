@@ -10,10 +10,14 @@ import io.tapstate.testsupport.DockerGate;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import java.sql.Timestamp;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -212,9 +216,7 @@ class KeylessTableIsRefusedAtApplyIT {
                     () -> control.state(pipeline).filter(PipelineState.STOPPED::equals).isPresent(),
                     () -> control.state(pipeline) + " " + control.failure(pipeline));
 
-            var configured = control.sourceResponse("PUT", "/api/sources/" + SOURCE_ID + "/srs" + suffix,
-                    Map.of("enabled", true, "rowKey", Map.of("kind", "SELECTED", "fields", List.of("seq"))), null);
-            assertThat(configured.statusCode()).as(configured.body()).isEqualTo(200);
+            assertManualReplicaUsesOnlyTheSnapshot(control, suffix, wait);
             control.lifecycle(pipeline, LifecycleVerb.START);
             Await.until("the same dependent to run with its saved row key", wait, () -> {
                 var result = target.find(new Document("payload", "a")).first();
@@ -223,6 +225,61 @@ class KeylessTableIsRefusedAtApplyIT {
                         && "READY".equals(control.srsDetails(SOURCE_ID, suffix).get("state"));
             }, () -> control.failure(pipeline) + " " + control.srsDetails(SOURCE_ID, suffix));
         }
+    }
+
+    private static void assertManualReplicaUsesOnlyTheSnapshot(ControlPlane control, String suffix, Duration wait)
+            throws Exception {
+        String table = "(?:" + Pattern.quote(mysql.getDatabaseName().toLowerCase(Locale.ROOT)) + "\\.)?" + KEYLESS;
+        var readsTable = Pattern.compile("\\b(?:from|join)\\s+" + table + "\\b");
+        List<String> reads = new ArrayList<>();
+        try (var root = DriverManager.getConnection(mysql.getJdbcUrl(), "root", mysql.getPassword());
+                var observer = root.createStatement()) {
+            try (var indexes = observer.executeQuery("SHOW INDEX FROM " + KEYLESS)) {
+                assertThat(indexes.next()).as("the test table has no unique or primary-key index").isFalse();
+            }
+            Timestamp start;
+            try (var clock = observer.executeQuery("SELECT NOW(6), @@GLOBAL.general_log")) {
+                assertThat(clock.next()).isTrue();
+                assertThat(clock.getBoolean(2)).as("the disposable fixture starts with the general log off").isFalse();
+                start = clock.getTimestamp(1);
+            }
+            observer.execute("SET @previous_log_output = @@GLOBAL.log_output");
+            observer.execute("SET GLOBAL log_output = 'TABLE'");
+            try {
+                observer.execute("SET GLOBAL general_log = ON");
+                var configured = control.sourceResponse("PUT", "/api/sources/" + SOURCE_ID + "/srs" + suffix,
+                        Map.of("enabled", true, "rowKey", Map.of("kind", "SELECTED", "fields", List.of("seq"))), null);
+                assertThat(configured.statusCode()).as(configured.body()).isEqualTo(200);
+                var ready = Await.answered("the selected-key replica to finish its own source scan", wait, () -> {
+                    var view = control.srsDetails(SOURCE_ID, suffix);
+                    return "READY".equals(view.get("state")) ? java.util.Optional.of(view) : java.util.Optional.empty();
+                });
+                assertThat(ready).containsEntry("rowKey", Map.of("kind", "SELECTED", "fields", List.of("seq")));
+            } finally {
+                observer.execute("SET GLOBAL general_log = OFF");
+                observer.execute("SET GLOBAL log_output = @previous_log_output");
+            }
+
+            try (var entries = root.prepareStatement("""
+                    SELECT CONVERT(argument USING utf8mb4) FROM mysql.general_log
+                    WHERE event_time >= ? AND thread_id <> CONNECTION_ID() AND command_type IN ('Query', 'Execute')
+                    """)) {
+                entries.setTimestamp(1, start);
+                try (var rows = entries.executeQuery()) {
+                    while (rows.next()) {
+                        String sql = rows.getString(1).toLowerCase(Locale.ROOT).replace("`", "").replace("\"", "")
+                                .replaceAll("\\s+", " ").replaceAll("\\s*,\\s*", ",").strip();
+                        if ((sql.startsWith("select ") || sql.startsWith("with ")) && readsTable.matcher(sql).find()) {
+                            reads.add(sql);
+                        }
+                    }
+                }
+            }
+        }
+        assertThat(reads).as("only the pinned MySQL connector's row scan before the business job starts")
+                .singleElement().satisfies(sql ->
+                        assertThat(sql).matches("select (?:payload,seq|seq,payload) from " + table + ";?"));
+        System.out.printf("MySQL selected-key replica snapshot reads: %s%n", reads);
     }
 
     /** Both shapes in one database, so a single discovery reports them together. */

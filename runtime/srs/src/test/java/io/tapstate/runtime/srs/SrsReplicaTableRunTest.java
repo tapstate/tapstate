@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -29,8 +30,10 @@ import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -53,6 +56,20 @@ class SrsReplicaTableRunTest {
         assertThat(run.control().acknowledgedThrough()).isEqualTo(-1);
         run.close();
         assertThat(fixture.store.current.writer()).isNull();
+    }
+
+    @Test
+    void anEmptyTableStaysReadyWithoutInventingAReplayPosition() {
+        var fixture = new Fixture(initial());
+        var run = fixture.run(-1);
+        run.pump().toCompletableFuture().join();
+        assertThat(run.pump().toCompletableFuture().join().phase()).isEqualTo(SrsReplicaControl.Phase.READY);
+        assertThat(run.pump().toCompletableFuture().join().phase()).isEqualTo(SrsReplicaControl.Phase.READY);
+        assertThat(fixture.target.rows).isEmpty();
+        assertThat(run.control().acknowledgedThrough()).isEqualTo(-1);
+        assertThat(fixture.coldReads).isEmpty();
+        assertThat(fixture.hotReads).isEmpty();
+        run.close();
     }
 
     @Test
@@ -112,13 +129,7 @@ class SrsReplicaTableRunTest {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void aJetVertexCanYieldAndResumeTheSameTableAtItsDurableNextSequence(boolean commitBeforeLostReply) throws Exception {
-        var config = new Config().setClusterName("replica-table-" + System.nanoTime());
-        config.getJetConfig().setEnabled(true).setCooperativeThreadCount(2);
-        config.setProperty("hazelcast.phone.home.enabled", "false");
-        config.getNetworkConfig().getInterfaces().setEnabled(true).addInterface("127.0.0.1");
-        config.getNetworkConfig().getJoin().getAutoDetectionConfig().setEnabled(false);
-        config.getNetworkConfig().getJoin().getMulticastConfig().setEnabled(false);
-        var member = Hazelcast.newHazelcastInstance(config);
+        var member = Hazelcast.newHazelcastInstance(replicaMemberConfig());
         try {
             var fixture = new Fixture(initial());
             fixture.snapshot.add(row(1));
@@ -145,6 +156,67 @@ class SrsReplicaTableRunTest {
         } finally {
             member.shutdown();
         }
+    }
+
+    @Test
+    void theOriginalJetVertexResumesAfterTheCommittedHandoffResponseIsLost() throws Exception {
+        var member = Hazelcast.newHazelcastInstance(replicaMemberConfig());
+        try {
+            String home = "a".repeat(64);
+            String rebuild = "b".repeat(64);
+            String grantWriter = "handoff:return-to-home";
+            var placed = SrsReplicaControl.reserved(ID, ID.shortName(0), 1)
+                    .place(new SrsReplicaControl.Placement(home, rebuild))
+                    .startBuild(OWNER, 1, new SrsTableCheckpoint(MODEL, -1));
+            var fixture = new Fixture(placed);
+            fixture.snapshot.add(row(1));
+            fixture.change(0, new SrsItem(null, Op.INSERT, 1, null, Map.of("id", 2), 0, null, 1));
+            var homeSlots = new HashMap<String, Supplier<SrsReplicaTableRun>>();
+            homeSlots.put(MODEL.table(), null);
+            var originalJob = SrsReplicaJob.submit(member, homeSlots);
+            var rebuildJob = SrsReplicaJob.submit(member, Map.of(MODEL.table(), () -> fixture.run(0)));
+            await(() -> fixture.store.current.phase() == SrsReplicaControl.Phase.READY);
+            var before = fixture.store.current;
+            assertThat(before.acknowledgedThrough()).isZero();
+            assertThat(before.placement()).isEqualTo(new SrsReplicaControl.Placement(home, rebuild));
+
+            fixture.store.loseNextTransferResponse.set(true);
+            assertThatThrownBy(() -> rebuildJob.handoff(MODEL.table(), grantWriter).get(10, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasRootCauseMessage("handoff response lost after the control commit");
+            var grant = fixture.store.current;
+            assertThat(grant).isEqualTo(before.transfer(OWNER, grantWriter, 0));
+            assertThat(grant.handoffPending()).isTrue();
+            assertThat(grant.placement()).isEqualTo(new SrsReplicaControl.Placement(home, home));
+            assertThat(grant.nextSequence()).isOne();
+
+            var accepted = grant.acceptHandoff("home-writer");
+            assertThat(fixture.store.replace(grant, accepted)).isTrue();
+            assertThat(fixture.store.replace(grant, grant.acceptHandoff("other-writer"))).isFalse();
+            fixture.forbidSnapshot = true;
+            fixture.change(1, new SrsItem(null, Op.DELETE, 2, Map.of("id", 1), null, 0, null, 1));
+            fixture.change(2, new SrsItem(null, Op.INSERT, 3, null, Map.of("id", 3), 0, null, 1));
+            originalJob.attach(MODEL.table(), () -> fixture.run(0, "home-writer"));
+            await(() -> fixture.store.current.acknowledgedThrough() == 2);
+            assertThat(fixture.hotReads).containsExactly(0L, 1L, 2L);
+            assertThat(fixture.target.rows).containsOnlyKeys(2, 3);
+            assertThat(fixture.target.writeCalls).isEqualTo(4);
+            assertThat(fixture.store.current.writer()).isEqualTo("home-writer");
+            assertThat(fixture.store.current.generation()).isEqualTo(grant.generation());
+            assertThat(fixture.store.current.collection()).isEqualTo(grant.collection());
+        } finally {
+            member.shutdown();
+        }
+    }
+
+    private static Config replicaMemberConfig() {
+        var config = new Config().setClusterName("replica-table-" + System.nanoTime());
+        config.getJetConfig().setEnabled(true).setCooperativeThreadCount(2);
+        config.setProperty("hazelcast.phone.home.enabled", "false");
+        config.getNetworkConfig().getInterfaces().setEnabled(true).addInterface("127.0.0.1");
+        config.getNetworkConfig().getJoin().getAutoDetectionConfig().setEnabled(false);
+        config.getNetworkConfig().getJoin().getMulticastConfig().setEnabled(false);
+        return config;
     }
 
     private static Envelope row(int id) {
@@ -232,6 +304,7 @@ class SrsReplicaTableRunTest {
         private volatile SrsReplicaControl current;
         private final java.util.concurrent.atomic.AtomicReference<Boolean> failNextAcknowledgement =
                 new java.util.concurrent.atomic.AtomicReference<>();
+        private final AtomicBoolean loseNextTransferResponse = new AtomicBoolean();
         private Control(SrsReplicaControl current) { this.current = current; }
         @Override public Optional<SrsReplicaControl> load(SrsReplicaId id) { return Optional.of(current); }
         @Override public SrsReplicaControl reserveFirst(SrsReplicaId id, long keyVersion) { throw new UnsupportedOperationException(); }
@@ -245,6 +318,9 @@ class SrsReplicaTableRunTest {
                 }
             }
             current = replacement;
+            if (replacement.handoffPending() && loseNextTransferResponse.compareAndSet(true, false)) {
+                throw new IllegalStateException("handoff response lost after the control commit");
+            }
             return true;
         }
     }
