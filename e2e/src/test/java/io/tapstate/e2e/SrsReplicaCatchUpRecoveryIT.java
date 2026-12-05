@@ -260,6 +260,8 @@ class SrsReplicaCatchUpRecoveryIT {
                         .containsEntry("untouched", sourceRow.get("untouched"));
                 assertThat(targetRow.get("rank", Number.class).longValue())
                         .isEqualTo(sourceRow.get("rank", Number.class).longValue());
+                assertThat(targetRow).doesNotContainKey("retired")
+                        .containsEntry("nested", sourceRow.get("nested"));
             }
         }
     }
@@ -351,6 +353,103 @@ class SrsReplicaCatchUpRecoveryIT {
                 System.out.printf("SRS composite replica generation=%d ACK %d -> %d rows=%d%n",
                         cut.getLong("generation"), cut.getLong("acknowledgedThrough"), inserted, actual.size());
             }
+        }
+    }
+
+    @Test
+    void onlyReplicaWithAnExpiredRequiredEventRebuildsWhileCopiesContinue() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        try (var f = new SrsLogJobRecoveryIT.Fixture(); var process = f.debuggableProcess()) {
+            var control = f.configure(process);
+            String chain = f.warm(control);
+            String capture = f.documents.chain(chain).getString("captureId");
+            assertThat(control.srsDetails(SOURCE, "")).containsEntry("retention", "7d");
+            enable(control, A, capture);
+            Await.until("A's replica to finish its original snapshot and catch up to the warm Copy", WAIT, () -> {
+                var current = replicaControl(f, A);
+                return current != null && "READY".equals(current.getString("phase"))
+                        && current.getLong("acknowledgedThrough") >= f.sequence(chain, A);
+            }, () -> control.srsDetails(SOURCE, suffix(A, capture)).toString());
+            assertThat(replicaControl(f, B)).isNull();
+            long captureEpoch = f.documents.chain(chain).getLong("epoch");
+            String logBefore = Files.readString(process.output());
+            String ring = SrsRingbuffer.ringName(chain, A);
+            var bounds = f.cache.getCollection("srs_log_bounds");
+            var boundsKey = new Document("_id", "srs-log-bounds:" + ring);
+
+            var vm = process.attachDebugger();
+            var replay = arm(vm, "replay", null);
+            var held = await(vm, replay, System.nanoTime() + WAIT.toNanos()).events();
+            Document cut;
+            long expired;
+            try {
+                replay.disable();
+                cut = replicaControl(f, A);
+                assertThat(cut).containsEntry("phase", "READY").containsEntry("write", null);
+                var before = f.confirmed(chain);
+                f.writeMixedBatch(3);
+                var marker = Await.answered("the A marker to reach the original durable log", WAIT, () ->
+                        f.marks(chain, A, 3).stream().findFirst());
+                expired = SrsLogJobRecoveryIT.logSequence(marker);
+                assertThat(expired).isEqualTo(cut.getLong("acknowledgedThrough") + 1);
+                f.awaitTargets(control, chain, 3, before);
+                var copied = f.confirmed(chain);
+                Await.until("the original source checkpoint to cover both confirmed Copies", WAIT,
+                        () -> copied.entrySet().stream().allMatch(entry ->
+                                SrsLogJobRecoveryIT.frontier(f.checkpoint(chain), entry.getKey()) >= entry.getValue()),
+                        () -> f.checkpoint(chain).toJson());
+
+                // Inject age only on this disposable cache row; regular maintenance commits the prefix trim.
+                var markerKey = new Document("_id", marker.get("_id"));
+                long expiredTime = java.time.Instant.now().minus(Duration.ofDays(8)).toEpochMilli();
+                assertThat(f.events.updateOne(markerKey, new Document("$set", new Document("ts", expiredTime)))
+                        .getModifiedCount()).isOne();
+                Await.until("the unread A event to be physically trimmed while the replica is held", WAIT,
+                        () -> f.events.find(markerKey).first() == null
+                                && bounds.find(boundsKey).first().getLong("trimmedThrough") >= expired,
+                        () -> bounds.find(boundsKey).first().toJson());
+                assertThat(replicaControl(f, A)).isEqualTo(cut);
+                assertThat(f.confirmed(chain)).isEqualTo(copied);
+            } finally {
+                if (process.isAlive()) held.resume();
+            }
+
+            long rebuiltGeneration = cut.getLong("generation") + 1;
+            String collection = cut.getString("collection");
+            Await.until("only A's replica to rebuild on its original mapping past the expired event", WAIT, () -> {
+                var current = replicaControl(f, A);
+                return "READY".equals(current.getString("phase")) && current.getLong("generation") == rebuiltGeneration
+                        && current.getLong("acknowledgedThrough") >= expired;
+            }, () -> replicaControl(f, A).toJson() + " " + control.srsDetails(SOURCE, suffix(A, capture)));
+            assertThat(replicaControl(f, A)).containsEntry("collection", collection);
+            assertThat(replicaControl(f, B)).isNull();
+
+            var beforeNext = f.confirmed(chain);
+            f.writeMixedBatch(4);
+            f.awaitTargets(control, chain, 4, beforeNext);
+            long nextAck = f.sequence(chain, A);
+            Await.until("the rebuilt A replica to confirm through the post-rebuild marker", WAIT, () -> {
+                var current = replicaControl(f, A);
+                return "READY".equals(current.getString("phase")) && current.getLong("generation") == rebuiltGeneration
+                        && current.getLong("acknowledgedThrough") >= nextAck;
+            }, () -> replicaControl(f, A).toJson());
+            var replica = f.cache.getCollection(collection);
+            assertThat(replica.find().map(SrsReplicaCatchUpRecoveryIT::assignmentRow).into(new ArrayList<>()))
+                    .containsExactlyInAnyOrderElementsOf(f.source.getCollection(A).find()
+                            .map(SrsReplicaCatchUpRecoveryIT::assignmentRow).into(new ArrayList<>()));
+            assertThat(f.documents.miningChainIds()).containsExactly(chain);
+            assertThat(f.documents.chain(chain)).containsEntry("captureId", capture).containsEntry("epoch", captureEpoch);
+            assertThat(control.state(SrsLogJobRecoveryIT.pipeline(B))).contains(PipelineState.RUNNING);
+            String logAfter = Files.readString(process.output());
+            for (String table : List.of(A, B)) {
+                String witness = "Snapshot read started for table " + table;
+                long beforeScans = logBefore.lines().filter(line -> line.contains(witness)).count();
+                long afterScans = logAfter.lines().filter(line -> line.contains(witness)).count();
+                assertThat(afterScans - beforeScans).isEqualTo(table.equals(A) ? 1L : 0L);
+            }
+            System.out.printf("SRS expired replica event=%d priorAck=%d rebuild=%d while Copies advanced %s -> %s%n",
+                    expired, cut.getLong("acknowledgedThrough"), rebuiltGeneration, beforeNext, f.confirmed(chain));
         }
     }
 

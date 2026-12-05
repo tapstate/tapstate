@@ -9,6 +9,9 @@ public interface SourceKeyMovePreflight {
     @FunctionalInterface
     interface Check extends Serializable {
         void validate(Envelope row);
+
+        /** Whether downstream routing can use a sparse update keyed only by this column. */
+        default boolean permitsKeyOnlyUpdate(String stream, String key) { return false; }
     }
 
     /** A checked source row may already carry the results of its pure serial transforms. */

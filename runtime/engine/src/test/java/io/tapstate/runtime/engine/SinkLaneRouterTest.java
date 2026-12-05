@@ -48,6 +48,17 @@ class SinkLaneRouterTest {
     }
 
     @Test
+    void keyOnlyUpdatesRequireThePhysicalTargetToHaveNoSecondaryUniqueKeys() {
+        var primary = new TargetKeyConstraints(List.of(List.of("id")), true, false, Map.of());
+        var secondary = new TargetKeyConstraints(List.of(List.of("id"), List.of("externalCode")),
+                true, false, Map.of());
+        assertThat(new SinkLaneClaims("sync", TARGET, primary).routesByKeyOnly("id")).isTrue();
+        assertThat(new SinkLaneClaims("sync", TARGET, primary).routesByKeyOnly("externalCode")).isFalse();
+        assertThat(new SinkLaneClaims("sync", TARGET, secondary).routesByKeyOnly("id")).isFalse();
+        assertThat(new SinkLaneClaims("sync", TARGET, TargetKeyConstraints.unknown()).routesByKeyOnly("id")).isFalse();
+    }
+
+    @Test
     void unchangedKeysStayPlainAndSnapshotRowsTakeTheSpreadEdge() throws Exception {
         try (var f = fixture(false, 32)) {
             var snapshot = Envelope.read(1, "orders", image(1, "one"), null).withOrder(SourceOrder.snapshotRow(1));

@@ -35,6 +35,11 @@ final class SinkLaneClaims implements java.io.Serializable {
         secondary = List.copyOf(keys);
     }
 
+    boolean routesByKeyOnly(String key) {
+        var columns = List.of(key);
+        return target.keyColumns().equals(columns) && constraints.uniqueKeys().equals(List.of(columns));
+    }
+
     boolean requiresReservation(Envelope e) {
         if (!constraints.exactScalarEquality()) {
             // This table cannot admit a move. Rows that stay on their existing key can still use its native writer.

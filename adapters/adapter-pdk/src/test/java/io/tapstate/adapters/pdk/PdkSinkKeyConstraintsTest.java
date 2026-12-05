@@ -4,6 +4,7 @@ import io.tapdata.pdk.apis.entity.ExecuteResult;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.spi.sink.TargetField;
 import io.tapstate.spi.sink.TargetIndex;
+import io.tapstate.spi.sink.TargetKeyConstraints;
 import io.tapstate.spi.sink.TargetTable;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -17,6 +18,18 @@ import org.junit.jupiter.params.provider.ValueSource;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class PdkSinkKeyConstraintsTest {
+
+    @Test
+    void primaryRoutingProofRequiresOnePhysicalIdentityIndexAndAssertsNoCollation() {
+        Map<String, Object> primary = Map.of("name", "_id_", "spec", Map.of("name", "_id_", "key", Map.of("_id", 1)));
+        Map<String, Object> secondary = Map.of("name", "extra", "spec", Map.of("name", "extra", "key", Map.of("code", 1)));
+        var known = PdkSinkKeyConstraints.observedPrimaryOnly(List.of(primary), "_id");
+        assertThat(known.uniqueKeys()).containsExactly(List.of("_id"));
+        assertThat(known.exactScalarEquality()).isFalse();
+        assertThat(PdkSinkKeyConstraints.observedPrimaryOnly(List.of(), "_id")).isEqualTo(TargetKeyConstraints.unknown());
+        assertThat(PdkSinkKeyConstraints.observedPrimaryOnly(List.of(primary, secondary), "_id"))
+                .isEqualTo(TargetKeyConstraints.unknown());
+    }
     private static final TargetTable TARGET = new TargetTable("orders",
             List.of(new TargetField("id", "bigint", true, TapstateType.INT64), new TargetField("owner", "varchar", false, TapstateType.STRING)),
             List.of(new TargetIndex(List.of("owner"), true)));

@@ -71,6 +71,11 @@ public final class PdkSinkPort implements SinkPort {
     }
 
     /** For the drives that keep nothing: no store, so nothing a connector writes is filed anywhere. */
+    /** The unchanged key of a target artifact verified to apply exact field removals. */
+    public static String verifiedFieldRemovalKey(String connector, String artifactHash) {
+        return MongoUpdateEvidence.removalWriteKey(connector, artifactHash);
+    }
+
     public PdkSinkPort(ConnectorProvisioner provisioner) {
         this(provisioner, null);
     }
@@ -265,6 +270,11 @@ public final class PdkSinkPort implements SinkPort {
     /** Reads target equality once, after preparation, for this execution's parallel write routing. */
     public Map<String, TargetKeyConstraints> inspectTargetConstraints(
             SinkConfig config, Map<String, TargetTable> targets) {
+        return inspectTargetConstraints(config, targets, null);
+    }
+
+    public Map<String, TargetKeyConstraints> inspectTargetConstraints(
+            SinkConfig config, Map<String, TargetTable> targets, String exactCopyKey) {
         requireInputs(config);
         requireActive();
         var ref = provisioner.resolve(config.connectorId());
@@ -290,6 +300,18 @@ public final class PdkSinkPort implements SinkPort {
                             evidence = TargetKeyConstraints.unknown();
                         }
                         connector.requireActive();
+                        if (evidence.uniqueKeys().isEmpty() && exactCopyKey != null
+                                && exactCopyKey.equals(verifiedFieldRemovalKey(config.connectorId(), ref.contentHash()))) {
+                            try {
+                                evidence = PdkSinkKeyConstraints.inspectPrimaryOnly(connector, target, exactCopyKey);
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                                throw interrupted;
+                            } catch (Exception unavailable) {
+                                evidence = TargetKeyConstraints.unknown();
+                            }
+                            connector.requireActive();
+                        }
                         byTable.put(target.name(), evidence);
                     }
                     byStream.put(entry.getKey(), evidence);

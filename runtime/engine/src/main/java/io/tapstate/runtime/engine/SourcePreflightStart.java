@@ -100,6 +100,11 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
                 if (claims != null && claims.requiresReservation(row)) claims.describe(row, true);
             }
         }
+
+        @Override public boolean permitsKeyOnlyUpdate(String stream, String key) {
+            return targets.stream().map(target -> target.get(stream)).filter(Objects::nonNull)
+                    .allMatch(claims -> claims.routesByKeyOnly(key));
+        }
     }
 
     private static final class Checked implements ProcessorSupplier {

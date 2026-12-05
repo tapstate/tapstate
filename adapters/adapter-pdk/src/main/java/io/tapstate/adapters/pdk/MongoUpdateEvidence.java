@@ -22,6 +22,10 @@ final class MongoUpdateEvidence {
                 && ARTIFACT.equals(ref.contentHash());
     }
 
+    static String removalWriteKey(String connector, String artifactHash) {
+        return "mongodb".equals(connector) && ARTIFACT.equals(artifactHash) ? DOCUMENT_KEY : null;
+    }
+
     static Envelope attach(TapEvent raw, Envelope decoded) {
         if (!(raw instanceof TapUpdateRecordEvent update) || !Boolean.FALSE.equals(update.getIsReplaceEvent())
                 || decoded.after() == null || decoded.after().get(DOCUMENT_KEY) == null

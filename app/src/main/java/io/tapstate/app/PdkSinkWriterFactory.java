@@ -17,6 +17,7 @@ import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.spi.sink.TargetKeyConstraints;
 import io.tapstate.spi.sink.WriteMode;
 import io.tapstate.spi.store.KeyedStateStore;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -80,6 +81,7 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
     private final PipelineNode.Purpose purpose;
     private final ConfiguredSinkRun configured;
     private final Map<String,TargetIdentityPlan> identities;
+    private final String copyDeltaKey;
 
     PdkSinkWriterFactory(
             String connectorId, Map<String, Object> settings, WriteMode writeMode, DdlPolicy ddl, TargetTable target,
@@ -104,12 +106,14 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
             String connectorId, Map<String, Object> settings, WriteMode writeMode, DdlPolicy ddl,
             Map<String, TargetTable> targets, PipelineNode node, OnFullLoad onFullLoad, boolean fullLoad,
             PipelineNode.Purpose purpose) {
-        this(connectorId,settings,writeMode,ddl,targets,node,onFullLoad,fullLoad,purpose,null,null);
+        this(connectorId,settings,writeMode,ddl,targets,node,onFullLoad,fullLoad,purpose,null,null,null);
     }
 
     private PdkSinkWriterFactory(String connectorId,Map<String,Object> settings,WriteMode writeMode,DdlPolicy ddl,
             Map<String,TargetTable> targets,PipelineNode node,OnFullLoad onFullLoad,boolean fullLoad,
-            PipelineNode.Purpose purpose,ConfiguredSinkRun configured,Map<String,TargetIdentityPlan> identities) {
+            PipelineNode.Purpose purpose,ConfiguredSinkRun configured,Map<String,TargetIdentityPlan> identities,
+            String copyDeltaKey) {
+        this.copyDeltaKey = copyDeltaKey;
         this.configured=configured;
         this.identities=identities==null?null:Map.copyOf(identities);
         if (purpose != PipelineNode.Purpose.VIEW && purpose != PipelineNode.Purpose.SYNC) {
@@ -139,12 +143,12 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
     }
 
     PdkSinkWriterFactory withTargets(Map<String,TargetTable> restored) {
-        return new PdkSinkWriterFactory(connectorId,settings,writeMode,ddl,restored,node,onFullLoad,fullLoad,purpose,null,null);
+        return new PdkSinkWriterFactory(connectorId,settings,writeMode,ddl,restored,node,onFullLoad,fullLoad,purpose,null,null,copyDeltaKey);
     }
     PdkSinkWriterFactory forRun(ConfiguredSinkRun run,Map<String,TargetIdentityPlan> identities) {
         if(!node.equals(run.node()) || purpose!=run.purpose())throw new IllegalArgumentException("configured sink run belongs to another node");
         if(!targets.keySet().equals(identities.keySet()))throw new IllegalArgumentException("frozen identities must cover every input stream");
-        return new PdkSinkWriterFactory(connectorId,settings,writeMode,ddl,targets,node,onFullLoad,fullLoad,purpose,run,identities);
+        return new PdkSinkWriterFactory(connectorId,settings,writeMode,ddl,targets,node,onFullLoad,fullLoad,purpose,run,identities,copyDeltaKey);
     }
     java.util.List<io.tapstate.spi.store.SinkPreparationStore.Input> preparationInputs(io.tapstate.spi.store.PipelineIntentScope scope) {
         var physical=identities==null?targets.values():identities.values().stream().map(TargetIdentityPlan::target).toList();
@@ -203,6 +207,29 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
         new PdkSinkPort(provisioner(coordinator), stateStore(coordinator), null, purpose).prepare(config(), targets);
     }
 
+    PdkSinkWriterFactory proveCopyRouting(String key) {
+        return new PdkSinkWriterFactory(connectorId, settings, writeMode, ddl, targets, node, onFullLoad,
+                fullLoad, purpose, configured, identities, key);
+    }
+
+    String verifiedCopyDeltaKey() {
+        if (configured == null || identities == null || identities.isEmpty()
+                || purpose != PipelineNode.Purpose.SYNC || writeMode != WriteMode.UPSERT || ddl == DdlPolicy.APPLY) {
+            return null;
+        }
+        String key = PdkSinkPort.verifiedFieldRemovalKey(connectorId, configured.artifactHash());
+        if (key == null) return null;
+        var columns = List.of(key);
+        boolean rawTargets = identities.values().stream().allMatch(identity ->
+                TargetIdentityPlan.NOT_REQUIRED.equals(identity.status()) && identity.writeKey().equals(columns)
+                        && identity.target().unwindIdentity() == null
+                        && identity.target().indexes().stream().noneMatch(index ->
+                                index.unique() && !index.fields().equals(columns)));
+        boolean separateTargets = identities.values().stream().map(value -> value.target().name())
+                .distinct().count() == identities.size();
+        return rawTargets && separateTargets ? key : null;
+    }
+
     @Override
     public boolean supportsParallelKeyMoves() {
         return Set.of("mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb").contains(connectorId)
@@ -222,7 +249,7 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
                 : ScopedSinkStateProvider.of(coordinator)
                         .open(coordinator, configured, config(), provisioner(coordinator), null, "key-constraints")
                         .withTargetIdentities(identities);
-        return port.inspectTargetConstraints(config(), targets);
+        return port.inspectTargetConstraints(config(), targets, copyDeltaKey);
     }
 
     SinkConfig config() {
