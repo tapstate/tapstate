@@ -2,6 +2,14 @@ package io.tapstate.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.dsl.NodeColumns;
+import io.tapstate.core.dsl.NodeModelDerivation;
+import io.tapstate.core.dsl.NodeModelEvidence;
+import io.tapstate.core.model.FromClause;
+import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.Step;
+import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceMode;
@@ -11,6 +19,7 @@ import io.tapstate.spi.sink.TargetField;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.SourceField;
+import io.tapstate.spi.store.SourceIndex;
 import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SourceTable;
 import java.util.List;
@@ -23,6 +32,40 @@ import org.junit.jupiter.api.Test;
  * column list becomes per-field key flags whose order the sink keys an upsert on.
  */
 class TargetModelResolverTest {
+
+    @Test
+    void selectedPhysicalTableLoadsItsOrderedKeysAndOnlyDerivesTheSelectedFilterOnce() {
+        var fields = List.of(new SourceField("tenant", "varchar", TapstateType.STRING),
+                new SourceField("id", "bigint", TapstateType.INT64), new SourceField("external", "varchar", TapstateType.STRING));
+        var physical = new SourceTable("orders", fields, List.of("tenant", "id"), List.of(
+                new SourceIndex("duplicate_pk", List.of("tenant", "id"), true),
+                new SourceIndex("ordinary", List.of("external"), false),
+                new SourceIndex("__t__{\"unique\":true}", List.of("external"), true),
+                new SourceIndex("__t__{\"unique\":true,\"sparse\":true}", List.of("external", "id"), true)));
+        var columns = NodeColumns.known(SourceSchemaCopy.columnsOf(physical));
+        var orders = new NodeModelDerivation.SourceNode("orders", "sales", "sales", "orders", "orders", columns);
+        var people = new NodeModelDerivation.SourceNode("people", "directory", "directory", "people", "people", columns);
+        var origin = TargetModelResolver.capturedSourceOutput(orders, physical);
+        var graph = new PipelineResource("sync", null, List.of(SourceRef.bare("sales"), SourceRef.bare("directory")), List.of(
+                Step.inline("order_filter", FromClause.list(FromRef.literal("sales")), new TransformBody.Filter("true"), null),
+                Step.inline("people_filter", FromClause.list(FromRef.literal("directory")), new TransformBody.Filter("true"), null)),
+                null, null, null, null);
+        var selected = NodeModelDerivation.prepareEvidenceStreams(graph, List.of(orders, people), java.util.Set.of("sales", "directory"));
+        var calls = new java.util.ArrayList<String>();
+        try (var counted = org.mockito.Mockito.mockStatic(NodeColumns.class, invocation -> {
+            if (invocation.getMethod().getName().equals("of") && invocation.getArguments().length == 4
+                    && invocation.getArgument(0) instanceof String step) calls.add(step);
+            return invocation.callRealMethod();
+        })) {
+            var answer = selected.inputs("orders", origin, FromClause.list(FromRef.literal("order_filter"), FromRef.literal("people_filter"))).merged();
+            assertThat(calls).containsExactly("order_filter");
+            assertThat(answer.evidence().identities()).hasSize(3);
+            var keys = answer.evidence().identities();
+            assertThat(keys.getFirst().matches(List.of("tenant", "id"))).isTrue();
+            assertThat(keys.get(1).unavailable()).isEqualTo(NodeModelEvidence.Reason.NULLABILITY_UNPROVEN);
+            assertThat(keys.get(2).unavailable()).isEqualTo(NodeModelEvidence.Reason.PARTIAL_OR_UNVERIFIED_INDEX);
+        }
+    }
 
     @Test
     void legacy_qualified_rename_follows_the_source_model_name_for_an_assembled_stream() {

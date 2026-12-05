@@ -385,6 +385,36 @@ class NodeModelDerivationTest {
         assertThat(sku.fields().get("sku").presence()).isEqualTo(NodeModelEvidence.Presence.REQUIRED);
     }
 
+    @Test
+    void selectedStreamKeepsItsOwnEvidenceAndTwoRoutesOfThatSameStreamCannotClaimUniqueness() {
+        var left = source("a", "sales", "orders", Map.of("id", "INT64 NOT NULL", "amount", "DECIMAL NULL"));
+        var right = source("b", "sales", "contacts", Map.of("id", "STRING NOT NULL", "phone", "STRING NULL"));
+        var graph = pipeline(List.of(SourceRef.bare("a"), SourceRef.bare("b")), List.of(
+                step("a_only", new TransformBody.Filter("true"), "a"),
+                step("b_only", new TransformBody.Filter("true"), "b"),
+                step("union", new TransformBody.Union(), "a_only", "b_only"),
+                step("out", new TransformBody.MapProjection(Map.of("external", FieldRule.rename("id"))), "union"),
+                step("again", new TransformBody.Union(), "out", "a_only")));
+        var captured = NodeModelDerivation.prepareEvidenceStreams(graph, List.of(left, right), Set.of("a", "b"));
+        var key = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var terminal = FromClause.list(FromRef.literal("out"));
+        for (var source : List.of(left, right)) {
+            var origin = new NodeModelDerivation.StreamOutput(source.model(), NodeModelEvidence.source(source, List.of(key)));
+            var result = captured.inputs(source.stream(), origin, terminal);
+            assertThat(result.resolutionFailures()).isEmpty();
+            var output = result.merged();
+            assertThat(output.columns()).isEqualTo(NodeModelDerivation.streamInputs(graph, List.of(left, right),
+                    Set.of("a", "b"), source.stream(), source.model(), terminal).inputs().get("0"));
+            assertThat(output.evidence().identities().getFirst().matches(List.of("external"))).isTrue();
+            assertThat(output.evidence().fields().get("external").origin().table()).isEqualTo(source.table());
+            if (source == left) {
+                var duplicate = captured.inputs(source.stream(), origin, FromClause.list(FromRef.literal("again"))).merged();
+                assertThat(duplicate.evidence().identities()).isEmpty();
+                assertThat(duplicate.evidence().uncertainty()).isEqualTo(NodeModelEvidence.Reason.MULTIPLE_INPUTS);
+            }
+        }
+    }
+
     private static NodeModelDerivation.Result derive(PipelineResource graph, List<NodeModelDerivation.SourceNode> sources) {
         return NodeModelDerivation.derive(graph, sources, Set.copyOf(graph.sourceIds()), Map.of(), false);
     }

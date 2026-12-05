@@ -63,7 +63,7 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
         identities = List.copyOf(identities);
     }
 
-    static NodeModelEvidence source(NodeModelDerivation.SourceNode source, List<SourceIdentity> constraints) {
+    public static NodeModelEvidence source(NodeModelDerivation.SourceNode source, List<SourceIdentity> constraints) {
         var columns = source.model();
         if (columns == null || !columns.known()) return unknown();
         var primary = new LinkedHashSet<String>();
@@ -91,7 +91,7 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
         if (inputs.size() == 1 && operator instanceof TransformBody.Unwind unwind) {
             return expanded(node, unwind, output, inputs.getFirst());
         }
-        if (inputs.size() == 1 && operator instanceof TransformBody.Filter) return inputs.getFirst();
+        if (inputs.size() == 1 && (operator instanceof TransformBody.Filter || operator instanceof TransformBody.Union)) return inputs.getFirst();
         if (inputs.size() == 1 && operator instanceof TransformBody.MapProjection map) {
             var input = inputs.getFirst();
             if (input.uncertainty == Reason.UNKNOWN_OUTPUT) return unknown();

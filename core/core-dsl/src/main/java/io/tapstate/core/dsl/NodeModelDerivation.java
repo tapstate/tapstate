@@ -207,8 +207,41 @@ public final class NodeModelDerivation {
      */
     public static StreamResult streamInputs(PipelineResource pipeline, List<SourceNode> sourceNodes,
             Set<String> sourceIds, String stream, NodeColumns origin, FromClause terminal) {
-        var derivation = new StreamDerivation(pipeline, references(pipeline, sourceNodes, sourceIds), stream, origin);
+        var derivation = new StreamDerivation<>(pipeline, references(pipeline, sourceNodes, sourceIds), stream, origin, COLUMNS);
         return new StreamResult(derivation.inputs(terminal), distinctFailures(derivation.failures));
+    }
+
+    public record StreamOutput(NodeColumns columns, NodeModelEvidence evidence) {
+        public StreamOutput {
+            Objects.requireNonNull(columns);
+            Objects.requireNonNull(evidence);
+        }
+    }
+
+    public record StreamEvidenceResult(Map<String, StreamOutput> inputs, List<ResolutionFailure> resolutionFailures) {
+        public StreamEvidenceResult {
+            inputs = immutableMap(inputs);
+            resolutionFailures = List.copyOf(resolutionFailures);
+        }
+
+        /** The selected terminal may converge on the same stream through two independently executable paths. */
+        public StreamOutput merged() {
+            return inputs.isEmpty() ? null : EVIDENCE.merge(List.copyOf(inputs.values()));
+        }
+    }
+
+    @FunctionalInterface
+    public interface StreamEvidenceModels {
+        StreamEvidenceResult inputs(String stream, StreamOutput origin, FromClause terminal);
+    }
+
+    /** Reuse the captured reference index across stream selections. Shape and evidence advance in the same visit. */
+    public static StreamEvidenceModels prepareEvidenceStreams(PipelineResource pipeline, List<SourceNode> sources, Set<String> sourceIds) {
+        var graph = references(pipeline, sources, sourceIds);
+        return (stream, origin, terminal) -> {
+            var walk = new StreamDerivation<>(pipeline, graph, stream, origin, EVIDENCE);
+            return new StreamEvidenceResult(walk.inputs(terminal), distinctFailures(walk.failures));
+        };
     }
 
     private static ReferenceGraph references(PipelineResource pipeline, List<SourceNode> sources, Set<String> sourceIds) {
@@ -248,41 +281,83 @@ public final class NodeModelDerivation {
         }
     }
 
-    private static final class StreamDerivation {
+    private interface StreamRules<T> {
+        T merge(List<T> inputs);
+        T view(ViewBlock.Inline view, T upstream);
+        T step(Step.Inline step, Map<String, T> upstream);
+    }
+
+    private static final StreamRules<NodeColumns> COLUMNS = new StreamRules<>() {
+        @Override public NodeColumns merge(List<NodeColumns> inputs) { return NodeColumns.merged(inputs); }
+        @Override public NodeColumns view(ViewBlock.Inline view, NodeColumns upstream) { return NodeColumns.of(view, upstream); }
+        @Override public NodeColumns step(Step.Inline step, Map<String, NodeColumns> upstream) {
+            return NodeColumns.of(step.id(), step.body(), upstream, null);
+        }
+    };
+
+    private static final StreamRules<StreamOutput> EVIDENCE = new StreamRules<>() {
+        @Override public StreamOutput merge(List<StreamOutput> inputs) {
+            if (inputs.size() == 1) return inputs.getFirst();
+            var columns = NodeColumns.merged(inputs.stream().map(StreamOutput::columns).toList());
+            var models = inputs.stream().map(input -> new NodeModelEvidence.Input("", input.evidence())).toList();
+            return new StreamOutput(columns, NodeModelEvidence.transform("", new TransformBody.Union(), columns, models, null));
+        }
+
+        @Override public StreamOutput view(ViewBlock.Inline view, StreamOutput upstream) {
+            var columns = NodeColumns.of(view, upstream.columns());
+            return new StreamOutput(columns, NodeModelEvidence.transform(view.id(), view, columns,
+                    List.of(new NodeModelEvidence.Input("", upstream.evidence())), null));
+        }
+
+        @Override public StreamOutput step(Step.Inline step, Map<String, StreamOutput> upstream) {
+            var inputs = new LinkedHashMap<String, NodeColumns>();
+            var evidence = new ArrayList<NodeModelEvidence.Input>();
+            upstream.forEach((name, input) -> {
+                inputs.put(name, input.columns());
+                evidence.add(new NodeModelEvidence.Input(name, input.evidence()));
+            });
+            var output = NodeColumns.of(step.id(), step.body(), inputs, null);
+            return new StreamOutput(output, NodeModelEvidence.transform(step.id(), step.body(), output, evidence, null));
+        }
+    };
+
+    private static final class StreamDerivation<T> {
         private final PipelineResource pipeline;
         private final ReferenceGraph graph;
         private final String stream;
-        private final NodeColumns origin;
+        private final T origin;
+        private final StreamRules<T> rules;
         private final Set<String> visiting = new HashSet<>();
-        private final Map<String, NodeColumns> completed = new HashMap<>();
+        private final Map<String, T> completed = new HashMap<>();
         private final List<ResolutionFailure> failures = new ArrayList<>();
 
-        private StreamDerivation(PipelineResource pipeline, ReferenceGraph graph, String stream, NodeColumns origin) {
+        private StreamDerivation(PipelineResource pipeline, ReferenceGraph graph, String stream, T origin, StreamRules<T> rules) {
             this.pipeline = pipeline;
             this.graph = graph;
             this.stream = stream;
             this.origin = origin;
+            this.rules = rules;
         }
 
-        private NodeColumns at(FromRef from) {
+        private T at(FromRef from) {
             if (from instanceof FromRef.Literal literal && pipeline.view() instanceof ViewBlock.Inline view
                     && view.id().equals(literal.ref())) {
-                NodeColumns upstream = at(view.from());
-                return upstream == null ? null : NodeColumns.of(view, upstream);
+                T upstream = at(view.from());
+                return upstream == null ? null : rules.view(view, upstream);
             }
-            List<NodeColumns> reached = new ArrayList<>();
+            List<T> reached = new ArrayList<>();
             for (String key : graph.upstreams(from, failures)) {
-                NodeColumns columns = atKey(key);
+                T columns = atKey(key);
                 if (columns != null) reached.add(columns);
             }
-            return reached.isEmpty() ? null : NodeColumns.merged(reached);
+            return reached.isEmpty() ? null : rules.merge(reached);
         }
 
-        private NodeColumns atKey(String key) {
+        private T atKey(String key) {
             if (completed.containsKey(key)) return completed.get(key);
             if (!visiting.add(key)) return null;
             try {
-                NodeColumns columns = resolve(key);
+                T columns = resolve(key);
                 completed.put(key, columns);
                 return columns;
             } finally {
@@ -290,7 +365,7 @@ public final class NodeModelDerivation {
             }
         }
 
-        private NodeColumns resolve(String key) {
+        private T resolve(String key) {
             SourceNode source = graph.vertices().get(key);
             if (source != null) return source.stream().equals(stream) ? origin : null;
             if (!(stepOf(pipeline, key) instanceof Step.Inline inline)) return null;
@@ -298,14 +373,14 @@ public final class NodeModelDerivation {
                     || inline.body() instanceof TransformBody.Aggregate) {
                 return inline.id().equals(stream) ? origin : null;
             }
-            Map<String, NodeColumns> upstream = inputs(inline.from());
-            return upstream.isEmpty() ? null : NodeColumns.of(inline.id(), inline.body(), upstream, null);
+            Map<String, T> upstream = inputs(inline.from());
+            return upstream.isEmpty() ? null : rules.step(inline, upstream);
         }
 
-        private Map<String, NodeColumns> inputs(FromClause from) {
-            Map<String, NodeColumns> inputs = new LinkedHashMap<>();
+        private Map<String, T> inputs(FromClause from) {
+            Map<String, T> inputs = new LinkedHashMap<>();
             for (InputRef input : inputsOf(from)) {
-                NodeColumns columns = at(input.reference());
+                T columns = at(input.reference());
                 if (columns != null) inputs.put(Integer.toString(inputs.size()), columns);
             }
             return inputs;
