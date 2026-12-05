@@ -51,6 +51,7 @@ public final class PipelineHistoryQueryService {
     private static final String PIPELINE_KIND = "pipeline";
     private static final BigDecimal NANOS_PER_SECOND = BigDecimal.valueOf(1_000_000_000L);
     private static final int COUNTER_START_LOOKBACK_INTERVALS = 32;
+    private static final int RAW_STARTUP_CONTEXT_LIMIT = 16;
 
     private final ArtifactQueryService artifacts;
     private final RateHistoryStore history;
@@ -142,7 +143,7 @@ public final class PipelineHistoryQueryService {
         Projection projection = rawProjection(page.entries(), predecessor,
                 frozen.afterKey() == null ? StartReason.WINDOW_START : StartReason.CONTINUATION,
                 frozen.from(), frozen.to(), normalized.tables(), missingCdcBaseline(frozen, predecessor),
-                counterBoundary);
+                counterBoundary, new StartupHistory(binding.pipelineId(), frozen, cost));
         String next = null;
         if (page.hasMore() && !page.entries().isEmpty()) {
             Entry last = page.entries().getLast();
@@ -169,46 +170,14 @@ public final class PipelineHistoryQueryService {
         aggregator.begin(predecessor, missingBaseline, cursorStart,
                 cursorStart == null ? earlierCounterStart(frozen, binding.pipelineId(), predecessor, cost) : null);
 
-        Key after = frozen.afterKey();
-        boolean storeHasMore = true;
-        int inWindowSamples = 0;
-        while (storeHasMore && !aggregator.full()) {
-            Page page = history.readPage(binding.pipelineId(), frozen.from(), frozen.to(), after, rawBatchSize);
-            cost.page(page, predecessor == null ? 0 : 1);
-            predecessor = null;
-            requireScanBudget(cost);
-            for (Entry entry : page.entries()) {
-                aggregator.add(entry);
-                inWindowSamples++;
-                after = entry.key();
-                if (aggregator.full()) {
-                    break;
-                }
-            }
-            storeHasMore = page.hasMore();
-            if (page.entries().isEmpty()) {
-                break;
-            }
-        }
-
-        if (inWindowSamples == 0 && frozen.afterKey() == null) {
+        AggregateScan scan = readAggregate(binding.pipelineId(), frozen, predecessor, aggregator, cost);
+        if (!scan.foundSamples() && frozen.afterKey() == null) {
             PipelineMetricsHistory empty = response(normalized, frozen, effective,
                     Status.NO_RETAINED_SAMPLES, List.of(), List.of(), List.of(), null);
             return measured(empty, cost);
         }
 
-        Entry successor = null;
-        if (!aggregator.full() && !storeHasMore) {
-            cost.storeReads++;
-            Optional<Entry> found = history.successor(binding.pipelineId(), frozen.to());
-            if (found.isPresent()) {
-                successor = found.orElseThrow();
-                cost.rawDocumentsScanned++;
-                cost.peakRawEntriesHeld = Math.max(cost.peakRawEntriesHeld, 2);
-                requireScanBudget(cost);
-            }
-        }
-
+        Entry successor = aggregator.full() || scan.storeHasMore() ? null : successor(binding.pipelineId(), frozen.to(), cost);
         HistoryAggregator.Projection all = aggregator.finish(successor);
         boolean hasMore = all.points().size() > binding.limit();
         List<Emitted> emitted = hasMore ? all.points().subList(0, binding.limit()) : all.points();
@@ -225,6 +194,31 @@ public final class PipelineHistoryQueryService {
                 segments, gaps, unavailable, next);
         cost.peakRawEntriesHeld = Math.max(cost.peakRawEntriesHeld, all.peakRawEntriesHeld());
         return measured(response, cost);
+    }
+
+    private record AggregateScan(boolean foundSamples, boolean storeHasMore) {}
+
+    private AggregateScan readAggregate(String pipeline, Frozen frozen, Entry predecessor,
+            HistoryAggregator aggregator, Cost cost) {
+        Key after = frozen.afterKey();
+        boolean storeHasMore = true;
+        boolean foundSamples = false;
+        int predecessorSlots = predecessor == null ? 0 : 1;
+        while (storeHasMore && !aggregator.full()) {
+            Page page = history.readPage(pipeline, frozen.from(), frozen.to(), after, rawBatchSize);
+            cost.page(page, predecessorSlots + aggregator.bufferedStartupSamples());
+            predecessorSlots = 0;
+            requireScanBudget(cost);
+            storeHasMore = page.hasMore();
+            if (page.entries().isEmpty()) break;
+            foundSamples = true;
+            for (Entry entry : page.entries()) {
+                aggregator.add(entry);
+                after = entry.key();
+                if (aggregator.full()) break;
+            }
+        }
+        return new AggregateScan(foundSamples, storeHasMore);
     }
 
     private static boolean missingCdcBaseline(Frozen frozen, Entry predecessor) {
@@ -413,34 +407,168 @@ public final class PipelineHistoryQueryService {
     }
 
     private static Projection rawProjection(List<Entry> entries, Entry predecessor, StartReason initialReason,
-            Instant from, Instant to, List<String> tables, boolean skipFirstCdc, CounterBoundary counterBoundary) {
+            Instant from, Instant to, List<String> tables, boolean skipFirstCdc, CounterBoundary counterBoundary,
+            StartupHistory startupHistory) {
         List<Emitted> points = new ArrayList<>();
         List<EmittedGap> gaps = new ArrayList<>();
-        Entry previous = predecessor;
         int segment = 0;
         StartReason reason = initialReason;
-        for (Entry current : entries) {
-            RateSample left = previous == null ? null : previous.sample();
-            RateSample right = current.sample();
-            StartReason boundary = counterBoundary.advance(left, right);
-            Instant startup = HistoryAggregator.startupBaseline(left, right, from, boundary);
-            if (boundary != null) {
+        // Resolve required history context before spending the remaining scan budget on startup recovery.
+        for (RawFrame frame : rawFrames(entries, predecessor, counterBoundary)) {
+            if (frame.boundary() != null) {
                 segment++;
-                reason = boundary;
-                if (boundary == StartReason.GAP) {
-                    Instant gapStart = max(from, left.observedAt());
-                    Instant gapEnd = min(to, right.observedAt());
-                    if (gapStart.isBefore(gapEnd)) {
-                        gaps.add(new EmittedGap(segment, new Gap(gapStart, gapEnd, GapReason.SAMPLE_GAP)));
-                    }
-                }
+                reason = frame.boundary();
             }
-            Point point = rawPoint(left, right, boundary, from, tables, skipFirstCdc, startup);
-            points.add(new Emitted(point, segment, reason, current.key(), right.observedAt()));
-            previous = current;
+            if (frame.boundary() == StartReason.GAP) addRawGap(frame, segment, from, to, gaps);
+            Point point = startupHistory.point(frame, tables, skipFirstCdc);
+            points.add(new Emitted(point, segment, reason, frame.current().key(), frame.current().sample().observedAt()));
             skipFirstCdc = false;
         }
         return new Projection(points, gaps);
+    }
+
+    private record RawFrame(Entry previous, Entry current, Instant priorStart, StartReason boundary) {
+        RateSample left() { return previous == null ? null : previous.sample(); }
+        RateSample right() { return current.sample(); }
+    }
+
+    private record StartupProof(Key positiveKey, RateSample zero) {}
+
+    private static List<RawFrame> rawFrames(List<Entry> entries, Entry predecessor, CounterBoundary boundary) {
+        var frames = new ArrayList<RawFrame>(entries.size());
+        Entry previous = predecessor;
+        for (Entry entry : entries) {
+            var priorStart = boundary.lastKnownStart();
+            var change = boundary.advance(previous == null ? null : previous.sample(), entry.sample());
+            frames.add(new RawFrame(previous, entry, priorStart, change));
+            previous = entry;
+        }
+        return frames;
+    }
+
+    private static void addRawGap(RawFrame frame, int segment, Instant from, Instant to, List<EmittedGap> gaps) {
+        RateSample previous = Objects.requireNonNull(frame.left(), "a history gap requires a preceding sample");
+        Instant start = max(from, previous.observedAt());
+        Instant end = min(to, frame.right().observedAt());
+        if (start.isBefore(end)) gaps.add(new EmittedGap(segment, new Gap(start, end, GapReason.SAMPLE_GAP)));
+    }
+
+    private Entry successor(String pipeline, Instant to, Cost cost) {
+        cost.storeReads++;
+        var found = history.successor(pipeline, to);
+        if (found.isEmpty()) return null;
+        cost.rawDocumentsScanned++;
+        cost.peakRawEntriesHeld = Math.max(cost.peakRawEntriesHeld, 2);
+        requireScanBudget(cost);
+        return found.orElseThrow();
+    }
+
+    /** RAW pages can recover a short startup interval without scanning the rest of the history. */
+    private final class StartupHistory {
+        private final String pipeline;
+        private final Instant from;
+        private final Instant to;
+        private final Cost cost;
+        private final Duration maxElapsed = sampleInterval.multipliedBy(2);
+        private int allowance = RAW_STARTUP_CONTEXT_LIMIT;
+        private StartupProof proof;
+
+        private StartupHistory(String pipeline, Frozen frozen, Cost cost) {
+            this.pipeline = pipeline;
+            this.from = frozen.from();
+            this.to = frozen.to();
+            this.cost = cost;
+        }
+
+        Point point(RawFrame frame, List<String> tables, boolean skipCdc) {
+            RateSample left = frame.left();
+            RateSample right = frame.right();
+            var startup = HistoryAggregator.startupBaseline(left, right, from, frame.boundary());
+            if (startup == null && !skipCdc && canFindZero(frame)) {
+                RateSample zero = zeroFor(frame);
+                if (zero != null) {
+                    left = zero;
+                    startup = zero.observedAt();
+                }
+            }
+            // A recovered startup interval already covers the time from zero to this marker.
+            if (hasPositiveAfter(frame)) left = null;
+            return rawPoint(left, right, frame.boundary(), from, tables, skipCdc, startup);
+        }
+
+        private boolean canFindZero(RawFrame frame) {
+            var right = frame.right();
+            return frame.previous() != null && frame.boundary() != StartReason.GAP
+                    && HistoryAggregator.startupIdentityOnly(frame.left(), right.startupEvidence())
+                    && right.countingSince() != null && !right.countingSince().equals(frame.priorStart())
+                    && right.startupEvidence().zeroAt() != null;
+        }
+
+        private boolean hasPositiveAfter(RawFrame frame) {
+            RateSample anchor = frame.left();
+            if (anchor == null || !HistoryAggregator.verifiedZero(anchor)
+                    || !HistoryAggregator.startupIdentityOnly(frame.right(), anchor.startupEvidence())) return false;
+            Instant end = min(to, anchor.observedAt().plus(maxElapsed));
+            if (anchor.observedAt().isBefore(from) || !frame.right().observedAt().isBefore(end)) return false;
+            Key after = frame.current().key();
+            while (true) {
+                Page page = readContext(frame.right().observedAt(), end, after);
+                if (page == null) return false;
+                for (Entry entry : page.entries()) {
+                    if (!HistoryAggregator.startupIdentityOnly(entry.sample(), anchor.startupEvidence())) {
+                        return rememberPositive(entry, anchor);
+                    }
+                }
+                if (!page.hasMore()) return false;
+                after = page.lastKey().orElseThrow();
+            }
+        }
+
+        private boolean rememberPositive(Entry positive, RateSample zero) {
+            if (HistoryAggregator.startupBaseline(zero, positive.sample(), from, null) == null) return false;
+            proof = new StartupProof(positive.key(), zero);
+            return true;
+        }
+
+        private RateSample zeroFor(RawFrame frame) {
+            if (proof != null && proof.positiveKey().equals(frame.current().key())) return proof.zero();
+            return findZero(frame.previous(), frame.right(), frame.boundary());
+        }
+
+        private RateSample findZero(Entry incomplete, RateSample positive, StartReason boundary) {
+            Instant cutoff = positive.observedAt().minus(maxElapsed);
+            Instant lower = max(max(from, positive.startupEvidence().zeroAt()), cutoff.plusNanos(1));
+            Instant end = incomplete.sample().observedAt().plusMillis(1);
+            if (!lower.isBefore(end)) return null;
+            RateSample zero = null;
+            Key after = null;
+            while (true) {
+                Page page = readContext(lower, end, after);
+                if (page == null) return null;
+                for (Entry entry : page.entries()) {
+                    if (HistoryAggregator.compare(entry.key(), incomplete.key()) >= 0) return zero;
+                    if (!HistoryAggregator.startupIdentityOnly(entry.sample(), positive.startupEvidence())) {
+                        zero = matchingZero(entry.sample(), positive, boundary);
+                    }
+                }
+                if (!page.hasMore()) return zero;
+                after = page.lastKey().orElseThrow();
+            }
+        }
+
+        private RateSample matchingZero(RateSample candidate, RateSample positive, StartReason boundary) {
+            return HistoryAggregator.verifiedZero(candidate)
+                    && HistoryAggregator.startupBaseline(candidate, positive, from, boundary) != null ? candidate : null;
+        }
+
+        private Page readContext(Instant lower, Instant end, Key after) {
+            int remaining = Math.min(allowance, rawScanBudget - cost.rawDocumentsScanned);
+            if (remaining < 2) return null;
+            Page page = history.readPage(pipeline, lower, end, after, Math.min(rawBatchSize, remaining - 1));
+            cost.lookbackPage(page);
+            allowance -= Math.max(1, page.entries().size() + (page.hasMore() ? 1 : 0));
+            return page;
+        }
     }
 
     private static Point rawPoint(RateSample left, RateSample right, StartReason boundary,

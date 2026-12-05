@@ -6,13 +6,17 @@ Tapstate is an open-source, **operational data engine** that can be used to buil
 
 **Capture → Transform → Consolidate → Materialize. One deployable.**
 
-[**Try Tapstate in minutes**](#try-it-in-minutes)
+[**Try Tapstate in minutes**](#try-it-in-minutes) · [**Try Tapstate Cloud**](#try-tapstate-cloud)
 
 ![Tapstate Operational State Layer: operational systems flow through CDC into Capture, Transform, Consolidate, and Materialize, maintaining live business state for Agentic AI and mission-critical applications.](docs/assets/operational-state-layer.svg)
 
 *Conceptual architecture: the current version stores state in MongoDB; stable state-consumption APIs and push delivery are not yet available.*
 
 ## Try it in minutes
+
+Run a local playground with Docker, or [try Tapstate Cloud](#try-tapstate-cloud) with your own MongoDB Atlas cluster.
+
+### Run a local playground
 
 **Requirements:** Docker with the Compose plugin, and `jq`.
 
@@ -24,11 +28,7 @@ curl -fsSL https://install.tapstate.dev/demo | sh
 
 It starts a local playground with MySQL, PostgreSQL, MongoDB, and Tapstate. No existing database or Atlas account is needed.
 
-**Administrator credentials.**
-
-The installer asks you to *choose* a username (Enter accepts `admin`) and a password for the playground's first administrator, then signs in with them. Keep them. You use them to sign in to the web UI, and a re-run in the same directory asks for the same ones. To skip the prompt, set `TAPSTATE_ADMIN_USER` and `TAPSTATE_ADMIN_PASSWORD`.
-
-Open **http://127.0.0.1:8080**, sign in, and explore the running pipeline. The installer also writes `tapstate-demo/tapstate-mcp.json`, an MCP configuration you can hand to an AI agent so it can manage the playground's pipelines.
+The installer asks you to choose an administrator username and password. Open **http://127.0.0.1:8080**, sign in with them, and explore the running pipeline. The installer also writes `tapstate-demo/tapstate-mcp.json`, an MCP configuration you can hand to an AI agent so it can manage the playground's pipelines.
 
 **What you'll see:** MySQL orders and PostgreSQL shipments continuously assembled into live order documents in MongoDB. Change a source record and watch the consolidated state update—without re-running a join or batch job.
 
@@ -39,6 +39,12 @@ Open **http://127.0.0.1:8080**, sign in, and explore the running pipeline. The i
 For a single-node installation with your own MongoDB, see the [OP server archive guide](deploy/op/README.md).
 
 > **Alpha preview — local evaluation only.** The bundled MongoDB has no authentication, and Tapstate users with tokens can access control-plane data through source declarations. Use non-sensitive data and do not expose the playground to untrusted networks.
+
+### Try Tapstate Cloud
+
+Tapstate Cloud runs the engine for you, with nothing to install. **For now, the cloud supports MongoDB Atlas as the only state store:** you connect your own Atlas cluster, and Tapstate maintains the live business state in it. Self-managed MongoDB is supported by the local playground and the [OP server archive](deploy/op/README.md), not yet by the cloud.
+
+[**Start with Tapstate Cloud →**](https://cloud.tapstate.com)
 
 ## Why operational state?
 
