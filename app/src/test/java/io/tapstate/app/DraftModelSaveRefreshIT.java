@@ -70,6 +70,41 @@ class DraftModelSaveRefreshIT {
         }
     }
 
+    @Test void normalStartDerivesAndPinsCurrentFieldsWithAndWithoutAnEditSnapshot() {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_start"),
+                null, Duration.ofSeconds(5), "draft-start-it"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, "draft_start_state");
+            seed(store, "salesdb", List.of("orders"));
+            store.artifacts().save(new SourceResource("dest", null, "mongodb", Map.of("uri", "unused"), null, null, null, null));
+            var draft = draft(1, "orders");
+            var nodes = List.of(draft.graph().nodes().get(0), draft.graph().nodes().get(1),
+                    new PipelineDraft.Node("salesTarget", "target", "dest", "archive_sales", Map.of(), Map.of()));
+            var graph = new PipelineDraft.Graph(nodes, draft.graph().edges().subList(0, 2), draft.graph().viewport());
+            var authored = new PipelineDraft("sync", 1, 1, draft.mode(), draft.name(), null, graph, null, null, null, null,
+                    draft.createdAt(), draft.updatedAt(), "author");
+            store.artifacts().save(new io.tapstate.control.core.PipelineDraftCompiler().compile(authored));
+            OpenRingGenerations.forSources(store, "salesdb");
+            var plans = new DraftModelPlanner(store).plan(authored, Set.of("salesFilter", "salesTarget"));
+            var ids = plans.stream().map(PlannedOutput::modelId).collect(java.util.stream.Collectors.toSet());
+            var startStore = Mockito.spy(store);
+            StoreBackedDagSource.SinkWriterBinder binder = (connector, settings, mode, ddl, target, node) ->
+                    (com.hazelcast.function.SupplierEx<io.tapstate.spi.sink.SinkWriter>) () -> null;
+            var runtime = new StoreBackedDagSource(startStore, binder);
+            for (boolean hit : List.of(false, true)) {
+                if (hit) io.tapstate.control.core.DraftNodeModels.materialize(store.draftModels(), "sync", plans);
+                assertThat(store.draftModels().existing("sync", ids)).hasSize(hit ? ids.size() : 0);
+                var calls = new ConcurrentHashMap<String, AtomicInteger>();
+                try (var recording = countRules(calls)) {
+                    assertThat(runtime.prepareStart("sync", "default").plan().build(null).dag()).isNotNull();
+                }
+                assertThat(calls.get("salesFilter").get()).isPositive();
+                assertThat(store.derivedSchemas().pinned("sync", "salesFilter").orElseThrow().schema()).containsKey("id");
+            }
+            Mockito.verify(startStore, Mockito.never()).draftModels();
+        }
+    }
+
     @Test void publishingRediscoveryWithoutTheOnlyUniqueIndexRefreshesSavedModelsWithoutAnotherEdit() throws Exception {
         try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_discovery"),
                 null, Duration.ofSeconds(5), "draft-discovery-it"))) {
@@ -315,15 +350,19 @@ class DraftModelSaveRefreshIT {
     private static PlannedOutput observed(PlannedOutput plan, ConcurrentHashMap<String, AtomicInteger> counts) {
         if (plan.deriveJson() == null) return plan;
         return new PlannedOutput(plan.output(), plan.inputFingerprint(), null, () -> {
-            try (var calls = Mockito.mockStatic(NodeColumns.class, invocation -> {
-                if (invocation.getMethod().getName().equals("of") && invocation.getArguments().length == 4
-                        && invocation.getArgument(0) instanceof String step) {
-                    counts.computeIfAbsent(step, ignored -> new AtomicInteger()).incrementAndGet();
-                }
-                return invocation.callRealMethod();
-            })) {
+            try (var calls = countRules(counts)) {
                 return plan.deriveJson().get();
             }
+        });
+    }
+
+    private static org.mockito.MockedStatic<NodeColumns> countRules(ConcurrentHashMap<String, AtomicInteger> counts) {
+        return Mockito.mockStatic(NodeColumns.class, invocation -> {
+            if ("of".equals(invocation.getMethod().getName()) && invocation.getArguments().length == 4
+                    && invocation.getArgument(0) instanceof String step) {
+                counts.computeIfAbsent(step, ignored -> new AtomicInteger()).incrementAndGet();
+            }
+            return invocation.callRealMethod();
         });
     }
 
