@@ -183,6 +183,63 @@ class SrsReplicaRuntimeQualificationIT {
                     () -> chains.countDocuments(durableThroughUpdate) == 1,
                     () -> String.valueOf(chains.find(new Document("captureId", capture)).first()));
 
+            String chain = chains.find(new Document("captureId", capture)).first().getString("_id");
+            var copyOffsets = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(cacheDatabase);
+            String consumer = io.tapstate.spi.store.SrsConsumerId.of(PIPELINE, SOURCE).value();
+            var copyIdentity = new Document("_id.chain", chain).append("_id.consumer", consumer);
+            var copyAtReplacement = new Document(copyIdentity).append("ringDoneThrough", new Document("$elemMatch",
+                    new Document("table", ORDERS).append("sequence", lastUpdate)));
+            Await.until("independent Copy to durably confirm the rejected replacement", WAIT,
+                    () -> copyOffsets.countDocuments(copyAtReplacement) == 1,
+                    () -> String.valueOf(copyOffsets.find(copyIdentity).first()));
+
+            int burstSize = 128;
+            int firstId = 1000;
+            int markerId = firstId + burstSize - 1;
+            String marker = "after-replica-refusal-tail";
+            var burst = java.util.stream.IntStream.rangeClosed(firstId, markerId)
+                    .mapToObj(id -> row(id, id == markerId ? marker : "after-replica-refusal")).toList();
+            orders.insertMany(burst);
+            long burstEnd = lastUpdate + burstSize;
+            var loggedBurst = new Document("_id.ring", io.tapstate.runtime.srs.SrsRingbuffer.ringName(chain, ORDERS))
+                    .append("_id.seq", new Document("$gt", lastUpdate).append("$lte", burstEnd)).append("op", "i");
+            var capturedBurst = new Document("captureId", capture).append("checkpoint.tables", new Document("$elemMatch",
+                    new Document("table", ORDERS).append("sequence", burstEnd)));
+            var copyAtBurstEnd = new Document(copyIdentity).append("ringDoneThrough", new Document("$elemMatch",
+                    new Document("table", ORDERS).append("sequence", burstEnd)));
+            Await.until("shared capture and independent Copy to durably reach the burst tail", WAIT,
+                    () -> chains.countDocuments(capturedBurst) == 1 && copyOffsets.countDocuments(copyAtBurstEnd) == 1
+                            && targetOrders.countDocuments(new Document("oid", markerId).append("name", marker)) == 1,
+                    () -> chains.find(new Document("captureId", capture)).first() + " " + copyOffsets.find(copyIdentity).first());
+            var logged = persisted.find(loggedBurst).sort(new Document("_id.seq", 1)).into(new java.util.ArrayList<>());
+            assertThat(logged).extracting(SrsLogJobRecoveryIT::logSequence).containsExactlyElementsOf(
+                    java.util.stream.LongStream.rangeClosed(lastUpdate + 1, burstEnd).boxed().toList());
+            var expectedBurst = burst.stream().map(row -> new Document("oid", row.getInteger("oid"))
+                    .append("name", row.getString("name"))).toList();
+            assertThat(logged).extracting(entry -> entry.get("after", Document.class)).extracting(row ->
+                    new Document("oid", row.get("oid", Number.class).intValue()).append("name", row.getString("name")))
+                    .containsExactlyElementsOf(expectedBurst);
+            var targetBurst = new Document("oid", new Document("$gte", firstId).append("$lte", markerId));
+            assertThat(targetOrders.find(targetBurst).sort(new Document("oid", 1))
+                    .map(row -> new Document("oid", row.get("oid", Number.class).intValue()).append("name", row.getString("name")))
+                    .into(new java.util.ArrayList<>())).containsExactlyElementsOf(expectedBurst);
+            assertThat(replicaRows.countDocuments(new Document("_id", new Document("$gte", firstId).append("$lte", markerId)))).isZero();
+
+            var stillFailed = control.srsDetails(SOURCE, suffix(ORDERS, capture));
+            assertThat(stillFailed).containsEntry("state", "FAILED").containsEntry("collection", collection)
+                    .containsEntry("generation", failed.get("generation")).containsEntry("keyVersion", failed.get("keyVersion"));
+            var sameDiagnostic = (Map<?, ?>) stillFailed.get("failure");
+            assertThat(sameDiagnostic.get("code")).isEqualTo(diagnostic.get("code"));
+            assertThat(sameDiagnostic.get("params")).isEqualTo(parameters);
+            assertThat(applied(stillFailed)).isEqualTo(appliedAssignments);
+            var heldFailure = SystemCollections.SRS_REPLICA_CONTROL.on(cacheDatabase).find(
+                    new Document("_id.sourceId", SOURCE).append("_id.table", ORDERS)).first();
+            assertThat(heldFailure).containsEntry("collection", collection)
+                    .containsEntry("generation", ((Number) failed.get("generation")).longValue())
+                    .containsEntry("acknowledgedThrough", appliedAssignments);
+            System.out.printf("SRS replica diagnostic held after %d follow-on events code=%s replicaACK=%d copyACK=%d%n",
+                    burstSize, sameDiagnostic.get("code"), appliedAssignments, burstEnd);
+
             var rebuild = control.sourceResponse("POST", "/api/sources/" + SOURCE + "/srs/replicas/"
                     + ORDERS + "/rebuild?capture=" + capture, Map.of("expectedKeyVersion", failed.get("keyVersion"),
                             "expectedGeneration", failed.get("generation"),
@@ -267,6 +324,27 @@ class SrsReplicaRuntimeQualificationIT {
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
             control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+            var sourceFile = SOURCE + ".tap.yml";
+            var blockedDefinitions = new LinkedHashMap<>(definitions);
+            blockedDefinitions.put(sourceFile, definitions.get(sourceFile) + "srs: { enabled: false }\n");
+            control.apply(blockedDefinitions);
+            control.discoverSchema(SOURCE, "mongodb", Map.of("uri", inputUri, "database", inputDatabase));
+            String sourcePath = "/api/sources/" + SOURCE;
+            var configuration = control.sourceResponse("GET", sourcePath, Map.of(), null);
+            assertThat(configuration.statusCode()).isEqualTo(200);
+            var blockedSource = control.sourceResponse("POST", "/api/pipelines/" + PIPELINE + ":start", Map.of(), null);
+            assertThat(blockedSource.statusCode()).as(blockedSource.body()).isGreaterThanOrEqualTo(400);
+            var refused = (Map<?, ?>) JsonReader.parse(blockedSource.body());
+            assertThat(refused.get("code")).isEqualTo("TS0480056");
+            assertThat(refused.get("params")).isEqualTo(Map.of("pipeline", PIPELINE, "source", SOURCE));
+            assertThat(target.countDocuments()).isZero();
+            assertThat(control.srsDetails(SOURCE, "")).containsEntry("logsEnabled", false);
+            assertThat(control.sourceResponse("GET", sourcePath, Map.of(), null).headers().firstValue("ETag"))
+                    .isEqualTo(configuration.headers().firstValue("ETag"));
+            assertThat(SystemCollections.SRS_REPLICA_CONTROL.on(cache.getDatabase(storage.cacheDatabase()))
+                    .countDocuments(new Document("_id.sourceId", SOURCE))).isZero();
+
+            definitions.put(sourceFile, definitions.get(sourceFile) + "srs: { enabled: true }\n");
             control.apply(definitions);
             control.discoverSchema(SOURCE, "mongodb", Map.of("uri", inputUri, "database", inputDatabase));
             control.lifecycle(PIPELINE, LifecycleVerb.START);
@@ -277,8 +355,32 @@ class SrsReplicaRuntimeQualificationIT {
             Await.until("automatically enabled aggregate input replica", WAIT,
                     () -> "READY".equals(control.srsDetails(SOURCE, suffix(ORDERS, capture)).get("state")),
                     () -> control.srsDetails(SOURCE, suffix(ORDERS, capture)).toString());
-            assertThat(((Number) control.srsDetails(SOURCE, suffix(ORDERS, capture)).get("dependents")).intValue())
-                    .isEqualTo(1);
+            var beforePeer = control.srsDetails(SOURCE, suffix(ORDERS, capture));
+            assertThat(((Number) beforePeer.get("dependents")).intValue()).isEqualTo(1);
+
+            String peerPipeline = PIPELINE + "_peer";
+            String peerResult = "totals_peer";
+            definitions.put(peerPipeline + ".tap.yml", definitions.get(PIPELINE + ".tap.yml")
+                    .replace("id: " + PIPELINE, "id: " + peerPipeline)
+                    .replace("id: totals", "id: " + peerResult)
+                    .replace("from: totals", "from: " + peerResult));
+            control.apply(definitions);
+            control.lifecycle(peerPipeline, LifecycleVerb.START);
+            var peerTarget = output.getDatabase(outputDatabase).getCollection(peerResult);
+            Await.until("the second aggregate to deliver its first result", WAIT,
+                    () -> group(peerTarget.find(european).first(), 1, 2),
+                    () -> control.failure(peerPipeline) + " target " + peerTarget.find(european).first());
+            var shared = control.srsDetails(SOURCE, suffix(ORDERS, capture));
+            assertThat(shared).containsEntry("collection", beforePeer.get("collection"))
+                    .containsEntry("generation", beforePeer.get("generation"));
+            assertThat(((Number) shared.get("dependents")).intValue()).isEqualTo(2);
+            assertThat(SystemCollections.SRS_REPLICA_CONTROL.on(cache.getDatabase(storage.cacheDatabase()))
+                    .countDocuments(new Document("_id.sourceId", SOURCE)
+                            .append("_id.captureBinding", capture).append("_id.table", ORDERS))).isOne();
+            control.lifecycle(peerPipeline, LifecycleVerb.PAUSE);
+            Await.until("the peer aggregate to pause", WAIT,
+                    () -> control.state(peerPipeline).filter(PipelineState.PAUSED::equals).isPresent(),
+                    () -> control.state(peerPipeline).toString());
 
             orders.insertOne(row(2, "cdc").append("region", "EU").append("amount", 5));
             Await.until("aggregate CDC result", WAIT, () -> group(target.find(european).first(), 2, 7),
@@ -292,7 +394,18 @@ class SrsReplicaRuntimeQualificationIT {
             Await.until("aggregate result after catch-up", WAIT, () -> group(target.find(european).first(), 3, 14),
                     () -> control.failure(PIPELINE) + " target " + target.find(european).first());
 
+            control.lifecycle(peerPipeline, LifecycleVerb.RESUME);
+            Await.until("the peer aggregate to apply the same result after catch-up", WAIT,
+                    () -> group(peerTarget.find(european).first(), 3, 14),
+                    () -> control.failure(peerPipeline) + " target " + peerTarget.find(european).first());
+            control.stop(peerPipeline, false);
+            Await.until("the peer aggregate to stop without changing the shared replica", WAIT,
+                    () -> control.state(peerPipeline).filter(PipelineState.STOPPED::equals).isPresent(),
+                    () -> control.state(peerPipeline).toString());
+
             var status = control.srsDetails(SOURCE, suffix(ORDERS, capture));
+            assertThat(status).containsEntry("collection", beforePeer.get("collection"))
+                    .containsEntry("generation", beforePeer.get("generation"));
             String collection = (String) status.get("collection");
             var rows = cache.getDatabase(storage.cacheDatabase()).getCollection(collection);
             Await.until("the replica to apply the same three source rows", WAIT, () -> rows.countDocuments() == 3,
