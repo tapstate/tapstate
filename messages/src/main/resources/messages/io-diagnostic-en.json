@@ -238,5 +238,33 @@
   "TS0480059": {
     "message": "Pipeline {pipeline} cannot resume direct reading for Source {source}, node {node}, because the source log window expired.",
     "solution": "Restore the source log required by the saved checkpoint, or confirm a fresh full load."
+  },
+  "TS0480060": {
+    "message": "Source {source} table {table} cannot identify which replica row to update at event {sequence}. Check the key fields {fields}.",
+    "solution": "Verify that the source event reports the old key or proves that the replica key stayed the same. Resume from the retained checkpoint once the event can be verified."
+  },
+  "TS0480061": {
+    "message": "Source {source} table {table} changed a replica key at event {sequence} without all of the old key fields {fields}.",
+    "solution": "Check that the connector records the old values of the configured key columns. Verify the old key before replaying the event from the retained checkpoint."
+  },
+  "TS0480062": {
+    "message": "Source {source} table {table} cannot identify the replica row to delete at event {sequence} using the key fields {fields}.",
+    "solution": "Check the replica key selection and ensure the delete event contains its key values. Resume from the retained checkpoint when the row can be identified."
+  },
+  "TS0480063": {
+    "message": "Source {source} table {table} has an incomplete insert image for replica event {sequence}. Check the fields {fields}.",
+    "solution": "Verify that the connector supplies the complete new row for inserts. If only future events can be verified, confirm a rebuild of this table replica."
+  },
+  "TS0480064": {
+    "message": "Source {source} table {table} is missing required new values at replica update {sequence}. Check the fields {fields}.",
+    "solution": "Verify that the connector supplies the new key and each field assigned by the update. Resume from the retained checkpoint once the missing values can be verified."
+  },
+  "TS0480065": {
+    "message": "Source {source} table {table} cannot verify how to apply the replica update at event {sequence}. Review the fields {fields}.",
+    "solution": "Use a connector mode that provides an event-accurate full row or explicitly reports which fields to set and remove. Confirm a table replica rebuild only after verifying future events."
+  },
+  "TS0480066": {
+    "message": "Source {source} table {table} has no verified previous replica row for event {sequence} and key fields {fields}.",
+    "solution": "Check whether the retained checkpoint can restore the row before this update. If it cannot, verify the connector's update mode and confirm a rebuild of this table replica."
   }
 }

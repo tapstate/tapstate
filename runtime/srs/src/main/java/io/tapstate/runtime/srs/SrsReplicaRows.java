@@ -139,7 +139,9 @@ public final class SrsReplicaRows {
         var assignment = new LinkedHashMap<String, Object>();
         assignment.put(identityField, key);
         for (String field : delta.assignments()) {
-            if (!event.after().containsKey(field)) throw failure(Reason.UPDATE_AFTER_INCOMPLETE);
+            if (!event.after().containsKey(field)) {
+                throw new Failure(Reason.UPDATE_AFTER_INCOMPLETE, List.of(field), null);
+            }
             assignment.put(field, event.after().get(field));
         }
         return new Envelope(Op.UPDATE, event.ts(), target, Map.of(identityField, key), assignment, null,

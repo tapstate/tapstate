@@ -88,7 +88,8 @@ class SrsReplicaRuntimeQualificationIT {
             assertThat(excluded).containsEntry("state", "EXCLUDED");
             assertThat(excluded.get("collection")).isNull();
 
-            var siblingAdmission = control.sourceResponse("PUT", path(ITEMS, capture), Map.of("enabled", true), null);
+            var siblingAdmission = control.sourceResponse("PUT", path(ITEMS, capture),
+                    Map.of("enabled", true, "rowKey", Map.of("kind", "SELECTED", "fields", List.of("oid", "name"))), null);
             assertThat(siblingAdmission.statusCode()).as(siblingAdmission.body()).isEqualTo(200);
             var sibling = Await.answered("independent table replica to be ready", WAIT, () -> {
                 var result = control.srsDetails(SOURCE, suffix(ITEMS, capture));
@@ -160,9 +161,10 @@ class SrsReplicaRuntimeQualificationIT {
                 return "FAILED".equals(replica.get("state")) ? java.util.Optional.of(replica) : java.util.Optional.empty();
             });
             var diagnostic = (Map<?, ?>) failed.get("failure");
-            assertThat(diagnostic.get("code")).isEqualTo("TS0480057");
+            assertThat(diagnostic.get("code")).isEqualTo("TS0480060");
             var parameters = (Map<?, ?>) diagnostic.get("params");
             assertThat(parameters.get("table")).isEqualTo(ORDERS);
+            assertThat(parameters.get("fields")).isEqualTo("_id");
             assertThat(parameters.get("sequence")).isEqualTo(String.valueOf(appliedAssignments + 1));
             assertThat(applied(failed)).isEqualTo(appliedAssignments);
 
@@ -199,11 +201,27 @@ class SrsReplicaRuntimeQualificationIT {
                             new Document("_id.sourceId", SOURCE).append("_id.table", ORDERS)).first());
             var independentRows = cacheDatabase.getCollection((String) sibling.get("collection"));
             Await.until("independent replica to apply its change", WAIT,
-                    () -> independentRows.countDocuments(new Document("_id", 3)) == 1,
+                    () -> independentRows.countDocuments(new Document("oid", 3)) == 1,
                     () -> control.srsDetails(SOURCE, suffix(ITEMS, capture)).toString());
             assertThat(control.srsDetails(SOURCE, suffix(ITEMS, capture)).get("generation"))
                     .isEqualTo(sibling.get("generation"));
 
+            var itemsLog = control.srsDetails(SOURCE, "/logs/" + ITEMS + "?capture=" + capture);
+            long beforeDelete = ((Number) itemsLog.get("largestWritten")).longValue();
+            Await.until("the selected-key replica to confirm its last insert", WAIT,
+                    () -> applied(control.srsDetails(SOURCE, suffix(ITEMS, capture))) == beforeDelete,
+                    () -> control.srsDetails(SOURCE, suffix(ITEMS, capture)).toString());
+            assertThat(items.deleteOne(new Document("_id", 3)).getDeletedCount()).isOne();
+            var rejectedDelete = Await.answered("a delete without a complete selected key is diagnosed", WAIT, () -> {
+                var replica = control.srsDetails(SOURCE, suffix(ITEMS, capture));
+                return "FAILED".equals(replica.get("state")) ? java.util.Optional.of(replica) : java.util.Optional.empty();
+            });
+            var deleteDiagnostic = (Map<?, ?>) rejectedDelete.get("failure");
+            var deleteParams = (Map<?, ?>) deleteDiagnostic.get("params");
+            assertThat(deleteDiagnostic.get("code")).isEqualTo("TS0480062");
+            assertThat(deleteParams.get("table")).isEqualTo(ITEMS);
+            assertThat(deleteParams.get("fields")).isEqualTo("oid, name");
+            assertThat(applied(rejectedDelete)).isEqualTo(beforeDelete);
 
         }
     }

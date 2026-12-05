@@ -133,6 +133,20 @@ public final class IoErrorDefinitions {
             DEFINITIONS.define(58, Severity.ERROR, Set.of(PIPELINE, "source", "node"));
     public static final ProductErrorDefinition DIRECT_SOURCE_WINDOW_EXPIRED =
             DEFINITIONS.define(59, Severity.ERROR, Set.of(PIPELINE, "source", "node"));
+    public static final ProductErrorDefinition SRS_REPLICA_UPDATE_KEY_UNPROVEN =
+            DEFINITIONS.define(60, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
+    public static final ProductErrorDefinition SRS_REPLICA_UPDATE_OLD_KEY_MISSING =
+            DEFINITIONS.define(61, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
+    public static final ProductErrorDefinition SRS_REPLICA_DELETE_KEY_MISSING =
+            DEFINITIONS.define(62, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
+    public static final ProductErrorDefinition SRS_REPLICA_INSERT_AFTER_INCOMPLETE =
+            DEFINITIONS.define(63, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
+    public static final ProductErrorDefinition SRS_REPLICA_UPDATE_AFTER_INCOMPLETE =
+            DEFINITIONS.define(64, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
+    public static final ProductErrorDefinition SRS_REPLICA_DELTA_SEMANTICS_UNPROVEN =
+            DEFINITIONS.define(65, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
+    public static final ProductErrorDefinition SRS_REPLICA_PREDECESSOR_UNAVAILABLE =
+            DEFINITIONS.define(66, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
 
     private IoErrorDefinitions() {}
 

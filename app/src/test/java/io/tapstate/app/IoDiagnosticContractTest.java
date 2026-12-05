@@ -42,9 +42,23 @@ class IoDiagnosticContractTest {
                 srsDiagnostic(IoError.SRS_SOURCE_LOG_DISABLED, "TS0480056", "pipeline", "source"),
                 srsDiagnostic(IoError.SRS_REPLICA_EVENT_UNPROVEN, "TS0480057", "source", "table", "sequence", "reason"),
                 srsDiagnostic(IoError.SRS_TO_DIRECT_SOURCE_WINDOW_EXPIRED, "TS0480058", "pipeline", "source", "node"),
-                srsDiagnostic(IoError.DIRECT_SOURCE_WINDOW_EXPIRED, "TS0480059", "pipeline", "source", "node"));
+                srsDiagnostic(IoError.DIRECT_SOURCE_WINDOW_EXPIRED, "TS0480059", "pipeline", "source", "node"),
+                srsDiagnostic(IoError.SRS_REPLICA_UPDATE_KEY_UNPROVEN, "TS0480060",
+                        "source", "table", "sequence", "fields"),
+                srsDiagnostic(IoError.SRS_REPLICA_UPDATE_OLD_KEY_MISSING, "TS0480061",
+                        "source", "table", "sequence", "fields"),
+                srsDiagnostic(IoError.SRS_REPLICA_DELETE_KEY_MISSING, "TS0480062",
+                        "source", "table", "sequence", "fields"),
+                srsDiagnostic(IoError.SRS_REPLICA_INSERT_AFTER_INCOMPLETE, "TS0480063",
+                        "source", "table", "sequence", "fields"),
+                srsDiagnostic(IoError.SRS_REPLICA_UPDATE_AFTER_INCOMPLETE, "TS0480064",
+                        "source", "table", "sequence", "fields"),
+                srsDiagnostic(IoError.SRS_REPLICA_DELTA_SEMANTICS_UNPROVEN, "TS0480065",
+                        "source", "table", "sequence", "fields"),
+                srsDiagnostic(IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, "TS0480066",
+                        "source", "table", "sequence", "fields"));
         var codes = List.of(IoError.values());
-        assertThat(codes).hasSize(59).extracting(IoError::code).doesNotHaveDuplicates();
+        assertThat(codes).hasSize(66).extracting(IoError::code).doesNotHaveDuplicates();
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {
             var params = new HashMap<String, Object>();

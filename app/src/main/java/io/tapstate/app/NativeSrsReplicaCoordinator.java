@@ -279,8 +279,8 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         var job = running.get(id);
         if (job == null) return null;
         return job.failure(id.table()).map(cause -> {
-            if (cause instanceof TapstateException rejected && rejected.code() == IoError.SRS_REPLICA_EVENT_UNPROVEN) {
-                // The replica projection supplies Source, table, sequence and a fixed reason here.
+            if (cause instanceof TapstateException rejected && NativeSrsReplicaTable.isImageFailure(rejected.code())) {
+                // Render the replica projection's named facts without exposing the original connector failure.
                 return PipelineFailures.of(id.sourceId(), rejected, Map.of("truncated", true));
             }
             var fact = io.tapstate.core.common.FailureFact.unavailable(cause);
