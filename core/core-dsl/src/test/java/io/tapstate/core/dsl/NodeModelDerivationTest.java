@@ -25,6 +25,32 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class NodeModelDerivationTest {
     @Test
+    void editedBranchReusesTheOtherInputAtAUnion() {
+        var sources = List.<SourceRef>of(SourceRef.bare("left"), SourceRef.bare("right"));
+        var pipeline = pipeline(sources, List.of(
+                step("sales", new TransformBody.Filter("true"), "left"),
+                step("contacts", new TransformBody.Filter("true"), "right"),
+                step("merged", new TransformBody.Union(), "sales", "contacts")));
+        var before = source("left", "left", "orders", Map.of("id", "INT64 NOT NULL"));
+        var after = source("left", "left", "returns", Map.of("refund", "INT64 NOT NULL"));
+        var right = source("right", "right", "people", Map.of("email", "STRING NOT NULL"));
+        var original = derive(pipeline, List.of(before, right));
+        var edit = NodeModelDerivation.prepareEdit(pipeline, List.of(after, right), Set.of("left", "right"));
+        var affected = edit.affectedBy(Set.of(after.key()));
+        assertThat(affected).containsExactlyInAnyOrder(after.key(), "sales", "merged");
+
+        var reuse = Map.of("contacts", original.nodes().get("contacts"));
+        var refreshed = edit.derive(affected, reuse, Map.of(), false);
+        assertThat(refreshed.models()).containsOnlyKeys("sales", "merged");
+        assertThat(refreshed.models().get("merged"))
+                .isEqualTo(derive(pipeline, List.of(after, right)).models().get("merged"));
+        assertThat(refreshed.models().get("merged").columns()).containsKeys("refund", "email").doesNotContainKey("id");
+        assertThat(edit.derive(affected, Map.of(), Map.of(), false).unresolvedBranches()).containsKey("merged");
+        assertThatThrownBy(() -> edit.derive(Set.of("contacts"), reuse, Map.of(), false))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void derivesAUnionFromCapturedModelsWhileOnlyTheMissingBranchIsUnresolved() {
         var graph = pipeline(List.of(SourceRef.bare("left"), SourceRef.bare("right"), SourceRef.bare("missing")),
                 List.of(step("union", new TransformBody.Union(), "left.orders", "right.orders"),

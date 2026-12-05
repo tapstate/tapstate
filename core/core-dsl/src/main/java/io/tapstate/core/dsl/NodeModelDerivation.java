@@ -8,6 +8,7 @@ import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.sql.JoinPlan;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -101,14 +102,69 @@ public final class NodeModelDerivation {
      */
     public static Result derive(PipelineResource pipeline, List<SourceNode> sourceNodes,
             Set<String> sourceIds, Map<String, JoinPlan> compiledJoins, boolean incompleteSources) {
-        Objects.requireNonNull(pipeline, "pipeline");
-        Objects.requireNonNull(sourceNodes, "sourceNodes");
-        Objects.requireNonNull(sourceIds, "sourceIds");
+        return derive(pipeline, references(pipeline, sourceNodes, sourceIds), compiledJoins, incompleteSources, null, Map.of());
+    }
+
+    /** The input snapshot and producer references for one edit revision. */
+    public static final class EditGraph {
+        private final PipelineResource pipeline;
+        private final ReferenceGraph graph;
+        private final Map<String, Set<String>> consumers = new LinkedHashMap<>();
+
+        private EditGraph(PipelineResource pipeline, ReferenceGraph graph) {
+            this.pipeline = pipeline;
+            this.graph = graph;
+            if (pipeline.transforms() != null) {
+                for (Step step : pipeline.transforms()) {
+                    if (step instanceof Step.Inline inline) index(inline.id(), inputsOf(inline.from()));
+                }
+            }
+            if (pipeline.view() instanceof ViewBlock.Inline view) index(view.id(), List.of(flowInput(view.from())));
+        }
+
+        private void index(String node, List<InputRef> inputs) {
+            for (InputRef input : inputs) {
+                // Resolution diagnostics are returned by derive for the selected branch.
+                for (String key : graph.upstreams(input.reference(), new ArrayList<>())) {
+                    consumers.computeIfAbsent(key, ignored -> new LinkedHashSet<>()).add(node);
+                }
+            }
+        }
+
+        /** Includes the changed source/step itself. Use both revisions when an edge or producer disappears. */
+        public Set<String> affectedBy(Set<String> changed) {
+            var affected = new LinkedHashSet<>(changed);
+            var pending = new ArrayDeque<>(changed);
+            while (!pending.isEmpty()) {
+                for (String next : consumers.getOrDefault(pending.removeFirst(), Set.of())) {
+                    if (affected.add(next)) pending.addLast(next);
+                }
+            }
+            return Collections.unmodifiableSet(affected);
+        }
+
+        /**
+         * Derives only selected nodes, using verified models at unchanged incoming edges.
+         * Missing boundary inputs stay unresolved. Results contain only newly evaluated nodes.
+         */
+        public Result derive(Set<String> selected, Map<String, NodeDerivation> unchangedInputs,
+                Map<String, JoinPlan> compiledJoins, boolean incompleteSources) {
+            Objects.requireNonNull(selected, "selected");
+            if (!Collections.disjoint(selected, unchangedInputs.keySet())) {
+                throw new IllegalArgumentException("a selected node cannot supply its previous output as input");
+            }
+            return NodeModelDerivation.derive(pipeline, graph, compiledJoins, incompleteSources, selected, unchangedInputs);
+        }
+    }
+
+    public static EditGraph prepareEdit(PipelineResource pipeline, List<SourceNode> sources, Set<String> sourceIds) {
+        return new EditGraph(pipeline, references(pipeline, sources, sourceIds));
+    }
+
+    private static Result derive(PipelineResource pipeline, ReferenceGraph graph, Map<String, JoinPlan> compiledJoins,
+            boolean incompleteSources, Set<String> selectedNodes, Map<String, NodeDerivation> unchangedInputs) {
         Objects.requireNonNull(compiledJoins, "compiledJoins");
-
-        ReferenceGraph graph = references(pipeline, sourceNodes, sourceIds);
-
-        Map<String, NodeDerivation> derived = new LinkedHashMap<>();
+        Map<String, NodeDerivation> derived = new LinkedHashMap<>(unchangedInputs);
         Map<String, Map<String, NodeColumns>> resolvedInputs = new LinkedHashMap<>();
         Map<String, List<Diagnostic>> unresolved = new LinkedHashMap<>();
         List<ResolutionFailure> failures = new ArrayList<>();
@@ -116,7 +172,9 @@ public final class NodeModelDerivation {
         List<Step.Inline> steps = new ArrayList<>();
         if (pipeline.transforms() != null) {
             for (Step step : pipeline.transforms()) {
-                if (step instanceof Step.Inline inline) steps.add(inline);
+                if (step instanceof Step.Inline inline && (selectedNodes == null || selectedNodes.contains(inline.id()))) {
+                    steps.add(inline);
+                }
             }
         }
         boolean progressed;
@@ -155,7 +213,7 @@ public final class NodeModelDerivation {
             }
         } while (progressed);
 
-        if (pipeline.view() instanceof ViewBlock.Inline view) {
+        if (pipeline.view() instanceof ViewBlock.Inline view && (selectedNodes == null || selectedNodes.contains(view.id()))) {
             InputResolution resolved = inputs(view.id(), List.of(flowInput(view.from())), graph, derived,
                     incompleteSources, failures);
             if (resolved.complete()) {
@@ -166,6 +224,7 @@ public final class NodeModelDerivation {
                 unresolved.put(view.id(), resolved.diagnostics());
             }
         }
+        unchangedInputs.keySet().forEach(derived::remove);
         return new Result(derived, resolvedInputs, unresolved, distinctFailures(failures));
     }
 
