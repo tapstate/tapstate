@@ -1,0 +1,20 @@
+# The Map renames the order key before the sink derives its target model.
+# The companion model-history case reads this same pipeline definition.
+name: a-map-renames-an-order-key
+setup:
+  databases:
+    src: { kind: mongo }
+    tgt: { kind: mongo }
+  connectors: [mongodb]
+  apply: [source.tap.yml, target.tap.yml, pipeline.tap.yml]
+  discover: [src]
+pipeline: pipeline.tap.yml
+seed:
+  src.orders:
+    values:
+      - { id: 7, amount: 70 }
+steps:
+  - start
+  - await: { count: { target.orders: 1 } }
+  - await: { doc: { target.orders: { where: { order_no: 7 }, expect: { amount: 70 }, absent: [id] } } }
+  - assert: { count: { target.orders: 1 } }
