@@ -49,13 +49,26 @@ public interface AlertStore {
         public static EvaluationProof operation(Runnable pureOriginal){return new EvaluationProof(null,pureOriginal);}
         public EvaluationProof { Objects.requireNonNull(requireCurrent);if(pipeline!=null && pipeline.deleted())throw new IllegalArgumentException("deleted producer intent"); }
     }
-    record ValidationEvaluation(AlertInput.Validation input, ValidationReportAdmission.Start completion, Instant completedAt) {
+    record ValidationEvaluation(AlertInput.Validation input, ValidationReportAdmission.Start completion, Instant completedAt, Long episode) {
+        public ValidationEvaluation(AlertInput.Validation input,ValidationReportAdmission.Start completion,Instant completedAt){
+            this(input,completion,completedAt,null);
+        }
         public ValidationEvaluation {
             Objects.requireNonNull(input);
             if (input.completed() ? completion == null || completedAt == null : completion != null || completedAt != null)
                 throw new IllegalArgumentException("invalid validation evaluation proof");
+            if(episode!=null&&(!input.completed()||episode<1))throw new IllegalArgumentException("invalid original validation fault round");
         }
     }
+    record ValidationRecovery(AlarmKey alarm,long episode) {
+        public ValidationRecovery {Objects.requireNonNull(alarm);if(episode<1)throw new IllegalArgumentException("invalid original validation fault round");}
+    }
+    record ValidationHandoff(boolean frozen,boolean deliveriesPending,ValidationRecovery recovery,boolean complete) { }
+    default Optional<ValidationHandoff> validationHandoff(ValidationReportAdmission.Start start,Instant completedAt){return Optional.empty();}
+    default boolean freezeValidationHandoff(ValidationReportAdmission.Start start,Instant completedAt,PlanVersion version,
+            List<AlertIntent.Record> targets,List<ValidationRecovery> recovery){throw new UnsupportedOperationException();}
+    default void advanceValidationDeliveries(ValidationReportAdmission.Start start,Instant completedAt){throw new UnsupportedOperationException();}
+    default void advanceValidationRecovery(ValidationReportAdmission.Start start,Instant completedAt,ValidationRecovery recovery){throw new UnsupportedOperationException();}
     record StateChange(long revision,AlertStateRecord.Head before,AlertStateRecord.Head after,List<AlertStateRecord.Transition> transitions,AlertSignal diagnosticSignal,EvaluationProof proof,Long expectedRuleRevision) {
         public StateChange(long revision,AlertStateRecord.Head before,AlertStateRecord.Head after,List<AlertStateRecord.Transition> transitions,AlertSignal signal,EvaluationProof proof){this(revision,before,after,transitions,signal,proof,null);}
         public StateChange(long revision,AlertStateRecord.Head before,AlertStateRecord.Head after,List<AlertStateRecord.Transition> transitions,AlertSignal diagnosticSignal){this(revision,before,after,transitions,diagnosticSignal,null,null);}

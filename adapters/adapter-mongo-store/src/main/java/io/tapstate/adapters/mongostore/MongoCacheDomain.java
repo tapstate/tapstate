@@ -478,6 +478,20 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         });
     }
 
+    boolean releaseValidationHandoffRequirement(CacheBusinessScope scope,
+            io.tapstate.spi.store.ValidationReportAdmission.Start original,java.time.Instant completedAt,MongoReadBudget budget){
+        businessActive();
+        return budget.transaction(client,session->{
+            new MongoCacheBusinessIdentity(database,scope).requireAdmissionState(session);
+            var schema=SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database).find(session,new Document("_id","business")).first();
+            if(!scope.equals(MongoValidationSchema.scope(MongoValidationSchema.requireVersionTwo(schema,"READY"))))
+                throw MongoValidationSchema.refused();
+            var released=MongoValidationControlStore.releaseHandoffRequirement(session,database,scope,original,completedAt);
+            businessActive();
+            return released;
+        });
+    }
+
     void verifyValidationSuccessHandoffDrain(CachePreparation original, MongoReadBudget budget) {
         verifyStoppedBusiness(original);
         StoreIo.run(() -> {

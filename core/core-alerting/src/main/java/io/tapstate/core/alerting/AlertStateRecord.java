@@ -33,10 +33,16 @@ public final class AlertStateRecord {
         public Diagnostics prune(Instant now) { return new Diagnostics(DiagnosticStatus.PRUNED, null, first, latest, now); }
     }
     public record Episode(AlertRule originalBinding, AlertSnapshot.Episode value, AlertIntent.Policy policy,
-            Diagnostics diagnostics, boolean summariesHandedOff) {
+            Diagnostics diagnostics, boolean summariesHandedOff, AlertIntent.BusinessFields businessFields) {
+        public Episode(AlertRule originalBinding, AlertSnapshot.Episode value, AlertIntent.Policy policy,
+                Diagnostics diagnostics, boolean summariesHandedOff) {
+            this(originalBinding,value,policy,diagnostics,summariesHandedOff,null);
+        }
         public Episode {
             Objects.requireNonNull(originalBinding, "originalBinding"); Objects.requireNonNull(value, "value");
             Objects.requireNonNull(policy, "policy"); Objects.requireNonNull(diagnostics, "diagnostics");
+            AlertValidation.require(businessFields==null||businessFields.typeId().equals(originalBinding.key().typeId())
+                    && !BuiltinAlarmTypes.VALIDATION_SUCCEEDED.equals(businessFields.typeId()),"businessFields","foreign-episode-type");
             if (diagnostics.first() != null) {
                 AlertValidation.require(diagnostics.first().episode() == value.number()
                         && diagnostics.first().bindingDigest().equals(AlarmDiagnostics.bindingDigest(originalBinding))

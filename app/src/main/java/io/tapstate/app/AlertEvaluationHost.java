@@ -160,7 +160,7 @@ final class AlertEvaluationHost {
             if (update.ignored()) return Result.IGNORED;
             var after = head(binding, before, update, ownership, signal, trace,input instanceof AlertInput.Operational);
             after = new AlertStateRecord.Head(after.snapshot(),after.deployment(),after.owner(),after.retiredAt(),
-                    after.summariesHandedOff(),after.episode(),after.binding(),operation,validation);
+                    after.summariesHandedOff(),withBusinessFields(after.episode(),validation),after.binding(),operation,validation);
             var outcome = commit(retained, before, after, update, signal, binding);
             if (outcome == AlertStore.Outcome.CONFLICT) continue;
             if (input instanceof AlertInput.Discontinuity) points.remove(binding.key());
@@ -267,7 +267,8 @@ final class AlertEvaluationHost {
             if (ownership == null) return Result.BUSY;
             var update = AlertLifecycle.terminate(before.snapshot(), reason, clock.instant());
             var episode = before.episode() == null ? null : new AlertStateRecord.Episode(before.episode().originalBinding(),
-                    update.snapshot().episode(), before.episode().policy(), before.episode().diagnostics(), before.episode().summariesHandedOff());
+                    update.snapshot().episode(), before.episode().policy(), before.episode().diagnostics(), before.episode().summariesHandedOff(),
+                    before.episode().businessFields());
             var after = new AlertStateRecord.Head(update.snapshot(), deployment, ownership,
                     retire ? clock.instant() : before.retiredAt(),
                     before.summariesHandedOff(), episode, before.binding(),before.operationalEvidence(),before.validationFault());
@@ -331,12 +332,28 @@ final class AlertEvaluationHost {
                 if (captured.isPresent()) diagnostics = AlertStateRecord.Diagnostics.captured(captured.orElseThrow());
             }
             episode = new AlertStateRecord.Episode(original, value, same ? before.episode().policy() : policy,
-                    diagnostics, same && before.episode().summariesHandedOff());
+                    diagnostics, same && before.episode().summariesHandedOff(),same?before.episode().businessFields():null);
         }
         var member = new AlertIntent.Member(update.snapshot().rule(), update.snapshot().episodeSequence(),
                 b.definition().header().identity(), b.sourceBindingRevision());
         return new AlertStateRecord.Head(update.snapshot(), deployment, ownership, before == null ? null : before.retiredAt(),
                 before != null && before.summariesHandedOff(), episode, member,before == null ? null : before.operationalEvidence(),before == null ? null : before.validationFault());
+    }
+    private static AlertStateRecord.Episode withBusinessFields(AlertStateRecord.Episode original, ValidationFaultEvidence validation) {
+        if(original==null||original.businessFields()!=null)return original;
+        var key=original.originalBinding().key();
+        var values=new LinkedHashMap<String,String>();
+        if(BuiltinAlarmTypes.VALIDATION_FAILED.equals(key.typeId())&&validation!=null){
+            var task=validation.task();
+            values.put("pipelineId",task.pipelineId());values.put("taskId",task.taskId());values.put("errorCode",task.errorCode());
+            if(validation.firstRunId()!=null)values.put("runId",validation.firstRunId());
+        }else if(BuiltinAlarmTypes.ENGINE_UNAVAILABLE.equals(key.typeId())&&original.diagnostics().history()!=null){
+            var reason=original.diagnostics().history().first().trace().text();
+            if(!Set.of("out-of-memory","node-session-lost","unexpected-stop").contains(reason))return original;
+            values.put("nodeId",key.resource().id());values.put("reason",reason);
+        }else return original;
+        return new AlertStateRecord.Episode(original.originalBinding(),original.value(),original.policy(),original.diagnostics(),
+                original.summariesHandedOff(),new AlertIntent.BusinessFields(key.typeId(),values));
     }
     private AlertStore.Outcome commit(Optional<AlertStore.Stored<AlertStateRecord.Head>> retained,
             AlertStateRecord.Head before, AlertStateRecord.Head after, AlertUpdate update, AlertSignal signal, Binding binding) {

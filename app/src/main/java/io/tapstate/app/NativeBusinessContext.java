@@ -891,7 +891,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                                 owner.root.authentication()::continueAlertTest),types.providers(),types.descriptions(),maintenance);
             }, owner.configuration.intents(), ownership::evaluationProof, active, clock,
                     diagnostics);
-            runtime.validationFacts(validationFacts);
+            runtime.validationFacts(validationFacts,completion->owner.configuration.releaseValidationSuccessHandoff(
+                    owner.original.cache(),owner.original.preparation().businessScope(),completion,active),cloud.baseUrl());
             owner.alertRuntime.set(runtime);
             return runtime;
         }

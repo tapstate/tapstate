@@ -16,6 +16,144 @@ import static org.assertj.core.api.Assertions.*;
 @RequiresDocker
 class NativeValidationReportHistoryIT {
     @Container static final MongoDBContainer MONGO=NativeValidationOwnerReservationsIT.MONGO;
+    @org.junit.jupiter.api.io.TempDir java.nio.file.Path tlsWork;
+
+    @Test void originalSuccessReachesAnExplicitWebhookWithoutAnAlarmEpisode()throws Exception{
+        AlertDeliveryNetworkIT.temp=tlsWork;
+        AlertDeliveryNetworkIT.tls();
+        var server=com.sun.net.httpserver.HttpsServer.create(new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(),0),0);
+        server.setHttpsConfigurator(new com.sun.net.httpserver.HttpsConfigurator(AlertDeliveryNetworkIT.serverTls));
+        var received=new java.util.concurrent.CopyOnWriteArrayList<String>();
+        server.createContext("/validation-success",exchange->{
+            try(exchange){
+                received.add(new String(exchange.getRequestBody().readAllBytes(),java.nio.charset.StandardCharsets.UTF_8));
+                exchange.sendResponseHeaders(202,-1);
+            }
+        });
+        server.start();
+        try(var f=NativeValidationOwnerReservationsIT.Fixture.withSuccessHandoff()){
+            var setup=f.configuration.bindings().load().orElseThrow().setup();
+            var scope=new AlarmKey.Scope(setup.installationId(),setup.clusterId());
+            var deployment=AlertChannelPolicy.Deployment.ON_PREM;
+            var clock=Clock.systemUTC();
+            Runnable active=()->{};
+            var store=f.configuration.alerts(new AlertStore.Host(scope,setup,deployment,active)
+                    .withChannels(Set.of(new AlertChannelPolicy.Capability("webhook",1,AlertChannelPolicy.Family.OP_EXTERNAL))),BuiltinAlarmTypes.catalog(),clock);
+            var token=new TokenRecord("webhook-administrator","ADMIN","isolated-event-test",false,Instant.ofEpochMilli(clock.millis()));
+            f.configuration.tokens().save(token);
+            var actor=new AlertTestAuthority(AlertTestAuthority.Mechanism.MACHINE_TOKEN,setup.installationId(),token.tokenId(),
+                    "ADMIN",token.authenticationBinding(),null);
+            var management=new AlertStore.Access(actor,active,active,()->"");
+            var endpoint=java.net.URI.create("https://localhost:"+server.getAddress().getPort()+"/validation-success");
+            var identity=AlertConfiguration.Identity.create(AlertConfiguration.Kind.RECEIVER,scope,"event-webhook");
+            var header=AlertConfiguration.Header.create(identity,deployment,clock.instant(),management.subject());
+            var transport=AlertReceiver.Webhook.fromEndpoint(endpoint,AlertReceiver.Authentication.NONE,null,AlertReceiver.Trust.PRIVATE_CA);
+            var receiver=new AlertReceiver(header,"Event webhook",true,1,transport,
+                    AlertReceiver.CredentialReference.create(identity,AlertReceiver.authenticationIdentity(transport)));
+            try(var material=new AlertStore.PrivateMaterial(null,AlertDeliveryNetworkIT.pem,endpoint)){
+                assertThat(store.saveReceiver(null,receiver,material,false,management)).isEqualTo(AlertStore.Outcome.STAGED);
+            }
+            eventRoute(store,scope,management,clock,"explicit-success","webhook",List.of(identity));
+            var accepted=f.owners.reserve(f.request("FULL",1));
+            assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+            var access=f.configuration.loadValidationAccess("flow",f.scope,f.cache,()->{});
+            var original=begin(f,access,accepted.owner(),f.task,1,1,ValidationMode.FULL);
+            completeFull(access,original);
+            f.configuration.reconcileValidationSuccessHandoffs(f.cache,f.scope,null,8,active);
+            var completion=f.configuration.validationSuccessCompletions(null,8).getFirst();
+            var view=store.planning();
+            var targets=ValidationEventPlanner.freeze(view,successEvent(completion),null,clock,AlertRetentionPolicy.defaults(deployment));
+            assertThat(targets).hasSize(1);
+            assertThat(store.freezeValidationHandoff(completion.original(),completion.completedAt(),view.version(),targets,List.of())).isTrue();
+            store.advanceValidationDeliveries(completion.original(),completion.completedAt());
+            var planned=targets.getFirst().frozen().identity();
+            f.configuration.releaseValidationSuccessHandoff(f.cache,f.scope,completion,active);
+            try(var worker=new AlertDeliveryRuntime(store,clock,"event-worker",active,
+                    new AlertChannels(deployment,CloudRuntimeSettings.resolve(new CloudProperties()),clock,active,null,
+                            host->new java.net.InetAddress[]{java.net.InetAddress.getLoopbackAddress()}),ignored->management)){
+                worker.tick();
+                AlertDeliveryRuntimeIT.settled(worker);
+                assertThat(store.intent(planned,null).orElseThrow().value().state().summary()).isEqualTo(DeliveryEvidence.Outcome.ACCEPTED);
+                assertThat(received).singleElement().satisfies(payload->assertThat(payload).contains("validation.succeeded",
+                        completion.original().run().runId(),"flow","task",completion.completedAt().toString()));
+                worker.tick();
+                assertThat(received).hasSize(1);
+                assertThat(f.raw.getDatabase(f.configName).getCollection("alert_episodes").countDocuments()).isZero();
+            }
+        }finally{server.stop(0);}
+    }
+
+    @Test void managedValidationSuccessUsesOnePermitAndRetainsTheVerifiedCloudReceipt()throws Exception{
+        AlertDeliveryNetworkIT.temp=tlsWork;
+        AlertDeliveryNetworkIT.tls();
+        var server=com.sun.net.httpserver.HttpsServer.create(new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(),0),0);
+        server.setHttpsConfigurator(new com.sun.net.httpserver.HttpsConfigurator(AlertDeliveryNetworkIT.serverTls));
+        var requests=new java.util.concurrent.CopyOnWriteArrayList<Map<String,Object>>();
+        String org="111111111111111111111111", remote="222222222222222222222222", cluster="012345678901234567890123";
+        server.createContext("/v1/api/clusters/"+cluster+"/events",exchange->{
+            try(exchange){
+                var body=AlertHttpModel.object(io.tapstate.core.common.JsonReader.parse(
+                        new String(exchange.getRequestBody().readAllBytes(),java.nio.charset.StandardCharsets.UTF_8)));
+                requests.add(body);
+                var response=Map.of("code","ok","opId","fixture-request","data",Map.of("id",remote,"orgId",org,
+                        "type",body.get("type"),"dedupeKey",body.get("dedupeKey"),"source","cluster","schemaVersion",1,
+                        "payload",Map.of("clusterId",cluster)));
+                var bytes=io.tapstate.core.common.JsonWriter.write(response).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type","application/json");
+                exchange.sendResponseHeaders(200,bytes.length);exchange.getResponseBody().write(bytes);
+            }
+        });
+        server.start();
+        try(var f=NativeValidationOwnerReservationsIT.Fixture.withSuccessHandoff(StorageBinding.Mode.CLOUD)){
+            var setup=f.configuration.bindings().load().orElseThrow().setup();
+            var scope=new AlarmKey.Scope(org,setup.clusterId());
+            var deployment=AlertChannelPolicy.Deployment.CLOUD_MANAGED;
+            var clock=Clock.systemUTC();
+            Runnable active=()->{};
+            var properties=new CloudProperties();
+            properties.setAtlasUri(f.settings.uri());properties.setBaseUrl("https://localhost:"+server.getAddress().getPort());
+            properties.setToken("isolated-validation-token");properties.setClusterId(scope.clusterId());
+            var cloud=CloudRuntimeSettings.resolve(properties);
+            var host=new AlertStore.Host(scope,setup,deployment,active,new AlertIntent.SystemRoute("managed-alert-events","fixture",1),
+                    new AlertIntent.SdkTarget("fixture",scope.clusterId(),"fixture"),ignored->Optional.empty(),
+                    AlertChannels.capabilities(deployment,cloud,true));
+            var store=f.configuration.alerts(host,BuiltinAlarmTypes.catalog(),clock);
+            var accepted=f.owners.reserve(f.request("FULL",1));
+            assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+            var access=f.configuration.loadValidationAccess("flow",f.scope,f.cache,active);
+            var original=begin(f,access,accepted.owner(),f.task,1,1,ValidationMode.FULL);
+            completeFull(access,original);
+            f.configuration.reconcileValidationSuccessHandoffs(f.cache,f.scope,null,8,active);
+            var completion=f.configuration.validationSuccessCompletions(null,8).getFirst();
+            var view=store.planning();
+            var targets=ValidationEventPlanner.freeze(view,successEvent(completion),cloud.baseUrl(),clock,AlertRetentionPolicy.defaults(deployment));
+            assertThat(targets).hasSize(1);
+            var id=targets.getFirst().frozen().identity();
+            var evaluator=new AlertEvaluationHost(store,BuiltinAlarmTypes.catalog(),deployment,clock,"cloud-event-planner",active);
+            try(var facts=new NativeValidationAlertFacts(f.configuration,active,new io.tapstate.core.logging.SecretRedactor());
+                    var runtime=new PipelineAlertRuntime(()->new PipelineAlertRuntime.Services(store,evaluator),
+                            f.configuration.intents(),(ignored,fence)->Optional.empty(),active,clock)){
+                runtime.validationFacts(facts,value->f.configuration.releaseValidationSuccessHandoff(f.cache,f.scope,value,active),cloud.baseUrl());
+                runtime.start();
+                await(()->store.intent(id,null).isPresent()&&store.validationHandoff(completion.original(),completion.completedAt()).isEmpty());
+            }
+            assertThat(store.intent(id,null).orElseThrow().value().state().attemptsConsumed()).isZero();
+            try(var worker=new AlertDeliveryRuntime(store,clock,"cloud-validation-worker",active,
+                    new AlertChannels(deployment,cloud,clock,active,org,hostName->new java.net.InetAddress[]{java.net.InetAddress.getLoopbackAddress()},
+                            AlertChannels.trust(AlertDeliveryNetworkIT.pem)),ignored->{throw new AssertionError("not a test intent");})){
+                worker.tick();
+                AlertDeliveryRuntimeIT.settled(worker);
+                var result=store.intent(id,null).orElseThrow().value().state();
+                assertThat(result.summary()).isEqualTo(DeliveryEvidence.Outcome.ACCEPTED);
+                assertThat(result.acceptedReceipt().remoteId()).isEqualTo(remote);
+                assertThat(result.attemptsConsumed()).isOne();
+                worker.tick();
+                assertThat(requests).singleElement().satisfies(body->assertThat(body).containsEntry("type","cluster.validation.succeeded")
+                        .containsEntry("severity","INFO"));
+            }
+        }finally{server.stop(0);}
+    }
+
     @Test void aDamagedTaskCannotStarveTheNextHealthyHistory()throws Exception{
         try(var f=new NativeValidationOwnerReservationsIT.Fixture()){
             var request=f.request("FULL",1);var accepted=f.owners.reserve(request);assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
@@ -173,7 +311,20 @@ class NativeValidationReportHistoryIT {
                 var invented=new io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationSuccessCompletion(
                         success3.key(),success3.original(),success3.completedAt().plusMillis(1));
                 assertThatThrownBy(()->faultRule.success(invented)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
-                assertThat(faultRule.success(success3)).isEqualTo(AlertEvaluationHost.Result.ACCEPTED);
+                var originalRound=new AlertStore.ValidationRecovery(faultRule.last.key(),faultRule.head().snapshot().episodeSequence());
+                var view=faultRule.store.planning();
+                assertThat(faultRule.store.freezeValidationHandoff(success3.original(),success3.completedAt(),
+                        view.version(),List.of(),List.of(originalRound))).isTrue();
+                f.configuration.releaseValidationSuccessHandoff(f.cache,f.scope,success3,()->{});
+                assertThat(faultRule.store.validationHandoff(success3.original(),success3.completedAt())).hasValueSatisfying(progress->{
+                    assertThat(progress.deliveriesPending()).isFalse();
+                    assertThat(progress.complete()).isFalse();
+                    assertThat(progress.recovery()).isEqualTo(originalRound);
+                });
+                assertThat(faultRule.success(success3,originalRound.episode())).isEqualTo(AlertEvaluationHost.Result.ACCEPTED);
+                faultRule.store.advanceValidationRecovery(success3.original(),success3.completedAt(),originalRound);
+                assertThat(faultRule.store.validationHandoff(success3.original(),success3.completedAt()))
+                        .hasValueSatisfying(progress->assertThat(progress.complete()).isTrue());
                 assertThat(faultRule.head().snapshot().status()).isEqualTo(AlertSnapshot.Status.RESOLVED);
                 assertThat(faultRule.failure(opened)).isEqualTo(AlertEvaluationHost.Result.IGNORED);
                 var recreated=new ValidationReportAdmission.Task("cluster","flow","task",UUID.randomUUID());
@@ -190,8 +341,117 @@ class NativeValidationReportHistoryIT {
                 assertThat(restarted.successes(null,8)).contains(success3);
                 assertThat(f.configuration.validationFullRecoveryFloor(f.task,null,()->{})).isEmpty();
                 assertThat(f.configuration.validationFullRecoveryFloor(recreated,null,()->{})).contains(1L);
+                f.configuration.releaseValidationSuccessHandoff(f.cache,f.scope,success3,()->{});
+                assertThat(faultRule.store.validationHandoff(success3.original(),success3.completedAt())).isEmpty();
             }
         }
+    }
+
+    @Test void validationSuccessTargetsStayFrozenAcrossConfigRestartAndRevocation()throws Exception{
+        try(var f=NativeValidationOwnerReservationsIT.Fixture.withSuccessHandoff()){
+            var setup=f.configuration.bindings().load().orElseThrow().setup();
+            var scope=new AlarmKey.Scope(setup.installationId(),setup.clusterId());
+            var deployment=AlertChannelPolicy.Deployment.ON_PREM;
+            var host=new AlertStore.Host(scope,setup,deployment,()->{}).withChannels(Set.of(new AlertChannelPolicy.Capability("email",1,AlertChannelPolicy.Family.OP_EXTERNAL)));
+            var clock=Clock.systemUTC();
+            var catalog=BuiltinAlarmTypes.catalog();
+            var store=f.configuration.alerts(host,catalog,clock);
+            var token=new TokenRecord("event-administrator","ADMIN","isolated-event-test",false,Instant.ofEpochMilli(clock.millis()));
+            f.configuration.tokens().save(token);
+            var authority=new AlertTestAuthority(AlertTestAuthority.Mechanism.MACHINE_TOKEN,setup.installationId(),token.tokenId(),
+                    "ADMIN",token.authenticationBinding(),null);
+            var management=new AlertStore.Access(authority,()->{},()->{},()->"");
+            var read=new AlertStore.ReadAccess(true,Set.of(),()->{});
+            var accepted=f.owners.reserve(f.request("FULL",1));
+            assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+            var access=f.configuration.loadValidationAccess("flow",f.scope,f.cache,()->{});
+            var original=begin(f,access,accepted.owner(),f.task,1,1,ValidationMode.FULL);
+            completeFull(access,original);
+            f.configuration.reconcileValidationSuccessHandoffs(f.cache,f.scope,null,8,()->{});
+            var completion=f.configuration.validationSuccessCompletions(null,8).getFirst();
+            var event=successEvent(completion);
+            var oldView=store.planning();
+            assertThat(ValidationEventPlanner.freeze(oldView,event,null,clock,AlertRetentionPolicy.defaults(deployment))).isEmpty();
+
+            var targets=new ArrayList<AlertConfiguration.Identity>();
+            for(int i=0;i<4;i++)targets.add(eventReceiver(store,scope,management,clock,"receiver-"+i,i<3?32:5));
+            var route=eventRoute(store,scope,management,clock,"original-route",targets);
+            assertThat(store.freezeValidationHandoff(completion.original(),completion.completedAt(),oldView.version(),List.of(),List.of())).isFalse();
+            var view=store.planning();
+            var planned=ValidationEventPlanner.freeze(view,event,null,clock,AlertRetentionPolicy.defaults(deployment));
+            assertThat(planned).hasSize(101);
+            assertThat(store.freezeValidationHandoff(completion.original(),completion.completedAt(),view.version(),planned,List.of())).isTrue();
+            store.advanceValidationDeliveries(completion.original(),completion.completedAt());
+            var intents=f.raw.getDatabase(f.configName).getCollection("alert_delivery_intents");
+            assertThat(intents.countDocuments()).isEqualTo(100);
+
+            var newcomer=eventReceiver(store,scope,management,clock,"new-receiver",1);
+            eventRoute(store,scope,management,clock,"late-route",List.of(newcomer));
+            var disabled=route.edit(route.name(),route.match(),false,route.channels(),route.groupBy(),route.grouping(),route.inhibition(),clock.instant(),token.tokenId());
+            assertThat(store.saveDefinition(route,disabled,management)).isEqualTo(AlertStore.Outcome.STAGED);
+
+            try(var reopened=io.tapstate.adapters.mongostore.MongoConfigurationDomain.open(f.settings,scope.clusterId())){
+                var restarted=reopened.alerts(host,catalog,clock);
+                var latest=restarted.planning();
+                var late=ValidationEventPlanner.freeze(latest,event,null,clock,AlertRetentionPolicy.defaults(deployment));
+                assertThat(late).hasSize(1);
+                assertThat(restarted.freezeValidationHandoff(completion.original(),completion.completedAt(),latest.version(),late,List.of())).isTrue();
+                restarted.advanceValidationDeliveries(completion.original(),completion.completedAt());
+                restarted.advanceValidationDeliveries(completion.original(),completion.completedAt());
+                assertThat(intents.countDocuments()).isEqualTo(101);
+                assertThat(intents.find().projection(new Document("_id.deliveryId",1)).map(row->row.get("_id",Document.class).getString("deliveryId")))
+                        .containsExactlyInAnyOrderElementsOf(planned.stream().map(target->target.frozen().identity().deliveryId()).toList());
+                var frozen=restarted.intent(planned.getLast().frozen().identity(),null).orElseThrow();
+                var now=clock.instant();
+                var claimed=AlertIntentControl.claim(frozen.value(),"worker",now,now.plusSeconds(30));
+                var permit=AlertDeliveryProgress.grant(claimed,"worker",UUID.randomUUID().toString(),now);
+                assertThatThrownBy(()->restarted.commit(new AlertStore.Commit(AlertStore.CommitKind.PERMIT,null,
+                        List.of(new AlertStore.IntentChange(frozen,permit)),List.of()))).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+                assertThat(restarted.intent(frozen.value().frozen().identity(),null).orElseThrow().value().state().attemptsConsumed()).isZero();
+                assertThat(restarted.deliveries(null,100,null,null,read).rows()).hasSize(100);
+                assertThat(restarted.validationHandoff(completion.original(),completion.completedAt()))
+                        .hasValueSatisfying(progress->assertThat(progress.complete()).isTrue());
+                f.configuration.releaseValidationSuccessHandoff(f.cache,f.scope,completion,()->{});
+                assertThat(restarted.validationHandoff(completion.original(),completion.completedAt())).isEmpty();
+                assertThat(intents.countDocuments()).isEqualTo(101);
+            }
+        }
+    }
+
+    private static AlertIntent.ValidationSuccess successEvent(io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationSuccessCompletion complete){
+        var original=complete.original();
+        return new AlertIntent.ValidationSuccess(complete.key(),complete.completedAt(),new AlertIntent.BusinessFields(
+                BuiltinAlarmTypes.VALIDATION_SUCCEEDED,Map.of("pipelineId",original.task().pipelineId(),
+                "taskId",original.task().taskId(),"runId",original.run().runId())),original.task().generation());
+    }
+
+    private static AlertConfiguration.Identity eventReceiver(AlertStore store,AlarmKey.Scope scope,AlertStore.Access access,
+            Clock clock,String name,int count){
+        var identity=AlertConfiguration.Identity.create(AlertConfiguration.Kind.RECEIVER,scope,name);
+        var header=AlertConfiguration.Header.create(identity,AlertChannelPolicy.Deployment.ON_PREM,clock.instant(),access.subject());
+        var addresses=java.util.stream.IntStream.range(0,count).mapToObj(index->name+"-"+index+"@example.org").toList();
+        var email=new AlertReceiver.Email("mail.example.org",587,AlertReceiver.Encryption.STARTTLS_REQUIRED,AlertReceiver.Authentication.NONE,
+                null,"alerts@example.org",addresses,AlertReceiver.Trust.SYSTEM);
+        assertThat(store.saveReceiver(null,new AlertReceiver(header,name,true,1,email,null),null,false,access)).isEqualTo(AlertStore.Outcome.STAGED);
+        return identity;
+    }
+
+    private static AlertConfiguration.Subscription eventRoute(AlertStore store,AlarmKey.Scope scope,AlertStore.Access access,
+            Clock clock,String id,List<AlertConfiguration.Identity> receivers){
+        return eventRoute(store,scope,access,clock,id,"email",receivers);
+    }
+
+    private static AlertConfiguration.Subscription eventRoute(AlertStore store,AlarmKey.Scope scope,AlertStore.Access access,
+            Clock clock,String id,String channel,List<AlertConfiguration.Identity> receivers){
+        var identity=AlertConfiguration.Identity.create(AlertConfiguration.Kind.SUBSCRIPTION,scope,id);
+        var header=AlertConfiguration.Header.create(identity,AlertChannelPolicy.Deployment.ON_PREM,clock.instant(),access.subject());
+        var route=new AlertConfiguration.Subscription(header,id,new AlertConfiguration.Match(
+                new AlertConfiguration.Resources(Set.of(ValidationFaultEvidence.RESOURCE_KIND),true,Set.of()),
+                Set.of(BuiltinAlarmTypes.VALIDATION_SUCCEEDED),Set.of()),true,
+                List.of(new AlertConfiguration.RouteChannel(channel,receivers,MessageSettings.empty())),Set.of(),
+                new AlertGroupingClock.Policy(Duration.ZERO,Duration.ofSeconds(1),Duration.ofHours(1)),List.of());
+        assertThat(store.saveDefinition(null,route,access)).isEqualTo(AlertStore.Outcome.STAGED);
+        return (AlertConfiguration.Subscription)store.definition(AlertConfiguration.Kind.SUBSCRIPTION,id,access).orElseThrow();
     }
 
     private static final class SharedValidationFault {
@@ -230,18 +490,22 @@ class NativeValidationReportHistoryIT {
                     occurrence.task().generation(),failure.errorCode());
             var input=new AlertInput.Validation(clock.instant(),task,ValidationFaultEvidence.digest(List.of(occurrence.command())),
                     failure.runId(),failure.occurredAt(),failure.firstLaterFullSequence(),false);
-            return accept(input,null,null);
+            return accept(input,null,null,null);
         }
 
         AlertEvaluationHost.Result success(io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationSuccessCompletion receipt){
+            return success(receipt,null);
+        }
+
+        AlertEvaluationHost.Result success(io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationSuccessCompletion receipt,Long episode){
             var start=receipt.original();
             var input=new AlertInput.Validation(clock.instant(),head().validationFault().task(),null,start.run().runId(),
                     receipt.completedAt(),start.sequence(),true);
-            return accept(input,start,receipt.completedAt());
+            return accept(input,start,receipt.completedAt(),episode);
         }
 
-        private AlertEvaluationHost.Result accept(AlertInput.Validation input,ValidationReportAdmission.Start start,Instant completedAt){
-            var proof=new AlertStore.ValidationEvaluation(input,start,completedAt);
+        private AlertEvaluationHost.Result accept(AlertInput.Validation input,ValidationReportAdmission.Start start,Instant completedAt,Long episode){
+            var proof=new AlertStore.ValidationEvaluation(input,start,completedAt,episode);
             last=new AlertEvaluationHost.Binding(rule,input.task().resource(),"validation-task",0,ACTIVE,
                     ()->new AlertStore.EvaluationProof(null,ACTIVE,proof));
             var retained=store.state(last.key(),new AlertStore.ReadAccess(true,Set.of(),ACTIVE));

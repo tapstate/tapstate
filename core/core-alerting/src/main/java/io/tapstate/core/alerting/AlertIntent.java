@@ -12,6 +12,8 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
 
 /** Typed durable facts only. Planning, permission, result and cleanup candidates still require one protected host transaction. */
 public final class AlertIntent {
@@ -158,8 +160,50 @@ public final class AlertIntent {
         }
         public FrozenGroupPolicy.Member episodeMember() { return new FrozenGroupPolicy.Member(evaluation.key(), episode); }
     }
+    /** Closed public business fields for the three validation and engine notification types. */
+    public record BusinessFields(String typeId, Map<String,String> values) {
+        public BusinessFields {
+            values = Map.copyOf(values);
+            var keys=values.keySet();
+            boolean valid=switch(typeId) {
+                case BuiltinAlarmTypes.VALIDATION_FAILED -> keys.equals(Set.of("pipelineId","taskId","errorCode"))
+                        || keys.equals(Set.of("pipelineId","taskId","errorCode","runId"));
+                case BuiltinAlarmTypes.VALIDATION_SUCCEEDED -> keys.equals(Set.of("pipelineId","taskId","runId"));
+                case BuiltinAlarmTypes.ENGINE_UNAVAILABLE -> keys.equals(Set.of("nodeId","reason"))
+                        && Set.of("out-of-memory","node-session-lost","unexpected-stop").contains(values.get("reason"));
+                default -> false;
+            };
+            AlertValidation.require(valid,"businessFields","unsupported-type-or-field");
+            values.forEach((field,value)->AlertValidation.text(value,field,field.equals("errorCode")?128:512));
+        }
+    }
+
+    /** Original independent FULL completion carried by an EVENT intent with no alarm episode. */
+    public record ValidationSuccess(String originalKey,Instant completedAt,BusinessFields fields,UUID taskGeneration) {
+        public ValidationSuccess {
+            Objects.requireNonNull(completedAt);Objects.requireNonNull(fields);Objects.requireNonNull(taskGeneration);
+            AlertValidation.require(originalKey.matches("[0-9a-f]{64}") && BuiltinAlarmTypes.VALIDATION_SUCCEEDED.equals(fields.typeId()),
+                    "validationSuccess","invalid-original");
+        }
+        public AlarmKey.Resource resource() {
+            return new AlarmKey.Resource(ValidationFaultEvidence.RESOURCE_KIND,
+                    ValidationFaultEvidence.digest(List.of(fields.values().get("pipelineId"),fields.values().get("taskId"))),
+                    taskGeneration.toString());
+        }
+        public boolean matches(AlertConfiguration.Subscription route) {
+            var match=route.match();
+            return route.header().active()&&route.enabled()&&match.typeIds().contains(BuiltinAlarmTypes.VALIDATION_SUCCEEDED)
+                    &&match.severities().isEmpty()&&match.resources().matches(resource());
+        }
+    }
+
     public record Frozen(Identity identity, AlertChannelPolicy.Capability channel, Route route, Target target,
-            Content content, List<Member> members, ChannelRetryPolicy retry, Policy retention, Instant createdAt, Instant deadline, AlertTestAuthority testAuthority) {
+            Content content, List<Member> members, ChannelRetryPolicy retry, Policy retention, Instant createdAt, Instant deadline, AlertTestAuthority testAuthority, ValidationSuccess validationSuccess) {
+        public Frozen(Identity identity, AlertChannelPolicy.Capability channel, Route route, Target target, Content content,
+                List<Member> members, ChannelRetryPolicy retry, Policy retention, Instant createdAt, Instant deadline,
+                AlertTestAuthority testAuthority) {
+            this(identity,channel,route,target,content,members,retry,retention,createdAt,deadline,testAuthority,null);
+        }
         public Frozen(Identity identity, AlertChannelPolicy.Capability channel, Route route, Target target, Content content, List<Member> members, ChannelRetryPolicy retry, Policy retention, Instant createdAt, Instant deadline) {
             this(identity,channel,route,target,content,members,retry,retention,createdAt,deadline,null);
         }
@@ -179,13 +223,20 @@ public final class AlertIntent {
             if (identity instanceof Business business) {
                 AlertValidation.require(route != null && route.id().equals(business.key().notification().routeId())
                         && route.incarnation().equals(business.key().notification().routeIncarnation()), "route", "foreign-frozen-route");
-                AlertValidation.require(!members.isEmpty() && members.size() <= FrozenGroupPolicy.MAX_MEMBERS
+                if (validationSuccess!=null) {
+                    var event=business.key().notification();
+                    AlertValidation.require(members.isEmpty()&&event.kind()==DeliveryKey.Kind.EVENT&&event.round()==1
+                            && event.subjectId().equals(validationSuccess.originalKey())&&event.subjectIncarnation().equals("validation-success-v1")
+                            && (retention.deployment()!=Deployment.CLOUD_MANAGED||channel.equals(AlertChannelPolicy.CLOUD_EVENTS)),
+                            "validationSuccess","foreign-event-or-target");
+                } else AlertValidation.require(!members.isEmpty() && members.size() <= FrozenGroupPolicy.MAX_MEMBERS
                         && members.stream().map(value -> value.evaluation().key()).distinct().count() == members.size()
                         && members.stream().allMatch(value -> value.evaluation().key().scope().equals(identity.scope())
                                 && (business.key().notification().kind() == DeliveryKey.Kind.EVENT ? value.episode() == 0 : value.episode() > 0)),
                         "members", "invalid-frozen-members");
             } else {
                 var test = ((Test) identity).command();
+                AlertValidation.require(validationSuccess==null,"validationSuccess","not-a-business-delivery");
                 AlertValidation.require(retention.deployment() == Deployment.ON_PREM && target instanceof CandidateTarget && members.isEmpty()
                         && createdAt.equals(test.acceptedAt()) && deadline.equals(test.deadline())
                         && Objects.equals(content.payloadSha256(), test.parameters().payloadSha256())

@@ -55,6 +55,7 @@ final class MongoAlertStateEnvelope {
                 .append("historyUntil", time(value.historyUntil())).append("diagnosticUntil", time(value.diagnosticUntil()))
                 .append("cleanupAt", cleanup(value.diagnostics().status() == DiagnosticStatus.CAPTURED && value.diagnosticUntil() != null
                         ? value.diagnosticUntil() : value.historyUntil()));
+        if(value.businessFields()!=null)row.append("businessFields",businessFields(value.businessFields()));
         row.putAll(MongoAlertQueryProjection.ended(value.value().endedAt()));
         require(MongoAlertConfigurationCodec.size(row) <= 48 * 1024); return row;
     }
@@ -89,7 +90,7 @@ final class MongoAlertStateEnvelope {
                 compatibleHead.remove("validationFault");compatibleHead.put("formatVersion",AlertStateRecord.FORMAT_VERSION);
             }
             Document commonHead = legacy(compatibleHead, HEAD_EXTRA);
-            Document commonEpisode = episode == null ? null : legacy(episode, EPISODE_EXTRA);
+            Document commonEpisode = episode == null ? null : legacyEpisode(episode);
             var common = MongoAlertStateCodec.read(key, commonHead, commonEpisode);
             Episode detail = episode == null ? null : readEpisode(key, common.snapshot().episode().number(), episode);
             Head value = new Head(common.snapshot(), enumeration(AlertChannelPolicy.Deployment.values(), text(head, "deployment")),
@@ -99,9 +100,10 @@ final class MongoAlertStateEnvelope {
     }
     static Episode readEpisode(AlarmKey key, long number, Document row) {
         try {
-            var common = MongoAlertStateCodec.readEpisode(key, number, legacy(row, EPISODE_EXTRA));
+            var common = MongoAlertStateCodec.readEpisode(key, number, legacyEpisode(row));
             Episode value = new Episode(MongoAlertStateCodec.readBinding(key, doc(row, "originalBinding")), common,
-                    readPolicy(doc(row, "policy")), readDiagnostics(doc(row, "diagnostics")), bool(row, "summariesHandedOff"));
+                    readPolicy(doc(row, "policy")), readDiagnostics(doc(row, "diagnostics")), bool(row, "summariesHandedOff"),
+                    row.containsKey("businessFields")?readBusinessFields(doc(row,"businessFields")):null);
             require(row.equals(episode(value))); return value;
         } catch (IllegalArgumentException | NullPointerException | java.time.DateTimeException | TapstateException invalid) { throw unreadable(); }
     }
@@ -114,6 +116,9 @@ final class MongoAlertStateEnvelope {
             require(value.diagnosticReference() == null || value.diagnosticReference().bindingDigest().matches("[0-9a-f]{64}"));
             require(row.equals(transition(key, revision, ordinal, value))); return value;
         } catch (IllegalArgumentException | NullPointerException | java.time.DateTimeException | TapstateException invalid) { throw unreadable(); }
+    }
+    private static Document legacyEpisode(Document row){
+        var common=new Document(row);common.remove("businessFields");return legacy(common,EPISODE_EXTRA);
     }
     private static Document legacy(Document row, Set<String> extras) {
         require(row != null && Integer.valueOf(AlertStateRecord.FORMAT_VERSION).equals(row.get("formatVersion")) && row.keySet().containsAll(extras));

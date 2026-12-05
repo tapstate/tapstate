@@ -475,13 +475,13 @@ class NativeValidationOwnerReservationsIT {
         final String processId = "native-owner-test-" + suffix;
         final com.mongodb.client.MongoClient raw = MongoClients.create(MONGO.getReplicaSetUrl());
         final MongoConnectionSettings settings = new MongoConnectionSettings(MONGO.getReplicaSetUrl(configName), null, Duration.ofSeconds(5), processId);
-        final MongoConfigurationDomain configuration = MongoConfigurationBootstrap.prepare(settings, "cluster", "installation", "setup", 1);
+        final MongoConfigurationDomain configuration;
         final StorageBinding.Connection endpoint = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, MONGO.getReplicaSetUrl(cacheName), cacheName, null);
         final MongoCacheDomain cache = MongoCacheDomain.connect(endpoint, Duration.ofSeconds(5), processId);
         final ValidationMemberResources process = new ValidationMemberResources(); final ValidationOwnerTimers timers = new ValidationOwnerTimers();
         final ClusterMembershipGate gate; final HazelcastInstance member; final CacheBusinessScope scope; final WorkloadClaim node;
         final NodeSessionLease nodeLease;
-        final ValidationTaskStore tasks; final ValidationReportAdmission.Task task = new ValidationReportAdmission.Task("cluster", "flow", "task", UUID.randomUUID());
+        final ValidationTaskStore tasks; final ValidationReportAdmission.Task task;
         final ValidationTaskSpec comparison; final ValidationMemberResources.Member resources; final NativeValidationOwnerReservations owners;
         final int maxPipelines, maxOperations;
         final LongSupplier handoffClock;
@@ -490,7 +490,10 @@ class NativeValidationOwnerReservationsIT {
         volatile NativeValidationOwnerReservations.Startup startup=(saved,spec)->NativeValidationOwnerReservations.StartupGate.ready();
         Fixture() { this(64, 128); }
         static Fixture withSuccessHandoff(){
-            return new Fixture(64,128,System::nanoTime,false,Duration.ofSeconds(30),4,true);
+            return withSuccessHandoff(StorageBinding.Mode.OP);
+        }
+        static Fixture withSuccessHandoff(StorageBinding.Mode mode){
+            return new Fixture(64,128,System::nanoTime,false,Duration.ofSeconds(30),4,true,mode);
         }
         Fixture(int cooperativeThreads){this(64,128,System::nanoTime,false,Duration.ofSeconds(30),cooperativeThreads);}
         Fixture(Duration ownerTtl){this(64,128,System::nanoTime,false,ownerTtl);}
@@ -504,23 +507,28 @@ class NativeValidationOwnerReservationsIT {
             this(maxPipelines,maxOperations,handoffClock,peers,ownerTtl,4);
         }
         Fixture(int maxPipelines,int maxOperations,LongSupplier handoffClock,boolean peers,Duration ownerTtl,int cooperativeThreads){
-            this(maxPipelines,maxOperations,handoffClock,peers,ownerTtl,cooperativeThreads,false);
+            this(maxPipelines,maxOperations,handoffClock,peers,ownerTtl,cooperativeThreads,false,StorageBinding.Mode.OP);
         }
-        Fixture(int maxPipelines,int maxOperations,LongSupplier handoffClock,boolean peers,Duration ownerTtl,int cooperativeThreads,boolean handoff){
+        Fixture(int maxPipelines,int maxOperations,LongSupplier handoffClock,boolean peers,Duration ownerTtl,int cooperativeThreads,boolean handoff,StorageBinding.Mode mode){
+            String clusterId=mode==StorageBinding.Mode.CLOUD?"012345678901234567890123":"cluster";
+            configuration=MongoConfigurationBootstrap.prepare(settings,clusterId,"installation","setup",1);
+            task=new ValidationReportAdmission.Task(clusterId,"flow","task",UUID.randomUUID());
             this.ownerTtl=ownerTtl;
             this.maxPipelines = maxPipelines; this.maxOperations = maxOperations;
             this.handoffClock = handoffClock;
-            var binding = configuration.bindings().commitWithFirstCache(new StorageSetupScope("cluster", "installation", "setup", 1), StorageBinding.Mode.OP, endpoint,
-                    new SourceResource("views", null, "mongodb", Map.of("uri", "mongodb://business.invalid/target"), null, null, null, null));
+            var binding = configuration.bindings().commitWithFirstCache(new StorageSetupScope(clusterId, "installation", "setup", 1), mode, endpoint,
+                    new SourceResource(StorageBinding.defaultSourceId(mode), null, "mongodb", Map.of("uri", "mongodb://business.invalid/target"), null, null, null, null));
             scope = binding.preparation().businessScope(); cache.prepareFirstAuth(binding.firstCreation().orElseThrow()); cache.prepareInitialBusiness(binding.preparation(), () -> {});
+            if(mode==StorageBinding.Mode.CLOUD)configuration.artifacts().create(
+                    new SourceResource("views",null,"mongodb",Map.of("uri","mongodb://business.invalid/target"),null,null,null,null));
             configuration.artifacts().create(new SourceResource("input", null, "mongodb", Map.of("uri", "mongodb://business.invalid/source"), SourceMode.CDC,
                     List.of(TableRef.literal("orders")), null, null));
             configuration.artifacts().create(new PipelineResource("flow", null, List.of(SourceRef.spec("input", false)), null, null,
                     new ServeBlock.Inline("serving", FromRef.literal("orders"), List.of(new SyncElement("out", "views", null, null, null)), null, null), null, null));
-            try (var schema = MongoConfigurationDomain.prepareValidationSchema(settings, "cluster", UUID.randomUUID())) { schema.prepareCache(cache); while (!schema.advance(20).ready()) {} }
-            if(handoff)MongoConfigurationDomain.prepareValidationSuccessHandoff(settings,"cluster",UUID.randomUUID());
+            try (var schema = MongoConfigurationDomain.prepareValidationSchema(settings, clusterId, UUID.randomUUID())) { schema.prepareCache(cache); while (!schema.advance(20).ready()) {} }
+            if(handoff)MongoConfigurationDomain.prepareValidationSuccessHandoff(settings,clusterId,UUID.randomUUID());
             long nodeAskedAt = System.nanoTime();
-            node = cache.workloadClaims(scope).acquire(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"), new WorkloadOwner("node", "boot"), 1, Duration.ofMinutes(5)).claim();
+            node = cache.workloadClaims(scope).acquire(new WorkloadClaimKey(clusterId, WorkloadClaimType.NODE_SESSION, "node"), new WorkloadOwner("node", "boot"), 1, Duration.ofMinutes(5)).claim();
             var config = new Config().setClusterName("native-owner-" + suffix); config.getJetConfig().setEnabled(true).setCooperativeThreadCount(cooperativeThreads);
             config.addExecutorConfig(new com.hazelcast.config.ExecutorConfig(ValidationOwnerRouter.EXECUTOR).setPoolSize(2).setQueueCapacity(16));
             config.getMemberAttributeConfig().setAttribute(ClusterMembershipGate.NODE_ID_ATTRIBUTE, "node").setAttribute(ClusterMembershipGate.BOOT_ID_ATTRIBUTE, "boot");
@@ -533,7 +541,7 @@ class NativeValidationOwnerReservationsIT {
             nodeLease = new NodeSessionLease(cache.workloadClaims(scope), node, nodeAskedAt,
                     Duration.ofMinutes(5), Duration.ofMinutes(1), member::shutdown);
             gate = new ClusterMembershipGate(properties); gate.observeNodeSession(nodeLease::active);
-            gate.install(new ClusterMembership("cluster", 1, Set.of("node"))); gate.apply(member.getCluster().getMembers());
+            gate.install(new ClusterMembership(clusterId, 1, Set.of("node"))); gate.apply(member.getCluster().getMembers());
             tasks = configuration.validationTasks(() -> {}); var hashes = new TreeMap<String, String>();
             for (String id : List.of("flow", "input", "views")) hashes.put(id, CanonicalHash.of(configuration.artifacts().get(id).orElseThrow()));
             var keys = List.of(new ValidationKeyBinding.Component(List.of("id"), ValidationKey.Kind.EXACT_NUMBER, Set.of("exact-number")));
@@ -541,7 +549,7 @@ class NativeValidationOwnerReservationsIT {
                     new ValidationTaskSpec.Table("input", "input", "source", null, "orders", "model", "codec"),
                     new ValidationTaskSpec.Table("out", "views", "target", null, "orders", "model", "codec"), new ValidationTaskSpec.Keys("confirmed", keys, keys))));
             tasks.create(new ValidationTaskStore.Create(task, comparison, ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT, 1000), UUID.randomUUID()));
-            resources = process.bind("cluster", "node", "boot", cooperativeThreads, () -> {}); owners = owner(resources);
+            resources = process.bind(clusterId, "node", "boot", cooperativeThreads, () -> {}); owners = owner(resources);
         }
         ValidationOwnerRouter.Request request(String mode, long sequence) { return new ValidationOwnerRouter.Request("flow", "task", task.generation(), 1, sequence, mode, UUID.randomUUID(), UUID.randomUUID().toString()); }
         NativeValidationOwnerReservations owner(ValidationMemberResources.Member resources) {

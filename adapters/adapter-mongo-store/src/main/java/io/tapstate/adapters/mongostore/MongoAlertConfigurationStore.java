@@ -68,7 +68,7 @@ final class MongoAlertConfigurationStore {
                 "cluster.cache-structure-drift", "CACHE collection or index changed",
                 "cluster.engine-unavailable", "Node execution engine unavailable",
                 "validation.failed", "Validation failed");
-        return catalog.types().stream().map(type -> {
+        return catalog.types().stream().filter(type -> type.kind()==io.tapstate.core.alerting.AlarmTypeCatalog.Kind.STATEFUL).map(type -> {
             var identity = AlertConfiguration.Identity.create(Kind.RULE, scope, "builtin-" + type.id());
             var header = AlertConfiguration.Header.create(identity, deployment, at, "system:cluster-initialization");
             return new AlertConfiguration.Rule(header, Objects.requireNonNull(names.get(type.id()), "initial rule name"), type.id(), type.version(),

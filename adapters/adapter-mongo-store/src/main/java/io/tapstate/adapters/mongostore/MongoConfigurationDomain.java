@@ -510,6 +510,30 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         return Optional.of(pending.getLast().key());
     }
 
+    /** Reclaim only after both CONFIG legs have completed and the exact CACHE retirement is independent. */
+    public void releaseValidationSuccessHandoff(MongoCacheDomain cache,CacheBusinessScope scope,
+            ValidationSuccessCompletion completion,Runnable active){
+        requireOpen();active.run();
+        var budget=new MongoReadBudget(java.time.Duration.ofSeconds(5));
+        var store=new MongoValidationSuccessHandoffStore(connection.database(),clusterId);
+        var original=completion.original();var completedAt=completion.completedAt();
+        var ready=budget.transaction(connection.client(),session->{
+            active.run();
+            var row=store.completedRow(session,original,completedAt);var progress=store.progress(row);
+            return progress!=null&&progress.complete()&&Long.valueOf(scope.bindingVersion()).equals(row.get("bindingVersion"))
+                    &&scope.cacheIncarnation().equals(row.get("cacheIncarnation"));
+        });
+        if(!ready)return;
+        cache.requireRecoveryTarget(bindings.load().orElseThrow(MongoValidationSchema::refused));
+        if(!cache.releaseValidationHandoffRequirement(scope,original,completedAt,budget))return;
+        budget.transaction(connection.client(),session->{
+            active.run();
+            var row=store.completedRow(session,original,completedAt);var progress=store.progress(row);
+            if(progress!=null&&progress.complete())store.release(session,row,original,progress);
+            return null;
+        });
+    }
+
     /** Load-only progress. Absence does not authorize a normal access path to create identities. */
     public java.util.Optional<io.tapstate.spi.store.SourceIdentityPreparation> sourceIdentityPreparation() {
         var budget = new MongoReadBudget(java.time.Duration.ofSeconds(5)); requireOpen();

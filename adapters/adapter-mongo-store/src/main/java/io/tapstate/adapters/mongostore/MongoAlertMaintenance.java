@@ -262,7 +262,7 @@ final class MongoAlertMaintenance implements AlertMaintenance {
     }
     private static Document candidateHeader(SystemCollections collection) {
         var tests=new ArrayList<Object>();
-        var versions=collection==SystemCollections.ALERT_INSTANCES?List.of(2,3,4,MongoAlertStateEnvelope.VALIDATION_HEAD):collection==SystemCollections.ALERT_DELIVERY_INTENTS?List.of(1,2,3):collection==SystemCollections.ALERT_RULES||collection==SystemCollections.ALERT_SUBSCRIPTIONS||collection==SystemCollections.ALERT_RECEIVERS?List.of(1,2):
+        var versions=collection==SystemCollections.ALERT_INSTANCES?List.of(2,3,4,MongoAlertStateEnvelope.VALIDATION_HEAD):collection==SystemCollections.ALERT_DELIVERY_INTENTS?List.of(1,2,3,MongoAlertDeliveryCodec.VALIDATION_EVENT_FORMAT):collection==SystemCollections.ALERT_RULES||collection==SystemCollections.ALERT_SUBSCRIPTIONS||collection==SystemCollections.ALERT_RECEIVERS?List.of(1,2):
                 collection==SystemCollections.ALERT_EPISODES||collection==SystemCollections.ALERT_TRANSITIONS?List.of(2):List.of(1);
         tests.add(new Document("$lte",List.of(new Document("$bsonSize",new Document("key","$_id")),16*1024)));
         if(collection!=SystemCollections.ALERT_NODE_LIFECYCLES){
@@ -354,7 +354,7 @@ final class MongoAlertMaintenance implements AlertMaintenance {
             var episode=MongoAlertStateEnvelope.readEpisode(key,number,row);
             if(episode.value().endedAt()==null)return "active";
             if(episode.diagnostics().status()==AlertStateRecord.DiagnosticStatus.CAPTURED&&episode.diagnosticUntil()!=null&&!now.isBefore(episode.diagnosticUntil())) {
-                var pruned=new AlertStateRecord.Episode(episode.originalBinding(),episode.value(),episode.policy(),episode.diagnostics().prune(now),episode.summariesHandedOff());
+                var pruned=new AlertStateRecord.Episode(episode.originalBinding(),episode.value(),episode.policy(),episode.diagnostics().prune(now),episode.summariesHandedOff(),episode.businessFields());
                 return replace(s,c,row,MongoAlertStateEnvelope.episode(pruned),b);
             }
             if(now.isBefore(episode.historyUntil()))return "retention";

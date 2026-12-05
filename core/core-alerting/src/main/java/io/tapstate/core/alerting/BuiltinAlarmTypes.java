@@ -8,6 +8,7 @@ import java.util.Set;
 public final class BuiltinAlarmTypes {
     public static final String ENGINE_UNAVAILABLE = "cluster.engine-unavailable";
     public static final String VALIDATION_FAILED = "validation.failed";
+    public static final String VALIDATION_SUCCEEDED = "validation.succeeded";
     private static final String RETIRED_NODE_UNAVAILABLE = "cluster.node-unavailable";
 
     private BuiltinAlarmTypes() { }
@@ -28,7 +29,10 @@ public final class BuiltinAlarmTypes {
                 state("cluster.config-structure-drift", "cluster", "cluster-structure-inspection", "condition", AlarmSeverity.MAJOR),
                 state("cluster.cache-structure-drift", "cluster", "cluster-structure-inspection", "condition", AlarmSeverity.MAJOR),
                 state(ENGINE_UNAVAILABLE, "cluster-node", "node-engine-health", "condition", AlarmSeverity.MAJOR),
-                state(VALIDATION_FAILED, "validation-task", "validation-run-health", "condition", AlarmSeverity.MAJOR)));
+                state(VALIDATION_FAILED, "validation-task", "validation-run-health", "condition", AlarmSeverity.MAJOR),
+                new AlarmTypeCatalog.Type(VALIDATION_SUCCEEDED,1,AlarmTypeCatalog.Kind.EVENT,Set.of("validation-task"),
+                        "validation-run-health","event",List.of(),AlarmSeverity.INDETERMINATE,false,
+                        "validation.succeeded.condition",null,"validation.succeeded.guidance")));
     }
     private static AlarmTypeCatalog.Type state(String id, String resource, String provider, String evaluator, AlarmSeverity severity) {
         return new AlarmTypeCatalog.Type(id, 1, AlarmTypeCatalog.Kind.STATEFUL, Set.of(resource), provider, evaluator,

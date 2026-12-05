@@ -35,6 +35,83 @@ final class MongoValidationSuccessHandoffStore {
         String key() { return MongoValidationSuccessHandoffStore.key(original); }
     }
 
+    record Progress(int deliveryBatches,int nextDelivery,int recoveryTargets,int nextRecovery) {
+        int recoveryBatches(){return (recoveryTargets+MAX_BATCH_TARGETS-1)/MAX_BATCH_TARGETS;}
+        boolean complete(){return nextDelivery==deliveryBatches&&nextRecovery==recoveryTargets;}
+    }
+
+    Document completedRow(ClientSession session,Start original,Instant completedAt){
+        if(!enabled(session))return null;
+        var row=rows.find(session,new Document("_id",key(original)).append("phase",COMPLETED)).first();
+        if(row!=null){
+            var entry=entry(row);
+            if(!original.equals(entry.original())||!completedAt.equals(entry.completedAt()))throw MongoValidationSchema.refused();
+        }
+        return row;
+    }
+
+    Progress progress(Document row){
+        if(row==null||!row.containsKey("deliveryBatches"))return null;
+        var progress=new Progress(row.getInteger("deliveryBatches"),row.getInteger("nextDelivery"),
+                row.getInteger("recoveryTargets"),row.getInteger("nextRecovery"));
+        if(progress.deliveryBatches()<0||progress.recoveryTargets()<0||progress.deliveryBatches()+progress.recoveryBatches()>BATCH_SLOTS
+                ||progress.nextDelivery()<0||progress.nextDelivery()>progress.deliveryBatches()
+                ||progress.nextRecovery()<0||progress.nextRecovery()>progress.recoveryTargets())throw MongoValidationSchema.refused();
+        return progress;
+    }
+
+    void freeze(ClientSession session,Document row,Start original,List<Document> deliveries,List<Document> recovery){
+        int batch=0;
+        for(var targets:List.of(deliveries,recovery))
+            for(int offset=0;offset<targets.size();offset+=MAX_BATCH_TARGETS)
+                putBatch(session,original,batch++,targets.subList(offset,Math.min(offset+MAX_BATCH_TARGETS,targets.size())));
+        int deliveryBatches=(deliveries.size()+MAX_BATCH_TARGETS-1)/MAX_BATCH_TARGETS;
+        var initial=new Document("deliveryBatches",deliveryBatches).append("nextDelivery",0)
+                .append("recoveryTargets",recovery.size()).append("nextRecovery",0);
+        if(MongoValidationTaskCodec.bsonBytes(new Document(row).append("deliveryBatches",deliveryBatches)
+                .append("nextDelivery",0).append("recoveryTargets",recovery.size()).append("nextRecovery",0))>RESERVATION_BYTES)
+            throw capacity("validation.successHandoffReservationBytes");
+        if(rows.updateOne(session,row,new Document("$set",initial)).getMatchedCount()!=1)throw MongoValidationSchema.refused();
+    }
+
+    List<Document> deliveryBatch(ClientSession session,Start original,Progress progress){
+        return readBatch(session,original,progress.nextDelivery()).getList("targets",Document.class);
+    }
+
+    Document recoveryTarget(ClientSession session,Start original,Progress progress){
+        if(progress.nextRecovery()==progress.recoveryTargets())return null;
+        var batch=readBatch(session,original,progress.deliveryBatches()+progress.nextRecovery()/MAX_BATCH_TARGETS);
+        return batch.getList("targets",Document.class).get(progress.nextRecovery()%MAX_BATCH_TARGETS);
+    }
+
+    void advance(ClientSession session,Document row,boolean recovery){
+        if(rows.updateOne(session,row,new Document("$inc",new Document(recovery?"nextRecovery":"nextDelivery",1)))
+                .getMatchedCount()!=1)throw MongoValidationSchema.refused();
+    }
+
+    private Document readBatch(ClientSession session,Start original,int ordinal){
+        var row=rows.find(session,new Document("_id",new Document("reservation",key(original)).append("ordinal",ordinal))).first();
+        if(row==null||row.getList("targets",Document.class).isEmpty()
+                ||MongoValidationTaskCodec.bsonBytes(row)>MAX_BATCH_BYTES)throw MongoValidationSchema.refused();
+        return row;
+    }
+
+    void release(ClientSession session,Document row,Start original,Progress progress){
+        if(!progress.complete())throw MongoValidationSchema.refused();
+        int batches=progress.deliveryBatches()+progress.recoveryBatches();
+        long bytes=0;
+        for(int index=0;index<batches;index++){
+            var batch=readBatch(session,original,index);
+            bytes+=MongoValidationTaskCodec.bsonBytes(batch);
+            if(rows.deleteOne(session,id(batch)).getDeletedCount()!=1)throw MongoValidationSchema.refused();
+        }
+        if(rows.deleteOne(session,row).getDeletedCount()!=1 || rows.updateOne(session,
+                new Document("_id",QUOTA).append("clusterId",cluster).append("reservations",new Document("$gt",0))
+                        .append("batches",new Document("$gte",batches)).append("batchBytes",new Document("$gte",bytes)),
+                new Document("$inc",new Document("reservations",-1).append("batches",-batches).append("batchBytes",-bytes)))
+                .getMatchedCount()!=1)throw MongoValidationSchema.refused();
+    }
+
     private final MongoDatabase database;
     private final MongoCollection<Document> rows;
     private final String cluster;

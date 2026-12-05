@@ -417,6 +417,23 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         return HandoffEvidence.UNKNOWN;
     }
 
+    static boolean releaseHandoffRequirement(ClientSession session,MongoDatabase database,CacheBusinessScope scope,
+            ValidationReportAdmission.Start original,java.time.Instant completedAt){
+        var rows=SystemCollections.VALIDATION_RUNS.on(database);
+        var id=runId(original.run());
+        var row=rows.find(session,new Document("_id",id)).projection(controlHeader()).first();
+        // CONFIG already retains the exact immutable original retirement and both finished handoff legs.
+        if(row==null)return true;
+        var evidence=handoffEvidence(session,database,scope,original,false);
+        if(evidence.terminal()!=ValidationRunState.COMPLETED||!completedAt.equals(evidence.endedAt()))
+            throw unreadable("completed-handoff-retirement");
+        if(!evidence.required())return true;
+        var exact=new Document("_id",id).append("scope",row.get("scope")).append("identity",row.get("identity"))
+                .append("admission",row.get("admission")).append("retired",true).append("state",row.get("state"))
+                .append("endedAt",row.get("endedAt")).append(HANDOFF_REQUIRED,true);
+        return rows.updateOne(session,exact,new Document("$unset",new Document(HANDOFF_REQUIRED,1))).getMatchedCount()==1;
+    }
+
     @Override public Mutation expire(Expiration command){
         Objects.requireNonNull(command);var known=command.original();var original=known.run();
         if(validation==null||!validation.closedWithoutReport(original.admission()))return Mutation.STALE;

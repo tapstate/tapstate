@@ -495,6 +495,7 @@ final class MongoAlertCoordinator implements AlertStore {
                     boolean recovery=after.frozen().identity() instanceof AlertIntent.Business b && b.key().notification().kind()==DeliveryKey.Kind.RECOVERY;
                     if(recovery)maintenance.writeAttempt("alert_delivery_intents",1);else admission("alert_delivery_intents",1);
                     requireCapacity(reminder,!recovery);}
+                if(before==null&&after.frozen().validationSuccess()!=null)throw stale("event-requires-handoff-admission");
                 if(before==null&&!(after.frozen().identity() instanceof AlertIntent.Business))throw stale("test-requires-admission");
                 int prior=before==null?0:before.value().state().attemptsConsumed();
                 boolean grants=after.state().attemptsConsumed()>prior;
@@ -519,6 +520,109 @@ final class MongoAlertCoordinator implements AlertStore {
             return changed?Outcome.STAGED:Outcome.UNCHANGED;
         });}catch(Conflict conflict){maintenance.conflict();return Outcome.CONFLICT;}
     }
+    @Override public Optional<ValidationHandoff> validationHandoff(ValidationReportAdmission.Start start,Instant completedAt){
+        return tx(null,false,false,s->{
+            var handoffs=validationHandoffs();var row=handoffs.completedRow(s,start,completedAt);
+            if(row==null)return Optional.empty();
+            var progress=handoffs.progress(row);
+            return Optional.of(progress==null?new ValidationHandoff(false,false,null,false):
+                    new ValidationHandoff(true,progress.nextDelivery()<progress.deliveryBatches(),
+                            recoveryTarget(handoffs.recoveryTarget(s,start,progress)),progress.complete()));
+        });
+    }
+
+    @Override public boolean freezeValidationHandoff(ValidationReportAdmission.Start start,Instant completedAt,PlanVersion version,
+            List<AlertIntent.Record> deliveries,List<ValidationRecovery> recovery){
+        if(deliveries.size()>1000||recovery.size()>1000)throw stale("validation-handoff-target-limit");
+        try{return txWithHost(null,true,false,Objects.requireNonNull(version),false,null,(s,ignored)->{
+            var handoffs=validationHandoffs();
+            var row=handoffs.completedRow(s,start,completedAt);
+            if(row==null)return false;
+            if(handoffs.progress(row)!=null)return true;
+            var ids=new HashSet<AlertIntent.Identity>();
+            var encoded=new ArrayList<Document>();
+            for(var item:deliveries){
+                var frozen=item.frozen();
+                var event=frozen.validationSuccess();
+                var original=start.task();
+                if(event==null||!event.originalKey().equals(MongoValidationSuccessHandoffStore.key(start))
+                        ||!event.completedAt().equals(completedAt)||!event.taskGeneration().equals(original.generation())
+                        ||!event.fields().values().equals(Map.of("pipelineId",original.pipelineId(),"taskId",original.taskId(),"runId",start.run().runId()))
+                        ||item.state().attemptsConsumed()!=0||!ids.add(frozen.identity()))throw stale("validation-event-original");
+                validateIntent(s,frozen,false,null);
+                encoded.add(MongoAlertDeliveryCodec.write(item,1));
+            }
+            var originalRounds=new HashSet<ValidationRecovery>();
+            for(var target:recovery)if(!originalRounds.add(target)||!eligibleRecovery(s,start,target))
+                throw stale("validation-recovery-original");
+            handoffs.freeze(s,row,start,encoded,recovery.stream()
+                    .map(value->new Document("alarm",MongoAlertStateCodec.key(value.alarm())).append("episode",value.episode())).toList());
+            return true;
+        });}catch(Conflict retry){return false;}
+    }
+
+    @Override public void advanceValidationDeliveries(ValidationReportAdmission.Start start,Instant completedAt){
+        try{tx(null,true,false,s->{
+            var handoffs=validationHandoffs();var row=handoffs.completedRow(s,start,completedAt);
+            var progress=handoffs.progress(row);
+            if(progress==null||progress.nextDelivery()==progress.deliveryBatches())return null;
+            var pending=new ArrayList<AlertIntent.Record>();
+            for(var document:handoffs.deliveryBatch(s,start,progress)){
+                var value=MongoAlertDeliveryCodec.readAny(host.scope(),document).value();
+                requireCapacity(false,true);
+                var identity=value.frozen().identity();
+                var original=notifications.intent(s,identity);
+                if(original.isPresent()){
+                    if(!original.get().value().frozen().equals(value.frozen()))throw stale("validation-event-substitution");
+                    continue;
+                }
+                // Establish the original semantic limit before the first intent names this target.
+                if(host.deployment()==AlertChannelPolicy.Deployment.ON_PREM)ensureTargetHead(s,value.frozen());
+                pending.add(value);
+            }
+            for(var value:pending){
+                admission("alert_delivery_intents",1);
+                // Dispatch rechecks current binding and may stop a revoked delivery without choosing another target.
+                outcome(notifications.stageIntent(s,null,value));
+            }
+            handoffs.advance(s,row,false);
+            return null;
+        });}catch(Conflict retry){maintenance.conflict();}
+    }
+
+    @Override public void advanceValidationRecovery(ValidationReportAdmission.Start start,Instant completedAt,ValidationRecovery recovery){
+        tx(null,true,false,s->{
+            var handoffs=validationHandoffs();var row=handoffs.completedRow(s,start,completedAt);
+            var progress=handoffs.progress(row);
+            if(progress!=null&&recovery.equals(recoveryTarget(handoffs.recoveryTarget(s,start,progress)))
+                    && !eligibleRecovery(s,start,recovery))handoffs.advance(s,row,true);
+            return null;
+        });
+    }
+
+    private MongoValidationSuccessHandoffStore validationHandoffs(){return new MongoValidationSuccessHandoffStore(db,host.scope().clusterId());}
+
+    private static ValidationRecovery recoveryTarget(Document row){
+        return row==null?null:new ValidationRecovery(MongoAlertStateCodec.readKey(row.get("alarm",Document.class)),row.getLong("episode"));
+    }
+
+    private boolean eligibleRecovery(ClientSession s,ValidationReportAdmission.Start start,ValidationRecovery target){
+        if(!host.scope().equals(target.alarm().scope())||!BuiltinAlarmTypes.VALIDATION_FAILED.equals(target.alarm().typeId()))
+            throw stale("foreign-validation-fault");
+        var before=states.loadEnvelope(s,target.alarm()).map(MongoAlertStateEnvelope.Stored::value).orElse(null);
+        if(before==null||before.retiredAt()!=null||before.snapshot().status()!=AlertSnapshot.Status.FIRING
+                ||before.snapshot().episodeSequence()!=target.episode()||before.validationFault()==null||before.binding()==null
+                ||!before.validationFault().canRecover(start.sequence()))return false;
+        var task=before.validationFault().task();
+        if(!task.pipelineId().equals(start.task().pipelineId())||!task.taskId().equals(start.task().taskId())
+                ||!task.generation().equals(start.task().generation())
+                ||!MongoValidationAdmissionStore.currentAlertTask(db,s,host.scope().clusterId(),task))return false;
+        var binding=before.binding();
+        return definitions.load(s,Kind.RULE,binding.ruleIdentity().id()).map(MongoAlertConfigurationCodec.Stored::definition)
+                .filter(value->value instanceof Rule r&&r.header().identity().equals(binding.ruleIdentity())
+                        &&r.evaluationRevision()==binding.evaluation().revision()&&r.matches(target.alarm())).isPresent();
+    }
+
     @Override public Planning planning(){return tx(null,false,false,s->planning(s,planningVersion(s)));}
     @Override public Optional<Planning> planningIfConfigurationChanged(long revision) {
         boolean same = poll((session, version) -> {
@@ -711,7 +815,7 @@ final class MongoAlertCoordinator implements AlertStore {
             }
         }
         if(grant&&f.identity() instanceof AlertIntent.Business)requireNotificationEligibility(s,f);
-        if(host.deployment()==AlertChannelPolicy.Deployment.ON_PREM)ensureTargetHead(s,f);
+        if(host.deployment()==AlertChannelPolicy.Deployment.ON_PREM&&(f.validationSuccess()==null||grant))ensureTargetHead(s,f);
         if(grant&&!host.availableChannels().contains(f.channel()))throw new TapstateException(AlertError.CHANNEL_UNAVAILABLE,Map.of("channel",f.channel().typeId(),"phase","permission"),null);
         if(grant&&!clock.instant().isBefore(f.deadline()))throw stale("intent-deadline");
         target(f);
@@ -764,6 +868,13 @@ final class MongoAlertCoordinator implements AlertStore {
                 || !signal.observedAt().equals(proof.input().observedAt()))throw stale("validation-evidence-mismatch");
         if(!proof.input().completed())return;
         var original=proof.completion();
+        if(proof.episode()!=null){
+            var recovery=new ValidationRecovery(change.after().snapshot().rule().key(),proof.episode());
+            var row=handoffs.completedRow(session,original,proof.completedAt());
+            var progress=handoffs.progress(row);
+            if(progress==null||!recovery.equals(recoveryTarget(handoffs.recoveryTarget(session,original,progress)))
+                    ||!eligibleRecovery(session,original,recovery))throw stale("validation-recovery-round");
+        }
         var task=after.task();
         if(!original.task().clusterId().equals(host.scope().clusterId()) || !original.task().pipelineId().equals(task.pipelineId())
                 || !original.task().taskId().equals(task.taskId()) || !original.task().generation().equals(task.generation())
@@ -896,6 +1007,13 @@ final class MongoAlertCoordinator implements AlertStore {
             var silence=(Silence)definition;for(var member:value.members())if(silence.matches(member.evaluation().key(),clock.instant()))throw stale("notification-silenced");
         }
         if(value.route() instanceof AlertIntent.ConfiguredRoute r){var subscription=(Subscription)definitions.load(s,Kind.SUBSCRIPTION,r.identity().id()).orElseThrow(()->stale("subscription")).definition();
+            if(value.validationSuccess()!=null){
+                if(!value.validationSuccess().matches(subscription))throw stale("subscription-no-longer-matches");
+                var receiver=(AlertIntent.ReceiverTarget)value.target();
+                if(subscription.channels().stream().noneMatch(channel->channel.channelType().equals(value.channel().typeId())
+                        &&channel.receivers().contains(receiver.identity())))throw stale("subscription-receiver");
+                return;
+            }
             for(var member:value.members()){
                 var episode=states.episodeEnvelope(s,member.evaluation().key(),member.episode());
                 AlarmSeverity severity=episode.isEmpty()?AlarmSeverity.INDETERMINATE:episode.get().value().severity();
