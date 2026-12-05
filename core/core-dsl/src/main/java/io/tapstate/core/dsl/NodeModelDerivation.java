@@ -286,7 +286,7 @@ public final class NodeModelDerivation {
                 for (var step : pipeline.transforms()) {
                     if (!(step instanceof Step.Inline row) || !(row.body() instanceof TransformBody.MapProjection
                             || row.body() instanceof TransformBody.Filter || row.body() instanceof TransformBody.Unwind
-                            || row.body() instanceof TransformBody.Union)) continue;
+                            || row.body() instanceof TransformBody.Union || row.body() instanceof TransformBody.Js)) continue;
                     var inputs = parents.getOrDefault(row.id(), Set.of());
                     if (inputs.size() == 1 && inputsOf(row.from()).size() == 1) linearParents.put(row.id(), inputs.iterator().next());
                 }

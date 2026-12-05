@@ -148,7 +148,7 @@ class DraftModelSaveRefreshIT {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"filter", "map", "js", "aggregate", "filter-before-aggregate", "map-before-aggregate"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"filter", "map", "js", "aggregate", "filter-before-aggregate", "map-before-aggregate", "js-before-aggregate"})
     void savingAChainRunsEachRowTransformOnceAcrossItsNodeAndTargetModels(String kind) throws Exception {
         String database = "draft_" + kind + "_chain";
         try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl(database),
@@ -160,7 +160,7 @@ class DraftModelSaveRefreshIT {
             var calls = new ConcurrentHashMap<String, AtomicInteger>();
             java.util.function.Function<PipelineDraft, List<PlannedOutput>> observed = draft -> planner.plan(draft, null).stream()
                     .map(plan -> observed(plan, calls))
-                    .map(plan -> "js".equals(kind) ? observeFirstScript(plan, calls) : plan).toList();
+                    .map(plan -> kind.startsWith("js") ? observeFirstScript(plan, calls) : plan).toList();
             assertThat(store.drafts().create(chain(1, kind))).isEqualTo(PipelineDraftMutation.CREATED);
             Map<DraftModelStore.Output, String> first;
             try (var worker = new DraftModelWorker(store, observed, Clock.systemUTC())) {
@@ -188,9 +188,50 @@ class DraftModelSaveRefreshIT {
                 String stored = store.draftModels().get("sync", Set.of(next.get(target))).get(next.get(target)).modelJson();
                 assertThat(stored).isEqualTo(expected);
                 if ("map".equals(kind)) assertThat(stored).contains("order_no");
-                if ("js".equals(kind)) assertThat(stored).contains("scriptExits", "status", "vip_code");
+                if (kind.startsWith("js")) {
+                    var cases = new com.fasterxml.jackson.databind.ObjectMapper().readTree(stored).at("/scriptExits/first");
+                    var names = new java.util.ArrayList<String>();
+                    cases.fieldNames().forEachRemaining(names::add);
+                    assertThat(names).containsExactlyElementsOf(java.util.Arrays.stream(io.tapstate.core.dsl.JsNodeModel.Case.values())
+                            .map(Enum::name).toList());
+                    if ("js".equals(kind)) assertThat(stored).contains("status", "vip_code");
+                }
                 if ("aggregate".equals(kind)) assertThat(stored).contains("group_id", "counted");
                 if (kind.endsWith("-before-aggregate")) assertThat(stored).contains("group_id", "recounted").doesNotContain("\"counted\"");
+            }
+        }
+    }
+
+    @Test void planningNestLandingTablesNeverDerivesTheRowModelsBehindItsAliases() {
+        String database = "draft_nest_alias_names";
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl(database),
+                null, Duration.ofSeconds(5), "draft-nest-names-it"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, database + "_state");
+            seed(store, "salesdb", List.of("orders", "items"));
+            var nodes = List.of(
+                    new PipelineDraft.Node("orders", "source", "salesdb", "orders", Map.of(), Map.of()),
+                    new PipelineDraft.Node("items", "source", "salesdb", "items", Map.of(), Map.of()),
+                    new PipelineDraft.Node("order_rows", "filter", null, null, Map.of("expr", "true"), Map.of()),
+                    new PipelineDraft.Node("item_rows", "filter", null, null, Map.of("expr", "true"), Map.of()),
+                    new PipelineDraft.Node("nested", "nest", null, null, Map.of("from", Map.of("o", "order_rows", "i", "item_rows"),
+                            "root", Map.of("from", "o", "key", List.of("id"), "embed", List.of(Map.of("from", "i", "as", "array",
+                                    "path", "items", "on", Map.of("id", "id"), "key", List.of("id"))))), Map.of("editorKind", "transform")),
+                    new PipelineDraft.Node("target", "target", null, null, Map.of(), Map.of()));
+            var graph = new PipelineDraft.Graph(nodes, List.of(
+                    new PipelineDraft.Edge("o", "orders", "order_rows"), new PipelineDraft.Edge("i", "items", "item_rows"),
+                    new PipelineDraft.Edge("ro", "order_rows", "nested"), new PipelineDraft.Edge("ri", "item_rows", "nested"),
+                    new PipelineDraft.Edge("out", "nested", "target")), new PipelineDraft.Viewport(0, 0, 1));
+            var draft = new PipelineDraft("sync", 1, 1, PipelineDraft.Mode.DAG, "sync", null, graph, null, null, null,
+                    null, Instant.EPOCH, Instant.EPOCH, "author");
+            var calls = new ConcurrentHashMap<String, AtomicInteger>();
+            try (var recording = countRules(calls)) {
+                var plans = new DraftModelPlanner(store).plan(draft, Set.of("target"));
+                assertThat(plans).singleElement().satisfies(plan -> {
+                    assertThat(plan.diagnostic()).isNull();
+                    assertThat(plan.output().table()).isEqualTo("orders");
+                });
+                assertThat(calls).isEmpty();
             }
         }
     }

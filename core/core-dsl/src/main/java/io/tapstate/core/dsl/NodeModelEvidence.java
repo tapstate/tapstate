@@ -74,7 +74,12 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
         fields = Collections.unmodifiableMap(new LinkedHashMap<>(fields));
         identities = List.copyOf(identities);
         var exits = new LinkedHashMap<String, Map<JsNodeModel.Case, ScriptExit>>();
-        scripts.forEach((name, rows) -> exits.put(name, Map.copyOf(rows)));
+        scripts.forEach((name, rows) -> {
+            // Checkpoints can resume in another JVM. The same event cases must serialize in the same order.
+            var ordered = new java.util.EnumMap<JsNodeModel.Case, ScriptExit>(JsNodeModel.Case.class);
+            rows.forEach((kind, exit) -> ordered.put(kind, java.util.Objects.requireNonNull(exit)));
+            exits.put(name, Collections.unmodifiableMap(ordered));
+        });
         scripts = Collections.unmodifiableMap(exits);
     }
 
