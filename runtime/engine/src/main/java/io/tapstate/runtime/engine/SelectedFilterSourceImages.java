@@ -90,7 +90,7 @@ final class SelectedFilterSourceImages {
                 .computeIfAbsent(demand, ignored -> new LinkedHashSet<>()).addAll(columns);
     }
 
-    private static Set<String> inputsOf(TransformBody.MapProjection map, String column) {
+    static Set<String> inputsOf(TransformBody.MapProjection map, String column) {
         if (column.equals(map.softDelete())) return Set.of();
         return switch (map.fields().get(column)) {
             case FieldRule.Rename rename -> Set.of(rename.sourceField());
@@ -101,6 +101,14 @@ final class SelectedFilterSourceImages {
                     rule instanceof FieldRule.Rename rename && rename.sourceField().equals(column))
                     ? Set.of() : Set.of(column);
         };
+    }
+
+    static void requireBefore(Envelope row, String node, List<String> columns) {
+        var before = row.before();
+        if (columns.isEmpty() || before != null && before.keySet().containsAll(columns)) return;
+        List<String> missing = columns.stream().filter(column -> before == null || !before.containsKey(column)).toList();
+        throw new TapstateException(EngineError.ROUTING_KEY_MISSING,
+                Map.of("node", node, "stream", row.src(), "columns", String.join(", ", missing)), null);
     }
 
     private record Demand(String stream, String node) {
@@ -115,13 +123,7 @@ final class SelectedFilterSourceImages {
         public void validate(Envelope row) {
             if (row.op() != Op.UPDATE && row.op() != Op.DELETE) return;
             for (RequiredFields fields : streams.getOrDefault(row.src(), List.of())) {
-                var before = row.before();
-                if (before != null && before.keySet().containsAll(fields.columns())) continue;
-                List<String> missing = fields.columns().stream()
-                        .filter(column -> before == null || !before.containsKey(column)).toList();
-                throw new TapstateException(EngineError.ROUTING_KEY_MISSING,
-                        Map.of("node", fields.node(), "stream", row.src(), "columns", String.join(", ", missing)),
-                        null);
+                requireBefore(row, fields.node(), fields.columns());
             }
         }
     }

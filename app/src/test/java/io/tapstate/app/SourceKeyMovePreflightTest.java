@@ -31,6 +31,7 @@ import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.model.ViewBlock;
 import io.tapstate.runtime.engine.DagBindings;
 import io.tapstate.runtime.engine.EnvelopeSerializer;
 import io.tapstate.runtime.engine.ExecutionShape;
@@ -256,7 +257,7 @@ class SourceKeyMovePreflightTest {
         try {
             if (missingOldField && explicitKey) {
                 assertThatThrownBy(() -> job.getFuture().get(20, TimeUnit.SECONDS))
-                        .hasStackTraceContaining(computed ? "TS0450001" : "TS0440012");
+                        .hasStackTraceContaining("TS0440012").hasStackTraceContaining("id");
                 assertThat(fixture.pending.get()).as("an incomplete old output cannot arm recovery").isNull();
                 assertThat(TRANSFORMED_WRITES).isEmpty();
             } else {
@@ -274,7 +275,8 @@ class SourceKeyMovePreflightTest {
                 });
                 assertThat(INTERVALS_AT_WRITE).hasSize(1);
             }
-            assertThat(TRANSFORMS.get()).as("preflight and delivery reuse one real Map result").isEqualTo(1);
+            assertThat(TRANSFORMS.get()).as("complete inputs reuse the Map result and incomplete images stop before it")
+                    .isEqualTo(missingOldField && explicitKey ? 0 : 1);
         } finally {
             if (!job.getFuture().isDone()) job.cancel();
         }
@@ -296,7 +298,7 @@ class SourceKeyMovePreflightTest {
         var source = fixture.source(List.of("id"), List.of(Envelope.update(7, "orders", before, after, null)
                 .withPosition(position)));
         var projection = new TransformBody.MapProjection(Map.of("external_id", missingOldField
-                ? FieldRule.rename("order_no")
+                ? FieldRule.computed("has(after.order_no) ? after.order_no : 0")
                 : FieldRule.computed("after.order_no < 0 ? -after.order_no : after.order_no")));
         var map = Step.inline("map", FromClause.list(FromRef.literal("input")), projection, null);
         var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")), List.of(map), null,
@@ -319,7 +321,7 @@ class SourceKeyMovePreflightTest {
         try {
             if (missingOldField) {
                 assertThatThrownBy(() -> job.getFuture().get(20, TimeUnit.SECONDS))
-                        .hasStackTraceContaining("TS0440012").hasStackTraceContaining("external_id");
+                        .hasStackTraceContaining("TS0440012").hasStackTraceContaining("order_no");
                 assertThat(TRANSFORMED_WRITES).isEmpty();
                 assertThat(fixture.pending.get()).isNull();
             } else {
@@ -333,7 +335,67 @@ class SourceKeyMovePreflightTest {
                 assertThat(INTERVALS_AT_WRITE).hasSize(protectedWrites).allSatisfy(window ->
                         assertThat(window.ranges()).containsValue(new PipelineKeyMoveWindows.Range(1, 7, 7)));
             }
-            assertThat(TRANSFORMS.get()).as("admission and both outputs reuse one Map evaluation").isEqualTo(1);
+            assertThat(TRANSFORMS.get()).as("complete inputs reuse one evaluation and incomplete images stop before it")
+                    .isEqualTo(missingOldField ? 0 : 1);
+        } finally {
+            if (!job.getFuture().isDone()) job.cancel();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,none", "true,none", "false,rename", "false,computed"})
+    void validatesAMapBranchWhenTheSourceAlsoFeedsADirectTarget(boolean nativeWriter, String missingOldField) throws Exception {
+        var fixture = new Fixture();
+        TRANSFORMED_WRITES.clear();
+        INTERVALS_AT_WRITE.clear();
+        targetWrite = new CompletableFuture<>();
+        transformedWrite = new CountDownLatch(2);
+        boolean complete = missingOldField.equals("none");
+        var before = complete ? Map.<String, Object>of("id", 1L, "tenant", "A", "order_no", 10L)
+                : Map.<String, Object>of("id", 1L, "tenant", "A");
+        var after = Map.<String, Object>of("id", 1L, "tenant", "A", "order_no", 11L);
+        var position = new ChainPosition(new SourceOrder(1, 7), "p7");
+        var source = fixture.source(List.of("id"), List.of(Envelope.update(7, "orders", before, after, null)
+                .withPosition(position)));
+        var rule = missingOldField.equals("computed")
+                ? FieldRule.computed("has(after.order_no) ? after.order_no : 0") : FieldRule.rename("order_no");
+        var map = Step.inline("map", FromClause.list(FromRef.literal("input")),
+                new TransformBody.MapProjection(Map.of("external_id", rule)), null);
+        var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")), List.of(map),
+                new ViewBlock.Inline("legacy", FromRef.literal("input"), "id", null),
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("map")),
+                        List.of(new SyncElement("s", "target", null, null, null)), null, null), null, null);
+        var bindings = new DagBindings(key -> source, step -> StoreBackedDagSource.transformPort(step, List.of()),
+                element -> new ObservingTargetFactory(false, true), ref -> List.of(((FromRef.Literal) ref).ref()),
+                List::of, view -> new ObservingTargetFactory(false, true), null, null, null);
+        String sink = "serve.s";
+        var nodes = nativeWriter ? Map.of(sink, new NodeParallelism(sink, 4, NodeParallelism.Origin.EXPLICIT,
+                NodeParallelism.Scope.NATIVE, 2, 2, 4, List.of())) : Map.<String, NodeParallelism>of();
+        var shape = new ExecutionShape(2, nodes, Map.of(), Map.of(sink, Map.of(
+                "orders", new SinkTarget("orders", List.of("tenant", "external_id"), true))));
+        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, null,
+                new FrontierBinding(Map.of("input", "orders")), shape));
+        try {
+            var outcome = CompletableFuture.anyOf(job.getFuture(), targetWrite);
+            if (!complete) {
+                assertThatThrownBy(() -> outcome.get(20, TimeUnit.SECONDS))
+                        .hasStackTraceContaining("TS0440012").hasStackTraceContaining("order_no");
+                assertThat(TRANSFORMED_WRITES).isEmpty();
+                assertThat(fixture.pending.get()).isNull();
+                return;
+            }
+            outcome.get(20, TimeUnit.SECONDS);
+            if (!transformedWrite.await(5, TimeUnit.SECONDS)) job.getFuture().get(1, TimeUnit.SECONDS);
+            assertThat(TRANSFORMED_WRITES).hasSize(2).allSatisfy(row -> assertThat(row.position()).isEqualTo(position));
+            assertThat(INTERVALS_AT_WRITE).hasSize(2).allSatisfy(window ->
+                    assertThat(window.ranges()).containsValue(new PipelineKeyMoveWindows.Range(1, 7, 7)));
+            assertThat(TRANSFORMED_WRITES).filteredOn(row -> row.after().containsKey("external_id")).singleElement()
+                    .satisfies(row -> {
+                        assertThat(row.before()).containsEntry("external_id", 10L);
+                        assertThat(row.after()).containsEntry("external_id", 11L);
+                    });
+            assertThat(TRANSFORMED_WRITES).filteredOn(row -> !row.after().containsKey("external_id")).singleElement()
+                    .satisfies(row -> assertThat(row.after()).containsEntry("order_no", 11L));
         } finally {
             if (!job.getFuture().isDone()) job.cancel();
         }
@@ -904,13 +966,19 @@ class SourceKeyMovePreflightTest {
 
     private static final class ObservingTargetFactory implements SupplierEx<SinkWriter>, PreparesTargets {
         private final boolean requireInterval;
+        private final boolean observeWrite;
 
         private ObservingTargetFactory() {
             this(true);
         }
 
         private ObservingTargetFactory(boolean requireInterval) {
+            this(requireInterval, false);
+        }
+
+        private ObservingTargetFactory(boolean requireInterval, boolean observeWrite) {
             this.requireInterval = requireInterval;
+            this.observeWrite = observeWrite;
         }
 
         @Override public void prepareTargets(HazelcastInstance member) {}
@@ -929,6 +997,7 @@ class SourceKeyMovePreflightTest {
                     }
                     if (window != null) INTERVALS_AT_WRITE.add(window);
                     TRANSFORMED_WRITES.addAll(rows);
+                    if (observeWrite) targetWrite.complete(null);
                     rows.forEach(row -> transformedWrite.countDown());
                     return CompletableFuture.completedFuture(new WriteResult(rows.size()));
                 }
