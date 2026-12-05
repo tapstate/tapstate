@@ -28,6 +28,10 @@ public interface DraftModelStore {
 
     /** A revision can be refreshed again when its discovered source model changes. */
     record Refresh(long revision, UUID generation, String planFingerprint) {
+        private static final UUID RETIRED = new UUID(0, 0);
+        public static Refresh retired(long revision) { return new Refresh(revision, RETIRED, null); }
+        public boolean retired() { return RETIRED.equals(generation); }
+
         public Refresh {
             if (revision < 1) throw new IllegalArgumentException("draft revision must be positive");
             Objects.requireNonNull(generation, "generation");
@@ -62,6 +66,12 @@ public interface DraftModelStore {
 
     /** Install a new generation only if the observed predecessor still owns this Pipeline. */
     boolean begin(String pipelineId, Refresh previous, Refresh next);
+
+    /** Retain a deletion fence so older same-revision workers cannot reinstall a current generation. */
+    boolean retire(String pipelineId, long deletedRevision);
+
+    /** Remove one bounded page outside the current generation. True requests another cleanup pass. */
+    boolean pruneProgress(String pipelineId);
 
     /** Compare the per-output attempt version. A new edit or another attempt invalidates a stale worker. */
     boolean recordProgress(String pipelineId, Refresh generation, UUID previousVersion, Progress next);

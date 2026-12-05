@@ -70,6 +70,29 @@ class DraftModelSaveRefreshIT {
         }
     }
 
+    @Test void deletingAndRecreatingADraftFencesTheRemovedRevisionWithoutABuilderQuery() throws Exception {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_deletion"),
+                null, Duration.ofSeconds(5), "draft-delete-it"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, "draft_deletion_state");
+            seed(store, "salesdb", List.of("orders", "returns"));
+            seed(store, "people", List.of("contacts"));
+            var planner = new DraftModelPlanner(store);
+            try (var worker = new DraftModelWorker(store, draft -> planner.plan(draft, null), Clock.systemUTC())) {
+                worker.start();
+                assertThat(store.drafts().create(draft(1, "orders"))).isEqualTo(PipelineDraftMutation.CREATED);
+                awaitReady(store.draftModels(), 1);
+                assertThat(store.drafts().delete("sync", 1)).isEqualTo(PipelineDraftMutation.DELETED);
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(20)).until(() ->
+                        store.draftModels().current("sync").filter(DraftModelStore.Refresh::retired).isPresent());
+                assertThat(store.drafts().create(draft(1, "returns"))).isEqualTo(PipelineDraftMutation.CREATED);
+                var models = awaitReady(store.draftModels(), 2);
+                assertThat(models).containsKey(new DraftModelStore.Output("salesTarget", "archive_sales", "returns"));
+                assertThat(store.drafts().deletedRevision("sync")).isEmpty();
+            }
+        }
+    }
+
     @Test void twoQueriesAndASavedRefreshShareOneActualColdCalculation() throws Exception {
         try (var left = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("shared_draft"),
                      null, Duration.ofSeconds(5), "draft-calculation-one"));

@@ -58,6 +58,11 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
         drafts.createIndex(Indexes.ascending("updatedAt"), new IndexOptions().name("pipeline_drafts_updated_at"));
     }
 
+    @Override public Optional<Long> deletedRevision(String id) {
+        return StoreIo.call(() -> Optional.ofNullable(drafts.find(new Document("_id", id).append(DELETED, true)).first())
+                .map(row -> tombstoneRevision(row, id)));
+    }
+
     @Override public RevisionFeed watchRevisions() {
         return new MongoDraftRevisionFeed(drafts);
     }

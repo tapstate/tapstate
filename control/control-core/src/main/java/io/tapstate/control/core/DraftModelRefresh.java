@@ -68,7 +68,8 @@ public final class DraftModelRefresh {
     public Instant refresh(PipelineDraft draft) {
         String pipeline = draft.pipelineId();
         Refresh previous = store.current(pipeline).orElse(null);
-        if (previous != null && previous.revision() > draft.revision()) return null;
+        if (previous != null && (previous.revision() > draft.revision()
+                || previous.retired() && previous.revision() == draft.revision())) return null;
         var outputs = planner.apply(draft);
         var byId = new LinkedHashMap<String, PlannedOutput>();
         var outputSlots = new java.util.HashSet<Output>();

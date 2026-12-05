@@ -140,6 +140,51 @@ class MongoCacheDerivedSchemaStoreIT {
         });
     }
 
+    @Test void deletionFencesSameRevisionWorkersAndPrunesOnlySupersededProgressInBoundedPages() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var first = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            var next = new Refresh(2, UUID.randomUUID(), "b".repeat(64));
+            var slot = new Output("target", "archive", "orders");
+            var queued = new Progress(slot, "e".repeat(64), UUID.randomUUID(), Phase.QUEUED, null, null, null);
+            assertThat(store.begin("orders", null, first)).isTrue();
+            assertThat(store.recordProgress("orders", first, null, queued)).isTrue();
+            assertThat(store.begin("other", null, first)).isTrue();
+            assertThat(store.recordProgress("other", first, null, queued)).isTrue();
+            record(f.writer(), "formal");
+            f.writer().pin("orders", "source.orders", 0);
+
+            var old = new Document("_id.kind", "editProgress").append("_id.pipeline", "orders")
+                    .append("_id.generation", first.generation().toString());
+            var original = f.rows().find(old).first();
+            var copies = new java.util.ArrayList<Document>();
+            for (int i = 1; i <= 128; i++) {
+                var key = new Document(original.get("_id", Document.class));
+                key.put("slot", new Document(key.get("slot", Document.class)).append("stream", "orders" + i));
+                copies.add(new Document(original).append("_id", key));
+            }
+            f.rows().insertMany(copies);
+            assertThat(store.retire("orders", 1)).isTrue();
+            var fence = store.current("orders").orElseThrow();
+            assertThat(fence.retired()).isTrue();
+            assertThat(store.begin("orders", fence, first)).isFalse();
+            assertThat(store.recordProgress("orders", first, null, queued)).isFalse();
+            assertThat(store.readNodes("orders", 1, Set.of("target"))).isEmpty();
+            assertThat(store.pruneProgress("orders")).isTrue();
+            assertThat(f.rows().countDocuments(old)).isOne();
+
+            assertThat(store.begin("orders", fence, next)).isTrue();
+            assertThat(store.recordProgress("orders", next, null, queued)).isTrue();
+            assertThat(store.retire("orders", 1)).isTrue();
+            assertThat(store.pruneProgress("orders")).isFalse();
+            assertThat(f.rows().countDocuments(old)).isZero();
+            assertThat(store.current("orders")).contains(next);
+            assertThat(store.progress("orders", next, Set.of())).containsExactly(queued);
+            assertThat(store.progress("other", first, Set.of())).containsExactly(queued);
+            assertThat(f.writer().pinned("orders", "source.orders").orElseThrow().version()).isZero();
+        });
+    }
+
     @Test void sharedDraftCalculationsAdmitOneWorkerAndFenceExpiredAttempts() {
         withFixture(f -> {
             var one = f.domain.draftModels(BUSINESS, ACTIVE);

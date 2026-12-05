@@ -97,36 +97,59 @@ final class DraftModelWorker implements AutoCloseable {
     }
 
     private void work() {
+        var pruning = new java.util.LinkedHashSet<String>();
         try {
             while (!closed) {
-                String id = take();
-                if (id == null) return;
+                if (!pruning.isEmpty()) {
+                    var pipeline = pruning.removeFirst();
+                    try {
+                        if (store.draftModels().pruneProgress(pipeline)) pruning.add(pipeline);
+                    } catch (RuntimeException failure) {
+                        if (closed) return;
+                        LOG.warn("Draft model cleanup for {} will retry ({})", pipeline, code(failure));
+                        schedule(pipeline, clock.instant().plusSeconds(30));
+                    }
+                }
+                String id = take(!pruning.isEmpty());
+                if (id == null) continue;
                 Instant retry = null;
                 try {
                     var draft = store.drafts().get(id);
                     sources.update(id, draft.orElse(null));
-                    if (draft.isPresent()) retry = new DraftModelRefresh(store.draftModels(), planner, clock).refresh(draft.get());
+                    if (draft.isPresent()) {
+                        retry = new DraftModelRefresh(store.draftModels(), planner, clock).refresh(draft.get());
+                        pruning.add(id);
+                    } else {
+                        var deleted = store.drafts().deletedRevision(id);
+                        if (deleted.isPresent()) {
+                            if (store.draftModels().retire(id, deleted.get())) pruning.add(id);
+                            else retry = clock.instant();
+                        }
+                    }
                 } catch (RuntimeException failure) {
                     if (closed) return;
                     LOG.warn("Draft model refresh for {} will retry ({})", id, code(failure));
                     retry = clock.instant().plusSeconds(30);
                 }
-                if (retry != null) {
-                    synchronized (due) {
-                        due.merge(id, retry, (earlier, later) -> earlier.isBefore(later) ? earlier : later);
-                        due.notifyAll();
-                    }
-                }
+                if (retry != null) schedule(id, retry);
             }
         } catch (InterruptedException stopped) {
             Thread.currentThread().interrupt();
         }
     }
 
-    private String take() throws InterruptedException {
+    private void schedule(String id, Instant retry) {
+        synchronized (due) {
+            due.merge(id, retry, (earlier, later) -> earlier.isBefore(later) ? earlier : later);
+            due.notifyAll();
+        }
+    }
+
+    private String take(boolean moreCleanup) throws InterruptedException {
         synchronized (due) {
             while (!closed) {
                 var first = due.entrySet().stream().min(Map.Entry.comparingByValue()).orElse(null);
+                if (moreCleanup && (first == null || first.getValue().isAfter(clock.instant()))) return null;
                 if (first == null) {
                     due.wait();
                 } else if (!first.getValue().isAfter(clock.instant())) {

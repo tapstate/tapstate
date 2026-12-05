@@ -62,9 +62,22 @@ final class MongoDraftModelStore implements DraftModelStore {
 
     @Override public boolean begin(String pipeline, Refresh previous, Refresh next) {
         Objects.requireNonNull(next);
-        if (previous != null && (next.revision() < previous.revision() || previous.generation().equals(next.generation()))) {
+        if (next.retired() || previous != null && (next.revision() < previous.revision()
+                || previous.retired() && next.revision() == previous.revision()
+                || previous.generation().equals(next.generation()))) {
             return false;
         }
+        return replaceHead(pipeline, previous, next);
+    }
+
+    @Override public boolean retire(String pipeline, long revision) {
+        var prior = current(pipeline).orElse(null);
+        if (prior != null && prior.revision() > revision) return true;
+        var fence = Refresh.retired(revision);
+        return fence.equals(prior) || replaceHead(pipeline, prior, fence);
+    }
+
+    private boolean replaceHead(String pipeline, Refresh previous, Refresh next) {
         Document key = scope("editHead", pipeline);
         var data = new Document("_id", key).append("revision", next.revision()).append("generation", next.generation().toString())
                 .append("plan", next.planFingerprint());
@@ -72,7 +85,47 @@ final class MongoDraftModelStore implements DraftModelStore {
                 .append("generation", previous.generation().toString()), data, session -> true);
     }
 
+    @Override public boolean pruneProgress(String pipeline) {
+        // Only the natural document-key interval for this Pipeline and CACHE owner is eligible.
+        // Exclude the complete current-generation interval in the index, even for a very wide draft.
+        var stale = access(false, session -> {
+            var head = current(session, pipeline);
+            if (head.isEmpty()) return List.<Document>of();
+            var first = scope("editProgress", pipeline).append("generation", new MinKey()).append("slot", new MinKey());
+            var last = scope("editProgress", pipeline).append("generation", new MaxKey()).append("slot", new MaxKey());
+            var current = head.orElseThrow();
+            var before = new Document("$gte", first).append("$lt", progressKey(pipeline, current, new MinKey()));
+            var after = new Document("$gt", progressKey(pipeline, current, new MaxKey())).append("$lte", last);
+            var filter = new Document("$or", List.of(new Document("_id", before), new Document("_id", after)));
+            var keys = new ArrayList<Document>();
+            try (var cursor = rows.find(session, filter).projection(new Document("_id", 1).append("cacheScope", 1))
+                    .sort(new Document("_id", 1)).limit(KEYS_PER_QUERY).iterator()) {
+                while (cursor.hasNext()) {
+                    var row = cursor.next();
+                    requireScope(row, pipeline);
+                    keys.add(row.get("_id", Document.class));
+                }
+            }
+            return keys;
+        });
+        if (stale.isEmpty()) return false;
+        access(true, session -> {
+            var current = current(session, pipeline);
+            if (current.isEmpty()) return null;
+            var generation = current.orElseThrow().generation().toString();
+            var keys = stale.stream().filter(key -> !generation.equals(key.getString("generation"))).toList();
+            if (!keys.isEmpty()) {
+                var filter = new Document("_id", new Document("$in", keys));
+                if (cache != null) filter.append("cacheScope", cache.scopeDocument());
+                rows.deleteMany(session, filter);
+            }
+            return null;
+        });
+        return stale.size() == KEYS_PER_QUERY;
+    }
+
     @Override public boolean recordProgress(String pipeline, Refresh generation, UUID previousVersion, Progress next) {
+        if (generation.retired()) return false;
         if (next.version().equals(previousVersion)) throw new IllegalArgumentException("each transition needs a new version");
         Document key = progressKey(pipeline, generation, output(next.output()));
         var row = new Document("_id", key).append("input", next.inputFingerprint()).append("version", next.version().toString())
@@ -126,7 +179,7 @@ final class MongoDraftModelStore implements DraftModelStore {
     @Override public Optional<ReadView> readNodes(String pipeline, long revision, Set<String> nodes) {
         var ids = List.copyOf(nodes);
         return access(false, session -> {
-            var head = current(session, pipeline).filter(refresh -> refresh.revision() == revision);
+            var head = current(session, pipeline).filter(refresh -> !refresh.retired() && refresh.revision() == revision);
             if (head.isEmpty()) return Optional.empty();
             var generation = head.orElseThrow();
             var result = new ArrayList<Progress>();

@@ -8,6 +8,9 @@ public interface PipelineDraftStore {
 
     Optional<PipelineDraft> get(String pipelineId);
 
+    /** A durable deletion at this revision. An absent draft alone cannot authorize cleanup. */
+    default Optional<Long> deletedRevision(String pipelineId) { return Optional.empty(); }
+
     /**
      * A point observation of the shared draft/artifact ID namespace in this store's scope.
      * Empty means the store does not implement the combined observation, not that the ID is free.
