@@ -198,9 +198,7 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
 
     @Override
     public void prepareTargets(HazelcastInstance coordinator) {
-        if(configured!=null){ScopedSinkStateProvider.of(coordinator).open(coordinator,configured,config(),provisioner(coordinator),null,"preparation")
-                .withTargetIdentities(identities).prepare(config(),targets);return;}
-        new PdkSinkPort(provisioner(coordinator), stateStore(coordinator), null, purpose).prepare(config(), targets);
+        preparationPort(coordinator, "preparation").prepare(config(), targets);
     }
 
     @Override
@@ -213,16 +211,25 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
 
     @Override
     public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance coordinator) {
+        return prepareTargetConstraints(coordinator, Map.of());
+    }
+
+    @Override
+    public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance coordinator,
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys) {
         if (!supportsParallelKeyMoves()) {
             throw new IllegalStateException("target equality inspection requires a native keyed MongoDB upsert sink");
         }
-        prepareTargets(coordinator);
-        PdkSinkPort port = configured == null
+        preparationPort(coordinator, "preparation").prepare(config(), targets, selectedKeys);
+        return preparationPort(coordinator, "key-constraints").inspectTargetConstraints(config(), targets);
+    }
+
+    private PdkSinkPort preparationPort(HazelcastInstance coordinator, String operation) {
+        return configured == null
                 ? new PdkSinkPort(provisioner(coordinator), stateStore(coordinator), null, purpose)
                 : ScopedSinkStateProvider.of(coordinator)
-                        .open(coordinator, configured, config(), provisioner(coordinator), null, "key-constraints")
+                        .open(coordinator, configured, config(), provisioner(coordinator), null, operation)
                         .withTargetIdentities(identities);
-        return port.inspectTargetConstraints(config(), targets);
     }
 
     SinkConfig config() {

@@ -45,7 +45,7 @@ final class PreparedSinkLaneRouters implements ProcessorMetaSupplier {
     @Override
     public void init(Context context) throws Exception {
         this.context = context;
-        var evidence = evidence(context, node, preparation);
+        var evidence = evidence(context, node, preparation, targets);
         String name = node;
         var targetTables = targets;
         var chainAxes = axes;
@@ -74,10 +74,11 @@ final class PreparedSinkLaneRouters implements ProcessorMetaSupplier {
         }
     }
     @SuppressWarnings("unchecked")
-    static Map<String, TargetKeyConstraints> evidence(Context context, String node, PreparesTargets preparation) {
+    static Map<String, TargetKeyConstraints> evidence(Context context, String node, PreparesTargets preparation,
+            Map<String, SinkTarget> streams) {
         return (Map<String, TargetKeyConstraints>) context.hazelcastInstance().getUserContext()
                 .computeIfAbsent(cacheKey(context, node), ignored -> Map.copyOf(
-                        preparation.prepareTargetConstraints(context.hazelcastInstance())));
+                        TargetPreparationStart.prepareConstraints(context, node, preparation, streams)));
     }
 
     static void forget(Context context, String node) {

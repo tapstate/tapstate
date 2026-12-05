@@ -4,6 +4,7 @@ import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.spi.sink.TargetKeyConstraints;
 import java.io.Serializable;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * A sink's writer factory whose writers write only tables prepared for them before they open: created where
@@ -30,5 +31,15 @@ public interface PreparesTargets extends Serializable {
     default Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance coordinator) {
         prepareTargets(coordinator);
         return Map.of();
+    }
+
+    /** A factory performing target mutations must check existing selected tables before starting them. */
+    default Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance coordinator,
+            Map<String, Consumer<TargetKeyConstraints>> selectedKeys) {
+        if (!selectedKeys.isEmpty()) {
+            selectedKeys.values().iterator().next().accept(TargetKeyConstraints.unknown());
+            throw new IllegalStateException("sink preparation cannot verify selected keys before target mutations");
+        }
+        return prepareTargetConstraints(coordinator);
     }
 }

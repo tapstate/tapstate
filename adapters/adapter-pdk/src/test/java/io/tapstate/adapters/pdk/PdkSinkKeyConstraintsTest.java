@@ -2,6 +2,9 @@ package io.tapstate.adapters.pdk;
 
 import io.tapdata.pdk.apis.entity.ExecuteResult;
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.spi.capture.SourceOperationObserver;
+import io.tapstate.spi.sink.OnFullLoad;
+import io.tapstate.spi.sink.TargetKeyConstraints;
 import io.tapstate.spi.sink.DdlPolicy;
 import io.tapstate.spi.sink.SinkConfig;
 import io.tapstate.spi.sink.TargetField;
@@ -13,11 +16,13 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PdkSinkKeyConstraintsTest {
     private static final TargetTable TARGET = new TargetTable("orders",
@@ -88,6 +93,37 @@ class PdkSinkKeyConstraintsTest {
         assertThat(evidence.get("integral").exactScalarEquality()).isTrue();
         assertThat(evidence.get("double").exactScalarEquality()).isFalse();
         assertThat(port.inspectTargetConstraints(config, streams.reversed())).isEqualTo(evidence);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void refusesAnInvalidExistingOrNewTargetBeforeClearingExistingData(boolean archiveExists, @TempDir Path directory) {
+        var catalog = catalog(Map.of(), List.of(index("_id_", Map.of("_id", 1), Map.of()),
+                index("id_1", Map.of("id", 1), Map.of("unique", true))));
+        var ref = IdentityConnectorFixture.ref(directory);
+        var writes = new ArrayList<String>();
+        var port = new PdkSinkPort(id -> ref).withOperationObserver(new SourceOperationObserver() {
+            public void completed(Capability capability, Throwable failure) { }
+            public void completed(String table, Capability capability, Throwable failure) {
+                if (capability == Capability.TARGET_WRITE) writes.add(table);
+            }
+        });
+        var config = new SinkConfig("mongodb", Map.of("collections", archiveExists ? List.of("orders", "archive") : List.of("orders"),
+                "rows", catalog, "missingCatalogFor", "archive"), WriteMode.UPSERT, DdlPolicy.FAIL, null, null, OnFullLoad.CLEAR, true);
+        var streams = Map.of("live", TARGET, "archived", new TargetTable("archive", TARGET.fields(), TARGET.indexes()));
+        var checked = new ArrayList<String>();
+        var checks = new LinkedHashMap<String, Consumer<TargetKeyConstraints>>();
+        for (String stream : List.of("live", "archived")) {
+            checks.put(stream, evidence -> {
+                checked.add(stream);
+                if (!evidence.uniqueKeys().contains(List.of("id"))) throw new IllegalStateException("invalid " + stream);
+            });
+        }
+
+        assertThatThrownBy(() -> port.prepare(config, streams, checks)).hasRootCauseMessage("invalid archived");
+        assertThat(checked).containsExactly("live", "archived");
+        assertThat(writes).doesNotContain("orders");
+        if (archiveExists) assertThat(writes).isEmpty();
     }
 
     @ParameterizedTest

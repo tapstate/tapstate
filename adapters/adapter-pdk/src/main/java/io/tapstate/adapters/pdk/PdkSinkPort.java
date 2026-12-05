@@ -210,6 +210,12 @@ public final class PdkSinkPort implements SinkPort {
      * as it was when each writer prepared its own tables.
      */
     public void prepare(SinkConfig config, Map<String, TargetTable> targets) {
+        prepare(config, targets, Map.of());
+    }
+
+    /** Verify selected keys on existing tables before performing any full-load preparation. */
+    public void prepare(SinkConfig config, Map<String, TargetTable> targets,
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys) {
         requireInputs(config);requireActive();
         requireDeferredSupport(config, targets);
         ConnectorRef ref = provisioner.resolve(config.connectorId());
@@ -227,12 +233,16 @@ public final class PdkSinkPort implements SinkPort {
                 Map<String, TargetIdentityPlan> identities = PdkTargetIdentityPlanner.assess(connector, config, targets,operationObserver);
                 identities.values().forEach(TargetIdentityProjection::requireUsable);
                 PdkTargetIdentityPlanner.requireSame(config, plannedIdentities, identities);
-                for (TargetIdentityPlan identity : identities.values()) {
-                    TargetTable target = identity.target();
-                    if (target.hasDeferredDecimal()) continue;
-                    TapTable table = TargetTapTable.build(target);
-                    connector.resolveTargetTypes(table);
-                    preparation.prepare(target, table);
+                var missing = selectedKeys.isEmpty() ? java.util.Set.<String>of()
+                        : PdkSinkKeyConstraints.checkExisting(connector, targets, selectedKeys);
+                if (!missing.isEmpty()) {
+                    for (var identity : identities.values()) {
+                        if (missing.contains(identity.target().name())) prepareTable(connector, preparation, identity.target(), true);
+                    }
+                    PdkSinkKeyConstraints.checkCatalogs(connector, targets, selectedKeys, missing::contains);
+                }
+                for (var identity : identities.values()) {
+                    if (!missing.contains(identity.target().name())) prepareTable(connector, preparation, identity.target(), false);
                 }
                 PdkTargetIdentityPlanner.verifyEagerTargets(connector, config, targets, identities, operationObserver);
                 return null;
@@ -244,6 +254,15 @@ public final class PdkSinkPort implements SinkPort {
         } finally {
             try {connector.stopQuietly();connector.close();}finally{operationObserver.close();}
         }
+    }
+
+    private static void prepareTable(PdkConnector connector, PdkTargetPreparation preparation,
+            TargetTable target, boolean wasMissing) throws Throwable {
+        if (target.hasDeferredDecimal()) return;
+        TapTable table = TargetTapTable.build(target);
+        connector.resolveTargetTypes(table);
+        if (wasMissing) preparation.prepareMissing(target, table);
+        else preparation.prepare(target, table);
     }
 
     private void requireDeferredSupport(SinkConfig config, Map<String, TargetTable> targets) {

@@ -93,7 +93,7 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     }
 
     private static Map<String, SinkLaneClaims> prepareClaims(Context context, Target target) {
-        var evidence = PreparedSinkLaneRouters.evidence(context, target.node(), target.preparation());
+        var evidence = PreparedSinkLaneRouters.evidence(context, target.node(), target.preparation(), target.streams());
         return SinkLaneClaims.prepare(target.node(), target.streams(), evidence);
     }
 

@@ -1042,7 +1042,18 @@ class SourceKeyMovePreflightTest {
         }
     }
 
-    private record NativeFilterTargetFactory(List<String> streams) implements SupplierEx<SinkWriter>, PreparesTargets {
+    /** These test factories read fixture metadata and never perform physical target preparation. */
+    private interface FixtureTargetConstraints extends PreparesTargets {
+        @Override
+        default Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance member,
+                Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys) {
+            var evidence = prepareTargetConstraints(member);
+            selectedKeys.forEach((stream, check) -> check.accept(evidence.getOrDefault(stream, TargetKeyConstraints.unknown())));
+            return evidence;
+        }
+    }
+
+    private record NativeFilterTargetFactory(List<String> streams) implements SupplierEx<SinkWriter>, FixtureTargetConstraints {
         NativeFilterTargetFactory() { this(List.of("orders")); }
 
         @Override public void prepareTargets(HazelcastInstance member) {}
@@ -1254,7 +1265,7 @@ class SourceKeyMovePreflightTest {
         }
     }
 
-    private static final class ObservingTargetFactory implements SupplierEx<SinkWriter>, PreparesTargets {
+    private static final class ObservingTargetFactory implements SupplierEx<SinkWriter>, FixtureTargetConstraints {
         private final boolean requireInterval;
         private final boolean observeWrite;
 
@@ -1296,7 +1307,7 @@ class SourceKeyMovePreflightTest {
         }
     }
 
-    private record FilterTargetFactory(String destination, int expectedRows) implements SupplierEx<SinkWriter>, PreparesTargets {
+    private record FilterTargetFactory(String destination, int expectedRows) implements SupplierEx<SinkWriter>, FixtureTargetConstraints {
         FilterTargetFactory(String destination) { this(destination, 0); }
 
         @Override public void prepareTargets(HazelcastInstance member) {}
@@ -1331,7 +1342,7 @@ class SourceKeyMovePreflightTest {
         }
     }
 
-    private static final class TargetFactory implements SupplierEx<SinkWriter>, PreparesTargets {
+    private static final class TargetFactory implements SupplierEx<SinkWriter>, FixtureTargetConstraints {
         private final TargetKeyConstraints constraints;
         private final boolean observeWrite;
 

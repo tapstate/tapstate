@@ -61,12 +61,24 @@ final class TargetPreparationStart implements ProcessorMetaSupplier {
             targets.prepareTargets(context.hazelcastInstance());
         } else {
             Map<String, TargetKeyConstraints> evidence = targets != null && targets.supportsParallelKeyMoves()
-                    ? targets.prepareTargetConstraints(context.hazelcastInstance())
+                    ? prepareConstraints(context, node, targets, selected)
                     : Map.of();
             selected.forEach((stream, target) -> SinkLaneClaims.requireSelectedKey(node, stream, target,
                     evidence.getOrDefault(stream, TargetKeyConstraints.unknown())));
         }
         delegate.init(context);
+    }
+
+    static Map<String, TargetKeyConstraints> prepareConstraints(Context context, String node,
+            PreparesTargets preparation, Map<String, SinkTarget> streams) {
+        var checks = new java.util.LinkedHashMap<String, java.util.function.Consumer<TargetKeyConstraints>>();
+        streams.forEach((stream, target) -> {
+            if (target.explicitMatchFields()) {
+                checks.put(stream, constraints -> SinkLaneClaims.requireSelectedKey(node, stream, target, constraints));
+            }
+        });
+        return checks.isEmpty() ? preparation.prepareTargetConstraints(context.hazelcastInstance())
+                : preparation.prepareTargetConstraints(context.hazelcastInstance(), Map.copyOf(checks));
     }
 
     /** Never cooperative: preparing a table is a round trip to the target. */

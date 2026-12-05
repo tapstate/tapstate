@@ -13,6 +13,41 @@ import java.util.Set;
 final class PdkSinkKeyConstraints {
     private PdkSinkKeyConstraints() { }
 
+    /** Check all selected existing collections before preparation can clear or index any collection. */
+    static Set<String> checkExisting(PdkConnector connector, Map<String, TargetTable> targets,
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks) throws Throwable {
+        Set<String> missing = new HashSet<>();
+        for (String stream : checks.keySet()) {
+            String table = targets.get(stream).name();
+            if (table.startsWith("system.")) throw new IllegalArgumentException("reserved target collection " + table);
+            missing.add(table);
+        }
+        var names = connector.functions().getGetTableNamesFunction();
+        if (names == null) throw new IllegalStateException("target collection metadata is unavailable");
+        connector.requireActive();
+        names.tableNames(connector.context(), 1000, missing::removeAll);
+        checkCatalogs(connector, targets, checks, table -> !missing.contains(table));
+        return Set.copyOf(missing);
+    }
+
+    static void checkCatalogs(PdkConnector connector, Map<String, TargetTable> targets,
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks,
+            java.util.function.Predicate<String> include) throws Throwable {
+        var catalogs = new java.util.HashMap<String, List<Map<Object, Object>>>();
+        for (var entry : checks.entrySet()) {
+            var target = targets.get(entry.getKey());
+            if (!include.test(target.name())) continue;
+            var rows = catalogs.get(target.name());
+            if (rows == null) {
+                connector.requireActive();
+                rows = readCatalog(connector, target.name());
+                catalogs.put(target.name(), rows);
+            }
+            entry.getValue().accept(mongo(rows, target));
+        }
+        connector.requireActive();
+    }
+
     static List<Map<Object, Object>> readCatalog(PdkConnector connector, String table) throws Throwable {
         if (!Set.of("mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb")
                 .contains(connector.connectorId())) return List.of();
