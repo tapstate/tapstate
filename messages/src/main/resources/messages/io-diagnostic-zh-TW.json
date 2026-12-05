@@ -196,7 +196,7 @@
     "solution": "\u7b49\u5f85\u6e05\u72c0\u614b Stop \u5b8c\u6210\u5f8c\u518d\u91cd\u8a66\u5beb\u5165\u3002"
   },
   "TS0480049": {
-    "message": "Tapstate cannot verify that the earlier shared CDC start for chain {chain} established a source checkpoint.",
-    "solution": "Keep the shared chain and its consumers' progress. Review the earliest pipeline startup logs for this source and ask your deployment administrator to verify the chain checkpoint and retained changes before resuming."
+    "message": "Tapstate \u7121\u6cd5\u78ba\u8a8d\u5171\u7528 CDC \u93c8 {chain} \u5728\u5148\u524d\u555f\u52d5\u6642\u662f\u5426\u5efa\u7acb\u4e86\u4f86\u6e90\u6aa2\u67e5\u9ede\u3002",
+    "solution": "\u8acb\u4fdd\u7559\u5171\u7528\u93c8\u53ca\u5176\u6d88\u8cbb\u8005\u7684\u9032\u5ea6\u3002\u67e5\u770b\u6b64\u4f86\u6e90\u6700\u65e9\u7684\u7ba1\u7dda\u555f\u52d5\u65e5\u8a8c\uff0c\u4e26\u8acb\u90e8\u7f72\u7ba1\u7406\u54e1\u5728\u6062\u5fa9\u524d\u6838\u5be6\u93c8\u7684\u6aa2\u67e5\u9ede\u548c\u5df2\u4fdd\u7559\u7684\u8b8a\u66f4\u3002"
   }
 }
