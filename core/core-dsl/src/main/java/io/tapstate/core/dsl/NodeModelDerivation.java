@@ -172,7 +172,7 @@ public final class NodeModelDerivation {
                     diagnostics.add(diagnostic(step.id(), null, DiagnosticKind.UNKNOWN_OUTPUT,
                             authored.unknownBecause(), step.id(), null));
                 }
-                if (evidence != null) evidence.put(step.id(), NodeModelEvidence.transform(step.body(), authored, resolved.evidence(), join));
+                if (evidence != null) evidence.put(step.id(), NodeModelEvidence.transform(step.id(), step.body(), authored, resolved.evidence(), join));
                 derived.put(step.id(), new NodeDerivation(output, authored, resolved.inputs(), step.body(), inherited, diagnostics));
                 progressed = true;
             }
@@ -183,7 +183,7 @@ public final class NodeModelDerivation {
                     incompleteSources, failures, evidence);
             if (resolved.complete()) {
                 NodeColumns output = NodeColumns.of(view, NodeColumns.merged(resolved.inputs().values()));
-                if (evidence != null) evidence.put(view.id(), NodeModelEvidence.transform(view, output, resolved.evidence(), null));
+                if (evidence != null) evidence.put(view.id(), NodeModelEvidence.transform(view.id(), view, output, resolved.evidence(), null));
                 derived.put(view.id(), new NodeDerivation(output, output, resolved.inputs(), view, false, resolved.diagnostics()));
                 resolvedInputs.put(view.id(), resolved.inputs());
             } else if (!resolved.diagnostics().isEmpty()) {

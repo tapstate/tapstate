@@ -359,6 +359,32 @@ class NodeModelDerivationTest {
         assertThat(result.outputs().get("weaker").uncertainty()).isEqualTo(NodeModelEvidence.Reason.OPERATOR_IDENTITY_UNPROVEN);
     }
 
+    @Test
+    void unwindRequiresTheCompleteParentAndANonNullableUniqueLocatorAcrossEveryExpansion() {
+        var source = source("db", "db", "orders", Map.of("tenant", "STRING NULL", "id", "INT64 NULL",
+                "items", "ARRAY NULL", "children", "ARRAY NULL"));
+        var parent = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("tenant", "id"), true);
+        var graph = pipeline(List.of(SourceRef.bare("db")), List.of(
+                step("lines", new TransformBody.Unwind("items", "idx", false, null, null), "db"),
+                step("renamed", new TransformBody.MapProjection(Map.of("line_no", FieldRule.rename("idx"))), "lines"),
+                step("parts", new TransformBody.Unwind("children", "part_no", false, null, null), "renamed"),
+                step("empty", new TransformBody.Unwind("items", "idx", true, null, null), "db"),
+                step("by_sku", new TransformBody.Unwind("items", "idx", false, "sku", null), "db")));
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(source), Set.of("db"), Map.of(), false,
+                Map.of("db", List.of(parent))).outputs();
+        var expanded = result.get("parts").identities().getFirst();
+        assertThat(expanded.matches(List.of("tenant", "id", "line_no", "part_no"))).isTrue();
+        assertThat(expanded.matches(List.of("tenant", "id", "part_no"))).isFalse();
+        assertThat(expanded.expansions()).containsExactly(new NodeModelEvidence.Expansion("lines", "items", "idx"),
+                new NodeModelEvidence.Expansion("parts", "children", "part_no"));
+        assertThat(result.get("lines").identities().getFirst().matches(List.of("tenant", "id"))).isFalse();
+        assertThat(result.get("empty").identities().getFirst().unavailable()).isEqualTo(NodeModelEvidence.Reason.NULLABILITY_UNPROVEN);
+        var sku = result.get("by_sku");
+        assertThat(sku.identities().getFirst().unavailable()).isEqualTo(NodeModelEvidence.Reason.ELEMENT_UNIQUENESS_UNPROVEN);
+        assertThat(sku.fields().get("sku").nullability()).isEqualTo(NodeModelEvidence.Nullability.MAY_BE_NULL);
+        assertThat(sku.fields().get("sku").presence()).isEqualTo(NodeModelEvidence.Presence.REQUIRED);
+    }
+
     private static NodeModelDerivation.Result derive(PipelineResource graph, List<NodeModelDerivation.SourceNode> sources) {
         return NodeModelDerivation.derive(graph, sources, Set.copyOf(graph.sourceIds()), Map.of(), false);
     }
