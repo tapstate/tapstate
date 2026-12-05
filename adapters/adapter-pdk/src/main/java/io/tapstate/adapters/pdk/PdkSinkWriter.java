@@ -69,7 +69,10 @@ final class PdkSinkWriter implements SinkWriter {
     // What closing this writer does to its connector: stops and closes it, or - where the connector is shared
     // by the writers of one sink - lets go of this writer's hold on it.
     private final Runnable letGo;
-    private final Map<String, TapTable> tableModels = new LinkedHashMap<>();
+
+    /** Immutable references to the resolved PDK descriptors shared by all batches of this stream. */
+    private record TableDescriptors(TapTable structure, TapTable write) { }
+    private final Map<String, TableDescriptors> tableModels = new LinkedHashMap<>();
     // Blocking connector calls must leave the shared async pool available for engine lifecycle callbacks.
     // Publishes worker identity for self-join avoidance; Thread manages its mutable state.
     @SuppressWarnings("java:S3077")
@@ -185,7 +188,7 @@ final class PdkSinkWriter implements SinkWriter {
             for (Map.Entry<String, TargetTable> entry : targets.entrySet()) {
                 TargetTable target = projectedTarget(entry.getKey(), entry.getValue());
                 if (target.hasDeferredDecimal()) continue;
-                TapTable table = tableModel(entry.getKey(), target);
+                TapTable table = tableModel(entry.getKey(), target).structure();
                 if (opening) preparation.prepareAtOpen(target, table);
                 else preparation.prepare(target, table);
             }
@@ -197,11 +200,14 @@ final class PdkSinkWriter implements SinkWriter {
         });
     }
 
-    private TapTable tableModel(String stream, TargetTable target) {
+    private TableDescriptors tableModel(String stream, TargetTable target) {
         return tableModels.computeIfAbsent(stream, ignored -> {
             TapTable resolved = TargetTapTable.build(target);
             connector.resolveTargetTypes(resolved);
-            return resolved;
+            if (target.matchFields() == null) return new TableDescriptors(resolved, resolved);
+            TapTable writeTable = TargetTapTable.buildForWrite(target);
+            connector.resolveTargetTypes(writeTable);
+            return new TableDescriptors(resolved, writeTable);
         });
     }
 
@@ -275,7 +281,7 @@ final class PdkSinkWriter implements SinkWriter {
     private void prepareSnapshotTarget(String stream, TargetTable target) {
         try {
             connector.underLoader(() -> {
-                prepareDeferredTarget(stream, target, tableModel(stream, target));
+                prepareDeferredTarget(stream, target, tableModel(stream, target).structure());
                 return null;
             });
         } catch (TapstateException failure) {
@@ -311,7 +317,7 @@ final class PdkSinkWriter implements SinkWriter {
                     if (!identityPrepared) prepareTargets(false);
                     for (String stream : batch.keys().keySet()) {
                         TargetTable target = projectedTarget(stream, targets.get(stream));
-                        if (target.hasDeferredDecimal()) prepareDeferredTarget(stream, target, tableModel(stream, target));
+                        if (target.hasDeferredDecimal()) prepareDeferredTarget(stream, target, tableModel(stream, target).structure());
                     }
                     batch.keys().forEach((stream, keys) -> PdkMongoIdentityGuard.verify(connector, identities.get(stream), keys));
                 }
@@ -371,10 +377,9 @@ final class PdkSinkWriter implements SinkWriter {
         for (Map.Entry<String, List<TapRecordEvent>> entry : rowsByTable.entrySet()) {
             List<TapRecordEvent> rows = entry.getValue();
             TargetTable target = projectedTarget(entry.getKey(), targets.get(entry.getKey()));
-            TapTable table = target != null
-                    ? tableModel(entry.getKey(), target)
-                    : TargetTapTable.bare(rows.get(0).getTableId());
-            preparation.prepareForWrite(target, table);
+            var models = target == null ? null : tableModel(entry.getKey(), target);
+            TapTable table = models == null ? TargetTapTable.bare(rows.get(0).getTableId()) : models.write();
+            preparation.prepareForWrite(target, models == null ? table : models.structure());
             if (target != null) {
                 // The connector receives both a table model and record events; its write path may
                 // route by the event table id, so both must name the resolved target collection.
@@ -426,7 +431,7 @@ final class PdkSinkWriter implements SinkWriter {
     private TapRecordEvent encode(Envelope env) {
         TargetTable target = projectedTarget(env.src(), targets.get(env.src()));
         var fields = target == null ? Map.<String, io.tapdata.entity.schema.TapField>of()
-                : tableModel(env.src(), target).getNameFieldMap();
+                : tableModel(env.src(), target).write().getNameFieldMap();
         if (target != null && target.hasDeferredDecimal()) {
             return (TapRecordEvent) TapEventCodec.encode(env, connector.conversions(),
                     PdkDeferredDecimal.fields(target, fields, env.before()),

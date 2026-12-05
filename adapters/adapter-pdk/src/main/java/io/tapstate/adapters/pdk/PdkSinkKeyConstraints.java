@@ -102,6 +102,7 @@ final class PdkSinkKeyConstraints {
         if (!identity) return TargetKeyConstraints.unknown();
         boolean generated = target.fields().stream().noneMatch(field -> field.name().equals("_id"));
         var guarded = new HashSet<String>();
+        if (target.matchFields() != null) guarded.addAll(target.matchFields());
         target.fields().stream().filter(io.tapstate.spi.sink.TargetField::primaryKey)
                 .forEach(field -> guarded.add(field.name()));
         target.indexes().stream().filter(io.tapstate.spi.sink.TargetIndex::unique)

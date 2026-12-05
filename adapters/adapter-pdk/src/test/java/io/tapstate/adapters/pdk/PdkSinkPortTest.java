@@ -90,6 +90,32 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void creationAndRepeatedWritesUseTheirOwnKeys(@TempDir Path dir) throws Throwable {
+        var jar = Synthetic.countingSink(dir);
+        var connector = PdkConnector.open("demo", provisioner(jar, "synthetic.CountingSink").resolve("demo"), Map.of());
+        var target = new TargetTable("orders", List.of(new TargetField("native_id", "int", true),
+                new TargetField("number", "int", false)), List.of(), null, List.of("number"));
+        var ddlKeys = new java.util.ArrayList<List<String>>();
+        var writeTables = new java.util.ArrayList<io.tapdata.entity.schema.TapTable>();
+        connector.functions().supportCreateTableV2((context, event) -> {
+            ddlKeys.add(List.copyOf(event.getTable().primaryKeys()));
+            return io.tapdata.pdk.apis.functions.connector.target.CreateTableOptions.create().tableExists(false);
+        });
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            writeTables.add(table);
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(1L, 0L, 0L));
+        }, configWithTarget(target), Map.of("input", target), null)) {
+            var row = Map.<String, Object>of("native_id", 7, "number", 99);
+            await(writer, List.of(Envelope.insert(1L, "input", row, null)));
+            await(writer, List.of(Envelope.delete(2L, "input", row, null)));
+        }
+        assertThat(ddlKeys).containsExactly(List.of("native_id"));
+        assertThat(writeTables).hasSize(2);
+        assertThat(writeTables.get(0).primaryKeys()).containsExactly("number");
+        assertThat(writeTables.get(1)).isSameAs(writeTables.get(0));
+    }
+
+    @Test
     void a_renamed_target_is_used_by_both_the_table_model_and_written_record(@TempDir Path dir) throws Throwable {
         Path jar = Synthetic.countingSink(dir);
         PdkConnector connector = PdkConnector.open("demo", provisioner(jar, "synthetic.CountingSink")

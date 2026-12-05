@@ -206,7 +206,7 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
         return Set.of("mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb").contains(connectorId)
                 && purpose == PipelineNode.Purpose.SYNC && writeMode == WriteMode.UPSERT && ddl != DdlPolicy.APPLY
                 && !targets.isEmpty() && targets.values().stream().allMatch(target -> target.unwindIdentity() == null
-                        && target.fields().stream().anyMatch(io.tapstate.spi.sink.TargetField::primaryKey));
+                        && (target.matchFields() != null || target.fields().stream().anyMatch(io.tapstate.spi.sink.TargetField::primaryKey)));
     }
 
     @Override

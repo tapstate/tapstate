@@ -50,15 +50,29 @@ class TargetModelResolverTest {
 
         var result = TargetModelResolver.syncTargets(inputs, inputs.keySet(), sync, Map.of());
         assertThat(result.get("orders").name()).isEqualTo("archive_orders");
-        assertThat(result.get("orders").fields()).filteredOn(TargetField::primaryKey)
-                .extracting(TargetField::name).containsExactly("tenant", "order_no");
+        assertThat(result.get("orders").fields()).isEqualTo(orders.fields());
+        assertThat(result.get("orders").writeKey()).containsExactly("tenant", "order_no");
         assertThat(result.get("orders").indexes()).isEmpty();
-        assertThat(result.get("customers").fields()).filteredOn(TargetField::primaryKey)
-                .extracting(TargetField::name).containsExactly("customer_no");
+        assertThat(result.get("customers").fields()).isEqualTo(customers.fields());
+        assertThat(result.get("customers").writeKey()).containsExactly("customer_no");
 
         var perTableOnly = new SyncElement("sync_1", "dest", null, rename, null, null, null, null, overrides);
         assertThat(TargetModelResolver.syncTargets(inputs, inputs.keySet(), perTableOnly, Map.of())
                 .get("customers").fields()).isEqualTo(customers.fields());
+    }
+
+    @Test
+    void restoringPhysicalPreparationKeepsTheBindingMatchKey() {
+        var physical = new TargetTable("orders", List.of(new TargetField("id", "bigint", true),
+                new TargetField("number", "bigint", false)));
+        var selected = new SyncElement("sync", "dest", null, null, null, null, null, List.of("number"), null);
+        var planned = TargetModelResolver.syncTargets(Map.of("input", physical), List.of("input"), selected, Map.of()).get("input");
+        var body = io.tapstate.adapters.pdk.PdkSinkPreparations.model(planned).canonical();
+        assertThat(body).isEqualTo(io.tapstate.adapters.pdk.PdkSinkPreparations.model(physical).canonical());
+
+        var restored = StoreBackedDagSource.PdkSinkWriterBinder.restoreLogical(planned, body);
+        assertThat(restored.fields()).isEqualTo(physical.fields());
+        assertThat(restored.writeKey()).containsExactly("number");
     }
 
     @Test

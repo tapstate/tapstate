@@ -964,8 +964,7 @@ final class StoreBackedDagSource implements DagSource {
             if (target == null) {
                 throw previewRefused("the selected output model for stream '" + stream + "' is unresolved");
             }
-            keys.put(stream, target.fields().stream().filter(TargetField::primaryKey)
-                    .map(TargetField::name).toList());
+            keys.put(stream, target.writeKey());
         }
         return Map.copyOf(keys);
     }
@@ -1325,8 +1324,7 @@ final class StoreBackedDagSource implements DagSource {
                 Map<String, SinkTarget> lands = new LinkedHashMap<>();
                 TargetModelResolver.syncTargets(targets, serveStreams, element, sourceIdByTable)
                         .forEach((stream, table) ->
-                                lands.put(stream, new SinkTarget(table.name(), keyColumnsOf(table),
-                                        element.matchFieldsForTable(table.name()).isPresent())));
+                                lands.put(stream, new SinkTarget(table.name(), table.writeKey(), table.matchFields() != null)));
                 sinks.add(new ExecutionShapes.Sink(
                         PipelineDagBuilder.serveVertex(element, index), element.execution(), lands));
             }
@@ -5708,7 +5706,7 @@ final class StoreBackedDagSource implements DagSource {
             java.util.function.UnaryOperator<String> rename=name -> Objects.equals(name,original)?logical:name;
             return new TargetTable(physical.name(),physical.fields().stream().map(field -> new io.tapstate.spi.sink.TargetField(
                     rename.apply(field.name()),field.type(),field.primaryKey(),field.inferredType(),field.numericType(),field.stringType())).toList(),
-                    physical.indexes().stream().map(index -> new io.tapstate.spi.sink.TargetIndex(index.fields().stream().map(rename).toList(),index.unique(),index.constrainsEveryRow())).toList(),identity);
+                    physical.indexes().stream().map(index -> new io.tapstate.spi.sink.TargetIndex(index.fields().stream().map(rename).toList(),index.unique(),index.constrainsEveryRow())).toList(),identity,observed.matchFields());
         }
 
         @Override

@@ -412,7 +412,7 @@ final class TargetModelResolver {
                     Map.of("node", node, "table", table.name(), "field", missing.iterator().next()), null);
         }
         // Selection names the write key. It supplies no new constraint on the output or physical table.
-        return new TargetTable(table.name(), keyedFields(table, fields), table.indexes(), table.unwindIdentity());
+        return new TargetTable(table.name(), table.fields(), table.indexes(), table.unwindIdentity(), fields);
     }
 
     /** Applies one sync element's rename rules to every source table that can reach that sink. */
