@@ -846,7 +846,8 @@ class DraftModelSaveRefreshIT {
         var mapper = tools.jackson.databind.json.JsonMapper.builder().build();
         var graph = mapper.convertValue(payload.get("graph"), PipelineDraft.Graph.class);
         var nodes = new java.util.ArrayList<>(graph.nodes());
-        nodes.set(2, new PipelineDraft.Node("target", "target", "outputdb", "archive_sales", Map.of(), Map.of()));
+        nodes.set(2, new PipelineDraft.Node("target", "target", "outputdb", "archive_sales",
+                Map.of("matchFieldsByTable", Map.of("archive_sales", List.of("_id"))), Map.of()));
         var executable = new PipelineDraft(draft.pipelineId(), 1, 1, PipelineDraft.Mode.DAG, draft.name(), null,
                 new PipelineDraft.Graph(nodes, graph.edges(), graph.viewport()), null, null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
         var pipeline = new io.tapstate.control.core.PipelineDraftCompiler().compile(executable);
