@@ -112,6 +112,10 @@ public final class MongoSchemaStore implements SchemaStore {
      */
     private static final char SEPARATOR = '.';
 
+    @Override public PublicationFeed watchPublications() {
+        return new MongoSchemaPublicationFeed(collection, null);
+    }
+
     @Override
     public void save(DiscoveredSourceModel discovered) {
         Objects.requireNonNull(discovered, "discovered");

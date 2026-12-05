@@ -42,6 +42,23 @@ tags and manual dispatch always retain full CI, including documentation-only
 commits. The routing fixtures run in the planner; workflow shape controls retain
 the full suite and required check names.
 
+## Editable Pipeline models
+
+The app PR/main integration shard runs `DraftModelSaveRefreshIT` against MongoDB.
+The source-swap case counts actual column derivations after saving a draft. The
+affected Filter must run once and the independent Filter must run zero times.
+The HTTP case compares the selected model ID with a Jet sample preview and
+counts database commands for saved, cold and warm queries. It exercises cursor
+continuation on a 130-table source. The Mongo integration shard checks calculation
+lease takeover and retention of current and pending snapshots. Track longer
+running latency trends in Nightly. The PR assertions cover operation counts.
+
+The JS parser and output-model unit tests cover field presence, nullability and
+the output of each emit or return. The draft HTTP case verifies how those fields
+reach a target selector. The e2e shard also runs the existing
+`a-script-reshapes-the-assembled-document` example to verify the actual documents
+written by a script after Nest, including the rewrite produced by a child insert.
+
 ## Hundred-table verification
 
 `AHundredTablesShareTheSinksWritersIT` runs in the default verification inventory.

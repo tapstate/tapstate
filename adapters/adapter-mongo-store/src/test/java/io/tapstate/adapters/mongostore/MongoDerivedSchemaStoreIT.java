@@ -49,6 +49,26 @@ class MongoDerivedSchemaStoreIT {
     }
 
     @Test
+    void legacyHistoryCannotReadOrRemoveEditModelsWithTheSameNodeAndPipeline() {
+        withStore((history, rows) -> {
+            try (var client = MongoClients.create(REPLICA_SET.getReplicaSetUrl())) {
+                var edits = new MongoDraftModelStore(client, client.getDatabase(rows.getNamespace().getDatabaseName())
+                        .getCollection(rows.getNamespace().getCollectionName()));
+                var snapshot = new io.tapstate.spi.store.DraftModelStore.Snapshot("a".repeat(64), "map", "orders",
+                        "archive", "c".repeat(64), 1, "{}");
+                edits.put("sales", snapshot);
+                history.record("sales", "map", Map.of("published", "STRING"), "m", "s", "r");
+                history.pin("sales", "map", 0);
+                edits.put("sales", snapshot);
+                assertThat(history.pinned("sales", "map")).isPresent();
+                assertThat(history.latest("sales", "map").orElseThrow().schema()).containsOnlyKeys("published");
+                history.delete("sales");
+                assertThat(edits.get("sales", java.util.Set.of(snapshot.modelId()))).containsEntry(snapshot.modelId(), snapshot);
+            }
+        });
+    }
+
+    @Test
     void aRecordedDerivationReadsBackEqualThroughRealBson() {
         withStore((store, collection) -> {
             store.record("wide", "widen", columns("order_id", "INT64 NOT NULL", "name", "STRING NULL"),

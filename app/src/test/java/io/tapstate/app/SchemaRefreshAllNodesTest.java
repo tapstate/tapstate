@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.transform.JsOutputAnalysis;
 import io.tapstate.control.core.ApplyService;
 import io.tapstate.control.core.ArtifactDraft;
 import io.tapstate.control.core.ArtifactOutcome;
@@ -10,9 +11,12 @@ import io.tapstate.core.catalog.TapstateCatalog;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.dsl.NodeColumns;
+import io.tapstate.core.dsl.NodeModelDerivation;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.TableRef;
@@ -66,7 +70,7 @@ class SchemaRefreshAllNodesTest {
                   sync: [{ source: views }]
                 """;
         if (script) {
-            pipelineText = pipelineText.replace("transforms:\n", "transforms:\n  - { id: legacy_script, from: orders_src, type: js, script: 'function transform(record) { return record; }' }\n")
+            pipelineText = pipelineText.replace("transforms:\n", "transforms:\n  - { id: legacy_script, from: orders_src, type: js, script: 'function process(record) { return record; }' }\n")
                     .replace("id: mapped, from: orders_src", "id: mapped, from: legacy_script");
         }
         store.artifacts().save(parser.parse(pipelineText));
@@ -75,17 +79,78 @@ class SchemaRefreshAllNodesTest {
         var schemas = new StoreBackedDerivedSchemas(store, audit);
         var source = new StoreBackedDagSource(store);
 
-        schemas.derive("shared_models");
+        DerivedSchema oldPin = null;
+        if (script) {
+            // File the version using the pre-AST derivation and the original history writer.
+            var resource = (PipelineResource) store.artifacts().get("shared_models").orElseThrow();
+            var table = store.schemas().get("orders_src").orElseThrow().model().tables().getFirst();
+            var vertex = new NodeModelDerivation.SourceNode("orders_src.orders", "orders_src", "orders_src",
+                    "orders", "orders", NodeColumns.known(SourceSchemaCopy.columnsOf(table)));
+            var prior = NodeModelDerivation.derive(resource, List.of(vertex), java.util.Set.of("orders_src"),
+                    Map.of(), false).nodes().get("legacy_script");
+            var history = store.derivedSchemas();
+            new StepSchemaRecord(history).record("shared_models", "legacy_script", prior.output(), prior.inputs(),
+                    prior.authored(), prior.inherited());
+            oldPin = history.latest("shared_models", "legacy_script").orElseThrow();
+            history.pin("shared_models", "legacy_script", oldPin.version());
+        }
+        String process = "function process(record) { return record; }";
+        try (var derivation = org.mockito.Mockito.mockStatic(NodeModelDerivation.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+                var parsing = org.mockito.Mockito.mockStatic(JsOutputAnalysis.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+            var answers = new ArrayList<NodeModelDerivation.EvidenceResult>();
+            if (script) {
+                derivation.when(() -> NodeModelDerivation.deriveForRecording(any(), any(), any(), any(),
+                        org.mockito.ArgumentMatchers.anyBoolean(), any(), any())).thenAnswer(call -> {
+                    var answer = (NodeModelDerivation.EvidenceResult) call.callRealMethod();
+                    answers.add(answer);
+                    return answer;
+                });
+            }
+            schemas.derive("shared_models");
+            if (script) {
+                parsing.verify(() -> JsOutputAnalysis.prepare(process));
+                assertThat(answers).singleElement().satisfies(answer -> {
+                    assertThat(answer.outputs().get("legacy_script").identities())
+                            .anyMatch(candidate -> candidate.matches(List.of("id")));
+                    assertThat(answer.outputs().get("mapped").identities())
+                            .anyMatch(candidate -> candidate.matches(List.of("order_no")));
+                });
+            } else {
+                parsing.verifyNoInteractions();
+                derivation.verify(() -> NodeModelDerivation.derive(any(), any(), any(), any(),
+                        org.mockito.ArgumentMatchers.anyBoolean()));
+            }
+        }
         var published = store.derivedSchemas().latest("shared_models", "mapped").orElseThrow();
         assertThat(published.schema()).containsKey("order_no").doesNotContainKey("id");
         var historicalScript = store.derivedSchemas().latest("shared_models", "legacy_script");
-        if (script) assertThat(historicalScript).get().extracting(DerivedSchema::derivedBy).isEqualTo("carried-through-1");
+        if (script) {
+            assertThat(historicalScript).contains(oldPin);
+            assertThat(store.derivedSchemas().pinned("shared_models", "legacy_script")).contains(oldPin);
+            assertThat(historicalScript).get().extracting(DerivedSchema::derivedBy).isEqualTo("carried-through-1");
+            var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+            var saved = (io.tapstate.core.model.PipelineResource) store.artifacts().get("shared_models").orElseThrow();
+            var branch = new io.tapstate.control.core.PipelineDraftCompiler.ModelBranch(saved,
+                    List.of(io.tapstate.core.model.FromRef.literal("legacy_script")), null);
+            var plan = source.forDraftModels(inputs).draftModelOutputs("legacy_script", branch, inputs, null).getFirst();
+            var edit = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(plan.deriveJson().get());
+            assertThat(((Map<?, ?>) edit.get("fieldEvidence")).keySet()).isEqualTo(historicalScript.orElseThrow().schema().keySet());
+            var cases = (Map<?, ?>) ((Map<?, ?>) edit.get("scriptExits")).get("legacy_script");
+            assertThat(((Number) ((Map<?, ?>) cases.get("INSERT")).get("maxEmissions")).intValue()).isOne();
+            schemas.derive("shared_models");
+            assertThat(store.derivedSchemas().latest("shared_models", "legacy_script")).isEqualTo(historicalScript);
+            assertThat(store.derivedSchemas().pinned("shared_models", "legacy_script")).contains(oldPin);
+        }
         assertThat(source.derivedNodesOf("shared_models").get("mapped").columns()).isEqualTo(published.schema());
         assertThat(store.derivedSchemas().latest("shared_models", "mapped")).contains(published);
         assertThat(store.derivedSchemas().pinned("shared_models", "mapped")).isEmpty();
 
         OpenRingGenerations.forSources(store, "orders_src");
-        source.dagFor("shared_models");
+        try (var parsing = org.mockito.Mockito.mockStatic(JsOutputAnalysis.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+            source.dagFor("shared_models");
+            if (script) parsing.verify(() -> JsOutputAnalysis.prepare(process));
+            else parsing.verifyNoInteractions();
+        }
 
         assertThat(store.derivedSchemas().latest("shared_models", "mapped")).contains(published);
         assertThat(store.derivedSchemas().pinned("shared_models", "mapped")).contains(published);

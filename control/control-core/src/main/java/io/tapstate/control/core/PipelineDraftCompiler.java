@@ -57,7 +57,90 @@ public final class PipelineDraftCompiler {
         return draft.mode() == PipelineDraft.Mode.WIZARD ? compileWizard(draft, true) : compileGraph(draft);
     }
 
+    private record WizardInput(String id, String source, String table, List<PipelineDraft.Transform> transforms) {}
+
+    private static List<WizardInput> wizardInputs(PipelineDraft.Wizard wizard) {
+        var inputs = new ArrayList<WizardInput>();
+        var root = wizard.root();
+        if (root != null) inputs.add(new WizardInput(root.id(), root.sourceId(), root.table(), root.preTransforms()));
+        for (var child : wizard.related()) {
+            inputs.add(new WizardInput(child.id(), child.sourceId(), child.table(), child.preTransforms()));
+        }
+        return inputs;
+    }
+
+    /** Compile a root or child up to its last preprocessing step, before Nest consumes it. */
+    public ModelBranch compileWizardRelationModel(PipelineDraft draft, String relationId) {
+        var wizard = Objects.requireNonNull(draft.wizard(), "wizard payload");
+        if (wizard.related().size() > MAX_WIZARD_RELATIONS) throw new IllegalArgumentException("too many wizard relations");
+        var sources = new LinkedHashMap<String, String>();
+        var tables = new LinkedHashSet<String>();
+        var unionSources = new LinkedHashSet<String>();
+        collectUnionBindings(wizard.transforms(), unionSources);
+        WizardInput selected = null;
+        for (var input : wizardInputs(wizard)) {
+            if (input.id().equals(relationId)) {
+                if (selected != null) throw new IllegalArgumentException("duplicate wizard id: " + relationId);
+                selected = input;
+            }
+            if (input.source() != null && !input.source().isBlank()) {
+                sources.put(input.id(), input.source());
+                if (input.table() != null && !input.table().isBlank()) tables.add(input.source() + "." + input.table());
+            }
+            collectUnionBindings(input.transforms(), unionSources);
+        }
+        if (selected == null) throw new IllegalArgumentException("unknown wizard relation: " + relationId);
+        requiredText(selected.source(), "relation source");
+        requiredText(selected.table(), "relation table");
+        var configs = new LinkedHashMap<>(wizard.sourceNodeConfigs());
+        configs.keySet().retainAll(sources.keySet());
+        var binding = sourceBindings(sources, unionSources, configs, Map.of()).get(relationId);
+        var steps = new ArrayList<Step>();
+        var branchSourceIds = new LinkedHashSet<String>();
+        addUnionSources(selected.transforms(), branchSourceIds);
+        String terminal = compileBranch(relationId, binding.binding() + "." + selected.table(),
+                selected.transforms(), new LinkedHashMap<>(), steps, tables);
+        var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft),
+                sourceRefs(Map.of(relationId, binding), branchSourceIds), steps, null, null, null, Map.of());
+        return new ModelBranch(pipeline, List.of(FromRef.literal(terminal)), null);
+    }
+
+    /** Reserve union source names for stable aliases even while a sibling relation is being edited. */
+    private static void collectUnionBindings(List<PipelineDraft.Transform> transforms, Set<String> names) {
+        for (var transform : transforms) {
+            if ("union".equals(transform.type()) && transform.fields().get("from") instanceof List<?> refs) {
+                for (Object ref : refs) {
+                    if (ref instanceof String text && text.indexOf('.') > 0) names.add(text.substring(0, text.indexOf('.')));
+                }
+            }
+        }
+    }
+
+    private record WizardFlow(List<SourceRef> sources, List<Step> steps, String terminal, String rootTable) {
+        PipelineResource pipeline(PipelineDraft draft, ServeBlock serve) {
+            return new PipelineResource(draft.pipelineId(), metadata(draft), sources, steps, null, serve, null, Map.of());
+        }
+    }
+
+    public ModelBranch compileWizardTargetModel(PipelineDraft draft) {
+        var flow = wizardFlow(draft);
+        var output = draft.wizard().output();
+        String target = output == null ? null : firstText(output.config(), "table", "destinationTable");
+        return new ModelBranch(flow.pipeline(draft, null), List.of(FromRef.literal(flow.terminal())),
+                wizardRename(flow.rootTable(), target));
+    }
+
     private PipelineResource compileWizard(PipelineDraft draft, boolean allowIncompleteOutput) {
+        var flow = wizardFlow(draft);
+        var output = draft.wizard().output();
+        ServeBlock serve = allowIncompleteOutput && (output == null
+                || firstText(output.config(), "sourceId", "destinationId", "source") == null
+                || firstText(output.config(), "table", "destinationTable") == null)
+                ? null : compileWizardOutput(output, flow.terminal(), flow.rootTable());
+        return flow.pipeline(draft, serve);
+    }
+
+    private WizardFlow wizardFlow(PipelineDraft draft) {
         PipelineDraft.Wizard wizard = Objects.requireNonNull(draft.wizard(), "wizard payload");
         PipelineDraft.Root root = wizard.root();
         if (root == null) {
@@ -68,17 +151,14 @@ public final class PipelineDraftCompiler {
         validateWizardIds(root, wizard.related());
 
         Map<String, String> inputSources = new LinkedHashMap<>();
-        inputSources.put(root.id(), root.sourceId());
         Set<String> currentInputs = new LinkedHashSet<>();
-        currentInputs.add(root.sourceId() + "." + root.table());
         LinkedHashSet<String> unionSources = new LinkedHashSet<>();
-        addUnionSources(root.preTransforms(), unionSources);
-        for (PipelineDraft.Related related : wizard.related()) {
-            String sourceId = requiredText(related.sourceId(), "related source");
-            String table = requiredText(related.table(), "related table");
-            inputSources.put(related.id(), sourceId);
+        for (var input : wizardInputs(wizard)) {
+            String sourceId = requiredText(input.source(), "related source");
+            String table = requiredText(input.table(), "related table");
+            inputSources.put(input.id(), sourceId);
             currentInputs.add(sourceId + "." + table);
-            addUnionSources(related.preTransforms(), unionSources);
+            addUnionSources(input.transforms(), unionSources);
         }
         addUnionSources(wizard.transforms(), unionSources);
         var bindings = sourceBindings(inputSources, unionSources, wizard.sourceNodeConfigs(), Map.of());
@@ -122,12 +202,12 @@ public final class PipelineDraftCompiler {
             steps.add(step);
             previous = step.id();
         }
-        ServeBlock serve = allowIncompleteOutput && (wizard.output() == null
-                || firstText(wizard.output().config(), "sourceId", "destinationId", "source") == null
-                || firstText(wizard.output().config(), "table", "destinationTable") == null)
-                ? null : compileWizardOutput(wizard.output(), previous, root.table());
-        return new PipelineResource(draft.pipelineId(), metadata(draft),
-                sourceRefs(bindings, unionSources), steps, null, serve, null, Map.of());
+        return new WizardFlow(sourceRefs(bindings, unionSources), steps, previous, root.table());
+    }
+
+    private static RenameSpec wizardRename(String rootTable, String targetTable) {
+        return targetTable == null || targetTable.equals(rootTable)
+                ? null : new RenameSpec(Map.of(rootTable, targetTable), null, null, null);
     }
 
     private static ServeBlock compileWizardOutput(PipelineDraft.Output output, String from, String inputTable) {
@@ -143,8 +223,7 @@ public final class PipelineDraftCompiler {
             throw new IllegalArgumentException("wizard output requires sourceId and table");
         }
         String syncId = wizardSyncId(output.config());
-        RenameSpec rename = inputTable != null && !inputTable.equals(destinationTable)
-                ? new RenameSpec(Map.of(inputTable, destinationTable), null, null, null) : null;
+        RenameSpec rename = wizardRename(inputTable, destinationTable);
         String serveId = "atlas".equals(output.kind()) ? "atlas" : "target";
         return new ServeBlock.Inline(serveId, FromClause.list(FromRef.literal(from)),
                 List.of(new SyncElement(syncId, destinationId,
@@ -156,7 +235,7 @@ public final class PipelineDraftCompiler {
      * The id a wizard's output publishes its sync element under: the one it names, or its destination and
      * table joined. Read by anything that has to find that element in the draft again.
      */
-    static String wizardSyncId(Map<String, Object> config) {
+    public static String wizardSyncId(Map<String, Object> config) {
         String syncId = firstText(config, "syncId");
         if (syncId != null) {
             return syncId;
@@ -459,7 +538,10 @@ public final class PipelineDraftCompiler {
         return value;
     }
 
-    private PipelineResource compileGraph(PipelineDraft draft) {
+    private record GraphInputs(Map<String, PipelineDraft.Node> nodes, Map<String, List<String>> inputs,
+            Map<String, SourceRef> bindings) {}
+
+    private static GraphInputs graphInputs(PipelineDraft draft, boolean requireCompleteEdges) {
         PipelineDraft.Graph graph = Objects.requireNonNull(draft.graph(), "graph payload");
         if (graph.nodes().size() > MAX_GRAPH_NODES) {
             throw new IllegalArgumentException("graph exceeds the maximum node count of " + MAX_GRAPH_NODES);
@@ -483,11 +565,70 @@ public final class PipelineDraftCompiler {
         var bindings = sourceBindings(inputSources, Set.of(), graph.sourceNodeConfigs(), existingAliases);
         Map<String, List<String>> inputs = new LinkedHashMap<>();
         for (PipelineDraft.Edge edge : graph.edges()) {
-            if (!nodes.containsKey(edge.source()) || !nodes.containsKey(edge.target())) {
+            if (requireCompleteEdges && (!nodes.containsKey(edge.source()) || !nodes.containsKey(edge.target()))) {
                 throw new IllegalArgumentException("graph edge references an unknown node: " + edge.id());
             }
             inputs.computeIfAbsent(edge.target(), ignored -> new ArrayList<>()).add(edge.source());
         }
+        return new GraphInputs(nodes, inputs, bindings);
+    }
+
+    /** Node IDs accepted by the authoring model query. A Wizard target has a field selector once it names a table. */
+    public static Set<String> modelNodeIds(PipelineDraft draft) {
+        var ids = new LinkedHashSet<String>();
+        if (draft.mode() == PipelineDraft.Mode.DAG) {
+            draft.graph().nodes().forEach(node -> ids.add(node.id()));
+        } else {
+            var wizard = draft.wizard();
+            if (wizard.root() != null) ids.add(wizard.root().id());
+            wizard.related().forEach(child -> ids.add(child.id()));
+            if (wizard.output() != null && firstText(wizard.output().config(), "table", "destinationTable") != null
+                    && !ids.add(wizardSyncId(wizard.output().config()))) {
+                throw new IllegalArgumentException("duplicate wizard output identity");
+            }
+        }
+        return java.util.Collections.unmodifiableSet(ids);
+    }
+
+    /** A selected node's logical output references and optional destination table mapping. */
+    public record ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename) {
+        public ModelBranch {
+            outputs = List.copyOf(outputs);
+        }
+    }
+
+    /** Compile the selected DAG inputs without opening a target or requiring an unrelated branch to be runnable. */
+    public ModelBranch compileGraphModelBranch(PipelineDraft draft, String nodeId) {
+        return prepareGraphModelBranches(draft).apply(nodeId);
+    }
+
+    public java.util.function.Function<String, ModelBranch> prepareGraphModelBranches(PipelineDraft draft) {
+        var graph = graphInputs(draft, false);
+        return nodeId -> compileGraphModelBranch(draft, graph, nodeId);
+    }
+
+    private ModelBranch compileGraphModelBranch(PipelineDraft draft, GraphInputs graph, String nodeId) {
+        var selected = graph.nodes().get(nodeId);
+        if (selected == null) throw new IllegalArgumentException("unknown graph node: " + nodeId);
+        var steps = new LinkedHashMap<String, Step.Inline>();
+        var outputs = new LinkedHashMap<String, List<String>>();
+        var refs = graphOutputs(nodeId, graph.nodes(), graph.inputs(), outputs, new HashSet<>(), steps, graph.bindings());
+        if (refs.isEmpty()) throw new IllegalArgumentException("node requires an input: " + nodeId);
+        var active = new LinkedHashMap<>(graph.bindings());
+        active.keySet().retainAll(outputs.keySet());
+        var rename = "target".equals(selected.type())
+                ? graphTargetRename(selected, graph.nodes(), graph.inputs(), graph.bindings(), steps) : null;
+        var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft), sourceRefs(active, Set.of()),
+                List.copyOf(steps.values()), null, null, null, Map.of());
+        return new ModelBranch(pipeline, refs.stream().map(PipelineDraftCompiler::graphFromRef).toList(), rename);
+    }
+
+    private PipelineResource compileGraph(PipelineDraft draft) {
+        var graph = draft.graph();
+        var prepared = graphInputs(draft, true);
+        var nodes = prepared.nodes();
+        var bindings = prepared.bindings();
+        var inputs = prepared.inputs();
         Map<String, Step.Inline> steps = new LinkedHashMap<>();
         Map<String, List<String>> outputs = new LinkedHashMap<>();
         Set<String> visiting = new HashSet<>();
@@ -704,6 +845,7 @@ public final class PipelineDraftCompiler {
             throw new IllegalArgumentException("graph contains a cycle at: " + nodeId);
         }
         PipelineDraft.Node node = nodes.get(nodeId);
+        if (node == null) throw new IllegalArgumentException("unknown graph input: " + nodeId);
         List<String> result;
         if ("source".equals(node.type())) {
             requiredNodeText(node.sourceId(), "source id", node.id());

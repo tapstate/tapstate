@@ -14,6 +14,11 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.DerivedSchemaStore;
+import io.tapstate.spi.store.DraftModelStore;
+import io.tapstate.spi.store.DraftModelStore.Output;
+import io.tapstate.spi.store.DraftModelStore.Phase;
+import io.tapstate.spi.store.DraftModelStore.Progress;
+import io.tapstate.spi.store.DraftModelStore.Refresh;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.StorageBinding;
@@ -30,6 +35,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.LinkedHashMap;
@@ -59,6 +65,239 @@ class MongoCacheDerivedSchemaStoreIT {
         var out = new LinkedHashMap<String, String>(); out.put("order.id", "bigint"); out.put("note", type); return out;
     }
     private static void record(DerivedSchemaStore store, String type) { store.record("orders", "source.orders", columns(type), "statement", "sources", "derivation"); }
+
+    @Test void editModelsAreImmutableAndOutsideRuntimeHistoryAndCleanup() {
+        withFixture(f -> {
+            var edits = f.domain.draftModels(BUSINESS, ACTIVE);
+            var first = new DraftModelStore.Snapshot("1".repeat(64), "target", "orders", "archive",
+                    "a".repeat(64), 1, "{\"field\":\"id\"}");
+            var second = new DraftModelStore.Snapshot("2".repeat(64), "target", "returns", "archive",
+                    "b".repeat(64), 1, "{\"field\":\"refund_id\"}");
+            edits.put("orders", first);
+            edits.put("orders", first);
+            edits.put("orders", second);
+            var keys = new java.util.LinkedHashSet<String>();
+            keys.add(first.modelId());
+            for (int i = 0; i < 129; i++) keys.add("%064x".formatted(i));
+            keys.add(second.modelId());
+            assertThat(edits.get("other", keys)).isEmpty();
+            assertThat(f.writer().latest("orders", "target")).isEmpty();
+            record(f.writer(), "text");
+            f.writer().delete("orders");
+            assertThat(edits.get("orders", keys)).containsExactlyInAnyOrderEntriesOf(
+                    Map.of(first.modelId(), first, second.modelId(), second));
+            var changed = new DraftModelStore.Snapshot(first.modelId(), "target", "orders", "archive",
+                    first.inputFingerprint(), 1, "{}");
+            assertCode(() -> edits.put("orders", changed), IoError.DOCUMENT_UNREADABLE);
+            assertThat(edits.get("orders", keys)).containsEntry(first.modelId(), first);
+        });
+    }
+
+    @Test void targetProgressFencesSupersededWorkersAndOnlyPublishesMatchingStoredModels() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var pipeline = "sales";
+            var first = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            var second = new Refresh(2, UUID.randomUUID(), "b".repeat(64));
+            var orders = new Output("warehouse", "archive", "orders");
+            var returns = new Output("warehouse", "archive", "returns");
+            var input = "a".repeat(64);
+            var model = new DraftModelStore.Snapshot("1".repeat(64), orders.node(), orders.stream(), orders.table(), input, 1, "{}");
+            var queued = new Progress(orders, input, UUID.randomUUID(), Phase.QUEUED, null, null, null);
+            var other = new Progress(returns, input, UUID.randomUUID(), Phase.BLOCKED, null, "discovery missing", null);
+            var working = new Progress(orders, input, UUID.randomUUID(), Phase.DERIVING, null, null, Instant.ofEpochMilli(1000));
+            var retry = new Progress(orders, input, UUID.randomUUID(), Phase.DERIVING, null, null, Instant.ofEpochMilli(2000));
+            var done = new Progress(orders, input, UUID.randomUUID(), Phase.READY, model.modelId(), null, null);
+            var failed = new Progress(orders, input, UUID.randomUUID(), Phase.FAILED, null, "late failure", null);
+
+            assertThat(store.begin(pipeline, null, first)).isTrue();
+            assertThat(store.begin(pipeline, null, second)).isFalse();
+            assertThat(store.recordProgress(pipeline, first, null, queued)).isTrue();
+            assertThat(store.recordProgress(pipeline, first, null, other)).isTrue();
+            assertThat(store.recordProgress(pipeline, first, queued.version(), working)).isTrue();
+            assertThat(store.recordProgress(pipeline, first, working.version(), retry)).isTrue();
+            assertThat(store.recordProgress(pipeline, first, working.version(), failed)).isFalse();
+            assertCode(() -> store.recordProgress(pipeline, first, retry.version(), done), IoError.DOCUMENT_UNREADABLE);
+            store.put(pipeline, model);
+            var wrongStream = new Progress(returns, input, UUID.randomUUID(), Phase.READY, model.modelId(), null, null);
+            assertCode(() -> store.recordProgress(pipeline, first, other.version(), wrongStream), IoError.DOCUMENT_UNREADABLE);
+            assertThat(store.recordProgress(pipeline, first, working.version(), done)).isFalse();
+            assertThat(store.recordProgress(pipeline, first, retry.version(), done)).isTrue();
+            assertThat(store.progress(pipeline, first, Set.of())).containsExactlyInAnyOrder(done, other);
+            assertThat(store.progress(pipeline, first, Set.of(returns))).containsExactly(other);
+            assertThat(store.readNodes(pipeline, first.revision(), Set.of(orders.node())).orElseThrow().progress()).containsExactlyInAnyOrder(done, other);
+            assertThat(store.readNodes(pipeline, first.revision(), Set.of("missing")).orElseThrow().progress()).isEmpty();
+            assertThat(store.current("other-pipeline")).isEmpty();
+
+            assertThat(store.begin(pipeline, first, second)).isTrue();
+            assertThat(store.begin(pipeline, second, first)).isFalse();
+            assertThat(store.recordProgress(pipeline, first, done.version(), failed)).isFalse();
+            assertThat(store.progress(pipeline, first, Set.of())).isEmpty();
+            assertThat(store.current(pipeline)).contains(second);
+            assertThat(store.progress(pipeline, second, Set.of())).isEmpty();
+            assertThat(store.recordProgress(pipeline, second, null, done)).isTrue();
+            assertThat(store.progress(pipeline, second, Set.of())).containsExactly(done);
+        });
+    }
+
+    @Test void deletionFencesSameRevisionWorkersAndPrunesOnlySupersededProgressInBoundedPages() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var first = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            var next = new Refresh(2, UUID.randomUUID(), "b".repeat(64));
+            var slot = new Output("target", "archive", "orders");
+            var queued = new Progress(slot, "e".repeat(64), UUID.randomUUID(), Phase.QUEUED, null, null, null);
+            assertThat(store.begin("orders", null, first)).isTrue();
+            assertThat(store.recordProgress("orders", first, null, queued)).isTrue();
+            assertThat(store.begin("other", null, first)).isTrue();
+            assertThat(store.recordProgress("other", first, null, queued)).isTrue();
+            record(f.writer(), "formal");
+            f.writer().pin("orders", "source.orders", 0);
+
+            var old = new Document("_id.kind", "editProgress").append("_id.pipeline", "orders")
+                    .append("_id.generation", first.generation().toString());
+            var original = f.rows().find(old).first();
+            var copies = new java.util.ArrayList<Document>();
+            for (int i = 1; i <= 128; i++) {
+                var key = new Document(original.get("_id", Document.class));
+                key.put("slot", new Document(key.get("slot", Document.class)).append("stream", "orders" + i));
+                copies.add(new Document(original).append("_id", key));
+            }
+            f.rows().insertMany(copies);
+            assertThat(store.retire("orders", 1)).isTrue();
+            var fence = store.current("orders").orElseThrow();
+            assertThat(fence.retired()).isTrue();
+            assertThat(store.begin("orders", fence, first)).isFalse();
+            assertThat(store.recordProgress("orders", first, null, queued)).isFalse();
+            assertThat(store.readNodes("orders", 1, Set.of("target"))).isEmpty();
+            assertThat(store.pruneProgress("orders")).isTrue();
+            assertThat(f.rows().countDocuments(old)).isOne();
+
+            assertThat(store.begin("orders", fence, next)).isTrue();
+            assertThat(store.recordProgress("orders", next, null, queued)).isTrue();
+            assertThat(store.retire("orders", 1)).isTrue();
+            assertThat(store.pruneProgress("orders")).isFalse();
+            assertThat(f.rows().countDocuments(old)).isZero();
+            assertThat(store.current("orders")).contains(next);
+            assertThat(store.progress("orders", next, Set.of())).containsExactly(queued);
+            assertThat(store.progress("other", first, Set.of())).containsExactly(queued);
+            assertThat(f.writer().pinned("orders", "source.orders").orElseThrow().version()).isZero();
+        });
+    }
+
+    @Test void expiryKeepsTheCurrentOrPendingModelAndGivesOlderUndatedSnapshotsAFullPeriod() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var head = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            var next = new Refresh(2, UUID.randomUUID(), "b".repeat(64));
+            var slot = new Output("target", "archive", "orders");
+            var kept = new DraftModelStore.Snapshot("1".repeat(64), "target", "orders", "archive", "a".repeat(64), 1, "{}");
+            var old = new DraftModelStore.Snapshot("2".repeat(64), "target", "orders", "archive", "b".repeat(64), 1, "{}");
+            var undated = new DraftModelStore.Snapshot("3".repeat(64), "target", "orders", "archive", "c".repeat(64), 1, "{}");
+            var ids = Set.of(kept.modelId(), old.modelId(), undated.modelId());
+            assertThat(store.begin("orders", null, head)).isTrue();
+            store.put("orders", kept); store.put("orders", old); store.put("orders", undated);
+            var ready = new Progress(slot, kept.inputFingerprint(), UUID.randomUUID(), Phase.READY, kept.modelId(), null, null);
+            assertThat(store.recordProgress("orders", head, null, ready)).isTrue();
+            assertThat(store.sealManifest("orders", head)).isTrue();
+            f.rows().updateMany(new Document("_id.id", new Document("$in", List.of(kept.modelId(), old.modelId()))),
+                    new Document("$set", new Document("completedAt", Date.from(Instant.EPOCH))));
+            f.rows().updateOne(new Document("_id.id", undated.modelId()), new Document("$unset", new Document("completedAt", "")));
+            record(f.writer(), "formal"); f.writer().pin("orders", "source.orders", 0);
+            assertThat(store.sweepExpired(null)).isNull();
+            assertThat(store.existing("orders", ids)).containsExactlyInAnyOrder(kept.modelId(), undated.modelId());
+            assertThat(f.rows().find(new Document("_id.id", undated.modelId())).first().getDate("completedAt")).isAfter(Date.from(Instant.EPOCH));
+
+            assertThat(store.begin("orders", head, next)).isTrue();
+            store.pruneProgress("orders");
+            store.sweepExpired(null);
+            assertThat(store.existing("orders", ids)).contains(kept.modelId());
+            var queued = new Progress(slot, kept.inputFingerprint(), UUID.randomUUID(), Phase.QUEUED, null, null, null);
+            assertThat(store.recordProgress("orders", next, null, queued)).isTrue();
+            assertThat(store.sealManifest("orders", next)).isTrue();
+            store.sweepExpired(null);
+            assertThat(store.existing("orders", ids)).contains(kept.modelId());
+            assertThat(store.recordProgress("orders", next, queued.version(), ready)).isTrue();
+            assertThat(store.readNodes("orders", 2, Set.of("target")).orElseThrow().models()).containsOnlyKeys(kept.modelId());
+            assertThat(f.writer().pinned("orders", "source.orders").orElseThrow().version()).isZero();
+        });
+    }
+
+    @Test void expiryResumesAfterTheLastInspectedIdentityAndSkipsAnotherCacheOwner() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var ids = new java.util.LinkedHashSet<String>();
+            var exemplar = new DraftModelStore.Snapshot("0".repeat(64), "target", "orders", "archive", "f".repeat(64), 1, "{}");
+            store.put("orders", exemplar);
+            var original = f.rows().find(new Document("_id.id", exemplar.modelId())).first();
+            var older = Date.from(Instant.EPOCH);
+            f.rows().updateOne(new Document("_id", original.get("_id")), new Document("$set", new Document("completedAt", older)));
+            var copies = new java.util.ArrayList<Document>();
+            for (int i = 1; i < 130; i++) {
+                String id = "%064x".formatted(i);
+                ids.add(id);
+                copies.add(new Document(original).append("_id", new Document(original.get("_id", Document.class)).append("id", id))
+                        .append("completedAt", older));
+            }
+            var otherOwner = new Document(original.get("cacheScope", Document.class)).append("cacheIncarnation", "other-cache");
+            var foreign = new Document(original.get("_id", Document.class)).append("owner", otherOwner);
+            copies.add(new Document(original).append("_id", foreign).append("cacheScope", otherOwner).append("completedAt", older));
+            f.rows().insertMany(copies);
+            var next = store.sweepExpired(null);
+            assertThat(next).isNotNull();
+            assertThat(store.existing("orders", ids)).hasSize(2);
+            assertThat(store.sweepExpired(next)).isNull();
+            assertThat(store.existing("orders", ids)).isEmpty();
+            assertThat(f.rows().countDocuments(new Document("_id", foreign))).isOne();
+        });
+    }
+
+    @Test void retiredPayloadCleanupRejectsAnOldClaimAndPreservesAnAlreadyArrivedNewCandidate() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            String old = "5".repeat(64), upcoming = "6".repeat(64);
+            var attempt = UUID.randomUUID();
+            var newerAttempt = UUID.randomUUID();
+            var duration = Duration.ofMinutes(1);
+            var payload = new DraftModelStore.Snapshot(upcoming, "target", "orders", "archive", "e".repeat(64), 1, "{}");
+            assertThat(store.claim("orders", 1, old, attempt, duration)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(store.retire("orders", 1)).isTrue();
+            assertThat(store.claim("orders", 1, old, UUID.randomUUID(), duration)).isEqualTo(DraftModelStore.Claim.SUPERSEDED);
+            assertThat(store.claim("orders", 2, upcoming, newerAttempt, duration)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(store.complete("orders", payload, newerAttempt)).isTrue();
+            store.pruneProgress("orders");
+            assertThat(f.rows().countDocuments(new Document("_id.id", old))).isZero();
+            assertThat(store.get("orders", Set.of(upcoming))).containsEntry(upcoming, payload);
+            assertThat(store.complete("orders", new DraftModelStore.Snapshot(old, "target", "orders", "archive",
+                    "a".repeat(64), 1, "{}"), attempt)).isFalse();
+        });
+    }
+
+    @Test void sharedDraftCalculationsAdmitOneWorkerAndFenceExpiredAttempts() {
+        withFixture(f -> {
+            var one = f.domain.draftModels(BUSINESS, ACTIVE);
+            var two = f.domain.draftModels(BUSINESS, ACTIVE);
+            var snapshot = new DraftModelStore.Snapshot("4".repeat(64), "target", "orders", "directory", "a".repeat(64), 1, "{}");
+            String id = snapshot.modelId();
+            UUID first = UUID.randomUUID(), second = UUID.randomUUID();
+            var lease = Duration.ofMinutes(2);
+            assertThat(one.claim("p", 1, id, first, lease)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(two.claim("p", 1, id, second, lease)).isEqualTo(DraftModelStore.Claim.BUSY);
+            assertThat(two.get("p", Set.of(id))).isEmpty();
+            assertThat(two.existing("p", Set.of(id))).isEmpty();
+            assertThat(two.complete("p", snapshot, second)).isFalse();
+            // A crashed worker cannot release its slot. Move only its existing expiry into the past.
+            assertThat(f.rows().updateOne(new Document("calculation.attempt", first.toString()),
+                    new Document("$set", new Document("calculation.until", Date.from(Instant.EPOCH)))).getMatchedCount()).isOne();
+            assertThat(two.claim("p", 1, id, second, lease)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(one.complete("p", snapshot, first)).isFalse();
+            assertThat(one.release("p", id, first)).isFalse();
+            assertThat(two.complete("p", snapshot, second)).isTrue();
+            assertThat(one.claim("p", 1, id, first, lease)).isEqualTo(DraftModelStore.Claim.READY);
+            assertThat(two.release("p", id, second)).isFalse();
+            assertThat(one.get("p", Set.of(id))).containsEntry(id, snapshot);
+        });
+    }
 
     @Test void aStartupBatchPinsTheVersionsItRecords() {
         withFixture(f -> {

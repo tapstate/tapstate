@@ -25,6 +25,37 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class NodeModelDerivationTest {
     @Test
+    void editedBranchReusesTheOtherInputAtAUnion() {
+        var sources = List.<SourceRef>of(SourceRef.bare("left"), SourceRef.bare("right"));
+        var pipeline = pipeline(sources, List.of(
+                step("sales", new TransformBody.Filter("true"), "left"),
+                step("contacts", new TransformBody.Filter("true"), "right"),
+                step("merged", new TransformBody.Union(), "sales", "contacts")));
+        var before = source("left", "left", "orders", Map.of("id", "INT64 NOT NULL"));
+        var after = source("left", "left", "returns", Map.of("refund", "INT64 NOT NULL"));
+        var right = source("right", "right", "people", Map.of("email", "STRING NOT NULL"));
+        var original = derive(pipeline, List.of(before, right));
+        var edit = NodeModelDerivation.prepareEdit(pipeline, List.of(after, right), Set.of("left", "right"));
+        var affected = edit.affectedBy(Set.of(after.key()));
+        assertThat(affected).containsExactlyInAnyOrder(after.key(), "sales", "merged");
+
+        var terminal = edit.streamDependencies(List.of(FromRef.literal("merged")));
+        assertThat(terminal.apply(after.stream())).containsExactlyInAnyOrder(after.key(), "sales", "merged");
+        assertThat(terminal.apply(right.stream())).containsExactlyInAnyOrder(right.key(), "contacts", "merged");
+        assertThat(terminal.apply("deleted-table")).isEmpty();
+
+        var reuse = Map.of("contacts", original.nodes().get("contacts"));
+        var refreshed = edit.derive(affected, reuse, Map.of(), false);
+        assertThat(refreshed.models()).containsOnlyKeys("sales", "merged");
+        assertThat(refreshed.models().get("merged"))
+                .isEqualTo(derive(pipeline, List.of(after, right)).models().get("merged"));
+        assertThat(refreshed.models().get("merged").columns()).containsKeys("refund", "email").doesNotContainKey("id");
+        assertThat(edit.derive(affected, Map.of(), Map.of(), false).unresolvedBranches()).containsKey("merged");
+        assertThatThrownBy(() -> edit.derive(Set.of("contacts"), reuse, Map.of(), false))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void derivesAUnionFromCapturedModelsWhileOnlyTheMissingBranchIsUnresolved() {
         var graph = pipeline(List.of(SourceRef.bare("left"), SourceRef.bare("right"), SourceRef.bare("missing")),
                 List.of(step("union", new TransformBody.Union(), "left.orders", "right.orders"),
@@ -163,10 +194,20 @@ class NodeModelDerivationTest {
         var node = derive(graph, List.of(left, right));
         assertThat(node.models().get("union").columns()).containsEntry("amount", "DECIMAL NULL").containsEntry("name", "STRING NULL");
 
-        var leftResult = NodeModelDerivation.streamInputs(graph, List.of(left, right), Set.of("left", "right"),
-                left.stream(), left.model(), FromClause.list(FromRef.literal("renamed")));
-        var rightResult = NodeModelDerivation.streamInputs(graph, List.of(left, right), Set.of("left", "right"),
-                right.stream(), right.model(), FromClause.list(FromRef.literal("renamed")));
+        var sources = List.of(left, right);
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        var counted = new java.util.AbstractList<NodeModelDerivation.SourceNode>() {
+            @Override public NodeModelDerivation.SourceNode get(int index) {
+                reads.incrementAndGet();
+                return sources.get(index);
+            }
+            @Override public int size() { return sources.size(); }
+        };
+        var models = NodeModelDerivation.prepareStreams(graph, counted, Set.of("left", "right"));
+        var terminal = FromClause.list(FromRef.literal("renamed"));
+        var leftResult = models.inputs(left.stream(), left.model(), terminal);
+        var rightResult = models.inputs(right.stream(), right.model(), terminal);
+        assertThat(reads.get()).isEqualTo(sources.size());
         assertThat(leftResult.inputs()).hasSize(1);
         assertThat(leftResult.inputs().get("0").columns()).containsExactlyInAnyOrderEntriesOf(
                 Map.of("order_no", "INT64 NOT NULL", "amount", "DECIMAL NULL"));
@@ -248,6 +289,171 @@ class NodeModelDerivationTest {
         assertThat(result.unresolvedBranches()).isEmpty();
         assertThat(result.nodes().get("nested").inputs()).containsOnlyKeys("r");
         assertThat(result.models().get("nested").columns()).containsOnlyKeys("id");
+    }
+
+    @Test
+    void orderedSourceIdentityFollowsDirectCopiesButNeverShrinksOrRevivesAfterReplacement() {
+        var orders = source("db", "db", "orders", Map.of("tenant", "STRING NULL", "id", "INT64 NULL",
+                "email", "STRING NULL", "code", "STRING NOT NULL"));
+        var graph = pipeline(List.of(SourceRef.bare("db")), List.of(
+                step("rename", new TransformBody.MapProjection(Map.of("order_no", FieldRule.rename("id"),
+                        "other_alias", FieldRule.rename("id"))), "db"),
+                step("filtered", new TransformBody.Filter("true"), "rename"),
+                step("replaced", new TransformBody.MapProjection(Map.of("order_no", FieldRule.computed("after.order_no + 1"),
+                        "other_alias", FieldRule.drop())), "filtered"),
+                step("again", new TransformBody.MapProjection(Map.of("id", FieldRule.rename("order_no"))), "replaced")));
+        var primary = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("tenant", "id"), true);
+        var nullable = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, List.of("email"), true);
+        var partial = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, List.of("code"), false);
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(orders), Set.of("db"), Map.of(), false,
+                Map.of("db", List.of(primary, nullable, partial)));
+        var filtered = result.outputs().get("filtered");
+        assertThat(filtered.fields()).containsKeys("tenant", "order_no", "other_alias").doesNotContainKey("id");
+        assertThat(filtered.fields().get("order_no").origin()).isEqualTo(new NodeModelEvidence.Origin("db", "orders", "id"));
+        var identity = filtered.identities().getFirst();
+        assertThat(identity.matches(List.of("tenant", "order_no"))).isTrue();
+        assertThat(identity.matches(List.of("tenant", "other_alias"))).isTrue();
+        assertThat(identity.matches(List.of("other_alias", "tenant"))).isFalse();
+        assertThat(identity.matches(List.of("tenant"))).isFalse();
+        assertThat(filtered.identities().get(1).unavailable()).isEqualTo(NodeModelEvidence.Reason.NULLABILITY_UNPROVEN);
+        assertThat(filtered.identities().get(2).unavailable()).isEqualTo(NodeModelEvidence.Reason.PARTIAL_OR_UNVERIFIED_INDEX);
+        var rewritten = result.outputs().get("again");
+        assertThat(rewritten.fields().get("id").origin()).isNull();
+        assertThat(rewritten.fields().get("tenant").origin().field()).isEqualTo("tenant");
+        assertThat(rewritten.identities().getFirst().unavailable()).isEqualTo(NodeModelEvidence.Reason.INCOMPLETE_COMPONENTS);
+        assertThat(rewritten.identities().getFirst().matches(List.of("tenant", "id"))).isFalse();
+        assertThat(result.derivation()).isEqualTo(derive(graph, List.of(orders)));
+    }
+
+    @Test
+    void identityAndFieldEvidenceCannotPassThroughAnUnknownScriptOrCombineIndependentSources() {
+        var one = source("one", "one", "orders", Map.of("id", "INT64 NOT NULL"));
+        var two = source("two", "two", "other", Map.of("id", "INT64 NOT NULL", "discount", "INT64 NULL"));
+        var primary = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var graph = pipeline(List.of(SourceRef.bare("one"), SourceRef.bare("two")), List.of(
+                step("combined", new TransformBody.Union(), "one", "two"),
+                step("js", new TransformBody.Js("function process(r) { return r; }"), "one"),
+                step("later", new TransformBody.MapProjection(Map.of("renamed", FieldRule.rename("id"))), "js")));
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(one, two), Set.of("one", "two"), Map.of(), false,
+                Map.of("one", List.of(primary), "two", List.of(primary)));
+        assertThat(result.outputs().get("combined").fields().get("discount").presence()).isEqualTo(NodeModelEvidence.Presence.CONDITIONAL);
+        assertThat(result.outputs().get("combined").fields().get("id").presence()).isEqualTo(NodeModelEvidence.Presence.REQUIRED);
+        assertThat(result.outputs().get("combined").fields().get("id").origin()).isNull();
+        assertThat(result.outputs().get("combined").identities()).isEmpty();
+        assertThat(result.outputs().get("combined").uncertainty()).isEqualTo(NodeModelEvidence.Reason.MULTIPLE_INPUTS);
+        assertThat(result.outputs().get("later").fields()).isEmpty();
+        assertThat(result.outputs().get("later").uncertainty()).isEqualTo(NodeModelEvidence.Reason.UNKNOWN_OUTPUT);
+    }
+
+    @Test
+    void aSelfJoinCannotReplaceTheFactIdentityWithItsDimensionsIdenticallyNamedKey() {
+        String sql = "SELECT f.active AS fact_flag, d.active AS dim_flag, f.id AS row_id "
+                + "FROM f LEFT JOIN d ON f.id = d.id";
+        var schema = List.of(new SourceColumn("id", TapstateType.INT64, false),
+                new SourceColumn("active", TapstateType.BOOLEAN, false));
+        var compiled = SqlFrontEnd.derive(sql, List.of(new SourceTable("f", schema), new SourceTable("d", schema)));
+        var join = Step.inline("joined", FromClause.aliases(Map.of("f", FromRef.literal("source"),
+                "d", FromRef.literal("source"))), new TransformBody.Join(JoinEngine.BUILTIN, sql), null);
+        var graph = pipeline(List.of(SourceRef.bare("source")), List.of(join,
+                step("project", new TransformBody.MapProjection(Map.of("fact_flag", FieldRule.drop())), "joined")));
+        var source = source("source", "source", "flags", Map.of("id", "INT64 NOT NULL", "active", "BOOLEAN NOT NULL"));
+        var flag = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("active"), true);
+        var numeric = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, List.of("id"), true);
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(source), Set.of("source"),
+                Map.of("joined", compiled), false, Map.of("source", List.of(flag, numeric)));
+        var joined = result.outputs().get("joined");
+        assertThat(joined.identities().getFirst().matches(List.of("fact_flag"))).isTrue();
+        assertThat(joined.identities().getFirst().matches(List.of("dim_flag"))).isFalse();
+        assertThat(joined.fields().get("dim_flag").nullability()).isEqualTo(NodeModelEvidence.Nullability.MAY_BE_NULL);
+        assertThat(joined.identities().get(1).matches(List.of("row_id"))).isFalse();
+        assertThat(result.outputs().get("project").identities().getFirst().matches(List.of("dim_flag"))).isFalse();
+    }
+
+    @Test
+    void embeddedChildKeyNeverBecomesRootIdentityAndMapSeesTheRenderedArray() {
+        var root = source("orders", "sales", "orders", Map.of("tenant", "STRING NULL", "id", "INT64 NULL"));
+        var child = source("lines", "sales_child", "lines", Map.of("id", "INT64 NULL", "order_id", "INT64 NULL"));
+        var rootKey = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("tenant", "id"), true);
+        var lineKey = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var embed = new io.tapstate.core.model.Embed("child", Map.of("id", "order_id"), io.tapstate.core.model.EmbedAs.ARRAY,
+                "items", List.of("id"), null, null, null, List.of());
+        var from = FromClause.aliases(Map.of("parent", FromRef.literal("orders"), "child", FromRef.literal("lines")));
+        var nested = Step.inline("nested", from,
+                new TransformBody.Nest(null, null, new NestRoot("parent", null, null, null, List.of(embed))), null);
+        var incomplete = Step.inline("weaker", from,
+                new TransformBody.Nest(null, null, new NestRoot("parent", List.of("id"), null, null, List.of(embed))), null);
+        var graph = pipeline(List.of(SourceRef.bare("orders"), SourceRef.bare("lines")), List.of(nested, incomplete,
+                step("project", new TransformBody.MapProjection(Map.of("order_no", FieldRule.rename("id"),
+                        "order_lines", FieldRule.rename("items"))), "nested")));
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(root, child), Set.of("orders", "lines"), Map.of(), false,
+                Map.of("orders", List.of(rootKey), "lines", List.of(lineKey)));
+        var document = result.outputs().get("nested");
+        assertThat(document.identities()).hasSize(1);
+        assertThat(document.identities().getFirst().matches(List.of("tenant", "id"))).isTrue();
+        assertThat(document.fields().get("items").type()).isEqualTo(TapstateType.ARRAY);
+        assertThat(document.fields().get("items").presence()).isEqualTo(NodeModelEvidence.Presence.REQUIRED);
+        var afterMap = result.outputs().get("project");
+        assertThat(afterMap.fields()).containsOnlyKeys("tenant", "order_no", "order_lines");
+        assertThat(afterMap.fields().get("order_lines").type()).isEqualTo(TapstateType.ARRAY);
+        assertThat(afterMap.identities().getFirst().matches(List.of("tenant", "order_no"))).isTrue();
+        assertThat(result.outputs().get("weaker").identities()).isEmpty();
+        assertThat(result.outputs().get("weaker").uncertainty()).isEqualTo(NodeModelEvidence.Reason.OPERATOR_IDENTITY_UNPROVEN);
+    }
+
+    @Test
+    void unwindRequiresTheCompleteParentAndANonNullableUniqueLocatorAcrossEveryExpansion() {
+        var source = source("db", "db", "orders", Map.of("tenant", "STRING NULL", "id", "INT64 NULL",
+                "items", "ARRAY NULL", "children", "ARRAY NULL"));
+        var parent = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("tenant", "id"), true);
+        var graph = pipeline(List.of(SourceRef.bare("db")), List.of(
+                step("lines", new TransformBody.Unwind("items", "idx", false, null, null), "db"),
+                step("renamed", new TransformBody.MapProjection(Map.of("line_no", FieldRule.rename("idx"))), "lines"),
+                step("parts", new TransformBody.Unwind("children", "part_no", false, null, null), "renamed"),
+                step("empty", new TransformBody.Unwind("items", "idx", true, null, null), "db"),
+                step("by_sku", new TransformBody.Unwind("items", "idx", false, "sku", null), "db")));
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(source), Set.of("db"), Map.of(), false,
+                Map.of("db", List.of(parent))).outputs();
+        var expanded = result.get("parts").identities().getFirst();
+        assertThat(expanded.matches(List.of("tenant", "id", "line_no", "part_no"))).isTrue();
+        assertThat(expanded.matches(List.of("tenant", "id", "part_no"))).isFalse();
+        assertThat(expanded.expansions()).containsExactly(new NodeModelEvidence.Expansion("lines", "items", "idx"),
+                new NodeModelEvidence.Expansion("parts", "children", "part_no"));
+        assertThat(result.get("lines").identities().getFirst().matches(List.of("tenant", "id"))).isFalse();
+        assertThat(result.get("empty").identities().getFirst().unavailable()).isEqualTo(NodeModelEvidence.Reason.NULLABILITY_UNPROVEN);
+        var sku = result.get("by_sku");
+        assertThat(sku.identities().getFirst().unavailable()).isEqualTo(NodeModelEvidence.Reason.ELEMENT_UNIQUENESS_UNPROVEN);
+        assertThat(sku.fields().get("sku").nullability()).isEqualTo(NodeModelEvidence.Nullability.MAY_BE_NULL);
+        assertThat(sku.fields().get("sku").presence()).isEqualTo(NodeModelEvidence.Presence.REQUIRED);
+    }
+
+    @Test
+    void selectedStreamKeepsItsOwnEvidenceAndTwoRoutesOfThatSameStreamCannotClaimUniqueness() {
+        var left = source("a", "sales", "orders", Map.of("id", "INT64 NOT NULL", "amount", "DECIMAL NULL"));
+        var right = source("b", "sales", "contacts", Map.of("id", "STRING NOT NULL", "phone", "STRING NULL"));
+        var graph = pipeline(List.of(SourceRef.bare("a"), SourceRef.bare("b")), List.of(
+                step("a_only", new TransformBody.Filter("true"), "a"),
+                step("b_only", new TransformBody.Filter("true"), "b"),
+                step("union", new TransformBody.Union(), "a_only", "b_only"),
+                step("out", new TransformBody.MapProjection(Map.of("external", FieldRule.rename("id"))), "union"),
+                step("again", new TransformBody.Union(), "out", "a_only")));
+        var captured = NodeModelDerivation.prepareEvidenceStreams(graph, List.of(left, right), Set.of("a", "b"));
+        var key = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var terminal = FromClause.list(FromRef.literal("out"));
+        for (var source : List.of(left, right)) {
+            var origin = new NodeModelDerivation.StreamOutput(source.model(), NodeModelEvidence.source(source, List.of(key)));
+            var result = captured.inputs(source.stream(), origin, terminal);
+            assertThat(result.resolutionFailures()).isEmpty();
+            var output = result.merged();
+            assertThat(output.columns()).isEqualTo(NodeModelDerivation.streamInputs(graph, List.of(left, right),
+                    Set.of("a", "b"), source.stream(), source.model(), terminal).inputs().get("0"));
+            assertThat(output.evidence().identities().getFirst().matches(List.of("external"))).isTrue();
+            assertThat(output.evidence().fields().get("external").origin().table()).isEqualTo(source.table());
+            if (source == left) {
+                var duplicate = captured.inputs(source.stream(), origin, FromClause.list(FromRef.literal("again"))).merged();
+                assertThat(duplicate.evidence().identities()).isEmpty();
+                assertThat(duplicate.evidence().uncertainty()).isEqualTo(NodeModelEvidence.Reason.MULTIPLE_INPUTS);
+            }
+        }
     }
 
     private static NodeModelDerivation.Result derive(PipelineResource graph, List<NodeModelDerivation.SourceNode> sources) {

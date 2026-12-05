@@ -1,6 +1,10 @@
 [
   {"module": "e2e", "class": "io.tapstate.app.AStorageTestExplainsItsOriginalFailureIT", "method": "authenticationAndPermissionsHaveDifferentEvidenceForTheSameSetup"},
   {"module": "e2e", "class": "io.tapstate.e2e.AuthoringRequiresItsOriginalGlobalScopeIT"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStoreIT", "method": "sharedDraftCalculationsAdmitOneWorkerAndFenceExpiredAttempts"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStoreIT", "method": "expiryKeepsTheCurrentOrPendingModelAndGivesOlderUndatedSnapshotsAFullPeriod"},
+  {"module": "app", "class": "io.tapstate.app.DraftModelSaveRefreshIT"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSchemaStoreIT", "method": "discoveryFeedOnlyEmitsPublishedEnvelopesForTheCurrentCacheOwner"},
   {"module": "app", "class": "io.tapstate.app.AlertNotificationPlannerIT", "method": "aLongCloudEpisodeSendsFaultAndRecoveryEmail"},
   {"module": "app", "class": "io.tapstate.app.CloudClusterContextCarriesTheCurrentEgressAddressIT"},
   {"module": "app", "class": "io.tapstate.app.PipelineLaunchLatencyIT", "method": "nativeLaunchStagesKeepTheirRequestCostsVisible"},
@@ -61,6 +65,7 @@
   {"module": "e2e", "class": "io.tapstate.e2e.AHundredTablesShareTheSinksWritersIT"},
   {"module": "e2e", "class": "io.tapstate.e2e.PublishedExamplesIT", "example": "examples/the-snapshot-half-reaches-the-target/spec.e2e.yml"},
   {"module": "e2e", "class": "io.tapstate.e2e.PublishedExamplesIT", "example": "examples/a-cdc-only-pipeline-carries-its-changes/spec.e2e.yml"},
+  {"module": "e2e", "class": "io.tapstate.e2e.PublishedExamplesIT", "example": "examples/a-script-reshapes-the-assembled-document/spec.e2e.yml"},
   {"module": "e2e", "class": "io.tapstate.e2e.RealDummyPipelineIT", "method": "publishedDummyRunsThroughTheCli"},
   {"module": "app", "class": "io.tapstate.app.NativeReadReconnectIT"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAlertReceiverStoreIT", "method": "aMatchedButUnchangedKeyRowCannotAuthorizeReceiverUse"},

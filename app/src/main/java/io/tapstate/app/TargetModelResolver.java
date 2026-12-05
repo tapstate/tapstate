@@ -2,6 +2,8 @@ package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.PipelineConnectorNodes;
+import io.tapstate.core.dsl.NodeModelDerivation;
+import io.tapstate.core.dsl.NodeModelEvidence;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.SourceResource;
@@ -134,7 +136,7 @@ final class TargetModelResolver {
      * A discovered model's tables by name, first of a repeated name winning - which is the one the
      * per-table search this replaces would have found.
      */
-    private static Map<String, SourceTable> tablesByName(SourceModel discovered) {
+    static Map<String, SourceTable> tablesByName(SourceModel discovered) {
         Map<String, SourceTable> byName = new LinkedHashMap<>();
         if (discovered != null) {
             discovered.tables().forEach(table -> byName.putIfAbsent(table.name(), table));
@@ -186,6 +188,26 @@ final class TargetModelResolver {
             }
         }
         return new TargetTable(source.name(), fields, indexes);
+    }
+
+    /** Only facts in the captured physical table can establish source identity for an edited stream. */
+    static NodeModelDerivation.StreamOutput capturedSourceOutput(NodeModelDerivation.SourceNode source, SourceTable physical) {
+        if (!source.table().equals(physical.name())) throw new IllegalArgumentException("source model belongs to a different table");
+        return new NodeModelDerivation.StreamOutput(source.model(), NodeModelEvidence.source(source, sourceConstraints(physical)));
+    }
+
+    static List<NodeModelEvidence.SourceIdentity> sourceConstraints(SourceTable physical) {
+        var constraints = new ArrayList<NodeModelEvidence.SourceIdentity>();
+        var primary = physical.primaryKey();
+        if (!primary.isEmpty()) constraints.add(new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, primary, true));
+        for (var index : physical.indexes()) {
+            if (!index.unique() || index.fields().isEmpty() || index.fields().equals(primary)
+                    || new java.util.HashSet<>(index.fields()).size() != index.fields().size()) continue;
+            var normalized = discoveredIndex(index);
+            constraints.add(new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, index.fields(),
+                    normalized.unique() && normalized.constrainsEveryRow()));
+        }
+        return List.copyOf(constraints);
     }
 
     /**
