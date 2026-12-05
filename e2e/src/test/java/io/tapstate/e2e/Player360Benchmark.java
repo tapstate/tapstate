@@ -215,13 +215,15 @@ final class Player360Benchmark {
             outcome.put("backlog_growth", growth);
             outcome.put("latency_held", latencyHeld);
             outcome.put("backlog_held", backlogHeld);
-            outcome.put("held", latencyHeld && backlogHeld);
+            // A step that did not offer its rate says nothing about whether that rate is held.
+            boolean driven = Boolean.TRUE.equals(outcome.get("pressure_within_tolerance"));
+            outcome.put("held", driven && latencyHeld && backlogHeld);
             results.add(outcome);
-            if (formal && !Boolean.TRUE.equals(outcome.get("pressure_within_tolerance"))) {
+            if (formal && !driven) {
                 throw new BenchmarkRunIT.Unverified("Source pressure did not reach 98% of the step rate " + rate);
             }
-            if (results.size() == 1) recordFloorLatency(evidence, step, latency);
-            if (!latencyHeld || !backlogHeld) break;
+            if (results.size() == 1) recordFloorLatency(evidence, step, latency, driven);
+            if (!driven || !latencyHeld || !backlogHeld) break;
             maxHeld = rate;
         }
         evidence.result.put("max_held_events_per_second", maxHeld);
@@ -231,7 +233,7 @@ final class Player360Benchmark {
     }
 
     private static void recordFloorLatency(BenchmarkRunIT.Evidence evidence, Load.Step step,
-            Map<String, Object> latency) {
+            Map<String, Object> latency, boolean driven) {
         // The first step is offered at a rate every supported build holds, so its tail is comparable across runs.
         var reading = new LinkedHashMap<String, Object>();
         reading.put("rate", step.evidence().get("rate"));
@@ -239,7 +241,10 @@ final class Player360Benchmark {
         reading.put("samples", latency.get("samples"));
         reading.put("unobserved", latency.get("unobserved"));
         Object p95 = latency.get("p95_nanos");
-        if (Objects.equals(latency.get("unobserved"), 0) && p95 instanceof Long nanos) {
+        if (!driven) {
+            reading.put("status", "insufficient");
+            reading.put("reason", "The first step did not reach 98% of its offered rate");
+        } else if (Objects.equals(latency.get("unobserved"), 0) && p95 instanceof Long nanos) {
             reading.put("status", "eligible");
             reading.put("p50Nanos", latency.get("p50_nanos"));
             reading.put("p95Nanos", nanos);
