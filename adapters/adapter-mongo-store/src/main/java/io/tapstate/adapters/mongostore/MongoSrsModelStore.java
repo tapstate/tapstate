@@ -879,7 +879,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
     void checkRing(ClientSession session, String ring) {
         checkRing(session, ring, null);
     }
-    void checkRing(ClientSession session, String ring, MongoSrsReadFacts facts) {
+    Document checkRing(ClientSession session, String ring, MongoSrsReadFacts facts) {
         var control = contexts.firstOnRing(session, ring, facts);
         Document chain;
         if (control != null) {
@@ -910,6 +910,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
                 throw missing;
             }
         }
+        return bounds;
     }
 
     /** Trimming historical rows belongs to the chain's current original capture tenure. */

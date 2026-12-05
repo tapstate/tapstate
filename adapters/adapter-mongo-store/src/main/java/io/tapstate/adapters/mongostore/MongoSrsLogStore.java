@@ -658,9 +658,14 @@ public final class MongoSrsLogStore implements SrsLogStore {
         return splitBounds(session, ring, null);
     }
     private SrsLogBounds splitBounds(ClientSession session, String ring, MongoSrsReadFacts facts) {
-        if (models != null) models.checkRing(session, ring, facts);
-        Document stored = facts == null ? boundsCollection.find(session, new Document("_id", boundsId(ring))).first()
-                : facts.bounds(session, boundsCollection, new Document("_id", boundsId(ring)));
+        Document stored;
+        if (models != null) {
+            stored = models.checkRing(session, ring, facts);
+        } else {
+            var filter = new Document("_id", boundsId(ring));
+            stored = facts == null ? boundsCollection.find(session, filter).first()
+                    : facts.bounds(session, boundsCollection, filter);
+        }
         if (stored == null) {
             if (collection.find(session, ringRange(ring, Long.MAX_VALUE)).limit(1).first() != null) throw unreadableSplit("bounds");
             return new SrsLogBounds(-1L, -1L);
