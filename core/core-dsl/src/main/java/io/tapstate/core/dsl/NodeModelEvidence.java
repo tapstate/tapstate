@@ -173,7 +173,8 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
         var root = roots.getFirst().model;
         var fields = new LinkedHashMap<>(root.fields);
         Reason uncertainty = root.uncertainty;
-        if (addEmbeddedFields(fields, nest.root().embed(), inputsByAlias(inputs)) && uncertainty == null) {
+        var aliases = inputsByAlias(inputs);
+        if (addEmbeddedFields(fields, nest.root().embed(), aliases, new NestRollupEvidence(aliases)) && uncertainty == null) {
             uncertainty = Reason.PARTIAL_EMBED_MODEL;
         }
 
@@ -198,7 +199,7 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
 
     /** Flat children contribute their rendered fields only when a live child exists. */
     private static boolean addEmbeddedFields(Map<String, Field> fields, List<Embed> embeds,
-            Map<String, NodeModelEvidence> aliases) {
+            Map<String, NodeModelEvidence> aliases, NestRollupEvidence rollups) {
         if (embeds == null) return false;
         boolean partial = false;
         for (var embed : embeds) {
@@ -210,9 +211,9 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
                         ? new Field(TapstateType.MAP, Nullability.NON_NULL, Presence.CONDITIONAL, null)
                         : new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, prior.presence, null));
             }
-            if (embed.rollup() != null) {
-                embed.rollup().keySet().forEach(name -> fields.put(name,
-                        new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, Presence.UNKNOWN, null)));
+            for (var entry : rollups.fields(embed).entrySet()) {
+                fields.put(entry.getKey(), entry.getValue());
+                partial |= entry.getValue().type() == TapstateType.UNKNOWN;
             }
         }
         for (var embed : embeds) {
@@ -221,7 +222,7 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
             var contributed = new LinkedHashMap<String, Field>();
             if (child != null) contributed.putAll(child.fields);
             partial |= child == null || child.uncertainty != null;
-            partial |= addEmbeddedFields(contributed, embed.embed(), aliases);
+            partial |= addEmbeddedFields(contributed, embed.embed(), aliases, rollups);
             for (var entry : contributed.entrySet()) {
                 var field = entry.getValue();
                 if (fields.containsKey(entry.getKey())) {
