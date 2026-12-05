@@ -8,5 +8,9 @@ public record PipelinePreviewCommand(
         String outputId,
         Integer rootLimit,
         String sampleId,
-        List<ArtifactDraft> drafts) {
+        List<ArtifactDraft> drafts,
+        io.tapstate.runtime.probe.PipelinePreviewRequest.DraftModelSelection draftModel) {
+    public PipelinePreviewCommand(String pipelineId, String outputId, Integer rootLimit, String sampleId, List<ArtifactDraft> drafts) {
+        this(pipelineId, outputId, rootLimit, sampleId, drafts, null);
+    }
 }

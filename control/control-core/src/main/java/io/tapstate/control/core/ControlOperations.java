@@ -328,6 +328,9 @@ public final class ControlOperations {
     public static final Operation PIPELINE_DRAFT_DELETE = new Operation(
             "pipeline-draft.delete", Scope.WRITE, true, null,
             "Discard one Pipeline draft using its current revision.", CLI_AND_REST);
+    public static final Operation PIPELINE_DRAFT_NODE_MODELS = new Operation(
+            "pipeline-draft.node-models", Scope.READ, false, null,
+            "Read model fields and refresh progress for selected draft nodes and streams.", CLI_AND_REST);
     public static final Operation PIPELINE_DRAFT_PREVIEW = new Operation(
             "pipeline-draft.preview", Scope.READ, false, null,
             "Compile one Pipeline draft without publishing or changing the applied artifact.", CLI_AND_REST);
@@ -549,6 +552,7 @@ public final class ControlOperations {
             PIPELINE_DRAFT_REPLACE,
             PIPELINE_DRAFT_DELETE,
             PIPELINE_DRAFT_PREVIEW,
+            PIPELINE_DRAFT_NODE_MODELS,
             PIPELINE_PREVIEW,
             PIPELINE_DRAFT_PUBLISH,
             PIPELINE_DRAFT_REBASE,

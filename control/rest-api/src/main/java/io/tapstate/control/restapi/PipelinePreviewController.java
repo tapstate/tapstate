@@ -39,7 +39,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 class PipelinePreviewController {
 
     private static final Set<String> REQUEST_FIELDS =
-            Set.of("pipelineId", "outputId", "rootLimit", "sampleId", "drafts");
+            Set.of("pipelineId", "outputId", "rootLimit", "sampleId", "drafts", "draftModel");
     private static final Set<String> DRAFT_FIELDS = Set.of("source", "content", "expectedContentHash");
     static final int MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 
@@ -173,7 +173,20 @@ class PipelinePreviewController {
                     content,
                     optionalText(draft.get("expectedContentHash"), "expectedContentHash must be a string")));
         }
-        return new PipelinePreviewCommand(pipelineId, outputId, rootLimit, sampleId, drafts);
+        io.tapstate.runtime.probe.PipelinePreviewRequest.DraftModelSelection model = null;
+        if (body.containsKey("draftModel")) {
+            if (!(body.get("draftModel") instanceof Map<?, ?> selected)) throw MalformedRequest.rejecting("draftModel must be an object", null);
+            rejectUnknown(selected, Set.of("nodeId", "revision"), "draftModel");
+            String node = text(selected.get("nodeId"), "draftModel.nodeId is required");
+            if (!(selected.get("revision") instanceof Number revision)) throw MalformedRequest.rejecting("draftModel.revision is required", null);
+            try {
+                model = new io.tapstate.runtime.probe.PipelinePreviewRequest.DraftModelSelection(node,
+                        new java.math.BigDecimal(revision.toString()).longValueExact());
+            } catch (IllegalArgumentException | ArithmeticException invalid) {
+                throw MalformedRequest.rejecting("draftModel.revision must be a positive integer", null);
+            }
+        }
+        return new PipelinePreviewCommand(pipelineId, outputId, rootLimit, sampleId, drafts, model);
     }
 
     private static void rejectUnknown(Map<?, ?> body, Set<String> allowed, String label) {

@@ -75,6 +75,15 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
         });
     }
 
+    @Override public RevisionFeed watchRevisions() {
+        return new MongoDraftRevisionFeed(drafts);
+    }
+
+    @Override public Optional<Long> deletedRevision(String id) {
+        return transaction(session -> Optional.ofNullable(drafts.find(session,
+                new Document("_id", id).append(DELETED, true)).first()).map(codec::tombstoneRevision));
+    }
+
     @Override public Optional<PipelineDraft> get(String id) {
         Objects.requireNonNull(id, "id");
         return StoreIo.call(() -> {

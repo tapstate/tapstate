@@ -142,6 +142,7 @@ public final class MongoStorePort implements StorePort {
     private final ClusterMembershipStore clusterMembership;
     private final SrsMetaStore meta;
     private final SrsLogStore srsLog;
+    private final io.tapstate.spi.store.DraftModelStore draftModels;
     private final DerivedSchemaStore derivedSchemas;
     private final KeyedStateStore keyedState;
     private final NestDeadLetterStore nestDeadLetters;
@@ -189,6 +190,7 @@ public final class MongoStorePort implements StorePort {
         this.srsLog = new MongoSrsLogStore(
                 connection.client(), SystemCollections.SRS_LOG.on(database),
                 SystemCollections.WORKLOAD_CLAIMS.on(database));
+        this.draftModels = new MongoDraftModelStore(connection.client(), SystemCollections.DERIVED_SCHEMAS.on(database));
         this.derivedSchemas = new MongoDerivedSchemaStore(SystemCollections.DERIVED_SCHEMAS.on(database));
         // Operator state alone sits in its configured database on the same client. Same connection, same
         // credentials, same lifecycle - a different database. What that operator could not assemble goes
@@ -313,6 +315,9 @@ public final class MongoStorePort implements StorePort {
     public int endTransactionsLeftOpenBy(String processId) {
         return connection.endTransactionsLeftOpenBy(processId);
     }
+
+    @Override
+    public io.tapstate.spi.store.DraftModelStore draftModels() { return draftModels; }
 
     @Override
     public DerivedSchemaStore derivedSchemas() {
