@@ -22,18 +22,19 @@ def conditions(row, arm, environment):
 
 
 def excursions(samples, threshold):
+    """Track confirmed time above the limit separately from time to the first recovered sample."""
     starts = {}
-    longest = 0
+    longest_above = 0
+    longest_recovery = 0
     for sample in samples:
         elapsed = sample["elapsed_ms"]
         for table, lag in sample["lag"].items():
             if lag > threshold:
-                starts.setdefault(table, elapsed)
-            if table in starts:
-                longest = max(longest, elapsed - starts[table])
-                if lag <= threshold:
-                    del starts[table]
-    return longest, bool(starts)
+                start = starts.setdefault(table, elapsed)
+                longest_above = max(longest_above, elapsed - start)
+            elif table in starts:
+                longest_recovery = max(longest_recovery, elapsed - starts.pop(table))
+    return longest_above, longest_recovery, bool(starts)
 
 
 def assess(window, load, limit):
@@ -61,12 +62,12 @@ def assess(window, load, limit):
         return dict(result, status="awaiting-reference")
     threshold, recovery = limit["lag_events_per_input"], limit["recovery_ms"]
     result.update(lag_limit=threshold, recovery_limit_ms=recovery, reference=limit["reference"])
-    longest, outstanding = excursions(scored, threshold)
+    longest, _, outstanding = excursions(scored, threshold)
     status = "passed"
     if longest >= recovery:
         status = "regression"
     elif outstanding:
-        status = "unresolved-at-end"
+        status = "pending-observation"
     return dict(result, status=status, longest_breach_ms=longest)
 
 
@@ -98,28 +99,30 @@ def evaluate(row, entry, limits, environment):
     row["pressure_checks"] = assessments
     failed = next((check for check in assessments if check["status"] == "regression"), None)
     incomplete = next((check for check in assessments
-                       if check["status"] not in {"passed", "awaiting-reference"}), None)
+                       if check["status"] not in {"passed", "awaiting-reference", "pending-observation"}), None)
     if failed or incomplete:
         row.update(status="failed" if failed else "measurement-incomplete", last_stage="cdc-pressure",
                    reason=(failed or incomplete)["status"])
 
 
-def propose(report):
-    """Produce reviewable limits only from complete, repeatable same-tier reference measurements."""
+def reference_groups(report, *, followup=False):
     groups = {}
     for row in report["results"]:
         for name, arm in row.get("paired_arms", {"single": row}).items():
             if not arm.get("pressure_windows"):
                 continue
             qualified = [c for c in row.get("pressure_checks", []) if c["arm"] == name]
+            if followup and row["status"] != "completed":
+                continue
             if (len(qualified) != len(arm["pressure_windows"])
-                    or any(c["status"] not in {"passed", "awaiting-reference"} for c in qualified)):
+                    or any(c["status"] not in {"passed", "awaiting-reference", "pending-observation"} for c in qualified)):
                 raise ValueError(f"Incomplete fixed-pressure reference: {row['case_id']}/{name}")
             if row["status"] != "completed" or row["code_sha"] != report["identity"]["code_sha"]:
                 raise ValueError(f"Failed or unbound reference: {row['case_id']}")
             identity = key(row, arm, name)
             cond = conditions(row, arm, report["environment"])
-            group = groups.setdefault(identity, {"conditions": cond, "repeats": set(), "windows": []})
+            group = groups.setdefault(identity, {"conditions": cond, "repeats": set(), "windows": [],
+                                                 "load": arm["effective_load"], "case": (row["case_id"], name)})
             if cond != group["conditions"] or row["repeat"] in group["repeats"]:
                 raise ValueError(f"Mixed conditions or duplicate repeat: {identity}")
             group["repeats"].add(row["repeat"])
@@ -130,21 +133,56 @@ def propose(report):
                 if assess(w, load, None)["status"] != "awaiting-reference":
                     raise ValueError(f"Unqualified source or frontier: {identity}")
                 group["windows"].append([s for s in w["samples"] if s["scored"]])
-    limits = {}
+    if followup:
+        return {k: g for k, g in groups.items() if g["repeats"] == {1, 2, 3}}
     for identity, group in groups.items():
         if group["repeats"] != {1, 2, 3}:
             raise ValueError(f"Three complete repeats required for {identity}")
+    return groups
+
+
+def provenance(report):
+    return {"code_sha": report["identity"]["code_sha"], "manifest_sha256": report["manifest_sha256"],
+            "github_attempt": report.get("github_attempt")}
+
+
+def propose(report, followups=()):
+    """Keep the formal tier's p95 and use matched extended observations to calibrate recovery."""
+    groups = reference_groups(report)
+    by_case = {g["case"]: g for g in groups.values()}
+    for followup in followups:
+        extended = reference_groups(followup, followup=True)
+        if not extended:
+            raise ValueError("No complete three-repeat follow-up profiles")
+        for group in extended.values():
+            base = by_case.get(group["case"])
+            if base is None or base["conditions"] != group["conditions"]:
+                raise ValueError(f"Unmatched follow-up conditions: {group['case']}")
+            original, extra = base["load"], group["load"]
+            timing_fields = {"measurement_seconds", "workload_version", "workload_sha256"}
+            if (extra["measurement_seconds"] <= original["measurement_seconds"]
+                    or {k: v for k, v in extra.items() if k not in timing_fields}
+                    != {k: v for k, v in original.items() if k not in timing_fields}):
+                raise ValueError(f"Follow-up must extend the same fixed tier: {group['case']}")
+            base.setdefault("extended", []).extend(group["windows"])
+            base.setdefault("followups", []).append(provenance(followup))
+
+    limits = {}
+    for identity, group in groups.items():
         windows = group["windows"]
-        # Use the largest per-window p95, then allow the longest observed excursion plus one sample.
         threshold = max(sorted(max(s["lag"].values()) for s in w)[ceil(0.95 * len(w)) - 1] for w in windows)
-        # Each reference repeat must have recovered by the end of continued input.
-        if any(excursions(w, threshold)[1] for w in windows):
-            raise ValueError(f"Outstanding reference breach at end of scored input: {identity}")
-        gap = max(b["elapsed_ms"] - a["elapsed_ms"] for w in windows for a, b in zip(w, w[1:]))
-        recovery = max(excursions(w, threshold)[0] for w in windows) + max(1, gap)
+        observed = windows + group.get("extended", [])
+        gap = max(b["elapsed_ms"] - a["elapsed_ms"] for w in observed for a, b in zip(w, w[1:]))
+        spans = [excursions(w, threshold) for w in observed]
+        # Only witnessed recoveries establish the allowance. A censored tail cannot increase it.
+        recovery = max(recovered for _, recovered, _ in spans) + max(1, gap)
+        if any(above >= recovery for above, _, _ in spans):
+            raise ValueError(f"Sustained breach in reference: {identity}")
+        reference = provenance(report)
+        if group.get("followups"):
+            reference["followups"] = group["followups"]
         limits[identity] = {"conditions": group["conditions"], "lag_events_per_input": threshold,
-                            "recovery_ms": recovery, "reference": {"code_sha": report["identity"]["code_sha"],
-                            "manifest_sha256": report["manifest_sha256"], "github_attempt": report.get("github_attempt")}}
+                            "recovery_ms": recovery, "reference": reference}
     if not limits:
         raise ValueError("No fixed-pressure references in this report")
     return {"version": 1, "limits": limits}
@@ -154,5 +192,6 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference_report", type=Path)
+    parser.add_argument("--followup", action="append", type=Path, default=[])
     args = parser.parse_args()
-    print(json.dumps(propose(catalog.read_json(args.reference_report)), indent=2, sort_keys=True))
+    print(json.dumps(propose(catalog.read_json(args.reference_report), map(catalog.read_json, args.followup)), indent=2, sort_keys=True))

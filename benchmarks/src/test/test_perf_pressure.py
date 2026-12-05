@@ -1,3 +1,4 @@
+from copy import deepcopy
 from pathlib import Path
 import sys
 import unittest
@@ -21,11 +22,16 @@ class FixedPressureTest(unittest.TestCase):
     def test_handover_between_lagging_tables_is_two_recoveries(self):
         samples = [{"elapsed_ms": i * 1000, "lag": {"left": left, "right": right}}
                    for i, (left, right) in enumerate([(9, 0), (9, 0), (0, 9), (0, 9), (0, 0)])]
-        self.assertEqual((2000, False), pressure.excursions(samples, 8))
+        self.assertEqual((1000, 2000, False), pressure.excursions(samples, 8))
 
     def test_transient_spike_and_unresolved_final_spike(self):
         self.assertEqual("passed", self.assess([0, 0, 9, 12, 0, 0, 0, 0, 0])["status"])
-        self.assertEqual("unresolved-at-end", self.assess([0, 0, 0, 0, 0, 0, 0, 10, 12])["status"])
+        self.assertEqual("pending-observation", self.assess([0, 0, 0, 0, 0, 0, 0, 10, 12])["status"])
+
+    def test_recovery_at_deadline_and_open_breach_at_deadline(self):
+        self.assertEqual("passed", self.assess([0, 0, 9, 9, 9, 0, 0, 0, 0])["status"])
+        self.assertEqual("regression", self.assess([0, 0, 0, 0, 0, 9, 9, 9, 9])["status"])
+        self.assertEqual("pending-observation", self.assess([0] * 8 + [9])["status"])
 
     def test_source_shortfall_and_missing_time_cannot_pass(self):
         self.assertEqual("insufficient-source-load", self.assess([0] * 9, count=700)["status"])
@@ -47,6 +53,33 @@ class FixedPressureTest(unittest.TestCase):
         self.assertEqual((1, 1000), (limit["lag_events_per_input"], limit["recovery_ms"]))
         self.assertEqual("fixture-main", limit["reference"]["code_sha"])
         self.assertEqual("passed", pressure.assess(row["pressure_windows"][0], load, limit)["status"])
+        entry = dict(load, scale="formal", case={"workload_spec": {"fixed_pressure": {},
+                         "scenario": {"parameters": {}}}})
+        followup = deepcopy(report)
+        followup["manifest_sha256"] = "follow-up"
+        for extended in followup["results"]:
+            extended["effective_load"] = dict(load, measurement_seconds=10, workload_sha256="extended")
+            window = extended["pressure_windows"][0]
+            window["seconds"] = 10
+            window["samples"] = list(samples) + [
+                dict(samples[-1], elapsed_ms=9000, business_committed=900, lag={"records": 10}),
+                dict(samples[-1], elapsed_ms=10000, business_committed=1000)]
+        merged = pressure.propose(report, [followup])["limits"]
+        combined = merged[pressure.key(row, row, "single")]
+        self.assertEqual(1, combined["lag_events_per_input"])
+        self.assertEqual(2000, combined["recovery_ms"])
+        self.assertEqual("follow-up", combined["reference"]["followups"][0]["manifest_sha256"])
+        for extended in followup["results"]:
+            extended["effective_input_rows"] = {"records": 999}
+        with self.assertRaisesRegex(ValueError, "Unmatched follow-up conditions"):
+            pressure.propose(report, [followup])
+        # A censored final observation remains visible through the runner's execution status.
+        samples[-1]["lag"]["records"] = 10
+        pending = dict(row)
+        pressure.evaluate(pending, entry, {pressure.key(row, row, "single"): limit}, "fixture")
+        self.assertEqual("completed", pending["status"])
+        self.assertEqual("pending-observation", pending["pressure_checks"][0]["status"])
+        self.assertEqual(limit["recovery_ms"], pending["pressure_checks"][0]["recovery_limit_ms"])
         report["results"].pop()
         with self.assertRaisesRegex(ValueError, "Three complete repeats"):
             pressure.propose(report)

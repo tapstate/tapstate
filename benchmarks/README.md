@@ -163,13 +163,21 @@ reference recovery time. For COPY slow-target, the target limit is released
 one third of the way through the scored injection. The remaining interval
 observes recovery. Each lifecycle cycle has an independent window.
 
-Before a matching reference is available, `awaiting-reference` identifies a
-completed measurement awaiting calibration. From the same-profile main report
-with three verified repeats, run `python3 -B benchmarks/pressure.py report.json`
-to produce proposed versioned limits for review in
-`benchmarks/cases/cdc-pressure-limits.json`. Keep other qualified profiles when
-adding limits. Review the source rates, per-table lag traces, readback and
-recovery under continued input before adopting the reference.
+The pressure registry contains the formal thresholds for all 29 CDC cases.
+After the source reaches its tier, each input has its own breach timer. A
+sample still above the limit at or beyond the recovery allowance establishes a
+regression. A new or shorter breach still open at the final sample is
+`pending-observation`: execution can complete, and the arm/window keeps its
+pending verdict. A missing matching calibration is `awaiting-reference`.
+
+Generate limits with `python3 -B benchmarks/pressure.py reference.json`.
+Append `--followup extended-report.json` for each same-tier recovery run.
+The formal reference fixes the per-case/arm lag threshold (largest window
+p95). Use three qualified repeats per arm from one run. Longer observations
+must match the rate, fixture and measurement conditions. They contribute
+recovered intervals and sampling resolution to the recovery allowance while
+preserving the formal workload identity. A terminal spike alone cannot set
+the allowance. Review the cited reports before adopting new limits.
 
 The report artifact `performance-report-<attempt>` includes `report.json` and
 `report.md`. The input and batch artifact names also carry the attempt. Versioned entries in
