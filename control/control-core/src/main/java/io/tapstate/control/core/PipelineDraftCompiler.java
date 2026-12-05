@@ -116,7 +116,31 @@ public final class PipelineDraftCompiler {
         }
     }
 
+    private record WizardFlow(List<SourceRef> sources, List<Step> steps, String terminal, String rootTable) {
+        PipelineResource pipeline(PipelineDraft draft, ServeBlock serve) {
+            return new PipelineResource(draft.pipelineId(), metadata(draft), sources, steps, null, serve, null, Map.of());
+        }
+    }
+
+    public ModelBranch compileWizardTargetModel(PipelineDraft draft) {
+        var flow = wizardFlow(draft);
+        var output = draft.wizard().output();
+        String target = output == null ? null : firstText(output.config(), "table", "destinationTable");
+        return new ModelBranch(flow.pipeline(draft, null), List.of(FromRef.literal(flow.terminal())),
+                wizardRename(flow.rootTable(), target));
+    }
+
     private PipelineResource compileWizard(PipelineDraft draft, boolean allowIncompleteOutput) {
+        var flow = wizardFlow(draft);
+        var output = draft.wizard().output();
+        ServeBlock serve = allowIncompleteOutput && (output == null
+                || firstText(output.config(), "sourceId", "destinationId", "source") == null
+                || firstText(output.config(), "table", "destinationTable") == null)
+                ? null : compileWizardOutput(output, flow.terminal(), flow.rootTable());
+        return flow.pipeline(draft, serve);
+    }
+
+    private WizardFlow wizardFlow(PipelineDraft draft) {
         PipelineDraft.Wizard wizard = Objects.requireNonNull(draft.wizard(), "wizard payload");
         PipelineDraft.Root root = wizard.root();
         if (root == null) {
@@ -178,12 +202,12 @@ public final class PipelineDraftCompiler {
             steps.add(step);
             previous = step.id();
         }
-        ServeBlock serve = allowIncompleteOutput && (wizard.output() == null
-                || firstText(wizard.output().config(), "sourceId", "destinationId", "source") == null
-                || firstText(wizard.output().config(), "table", "destinationTable") == null)
-                ? null : compileWizardOutput(wizard.output(), previous, root.table());
-        return new PipelineResource(draft.pipelineId(), metadata(draft),
-                sourceRefs(bindings, unionSources), steps, null, serve, null, Map.of());
+        return new WizardFlow(sourceRefs(bindings, unionSources), steps, previous, root.table());
+    }
+
+    private static RenameSpec wizardRename(String rootTable, String targetTable) {
+        return targetTable == null || targetTable.equals(rootTable)
+                ? null : new RenameSpec(Map.of(rootTable, targetTable), null, null, null);
     }
 
     private static ServeBlock compileWizardOutput(PipelineDraft.Output output, String from, String inputTable) {
@@ -199,8 +223,7 @@ public final class PipelineDraftCompiler {
             throw new IllegalArgumentException("wizard output requires sourceId and table");
         }
         String syncId = wizardSyncId(output.config());
-        RenameSpec rename = inputTable != null && !inputTable.equals(destinationTable)
-                ? new RenameSpec(Map.of(inputTable, destinationTable), null, null, null) : null;
+        RenameSpec rename = wizardRename(inputTable, destinationTable);
         String serveId = "atlas".equals(output.kind()) ? "atlas" : "target";
         return new ServeBlock.Inline(serveId, FromClause.list(FromRef.literal(from)),
                 List.of(new SyncElement(syncId, destinationId,

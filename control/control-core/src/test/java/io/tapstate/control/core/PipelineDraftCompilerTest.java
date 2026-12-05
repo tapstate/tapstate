@@ -52,6 +52,21 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void wizardTargetUsesThePublishedNestAndGlobalTransformsEvenBeforeChoosingADestinationConnection() {
+        var draft = wizardDraft();
+        var wizard = draft.wizard();
+        var published = compiler.compile(draft);
+        var output = new PipelineDraft.Output("atlas", Map.of("table", "customer_archive"));
+        var edit = withWizard(draft, wizard.root(), wizard.related(), wizard.transforms(), output);
+        var branch = compiler.compileWizardTargetModel(edit);
+        assertThat(branch.pipeline().transforms()).isEqualTo(published.transforms());
+        assertThat(branch.pipeline().sources()).isEqualTo(published.sources());
+        assertThat(branch.outputs()).containsExactly(FromRef.literal(published.transforms().getLast().id()));
+        assertThat(TableRename.apply(wizard.root().table(), branch.rename())).isEqualTo("customer_archive");
+        assertThat(branch.pipeline().serve()).isNull();
+    }
+
+    @Test
     void modelBranchKeepsTheTargetTableMappingWithoutCompilingAnUnfinishedSibling() {
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("orders", "source", "mysql", "orders", Map.of(), Map.of()),
