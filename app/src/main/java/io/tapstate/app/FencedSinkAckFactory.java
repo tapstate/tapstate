@@ -119,6 +119,9 @@ final class FencedSinkAckFactory implements SinkAckFactory {
         public void bounded(String chain, SourceOrder through) {
             ack.bounded(chain, through, claim(through));
         }
+        @Override public void snapshotBounded(String chain, SourceOrder through, Output output) {
+            ack.snapshotBounded(chain, through, output, claim(through));
+        }
         private WorkloadClaimFence claim(SourceOrder through) {
             // The async writer rechecks this exact claim before and after persistence.
             if (original != null && through.seq() != SourceOrder.SNAPSHOT_SEQ) return original;
@@ -128,6 +131,10 @@ final class FencedSinkAckFactory implements SinkAckFactory {
         @Override public void flushOnClose() { if (authorization.authorized(fence)) ack.flushOnClose(); }
         @Override public void started(long jobId, long executionId) {
             try { ack.started(jobId, executionId); }
+            catch (RuntimeException failedObservation) { System.getLogger(FencedSinkAckFactory.class.getName()).log(System.Logger.Level.WARNING, "writer initialization observation failed", failedObservation); }
+        }
+        @Override public void started(long jobId, long executionId, long countingSinceMillis) {
+            try { ack.started(jobId, executionId, countingSinceMillis); }
             catch (RuntimeException failedObservation) { System.getLogger(FencedSinkAckFactory.class.getName()).log(System.Logger.Level.WARNING, "writer initialization observation failed", failedObservation); }
         }
 
