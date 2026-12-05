@@ -102,7 +102,7 @@
       "definition_sha256": "e8da8e856916a8adc9ab6864c096a6eda24be20c00d44b5f115736d907ba3ff1",
       "load": {
         "backlog_events": 30000,
-        "measurement_seconds": 300,
+        "measurement_seconds": 360,
         "mix": null,
         "rate": 90,
         "repeats": 3,
@@ -110,7 +110,7 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 2
+      "version": 3
     },
     "copy.live.handoff.standard@2": {
       "definition_sha256": "a7b4483e024c287ce856dc9ab87cc05f089bc786a9ff32b1010949d834389976",
@@ -130,7 +130,7 @@
       "definition_sha256": "0fe86e9ed33e4adc1712e4b15593bd77acaa3c49a3622dbf9bcf4c089d3a9e82",
       "load": {
         "backlog_events": 30000,
-        "measurement_seconds": 300,
+        "measurement_seconds": 360,
         "mix": null,
         "rate": 90,
         "repeats": 3,
@@ -138,7 +138,7 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 2
+      "version": 3
     },
     "copy.snapshot.basic.large@3": {
       "definition_sha256": "fe1ea69ec6849b3376ec613404dcfe856c83b23d06437325eabc4e1c547ae6aa",
@@ -396,7 +396,7 @@
       "definition_sha256": "ae6b887d9fb4fb8b2da6996359258776add90958d882c48051cda8fb9700fd32",
       "load": {
         "backlog_events": 30000,
-        "measurement_seconds": 30,
+        "measurement_seconds": 35,
         "mix": null,
         "rate": 100,
         "repeats": 3,
@@ -404,7 +404,7 @@
         "timeout_seconds": 600,
         "warmup_seconds": 10
       },
-      "version": 2
+      "version": 3
     },
     "join.live.steady-state.standard@3": {
       "definition_sha256": "e1f74f75d0a29f895162f597330f6b2440acde2dcc27ec038101fa59c41b5e18",
@@ -900,7 +900,7 @@
       "definition_sha256": "43267fee1920f0d6ceb1143e6914573b630931ffd58a5daba44087a48ba8716d",
       "load": {
         "backlog_events": 30000,
-        "measurement_seconds": 300,
+        "measurement_seconds": 360,
         "mix": null,
         "rate": 80,
         "repeats": 3,
@@ -908,7 +908,7 @@
         "timeout_seconds": 600,
         "warmup_seconds": 30
       },
-      "version": 2
+      "version": 3
     },
     "unwind.snapshot.basic.large@2": {
       "definition_sha256": "9ecd4bad7bdc5e0cffe3305b9aead7166300425ef376894716cf323502941b6e",

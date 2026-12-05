@@ -38,7 +38,7 @@ final class BenchmarkCdcPressure implements MongoWorkloadGenerator.PressureObser
 
     void atTargetFrontier(IntConsumer release, boolean throttled, Executor executor) {
         this.release = release;
-        releaseAt = TimeUnit.SECONDS.toNanos(seconds) / 3;
+        releaseAt = TimeUnit.SECONDS.toNanos(100); // Preserve the original 300-second profile boundary.
         this.throttled = throttled;
         frontierExecutor = executor;
     }

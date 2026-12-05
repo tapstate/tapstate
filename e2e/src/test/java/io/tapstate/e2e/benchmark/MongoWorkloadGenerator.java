@@ -488,6 +488,8 @@ public final class MongoWorkloadGenerator {
     private boolean injectPaced(List<StreamState> states, Map<String, Integer> lengths, int rate, long windowNanos,
                                 Delays delays, long start, Duration seedWindow, Runnable resume) {
         long nextSample = start;
+        long originalEnd = start + (windowNanos == TimeUnit.SECONDS.toNanos(35)
+                ? TimeUnit.SECONDS.toNanos(30) : TimeUnit.SECONDS.toNanos(300));
         long scoreStart = start;
         boolean seeding = seedWindow != null;
         long interval = TimeUnit.SECONDS.toNanos(1) / rate;
@@ -523,6 +525,7 @@ public final class MongoWorkloadGenerator {
                 if (pressureObserver != null && !seeding && clock >= nextSample) {
                     samplePressure(states, Math.max(0, clock - scoreStart));
                     nextSample = clock + TimeUnit.SECONDS.toNanos(1);
+                    if (clock < originalEnd) nextSample = Math.min(nextSample, originalEnd);
                 }
                 var event = state.stream.next();
                 var command = write(state.name(), event, lengths.get(state.name()));

@@ -77,8 +77,8 @@
         "reference_repeats": 3,
         "before_hosted_headroom_seconds": 1104
       },
-      "seconds": 1440,
-      "workload_sha256": "b41681484ce671828ed272ec9f7b3c692382f72664952723de2e4feedbeb1a43"
+      "seconds": 1620,
+      "workload_sha256": "24d695f7f2224457a3bf16e882167f8079853636b0badd726550e524e9b5cc1a"
     },
     "copy.live.handoff.standard@2": {
       "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
@@ -97,8 +97,8 @@
         "reference_repeats": 3,
         "before_hosted_headroom_seconds": 2404
       },
-      "seconds": 3065,
-      "workload_sha256": "1181eb6ba670af13b5637225b6e14337cc43925a7be5326eeed91b1caa65ff47"
+      "seconds": 3425,
+      "workload_sha256": "157c9e76a51f65c93a133271d0f4f86213019b65de1fd1e171495555e96d4f3f"
     },
     "copy.snapshot.basic.large@3": {
       "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
@@ -287,8 +287,8 @@
         "reference_repeats": 3,
         "before_hosted_headroom_seconds": 661
       },
-      "seconds": 886,
-      "workload_sha256": "b816e51d70ef86f62c6d0e4edc1196e1412620b2d23893d61f90eea18f7e56d1"
+      "seconds": 901,
+      "workload_sha256": "56c7f5d06f75033cfedbceff682c7737cd6a2873568016c57a88fb3cb79570f4"
     },
     "join.live.steady-state.standard@3": {
       "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
@@ -647,8 +647,8 @@
         "reference_repeats": 3,
         "before_hosted_headroom_seconds": 1146
       },
-      "seconds": 1492,
-      "workload_sha256": "bf94f9766ab64c024ebdd4a63f85d4516733211176cabd879855c8b1e4300dcc"
+      "seconds": 1672,
+      "workload_sha256": "258f1644bbd35af515045063b79c3a3fc573a308ce85a9911e4799a36a652f8c"
     },
     "unwind.snapshot.basic.large@2": {
       "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
