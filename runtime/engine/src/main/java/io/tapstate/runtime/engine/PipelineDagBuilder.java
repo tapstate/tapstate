@@ -535,7 +535,10 @@ public final class PipelineDagBuilder {
         // Every sink the graph draws, worked out before any is drawn. Which writers each chain reaches is only
         // known once every sink is, and an execution has to have written that down before any of its writers
         // can report.
-        List<SinkNode> sinks = sinkNodes(pipeline, bindings);
+        List<SinkNode> logicalSinks = sinkNodes(pipeline, bindings);
+        var sourceBranches = new LinkedHashMap<String, List<SelectedFilterBranches.SourceTarget>>();
+        List<SinkNode> sinks = selectedFilterSinks(dag, pipeline, bindings, logicalSinks, rawSources, shape,
+                chains, axes, byKey, outboundOrdinal, inboundOrdinal, sourceBranches);
         Map<String, List<String>> writersByChain = chains == null ? null : writersByChain(sinks, chains, shape);
         var roster = writersByChain == null ? null : new SinkAckFactory.RunWriters(writersByChain, writersByOutput(sinks, chains, shape));
         boolean startsTheRun = sinkAck != null && writersByChain != null;
@@ -566,7 +569,7 @@ public final class PipelineDagBuilder {
             connect(dag, verticesOf(sink.upstream(), byKey), vertex, outboundOrdinal, inboundOrdinal, shape);
         }
 
-        bindSourcePreflights(dag, pipeline, rawSources, sinks, shape, serialPorts);
+        bindSourcePreflights(dag, pipeline, rawSources, sinks, logicalSinks, shape, serialPorts, sourceBranches);
         // Only once every sink is known: what a source's changes wait for depends on every sink its rows reach.
         // Held against the durable record the acks write, so a graph whose sinks record nothing holds nothing.
         boolean readsSnapshot = pipeline.settings() == null || pipeline.settings().readMode() != ReadMode.CDC_ONLY;
@@ -586,10 +589,50 @@ public final class PipelineDagBuilder {
         return dag;
     }
 
+    private static List<SinkNode> selectedFilterSinks(DAG dag, PipelineResource pipeline, DagBindings bindings,
+            List<SinkNode> sinks, Set<String> rawSources, ExecutionShape shape, PipelineChains chains, ChainAxes axes,
+            Map<String, Vertex> byKey, Map<Vertex, Integer> outboundOrdinal, Map<Vertex, Integer> inboundOrdinal,
+            Map<String, List<SelectedFilterBranches.SourceTarget>> sourceBranches) {
+        if (pipeline.transforms() == null || shape.sinkTargets().isEmpty()) return sinks;
+        var steps = new LinkedHashMap<String, Step.Inline>();
+        for (var step : pipeline.transforms()) {
+            if (step instanceof Step.Inline inline) steps.put(step.id(), inline);
+        }
+        var wired = new ArrayList<SinkNode>();
+        for (var sink : sinks) {
+            var targets = shape.sinkTargets().getOrDefault(sink.name(), Map.of());
+            var paths = targets.values().stream().anyMatch(SinkTarget::explicitMatchFields)
+                    ? SelectedFilterBranches.plan(dag, sink.upstream(), rawSources, steps, shape)
+                    : List.<SelectedFilterBranches.Path>of();
+            if (paths.isEmpty()) {
+                wired.add(sink);
+                continue;
+            }
+            var projected = new ArrayList<String>();
+            var partitionCheck = shape.isNative(sink.name()) ? RoutingKeys.forSink(sink.name(), targets, false) : null;
+            for (var path : paths) {
+                String branch = "selected-filter." + sink.name() + "." + projected.size();
+                var input = List.of(path.source());
+                var port = path.factory(sink.name(), bindings.transformPorts(), targets);
+                var vertex = dag.newVertex(branch, TransformProcessor.metaSupplier(branch, port, axes,
+                        chains == null ? null : chains.perOrdinal(input)));
+                byKey.put(branch, vertex);
+                if (chains != null) chains.derived(branch, input);
+                connect(dag, verticesOf(input, byKey), vertex, outboundOrdinal, inboundOrdinal, shape);
+                projected.add(branch);
+                sourceBranches.computeIfAbsent(path.source(), ignored -> new ArrayList<>())
+                        .add(new SelectedFilterBranches.SourceTarget(sink.name(), targets, port, partitionCheck));
+            }
+            wired.add(new SinkNode(sink.name(), List.copyOf(projected), sink.writers(), sink.batch()));
+        }
+        return List.copyOf(wired);
+    }
+
     private static void bindSourcePreflights(DAG dag, PipelineResource pipeline, Set<String> rawSources, List<SinkNode> sinks,
-            ExecutionShape shape, Map<String, SourcePreflightStart.SerialPort> serialPorts) {
+            List<SinkNode> logicalSinks, ExecutionShape shape, Map<String, SourcePreflightStart.SerialPort> serialPorts,
+            Map<String, List<SelectedFilterBranches.SourceTarget>> sourceBranches) {
         var sinkInputs = new LinkedHashMap<String, List<String>>();
-        sinks.forEach(sink -> sinkInputs.put(sink.name(), sink.upstream()));
+        logicalSinks.forEach(sink -> sinkInputs.put(sink.name(), sink.upstream()));
         var sourceImages = SelectedFilterSourceImages.plan(dag, pipeline, rawSources, sinkInputs, shape);
         for (String source : rawSources) {
             var routes = new ArrayList<com.hazelcast.function.FunctionEx<Object, Object>>();
@@ -619,7 +662,7 @@ public final class PipelineDagBuilder {
                 var checked = SourcePreflightStart.of(delegate, routes, targets, selected,
                         prefix.ports().isEmpty() || routes.isEmpty() && targets.isEmpty() && selected.isEmpty()
                                 ? null : prefix,
-                        sourceImages.get(source));
+                        sourceImages.get(source), sourceBranches.getOrDefault(source, List.of()));
                 return targets.isEmpty() ? checked : PlannedMembersGuard.of(checked, shape.plannedMembers());
             });
         }

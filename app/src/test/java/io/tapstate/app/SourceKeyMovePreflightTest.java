@@ -56,6 +56,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -67,6 +68,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class SourceKeyMovePreflightTest {
     private static HazelcastInstance first;
@@ -79,9 +81,11 @@ class SourceKeyMovePreflightTest {
     private static final ConcurrentLinkedQueue<Envelope> TRANSFORMED_WRITES = new ConcurrentLinkedQueue<>();
     private static final ConcurrentLinkedQueue<PipelineKeyMoveWindows.Window> INTERVALS_AT_WRITE =
             new ConcurrentLinkedQueue<>();
+    private static final Map<String, List<Envelope>> FILTERED_WRITES = new ConcurrentHashMap<>();
     private static AtomicReference<PipelineKeyMoveWindows.Window> currentInterval;
     private static CountDownLatch transformedWrite;
     private static CompletableFuture<Void> targetWrite;
+    private static CompletableFuture<Void> filteredWritesDone;
     private static CompletableFuture<Void> expansionObserved;
     private static CompletableFuture<WriteResult> expansionAcknowledged;
 
@@ -420,6 +424,81 @@ class SourceKeyMovePreflightTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void selectedAndLegacyTargetsReceiveTheirOwnFilterVisibilityTransitions(boolean missingEarlierImage) throws Exception {
+        var fixture = new Fixture();
+        FILTERED_WRITES.clear();
+        filteredWritesDone = new CompletableFuture<>();
+        transformedWrite = new CountDownLatch(2);
+        var rows = missingEarlierImage ? List.of(Envelope.update(7, "orders", null, filterImage(70, true, true), null)
+                .withPosition(new ChainPosition(new SourceOrder(1, 7), "p7"))) : List.of(
+                filterUpdate(1, 10, false, true, 11, true, true),
+                filterUpdate(2, 20, false, true, 21, true, false),
+                filterUpdate(3, 30, true, true, 31, true, true),
+                filterUpdate(4, 40, true, true, 41, true, false),
+                filterUpdate(5, 50, false, false, 51, false, false),
+                Envelope.delete(6, "orders", filterImage(60, true, true), null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, 6), "p6")),
+                filterUpdate(7, 70, true, true, 70, true, true));
+        var source = fixture.source(List.of("id"), rows);
+        var firstFilter = Step.inline("first-filter", FromClause.list(FromRef.literal("input")),
+                new TransformBody.Filter(missingEarlierImage ? "true" : "op == 'd' ? before.first : after.first"), null);
+        var map = Step.inline("map", FromClause.list(FromRef.literal("first-filter")),
+                new TransformBody.MapProjection(Map.of("external_id", FieldRule.rename("order_no"),
+                        "derived", FieldRule.computed("after.order_no * 10"))), null);
+        var finalFilter = Step.inline("final-filter", FromClause.list(FromRef.literal("map")),
+                new TransformBody.Filter(missingEarlierImage ? "true"
+                        : "op == 'd' ? before.second : op == 'u' && after.second"), null);
+        var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")),
+                List.of(firstFilter, map, finalFilter), null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("final-filter")),
+                        List.of(new SyncElement("legacy", "target", null, null, null),
+                                new SyncElement("selected", "other_target", null, null, null)), null, null), null, null);
+        var bindings = new DagBindings(key -> source, step -> StoreBackedDagSource.transformPort(step, List.of()),
+                element -> new FilterTargetFactory(element.id()), ref -> List.of(((FromRef.Literal) ref).ref()));
+        var shape = new ExecutionShape(2, Map.of(), Map.of(), Map.of("serve.selected", Map.of(
+                "orders", new SinkTarget("orders", List.of("tenant", "external_id"), true))));
+        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, null, null, shape));
+        try {
+            if (missingEarlierImage) {
+                assertThatThrownBy(() -> job.getFuture().get(20, TimeUnit.SECONDS))
+                        .hasStackTraceContaining("TS0440012").hasStackTraceContaining("external_id");
+                assertThat(FILTERED_WRITES).isEmpty();
+                assertThat(fixture.pending.get()).isNull();
+                return;
+            }
+            CompletableFuture.anyOf(job.getFuture(), filteredWritesDone).get(20, TimeUnit.SECONDS);
+            assertThat(filteredWritesDone.isDone()).as("both writers reach the last update").isTrue();
+            assertThat(FILTERED_WRITES.get("legacy")).extracting(row -> row.ts() + ":" + row.op())
+                    .containsExactly("1:UPDATE", "2:DELETE", "3:UPDATE", "4:DELETE", "6:DELETE", "7:UPDATE");
+            var selected = FILTERED_WRITES.get("selected");
+            assertThat(selected).extracting(row -> row.ts() + ":" + row.op())
+                    .containsExactly("1:INSERT", "3:UPDATE", "4:DELETE", "6:DELETE", "7:UPDATE");
+            assertThat(selected).allSatisfy(row -> assertThat(row.position().token()).isEqualTo("p" + row.ts()));
+            assertThat(selected.getFirst().before()).isNull();
+            assertThat(selected.getFirst().after()).containsEntry("external_id", 11L);
+            assertThat(selected.get(1).before()).containsEntry("external_id", 30L).containsEntry("derived", 300L);
+            assertThat(selected.get(1).after()).containsEntry("external_id", 31L).containsEntry("derived", 310L);
+            assertThat(selected.get(2).before()).containsEntry("external_id", 40L);
+            assertThat(selected.get(3).before()).containsEntry("external_id", 60L);
+            assertThat(fixture.pending.get().ranges()).containsValue(new PipelineKeyMoveWindows.Range(1, 3, 3));
+        } finally {
+            if (!job.getFuture().isDone()) job.cancel();
+        }
+    }
+
+    private static Envelope filterUpdate(long sequence, long oldNumber, boolean oldFirst, boolean oldSecond,
+            long newNumber, boolean newFirst, boolean newSecond) {
+        return Envelope.update(sequence, "orders", filterImage(oldNumber, oldFirst, oldSecond),
+                filterImage(newNumber, newFirst, newSecond), null)
+                .withPosition(new ChainPosition(new SourceOrder(1, sequence), "p" + sequence));
+    }
+
+    private static Map<String, Object> filterImage(long number, boolean first, boolean second) {
+        return Map.of("id", 1L, "tenant", "A", "order_no", number, "first", first, "second", second);
+    }
+
     @Test
     void aSecondSerialExpansionStartsOnlyAfterTheOriginalIntervalIsArmed() throws Exception {
         var fixture = new Fixture();
@@ -609,6 +688,33 @@ class SourceKeyMovePreflightTest {
                     rows.forEach(row -> transformedWrite.countDown());
                     return CompletableFuture.completedFuture(new WriteResult(rows.size()));
                 }
+                @Override public void close() {}
+            };
+        }
+    }
+
+    private record FilterTargetFactory(String destination) implements SupplierEx<SinkWriter>, PreparesTargets {
+        @Override public void prepareTargets(HazelcastInstance member) {}
+        @Override public boolean supportsParallelKeyMoves() { return true; }
+
+        @Override public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance member) {
+            return Map.of("orders", new TargetKeyConstraints(List.of(List.of("tenant", "external_id")), true, false,
+                    Map.of("tenant", TapstateType.STRING, "external_id", TapstateType.INT64)));
+        }
+
+        @Override public SinkWriter getEx() {
+            return new SinkWriter() {
+                @Override public java.util.concurrent.CompletionStage<WriteResult> write(List<Envelope> rows) {
+                    var captured = FILTERED_WRITES.computeIfAbsent(destination,
+                            ignored -> Collections.synchronizedList(new ArrayList<>()));
+                    captured.addAll(rows);
+                    if (rows.stream().anyMatch(row -> row.ts() == 7)) {
+                        transformedWrite.countDown();
+                        if (transformedWrite.getCount() == 0) filteredWritesDone.complete(null);
+                    }
+                    return CompletableFuture.completedFuture(new WriteResult(rows.size()));
+                }
+
                 @Override public void close() {}
             };
         }

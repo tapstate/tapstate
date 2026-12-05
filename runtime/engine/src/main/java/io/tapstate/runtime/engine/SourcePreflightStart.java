@@ -28,6 +28,7 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     private final List<Selected> selected;
     private final Prefix prefix;
     private final SourceKeyMovePreflight.Check sourceImages;
+    private final List<SelectedFilterBranches.SourceTarget> filterBranches;
     private transient Prepared prepared;
     private transient Context context;
 
@@ -44,18 +45,21 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     }
 
     private SourcePreflightStart(ProcessorMetaSupplier delegate, List<FunctionEx<Object, Object>> routes,
-            List<Target> targets, List<Selected> selected, Prefix prefix, SourceKeyMovePreflight.Check sourceImages) {
+            List<Target> targets, List<Selected> selected, Prefix prefix, SourceKeyMovePreflight.Check sourceImages,
+            List<SelectedFilterBranches.SourceTarget> filterBranches) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.routes = List.copyOf(routes);
         this.targets = List.copyOf(targets);
         this.selected = List.copyOf(selected);
         this.prefix = prefix;
         this.sourceImages = sourceImages;
+        this.filterBranches = List.copyOf(filterBranches);
     }
 
     static ProcessorMetaSupplier of(ProcessorMetaSupplier delegate, List<FunctionEx<Object, Object>> routes,
-            List<Target> targets, List<Selected> selected, Prefix prefix, SourceKeyMovePreflight.Check sourceImages) {
-        return new SourcePreflightStart(delegate, routes, targets, selected, prefix, sourceImages);
+            List<Target> targets, List<Selected> selected, Prefix prefix, SourceKeyMovePreflight.Check sourceImages,
+            List<SelectedFilterBranches.SourceTarget> filterBranches) {
+        return new SourcePreflightStart(delegate, routes, targets, selected, prefix, sourceImages, filterBranches);
     }
 
     @Override public void init(Context context) throws Exception {
@@ -80,7 +84,8 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
         var suppliers = delegate.get(addresses);
         var check = Objects.requireNonNull(prepared, "source preflight is unprepared");
         var serial = prefix;
-        return address -> new Checked(suppliers.apply(address), check, serial);
+        var branches = filterBranches;
+        return address -> new Checked(suppliers.apply(address), check, serial, branches);
     }
 
     @Override public int preferredLocalParallelism() { return delegate.preferredLocalParallelism(); }
@@ -132,11 +137,14 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
         private final ProcessorSupplier delegate;
         private final Prepared check;
         private final Prefix prefix;
+        private final List<SelectedFilterBranches.SourceTarget> filterBranches;
 
-        private Checked(ProcessorSupplier delegate, Prepared check, Prefix prefix) {
+        private Checked(ProcessorSupplier delegate, Prepared check, Prefix prefix,
+                List<SelectedFilterBranches.SourceTarget> filterBranches) {
             this.delegate = delegate;
             this.check = check;
             this.prefix = prefix;
+            this.filterBranches = filterBranches;
         }
 
         @Override public void init(Context context) throws Exception { delegate.init(context); }
@@ -145,8 +153,10 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
             var processors = delegate.get(count);
             for (var processor : processors) {
                 if (processor instanceof SourceKeyMovePreflight source) {
-                    source.withKeyMovePreflight(prefix == null ? check
-                            : new SerialTransformPreflight(prefix.ports(), check));
+                    SourceKeyMovePreflight.Check prepared = prefix == null ? check
+                            : new SerialTransformPreflight(prefix.ports(), check);
+                    source.withKeyMovePreflight(filterBranches.isEmpty() ? prepared
+                            : new SelectedFilterBranches.Preflight(prepared, filterBranches));
                 }
             }
             return processors;

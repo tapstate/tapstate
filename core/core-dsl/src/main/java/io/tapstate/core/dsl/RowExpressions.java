@@ -240,6 +240,29 @@ public final class RowExpressions {
         return columns;
     }
 
+    /** Whether replay can evaluate the expression with the same named row fields and event metadata. */
+    public static boolean supportsImageReplay(String expr) {
+        var nodes = CelNavigableAst.fromAst(ast(VALUE, expr)).getRoot().allNodes().toList();
+        Set<Long> fieldRoots = new java.util.HashSet<>();
+        for (var node : nodes) {
+            if (node.getKind() == CelExpr.ExprKind.Kind.SELECT) {
+                fieldRoots.add(node.expr().select().operand().id());
+            }
+        }
+        for (var node : nodes) {
+            var expression = node.expr();
+            if (node.getKind() == CelExpr.ExprKind.Kind.CALL) {
+                var function = expression.call().function();
+                if (function.equals("now") || function.equals(RowClock.TODAY)) return false;
+            }
+            if (node.getKind() == CelExpr.ExprKind.Kind.IDENT) {
+                var name = expression.ident().name();
+                if ((name.equals(BEFORE) || name.equals(AFTER)) && !fieldRoots.contains(expression.id())) return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * The row column {@code expr} does nothing but read - {@code amount} for {@code after.amount} or
      * {@code before.amount} - or {@code null} when it does anything more.

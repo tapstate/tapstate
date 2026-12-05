@@ -19,6 +19,14 @@ import java.util.Map;
 class RowExpressionsTest {
 
     @Test
+    void imageReplayRequiresNamedFieldsAndAnEventDefinedClock() {
+        assertThat(RowExpressions.supportsImageReplay("has(before.active) && after.active && ts > 0")).isTrue();
+        assertThat(RowExpressions.supportsImageReplay("size(before) > 0")).isFalse();
+        assertThat(RowExpressions.supportsImageReplay("now()")).isFalse();
+        assertThat(RowExpressions.supportsImageReplay("today('UTC')")).isFalse();
+    }
+
+    @Test
     @DisplayName("predicateAst compiles a bool row predicate to a checked AST")
     void predicateAstCompilesBoolPredicate() {
         CelAbstractSyntaxTree ast = RowExpressions.predicateAst("after.deleted == 0");
