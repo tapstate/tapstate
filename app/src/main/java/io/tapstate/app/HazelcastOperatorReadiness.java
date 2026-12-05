@@ -193,14 +193,27 @@ final class HazelcastOperatorReadiness {
         }
     }
     private List<OperatorMapBinding> collect(PipelineIntentScope scope, WorkloadClaimFence ceiling, boolean stop, Runnable active) {
-        try { return collectAvailable(scope,ceiling,stop,active); }
+        return collect(scope, ceiling, stop, null, active);
+    }
+
+    void closeOriginalCapture(ExecutionFence original, WorkloadClaimFence ceiling, Runnable active) {
+        ScopedPipelineCaptureCoordinator.requireNotLater(original, ceiling);
+        collect(original.scope(), ceiling, true, original, active);
+    }
+
+    private List<OperatorMapBinding> collect(PipelineIntentScope scope, WorkloadClaimFence ceiling, boolean stop,
+            ExecutionFence exact, Runnable active) {
+        try { return collectAvailable(scope, ceiling, stop, exact, active); }
         catch (HazelcastInstanceNotActiveException | TargetDisconnectedException | TargetNotMemberException | OperationTimeoutException unavailable) {
             throw refused(scope.pipelineId(),"cluster","member-unavailable");
         }
     }
-    private List<OperatorMapBinding> collectAvailable(PipelineIntentScope scope, WorkloadClaimFence ceiling, boolean stop, Runnable active) {
+    private List<OperatorMapBinding> collectAvailable(PipelineIntentScope scope, WorkloadClaimFence ceiling, boolean stop,
+            ExecutionFence exact, Runnable active) {
         active.run(); var before = snapshot(scope.pipelineId()); long deadline = System.nanoTime() + timeout.toNanos();
-        var replies = member.getExecutorService(EXECUTOR).submitToMembers(new Collect(scope, ceiling, stop, before.identities()), before.members().values());
+        Callable<Collected> task = exact == null ? new Collect(scope, ceiling, stop, before.identities())
+                : new CloseOriginalCapture(exact, Ceiling.from(ceiling), before.identities());
+        var replies = member.getExecutorService(EXECUTOR).submitToMembers(task, before.members().values());
         var result = new java.util.ArrayList<OperatorMapBinding>();
         for (var target : before.members().entrySet()) {
             active.run(); var reply = answer(scope.pipelineId(), target.getKey(), replies.get(target.getValue()), deadline);
@@ -380,6 +393,35 @@ final class HazelcastOperatorReadiness {
                 var bindings=io.tapstate.runtime.engine.OperatorMapBindings.resolve(member,true).originals(scope); local.active().run();
                 return new Collected(actual,bindings,null);
             } catch (TapstateException refused) { return new Collected(actual,List.of(),refused.code().code()); }
+        }
+    }
+    static final class CloseOriginalCapture implements Callable<Collected>, Serializable, HazelcastInstanceAware {
+        private final ExecutionFence original;
+        private final Ceiling ceiling;
+        private final Map<String, Identity> expected;
+        private transient HazelcastInstance member;
+
+        CloseOriginalCapture(ExecutionFence original, Ceiling ceiling, Map<String, Identity> expected) {
+            this.original = original;
+            this.ceiling = ceiling;
+            this.expected = Map.copyOf(expected);
+        }
+
+        @Override public void setHazelcastInstance(HazelcastInstance member) { this.member = member; }
+
+        @Override public Collected call() {
+            Identity actual = null;
+            try {
+                actual = identity(member.getCluster().getLocalMember());
+                if (!actual.equals(expected.get(actual.nodeId()))
+                        || !(member.getUserContext().get(RETIREMENT_CONTEXT) instanceof LocalRetirement local)) throw fenced();
+                local.active().run();
+                local.captures().retireExact(original, ceiling.local());
+                local.active().run();
+                return new Collected(actual, List.of(), null);
+            } catch (TapstateException refused) {
+                return new Collected(actual, List.of(), refused.code().code());
+            }
         }
     }
     /** A distinct task requires every member to support the complete read-only terminal check. */

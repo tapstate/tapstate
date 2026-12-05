@@ -1,0 +1,130 @@
+package io.tapstate.runtime.scheduler;
+
+import io.tapstate.core.lifecycle.CasOutcome;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
+import io.tapstate.spi.store.PipelineIntentStore;
+import io.tapstate.spi.store.ResumeMetrics;
+import io.tapstate.spi.store.StateStore.StopReservations.Reading;
+import io.tapstate.spi.store.StopReservation;
+import io.tapstate.spi.store.StopReservation.StopPermit;
+
+import java.time.Clock;
+import java.util.UUID;
+import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
+
+/** Keeps teardown outside both transactions. The CONFIG permit orders the CACHE write with new intent. */
+final class DurableStop {
+    private final PipelineIntentSnapshot intent;
+    private final ScopedPipelineStateStore state;
+    private final LifecycleActuator actuator;
+    private final PipelineIntentStore intents;
+    private final BooleanSupplier currentIntent;
+    private final Clock clock;
+
+    DurableStop(PipelineIntentSnapshot intent, ScopedPipelineStateStore state, LifecycleActuator actuator,
+            PipelineIntentStore intents, BooleanSupplier currentIntent, Clock clock) {
+        this.intent = intent;
+        this.state = state;
+        this.actuator = actuator;
+        this.intents = intents;
+        this.currentIntent = currentIntent;
+        this.clock = clock;
+    }
+
+    /** Returns null when the ordinary convergence path should handle this intent. */
+    ConvergeResult drive(CheckpointDoc checkpoint, boolean rebuild, boolean rebuildOwed,
+            BiFunction<CheckpointDoc, TapstateException, ConvergeResult> startRefused) {
+        String id = intent.scope().pipelineId();
+        var command = intent.desired();
+        var target = command.targetState();
+        var actual = StateJson.parse(checkpoint.stateJson());
+        var retained = state.retainedStop(checkpoint);
+        boolean stopping = target == PipelineState.STOPPED;
+        ResumeMetrics.Transition continuation = null;
+        if (retained == null && target == PipelineState.RUNNING && actual == PipelineState.PAUSED
+                && !rebuild && !command.purgeState()) {
+            var resume = actuator.resumeMetricTransition(actual, target);
+            if (resume != null && resume.action() == ResumeMetrics.Action.REBUILD) continuation = resume;
+        }
+        boolean replacing = target == PipelineState.RUNNING && (retained != null || continuation != null
+                || actual == PipelineState.PAUSED && actuator.requiresResumeTeardown(id)
+                || rebuild && (actual != PipelineState.RUNNING || rebuildOwed));
+        if (retained == null && !replacing && (!stopping || actual == PipelineState.STOPPED && !command.purgeState())) {
+            return null;
+        }
+
+        if (!currentIntent.getAsBoolean()) return ConvergeResult.superseded();
+        var permission = intents.stopCompletionPermit(intent);
+        if (permission.isPresent() && (retained == null || !permission.get().equals(retained.permit()))) {
+            // The CACHE token no longer matches. Prove the old completion is fenced before releasing CONFIG.
+            return finish(id, permission.orElseThrow());
+        }
+
+        if (!stopping && !replacing || retained != null && retained.completed()
+                && retained.permit().intentRevision() != intent.intentRevision()) {
+            return state.retireStop(id, retained) ? null : ConvergeResult.superseded();
+        }
+
+        if (retained == null || retained.permit().intentRevision() != intent.intentRevision()) {
+            if (retained == null && actual == PipelineState.STOPPED) {
+                if (command.purgeState()) actuator.clearStopped(id);
+                return null;
+            }
+            var subject = retained == null ? actuator.stopSubject(id) : retained.subject();
+            var token = new StopPermit(intent.intentRevision(), checkpoint.epoch() + 1, UUID.randomUUID());
+            var admission = new StopReservation(token, subject, command.rebuiltAtStateEpoch(), false);
+            var outcome = state.reserveStop(id, new Reading(checkpoint, retained), admission, continuation);
+            if (!(outcome instanceof CasOutcome.Applied opened)) return ConvergeResult.superseded();
+            retained = admission;
+            checkpoint = opened.next();
+        }
+
+        actuator.bindStopSubject(id, retained.subject());
+        if (!retained.completed()) {
+            if (permission.isEmpty()) {
+                if (!currentIntent.getAsBoolean()) return ConvergeResult.superseded();
+                if (!actuator.closeForStop(id, false)) return ConvergeResult.stopPending(checkpoint);
+                if (!intents.acquireStopCompletion(intent, retained.permit())) return ConvergeResult.superseded();
+            }
+            var result = finish(id, retained.permit());
+            if (result.status() != ConvergeStatus.CONVERGED) return result;
+            checkpoint = result.checkpoint().orElseThrow();
+            retained = new StopReservation(retained.permit(), retained.subject(), retained.rebuildStamp(), true);
+        } else if (permission.isPresent()) {
+            // A restarted worker can observe a committed CACHE write whose CONFIG release did not return.
+            var result = finish(id, retained.permit());
+            if (result.status() != ConvergeStatus.CONVERGED) return result;
+        }
+
+        if (!currentIntent.getAsBoolean()) return ConvergeResult.superseded();
+        if (stopping || command.purgeState()) {
+            if (!state.retireStop(id, retained)) return ConvergeResult.superseded();
+            if (command.purgeState()) actuator.clearStopped(id);
+            return ConvergeResult.converged(checkpoint);
+        }
+        var start = state.startAfterStop(id, retained, clock.instant());
+        if (!(start instanceof CasOutcome.Applied applied) || !currentIntent.getAsBoolean()) {
+            return ConvergeResult.superseded();
+        }
+        state.read(id);
+        try {
+            actuator.start(id);
+        } catch (TapstateException refused) {
+            if (!currentIntent.getAsBoolean()) return ConvergeResult.superseded();
+            return startRefused.apply(applied.next(), refused);
+        }
+        return ConvergeResult.converged(applied.next());
+    }
+
+    private ConvergeResult finish(String id, StopPermit permit) {
+        var outcome = state.completeStop(id, permit, clock.instant());
+        intents.releaseStopCompletion(intent, permit);
+        return outcome instanceof CasOutcome.Applied settled
+                ? ConvergeResult.converged(settled.next()) : ConvergeResult.superseded();
+    }
+}

@@ -2758,6 +2758,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.NativeStopCompletionIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A held Jet source close keeps Stop pending and the Mongo checkpoint RUNNING while a separate CDC pipeline keeps delivering. STOPPED is persisted after the held close completes."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.NestAssemblesParentAndChildrenIT",
       "nightly": "basic",
       "reason": "R-BASIC: Reviewed normal Pipeline lifecycle or supporting store/session/configuration guarantee. aNestOverTwoRealSourcesAssemblesItsChildrenIntoTheParentDocument"

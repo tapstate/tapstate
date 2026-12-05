@@ -101,6 +101,12 @@ final class ConvergenceDriver implements AutoCloseable {
         failureRedactor = Objects.requireNonNull(redactor);
         return this;
     }
+    private boolean durableStopCompletion;
+
+    ConvergenceDriver withDurableStopCompletion(boolean enabled) {
+        durableStopCompletion = enabled;
+        return this;
+    }
     private final Map<String, PipelineIntentScope> unavailableObservations = new ConcurrentHashMap<>();
 
     /** The fixed store root and per-pass bindings; no current-scope or current-claim lookup is supplied. */
@@ -677,8 +683,13 @@ final class ConvergenceDriver implements AutoCloseable {
                     .ifPresent(observed -> runProgress.observation(pass.intent(), pass.claim(), observed)));
         };
         BooleanSupplier currentIntent = () -> currentIntent(pass);
+        Function<FailureFact, ObservationFailure> projectFailure = fact -> failureProjection(pipelineId, fact);
+        if (!durableStopCompletion) {
+            return converger.convergeScoped(pass.intent(), state, actuator, rebuilds, beforeCompletion, currentIntent,
+                    stopOperation, projectFailure);
+        }
         return converger.convergeScoped(pass.intent(), state, actuator, rebuilds, beforeCompletion, currentIntent,
-                stopOperation, fact -> failureProjection(pipelineId, fact));
+                stopOperation, projectFailure, scoped.intents().guardedBy(pass.guardOriginal(pass.claim())));
     }
 
     private void expectingPublication(PipelineConvergencePass pass) {

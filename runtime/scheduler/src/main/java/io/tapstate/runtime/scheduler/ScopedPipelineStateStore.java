@@ -16,7 +16,7 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** The converge loop's fixed physical state view; the original claim is captured before each write's callbacks. */
-public final class ScopedPipelineStateStore implements StateStore {
+public final class ScopedPipelineStateStore implements StateStore, StateStore.StopReservations {
     private final PipelineIntentScope scope;
     private final long intentRevision;
     private final Supplier<WorkloadClaimFence> originalClaim;
@@ -73,6 +73,39 @@ public final class ScopedPipelineStateStore implements StateStore {
     public ResumeMetrics.Binding latestBinding() {
         var current = measured.get();
         return current == null ? null : current.applied();
+    }
+
+    public StopReservation retainedStop(CheckpointDoc checkpoint) {
+        var reading = measured.get();
+        return reading != null && reading.state().equals(checkpoint) ? reading.stopReservation() : null;
+    }
+
+    @Override public Reading readStop(String id) {
+        requirePipeline(id);
+        return ((StopReservations) views.pipelineStates(scope)).readStop(id);
+    }
+
+    @Override public CasOutcome reserveStop(String id, Reading expected, StopReservation reservation,
+            ResumeMetrics.Transition continuation) {
+        return stopWriter(id).reserveStop(id, expected, reservation, continuation);
+    }
+
+    @Override public CasOutcome completeStop(String id, StopReservation.StopPermit permit, Instant at) {
+        return stopWriter(id).completeStop(id, permit, at);
+    }
+
+    @Override public boolean retireStop(String id, StopReservation expected) {
+        return stopWriter(id).retireStop(id, expected);
+    }
+
+    @Override public CasOutcome startAfterStop(String id, StopReservation expected, Instant at) {
+        return stopWriter(id).startAfterStop(id, expected, at);
+    }
+
+    private StopReservations stopWriter(String id) {
+        var claim = requireOriginalClaim();
+        requirePipeline(id);
+        return (StopReservations) views.pipelineStates(scope, claim, requireActive);
     }
 
     public ResumeMetrics.Checkpoint resumeCheckpoint(CheckpointDoc expected) {

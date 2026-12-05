@@ -53,6 +53,23 @@ class HazelcastOperatorReadinessTest {
         }
     }
 
+    @Test void aTakeoverClosesOnlyTheReservedCaptureOnTheAdmittedMembers() {
+        try (var fixture = new RealMembers()) {
+            var left = mock(ScopedPipelineCaptureCoordinator.class);
+            var right = mock(ScopedPipelineCaptureCoordinator.class);
+            HazelcastOperatorReadiness.bindRetirement(fixture.a, left, () -> {});
+            HazelcastOperatorReadiness.bindRetirement(fixture.b, right, () -> {});
+            var original = fence(1);
+            var takeover = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "p"),
+                    new WorkloadOwner("b", "boot-b"), 4, 2, 1);
+            new HazelcastOperatorReadiness(fixture.b, Duration.ofSeconds(5))
+                    .closeOriginalCapture(original, takeover, () -> {});
+            verify(left).retireExact(original, takeover);
+            verify(right).retireExact(original, takeover);
+            verifyNoMoreInteractions(left, right);
+        }
+    }
+
     @Test void oneActualMemberRefusingTheSharedFreezeCannotProduceAnAllMemberTicket() {
         try(var f=new RealMembers()) {
             var plan=sharedPlan();var left=sharedReceiver(plan);var right=sharedReceiver(plan);
