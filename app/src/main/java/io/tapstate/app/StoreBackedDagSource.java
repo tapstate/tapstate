@@ -1733,7 +1733,8 @@ final class StoreBackedDagSource implements DagSource {
         if (pipeline.transforms() == null) {
             return assembled;
         }
-        Map<String, NestTable> byAlias = nestTablesByAlias(pipeline, sourceTablesByName(sourceVertices));
+        Map<String, SourceVertex> tables = sourceTablesByName(sourceVertices);
+        Map<String, NestTable> byAlias = nestTableNamesByAlias(pipeline, tables);
         for (Step step : pipeline.transforms()) {
             if (!(step instanceof Step.Inline inline)) {
                 continue;
@@ -1746,7 +1747,7 @@ final class StoreBackedDagSource implements DagSource {
             if (!(inline.body() instanceof TransformBody.Nest nest)) {
                 continue;
             }
-            RootTable root = assembledRootTable(pipeline, nest, byAlias, sourceVertices);
+            RootTable root = assembledRootTable(pipeline, nest, byAlias, tables);
             if (root == null) {
                 continue;
             }
@@ -3919,11 +3920,19 @@ final class StoreBackedDagSource implements DagSource {
      */
     private Map<String, NestTable> nestTablesByAlias(
             PipelineResource pipeline, Map<String, SourceVertex> sourceTables) {
-        Map<String, NestTable> byAlias = new LinkedHashMap<>();
-        if (pipeline.transforms() == null) {
-            return byAlias;
-        }
         Map<String, NodeColumns>[] stepColumns = new Map[1];
+        return resolveNestAliases(pipeline, ref -> withStepColumns(
+                keyedThroughSteps(pipeline, ref, nestTable(ref, sourceTables), sourceTables), ref, stepColumns, pipeline));
+    }
+
+    /** Landing-table selection needs alias names alone, including the normal cross-step collision check. */
+    private static Map<String, NestTable> nestTableNamesByAlias(PipelineResource pipeline, Map<String, SourceVertex> tables) {
+        return resolveNestAliases(pipeline, ref -> new NestTable(nestTableName(ref, tables), List.of()));
+    }
+
+    private static Map<String, NestTable> resolveNestAliases(PipelineResource pipeline, Function<FromRef, NestTable> resolve) {
+        Map<String, NestTable> byAlias = new LinkedHashMap<>();
+        if (pipeline.transforms() == null) return byAlias;
         for (Step step : pipeline.transforms()) {
             if (!(step instanceof Step.Inline inline) || !(inline.body() instanceof TransformBody.Nest)) {
                 continue;
@@ -3932,9 +3941,7 @@ final class StoreBackedDagSource implements DagSource {
                 continue;
             }
             aliases.aliases().forEach((alias, ref) -> {
-                NestTable resolved = withStepColumns(
-                        keyedThroughSteps(pipeline, ref, nestTable(ref, sourceTables), sourceTables),
-                        ref, stepColumns, pipeline);
+                NestTable resolved = resolve.apply(ref);
                 NestTable existing = byAlias.putIfAbsent(alias, resolved);
                 if (existing != null && !existing.name().equals(resolved.name())) {
                     throw new IllegalStateException("alias '" + alias + "' names table '" + existing.name()
@@ -4040,30 +4047,24 @@ final class StoreBackedDagSource implements DagSource {
         return rule != null && !(rule instanceof FieldRule.Rename rename && rename.sourceField().equals(column));
     }
 
+    private static String nestTableName(FromRef ref, Map<String, SourceVertex> sourceTables) {
+        if (!(ref instanceof FromRef.Literal literal)) return String.valueOf(ref);
+        String name = literal.ref();
+        if (sourceTables.containsKey(name)) return name;
+        int separator = name.indexOf('.');
+        if (separator > 0 && separator + 1 < name.length()) {
+            String table = name.substring(separator + 1);
+            var candidate = sourceTables.get(table);
+            if (candidate != null && name.substring(0, separator).equals(candidate.sourceId())) return table;
+        }
+        return name;
+    }
+
     /** One alias's table: its discovered key when the reference names a table, no key otherwise. */
     private NestTable nestTable(FromRef ref, Map<String, SourceVertex> sourceTables) {
-        if (!(ref instanceof FromRef.Literal literal)) {
-            // A regex names many upstreams and so no single table key; an embed over one declares its own.
-            return new NestTable(String.valueOf(ref), List.of());
-        }
-        String table = literal.ref();
-        SourceVertex sourceTable = sourceTables.get(table);
-        if (sourceTable == null) {
-            int separator = table.indexOf('.');
-            if (separator > 0 && separator + 1 < table.length()) {
-                String candidate = table.substring(separator + 1);
-                SourceVertex candidateTable = sourceTables.get(candidate);
-                if (candidateTable != null && table.substring(0, separator).equals(candidateTable.sourceId())) {
-                    table = candidate;
-                    sourceTable = candidateTable;
-                }
-            }
-        }
-        if (sourceTable == null) {
-            // A step id: the stream is another step's output, which has no table key to fall back on.
-            return new NestTable(table, List.of());
-        }
-        String resolvedTable = table;
+        String resolvedTable = nestTableName(ref, sourceTables);
+        SourceVertex sourceTable = ref instanceof FromRef.Literal ? sourceTables.get(resolvedTable) : null;
+        if (sourceTable == null) return new NestTable(resolvedTable, List.of());
         String physicalTable = sourceTable.table();
         return Optional.ofNullable(modelForVertex(sourceTable))
                 .flatMap(model -> model.tables().stream().filter(t -> t.name().equals(physicalTable)).findFirst())
@@ -4918,17 +4919,17 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, TargetTable> names = new LinkedHashMap<>();
         vertices.values().forEach(vertex -> names.put(vertex.stream(), new TargetTable(vertex.table(), List.of())));
         Map<String, SourceVertex> tables = sourceTablesByName(vertices);
-        Map<String, NestTable> roots = nestTablesByAlias(pipeline, tables);
+        Map<String, NestTable> roots = nestTableNamesByAlias(pipeline, tables);
         for (String stream : streams) {
             Step step = stepOf(pipeline, stream);
             String table = null;
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest) {
-                RootTable root = assembledRootTable(pipeline, nest, roots, vertices);
+                RootTable root = assembledRootTable(pipeline, nest, roots, tables);
                 if (root != null) table = root.name();
             } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join) {
                 // A join's compiled fact name retains qualification when physical source names repeat.
                 // Preserve that existing write address instead of silently relocating its collection.
-                table = nestTable(assemblyRoot(step), tables).name();
+                table = nestTableName(assemblyRoot(step), tables);
                 names.put(stream, new TargetTable(table, List.of()));
                 continue;
             } else if (AggregateSteps.of(step) != null) {
@@ -4955,16 +4956,15 @@ final class StoreBackedDagSource implements DagSource {
      * such a step emits is not the table it reads one row for one row.
      */
     private RootTable assembledRootTable(PipelineResource pipeline, TransformBody.Nest nest,
-            Map<String, NestTable> byAlias, Map<String, SourceVertex> sourceVertices) {
+            Map<String, NestTable> byAlias, Map<String, SourceVertex> sourceTables) {
         NestTable alias = byAlias.get(nest.root().from());
         if (alias == null) {
             return null;
         }
-        Map<String, SourceVertex> sourceTables = sourceTablesByName(sourceVertices);
         RowPreservingSource walked = rowPreservingSource(pipeline, aliasRef(pipeline, nest), sourceTables);
         return walked == null
-                ? new RootTable(alias, List.of())
-                : new RootTable(nestTable(FromRef.literal(walked.stream()), sourceTables), walked.projections());
+                ? new RootTable(alias.name(), List.of())
+                : new RootTable(nestTableName(FromRef.literal(walked.stream()), sourceTables), walked.projections());
     }
 
     /**
@@ -4972,11 +4972,7 @@ final class StoreBackedDagSource implements DagSource {
      * the table first. The maps are what turn the table's column names into the ones the root's key is
      * written in.
      */
-    private record RootTable(NestTable table, List<Map<String, FieldRule>> projections) {
-        String name() {
-            return table.name();
-        }
-    }
+    private record RootTable(String name, List<Map<String, FieldRule>> projections) {}
 
     /** The reference a nest step binds its root alias to, or null where the step declares no aliases. */
     private static FromRef aliasRef(PipelineResource pipeline, TransformBody.Nest nest) {
