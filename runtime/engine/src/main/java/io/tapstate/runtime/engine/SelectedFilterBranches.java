@@ -56,21 +56,21 @@ final class SelectedFilterBranches {
         private EarlierInputs earlierInputs(List<String> targetColumns, boolean computedOnly) {
             List<String> columns = targetColumns;
             boolean computed = false;
-            Set<String> eventFields = new LinkedHashSet<>();
+            Set<String> contextFields = new LinkedHashSet<>();
             for (Step.Inline step : steps.reversed()) {
                 if (step.body() instanceof TransformBody.MapProjection map) {
                     Set<String> inputs = new LinkedHashSet<>();
                     for (String column : columns) {
                         computed |= map.fields().get(column) instanceof FieldRule.Computed;
                         var reads = SelectedFilterSourceImages.inputsOf(map, column);
-                        if (reads.requiresOriginalEvent()) eventFields.add(column);
+                        if (reads.requiresOriginalContext()) contextFields.add(column);
                         inputs.addAll(reads.columns());
                     }
                     columns = List.copyOf(inputs);
                 }
             }
             if (computedOnly && !computed) return EarlierInputs.NONE;
-            return new EarlierInputs(columns, List.copyOf(eventFields));
+            return new EarlierInputs(columns, List.copyOf(contextFields));
         }
 
         private Map<String, EarlierInputs> earlierComputedInputs() {
@@ -81,7 +81,7 @@ final class SelectedFilterBranches {
             Map<String, EarlierInputs> inputs = new LinkedHashMap<>();
             for (String column : mappedColumns) {
                 var earlier = earlierInputs(List.of(column), true);
-                if (!earlier.columns().isEmpty() || !earlier.eventFields().isEmpty()) {
+                if (!earlier.columns().isEmpty() || !earlier.contextFields().isEmpty()) {
                     inputs.put(column, earlier);
                 }
             }
@@ -227,14 +227,14 @@ final class SelectedFilterBranches {
                 if (!claim.explicitMatchFields()) return;
                 var match = required.getOrDefault(stream, EarlierInputs.NONE);
                 Set<String> columns = new LinkedHashSet<>(match.columns());
-                Set<String> eventFields = new LinkedHashSet<>(match.eventFields());
+                Set<String> contextFields = new LinkedHashSet<>(match.contextFields());
                 // A computed value can hide missing evidence for an old secondary key from the prepared router.
                 claim.secondaryKeys().stream().flatMap(List::stream).forEach(column -> {
                     var dependency = target.earlierComputedInputs().getOrDefault(column, EarlierInputs.NONE);
                     columns.addAll(dependency.columns());
-                    eventFields.addAll(dependency.eventFields());
+                    contextFields.addAll(dependency.contextFields());
                 });
-                required.put(stream, new EarlierInputs(List.copyOf(columns), List.copyOf(eventFields)));
+                required.put(stream, new EarlierInputs(List.copyOf(columns), List.copyOf(contextFields)));
             });
             return Map.copyOf(required);
         }

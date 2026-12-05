@@ -471,8 +471,10 @@ class SourceKeyMovePreflightTest {
 
     @ParameterizedTest
     @CsvSource({"serial,match,time", "forked,match,operation", "filtered,match,before",
-            "serial,match,schema", "serial,secondary,time", "serial,payload,time"})
-    void aComputedOldKeyRequiresTheEventThatOriginallyProducedIt(String path, String use, String dependency) throws Exception {
+            "serial,match,schema", "serial,secondary,time", "serial,payload,time",
+            "serial,match,clock", "forked,match,calendar", "serial,match,whole-row",
+            "forked,match,time-with-clock-payload", "serial,payload,clock"})
+    void aComputedOldKeyRequiresItsOriginalInputs(String path, String use, String dependency) throws Exception {
         var fixture = new Fixture();
         WRITES.set(0);
         targetWrite = new CompletableFuture<>();
@@ -493,7 +495,12 @@ class SourceKeyMovePreflightTest {
             case "time" -> use.equals("secondary") ? "string(ts)" : "ts";
             case "operation" -> "op == 'u' ? 11 : 10";
             case "before" -> "before.order_no";
-            default -> "has(schema.revision) ? 11 : 10";
+            case "schema" -> "has(schema.revision) ? 11 : 10";
+            case "clock" -> "now().getFullYear()";
+            case "calendar" -> "today('UTC') > today('UTC').addDays(-1) ? 11 : 10";
+            case "whole-row" -> "size(after)";
+            case "time-with-clock-payload" -> "ts";
+            default -> throw new IllegalArgumentException(dependency);
         };
         var steps = new ArrayList<Step>();
         String input = "input";
@@ -502,8 +509,11 @@ class SourceKeyMovePreflightTest {
                     new TransformBody.Filter("after.visible == true"), null));
             input = "visible";
         }
+        var fields = new java.util.LinkedHashMap<String, FieldRule>();
+        fields.put("derived", FieldRule.computed(expression));
+        if (dependency.equals("time-with-clock-payload")) fields.put("audit", FieldRule.computed("now()"));
         steps.add(Step.inline("computed", FromClause.list(FromRef.literal(input)),
-                new TransformBody.MapProjection(Map.of("derived", FieldRule.computed(expression))), null));
+                new TransformBody.MapProjection(fields), null));
         steps.add(Step.inline("rename", FromClause.list(FromRef.literal("computed")),
                 new TransformBody.MapProjection(Map.of(field, FieldRule.rename("derived"))), null));
         var view = path.equals("forked") ? new ViewBlock.Inline("legacy", FromRef.literal("input"), "id", null) : null;
@@ -583,7 +593,8 @@ class SourceKeyMovePreflightTest {
 
     @ParameterizedTest
     @CsvSource({"true,false,missing", "true,true,missing", "false,false,missing", "false,true,missing",
-            "true,false,row", "true,true,row", "true,false,event", "true,true,event", "false,false,event"})
+            "true,false,row", "true,true,row", "true,false,event", "true,true,event", "false,false,event",
+            "true,false,clock", "true,true,clock", "false,false,clock"})
     void aSelectedFilterRequiresItsOriginalImageBeforeEitherTargetReceivesTheBatch(
             boolean selected, boolean deletion, String evidence) throws Exception {
         var fixture = new Fixture();
@@ -596,7 +607,11 @@ class SourceKeyMovePreflightTest {
         var change = (deletion ? Envelope.delete(7, "orders", before, null)
                 : Envelope.update(7, "orders", before, complete, null))
                 .withPosition(new ChainPosition(new SourceOrder(1, 7), null));
-        var eligibility = evidence.equals("event") ? FieldRule.computed("ts < 7") : FieldRule.rename("active");
+        var eligibility = switch (evidence) {
+            case "event" -> FieldRule.computed("ts < 7");
+            case "clock" -> FieldRule.computed("now() > timestamp('2000-01-01T00:00:00Z')");
+            default -> FieldRule.rename("active");
+        };
         var map = Step.inline("project", FromClause.list(FromRef.literal("input")),
                 new TransformBody.MapProjection(Map.of("projected_eligibility", eligibility,
                         "audit", FieldRule.computed("ts"))), null);
@@ -623,7 +638,7 @@ class SourceKeyMovePreflightTest {
                 assertThatThrownBy(() -> outcome.get(20, TimeUnit.SECONDS))
                         .hasStackTraceContaining("TS0440012")
                         .hasStackTraceContaining("visible")
-                        .hasStackTraceContaining(evidence.equals("event") ? "projected_eligibility" : "active");
+                        .hasStackTraceContaining(evidence.equals("missing") ? "active" : "projected_eligibility");
                 assertThat(WRITES.get()).as("the entire source batch is checked before it can reach the two writers").isZero();
             } else {
                 outcome.get(20, TimeUnit.SECONDS);

@@ -214,26 +214,29 @@ public final class RowExpressions {
 
     /**
      * The row columns {@code expr} reads through {@code after} / {@code before}, in the order it
-     * reads them. Empty means the expression reads no row data at all — it works off the envelope
-     * scalars, the schema metadata or builtins alone — and therefore needs no source model to be
-     * judged. A presence test counts: {@code has(after.region)} reads the column as much as a value
-     * access does.
+     * reads them. An expression using envelope scalars or the whole row can have no named columns
+     * to type-check. A presence test such as {@code has(after.region)} counts as a named read.
      *
      * <p>{@code expr} is expected to have already passed the untyped check, so a compile failure
      * here is a programmer error (an unchecked expression reaching this point), not a diagnosable
      * user condition — it bare-throws. That check is also what makes this set complete: it refuses an
-     * indexed read of the row, leaving a named access the only way an expression reaches a column.
+     * indexed read of the row. Whole-image uses have no named column to add.
      */
     public static Set<String> rowColumns(String expr) {
         return rowInputs(expr).columns();
     }
 
-    /** Named row fields and whether a previous output can only be evaluated with its original event. */
-    public record RowInputs(Set<String> columns, boolean requiresOriginalEvent) {}
+    /** Named row fields and the evidence needed to evaluate a previous output. */
+    public record RowInputs(Set<String> columns, boolean requiresOriginalEvent, boolean supportsImageReplay) {
+        public boolean requiresOriginalContext() {
+            return requiresOriginalEvent || !supportsImageReplay;
+        }
+    }
 
     public static RowInputs rowInputs(String expr) {
         Set<String> columns = new LinkedHashSet<>();
         boolean requiresOriginalEvent = false;
+        boolean supportsImageReplay = true;
         for (var node : CelNavigableAst.fromAst(ast(VALUE, expr)).getRoot().allNodes().toList()) {
             if (node.getKind() == CelExpr.ExprKind.Kind.IDENT) {
                 String name = node.expr().ident().name();
@@ -241,7 +244,14 @@ public final class RowExpressions {
                     case BEFORE, "op", "ts", "schema" -> true;
                     default -> false;
                 };
-                requiresOriginalEvent |= eventInput && !isComprehensionVariable(node, name);
+                boolean rowInput = name.equals(BEFORE) || name.equals(AFTER);
+                if ((eventInput || rowInput) && !isComprehensionVariable(node, name)) {
+                    requiresOriginalEvent |= eventInput;
+                    if (rowInput && node.parent().filter(parent -> parent.getKind() == CelExpr.ExprKind.Kind.SELECT)
+                            .isEmpty()) {
+                        supportsImageReplay = false;
+                    }
+                }
             } else if (node.getKind() == CelExpr.ExprKind.Kind.SELECT) {
                 CelExpr.CelSelect select = node.expr().select();
                 CelExpr operand = select.operand();
@@ -251,9 +261,12 @@ public final class RowExpressions {
                         columns.add(select.field());
                     }
                 }
+            } else if (node.getKind() == CelExpr.ExprKind.Kind.CALL) {
+                String function = node.expr().call().function();
+                if (function.equals("now") || function.equals(RowClock.TODAY)) supportsImageReplay = false;
             }
         }
-        return new RowInputs(columns, requiresOriginalEvent);
+        return new RowInputs(columns, requiresOriginalEvent, supportsImageReplay);
     }
 
     private static boolean isComprehensionVariable(CelNavigableExpr node, String name) {
@@ -272,26 +285,7 @@ public final class RowExpressions {
 
     /** Whether replay can evaluate the expression with the same named row fields and event metadata. */
     public static boolean supportsImageReplay(String expr) {
-        var nodes = CelNavigableAst.fromAst(ast(VALUE, expr)).getRoot().allNodes().toList();
-        Set<Long> fieldRoots = new java.util.HashSet<>();
-        for (var node : nodes) {
-            if (node.getKind() == CelExpr.ExprKind.Kind.SELECT) {
-                fieldRoots.add(node.expr().select().operand().id());
-            }
-        }
-        for (var node : nodes) {
-            var expression = node.expr();
-            if (node.getKind() == CelExpr.ExprKind.Kind.CALL) {
-                var function = expression.call().function();
-                if (function.equals("now") || function.equals(RowClock.TODAY)) return false;
-            }
-            if (node.getKind() == CelExpr.ExprKind.Kind.IDENT) {
-                var name = expression.ident().name();
-                if ((name.equals(BEFORE) || name.equals(AFTER)) && !fieldRoots.contains(expression.id())
-                        && !isComprehensionVariable(node, name)) return false;
-            }
-        }
-        return true;
+        return rowInputs(expr).supportsImageReplay();
     }
 
     /**

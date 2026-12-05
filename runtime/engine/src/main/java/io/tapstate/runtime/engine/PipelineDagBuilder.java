@@ -696,7 +696,9 @@ public final class PipelineDagBuilder {
             Map<String, List<SelectedFilterBranches.SourceTarget>> sourceBranches) {
         var sinkInputs = new LinkedHashMap<String, List<String>>();
         logicalSinks.forEach(sink -> sinkInputs.put(sink.name(), sink.upstream()));
-        var sourceImages = SelectedFilterSourceImages.plan(dag, pipeline, rawSources, sinkInputs, shape);
+        var coveredSinks = new LinkedHashSet<String>();
+        sourceBranches.values().forEach(branches -> branches.forEach(branch -> coveredSinks.add(branch.sink())));
+        var sourceImages = SelectedFilterSourceImages.plan(dag, pipeline, rawSources, sinkInputs, coveredSinks, shape);
         for (String source : rawSources) {
             var routes = new ArrayList<com.hazelcast.function.FunctionEx<Object, Object>>();
             var targets = new ArrayList<SourcePreflightStart.Target>();

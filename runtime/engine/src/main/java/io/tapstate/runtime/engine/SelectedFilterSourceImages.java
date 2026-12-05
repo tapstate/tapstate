@@ -18,25 +18,25 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** Plans old-row evidence for filters on ordinary paths leading to an explicit match key. */
+/** Plans old-row evidence for filters and selected match keys on ordinary paths. */
 final class SelectedFilterSourceImages {
 
-    private static final RowExpressions.RowInputs NO_ROW_INPUTS = new RowExpressions.RowInputs(Set.of(), false);
+    private static final RowExpressions.RowInputs NO_ROW_INPUTS = namedInputs(Set.of());
 
     private SelectedFilterSourceImages() {
     }
 
     static Map<String, SourceKeyMovePreflight.Check> plan(DAG dag, PipelineResource pipeline,
-            Set<String> rawSources, Map<String, List<String>> sinkInputs, ExecutionShape shape) {
+            Set<String> rawSources, Map<String, List<String>> sinkInputs, Set<String> coveredSinks, ExecutionShape shape) {
         if (pipeline.transforms() == null) return Map.of();
         Map<String, Map<Demand, EarlierInputs>> byNode = new LinkedHashMap<>();
         sinkInputs.forEach((sink, inputs) -> shape.sinkTargets().getOrDefault(sink, Map.of())
                 .forEach((stream, target) -> {
                     if (!target.explicitMatchFields()) return;
-                    for (String input : inputs) {
-                        // An empty demand carries which streams opted in back to each filter.
-                        merge(byNode, input, new Demand(stream, sink), EarlierInputs.NONE);
-                    }
+                    // A branch without replay still needs to prove the context of its computed old match fields.
+                    var reads = coveredSinks.contains(sink) ? EarlierInputs.NONE
+                            : new EarlierInputs(target.keyColumns(), List.of());
+                    for (String input : inputs) merge(byNode, input, new Demand(stream, sink, false), reads);
                 }));
         if (byNode.isEmpty()) return Map.of();
 
@@ -49,20 +49,19 @@ final class SelectedFilterSourceImages {
                     input.putAll(demands);
                     // Filter reads the current envelope directly, but its old projected row fields need evidence.
                     var reads = new EarlierInputs(List.copyOf(RowExpressions.rowColumns(filter.expr())), List.of());
-                    demands.keySet().forEach(demand -> input.put(new Demand(demand.stream(), step.id()), reads));
+                    demands.keySet().forEach(demand -> input.put(new Demand(demand.stream(), step.id(), true), reads));
                 }
                 case TransformBody.MapProjection map -> {
                     Map<String, RowExpressions.RowInputs> sourceInputs = new LinkedHashMap<>();
                     demands.forEach((demand, required) -> {
                         Set<String> columns = new LinkedHashSet<>();
-                        Set<String> eventFields = new LinkedHashSet<>(required.eventFields());
+                        Set<String> contextFields = new LinkedHashSet<>(required.contextFields());
                         for (String column : required.columns()) {
                             var reads = sourceInputs.computeIfAbsent(column, name -> inputsOf(map, name));
                             columns.addAll(reads.columns());
-                            // The current update's envelope cannot reconstruct a previously projected filter input.
-                            if (reads.requiresOriginalEvent()) eventFields.add(column);
+                            if (reads.requiresOriginalContext()) contextFields.add(column);
                         }
-                        input.put(demand, new EarlierInputs(List.copyOf(columns), List.copyOf(eventFields)));
+                        input.put(demand, new EarlierInputs(List.copyOf(columns), List.copyOf(contextFields)));
                     });
                 }
                 case TransformBody.Union ignored -> input.putAll(demands);
@@ -78,9 +77,11 @@ final class SelectedFilterSourceImages {
         for (String source : rawSources) {
             Map<String, List<RequiredFields>> streams = new LinkedHashMap<>();
             byNode.getOrDefault(source, Map.of()).forEach((demand, inputs) -> {
-                if (!inputs.columns().isEmpty() || !inputs.eventFields().isEmpty()) {
+                // Match field checks at the projected sink still own validation of the actual old key.
+                var columns = demand.filter() ? inputs.columns() : List.<String>of();
+                if (!columns.isEmpty() || !inputs.contextFields().isEmpty()) {
                     streams.computeIfAbsent(demand.stream(), ignored -> new ArrayList<>())
-                            .add(new RequiredFields(demand.node(), inputs));
+                            .add(new RequiredFields(demand.node(), new EarlierInputs(columns, inputs.contextFields())));
                 }
             });
             if (!streams.isEmpty()) {
@@ -100,21 +101,25 @@ final class SelectedFilterSourceImages {
     static RowExpressions.RowInputs inputsOf(TransformBody.MapProjection map, String column) {
         if (column.equals(map.softDelete())) return NO_ROW_INPUTS;
         return switch (map.fields().get(column)) {
-            case FieldRule.Rename rename -> new RowExpressions.RowInputs(Set.of(rename.sourceField()), false);
+            case FieldRule.Rename rename -> namedInputs(Set.of(rename.sourceField()));
             case FieldRule.Computed computed -> RowExpressions.rowInputs(computed.celExpr());
             case FieldRule.Drop ignored -> NO_ROW_INPUTS;
             case FieldRule.Literal ignored -> NO_ROW_INPUTS;
             case null -> map.fields().values().stream().anyMatch(rule ->
                     rule instanceof FieldRule.Rename rename && rename.sourceField().equals(column))
-                    ? NO_ROW_INPUTS : new RowExpressions.RowInputs(Set.of(column), false);
+                    ? NO_ROW_INPUTS : namedInputs(Set.of(column));
         };
     }
 
-    record EarlierInputs(List<String> columns, List<String> eventFields) implements Serializable {
+    private static RowExpressions.RowInputs namedInputs(Set<String> columns) {
+        return new RowExpressions.RowInputs(columns, false, true);
+    }
+
+    record EarlierInputs(List<String> columns, List<String> contextFields) implements Serializable {
         static final EarlierInputs NONE = new EarlierInputs(List.of(), List.of());
 
         private EarlierInputs merge(EarlierInputs other) {
-            return new EarlierInputs(union(columns, other.columns), union(eventFields, other.eventFields));
+            return new EarlierInputs(union(columns, other.columns), union(contextFields, other.contextFields));
         }
 
         private static List<String> union(List<String> left, List<String> right) {
@@ -126,7 +131,7 @@ final class SelectedFilterSourceImages {
         }
 
         void requireBefore(Envelope row, String node) {
-            if (!eventFields.isEmpty()) throw missingEarlierImage(row, node, eventFields);
+            if (!contextFields.isEmpty()) throw missingEarlierImage(row, node, contextFields);
             var before = row.before();
             if (columns.isEmpty() || before != null && before.keySet().containsAll(columns)) return;
             var missing = columns.stream().filter(column -> before == null || !before.containsKey(column)).toList();
@@ -139,7 +144,7 @@ final class SelectedFilterSourceImages {
                 Map.of("node", node, "stream", row.src(), "columns", String.join(", ", columns)), null);
     }
 
-    private record Demand(String stream, String node) {
+    private record Demand(String stream, String node, boolean filter) {
     }
 
     private record RequiredFields(String node, EarlierInputs inputs) implements Serializable {
