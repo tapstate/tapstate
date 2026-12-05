@@ -304,7 +304,6 @@ final class StoreBackedDagSource implements DagSource {
             io.tapstate.spi.store.DerivedSchemaStore records, PipelineConvergencePass pass,
             java.util.function.BiConsumer<Set<String>, Map<String, String>> connectorInputs) {
         PipelineResource pipeline = PipelineInlining.inline(StoredArtifacts.requirePipeline(snapshot,pipelineId),snapshot);
-        requireVerifiedMatchPlan(pipeline);
         var sources = pipeline.sourceIds().stream().distinct().map(id -> StoredArtifacts.requireSource(snapshot,id)).toList();
         var schemas = pass != null && storePort instanceof ThreeLayerStorePort nativeStore
                 ? nativeStore.startSchemas() : storePort.schemas();
@@ -316,6 +315,7 @@ final class StoreBackedDagSource implements DagSource {
         StoreBackedDagSource captured = new StoreBackedDagSource(
                 storePort, sinkWriterBinder, nestSettings, storeReachability, sourcePlacement, snapshot,
                 requireMarkedStore, members, parallelismBudget, records, models::modelForBinding, boundedLoads, CapturedStartGuard.NONE, initialReceipts);
+        captured.requireVerifiedMatchPlan(pipeline);
         captured.requireDiscovered(pipeline);
         Map<String, String> sinkConnectors = captured.sinkConnectors(pipelineId);
         connectorInputs.accept(Set.copyOf(sinkConnectors.values()), inspection.connectorHashes());
@@ -431,10 +431,11 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     /** Refuse an explicit key before capture or model recording can start under an inferred key. */
-    private static void requireVerifiedMatchPlan(PipelineResource pipeline) {
+    private void requireVerifiedMatchPlan(PipelineResource pipeline) {
         if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null) {
             for (SyncElement element : serve.sync()) {
                 if (element.hasMatchFields()) {
+                    validateMatchFields(pipeline, DraftModelInputs.forStart(artifacts(), modelInputs));
                     throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
                             Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
                 }
@@ -682,7 +683,8 @@ final class StoreBackedDagSource implements DagSource {
     /** Read models from a single captured edit. No binding or operator prepared here can submit a job. */
     StoreBackedDagSource forDraftModels(DraftModelInputs inputs) {
         return new StoreBackedDagSource(storePort, sinkWriterBinder, nestSettings, storeReachability, sourcePlacement,
-                inputs, requireMarkedStore, members, parallelismBudget, modelRecords, inputs::model);
+                inputs, requireMarkedStore, members, parallelismBudget, modelRecords, inputs::model, boundedLoads,
+                CapturedStartGuard.NONE, initialReceipts);
     }
 
     List<PlannedOutput> draftModelOutputs(String node, ModelBranch branch, DraftModelInputs inputs, String requestedTable) {
@@ -756,9 +758,9 @@ final class StoreBackedDagSource implements DagSource {
                 if (source.stream().equals(stream)) origin = source;
                 String table = SourceSchemaCopy.nodeId(source.artifactId(), source.table());
                 sourceTables.add(table);
-                String identity = fingerprints.computeIfAbsent(id, key -> inputs.physicalFingerprint(source.artifactId(), source.table()));
+                String identity = fingerprints.computeIfAbsent(id, key -> inputs.physicalFingerprint(source.sourceId(), source.artifactId(), source.table()));
                 physical.put(source.sourceId() + "." + source.table(), identity);
-                var captured = inputs.table(source.artifactId(), source.table());
+                var captured = inputs.table(source.sourceId(), source.artifactId(), source.table());
                 missing |= captured == null;
                 if (firstKeyless == null && captured != null && captured.primaryKey().isEmpty()) firstKeyless = source;
             }
@@ -776,7 +778,7 @@ final class StoreBackedDagSource implements DagSource {
                     TargetTable base;
                     NodeModelDerivation.StreamOutput originModel;
                     if (direct != null) {
-                        var table = inputs.table(direct.artifactId(), direct.table());
+                        var table = inputs.table(direct.sourceId(), direct.artifactId(), direct.table());
                         base = TargetModelResolver.toTargetTable(table);
                         var source = draftEvidenceSource(stream, direct, table);
                         originModel = TargetModelResolver.capturedSourceOutput(source, table);
@@ -805,7 +807,11 @@ final class StoreBackedDagSource implements DagSource {
 
     /** Checks captured producer evidence before a definition is written; target constraints belong to start. */
     void validateMatchFields(PipelineResource pipeline, io.tapstate.control.core.SchemaDerivation.PublishedInputs capture) {
-        var inputs = new DraftModelInputs(capturedDefinitions(capture), id -> capture.models().getOrDefault(id, Optional.empty()));
+        validateMatchFields(pipeline, new DraftModelInputs(capturedDefinitions(capture),
+                id -> capture.models().getOrDefault(id, Optional.empty())));
+    }
+
+    private void validateMatchFields(PipelineResource pipeline, DraftModelInputs inputs) {
         var source = forDraftModels(inputs);
         var inlined = PipelineInlining.inline(pipeline, inputs);
         var serve = (ServeBlock.Inline) inlined.serve();
@@ -863,7 +869,7 @@ final class StoreBackedDagSource implements DagSource {
         var sources = new ArrayList<NodeModelDerivation.SourceNode>();
         var constraints = new LinkedHashMap<String, List<NodeModelEvidence.SourceIdentity>>();
         selected.forEach((key, source) -> {
-            var table = inputs.table(source.artifactId(), source.table());
+            var table = inputs.table(source.sourceId(), source.artifactId(), source.table());
             bases.put(source.stream(), TargetModelResolver.toTargetTable(table));
             sources.add(draftEvidenceSource(key, source, table));
             constraints.put(key, TargetModelResolver.sourceConstraints(table));

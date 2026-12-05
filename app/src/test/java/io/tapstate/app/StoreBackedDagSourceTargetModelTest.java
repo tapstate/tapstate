@@ -5,8 +5,18 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.assertj.core.api.Assertions.tuple;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.hazelcast.function.SupplierEx;
+import io.tapstate.adapters.pdk.ConnectorProvisioner;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.dsl.DslException;
+import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.core.lifecycle.ParallelismBudget;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineNode;
@@ -24,6 +34,10 @@ import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.runtime.engine.PipelineDagBuilder;
 import io.tapstate.runtime.engine.SinkTarget;
+import io.tapstate.runtime.engine.SinkAckFactory;
+import io.tapstate.runtime.engine.nest.NestSettings;
+import io.tapstate.runtime.srs.SourcePlacement;
+import io.tapstate.spi.store.RequiredNoteStore;
 import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.sink.TargetField;
 import io.tapstate.spi.sink.TargetIndex;
@@ -46,20 +60,79 @@ import org.junit.jupiter.api.Test;
  */
 class StoreBackedDagSourceTargetModelTest {
     @Test
-    void explicitMatchingRequiresAVerifiedWritePlanBeforeReadingModelsOrBindingAWrongKey() {
+    void everyStartChecksCurrentSourceEvidenceBeforeBindingOrRecordingAnExplicitKey() {
         var store = seededPipeline(new SyncElement("sync_1", "orders_dest", null, null, null,
                 null, null, null, Map.of("orders", List.of("external_order_no"))));
+        var fields = List.of(new SourceField("external_order_no", "bigint", TapstateType.INT64),
+                new SourceField("id", "bigint", TapstateType.INT64));
+        store.schemas().save(discovered("orders_src", "mysql",
+                new SourceTable("orders", fields, List.of("external_order_no"), List.of())));
         var bound = new ArrayList<TargetTable>();
         var source = new StoreBackedDagSource(store, capturingBinder(bound));
         assertThatThrownBy(() -> source.prepareStart("p", "default"))
-                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
                     assertThat(failure.code()).isEqualTo(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED);
                     assertThat(failure.args()).containsEntry("pipeline", "p").containsEntry("node", "sync_1");
+                });
+        store.schemas().save(discovered("orders_src", "mysql",
+                new SourceTable("orders", fields, List.of("id"), List.of())));
+        assertThatThrownBy(() -> source.prepareStart("p", "default"))
+                .isInstanceOfSatisfying(DslException.class, failure -> {
+                    assertThat(failure.path()).endsWith("orders.match_fields");
+                    assertThat(failure.args()).containsEntry("value", "external_order_no");
                 });
         assertThat(store.derivedSchemas().latest("p", "orders_src.orders")).isEmpty();
         assertThat(bound).isEmpty();
     }
 
+    @Test
+    void recoveredBindingsOfOnePhysicalTableValidateTheirOwnOutputKeys() {
+        var store = new InMemoryStorePort();
+        var src = new SourceResource("src", null, "mongodb", Map.of("uri", "u"),
+                SourceMode.CDC, List.of(TableRef.literal("orders")), null, null);
+        store.artifacts().save(src);
+        store.artifacts().save(new SourceResource("dest", null, "mongodb", Map.of("uri", "v"), null, null, null, null));
+        var fields = List.of(new SourceField("id", "long", TapstateType.INT64),
+                new SourceField("number", "long", TapstateType.INT64));
+        var original = new SourceTable("orders", fields, List.of("id"), List.of());
+        var current = new SourceTable("orders", fields, List.of("number"), List.of());
+        store.schemas().save(discovered(src.id(), src.connector(), current));
+        var pipeline = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [{id: src, as: left, srs: true}, {id: src, as: right, srs: true}]
+                serve:
+                  from: [left.orders, right.orders]
+                  sync:
+                    - id: sync_1
+                      source: dest
+                      rename:
+                        map: {left.orders: archive, right.orders: recent}
+                      match_fields_by_table: {archive: [id], recent: [number]}
+                """);
+        store.artifacts().save(pipeline);
+        var retained = new java.util.HashMap<String, SourceTable>();
+        retained.put("orders", original);
+        var root = StoreBackedDagSource.scopedRoot(store, NestSettings.defaults(), StoreReachability.assumingReachable(),
+                SourcePlacement.anyMember(), false, () -> List.of("local"), ParallelismBudget.DEFAULTS,
+                mock(RequiredNoteStore.class), mock(ConnectorProvisioner.class),
+                store.artifacts(), ignored -> false, (fence, epochs) -> SinkAckFactory.NONE,
+                (pass, definitions, snapshot) -> new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(),
+                        snapshot.withRetainedTables("left", src, retained)));
+        var pass = mock(PipelineConvergencePass.class, RETURNS_DEEP_STUBS);
+        when(pass.scope().pipelineId()).thenReturn("p");
+        when(pass.intent().desired().revision()).thenReturn(CanonicalHash.of(pipeline));
+        when(pass.derivedSchemas()).thenReturn(store.derivedSchemas());
+
+        assertThatThrownBy(() -> root.prepareStart(pass, "default"))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED));
+        retained.put("orders", current);
+        assertThatThrownBy(() -> root.prepareStart(pass, "default"))
+                .isInstanceOfSatisfying(DslException.class,
+                        failure -> assertThat(failure.path()).isEqualTo("sync_1.archive.match_fields"));
+    }
 
     @Test
     void aPlainMapPublishesItsRenamedPrimaryKeyToTheSyncTarget() {

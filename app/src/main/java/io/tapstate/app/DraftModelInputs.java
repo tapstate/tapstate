@@ -19,13 +19,15 @@ import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SourceTable;
 
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
-/** One captured source definition and physical model per connection for the entire edit or candidate. */
+/** Captures discovery once per connection. A recovered start may retain a distinct model per input binding. */
 final class DraftModelInputs implements ArtifactStore {
     // Older discoveries fingerprint exactly as before. A new positive observation changes the model ID.
     private interface TableJson {
@@ -38,11 +40,15 @@ final class DraftModelInputs implements ArtifactStore {
             .addMixIn(SourceTable.class, TableJson.class)
             .addMixIn(NodeModelEvidence.SourceIdentity.class, IdentityJson.class);
     private final ArtifactStore artifacts;
-    private final Function<String, Optional<DiscoveredSourceModel>> schemas;
+    private final BiFunction<String, SourceResource, SourceModel> readModel;
+    private final boolean bindingSpecific;
     private final Map<String, Optional<Resource>> definitions = new HashMap<>();
-    private final Map<String, Optional<SourceModel>> models = new HashMap<>();
-    private final Map<String, Map<String, SourceTable>> tables = new HashMap<>();
-    private final Map<List<String>, String> physical = new HashMap<>();
+    private record SourceInput(String source, String binding) {}
+    private record TableInput(SourceInput source, String table) {}
+    private final Map<SourceInput, Optional<SourceModel>> models = new HashMap<>();
+    // Multiple bindings can share one captured discovery. Index it once without hashing its contents.
+    private final Map<SourceModel, Map<String, SourceTable>> tables = new IdentityHashMap<>();
+    private final Map<TableInput, String> physical = new HashMap<>();
     record Materialized(TargetTable table, NodeModelEvidence evidence) {}
 
     private final Map<List<String>, Materialized> materialized = new HashMap<>();
@@ -54,8 +60,18 @@ final class DraftModelInputs implements ArtifactStore {
     }
 
     DraftModelInputs(ArtifactStore artifacts, Function<String, Optional<DiscoveredSourceModel>> schemas) {
+        this(artifacts, (binding, source) -> SourceDiscovery.matched(schemas.apply(source.id()), source), false);
+    }
+
+    static DraftModelInputs forStart(ArtifactStore artifacts, BiFunction<String, SourceResource, SourceModel> readModel) {
+        return new DraftModelInputs(artifacts, readModel, true);
+    }
+
+    private DraftModelInputs(ArtifactStore artifacts, BiFunction<String, SourceResource, SourceModel> readModel,
+            boolean bindingSpecific) {
         this.artifacts = artifacts;
-        this.schemas = schemas;
+        this.readModel = readModel;
+        this.bindingSpecific = bindingSpecific;
         this.managedSource = artifacts.managedDefaultSourceId();
     }
 
@@ -68,23 +84,23 @@ final class DraftModelInputs implements ArtifactStore {
         ids.forEach(id -> definitions.put(id, Optional.ofNullable(loaded.get(id))));
     }
 
-    SourceModel model(SourceResource source) {
-        return models.computeIfAbsent(source.id(), id -> Optional.ofNullable(SourceDiscovery.matched(schemas.apply(id), source)))
+    SourceModel model(String binding, SourceResource source) {
+        return models.computeIfAbsent(new SourceInput(source.id(), bindingSpecific ? binding : null),
+                        ignored -> Optional.ofNullable(readModel.apply(binding, source)))
                 .orElse(null);
     }
 
-    SourceTable table(String id, String name) {
-        return tables.computeIfAbsent(id, sourceId -> {
-            var index = new LinkedHashMap<String, SourceTable>();
-            get(sourceId).filter(SourceResource.class::isInstance).map(SourceResource.class::cast).map(this::model)
-                    .ifPresent(model -> model.tables().forEach(table -> index.putIfAbsent(table.name(), table)));
-            return index;
-        }).get(name);
+    SourceTable table(String binding, String id, String name) {
+        var definition = get(id).orElse(null);
+        if (!(definition instanceof SourceResource source)) return null;
+        var snapshot = model(binding, source);
+        return snapshot == null ? null : tables.computeIfAbsent(snapshot, TargetModelResolver::tablesByName).get(name);
     }
 
-    String physicalFingerprint(String source, String name) {
-        return physical.computeIfAbsent(List.of(source, name), key -> {
-            var table = table(source, name);
+    String physicalFingerprint(String binding, String source, String name) {
+        var selected = new TableInput(new SourceInput(source, bindingSpecific ? binding : null), name);
+        return physical.computeIfAbsent(selected, key -> {
+            var table = table(binding, source, name);
             if (table == null) return CanonicalHash.ofText(JsonWriter.write(List.of(source, name, "undiscovered")));
             var shape = new SourceTable(name, table.fields(), table.primaryKey(), table.indexes(), null, table.requiredUniqueKeys());
             // Older snapshots could trust a unique index solely because of this user-controlled name.
