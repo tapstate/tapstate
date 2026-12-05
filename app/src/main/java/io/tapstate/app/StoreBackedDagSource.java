@@ -727,10 +727,12 @@ final class StoreBackedDagSource implements DagSource {
                     List.of(step), null, null, null, null);
             String stepHash = CanonicalHash.of(isolated);
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest
-                    && nest.root().embed() != null && nest.root().embed().stream()
-                    .anyMatch(embed -> embed.as() == io.tapstate.core.model.EmbedAs.FLAT)) {
-                // Snapshots created before flat child fields were inferred contain only the root row.
-                stepHash = CanonicalHash.ofText("flat-fields-v1/" + stepHash);
+                    && nest.root().embed() != null) {
+                var embeds = nest.root().embed();
+                if (hasVisibleRollup(embeds)) stepHash = CanonicalHash.ofText("rollup-fields-v1/" + stepHash);
+                else if (embeds.stream().anyMatch(embed -> embed.as() == io.tapstate.core.model.EmbedAs.FLAT)) {
+                    stepHash = CanonicalHash.ofText("flat-fields-v1/" + stepHash);
+                }
             }
             logical.put(step.id(), stepHash);
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Js) scripts.add(step.id());
@@ -837,6 +839,11 @@ final class StoreBackedDagSource implements DagSource {
             if (!unmatched.isEmpty()) throw new TapstateException(ActuationError.SYNC_MATCH_TABLE_UNKNOWN,
                     Map.of("node", node, "table", unmatched.iterator().next()), null);
         }
+    }
+
+    private static boolean hasVisibleRollup(List<io.tapstate.core.model.Embed> embeds) {
+        return embeds.stream().anyMatch(embed -> !embed.rollupFields().isEmpty()
+                || embed.as() == io.tapstate.core.model.EmbedAs.FLAT && embed.embed() != null && hasVisibleRollup(embed.embed()));
     }
 
     private static NodeModelDerivation.SourceNode draftEvidenceSource(String key, SourceVertex source,
