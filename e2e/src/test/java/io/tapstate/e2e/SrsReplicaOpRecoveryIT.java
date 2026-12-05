@@ -1,6 +1,7 @@
 package io.tapstate.e2e;
 
 import static io.tapstate.e2e.SrsLogJobRecoveryIT.A;
+import static io.tapstate.e2e.SrsLogJobRecoveryIT.B;
 import static io.tapstate.e2e.SrsLogJobRecoveryIT.SOURCE;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -220,6 +221,109 @@ class SrsReplicaOpRecoveryIT {
                                 "rowKey", Map.of("kind", "SELECTED", "fields", List.of("oid"))), null);
                 assertThat(refused.body()).contains("TS0480052", dependent);
                 assertThat(configuration.srsReplicaSettings().get(identity)).contains(saved);
+            }
+        }
+    }
+
+    @Test
+    void restoringAConfigArchiveRetainsEnabledAndDisabledReplicaKeysWithAnEmptyCache() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        try (var fixture = new SrsLogJobRecoveryIT.Fixture()) {
+            String restoredName = fixture.storage.configurationDatabase() + "_bkp";
+            String restoredUri = SharedMongo.replicaSetUrl(restoredName);
+            try (var before = MongoConfigurationDomain.openExisting(
+                    new MongoConnectionSettings(fixture.storage.configurationUri(), null, Duration.ofSeconds(5)));
+                    var raw = com.mongodb.client.MongoClients.create(restoredUri)) {
+                Original original;
+                SrsReplicaSettingsStore.Identity enabledIdentity;
+                SrsReplicaSettingsStore.Identity disabledIdentity;
+                SrsReplicaSettingsStore.Settings enabledSettings;
+                SrsReplicaSettingsStore.Settings disabledSettings;
+                String dependent = "archived_replica_dependent";
+                try (var process = Tiers.REAL_PROCESS.launch(fixture.storage)) {
+                    var control = fixture.configure(process);
+                    original = ready(fixture, control);
+                    enabledIdentity = new SrsReplicaSettingsStore.Identity(SOURCE, original.capture(),
+                            fixture.source.getName(), "", A);
+                    disabledIdentity = new SrsReplicaSettingsStore.Identity(SOURCE, original.capture(),
+                            fixture.source.getName(), "", B);
+                    String second = "/replicas/" + B + "?capture=" + original.capture();
+                    String secondPath = "/api/sources/" + SOURCE + "/srs" + second;
+                    control.sourceRequest("PUT", secondPath, Map.of("enabled", true), null, 200);
+                    var secondReady = Await.answered("the second replica to become ready", WAIT, () -> {
+                        var status = control.srsDetails(SOURCE, second);
+                        return "READY".equals(status.get("state")) ? java.util.Optional.of(status) : java.util.Optional.empty();
+                    });
+                    control.sourceRequest("PUT", secondPath,
+                            Map.of("enabled", false, "expectedKeyVersion", secondReady.get("keyVersion")), null, 200);
+                    enabledSettings = before.srsReplicaSettings().get(enabledIdentity).orElseThrow();
+                    disabledSettings = before.srsReplicaSettings().get(disabledIdentity).orElseThrow();
+                    assertThat(enabledSettings.enabled()).isTrue();
+                    assertThat(disabledSettings.enabled()).isFalse();
+                    fixture.workspace.put(dependent + ".tap.yml", """
+                            version: tapstate/v1
+                            kind: pipeline
+                            id: %s
+                            source: [{ id: %s, srs: true }]
+                            settings: { read_mode: snapshot_and_cdc }
+                            transforms:
+                              - id: archived_totals
+                                from: [%s]
+                                type: aggregate
+                                key: [oid]
+                                groupBy: { name: $name }
+                                fields:
+                                  row_count: { count: true }
+                            serve:
+                              from: archived_totals
+                              sync: [{ source: log_recovery_output, write_mode: upsert, on_full_load: clear }]
+                            """.formatted(dependent, SOURCE, A));
+                    control.apply(fixture.workspace);
+                }
+
+                try {
+                    SharedMongo.restoreConfigurationArchive(fixture.storage.configurationDatabase(), restoredName);
+                    var restored = raw.getDatabase(restoredName);
+                    assertThat(SystemCollections.SRS_REPLICA_SETTINGS.on(restored).countDocuments()).isEqualTo(2);
+                    try (var after = MongoConfigurationDomain.openExisting(
+                            new MongoConnectionSettings(restoredUri, null, Duration.ofSeconds(5)))) {
+                        assertThat(after.srsReplicaSettings().get(enabledIdentity)).contains(enabledSettings);
+                        assertThat(after.srsReplicaSettings().get(disabledIdentity)).contains(disabledSettings);
+                    }
+                    fixture.cache.drop();
+                    assertThat(fixture.cache.listCollectionNames().into(new ArrayList<>())).isEmpty();
+                    try (var process = RealProcessServer.startPreparedInJvm(restoredUri,
+                            List.of("-Xmx768m", "-XX:ActiveProcessorCount=2"), fixture.storage.connectorDirectory(),
+                            port -> List.of("--tapstate.cluster.id=" + fixture.storage.clusterId(),
+                                    "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2"))) {
+                        var control = new ControlPlane(process.baseUrl());
+                        control.login(fixture.storage.username(), fixture.storage.password());
+                        var plan = recovery(control, "plan", Map.of("scope", "CLUSTER", "pipelineIds", List.of()));
+                        recovery(control, "confirm", Map.of("operationId", plan.get("operationId"), "planHash", plan.get("planHash"),
+                                "controlRevision", plan.get("controlRevision"), "confirmed", true));
+                        Await.until("restored CONFIG recovery to complete", WAIT,
+                                () -> "COMPLETE".equals(recovery(control, "status",
+                                        Map.of("operationId", plan.get("operationId"))).get("phase")),
+                                () -> recovery(control, "status", Map.of("operationId", plan.get("operationId"))).toString());
+                        fixture.storage.awaitBusiness(control);
+                        control.discoverSchema(SOURCE, "mongodb", Map.of("uri", fixture.inputUri,
+                                "database", fixture.source.getName(), "isUri", true));
+                        Await.until("the archived Source to prepare its original binding", WAIT,
+                                () -> control.sourceResponse("GET", path(original.capture()), Map.of(), null).statusCode() == 200,
+                                () -> control.srsDetails(SOURCE, "").toString());
+                        var refused = control.sourceResponse("PUT", path(original.capture()),
+                                Map.of("enabled", true, "expectedKeyVersion", enabledSettings.keyVersion(),
+                                        "rowKey", Map.of("kind", "SELECTED", "fields", List.of("oid"))), null);
+                        assertThat(refused.body()).contains("TS0480052", dependent);
+                        String second = "/replicas/" + B + "?capture=" + original.capture();
+                        var disabled = control.srsDetails(SOURCE, second);
+                        assertThat(disabled).containsEntry("state", "DISABLED").containsEntry("collection", null);
+                        assertThat(((Number) disabled.get("keyVersion")).longValue()).isEqualTo(disabledSettings.keyVersion());
+                    }
+                } finally {
+                    raw.getDatabase(restoredName).drop();
+                }
             }
         }
     }

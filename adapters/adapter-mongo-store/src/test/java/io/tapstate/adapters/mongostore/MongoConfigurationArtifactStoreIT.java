@@ -6,11 +6,16 @@ import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.IndexOptions;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.ArtifactMutation;
 import io.tapstate.spi.store.ArtifactWrite;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineDraft;
+import io.tapstate.spi.store.PipelineDraftMutation;
+import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineLayout;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
@@ -26,6 +31,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.Base64;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -1238,6 +1244,64 @@ class MongoConfigurationArtifactStoreIT {
             assertThat(domain.artifacts().get("src")).isEmpty();
             assertThat(SystemCollections.PDK_NOTE_SCOPES.on(database).countDocuments()).isZero();
             assertThat(revision(database)).isEqualTo(before);
+        });
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = PipelineState.class, names = {"STOPPED", "PAUSED"})
+    void routeWritesLoseToAStartOrResumeFromAnotherConfigurationClient(PipelineState quiescent) {
+        withBound((domain, database) -> {
+            String pipeline = "flow";
+            var source = PARSER.parse("""
+                    version: tapstate/v1
+                    kind: source
+                    id: src
+                    connector: mongodb
+                    mode: cdc
+                    tables: [orders]
+                    srs: { enabled: true }
+                    """);
+            String sharedYaml = """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: [{ id: src, srs: true }]
+                    """;
+            var shared = PARSER.parse(sharedYaml);
+            var direct = PARSER.parse(sharedYaml.replace("srs: true", "srs: false"));
+            domain.artifacts().saveAll(List.of(source, shared));
+            String originalHash = CanonicalHash.of(shared);
+            var cache = domain.bindings().cachePreparation().orElseThrow().businessScope();
+            var scope = new PipelineIntentScope(cache.clusterId(), cache.bindingVersion(), cache.cacheIncarnation(), pipeline, 1);
+            assertThat(domain.intents().compareAndSet(scope, 0, new DesiredState(pipeline, quiescent, originalHash))).isTrue();
+            var now = Instant.parse("2026-12-05T00:00:00Z");
+            var draft = new PipelineDraft(pipeline, 1, 1, PipelineDraft.Mode.DAG, "Flow", null,
+                    new PipelineDraft.Graph(List.of(), List.of(), new PipelineDraft.Viewport(0, 0, 1)),
+                    null, originalHash, null, null, now, now, "author");
+            assertThat(domain.drafts().create(draft)).isEqualTo(PipelineDraftMutation.CREATED);
+            var apply = ArtifactWrite.replaceOnly(direct, originalHash);
+            var publish = new PipelineDraft.Publication(pipeline, draft.revision(), originalHash, direct,
+                    CanonicalHash.of(direct), now, "author");
+            assertThat(domain.intents().load(pipeline).orElseThrow().desired().targetState()).isEqualTo(quiescent);
+
+            var running = new DesiredState(pipeline, PipelineState.RUNNING, originalHash);
+            try (var other = MongoConfigurationDomain.open(settings(configurationUri(database)), "cluster-a")) {
+                boolean committed = quiescent == PipelineState.STOPPED
+                        ? other.intents().compareAndSetExplicitStart(scope, 1, running)
+                        : other.intents().compareAndSet(scope, 1, running);
+                assertThat(committed).isTrue();
+            }
+            long acceptedRevision = revision(database);
+            assertThatThrownBy(() -> domain.artifacts().writeAll(List.of(apply)))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            refused -> assertThat(refused.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+            assertThatThrownBy(() -> domain.drafts().publish(publish))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            refused -> assertThat(refused.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+            assertThat(domain.artifacts().get(pipeline)).contains(shared);
+            assertThat(domain.drafts().get(pipeline)).contains(draft);
+            assertThat(domain.intents().load(pipeline).orElseThrow().desired()).isEqualTo(running);
+            assertThat(revision(database)).isEqualTo(acceptedRevision);
         });
     }
 

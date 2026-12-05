@@ -237,12 +237,17 @@ class MongoCacheSrsStoresIT {
             var reserved = store.reserveFirst(id, 1);
             var building = reserved.startBuild("job", 1, point);
             assertThat(store.replace(reserved, building)).isTrue();
-            var catchingUp = building.finishScan("job", point);
-            assertThat(store.replace(building, catchingUp)).isTrue();
             var physical = f.database.getCollection(reserved.collection());
             physical.createIndex(new Document("category", 1));
             physical.insertMany(List.of(new Document("_id", "a").append("category", 10),
                     new Document("_id", "b").append("category", 10), new Document("_id", "c").append("category", 20)));
+            var byId = List.of("_id");
+            var firstRow = List.<Map<String, Object>>of(Map.of("_id", "a"));
+            assertThat(lookup.matching(id, building.generation(), 1, -1, byId, firstRow)).isEmpty();
+
+            var catchingUp = building.finishScan("job", point);
+            assertThat(store.replace(building, catchingUp)).isTrue();
+            assertThat(lookup.matching(id, catchingUp.generation(), 1, -1, byId, firstRow)).isEmpty();
             var ready = catchingUp.publishReady("job");
             assertThat(store.replace(catchingUp, ready)).isTrue();
 
@@ -251,8 +256,80 @@ class MongoCacheSrsStoresIT {
             assertThat(lookup.matching(id, 2, 1, -1, List.of("_id"), List.of(Map.of("_id", "a")))).isEmpty();
             assertThat(lookup.matching(id, 1, 1, -1, List.of("_id"), List.of(Map.of("_id", "missing"))))
                     .contains(List.of());
+
+            long required = 0;
+            assertThat(lookup.matching(id, ready.generation(), 1, required, byId, firstRow)).isEmpty();
+            var write = new SrsReplicaControl.Write("apply-first-change", required);
+            var pending = ready.beginWrite("job", write);
+            assertThat(store.replace(ready, pending)).isTrue();
+            assertThat(physical.updateOne(new Document("_id", "a"), new Document("$set", new Document("state", "updated")))
+                    .getModifiedCount()).isOne();
+            assertThat(lookup.matching(id, ready.generation(), 1, required, byId, firstRow)).isEmpty();
+
+            var applied = pending.confirmWrite("job", write);
+            assertThat(store.replace(pending, applied)).isTrue();
+            assertThat(store.load(id)).contains(applied);
+            assertThat(applied.generation()).isEqualTo(ready.generation());
+            assertThat(applied.collection()).isEqualTo(ready.collection());
+            var expected = Map.<String, Object>of("_id", "a", "category", 10, "state", "updated");
+            assertThat(lookup.matching(id, ready.generation(), 1, required, byId, firstRow))
+                    .contains(List.of(expected));
+            assertThat(lookup.matching(id, ready.generation(), 1, required, List.of("category"),
+                    List.of(Map.of("category", 10))).orElseThrow())
+                    .containsExactlyInAnyOrder(expected, Map.of("_id", "b", "category", 10));
             physical.drop();
             assertThat(lookup.matching(id, 1, 1, -1, List.of("_id"), List.of(Map.of("_id", "a")))).isEmpty();
+        });
+    }
+
+    @Test void collidingReplicaNamesStayIsolatedOnTheLongestCacheDatabaseName() {
+        withFixture("_" + "f".repeat(20), f -> {
+            var store = f.domain.srsReplicaControls(f.scope, ACTIVE);
+            var first = new SrsReplicaId(f.scope, "source", CHAIN, "sales", "", "orders");
+            var other = new SrsReplicaId(f.scope, "source", "separate-binding", "sales", "", "orders");
+            var original = store.reserveFirst(other, 1);
+            String collision = first.shortName(0);
+            assertThat(original.collection()).isNotEqualTo(collision);
+            assertThat(f.database.getName().getBytes(java.nio.charset.StandardCharsets.UTF_8)).hasSize(63);
+
+            // Seed a valid stored mapping that won the first short-name candidate before this reservation.
+            var controls = SystemCollections.SRS_REPLICA_CONTROL.on(f.database);
+            assertThat(controls.updateOne(new Document("collection", original.collection()),
+                    new Document("$set", new Document("collection", collision))).getModifiedCount()).isOne();
+            var occupied = store.load(other).orElseThrow();
+            assertThat(occupied.collection()).isEqualTo(collision);
+            var alternate = store.reserveFirst(first, 1);
+            assertThat(alternate.collection()).isEqualTo(first.shortName(1)).isNotEqualTo(occupied.collection());
+
+            var readyReplicas = new ArrayList<SrsReplicaControl>();
+            for (var replica : List.of(occupied, alternate)) {
+                assertThat(replica.collection().getBytes(java.nio.charset.StandardCharsets.UTF_8)).hasSize(29);
+                String binding = replica.id().captureBinding();
+                var point = new SrsTableCheckpoint(new SrsModelKey(binding, "orders", f.scope.cacheIncarnation(), 1, 0), -1);
+                var building = replica.startBuild("job", 1, point);
+                assertThat(store.replace(replica, building)).isTrue();
+                var physical = f.database.getCollection(replica.collection());
+                assertThat(physical.getNamespace().getFullName()).isEqualTo(f.database.getName() + "." + replica.collection());
+                physical.createIndex(new Document("category", 1));
+                physical.insertOne(new Document("_id", "same-row").append("category", 10).append("binding", binding));
+                var catchingUp = building.finishScan("job", point);
+                assertThat(store.replace(building, catchingUp)).isTrue();
+                var ready = catchingUp.publishReady("job");
+                assertThat(store.replace(catchingUp, ready)).isTrue();
+                readyReplicas.add(ready);
+            }
+
+            var reopened = f.domain.srsReplicaControls(f.scope, ACTIVE);
+            var lookup = f.domain.srsReplicaLookup(f.scope, ACTIVE);
+            for (var replica : readyReplicas) {
+                assertThat(reopened.load(replica.id())).contains(replica);
+                assertThat(reopened.reserveFirst(replica.id(), 1)).isEqualTo(replica);
+                Map<String, Object> expected = Map.of("_id", "same-row", "category", 10, "binding", replica.id().captureBinding());
+                assertThat(lookup.matching(replica.id(), replica.generation(), replica.keyVersion(), -1,
+                        List.of("_id"), List.of(Map.of("_id", "same-row")))).contains(List.of(expected));
+                assertThat(lookup.matching(replica.id(), replica.generation(), replica.keyVersion(), -1,
+                        List.of("category"), List.of(Map.of("category", 10)))).contains(List.of(expected));
+            }
         });
     }
 
@@ -350,6 +427,61 @@ class MongoCacheSrsStoresIT {
             SystemCollections.SRS_BATCH_CHECKPOINTS.on(f.database).dropIndex(MongoSrsBatchCheckpointStore.TOKEN_INDEX);
             assertThatThrownBy(() -> index.exact(CHAIN, "capture", "last", Set.of("orders"))).isInstanceOf(TapstateException.class);
             assertThat(stores.chains().load(CHAIN).orElseThrow().checkpoint()).isEqualTo(last);
+        });
+    }
+
+    @Test void legacyZeroTimesExpireOnlyInTheEligiblePrefixWithoutMovingTheConsumerAck() {
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            stores.chains().requestTables(CHAIN, Set.of("orders"), f.capture);
+            assertThat(stores.chains().openEpoch(CHAIN, 0, f.capture)).hasValue(1);
+            stores.models().publish(f.model(), f.capture);
+            assertThat(stores.chains().publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+
+            var firstPass = Instant.parse("2026-01-05T00:00:00Z");
+            long barrier = firstPass.minus(Duration.ofHours(12)).toEpochMilli();
+            long retained = firstPass.minus(Duration.ofHours(1)).toEpochMilli();
+            stores.log().storeAll(RING, 0, List.of(
+                    new SrsLogRecord("oldest", Op.INSERT, barrier, null, Map.of("id", 1), 0, f.capture, 1),
+                    new SrsLogRecord("barrier", Op.INSERT, barrier, null, Map.of("id", 2), 0, f.capture, 1),
+                    new SrsLogRecord("old-behind-barrier", Op.INSERT, barrier, null, Map.of("id", 3), 0, f.capture, 1),
+                    new SrsLogRecord("retained", Op.INSERT, retained, null, Map.of("id", 4), 0, f.capture, 1),
+                    new SrsLogRecord("last", Op.INSERT, retained + 1, null, Map.of("id", 5), 0, f.capture, 1)));
+            var physicalRows = SystemCollections.SRS_EVENTS.on(f.database);
+            for (long sequence : List.of(0L, 2L)) {
+                var key = new Document("_id", MongoSrsLogStore.key(RING, sequence));
+                // Current capture refuses zero source times, so seed legacy BSON after initializing the valid ring.
+                assertThat(physicalRows.updateOne(key, new Document("$set", new Document("ts", 0L)))
+                        .getModifiedCount()).isOne();
+            }
+
+            var consumer = new SrsConsumerContext(f.consumer(), pipeline.scope().stateGeneration());
+            var membership = stores.consumers().attach(consumer, 0, Set.of("orders"), pipeline.fence()).orElseThrow();
+            var roster = Map.of("orders", List.of("writer"));
+            var acknowledged = new ChainPosition(new SourceOrder(1, 0), "oldest");
+            assertThat(stores.consumers().beginWriterRun(consumer, membership.revision(), "run", roster, pipeline.fence())).isTrue();
+            assertThat(stores.consumers().advanceWriter(consumer, membership.revision(), "run", "orders", "writer",
+                    new WriterProgress(acknowledged.order(), acknowledged), pipeline.fence())).isTrue();
+            var original = stores.consumers().progress(consumer).orElseThrow();
+            assertThat(original.cursor().sinkAcked()).isEqualTo(acknowledged);
+            assertThat(original.ringDoneThrough()).containsEntry("orders", 0L);
+            var policy = stores.chains().setRetentionPolicy(CHAIN, 0, Map.of("orders", 1), false, f.capture).orElseThrow();
+
+            stores.log().trimExpired(CHAIN, RING, "orders", policy.revision(), firstPass, f.capture);
+            assertThat(stores.log().bounds(RING)).isEqualTo(new SrsLogBounds(4, 0, 0, false));
+            assertThat(physicalRows.countDocuments()).isEqualTo(4);
+            var firstBatch = stores.log().readBatch(RING, 1, 4);
+            assertThat(firstBatch.records().keySet()).containsExactly(1L, 2L, 3L, 4L);
+            assertThat(firstBatch.records().get(2L).ts()).isZero();
+            assertThat(stores.consumers().progress(consumer)).contains(original);
+
+            stores.log().trimExpired(CHAIN, RING, "orders", policy.revision(), firstPass.plus(Duration.ofHours(13)), f.capture);
+            assertThat(stores.log().bounds(RING)).isEqualTo(new SrsLogBounds(4, 2, barrier, false));
+            assertThat(physicalRows.countDocuments()).isEqualTo(2);
+            assertThat(stores.log().readBatch(RING, 1, 4).records().keySet()).containsExactly(3L, 4L);
+            assertThat(stores.consumers().progress(consumer)).contains(original);
         });
     }
 
@@ -952,9 +1084,14 @@ class MongoCacheSrsStoresIT {
         assertThatThrownBy(action).isInstanceOfSatisfying(TapstateException.class,failure -> assertThat(failure.code()).isEqualTo(expected));
     }
     private static void withFixture(java.util.function.Consumer<Fixture> action) {
+        withFixture("", action);
+    }
+
+    private static void withFixture(String cacheNameSuffix, java.util.function.Consumer<Fixture> action) {
         String suffix = UUID.randomUUID().toString().replace("-","");
         try (var observer = MongoClients.create(MONGO.getReplicaSetUrl())) {
-            var database = observer.getDatabase("srs_cache_"+suffix); var configDatabase = observer.getDatabase("srs_config_"+suffix);
+            var database = observer.getDatabase("srs_cache_" + suffix + cacheNameSuffix);
+            var configDatabase = observer.getDatabase("srs_config_" + suffix);
             var endpoint = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,MONGO.getReplicaSetUrl(),database.getName(),null);
             var settings = new MongoConnectionSettings(MONGO.getReplicaSetUrl(configDatabase.getName()),null,Duration.ofSeconds(5));
             try (var configuration = MongoConfigurationBootstrap.prepare(settings,"cluster","installation","setup",1);

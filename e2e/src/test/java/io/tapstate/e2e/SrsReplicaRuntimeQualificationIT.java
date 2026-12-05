@@ -283,6 +283,15 @@ class SrsReplicaRuntimeQualificationIT {
             var disabled = Map.of("enabled", false, "expectedKeyVersion", keyVersion);
             var activeBlock = control.sourceResponse("PUT", replicaPath, disabled, null);
             assertThat(activeBlock.body()).contains("TS0480052", PIPELINE);
+            var runningKeyChange = control.sourceResponse("PUT", replicaPath,
+                    Map.of("enabled", true, "expectedKeyVersion", keyVersion,
+                            "rowKey", Map.of("kind", "SELECTED", "fields", List.of("oid"))), null);
+            assertThat(runningKeyChange.body()).contains("TS0480052", PIPELINE);
+            var afterRefusal = control.srsDetails(SOURCE, suffix(ORDERS, capture));
+            assertThat(afterRefusal).containsEntry("rowKey", status.get("rowKey"))
+                    .containsEntry("keyVersion", status.get("keyVersion"))
+                    .containsEntry("generation", status.get("generation"))
+                    .containsEntry("collection", collection).containsEntry("state", "READY");
             var retained = rows.find().into(new java.util.ArrayList<>());
 
             control.stop(PIPELINE, false);

@@ -327,6 +327,57 @@ class SrsLogRingbufferStoreTest {
     }
 
     @Test
+    void queriesTheDurableBoundaryOncePerNonemptyHotBatch() {
+        RecordingLog log = new RecordingLog();
+        withMember(log, member -> {
+            SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
+            ring.appendAll(List.of(change("first", "Low", 4L), change("second", "High", 4L),
+                    change("third", "Medium", 4L), change("fourth", "High", 4L)));
+            SrsRingReader reader = SrsRingReader.from(ring, StartFrom.earliest(), ignored -> { }, null, RING, log);
+            List<Long> delivered = new ArrayList<>();
+
+            assertThat(reader.fill((item, sequence) -> delivered.add(sequence), 0)).isZero();
+            assertThat(log.trimmedThroughCalls).isZero();
+            assertThat(reader.fill((item, sequence) -> delivered.add(sequence), 1)).isOne();
+            assertThat(log.trimmedThroughCalls).isOne();
+            assertThat(reader.fill((item, sequence) -> delivered.add(sequence), 3)).isEqualTo(3);
+            assertThat(log.trimmedThroughCalls).isEqualTo(2);
+            assertThat(reader.fill((item, sequence) -> delivered.add(sequence), 3)).isZero();
+            assertThat(log.trimmedThroughCalls).isEqualTo(2);
+            assertThat(log.readBatchCalls).isZero();
+            assertThat(delivered).containsExactly(0L, 1L, 2L, 3L);
+        });
+    }
+
+    @Test
+    void runningHotReaderStopsBeforeDeliveringARecordTrimmedFromTheDurableLog() {
+        RecordingLog log = new RecordingLog();
+        withMember(log, member -> {
+            SrsRingbuffer ring = new SrsRingbuffer(member.getRingbuffer(RING));
+            ring.appendAll(List.of(change("first", "Low", 4L), change("second", "High", 4L),
+                    change("third", "Medium", 4L)));
+            List<Long> delivered = new ArrayList<>();
+            List<Long> published = new ArrayList<>();
+            SrsRingReader reader = SrsRingReader.from(ring, StartFrom.earliest(), published::add, null, RING, log);
+
+            assertThat(reader.fill((change, sequence) -> delivered.add(sequence), 1)).isEqualTo(1);
+            log.trim(RING, 1L);
+            assertThat(log.load(RING, 1L)).isEmpty();
+            assertThat(ring.readOne(1L).srcPos().token()).isEqualTo("second");
+
+            assertExpired(() -> reader.fill((change, sequence) -> delivered.add(sequence), 2), 1L);
+            assertThat(reader.nextReadSequence()).isEqualTo(1L);
+            assertThat(delivered).containsExactly(0L);
+            assertThat(published).containsExactly(0L);
+
+            SrsRingReader unaffected = SrsRingReader.from(ring, StartFrom.earliest(), ignored -> { }, null, RING, log);
+            List<Long> retained = new ArrayList<>();
+            assertThat(unaffected.fill((change, sequence) -> retained.add(sequence), 2)).isEqualTo(1);
+            assertThat(retained).containsExactly(2L);
+        });
+    }
+
+    @Test
     void aConfirmationTrimmedBetweenBoundsAndVerificationStillResumesTheUnreadSuffix() {
         RecordingLog log = new RecordingLog();
         withMember(log, member -> {
@@ -619,6 +670,7 @@ class SrsLogRingbufferStoreTest {
         private int storeCalls;
         private int storeAllCalls;
         private volatile int readBatchCalls;
+        private int trimmedThroughCalls;
         private Long trimOnNextBatch;
         private SrsLogBounds reportedBounds;
 
@@ -656,6 +708,12 @@ class SrsLogRingbufferStoreTest {
         public SrsLogBounds bounds(String ring) {
             if (reportedBounds != null) return reportedBounds;
             return new SrsLogBounds(largestSequence(ring), trimmed.getOrDefault(ring, -1L));
+        }
+
+        @Override
+        public long trimmedThrough(String ring) {
+            trimmedThroughCalls++;
+            return bounds(ring).trimmedThrough();
         }
 
         @Override

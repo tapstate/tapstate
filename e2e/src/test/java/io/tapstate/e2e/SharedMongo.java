@@ -82,4 +82,21 @@ final class SharedMongo {
         }
         return container.getReplicaSetUrl(database);
     }
+
+    /** Round-trips a fixture database through the native MongoDB archive, restoring under a fresh name. */
+    static void restoreConfigurationArchive(String original, String restored) throws Exception {
+        replicaSetUrl(original);
+        String archive = "/tmp/" + original + ".archive";
+        try {
+            var dump = container.execInContainer("mongodump", "--db", original, "--archive=" + archive, "--quiet");
+            if (dump.getExitCode() != 0) throw new IllegalStateException("Fixture CONFIG dump: " + dump.getStderr());
+            var restore = container.execInContainer("mongorestore", "--archive=" + archive,
+                    "--nsInclude", original + ".*", "--nsFrom", original + ".*", "--nsTo", restored + ".*", "--quiet");
+            if (restore.getExitCode() != 0) {
+                throw new IllegalStateException("Fixture CONFIG restore: " + restore.getStderr());
+            }
+        } finally {
+            container.execInContainer("rm", "-f", archive);
+        }
+    }
 }
