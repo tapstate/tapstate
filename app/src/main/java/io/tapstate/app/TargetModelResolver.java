@@ -397,22 +397,30 @@ final class TargetModelResolver {
             var selected = sync.matchFieldsForTable(table.name());
             resolved.put(stream, selected.map(fields -> selectedKey(node, table, fields)).orElse(table));
         });
+        requireMatchedTables(node, unmatched);
+        return Collections.unmodifiableMap(resolved);
+    }
+
+    static void requireMatchedTables(String node, Set<String> unmatched) {
         if (!unmatched.isEmpty()) {
             throw new TapstateException(ActuationError.SYNC_MATCH_TABLE_UNKNOWN,
                     Map.of("node", node, "table", unmatched.iterator().next()), null);
         }
-        return Collections.unmodifiableMap(resolved);
     }
 
     private static TargetTable selectedKey(String node, TargetTable table, List<String> fields) {
         var missing = new LinkedHashSet<>(fields);
         table.fields().forEach(field -> missing.remove(field.name()));
-        if (!missing.isEmpty()) {
-            throw new TapstateException(ActuationError.SYNC_MATCH_FIELD_UNKNOWN,
-                    Map.of("node", node, "table", table.name(), "field", missing.iterator().next()), null);
-        }
+        requireMatchedFields(node, table.name(), missing);
         // Selection names the write key. It supplies no new constraint on the output or physical table.
         return new TargetTable(table.name(), table.fields(), table.indexes(), table.unwindIdentity(), fields);
+    }
+
+    static void requireMatchedFields(String node, String table, Set<String> missing) {
+        if (!missing.isEmpty()) {
+            throw new TapstateException(ActuationError.SYNC_MATCH_FIELD_UNKNOWN,
+                    Map.of("node", node, "table", table, "field", missing.iterator().next()), null);
+        }
     }
 
     /** Applies one sync element's rename rules to every source table that can reach that sink. */

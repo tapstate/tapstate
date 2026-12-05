@@ -1,6 +1,14 @@
 package io.tapstate.app;
 
+import io.tapstate.control.core.DraftModelRefresh.PlannedOutput;
+import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.dsl.NodeColumns;
+import io.tapstate.core.model.PipelineResource;
+import io.tapstate.runtime.probe.PipelinePreviewRequest.DraftModelSelection;
+import io.tapstate.spi.store.DraftModelStore;
+import io.tapstate.spi.store.PipelineDraft;
+import io.tapstate.spi.store.PipelineDraftStore;
+import io.tapstate.spi.store.StorePort;
 
 import com.hazelcast.config.Config;
 import com.hazelcast.core.Hazelcast;
@@ -14,9 +22,13 @@ import io.tapstate.spi.sink.WriteResult;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletionException;
@@ -41,6 +53,75 @@ class PreviewMaterializerSinkWriterFactoryTest {
     @AfterAll
     static void stopMember() {
         member.shutdown();
+    }
+
+    @Test
+    void aMatchKeyEditChangesMaterializationAndKeepsTheSamePerTableSnapshots() throws Exception {
+        var source = Mockito.mock(StoreBackedDagSource.class);
+        var store = Mockito.mock(StorePort.class);
+        var drafts = Mockito.mock(PipelineDraftStore.class);
+        var snapshots = Mockito.mock(DraftModelStore.class);
+        var draft = Mockito.mock(PipelineDraft.class);
+        Mockito.when(store.drafts()).thenReturn(drafts);
+        Mockito.when(store.draftModels()).thenReturn(snapshots);
+        Mockito.when(drafts.get("flow")).thenReturn(Optional.of(draft));
+        Mockito.when(draft.revision()).thenReturn(1L);
+        var plans = new ArrayList<PlannedOutput>();
+        var saved = new LinkedHashMap<String, DraftModelStore.Snapshot>();
+        for (String stream : List.of("orders", "returns")) {
+            String table = "archive_" + stream;
+            var output = new DraftModelStore.Output("target", table, stream);
+            var plan = new PlannedOutput(output, "a".repeat(64), null,
+                    () -> { throw new AssertionError("the saved model should be reused"); });
+            plans.add(plan);
+            saved.put(plan.modelId(), new DraftModelStore.Snapshot(plan.modelId(), "target", stream, table,
+                    plan.inputFingerprint(), 1, """
+                    {"fields":[{"name":"id","primaryKey":true},{"name":"tenant"},{"name":"number"}]}
+                    """));
+        }
+        Mockito.when(snapshots.get("flow", saved.keySet())).thenReturn(saved);
+        Mockito.when(source.draftModelOutputs(Mockito.eq("target"), Mockito.any(), Mockito.isNull(), Mockito.isNull()))
+                .thenReturn(plans);
+        String prefix = """
+                version: tapstate/v1
+                kind: pipeline
+                id: flow
+                source: input
+                serve:
+                  from: input
+                  sync:
+                    - id: target
+                      source: sink
+                      rename: { prefix: archive_ }
+                """;
+        var parser = new DslParser();
+        var request = new DraftModelSelection("target", 1);
+        var primary = DraftPreviewModels.capture(store, source, null, (PipelineResource) parser.parse(prefix),
+                "target", request, () -> {});
+        String overrides = "      match_fields_by_table: { archive_orders: [tenant, number] }";
+        var config = (PipelineResource) parser.parse(prefix + "      match_fields: [number]\n" + overrides);
+        var selected = DraftPreviewModels.capture(store, source, null, config, "target", request, () -> {});
+        assertThat(selected.identities()).isEqualTo(primary.identities());
+        assertThat(primary.keys()).containsEntry("orders", List.of("id")).containsEntry("returns", List.of("id"));
+        var onlyOrders = DraftPreviewModels.capture(store, source, null,
+                (PipelineResource) parser.parse(prefix + overrides), "target", request, () -> {});
+        assertThat(onlyOrders.keys()).containsEntry("orders", List.of("tenant", "number")).containsEntry("returns", List.of("id"));
+
+        String map = mapName();
+        try (var writer = factory(map, selected.keys(), WriteMode.UPSERT).getEx()) {
+            var row = Map.<String, Object>of("tenant", "A", "id", 7, "number", 42);
+            writer.write(List.of(Envelope.insert(1, "orders", row, null), Envelope.insert(2, "returns", row, null)))
+                    .toCompletableFuture().join();
+            assertThat(member.<String, String>getMap(map).keySet()).containsExactlyInAnyOrder("orders:[\"A\",42]", "returns:[42]");
+        }
+        var badFields = (PipelineResource) parser.parse(prefix + overrides.replace("tenant", "missing"));
+        assertThatThrownBy(() -> DraftPreviewModels.capture(store, source, null, badFields, "target", request, () -> {}))
+                .hasMessageContaining("missing").hasMessageContaining("archive_orders");
+        var badTable = (PipelineResource) parser.parse(prefix + overrides.replace("archive_orders", "orders"));
+        assertThatThrownBy(() -> DraftPreviewModels.capture(store, source, null, badTable, "target", request, () -> {}))
+                .hasMessageContaining("orders").hasMessageContaining("target");
+        Mockito.verify(snapshots, Mockito.times(5)).get("flow", saved.keySet());
+        Mockito.verifyNoMoreInteractions(snapshots);
     }
 
     @Test

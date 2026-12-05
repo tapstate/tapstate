@@ -6,9 +6,11 @@ import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.PipelineConnectorNodes;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.ServeBlock;
+import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.runtime.probe.PipelinePreviewRequest.DraftModelSelection;
 import io.tapstate.spi.store.DraftModelStore.Phase;
@@ -16,6 +18,7 @@ import io.tapstate.spi.store.StorePort;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -34,11 +37,13 @@ record DraftPreviewModels(List<DraftNodeModels.Item> outputs, Map<String, List<S
         List<FromRef> refs;
         RenameSpec rename = null;
         List<String> viewKey = null;
+        SyncElement sync = null;
         if (selected.serve() instanceof ServeBlock.Inline serve && serve.from() instanceof FromClause.Flow flow) {
             // Both Wizard and DAG compile the authored sync identity into the chosen sync element.
             if (!outputId.equals(selection.nodeId())) throw refused("draft node and preview target differ");
             refs = flow.refs();
-            rename = serve.sync().getFirst().rename();
+            sync = serve.sync().getFirst();
+            rename = sync.rename();
         } else if (selected.view() instanceof ViewBlock.Inline view) {
             refs = List.of(view.from());
             viewKey = List.of(view.primaryKey());
@@ -58,21 +63,37 @@ record DraftPreviewModels(List<DraftNodeModels.Item> outputs, Map<String, List<S
             delayMillis = Math.min(1000, delayMillis * 2);
             rows = DraftNodeModels.materialize(models, id, selection.revision(), plans);
         }
+        return bindKeys(rows, sync, viewKey);
+    }
+
+    private static DraftPreviewModels bindKeys(List<DraftNodeModels.Item> rows, SyncElement sync, List<String> viewKey) {
+        var unmatched = new LinkedHashSet<String>();
+        if (sync != null && sync.matchFieldsByTable() != null) unmatched.addAll(sync.matchFieldsByTable().keySet());
         var keys = new LinkedHashMap<String, List<String>>();
         for (var row : rows) {
             if (row.phase() != Phase.READY) throw refused("draft output model unavailable: " + row.diagnostic());
             if (!(row.model() instanceof Map<?, ?> model) || !(model.get("fields") instanceof List<?> fields)) {
                 throw refused("draft output model has no fields");
             }
+            unmatched.remove(row.table());
+            var selected = sync == null ? null : sync.matchFieldsForTable(row.table()).orElse(null);
+            var missing = selected == null ? null : new LinkedHashSet<>(selected);
             var primary = new ArrayList<String>();
             for (var entry : fields) {
                 if (!(entry instanceof Map<?, ?> field) || !(field.get("name") instanceof String name)) {
                     throw refused("unreadable draft output field");
                 }
-                if (Boolean.TRUE.equals(field.get("primaryKey"))) primary.add(name);
+                if (missing != null) missing.remove(name);
+                else if (Boolean.TRUE.equals(field.get("primaryKey"))) primary.add(name);
             }
-            keys.put(row.stream(), viewKey == null ? List.copyOf(primary) : viewKey);
+            if (selected != null) {
+                TargetModelResolver.requireMatchedFields(row.nodeId(), row.table(), missing);
+                keys.put(row.stream(), selected);
+            } else {
+                keys.put(row.stream(), viewKey == null ? List.copyOf(primary) : viewKey);
+            }
         }
+        if (sync != null) TargetModelResolver.requireMatchedTables(PipelineConnectorNodes.syncNodeId(sync), unmatched);
         if (keys.isEmpty()) throw refused("no streams with a draft output model");
         return new DraftPreviewModels(rows, keys);
     }
