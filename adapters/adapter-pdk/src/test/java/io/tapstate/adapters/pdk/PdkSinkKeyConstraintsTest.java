@@ -32,11 +32,11 @@ class PdkSinkKeyConstraintsTest {
                 assertThat(command.getCommand()).isEqualTo("aggregate");
                 assertThat(command.getParams().get("collection")).isEqualTo("orders");
                 assertThat(command.getParams().get("pipeline")).isEqualTo(List.of(Map.of("$listCatalog", Map.of()),
-                        Map.of("$project", Map.of("_id", 0, "metadata", "$md"))));
+                        Map.of("$project", Map.of("_id", 0, "metadata", "$md", "shardFieldType", Map.of("$type", "$shard")))));
                 out.accept(new ExecuteResult<>().result(rows));
             });
             assertThat(PdkSinkKeyConstraints.mongo(PdkSinkKeyConstraints.readCatalog(connector, TARGET.name()), TARGET)
-                    .exactScalarEquality()).isTrue();
+                    .provesTableWideUniqueness()).isTrue();
         }
     }
 
@@ -55,6 +55,19 @@ class PdkSinkKeyConstraintsTest {
         var explicit = new TargetTable("orders", List.of(new TargetField("_id", "varchar", true, TapstateType.STRING)));
         assertThat(PdkSinkKeyConstraints.mongo(catalog(Map.of(), List.of(
                 index("_id_", Map.of("_id", 1), Map.of()))), explicit).generatedDocumentIdentity()).isFalse();
+    }
+
+    @Test
+    void oneShardCatalogOrAnOlderResponseCannotAttestCollectionWideUniqueness() {
+        var metadata = Map.of("options", Map.of(), "indexes", List.of(
+                index("_id_", Map.of("_id", 1), Map.of()), index("id_1", Map.of("id", 1), Map.of("unique", true))));
+        for (var row : List.of(Map.of("metadata", metadata, "shardFieldType", "string"),
+                Map.of("metadata", metadata))) {
+            var result = PdkSinkKeyConstraints.mongo(List.of(row), TARGET);
+            assertThat(result.exactScalarEquality()).isTrue();
+            assertThat(result.uniqueKeys()).contains(List.of("id"));
+            assertThat(result.provesTableWideUniqueness()).isFalse();
+        }
     }
 
     @Test
@@ -125,6 +138,6 @@ class PdkSinkKeyConstraintsTest {
     }
 
     private static List<Map<String, Object>> catalog(Map<String, Object> options, List<Map<String, Object>> indexes) {
-        return List.of(Map.of("metadata", Map.of("options", options, "indexes", indexes)));
+        return List.of(Map.of("shardFieldType", "missing", "metadata", Map.of("options", options, "indexes", indexes)));
     }
 }

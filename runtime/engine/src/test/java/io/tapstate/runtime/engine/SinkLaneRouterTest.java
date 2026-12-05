@@ -59,11 +59,12 @@ class SinkLaneRouterTest {
         var reversed = List.of("order_no", "tenant");
         for (var constraints : List.of(
                 TargetKeyConstraints.unknown(),
-                new TargetKeyConstraints(List.of(List.of("_id")), true, true, types),
-                new TargetKeyConstraints(List.of(List.of("tenant"), List.of("order_no")), true, false, types),
-                new TargetKeyConstraints(List.of(List.of("tenant", "order_no", "region")), true, false, types),
-                new TargetKeyConstraints(List.of(reversed), false, false, types),
-                new TargetKeyConstraints(List.of(reversed), true, false, Map.of("tenant", TapstateType.STRING)))) {
+                new TargetKeyConstraints(List.of(List.of("_id")), true, true, types, true),
+                new TargetKeyConstraints(List.of(List.of("tenant"), List.of("order_no")), true, false, types, true),
+                new TargetKeyConstraints(List.of(List.of("tenant", "order_no", "region")), true, false, types, true),
+                new TargetKeyConstraints(List.of(reversed), false, false, types, true),
+                new TargetKeyConstraints(List.of(reversed), true, false, types),
+                new TargetKeyConstraints(List.of(reversed), true, false, Map.of("tenant", TapstateType.STRING), true))) {
             assertThatThrownBy(() -> new SinkLaneRouter("copy", Map.of("src", target),
                     Map.of("src", constraints), null, Map.of()))
                     .isInstanceOfSatisfying(TapstateException.class, e -> {
@@ -77,7 +78,7 @@ class SinkLaneRouterTest {
     void reversedPhysicalIndexSupportsTheSelectedTupleWithoutReservingOrdinaryInserts() throws Exception {
         var target = new SinkTarget("archive_orders", List.of("tenant", "order_no"), true);
         var constraints = new TargetKeyConstraints(List.of(List.of("order_no", "tenant")), true, false,
-                Map.of("tenant", TapstateType.STRING, "order_no", TapstateType.INT64));
+                Map.of("tenant", TapstateType.STRING, "order_no", TapstateType.INT64), true);
         try (var f = fixture(Map.of("orders", target), Map.of("orders", constraints), 16)) {
             var row = Envelope.insert(1, "orders", Map.of("tenant", "A", "order_no", 1), null);
             f.router.process(0, new TestInbox(List.of(row)));
@@ -92,7 +93,7 @@ class SinkLaneRouterTest {
         var target = new SinkTarget("archive_orders", match, true);
         var constraints = new TargetKeyConstraints(List.of(match, List.of("email"), List.of("ref")), true, false,
                 Map.of("tenant", TapstateType.STRING, "order_no", TapstateType.INT64,
-                        "email", TapstateType.STRING, "ref", TapstateType.STRING));
+                        "email", TapstateType.STRING, "ref", TapstateType.STRING), true);
         var emailOwner = Map.<String, Object>of("tenant", "A", "order_no", 1, "email", "needed", "ref", "free1");
         var refOwner = Map.<String, Object>of("tenant", "A", "order_no", 2, "email", "free2", "ref", "needed");
         var releaseEmail = Envelope.delete(1, "orders", emailOwner, null);
@@ -189,7 +190,7 @@ class SinkLaneRouterTest {
     void an_omitted_old_unique_value_orders_only_its_own_table(Op op) throws Exception {
         var keys = List.of(List.of("id"), List.of("email"), List.of("_id"));
         var constraints = new TargetKeyConstraints(keys, true, true,
-                Map.of("id", TapstateType.INT64, "email", TapstateType.STRING));
+                Map.of("id", TapstateType.INT64, "email", TapstateType.STRING), true);
         var targets = Map.of("orders", TARGET, "lines", new SinkTarget("lines", List.of("id")));
         try (var f = fixture(targets, Map.of("orders", constraints, "lines", constraints), 32)) {
             var earlier = update(10, 1, "old", 1, "released");
@@ -230,7 +231,7 @@ class SinkLaneRouterTest {
         var primary = List.of("id", "region");
         var target = new SinkTarget("orders", primary);
         var constraints = new TargetKeyConstraints(List.of(primary, List.of("email")), true, false,
-                Map.of("id", TapstateType.INT64, "region", TapstateType.STRING, "email", TapstateType.STRING));
+                Map.of("id", TapstateType.INT64, "region", TapstateType.STRING, "email", TapstateType.STRING), true);
         try (var f = fixture(Map.of("orders", target), Map.of("orders", constraints), 8)) {
             var partial = Envelope.delete(11, "orders", Map.of("id", 2), null);
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> f.router.process(0, new TestInbox(List.of(partial))))
@@ -296,7 +297,7 @@ class SinkLaneRouterTest {
     void aLateFenceReceiptCannotForgetOrdinaryWritesAfterTheOldPrefixWasCleared() {
         var prior = new PriorSinkWrites(first.getPartitionService());
         var claims = new SinkLaneClaims("copy", "orders", TARGET, new TargetKeyConstraints(
-                List.of(List.of("id"), List.of("email")), true, true, Map.of("id", TapstateType.INT64, "email", TapstateType.STRING)));
+                List.of(List.of("id"), List.of("email")), true, true, Map.of("id", TapstateType.INT64, "email", TapstateType.STRING), true));
         var ordinary = update(1, 10, "claimed", 10, "claimed");
         var lane = RoutingKeys.writerLane("copy", TARGET, ordinary, ordinary.after());
         var firstAck = new SinkLaneAcks.Ticket(UUID.randomUUID(), UUID.randomUUID(), 1);
@@ -520,7 +521,7 @@ class SinkLaneRouterTest {
     void aMoveFencesItsOldKeyOnAnotherInputToTheSamePhysicalTable() throws Exception {
         var target = new SinkTarget("merged", List.of("id"), true);
         var columns = Map.of("id", TapstateType.INT64, "email", TapstateType.STRING);
-        var evidence = new TargetKeyConstraints(List.of(List.of("id"), List.of("email")), true, false, columns);
+        var evidence = new TargetKeyConstraints(List.of(List.of("id"), List.of("email")), true, false, columns, true);
         var axes = ChainAxes.assign(List.of("orders", "archive"));
         var chains = Map.of(0, List.of("orders"), 1, List.of("archive"));
         try (var f = fixture(Map.of("orders", target, "archive", target), Map.of("orders", evidence, "archive", evidence),
@@ -562,7 +563,7 @@ class SinkLaneRouterTest {
     void anUnknownOldUniqueValueOrdersOtherInputsToTheSameTable() throws Exception {
         var target = new SinkTarget("merged", List.of("id"), true);
         var columns = Map.of("id", TapstateType.INT64, "email", TapstateType.STRING);
-        var evidence = new TargetKeyConstraints(List.of(List.of("id"), List.of("email")), true, false, columns);
+        var evidence = new TargetKeyConstraints(List.of(List.of("id"), List.of("email")), true, false, columns, true);
         var separate = new SinkTarget("other", List.of("id"));
         try (var f = fixture(Map.of("orders", target, "archive", target, "elsewhere", separate),
                 Map.of("orders", evidence, "archive", evidence, "elsewhere", evidence), 16)) {
@@ -587,8 +588,8 @@ class SinkLaneRouterTest {
     void inputsWithDifferentUniqueConstraintsCannotCoordinateOnePhysicalTable() {
         var target = new SinkTarget("merged", List.of("id"), true);
         var columns = Map.of("id", TapstateType.INT64, "email", TapstateType.STRING);
-        var full = new TargetKeyConstraints(List.of(List.of("id"), List.of("email")), true, false, columns);
-        var incomplete = new TargetKeyConstraints(List.of(List.of("id")), true, false, columns);
+        var full = new TargetKeyConstraints(List.of(List.of("id"), List.of("email")), true, false, columns, true);
+        var incomplete = new TargetKeyConstraints(List.of(List.of("id")), true, false, columns, true);
         assertThatThrownBy(() -> fixture(Map.of("orders", target, "archive", target),
                 Map.of("orders", full, "archive", incomplete), 16))
                 .isInstanceOfSatisfying(TapstateException.class,
@@ -625,7 +626,7 @@ class SinkLaneRouterTest {
         var keys = secondary ? List.of(List.of("id"), List.of("email"), List.of("_id"))
                 : List.of(List.of("id"), List.of("_id"));
         return fixture(new TargetKeyConstraints(keys, true, true,
-                Map.of("id", TapstateType.INT64, "email", TapstateType.STRING)), capacity);
+                Map.of("id", TapstateType.INT64, "email", TapstateType.STRING), true), capacity);
     }
 
     private static Fixture fixture(TargetKeyConstraints constraints, int capacity) throws Exception {

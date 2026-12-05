@@ -18,7 +18,7 @@ final class PdkSinkKeyConstraints {
                 .contains(connector.connectorId())) return List.of();
         return PdkIdentityIndexes.execute(connector, "aggregate", Map.of("collection", table,
                 "pipeline", List.of(Map.of("$listCatalog", Map.of()),
-                        Map.of("$project", Map.of("_id", 0, "metadata", "$md")))));
+                        Map.of("$project", Map.of("_id", 0, "metadata", "$md", "shardFieldType", Map.of("$type", "$shard"))))));
     }
 
     static TargetKeyConstraints mongo(List<? extends Map<?, ?>> rows, TargetTable target) {
@@ -81,7 +81,10 @@ final class PdkSinkKeyConstraints {
                 fields.put(field.name(), field.inferredType());
             }
         }
-        return new TargetKeyConstraints(keys, true, generated, fields);
+        // Even a sharded collection can yield a single catalog row before its ranges are distributed.
+        // A shard-local _id index cannot establish a table-wide identity or safe shard-key changes.
+        boolean tableWide = "missing".equals(rows.getFirst().get("shardFieldType"));
+        return new TargetKeyConstraints(keys, true, generated, fields, tableWide);
     }
 
     private static boolean simpleCollation(Object value) {

@@ -523,7 +523,7 @@ class SourceKeyMovePreflightTest {
                         List.of(new SyncElement("s", "target", null, null, null)), null, null), null, null);
         var match = List.of("tenant", "external_id");
         var constraints = new TargetKeyConstraints(List.of(match, List.of("email")), true, false,
-                Map.of("tenant", TapstateType.STRING, "external_id", TapstateType.INT64, "email", TapstateType.STRING));
+                Map.of("tenant", TapstateType.STRING, "external_id", TapstateType.INT64, "email", TapstateType.STRING), true);
         var bindings = new DagBindings(key -> source, step -> StoreBackedDagSource.transformPort(step, List.of()),
                 element -> new TargetFactory(constraints, true), ref -> List.of(((FromRef.Literal) ref).ref()),
                 List::of, ignored -> new TargetFactory(constraints, true), null, null, null);
@@ -551,9 +551,9 @@ class SourceKeyMovePreflightTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"true,false", "true,true", "false,false"})
+    @CsvSource({"true,false,true", "true,true,true", "true,true,false", "false,false,false"})
     void aSingleWriterRequiresTargetUniquenessOnlyForExplicitMatchFields(
-            boolean explicitKey, boolean compatibleIndex) throws Exception {
+            boolean explicitKey, boolean compatibleIndex, boolean tableWide) throws Exception {
         var fixture = new Fixture();
         WRITER_OPENS.set(0);
         WRITES.set(0);
@@ -567,7 +567,7 @@ class SourceKeyMovePreflightTest {
         var key = List.of("tenant", "id");
         var index = compatibleIndex ? List.of("id", "tenant") : List.of("id");
         var constraints = new TargetKeyConstraints(List.of(index), true, false,
-                Map.of("tenant", TapstateType.STRING, "id", TapstateType.INT64));
+                Map.of("tenant", TapstateType.STRING, "id", TapstateType.INT64), tableWide);
         var bindings = new DagBindings(keyName -> source,
                 step -> () -> original -> List.of(original), element -> new TargetFactory(constraints, true),
                 ref -> List.of(((FromRef.Literal) ref).ref()));
@@ -576,7 +576,7 @@ class SourceKeyMovePreflightTest {
         var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline(true), bindings, null, null, shape));
         try {
             var outcome = CompletableFuture.anyOf(job.getFuture(), targetWrite);
-            if (explicitKey && !compatibleIndex) {
+            if (explicitKey && (!compatibleIndex || !tableWide)) {
                 assertThatThrownBy(() -> outcome.get(20, TimeUnit.SECONDS)).hasStackTraceContaining("TS0440017");
                 assertThat(WRITER_OPENS.get()).isZero();
                 assertThat(WRITES.get()).isZero();
@@ -643,7 +643,7 @@ class SourceKeyMovePreflightTest {
                 order -> new Watermark(FrontierOrders.pack("orders", order), axis));
         var match = List.of("tenant", "external_id");
         var constraints = new TargetKeyConstraints(List.of(match, List.of("secondary")), true, false,
-                Map.of("tenant", TapstateType.STRING, "external_id", TapstateType.STRING, "secondary", TapstateType.STRING));
+                Map.of("tenant", TapstateType.STRING, "external_id", TapstateType.STRING, "secondary", TapstateType.STRING), true);
         var bindings = new DagBindings(ignored -> source, step -> () -> original -> List.of(original),
                 ignored -> new TargetFactory(constraints, true), ref -> List.of(((FromRef.Literal) ref).ref()));
         String sink = "serve.s";
@@ -703,7 +703,7 @@ class SourceKeyMovePreflightTest {
         var source = fixture.source(List.of("id"), List.of(valid, change));
         var keys = List.of("tenant", "id");
         var constraints = new TargetKeyConstraints(List.of(keys), true, false,
-                Map.of("tenant", TapstateType.STRING, "id", TapstateType.INT64));
+                Map.of("tenant", TapstateType.STRING, "id", TapstateType.INT64), true);
         var bindings = new DagBindings(key -> source, step -> StoreBackedDagSource.transformPort(step, List.of()),
                 element -> new TargetFactory(constraints, true), ref -> List.of(((FromRef.Literal) ref).ref()));
         var shape = new ExecutionShape(2, Map.of(), Map.of(), Map.of("serve.selected",
@@ -1051,7 +1051,7 @@ class SourceKeyMovePreflightTest {
         @Override public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance member) {
             var constraints = new TargetKeyConstraints(List.of(List.of("tenant", "external_id"), List.of("email")),
                     true, false, Map.of("tenant", TapstateType.STRING, "external_id", TapstateType.INT64,
-                            "email", TapstateType.STRING));
+                            "email", TapstateType.STRING), true);
             var byStream = new java.util.LinkedHashMap<String, TargetKeyConstraints>();
             streams.forEach(stream -> byStream.put(stream, constraints));
             return byStream;
@@ -1275,7 +1275,7 @@ class SourceKeyMovePreflightTest {
         @Override public boolean supportsParallelKeyMoves() { return true; }
         @Override public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance member) {
             return Map.of("orders", new TargetKeyConstraints(List.of(List.of("tenant", "external_id")), true, false,
-                    Map.of("tenant", TapstateType.STRING, "external_id", TapstateType.INT64)));
+                    Map.of("tenant", TapstateType.STRING, "external_id", TapstateType.INT64), true));
         }
 
         @Override public SinkWriter getEx() {
@@ -1304,7 +1304,7 @@ class SourceKeyMovePreflightTest {
 
         @Override public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance member) {
             return Map.of("orders", new TargetKeyConstraints(List.of(List.of("tenant", "external_id")), true, false,
-                    Map.of("tenant", TapstateType.STRING, "external_id", TapstateType.INT64)));
+                    Map.of("tenant", TapstateType.STRING, "external_id", TapstateType.INT64), true));
         }
 
         @Override public SinkWriter getEx() {
