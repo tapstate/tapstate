@@ -401,6 +401,8 @@ class DraftModelSaveRefreshIT {
             assertThat(commands(left, "find", "source_schemas")).isEqualTo(2); // CACHE envelope and its field shard.
             assertThat(commands(repeated, "find", "pipeline_drafts")).isOne();
             verifyClusterScopedQueries(http, base, token, query, path);
+            store.artifacts().save(new SourceResource("awaiting-discovery", null, "mysql", Map.of("host", "fixture"),
+                    SourceMode.CDC, List.of(TableRef.literal("line_items")), null, null));
             var partial = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, partialCandidate());
             assertThat(partial.status()).as("%s", partial.body()).isEqualTo(200);
             var branches = ((List<?>) partial.body().get("outputs")).stream().map(Map.class::cast).toList();
@@ -411,6 +413,10 @@ class DraftModelSaveRefreshIT {
             }).anySatisfy(row -> {
                 assertThat(row.get("nodeId")).isEqualTo("missingTarget");
                 assertThat(row.get("diagnostic")).isEqualTo(io.tapstate.core.dsl.DslError.MISSING_REFERENCE.code());
+                assertThat(row.get("modelId")).isNull();
+            }).anySatisfy(row -> {
+                assertThat(row.get("nodeId")).isEqualTo("undiscoveredTarget");
+                assertThat(row.get("diagnostic")).isEqualTo("source-model-missing");
                 assertThat(row.get("modelId")).isNull();
             });
             verifyFinalTableSelection(http, base, token, path, firstItem.get("modelId"));
@@ -580,11 +586,14 @@ class DraftModelSaveRefreshIT {
                 Map.of("id", "s", "type", "source", "sourceId", "salesdb", "table", "orders"),
                 Map.of("id", "healthyTarget", "type", "target", "table", "archive_sales"),
                 Map.of("id", "absent", "type", "source", "sourceId", "unknown-connection", "table", "old"),
-                Map.of("id", "missingTarget", "type", "target", "table", "archive_old")),
+                Map.of("id", "missingTarget", "type", "target", "table", "archive_old"),
+                Map.of("id", "undiscovered", "type", "source", "sourceId", "awaiting-discovery", "table", "line_items"),
+                Map.of("id", "undiscoveredTarget", "type", "target", "table", "archive_lines")),
                 "edges", List.of(Map.of("id", "1", "source", "s", "target", "healthyTarget"),
-                        Map.of("id", "2", "source", "absent", "target", "missingTarget")),
+                        Map.of("id", "2", "source", "absent", "target", "missingTarget"),
+                        Map.of("id", "3", "source", "undiscovered", "target", "undiscoveredTarget")),
                 "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
-        return Map.of("revision", 1, "nodeIds", List.of("healthyTarget", "missingTarget"),
+        return Map.of("revision", 1, "nodeIds", List.of("healthyTarget", "missingTarget", "undiscoveredTarget"),
                 "candidate", Map.of("pipelineId", "sync", "schemaVersion", 1, "mode", "dag", "graph", graph));
     }
 
