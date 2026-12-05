@@ -1110,6 +1110,16 @@ final class ControlPlane {
                 .toList();
     }
 
+    /** Reads the published model comparison through the authenticated product boundary. */
+    List<?> derivedSchemas(String pipelineId) {
+        HttpResponse<String> response = send(authedGet("/api/pipelines/" + urlSegment(pipelineId) + "/derived-schema"));
+        expect(response, 200, "read derived schemas of " + pipelineId);
+        if (!(JsonReader.parse(response.body()) instanceof List<?> reports)) {
+            throw new AssertionError("derived-schema response is not a list: " + response.body());
+        }
+        return reports;
+    }
+
     /** Discovers a source's model, which is what a target table is later derived from. */
     void discoverSchema(String resourceId, String connectorId, Map<String, Object> settings) {
         String body = JsonWriter.write(
