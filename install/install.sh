@@ -548,9 +548,15 @@ main() {
     # authoring loop below is offline and complete as installed; running a real pipeline needs the
     # server, which is the quickstart's business, so the pointer goes there instead of overpromising.
     if [ "$on_path" = yes ]; then run_as=tapstate; else run_as="$install_dir/tapstate"; fi
+    # The add command was introduced in 0.5.0.
+    if is_dotted_number "$version" && ! version_ge "$version" 0.5.0; then
+        scaffold='new --kind source'
+    else
+        scaffold='add source'
+    fi
     printf '\nnext:\n'
     printf '  %s --version\n' "$run_as"
-    printf '  %s add source --id my_db --connector mysql   # scaffold, then validate:\n' "$run_as"
+    printf '  %s %s --id my_db --connector mysql   # scaffold, then validate:\n' "$run_as" "$scaffold"
     printf '  %s validate\n' "$run_as"
     printf 'to run a real pipeline (server + databases): https://github.com/tapstate/tapstate/blob/main/docs/quickstart-online.md\n'
     printf 'to uninstall: rm -rf ~/.tapstate  (and drop the PATH line if you added one)\n'
