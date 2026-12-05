@@ -76,4 +76,16 @@ public interface SinkAck extends Serializable {
     /** Local metadata receipt after this actual writer's initialization; not a commit or source ACK. */
     default void started(long jobId, long executionId) {}
     default void started(long jobId, long executionId, WorkloadClaimFence fence) { started(jobId, executionId); }
+
+    /** The writer was initialized with empty delivery counters at this time. */
+    default void started(long jobId, long executionId, long countingSinceMillis) { started(jobId, executionId); }
+
+    record Output(long atMillis, long rows, long bytes, long cdcCount, long cdcMillis) implements Serializable {}
+
+    /** The existing confirmed snapshot bound, with the writer's cumulative output at that boundary. */
+    default void snapshotBounded(String chain, SourceOrder through, Output output) { bounded(chain, through); }
+
+    default void snapshotBounded(String chain, SourceOrder through, Output output, WorkloadClaimFence fence) {
+        bounded(chain, through, fence);
+    }
 }
