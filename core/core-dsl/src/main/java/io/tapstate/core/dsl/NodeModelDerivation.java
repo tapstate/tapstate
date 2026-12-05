@@ -191,6 +191,15 @@ public final class NodeModelDerivation {
             return found;
         }
 
+        public Set<String> assemblyInputs(String assembly) {
+            if (!assemblies.contains(assembly)) throw new IllegalArgumentException("unknown assembly: " + assembly);
+            return Collections.unmodifiableSet(ancestors(Set.of(assembly)));
+        }
+
+        public StreamEvidenceModels evidenceStreams() {
+            return evidenceStreamsFor(pipeline, graph);
+        }
+
         public StreamModels streamModels() {
             return streams(pipeline, graph);
         }
@@ -356,7 +365,10 @@ public final class NodeModelDerivation {
 
     /** Reuse the captured reference index across stream selections. Shape and evidence advance in the same visit. */
     public static StreamEvidenceModels prepareEvidenceStreams(PipelineResource pipeline, List<SourceNode> sources, Set<String> sourceIds) {
-        var graph = references(pipeline, sources, sourceIds);
+        return evidenceStreamsFor(pipeline, references(pipeline, sources, sourceIds));
+    }
+
+    private static StreamEvidenceModels evidenceStreamsFor(PipelineResource pipeline, ReferenceGraph graph) {
         return (stream, origin, terminal) -> {
             var walk = new StreamDerivation<>(pipeline, graph, stream, origin, EVIDENCE);
             return new StreamEvidenceResult(walk.inputs(terminal), distinctFailures(walk.failures));

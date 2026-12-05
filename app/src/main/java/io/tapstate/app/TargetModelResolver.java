@@ -190,6 +190,10 @@ final class TargetModelResolver {
     /** Only facts in the captured physical table can establish source identity for an edited stream. */
     static NodeModelDerivation.StreamOutput capturedSourceOutput(NodeModelDerivation.SourceNode source, SourceTable physical) {
         if (!source.table().equals(physical.name())) throw new IllegalArgumentException("source model belongs to a different table");
+        return new NodeModelDerivation.StreamOutput(source.model(), NodeModelEvidence.source(source, sourceConstraints(physical)));
+    }
+
+    static List<NodeModelEvidence.SourceIdentity> sourceConstraints(SourceTable physical) {
         var constraints = new ArrayList<NodeModelEvidence.SourceIdentity>();
         var primary = physical.primaryKey();
         if (!primary.isEmpty()) constraints.add(new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, primary, true));
@@ -200,7 +204,7 @@ final class TargetModelResolver {
             constraints.add(new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, index.fields(),
                     normalized.unique() && normalized.constrainsEveryRow()));
         }
-        return new NodeModelDerivation.StreamOutput(source.model(), NodeModelEvidence.source(source, constraints));
+        return List.copyOf(constraints);
     }
 
     /**

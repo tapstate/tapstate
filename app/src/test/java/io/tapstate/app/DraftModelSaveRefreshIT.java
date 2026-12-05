@@ -412,6 +412,7 @@ class DraftModelSaveRefreshIT {
                 assertThat(row.get("diagnostic")).isEqualTo(io.tapstate.core.dsl.DslError.MISSING_REFERENCE.code());
                 assertThat(row.get("modelId")).isNull();
             });
+            verifyCompoundIdentity(http, base, token, store, path);
             verifyFinalTableSelection(http, base, token, path, firstItem.get("modelId"));
             verifyBatchedSourceReads(http, base, token, store, path);
             verifyBoundPreview(http, base, token, store, (String) firstOutput(right).get("modelId"));
@@ -420,6 +421,36 @@ class DraftModelSaveRefreshIT {
             assertThat(OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
                     Map.of("revision", 2, "nodeIds", List.of("salesTarget"))).status()).isEqualTo(412);
         }
+    }
+
+    private static void verifyCompoundIdentity(java.net.http.HttpClient http, String base, String token,
+            StorePort store, String path) throws Exception {
+        seed(store, "billing", List.of("orders"));
+        var fields = List.of(new SourceField("id", "bigint", TapstateType.INT64),
+                new SourceField("tenant", "varchar", TapstateType.STRING));
+        var table = new SourceTable("orders", fields, List.of("tenant", "id"), List.of());
+        store.schemas().save(new DiscoveredSourceModel("billing", "mysql", 2, new SourceModel(List.of(table))));
+        var payload = candidate("billing", Map.of("order_no", Map.of("sourceField", "id")));
+        var response = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, payload);
+        assertThat(response.status()).as("%s", response.body()).isEqualTo(200);
+        var row = firstOutput(response);
+        var model = (Map<?, ?>) row.get("model");
+        var key = (Map<?, ?>) ((List<?>) model.get("candidateKeys")).getFirst();
+        assertThat(key.get("outputNames")).isEqualTo(List.of(List.of("tenant"), List.of("order_no")));
+        var number = (Map<?, ?>) ((Map<?, ?>) model.get("fieldEvidence")).get("order_no");
+        assertThat(number.get("origin")).isEqualTo(Map.of("source", "billing", "table", "orders", "field", "id"));
+        assertThat(number.get("nullability")).isEqualTo("NON_NULL");
+        var id = (String) row.get("modelId");
+        var snapshot = store.draftModels().get("sync", Set.of(id)).get(id);
+        assertThat(snapshot.ruleVersion()).isEqualTo(2);
+        assertThat(io.tapstate.core.common.JsonReader.parse(snapshot.modelJson())).isEqualTo(model);
+        var incomplete = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
+                candidate("billing", Map.of("order_no", Map.of("sourceField", "id"), "tenant", false)));
+        assertThat(incomplete.status()).as("%s", incomplete.body()).isEqualTo(200);
+        var projected = (Map<?, ?>) firstOutput(incomplete).get("model");
+        assertThat(projected.get("candidateKeys")).isEqualTo(List.of());
+        var unavailable = (Map<?, ?>) ((List<?>) projected.get("unavailableKeys")).getFirst();
+        assertThat(unavailable.get("unavailable")).isEqualTo("INCOMPLETE_COMPONENTS");
     }
 
     private static void verifyFinalTableSelection(java.net.http.HttpClient http, String base, String token,
@@ -561,8 +592,12 @@ class DraftModelSaveRefreshIT {
     }
 
     private static Map<String, Object> candidate(String renamed) {
-        var graph = Map.of("nodes", List.of(Map.of("id", "s", "type", "source", "sourceId", "salesdb", "table", "orders"),
-                Map.of("id", "project", "type", "map", "config", Map.of("fields", Map.of(renamed, Map.of("sourceField", "id")))),
+        return candidate("salesdb", Map.of(renamed, Map.of("sourceField", "id")));
+    }
+
+    private static Map<String, Object> candidate(String source, Map<String, ?> fields) {
+        var graph = Map.of("nodes", List.of(Map.of("id", "s", "type", "source", "sourceId", source, "table", "orders"),
+                Map.of("id", "project", "type", "map", "config", Map.of("fields", fields)),
                 Map.of("id", "target", "type", "target", "table", "archive_sales")),
                 "edges", List.of(Map.of("id", "1", "source", "s", "target", "project"), Map.of("id", "2", "source", "project", "target", "target")),
                 "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
