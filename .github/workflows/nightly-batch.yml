@@ -1,0 +1,170 @@
+name: Nightly Test Batch
+run-name: >-
+  ${{ format('Nightly Test Batch ({0}) @ {1}', inputs.scope, inputs.source-sha || github.sha) }}${{ inputs.daily-slot && format(' | Daily {0}/{1}', inputs.daily-slot, inputs.generation) || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: Suites to execute
+        type: choice
+        options: [both, basic, feature]
+        default: both
+      source-sha:
+        description: Exact default-branch commit, or the current revision when empty
+        type: string
+        default: ''
+      daily-slot:
+        description: Reserved for the Nightly health schedule
+        type: string
+        default: ''
+      generation:
+        description: Reserved for the Nightly health schedule
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      sha: ${{ steps.pin.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Pin the source for all selected suites
+        id: pin
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          git merge-base --is-ancestor "$SOURCE_SHA" HEAD
+          echo "sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+      - name: Verify and claim the daily generation
+        if: inputs.daily-slot != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/nightly_batch_control.py admit
+
+  basic:
+    if: inputs.scope == 'both' || inputs.scope == 'basic'
+    needs: source
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/nightly-basic-test.yml
+    with:
+      batch-source: ${{ needs.source.outputs.sha }}
+    secrets:
+      ENTERPRISE_CONNECTORS_READ_TOKEN: ${{ secrets.ENTERPRISE_CONNECTORS_READ_TOKEN }}
+      TAPSTATE_ATLAS_TEST_URI: ${{ secrets.TAPSTATE_ATLAS_TEST_URI }}
+      TAPSTATE_ATLAS_STANDARD_URI: ${{ secrets.TAPSTATE_ATLAS_STANDARD_URI }}
+
+  feature:
+    if: inputs.scope == 'both' || inputs.scope == 'feature'
+    needs: source
+    permissions:
+      actions: write
+      contents: read
+    uses: ./.github/workflows/nightly-feature-test.yml
+    with:
+      batch-source: ${{ needs.source.outputs.sha }}
+    secrets:
+      ENTERPRISE_CONNECTORS_READ_TOKEN: ${{ secrets.ENTERPRISE_CONNECTORS_READ_TOKEN }}
+      TAPSTATE_ATLAS_TEST_URI: ${{ secrets.TAPSTATE_ATLAS_TEST_URI }}
+      TAPSTATE_ATLAS_STANDARD_URI: ${{ secrets.TAPSTATE_ATLAS_STANDARD_URI }}
+      RELEASE_SATELLITE_TOKEN: ${{ secrets.RELEASE_SATELLITE_TOKEN }}
+      CLOUD_ARTIFACT_KEY: ${{ secrets.CLOUD_ARTIFACT_KEY }}
+
+  performance:
+    if: ${{ !cancelled() && inputs.daily-slot != '' && github.run_attempt == '1' && needs.source.result == 'success' }}
+    needs: [source, basic]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Hand off a completed Basic suite independently of Feature
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/nightly_batch_control.py performance
+
+  report-basic:
+    if: ${{ !cancelled() && inputs.daily-slot != '' && github.run_attempt == '1' && needs.source.result == 'success' }}
+    needs: [source, basic]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retain the independent Basic group report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+          NIGHTLY_FEISHU_WEBHOOK: ${{ secrets.NIGHTLY_FEISHU_WEBHOOK }}
+        run: python3 -B .github/scripts/nightly_notification_intent.py --route basic --send-group --output "$RUNNER_TEMP/notification.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nightly-delivery-basic-1
+          path: ${{ runner.temp }}/notification.json
+          if-no-files-found: ignore
+
+  report-feature:
+    if: ${{ !cancelled() && inputs.daily-slot != '' && github.run_attempt == '1' && needs.source.result == 'success' }}
+    needs: [source, feature]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retain the separate Feature owner report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+        run: python3 -B .github/scripts/nightly_notification_intent.py --route feature --output "$RUNNER_TEMP/notification.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nightly-delivery-feature-1
+          path: ${{ runner.temp }}/notification.json
+          if-no-files-found: ignore
+
+  report-combined:
+    if: ${{ !cancelled() && inputs.daily-slot == '' && inputs.scope == 'both' && github.run_attempt == '1' && needs.source.result == 'success' }}
+    needs: [source, basic, feature]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retain one combined report for a manual full run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.source.outputs.sha }}
+        run: python3 -B .github/scripts/nightly_notification_intent.py --route both --output "$RUNNER_TEMP/notification.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nightly-delivery-both-1
+          path: ${{ runner.temp }}/notification.json
+          if-no-files-found: ignore

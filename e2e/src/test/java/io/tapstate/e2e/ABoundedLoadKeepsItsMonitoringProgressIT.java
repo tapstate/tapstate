@@ -2,14 +2,25 @@ package io.tapstate.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.DockerGate;
+import java.math.BigDecimal;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -81,6 +92,41 @@ class ABoundedLoadKeepsItsMonitoringProgressIT {
             assertThat(orders.get("stage")).isEqualTo("LANDED");
             assertThat(((Number) orders.get("rowsRead")).longValue()).isEqualTo(2);
             assertThat(orders.get("rowsTotalEstimate")).as("no source estimate was measured").isNull();
+
+            Instant historyDeadline = started.plusSeconds(60);
+            Instant finished = Instant.now();
+            assertThat(finished).as("completion before the second default history sample").isBefore(historyDeadline);
+            String path = "/api/pipelines/" + PIPELINE + "/metrics/history?resolution=raw"
+                    + "&from=" + URLEncoder.encode(started.toString(), StandardCharsets.UTF_8)
+                    + "&to=" + URLEncoder.encode(historyDeadline.toString(), StandardCharsets.UTF_8);
+            var lastHistory = new AtomicReference<String>();
+            // Completion can be visible while the optional history append is still queued.
+            Await.until("positive Output rate for two target-confirmed rows before the second default sample",
+                    Duration.between(finished, historyDeadline), () -> {
+                        String history = control.sourceRequest("GET", path, null, null, 200).body();
+                        lastHistory.set(history);
+                        return hasTwoRowOutputRate(history);
+                    }, () -> historyDiagnostic(storage, lastHistory.get()));
+        }
+    }
+
+    private static boolean hasTwoRowOutputRate(String body) {
+        var history = (Map<?, ?>) JsonReader.parse(body);
+        return ((List<?>) history.get("segments")).stream().map(Map.class::cast)
+                .flatMap(segment -> ((List<?>) segment.get("points")).stream())
+                .map(Map.class::cast).map(point -> point.get("recordsOut"))
+                .filter(Map.class::isInstance).map(rate -> (Map<?, ?>) rate)
+                .anyMatch(rate -> new BigDecimal(rate.get("delta").toString()).compareTo(BigDecimal.valueOf(2)) == 0
+                        && new BigDecimal(rate.get("averageRate").toString()).signum() > 0);
+    }
+
+    private static String historyDiagnostic(PreparedNativeStore storage, String history) {
+        try (var mongo = MongoClients.create(storage.cacheUri())) {
+            var samples = SystemCollections.CACHE_PIPELINE_RATE_HISTORY.on(mongo.getDatabase(storage.cacheDatabase()))
+                    .find(new Document("pipelineId", PIPELINE))
+                    .projection(new Document("_id", 0).append("observedAt", 1)
+                            .append("counters", 1).append("countingSince", 1).append("startupEvidence", 1));
+            return "retained samples=" + samples.into(new ArrayList<>()) + "; HTTP=" + history;
         }
     }
 }

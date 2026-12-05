@@ -3,6 +3,10 @@ name: Prepare Nightly Maven inputs
 on:
   workflow_call:
     inputs:
+      artifact-lane:
+        description: Namespace for artifacts when multiple suites share one run
+        type: string
+        default: ''
       source-sha:
         required: true
         type: string
@@ -16,6 +20,7 @@ permissions:
   actions: read
 
 env:
+  MAVEN_ARTIFACT_PREFIX: ${{ inputs.artifact-lane && format('{0}-', inputs.artifact-lane) || '' }}
   NIGHTLY_MAVEN_USE_PROXY: 'true'
   SOURCE_SHA: ${{ inputs.source-sha }}
 
@@ -60,7 +65,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: connector-maven-inputs
+          name: ${{ env.MAVEN_ARTIFACT_PREFIX }}connector-maven-inputs
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
           path: ${{ runner.temp }}/connector-maven/run
@@ -109,7 +114,7 @@ jobs:
         if: inputs.mode == 'nightly' && github.run_attempt == 1
         uses: actions/upload-artifact@v4
         with:
-          name: connector-maven-inputs
+          name: ${{ env.MAVEN_ARTIFACT_PREFIX }}connector-maven-inputs
           path: ${{ runner.temp }}/connector-maven/run/
           if-no-files-found: error
           retention-days: 30
