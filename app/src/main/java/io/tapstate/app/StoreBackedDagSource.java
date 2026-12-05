@@ -1539,7 +1539,11 @@ final class StoreBackedDagSource implements DagSource {
         String sourceId = ref.id();
         if (artifacts().managedDefaultSourceId().filter(sourceId::equals).isPresent())
             throw new TapstateException(ActuationError.VIEW_STORE_IS_A_CAPTURE_SOURCE, Map.of("store", sourceId), null);
-        SourceResource source = StoredArtifacts.requireSource(artifacts(), sourceId);
+        // A saved or unsaved edit can legitimately refer to a connection that was removed.
+        SourceResource source = editTerminal == null ? StoredArtifacts.requireSource(artifacts(), sourceId)
+                : artifacts().get(sourceId).filter(SourceResource.class::isInstance).map(SourceResource.class::cast)
+                        .orElseThrow(() -> new TapstateException(io.tapstate.core.dsl.DslError.MISSING_REFERENCE,
+                                Map.of("path", "sources", "ref", sourceId), null));
         SourceModel discovered = modelInputs.apply(ref.binding(), source);
         if (skipUndiscovered && discovered == null) return;
         Optional<SourceCaptureResolution> selected;

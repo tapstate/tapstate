@@ -318,6 +318,18 @@ class DraftModelSaveRefreshIT {
             assertThat(commands(left, "findAndModify", "derived_schemas")).isOne();
             assertThat(commands(left, "find", "source_schemas")).isEqualTo(2); // CACHE envelope and its field shard.
             assertThat(commands(repeated, "find", "pipeline_drafts")).isOne();
+            var partial = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, partialCandidate());
+            assertThat(partial.status()).as("%s", partial.body()).isEqualTo(200);
+            var branches = ((List<?>) partial.body().get("outputs")).stream().map(Map.class::cast).toList();
+            assertThat(branches).anySatisfy(row -> {
+                assertThat(row.get("nodeId")).isEqualTo("healthyTarget");
+                assertThat(row.get("modelId")).isNotNull();
+                assertThat(row.get("table")).isEqualTo("archive_sales");
+            }).anySatisfy(row -> {
+                assertThat(row.get("nodeId")).isEqualTo("missingTarget");
+                assertThat(row.get("diagnostic")).isEqualTo(io.tapstate.core.dsl.DslError.MISSING_REFERENCE.code());
+                assertThat(row.get("modelId")).isNull();
+            });
             verifyBoundPreview(http, base, token, store, (String) firstOutput(right).get("modelId"));
             assertThat(store.drafts().get("sync").orElseThrow().revision()).isOne();
             assertThat(store.draftModels().current("sync").orElseThrow().revision()).isOne();
@@ -377,6 +389,19 @@ class DraftModelSaveRefreshIT {
         return groups.stream().map(Map.class::cast).filter(group -> List.of("insert", "update", "delete", "findAndModify")
                         .contains(group.get("command")))
                 .mapToInt(group -> ((Number) group.get("started")).intValue()).sum();
+    }
+
+    private static Map<String, Object> partialCandidate() {
+        var graph = Map.of("nodes", List.of(
+                Map.of("id", "s", "type", "source", "sourceId", "salesdb", "table", "orders"),
+                Map.of("id", "healthyTarget", "type", "target", "table", "archive_sales"),
+                Map.of("id", "absent", "type", "source", "sourceId", "unknown-connection", "table", "old"),
+                Map.of("id", "missingTarget", "type", "target", "table", "archive_old")),
+                "edges", List.of(Map.of("id", "1", "source", "s", "target", "healthyTarget"),
+                        Map.of("id", "2", "source", "absent", "target", "missingTarget")),
+                "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
+        return Map.of("revision", 1, "nodeIds", List.of("healthyTarget", "missingTarget"),
+                "candidate", Map.of("pipelineId", "sync", "schemaVersion", 1, "mode", "dag", "graph", graph));
     }
 
     private static Map<String, Object> candidate(String renamed) {
