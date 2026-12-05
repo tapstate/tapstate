@@ -350,9 +350,15 @@ class MongoCacheClusterHistoryIT {
                 var node = new WorkloadOwner("member", "boot");
                 var ceilings = new java.util.HashMap<String, String>();
                 ClusterCapacity.ZERO.amounts().keySet().forEach(dimension -> ceilings.put("cluster-capacity." + dimension, "10"));
-                var admitted = claims.acquireClusterNode(nodeKey("member"), node, new ClusterExecutionProfile(ceilings),
+                ceilings.put("deployment", "PROCESS_FAILURE_ONLY");
+                var profile = new ClusterExecutionProfile(ceilings);
+                var admitted = claims.acquireClusterNode(nodeKey("member"), node, profile,
                         Duration.ofMinutes(1)).orElseThrow().attempt().claim();
-                cache.clusterMembership(business, WorkloadClaimFence.from(admitted), active).createIfAbsent("cluster", Set.of("member"));
+                var peer = claims.acquireClusterNode(nodeKey("peer"), new WorkloadOwner("peer", "peer-boot"), profile,
+                        Duration.ofMinutes(1)).orElseThrow().attempt().claim();
+                cache.clusterMembership(business, WorkloadClaimFence.from(admitted), active)
+                        .createIfAbsent("cluster", Set.of("member", "peer"));
+                assertThat(claims.release(peer)).isTrue();
                 var demand = new ClusterCapacity(6, 1, 1, 2, 3, 4);
                 var capacity = cache.clusterCapacity(business);
                 var leftFence = WorkloadClaimFence.from(claims.acquirePipeline(left.scope(), node, 1, Duration.ofMinutes(1)).claim());

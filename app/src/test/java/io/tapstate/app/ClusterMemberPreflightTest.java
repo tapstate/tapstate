@@ -35,7 +35,7 @@ class ClusterMemberPreflightTest {
         var storage = org.mockito.Mockito.mock(MemberStorage.class);
         var beans = new StaticListableBeanFactory();
         beans.addBean("identity", identities);
-        beans.addBean("claim", claims);
+        beans.addBean("claim", ObservedWorkloadClaims.observe(claims, (write, failure) -> {}));
         beans.addBean("nativeStorage", storage);
         var configuration = new HazelcastConfiguration();
         configuration.memberStorage(beans.getBeanProvider(MemberStorage.class));

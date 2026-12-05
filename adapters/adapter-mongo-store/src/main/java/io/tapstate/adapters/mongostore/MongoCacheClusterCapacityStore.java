@@ -78,7 +78,7 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
             var profile = profile(session);
             long generation = profile.getLong(PROFILE);
             if (generation < 1) throw fenced();
-            requireCommittedMembers(session, command, planned);
+            requireCommittedMembers(session, command, planned, profile);
             requireActiveRoots(session);
             var original = history.requirePipeline(session, scope, preparation).capacity();
             var receipt = new Document(PROFILE, generation).append(EXECUTION, execution)
@@ -160,14 +160,18 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
         return history.profile(session, business, identity.readReadyIdentity(session).getString("businessPreparationId"));
     }
 
-    private void requireCommittedMembers(ClientSession session, WorkloadClaimFence command, List<String> planned) {
+    private void requireCommittedMembers(ClientSession session, WorkloadClaimFence command, List<String> planned, Document profile) {
         var row = CACHE_CLUSTER_MEMBERSHIP.on(database).find(session, new Document("_id", business.clusterId())
                 .append("cacheScope", MongoValidationControlStore.scope(business))
                 .append("phase", "COMMITTED").append("revision", command.topologyRevision())).first();
         if (row == null) throw fenced();
         var committed = Set.copyOf(row.getList("activeNodeIds", String.class));
+        // Match the membership gate's existing process-failure policy. The retained deployment
+        // mode comes from the admitted profile; a caller cannot choose a different quorum here.
+        boolean processFailureOnly = "PROCESS_FAILURE_ONLY".equals(profile.get("inputs", Document.class).get("deployment"));
+        int required = processFailureOnly ? 1 : committed.size() / 2 + 1;
         if (!committed.containsAll(planned) || !planned.contains(command.owner().nodeId())
-                || planned.size() <= committed.size() / 2) throw fenced();
+                || planned.size() < required) throw fenced();
     }
 
     private Map<String, ClusterCapacity> occupancy(ClientSession session, Document profile, Object excludeId) {
