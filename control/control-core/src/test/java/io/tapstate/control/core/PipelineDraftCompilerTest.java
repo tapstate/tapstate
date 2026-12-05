@@ -30,6 +30,61 @@ class PipelineDraftCompilerTest {
     private final PipelineDraftCompiler compiler = new PipelineDraftCompiler();
 
     @Test
+    void twoRelationsCanReadTheSameTableWithDifferentPreprocessingAndAnUnfinishedDestination() {
+        var template = wizardDraft();
+        var first = template.wizard().related().getFirst();
+        var second = new PipelineDraft.Related("other", first.parentId(), first.sourceId(), first.table(),
+                first.relation(), List.of(new PipelineDraft.Transform("otherMap", "map", Map.of("external_id", "$id"))));
+        var unfinished = new PipelineDraft.Related("unfinished", first.parentId(), null, null,
+                first.relation(), List.of());
+        var draft = withWizard(template, template.wizard().root(), List.of(first, second, unfinished), List.of(), null);
+        var left = compiler.compileWizardRelationModel(draft, first.id());
+        var right = compiler.compileWizardRelationModel(draft, second.id());
+        assertThat(left.outputs()).containsExactly(FromRef.literal(first.id() + "__pre"));
+        assertThat(right.outputs()).containsExactly(FromRef.literal(second.id() + "__pre"));
+        assertThat(left.pipeline().transforms()).hasSize(1);
+        assertThat(right.pipeline().transforms()).hasSize(1);
+        var leftMap = (Step.Inline) left.pipeline().transforms().getFirst();
+        var rightMap = (Step.Inline) right.pipeline().transforms().getFirst();
+        assertThat(leftMap.from()).isEqualTo(rightMap.from());
+        assertThat(leftMap.body()).isNotEqualTo(rightMap.body());
+        assertThat(right.pipeline().serve()).isNull();
+    }
+
+    @Test
+    void wizardTargetUsesThePublishedNestAndGlobalTransformsEvenBeforeChoosingADestinationConnection() {
+        var draft = wizardDraft();
+        var wizard = draft.wizard();
+        var published = compiler.compile(draft);
+        var output = new PipelineDraft.Output("atlas", Map.of("table", "customer_archive"));
+        var edit = withWizard(draft, wizard.root(), wizard.related(), wizard.transforms(), output);
+        var branch = compiler.compileWizardTargetModel(edit);
+        assertThat(branch.pipeline().transforms()).isEqualTo(published.transforms());
+        assertThat(branch.pipeline().sources()).isEqualTo(published.sources());
+        assertThat(branch.outputs()).containsExactly(FromRef.literal(published.transforms().getLast().id()));
+        assertThat(TableRename.apply(wizard.root().table(), branch.rename())).isEqualTo("customer_archive");
+        assertThat(branch.pipeline().serve()).isNull();
+    }
+
+    @Test
+    void modelBranchKeepsTheTargetTableMappingWithoutCompilingAnUnfinishedSibling() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("orders", "source", "mysql", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("archive", "target", null, "orders_archive", Map.of(), Map.of()),
+                new PipelineDraft.Node("unready", "source", "other", null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("copy", "orders", "archive"),
+                        new PipelineDraft.Edge("unfinished", "gone", "unready")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        var draft = dagDraft(graph);
+        var selected = compiler.compileGraphModelBranch(draft, "archive");
+        assertThat(selected.outputs()).containsExactly(FromRef.literal("mysql.orders"));
+        assertThat(selected.pipeline().sourceBindings()).containsExactly("mysql");
+        assertThat(TableRename.apply("orders", selected.rename())).isEqualTo("orders_archive");
+        assertThat(selected.pipeline().serve()).isNull();
+        assertThatThrownBy(() -> compiler.compile(draft)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void compilesWizardTreeWithStableAliasesAndRecursiveShapes() {
         PipelineDraft draft = wizardDraft();
 

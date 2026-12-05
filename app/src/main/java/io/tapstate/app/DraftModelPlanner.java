@@ -1,0 +1,78 @@
+package io.tapstate.app;
+
+import io.tapstate.control.core.DraftModelRefresh.PlannedOutput;
+import io.tapstate.control.core.DraftTableModels;
+import io.tapstate.control.core.PipelineDraftCompiler;
+import io.tapstate.control.core.PipelineDraftCompiler.ModelBranch;
+import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.runtime.engine.nest.NestSettings;
+import io.tapstate.runtime.srs.SourcePlacement;
+import io.tapstate.spi.store.DraftModelStore.Output;
+import io.tapstate.spi.store.PipelineDraft;
+import io.tapstate.spi.store.StorePort;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.function.Function;
+
+/** Saved refreshes and candidate queries plan from the same captured sources and compiler mappings. */
+final class DraftModelPlanner {
+    private final StorePort store;
+    private final StoreBackedDagSource dag;
+    private final PipelineDraftCompiler compiler = new PipelineDraftCompiler();
+
+    DraftModelPlanner(StorePort store) {
+        this.store = store;
+        this.dag = new StoreBackedDagSource(store, NestSettings.defaults(), StoreReachability.assumingReachable(),
+                SourcePlacement.anyMember(), false);
+    }
+
+    List<PlannedOutput> plan(PipelineDraft draft, Set<String> requested) {
+        return plan(draft, requested, null);
+    }
+
+    List<PlannedOutput> plan(PipelineDraft draft, Set<String> requested, String table) {
+        var ids = PipelineDraftCompiler.modelNodeIds(draft);
+        Function<String, ModelBranch> compile;
+        if (draft.mode() == PipelineDraft.Mode.DAG) {
+            compile = compiler.prepareGraphModelBranches(draft);
+        } else {
+            var wizard = draft.wizard();
+            String target = wizard.output() == null ? null : PipelineDraftCompiler.wizardSyncId(wizard.output().config());
+            compile = id -> id.equals(target) ? compiler.compileWizardTargetModel(draft) : compiler.compileWizardRelationModel(draft, id);
+        }
+
+        var result = new ArrayList<PlannedOutput>();
+        var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+        var branches = new java.util.LinkedHashMap<String, ModelBranch>();
+        var sourceIds = new java.util.LinkedHashSet<String>();
+        for (String id : requested == null ? ids : requested) {
+            if (!ids.contains(id)) {
+                result.add(unresolved(id, "unknown-draft-node"));
+                continue;
+            }
+            try {
+                var branch = compile.apply(id);
+                branches.put(id, branch);
+                sourceIds.addAll(branch.pipeline().sourceIds());
+            } catch (IllegalArgumentException incomplete) {
+                result.add(unresolved(id, "incomplete-draft-node"));
+            }
+        }
+        inputs.captureDefinitions(sourceIds);
+        var captured = dag.forDraftModels(inputs);
+        branches.forEach((id, branch) -> {
+            try {
+                result.addAll(captured.draftModelOutputs(id, branch, inputs, table));
+            } catch (IllegalArgumentException incomplete) {
+                result.add(unresolved(id, "incomplete-draft-node"));
+            }
+        });
+        return DraftTableModels.withSummaries(result);
+    }
+
+    private static PlannedOutput unresolved(String id, String code) {
+        return new PlannedOutput(new Output(id, null, null), CanonicalHash.ofText(code), code, null);
+    }
+}

@@ -221,6 +221,13 @@ public interface ArtifactStore {
     /** Returns the stored resource for the id, or empty if none is stored. */
     Optional<Resource> get(String id);
 
+    /** Resolve only named dependencies. Keys are the requested lookup IDs, including supported aliases. */
+    default Map<String, Resource> getAll(Set<String> ids) {
+        var found = new java.util.LinkedHashMap<String, Resource>();
+        for (String id : ids) get(id).ifPresent(resource -> found.put(id, resource));
+        return Map.copyOf(found);
+    }
+
     /**
      * Captures the Source and its original lifetime/binding atomically. Empty means no Source exists;
      * missing identity capability must refuse rather than substitute a hash or a new random identity.
