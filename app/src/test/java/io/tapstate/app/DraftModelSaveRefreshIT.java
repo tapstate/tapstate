@@ -148,7 +148,7 @@ class DraftModelSaveRefreshIT {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"filter", "map", "js"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"filter", "map", "js", "aggregate"})
     void savingAChainRunsEachRowTransformOnceAcrossItsNodeAndTargetModels(String kind) throws Exception {
         String database = "draft_" + kind + "_chain";
         try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl(database),
@@ -183,12 +183,13 @@ class DraftModelSaveRefreshIT {
                 }
                 assertThat(calls).doesNotContainKey("first");
                 assertThat(calls.get("second").get()).isOne();
-                var target = new DraftModelStore.Output("target", "orders", "orders");
+                var target = next.keySet().stream().filter(output -> output.node().equals("target")).findFirst().orElseThrow();
                 String expected = planner.plan(chain(2, kind), Set.of("target")).getFirst().deriveJson().get();
                 String stored = store.draftModels().get("sync", Set.of(next.get(target))).get(next.get(target)).modelJson();
                 assertThat(stored).isEqualTo(expected);
                 if ("map".equals(kind)) assertThat(stored).contains("order_no");
                 if ("js".equals(kind)) assertThat(stored).contains("scriptExits", "status", "vip_code");
+                if ("aggregate".equals(kind)) assertThat(stored).contains("group_id", "counted");
             }
         }
     }
@@ -198,6 +199,8 @@ class DraftModelSaveRefreshIT {
                 new PipelineDraft.Node("source", "source", "salesdb", "orders", Map.of(), Map.of()),
                 new PipelineDraft.Node("first", kind, null, null, switch (kind) {
                     case "map" -> Map.of("fields", Map.of("order_no", Map.of("sourceField", "id")));
+                    case "aggregate" -> Map.of("key", List.of("id"), "groupBy", Map.of("group_id", "$id"),
+                            "fields", Map.of("counted", Map.of("count", true)));
                     case "js" -> Map.of("script", """
                             function process(r, c) {
                                 if (!r.after) return r;
@@ -207,7 +210,7 @@ class DraftModelSaveRefreshIT {
                             }
                             """);
                     default -> Map.of("expr", "true");
-                }, Map.of()),
+                }, Map.of("editorKind", "transform")),
                 new PipelineDraft.Node("second", "filter", null, null, Map.of("expr", revision == 1 ? "true" : "false"), Map.of()),
                 new PipelineDraft.Node("target", "target", null, null, Map.of(), Map.of())),
                 List.of(new PipelineDraft.Edge("1", "source", "first"), new PipelineDraft.Edge("2", "first", "second"),

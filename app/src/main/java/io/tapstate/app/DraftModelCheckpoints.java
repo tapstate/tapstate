@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -35,7 +36,7 @@ final class DraftModelCheckpoints<T> {
     }
 
     StageCheckpoint checkpoint(EditGraph edit, List<FromRef> outputs, EditGraph.StreamPath path, String stream,
-            Map<String, String> physical, Map<String, Object> statements, Map<String, T> restored, Supplier<String> encode) {
+            Map<String, String> physical, Map<String, Object> statements, BiConsumer<String, T> restore, Supplier<String> encode) {
         return new StageCheckpoint() {
             @Override public Map<String, Consumer<SavedStage>> upstream(Set<String> available) {
                 var selected = new LinkedHashMap<String, Consumer<SavedStage>>();
@@ -57,7 +58,7 @@ final class DraftModelCheckpoints<T> {
                         if (!available.contains(id)) continue;
                         selected.put(id, stage -> {
                             T value = decoded.computeIfAbsent(id, ignored -> decode.apply(stage));
-                            if (value != null) restored.put(step, value);
+                            if (value != null) restore.accept(step, value);
                         });
                         return true;
                     }

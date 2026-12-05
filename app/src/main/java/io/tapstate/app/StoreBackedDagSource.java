@@ -789,33 +789,40 @@ final class StoreBackedDagSource implements DagSource {
                     ? ModelRule.ORDERED_KEYS
                     : ModelRule.JAVASCRIPT;
             var restored = new HashMap<String, NodeModelDerivation.StreamOutput>();
+            var assemblyBase = new HashMap<String, DraftModelInputs.Materialized>();
             String terminalStep = branch.producer() && branch.outputs().size() == 1 && branch.outputs().getFirst() instanceof FromRef.Literal ref
-                    && path.carriers().contains(ref.ref()) && logical.containsKey(ref.ref()) && !ref.ref().equals(path.assembly())
+                    && path.carriers().contains(ref.ref()) && logical.containsKey(ref.ref())
                     ? ref.ref() : null;
             var checkpoint = editor && diagnostic == null && !statements.isEmpty()
-                    ? inputs.checkpoints.checkpoint(edit, branch.outputs(), path, stream, physical, statements, restored,
-                            terminalStep == null ? null : () -> inputs.stageJson(fingerprint, stream)) : null;
+                    ? inputs.checkpoints.checkpoint(edit, branch.outputs(), path, stream, physical, statements, (step, saved) -> {
+                        if (saved.assemblyBase() != null && step.equals(path.assembly())) {
+                            var model = new NodeModelDerivation.StreamOutput(assembledColumns(saved.assemblyBase()), saved.evidence());
+                            assemblyBase.put(step, new DraftModelInputs.Materialized(saved.assemblyBase(), model));
+                        } else if (saved.columns() != null) {
+                            restored.put(step, new NodeModelDerivation.StreamOutput(saved.columns(), saved.evidence()));
+                        }
+                    }, terminalStep == null ? null : () -> inputs.stageJson(fingerprint, stream, terminalStep.equals(path.assembly()))) : null;
             result.add(new StreamModelPlan(output, fingerprint, diagnostic, diagnostic != null ? null
                     : () -> inputs.materialize(fingerprint, stream, () -> {
                     TargetTable base;
                     NodeModelDerivation.StreamOutput originModel;
+                    String originFingerprint = physicalId;
                     if (direct != null) {
                         var table = inputs.table(direct.sourceId(), direct.artifactId(), direct.table());
                         base = TargetModelResolver.toTargetTable(table);
                         var source = draftEvidenceSource(stream, direct, table);
                         originModel = TargetModelResolver.capturedSourceOutput(source, table);
                     } else {
-                        var assembled = draftAssembly(pipeline, stream, edit.assemblyInputs(stream), graph.vertices, inputs);
+                        var assembly = new java.util.TreeMap<>(statements);
+                        assembly.keySet().removeIf(id -> path.carriers().contains(id) && !id.equals(path.assembly()));
+                        originFingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(physicalId, assembly)));
+                        var assembled = assemblyBase.get(stream);
+                        if (assembled == null) assembled = inputs.assembly(originFingerprint, stream, () ->
+                                draftAssembly(pipeline, stream, edit.assemblyInputs(stream), graph.vertices, inputs));
                         base = assembled.table();
                         originModel = assembled.output();
                     }
                     var original = declaredOutputColumns(base, originModel.columns());
-                    String originFingerprint = physicalId;
-                    if (path.assembly() != null) {
-                        var assembly = new java.util.TreeMap<>(statements);
-                        assembly.keySet().removeIf(id -> path.carriers().contains(id) && !id.equals(path.assembly()));
-                        originFingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(physicalId, assembly)));
-                    }
                     var streamModels = edit.evidenceStreams(inputs::analyzeScript, inputs.stages, originFingerprint, logical, restored);
                     var derived = streamModels.inputs(stream,
                             new NodeModelDerivation.StreamOutput(original, originModel.evidence()), terminal);

@@ -227,6 +227,8 @@ public final class NodeModelDerivation {
         /** Stop each incoming path at its nearest retained row model. Never hide a resolution diagnostic. */
         public void visitUpstreamStages(List<FromRef> outputs, StreamPath path, java.util.function.Predicate<String> restored) {
             if (unresolved) return;
+            // A target also needs the assembly's original table descriptors, even when a later row stage is available.
+            if (path.assembly() != null) restored.test(path.assembly());
             var pending = new ArrayDeque<String>();
             outputs.forEach(ref -> pending.addAll(producers(ref)));
             var seen = new HashSet<String>();

@@ -54,8 +54,9 @@ final class DraftModelInputs implements ArtifactStore {
     record Materialized(TargetTable table, StreamOutput output) {}
 
     private final Map<List<String>, Materialized> materialized = new HashMap<>();
+    private final Map<List<String>, Materialized> assemblies = new HashMap<>();
     private final JsNodeModel.Analyzer scripts = JsOutputAnalysis.forDerivation();
-    final DraftModelCheckpoints<StreamOutput> checkpoints = new DraftModelCheckpoints<>(DraftStreamState::restore);
+    final DraftModelCheckpoints<DraftStreamState.Restored> checkpoints = new DraftModelCheckpoints<>(DraftStreamState::restore);
     final EditStreamCache<StreamOutput> stages = new EditStreamCache<>();
     private final Optional<String> managedSource;
 
@@ -120,8 +121,13 @@ final class DraftModelInputs implements ArtifactStore {
         return materialized.computeIfAbsent(List.of(fingerprint, stream), ignored -> derive.get());
     }
 
-    String stageJson(String fingerprint, String stream) {
-        return DraftStreamState.encode(materialized.get(List.of(fingerprint, stream)).output());
+    Materialized assembly(String fingerprint, String stream, java.util.function.Supplier<Materialized> derive) {
+        return assemblies.computeIfAbsent(List.of(fingerprint, stream), ignored -> derive.get());
+    }
+
+    String stageJson(String fingerprint, String stream, boolean assembly) {
+        var stage = materialized.get(List.of(fingerprint, stream));
+        return DraftStreamState.encode(stage.output(), assembly ? stage.table() : null);
     }
 
     static String render(TargetTable table, NodeModelEvidence evidence, String physicalFingerprint, List<String> sourceTables) {
