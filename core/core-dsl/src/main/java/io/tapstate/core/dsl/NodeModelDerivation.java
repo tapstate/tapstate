@@ -110,13 +110,21 @@ public final class NodeModelDerivation {
         private final PipelineResource pipeline;
         private final ReferenceGraph graph;
         private final Map<String, Set<String>> consumers = new LinkedHashMap<>();
+        private final Map<String, Set<String>> parents = new LinkedHashMap<>();
+        private final Map<String, String> sourceByStream = new LinkedHashMap<>();
+        private final Set<String> assemblies = new LinkedHashSet<>();
 
         private EditGraph(PipelineResource pipeline, ReferenceGraph graph) {
             this.pipeline = pipeline;
             this.graph = graph;
+            graph.vertices().forEach((key, source) -> sourceByStream.put(source.stream(), key));
             if (pipeline.transforms() != null) {
                 for (Step step : pipeline.transforms()) {
-                    if (step instanceof Step.Inline inline) index(inline.id(), inputsOf(inline.from()));
+                    if (step instanceof Step.Inline inline) {
+                        index(inline.id(), inputsOf(inline.from()));
+                        if (inline.body() instanceof TransformBody.Nest || inline.body() instanceof TransformBody.Join
+                                || inline.body() instanceof TransformBody.Aggregate) assemblies.add(inline.id());
+                    }
                 }
             }
             if (pipeline.view() instanceof ViewBlock.Inline view) index(view.id(), List.of(flowInput(view.from())));
@@ -127,8 +135,48 @@ public final class NodeModelDerivation {
                 // Resolution diagnostics are returned by derive for the selected branch.
                 for (String key : graph.upstreams(input.reference(), new ArrayList<>())) {
                     consumers.computeIfAbsent(key, ignored -> new LinkedHashSet<>()).add(node);
+                    parents.computeIfAbsent(node, ignored -> new LinkedHashSet<>()).add(key);
                 }
             }
+        }
+
+        /**
+         * Prepare the dependencies of each arriving stream without deriving columns. A stream created by
+         * Nest, Join or Aggregate depends on every input to that assembly. Row-wise operators after it
+         * depend on the branch carrying that stream. Resolve regex terminals once for the whole selection.
+         */
+        public java.util.function.Function<String, Set<String>> streamDependencies(List<FromRef> terminals) {
+            var roots = new LinkedHashSet<String>();
+            for (var ref : terminals) roots.addAll(graph.upstreams(ref, new ArrayList<>()));
+            var upstream = ancestors(roots);
+            return stream -> {
+                String origin = assemblies.contains(stream) ? stream : sourceByStream.get(stream);
+                if (origin == null || !upstream.contains(origin)) return Set.of();
+                var result = assemblies.contains(origin) ? ancestors(Set.of(origin)) : new LinkedHashSet<>(Set.of(origin));
+                var walk = new ArrayDeque<String>();
+                walk.add(origin);
+                while (!walk.isEmpty()) {
+                    for (String next : consumers.getOrDefault(walk.removeFirst(), Set.of())) {
+                        if (upstream.contains(next) && !assemblies.contains(next) && result.add(next)) walk.addLast(next);
+                    }
+                }
+                return Collections.unmodifiableSet(result);
+            };
+        }
+
+        private LinkedHashSet<String> ancestors(Set<String> roots) {
+            var found = new LinkedHashSet<>(roots);
+            var walk = new ArrayDeque<>(roots);
+            while (!walk.isEmpty()) {
+                for (String parent : parents.getOrDefault(walk.removeFirst(), Set.of())) {
+                    if (found.add(parent)) walk.addLast(parent);
+                }
+            }
+            return found;
+        }
+
+        public StreamModels streamModels() {
+            return streams(pipeline, graph);
         }
 
         /** Includes the changed source/step itself. Use both revisions when an edge or producer disappears. */
@@ -253,7 +301,10 @@ public final class NodeModelDerivation {
 
     public static StreamModels prepareStreams(PipelineResource pipeline, List<SourceNode> sources,
             Set<String> sourceIds) {
-        ReferenceGraph graph = references(pipeline, sources, sourceIds);
+        return streams(pipeline, references(pipeline, sources, sourceIds));
+    }
+
+    private static StreamModels streams(PipelineResource pipeline, ReferenceGraph graph) {
         return (stream, origin, terminal) -> {
             var walk = new StreamDerivation(pipeline, graph, stream, origin);
             return new StreamResult(walk.inputs(terminal), distinctFailures(walk.failures));

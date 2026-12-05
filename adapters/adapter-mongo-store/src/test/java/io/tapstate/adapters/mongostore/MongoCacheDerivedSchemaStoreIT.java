@@ -97,8 +97,8 @@ class MongoCacheDerivedSchemaStoreIT {
         withFixture(f -> {
             var store = f.domain.draftModels(BUSINESS, ACTIVE);
             var pipeline = "sales";
-            var first = new Refresh(1, UUID.randomUUID());
-            var second = new Refresh(2, UUID.randomUUID());
+            var first = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            var second = new Refresh(2, UUID.randomUUID(), "b".repeat(64));
             var orders = new Output("warehouse", "archive", "orders");
             var returns = new Output("warehouse", "archive", "returns");
             var input = "a".repeat(64);

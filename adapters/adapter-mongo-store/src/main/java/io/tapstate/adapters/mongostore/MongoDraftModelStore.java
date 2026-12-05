@@ -51,7 +51,8 @@ final class MongoDraftModelStore implements DraftModelStore {
         if (row == null) return Optional.empty();
         requireScope(row, pipeline);
         try {
-            return Optional.of(new Refresh(row.getLong("revision"), UUID.fromString(row.getString("generation"))));
+            return Optional.of(new Refresh(row.getLong("revision"), UUID.fromString(row.getString("generation")),
+                    row.getString("plan")));
         } catch (IllegalArgumentException | ClassCastException | NullPointerException error) {
             throw invalid(pipeline);
         }
@@ -63,7 +64,8 @@ final class MongoDraftModelStore implements DraftModelStore {
             return false;
         }
         Document key = scope("editHead", pipeline);
-        var data = new Document("_id", key).append("revision", next.revision()).append("generation", next.generation().toString());
+        var data = new Document("_id", key).append("revision", next.revision()).append("generation", next.generation().toString())
+                .append("plan", next.planFingerprint());
         return replace(previous == null ? null : new Document("_id", key).append("revision", previous.revision())
                 .append("generation", previous.generation().toString()), data, session -> true);
     }
@@ -191,22 +193,31 @@ final class MongoDraftModelStore implements DraftModelStore {
         if (cache != null && !cache.inScope(row, id)) throw invalid(id);
     }
 
+    @Override public Set<String> existing(String pipelineId, Set<String> modelIds) {
+        return lookup(pipelineId, modelIds, new Document("_id", 1).append("cacheScope", 1), (id, row) -> id).keySet();
+    }
+
     @Override public Map<String, Snapshot> get(String pipelineId, Set<String> modelIds) {
+        return lookup(pipelineId, modelIds, null, (id, row) -> decode(pipelineId, id, row));
+    }
+
+    private <T> Map<String, T> lookup(String pipelineId, Set<String> modelIds, Document projection,
+            java.util.function.BiFunction<String, Document, T> decode) {
         if (modelIds.isEmpty()) return Map.of();
         var requested = new LinkedHashMap<Document, String>();
         for (String id : modelIds) requested.put(key(pipelineId, id), id);
         return access(false, session -> {
-            var result = new LinkedHashMap<String, Snapshot>();
+            var result = new LinkedHashMap<String, T>();
             var keys = new ArrayList<>(requested.keySet());
             for (int i = 0; i < keys.size(); i += KEYS_PER_QUERY) {
                 List<Document> page = keys.subList(i, Math.min(i + KEYS_PER_QUERY, keys.size()));
                 var filter = new Document("_id", new Document("$in", page));
-                try (var cursor = rows.find(session, filter).batchSize(64).iterator()) {
+                try (var cursor = rows.find(session, filter).projection(projection).batchSize(64).iterator()) {
                     while (cursor.hasNext()) {
                         var row = cursor.next();
                         var id = requested.get(row.get("_id"));
                         if (id == null || cache != null && !cache.inScope(row, id)) throw invalid(pipelineId);
-                        result.put(id, decode(pipelineId, id, row));
+                        result.put(id, decode.apply(id, row));
                     }
                 }
             }

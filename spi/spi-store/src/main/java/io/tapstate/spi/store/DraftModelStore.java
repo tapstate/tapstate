@@ -27,10 +27,13 @@ public interface DraftModelStore {
     }
 
     /** A revision can be refreshed again when its discovered source model changes. */
-    record Refresh(long revision, UUID generation) {
+    record Refresh(long revision, UUID generation, String planFingerprint) {
         public Refresh {
             if (revision < 1) throw new IllegalArgumentException("draft revision must be positive");
             Objects.requireNonNull(generation, "generation");
+            if (planFingerprint != null && !Snapshot.HASH.matcher(planFingerprint).matches()) {
+                throw new IllegalArgumentException("invalid refresh plan fingerprint");
+            }
         }
     }
 
@@ -68,6 +71,9 @@ public interface DraftModelStore {
 
     /** Repeated submissions of the same identity must agree with the stored model. */
     void put(String pipelineId, Snapshot snapshot);
+
+    /** Check which models exist without loading their field payloads. */
+    Set<String> existing(String pipelineId, Set<String> modelIds);
 
     /** A single bounded lookup for a set of materialized models in the caller's Pipeline. */
     Map<String, Snapshot> get(String pipelineId, Set<String> modelIds);

@@ -29,7 +29,7 @@ final class MongoDraftRevisionFeed implements RevisionFeed {
         var projection = new Document("_id", 1).append("operationType", 1).append("documentKey", 1)
                 .append("fullDocument.revision", 1).append("fullDocument.deleted", 1);
         changes = StoreIo.call(() -> drafts.watch(List.of(new Document("$project", projection)))
-                .batchSize(PAGE_SIZE).maxAwaitTime(1, TimeUnit.SECONDS).cursor());
+                .batchSize(PAGE_SIZE).maxAwaitTime(30, TimeUnit.SECONDS).cursor());
     }
 
     @Override public List<Notice> poll() {

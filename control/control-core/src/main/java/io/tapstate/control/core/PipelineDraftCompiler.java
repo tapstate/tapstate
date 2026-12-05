@@ -235,7 +235,7 @@ public final class PipelineDraftCompiler {
      * The id a wizard's output publishes its sync element under: the one it names, or its destination and
      * table joined. Read by anything that has to find that element in the draft again.
      */
-    static String wizardSyncId(Map<String, Object> config) {
+    public static String wizardSyncId(Map<String, Object> config) {
         String syncId = firstText(config, "syncId");
         if (syncId != null) {
             return syncId;
@@ -582,7 +582,15 @@ public final class PipelineDraftCompiler {
 
     /** Compile the selected DAG inputs without opening a target or requiring an unrelated branch to be runnable. */
     public ModelBranch compileGraphModelBranch(PipelineDraft draft, String nodeId) {
+        return prepareGraphModelBranches(draft).apply(nodeId);
+    }
+
+    public java.util.function.Function<String, ModelBranch> prepareGraphModelBranches(PipelineDraft draft) {
         var graph = graphInputs(draft, false);
+        return nodeId -> compileGraphModelBranch(draft, graph, nodeId);
+    }
+
+    private ModelBranch compileGraphModelBranch(PipelineDraft draft, GraphInputs graph, String nodeId) {
         var selected = graph.nodes().get(nodeId);
         if (selected == null) throw new IllegalArgumentException("unknown graph node: " + nodeId);
         var steps = new LinkedHashMap<String, Step.Inline>();

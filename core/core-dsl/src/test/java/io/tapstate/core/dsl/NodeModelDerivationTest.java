@@ -39,6 +39,11 @@ class NodeModelDerivationTest {
         var affected = edit.affectedBy(Set.of(after.key()));
         assertThat(affected).containsExactlyInAnyOrder(after.key(), "sales", "merged");
 
+        var terminal = edit.streamDependencies(List.of(FromRef.literal("merged")));
+        assertThat(terminal.apply(after.stream())).containsExactlyInAnyOrder(after.key(), "sales", "merged");
+        assertThat(terminal.apply(right.stream())).containsExactlyInAnyOrder(right.key(), "contacts", "merged");
+        assertThat(terminal.apply("deleted-table")).isEmpty();
+
         var reuse = Map.of("contacts", original.nodes().get("contacts"));
         var refreshed = edit.derive(affected, reuse, Map.of(), false);
         assertThat(refreshed.models()).containsOnlyKeys("sales", "merged");
