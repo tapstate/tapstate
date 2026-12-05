@@ -213,7 +213,10 @@ player updates, contact inserts, soft deletes and undeletes, moves and primary
 key changes. Each mutation changes exactly one source row in its own
 transaction. Ten probes per second alternate between a player name update and
 a newest bet that reaches the document through the rollup. Each probe's
-latency runs from statement completion to its first majority observation.
+latency runs from statement completion to the first majority observation of
+that probe or a later probe on the same path. A later observation measures
+progress; it does not prove that every earlier change was applied, which the
+readback checks instead.
 
 The ladder offers 25, 50, 100 and 200 mutations per second for 70 seconds each
 and scores the last 60 seconds. A step is held when the combined probe p99 is at

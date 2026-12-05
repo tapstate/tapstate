@@ -89,6 +89,9 @@ final class Player360Benchmark {
         pg.put("autoClearSlot", true);
         pg.put("schema", "crm");
         var mysql = new LinkedHashMap<>(SharedMySql.settings(isolated));
+        // Nest state lives in a database shared by every run and keyed by pipeline and node, which every repeat
+        // reuses; state a previous repeat left behind would otherwise seed this repeat's documents.
+        SharedMongo.discardNestState();
         try (Connection postgres = SharedPostgres.connect(pg); Connection wagers = SharedMySql.connect(mysql);
                 var storage = PreparedNativeStore.create()) {
             var conditions = new LinkedHashMap<String, Object>();
@@ -200,7 +203,9 @@ final class Player360Benchmark {
         int maxHeld = 0;
         for (var multiplier : steps.getArray("rate_multipliers")) {
             int rate = Math.multiplyExact(number(entry, "rate"), multiplier.asNumber().intValue());
-            var step = load.step(rate, seconds, settle, probeRate, grace);
+            // The first step is the case's fixed CDC tier, so it also records the fixed-pressure window.
+            var step = load.step(rate, seconds, settle, probeRate, grace,
+                    results.isEmpty() ? new BenchmarkCdcPressure(evidence, load::frontiers, rate, seconds) : null);
             var outcome = new LinkedHashMap<String, Object>(step.evidence());
             var latency = Probes.summary(step.latencies(), bound);
             outcome.put("probe_latency", latency);
@@ -318,8 +323,16 @@ final class Player360Benchmark {
         record Step(Map<String, Object> evidence, Map<String, List<Long>> latencies, long backlogAtScoreStart,
                 long backlogAtEnd) {}
 
-        Step step(int rate, int seconds, int settle, int probeRate, long grace) throws Exception {
+        RelationalNestWindow.Frontiers frontiers() {
+            return RelationalNestWindow.frontiers(cache, TABLES);
+        }
+
+        Step step(int rate, int seconds, int settle, int probeRate, long grace, BenchmarkCdcPressure pressure)
+                throws Exception {
             var prober = new Prober(probeRate);
+            var tablesBefore = committedByTable();
+            if (pressure != null) pressure.begin("measurement");
+            var persistedBefore = pressure == null ? Map.<String, Long>of() : frontiers().persistedByTable();
             long start = System.nanoTime();
             long scoreStart = start + settle * SECOND;
             long deadline = start + seconds * SECOND;
@@ -344,10 +357,17 @@ final class Player360Benchmark {
                         watch.assertHealthy();
                         samples.add(sample(start, backlog()));
                     }
+                    if (pressure != null && slot % (SLICES * 5) == 0) {
+                        recordPressure(pressure, System.nanoTime() - start, tablesBefore, persistedBefore,
+                                committedBefore);
+                    }
                 }
                 pauseUntil(deadline);
                 // Sampled at the deadline, so confirmations while the sender stops cannot lower it.
                 backlogAtEnd = backlog();
+                if (pressure != null) {
+                    recordPressure(pressure, deadline - start, tablesBefore, persistedBefore, committedBefore);
+                }
             } finally {
                 prober.stop();
             }
@@ -371,6 +391,26 @@ final class Player360Benchmark {
             return new Step(evidence, probes.latencies(scoreStart, deadline), backlogAtScoreStart, backlogAtEnd);
         }
 
+        /**
+         * Records the source changes each table has taken since the window began against its target-confirmed
+         * frontier. A change the source captures as more than one event counts as the events it persisted, so a
+         * confirmed frontier never runs ahead of the changes counted for it.
+         */
+        private void recordPressure(BenchmarkCdcPressure pressure, long elapsed, Map<String, Long> before,
+                Map<String, Long> persistedBefore, long businessBefore) {
+            synchronized (probes) {
+                var progress = frontiers();
+                var since = new HashMap<String, Long>();
+                for (String table : TABLES) {
+                    long committed = byTable.getOrDefault(table, new AtomicLong()).get() - before.getOrDefault(table, 0L);
+                    long persisted = progress.persistedByTable().getOrDefault(table, 0L)
+                            - persistedBefore.getOrDefault(table, 0L);
+                    since.put(table, Math.max(committed, persisted));
+                }
+                pressure.record(elapsed, since, committedBusiness() - businessBefore, progress);
+            }
+        }
+
         Map<String, Object> burst(int events, int cap) throws SQLException, InterruptedException {
             long start = System.nanoTime();
             int perSlice = Math.max(1, cap / SLICES);
@@ -385,8 +425,8 @@ final class Player360Benchmark {
                 int count = Math.min(perSlice, events - done);
                 for (int i = 0; i < count; i++) {
                     if (window.size() == cap) pauseUntil(window.removeFirst() + SECOND);
-                    window.addLast(System.nanoTime());
                     apply(workload.next());
+                    window.addLast(System.nanoTime());
                 }
                 done += count;
             }
@@ -563,6 +603,7 @@ final class Player360Benchmark {
             var arrivals = arrived.get(path);
             long previous = highest.get(path).getAndAccumulate(k, Math::max);
             for (long i = previous + 1; i <= k; i++) arrivals.putIfAbsent((int) i, at);
+            arrivals.merge(k, at, Math::min);
         }
 
         boolean observed(String path, int k) {
@@ -874,6 +915,7 @@ final class Player360Benchmark {
                 }
                 var got = new HashSet<List<Object>>();
                 for (var contact : doc.getList("contacts", Document.class, List.of())) {
+                    if (contact.containsKey("deleted_at")) count(bad, samples, "contact_field", id, "deleted_at");
                     var member = List.<Object>of(((Number) contact.get("id")).longValue(),
                             ((Number) contact.get("player_id")).longValue(), contact.getString("kind"),
                             contact.getString("value"));
