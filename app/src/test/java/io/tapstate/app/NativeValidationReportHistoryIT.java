@@ -116,25 +116,123 @@ class NativeValidationReportHistoryIT {
             }finally{fresh.close();}
         }
     }
+    @Test void durableFullCompletionOnlyCoversIndependentFailuresBeforeItsOriginalPermission()throws Exception{
+        try(var f=NativeValidationOwnerReservationsIT.Fixture.withSuccessHandoff();
+                var facts=new NativeValidationAlertFacts(f.configuration,()->{},new io.tapstate.core.logging.SecretRedactor())){
+            var node=WorkloadClaimFence.from(f.node);
+            var accepted=f.owners.reserve(f.request("FULL",1));
+            assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+            var access=f.configuration.loadValidationAccess("flow",f.scope,f.cache,()->{});
+            var full1=begin(f,access,accepted.owner(),f.task,1,1,ValidationMode.FULL);
+            var first=failIncremental(f,access,accepted.owner(),1);
+            var diagnosis=NativeValidationReportFailure.capture(new io.tapstate.core.common.TapstateException(
+                    ValidationError.READ_FAILED,Map.of("table","orders"),null),new io.tapstate.core.logging.SecretRedactor());
+            facts.retired(first,diagnosis);
+            await(()->facts.snapshot().complete()&&facts.snapshot().failures().size()==1);
+            var opened=facts.snapshot().failures().getFirst();
+            assertThat(opened.firstLaterFullSequence()).isEqualTo(2);
+            completeFull(access,full1);
+            f.configuration.reconcileValidationSuccessHandoffs(f.cache,f.scope,null,8,()->{});
+            var success1=facts.successes(null,8).getFirst();
+            assertThat(success1.original()).isEqualTo(full1.admission());
+            assertThat(facts.snapshot().provesRecovery(opened.occurrence(),opened.errorCode(),success1)).isFalse();
+
+            var owner2=nextOwner(f,access);
+            var full2=begin(f,access,owner2,f.task,1,2,ValidationMode.FULL);
+            facts.retired(first,diagnosis);
+            await(()->facts.snapshot().complete());
+            assertThat(facts.snapshot().failures()).containsExactly(opened);
+            var second=failIncremental(f,access,owner2,2);
+            facts.retired(second,diagnosis);
+            await(()->facts.snapshot().complete()&&facts.snapshot().failures().size()==2);
+            completeFull(access,full2);
+            var owner3=nextOwner(f,access);
+            var full3=begin(f,access,owner3,f.task,1,3,ValidationMode.FULL);
+            completeFull(access,full3);
+            f.configuration.reconcileValidationSuccessHandoffs(f.cache,f.scope,null,8,()->{});
+
+            try(var restarted=new NativeValidationAlertFacts(f.configuration,()->{},new io.tapstate.core.logging.SecretRedactor())){
+                var replay=restarted.successes(null,8);
+                assertThat(replay).hasSize(3).contains(success1);
+                assertThat(replay.stream().map(value->value.original().run().runId())).doesNotHaveDuplicates();
+                var success2=replay.stream().filter(value->value.original().equals(full2.admission())).findFirst().orElseThrow();
+                var success3=replay.stream().filter(value->value.original().equals(full3.admission())).findFirst().orElseThrow();
+                assertThat(success3.completedAt()).isEqualTo(access.history().terminal(node,full3).orElseThrow().endedAt());
+                assertThat(facts.snapshot().provesRecovery(opened.occurrence(),opened.errorCode(),success2)).isFalse();
+                assertThat(facts.snapshot().provesRecovery(opened.occurrence(),opened.errorCode(),success3)).isTrue();
+                var recreated=new ValidationReportAdmission.Task("cluster","flow","task",UUID.randomUUID());
+                var replacement=new NativeValidationAlertFacts.Occurrence(recreated,opened.occurrence().mode(),opened.occurrence().command(),null,null);
+                assertThat(facts.snapshot().provesRecovery(replacement,opened.errorCode(),success3)).isFalse();
+                assertThat(f.tasks.close(f.task)).isEqualTo(ValidationReportAdmission.Closure.CLOSED);
+                assertThat(f.raw.getDatabase(f.configName).getCollection("validation_tasks")
+                        .deleteOne(new Document("_id.taskId","task").append("closed",true)).getDeletedCount()).isOne();
+                assertThat(f.tasks.create(new ValidationTaskStore.Create(recreated,f.comparison,
+                        ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT,1000),UUID.randomUUID())))
+                        .isEqualTo(ValidationTaskStore.Write.APPLIED);
+                facts.retired(first,diagnosis);
+                await(()->facts.snapshot().complete());
+                assertThat(restarted.successes(null,8)).contains(success3);
+                assertThat(f.configuration.validationFullRecoveryFloor(f.task,null,()->{})).isEmpty();
+                assertThat(f.configuration.validationFullRecoveryFloor(recreated,null,()->{})).contains(1L);
+            }
+        }
+    }
+
+    private static ValidationOwner nextOwner(NativeValidationOwnerReservationsIT.Fixture f,
+            io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationAccess access){
+        var claims=access.claims();
+        var key=ValidationClaims.key("cluster","flow");
+        var old=claims.read(key).orElseThrow().claim();
+        assertThat(claims.release(old)).isTrue();
+        var acquired=claims.acquire(key,old.owner(),1,Duration.ofMinutes(5));
+        assertThat(acquired.acquired()).isTrue();
+        var current=acquired.claim();
+        return ValidationClaims.owner("flow",claims.advanceExecution(current,1,Set.of(f.node.owner().nodeId())).orElseThrow());
+    }
+
+    private static ValidationControlStore.Status failIncremental(NativeValidationOwnerReservationsIT.Fixture f,
+            io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationAccess access,ValidationOwner owner,int sequence){
+        var original=begin(f,access,owner,f.task,1,sequence,ValidationMode.INCREMENTAL);
+        var control=access.control();
+        access.admissions().close(original.admission());
+        assertThat(control.transition(new ValidationControlStore.Transition(original,ValidationRunState.STARTING,ValidationRunState.FAILED)))
+                .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+        assertThat(control.retire(new ValidationControlStore.Retirement(original,original.report(),ValidationRunState.FAILED)))
+                .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+        return access.history().terminal(WorkloadClaimFence.from(f.node),original).orElseThrow();
+    }
+
     private static ValidationControlStore.Run ended(NativeValidationOwnerReservationsIT.Fixture f,
             io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationAccess access,ValidationOwner owner,int sequence){
         return ended(f,access,owner,f.task,2,sequence);
     }
     private static ValidationControlStore.Run ended(NativeValidationOwnerReservationsIT.Fixture f,
             io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationAccess access,ValidationOwner owner,ValidationReportAdmission.Task task,long revision,int sequence){
-        var spec=new ValidationRunSpec(f.comparison,ValidationMode.FULL,ValidationMethod.COUNT);
-        var identity=new ValidationRunIdentity(owner,task.taskId(),"original-"+sequence,ValidationMode.FULL,spec.fingerprint(),1,"rules");
+        var original=begin(f,access,owner,task,revision,sequence,ValidationMode.FULL);
+        completeFull(access,original);
+        return original;
+    }
+    private static ValidationControlStore.Run begin(NativeValidationOwnerReservationsIT.Fixture f,
+            io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationAccess access,ValidationOwner owner,
+            ValidationReportAdmission.Task task,long revision,int sequence,ValidationMode mode){
+        var spec=new ValidationRunSpec(f.comparison,mode,mode==ValidationMode.FULL?ValidationMethod.COUNT:ValidationMethod.FULL_COLUMN);
+        var id=(mode==ValidationMode.FULL?"original-":"incremental-")+sequence;
+        var identity=new ValidationRunIdentity(owner,task.taskId(),id,mode,spec.fingerprint(),1,"rules");
         var start=new ValidationReportAdmission.Start(task,revision,sequence,UUID.randomUUID().toString(),identity);
         assertThat(access.admissions().reserve(start)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
         var ledger=access.control().snapshot(owner);var original=new ValidationControlStore.Run(identity,ledger.countingGeneration()+(ledger.closed()?1:0),start,spec);
         assertThat(access.control().join(original)).isEqualTo(ValidationControlStore.Join.JOINED);
         assertThat(access.admissions().open(new ValidationReportAdmission.Open(start,spec))).isEqualTo(ValidationReportAdmission.Birth.CREATED);
+        return original;
+    }
+    private static void completeFull(io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationAccess access,ValidationControlStore.Run original){
+        var start=original.admission();
         var read=new ValidationCheckEvent.ReadBoundary("count","v1",Instant.EPOCH,Instant.EPOCH);
-        access.results().publishCount(new ValidationResultStore.CountWrite(start.report(),spec,new ValidationCountCheck(identity,"mapping","out",1,1,read,read)));
+        access.results().publishCount(new ValidationResultStore.CountWrite(start.report(),original.snapshot(),new ValidationCountCheck(original.identity(),"mapping","out",1,1,read,read)));
         access.control().transition(new ValidationControlStore.Transition(original,ValidationRunState.STARTING,ValidationRunState.RUNNING));
         access.admissions().close(start);
         access.control().transition(new ValidationControlStore.Transition(original,ValidationRunState.RUNNING,ValidationRunState.COMPLETED));
-        access.control().retire(new ValidationControlStore.Retirement(original,start.report(),ValidationRunState.COMPLETED));return original;
+        access.control().retire(new ValidationControlStore.Retirement(original,start.report(),ValidationRunState.COMPLETED));
     }
     @Test void aCommittedSiblingJoinWithLostReplyKeepsItsPendingQuotaThroughLastLocalRetirement() throws Exception {
         try(var f=new NativeValidationOwnerReservationsIT.Fixture();var runs=new NativeValidationRuns(f.owners,f.resources,f.process,f.timers)) {

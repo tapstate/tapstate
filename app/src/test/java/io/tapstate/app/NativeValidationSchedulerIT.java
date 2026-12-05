@@ -26,6 +26,45 @@ class NativeValidationSchedulerIT {
         final AtomicReference<Instant> now=new AtomicReference<>(Instant.parse("2026-10-29T00:00:01Z"));
         @Override public ZoneId getZone(){return ZoneOffset.UTC;}@Override public Clock withZone(ZoneId zone){return this;}@Override public Instant instant(){return now.get();}
     }
+    @Test void discoveryRefusalRecordsTheOriginalTaskAndCauseWithoutAnAttempt()throws Exception{
+        var reads=new AtomicInteger();
+        try(var f=new NativeValidationOwnerReservationsIT.Fixture();
+                var alerts=new NativeValidationAlertFacts(f.configuration,()->{
+                    if(reads.incrementAndGet()==1)throw new io.tapstate.core.common.TapstateException(
+                            ValidationError.READ_FAILED,Map.of("table","first alert authority read"),null);
+                },new io.tapstate.core.logging.SecretRedactor())){
+            var time=new Time();var saved=f.tasks.read("flow","task").orElseThrow();
+            var full=new ValidationTaskStore.Full(ValidationMethod.COUNT,1,new ValidationSchedule.Cron("* * * * *","UTC"),true,10);
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task,1,f.comparison,
+                    new ValidationTaskStore.Settings(full,saved.settings().incremental()),UUID.randomUUID()))).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var cause=new io.tapstate.core.common.TapstateException(ValidationError.SCHEDULE_SEARCH_EXHAUSTED,Map.of("limit",1),
+                    new IllegalArgumentException("original schedule cause"));
+            var calculator=new ValidationSchedule.Calculator(){
+                @Override public ValidationSchedule.Preview preview(ValidationSchedule schedule,Instant base,long revision,ValidationSchedule.SearchBudget budget){
+                    throw new AssertionError("discovery does not preview");
+                }
+                @Override public Instant nextAfter(ValidationSchedule schedule,Instant after,ValidationSchedule.SearchBudget budget){throw cause;}
+            };
+            try(var router=new ValidationOwnerRouter(f.member,f.gate,()->WorkloadClaimFence.from(f.node),f.owners::readOwner,f.owners,()->{},Duration.ofSeconds(5));
+                    var coordinator=new NativeValidationStartCoordinator(f.member,f.configuration,router,f.resources,f.process,()->{},Duration.ofSeconds(12),time);
+                    var scheduler=new NativeValidationScheduler(f.configuration,f.resources,f.process,()->coordinator,new MemoryValidationSchedules(),
+                            time,calculator,()->{},System::nanoTime,alerts)){
+                scheduler.start();
+                await(()->alerts.snapshot().failures().size()==1);
+                assertThat(alerts.snapshot().failures()).singleElement().satisfies(failure->{
+                    assertThat(failure.occurrence().task()).isEqualTo(f.task);
+                    assertThat(failure.occurrence().command()).isNull();
+                    assertThat(failure.runId()).isNull();
+                    assertThat(failure.revision()).isEqualTo(2);
+                    assertThat(failure.errorCode()).isEqualTo(cause.code().code());
+                    assertThat(failure.localDiagnosis().technical()).contains("original schedule cause");
+                    assertThat(failure.firstLaterFullSequence()).isEqualTo(1);
+                });
+                assertThat(reads.get()).isGreaterThan(1);
+                assertThat(f.tasks.read("flow","task").orElseThrow().full().permission()).isNull();
+            }
+        }
+    }
     @Test @Timeout(90) void aFutureIntervalSealsAnExpiredBornPermissionBeforeStartingANewPdkRun()throws Exception{
         try(var f=new NativeValidationOwnerReservationsIT.Fixture(Duration.ofSeconds(2))){
             var source="expired_source_"+f.suffix;var target="expired_target_"+f.suffix;var time=new Time();

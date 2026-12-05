@@ -572,10 +572,15 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             return new NativeValidationStartCoordinator(member,owner.configuration,router,resources,process,
                     owner.memberStorage::requireNode,Duration.ofSeconds(12),clock,owners::observeOwner);
         }
+        @Bean(destroyMethod="close") NativeValidationAlertFacts nativeValidationAlertFacts(NativeBusinessContext owner,
+                io.tapstate.core.logging.SecretRedactor redactor){
+            return new NativeValidationAlertFacts(owner.configuration,owner.memberStorage::requireNode,redactor);
+        }
         @Bean(destroyMethod="close") @Lazy NativeValidationScheduler nativeValidationScheduler(NativeBusinessContext owner,
                 ValidationMemberResources.Member resources,ValidationMemberResources process,org.springframework.beans.factory.ObjectProvider<NativeValidationStartCoordinator> coordinators,
-                MemoryValidationSchedules observations,Clock clock){
-            return new NativeValidationScheduler(owner.configuration,resources,process,coordinators::getObject,observations,clock,new ValidationScheduleCalculator(),owner.memberStorage::requireNode);
+                MemoryValidationSchedules observations,Clock clock,NativeValidationAlertFacts alerts){
+            return new NativeValidationScheduler(owner.configuration,resources,process,coordinators::getObject,observations,clock,
+                    new ValidationScheduleCalculator(),owner.memberStorage::requireNode,System::nanoTime,alerts);
         }
         @Bean @Lazy io.tapstate.runtime.probe.ValidationStartProbe validationStartProbe(NativeValidationStartCoordinator coordinator){return coordinator::start;}
         @Bean @Lazy io.tapstate.runtime.probe.ValidationProgressProbe validationProgressProbe(NativeValidationStartCoordinator coordinator){return coordinator::read;}
@@ -587,11 +592,11 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         @Bean(destroyMethod = "close") NativeValidationOwnerReservations nativeValidationOwnerReservations(
                 NativeBusinessContext owner, HazelcastInstance member, NodeSessionLease node, ClusterMembershipGate membership,
                 ValidationMemberResources.Member resources, ValidationMemberResources process, ValidationOwnerTimers timers, ClusterProperties cluster,
-                Engine engine,ValidationPipelineInitials initials) {
+                Engine engine,ValidationPipelineInitials initials,NativeValidationAlertFacts alerts) {
             return new NativeValidationOwnerReservations(member, owner.configuration, owner.original.cache(), owner.original.preparation().businessScope(),
                     () -> node.currentFence().orElseThrow(ThreeLayerStorePort::refused), membership, resources, process, timers,
                     owner.memberStorage::requireNode, cluster.getWorkloadClaimTtl(), cluster.getWorkloadClaimRenewInterval(),
-                    new NativeValidationStartup(engine,initials,owner.configuration,owner.original.cache(),owner.original.preparation().businessScope(),owner.memberStorage::requireNode));
+                    new NativeValidationStartup(engine,initials,owner.configuration,owner.original.cache(),owner.original.preparation().businessScope(),owner.memberStorage::requireNode),alerts);
         }
         @Bean(destroyMethod = "close") ValidationOwnerRouter validationOwnerRouter(HazelcastInstance member, NodeSessionLease node,
                 ClusterMembershipGate membership, NativeValidationOwnerReservations owners, NativeBusinessContext owner,

@@ -468,6 +468,13 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public record ValidationSuccessCompletion(String key, io.tapstate.spi.store.ValidationReportAdmission.Start original,
             java.time.Instant completedAt) {}
 
+    /** Reads the current generation and the first FULL permission still unissued after an observation. */
+    public Optional<Long> validationFullRecoveryFloor(io.tapstate.spi.store.ValidationReportAdmission.Task task,
+            Long scheduleRevision, Runnable active) {
+        return new MongoValidationAdmissionStore(connection.client(), connection.database(), clusterId,
+                () -> { requireOpen(); active.run(); }).fullRecoveryFloor(task, scheduleRevision);
+    }
+
     /** Original successes after CONFIG has durable possession of the completion time. */
     public List<ValidationSuccessCompletion> validationSuccessCompletions(String after, int limit) {
         requireOpen();

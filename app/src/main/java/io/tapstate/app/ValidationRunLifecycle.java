@@ -116,6 +116,7 @@ final class ValidationRunLifecycle {
 
     synchronized Throwable executionFailure(){return failure.get();}
     synchronized boolean reportBorn(){return born;}
+    synchronized boolean admissionRejected(){return admissionRejected;}
 
     synchronized Status status() { return new Status(state, joined, waiting, unknown, retired, drained, failure.get() != null ? failure.get() : controlFailure); }
 

@@ -62,6 +62,26 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         return new MongoValidationAdmissionStore(client, database, clusterId, requireActive, null, Objects.requireNonNull(original));
     }
 
+    Optional<Long> fullRecoveryFloor(Task task, Long scheduleRevision) {
+        if (!clusterId.equals(task.clusterId())) return Optional.empty();
+        requireActive.run();
+        return StoreIo.call(() -> {
+            // The exact task row serializes all FULL permissions. A snapshot or a secondary read
+            // could miss a permission committed before this failure was observed.
+            var current = tasks.withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LINEARIZABLE)
+                    .find(new Document("_id", taskId(task)))
+                    .projection(new Document("taskGeneration", 1).append("revision", 1).append("closed", 1).append("modes.full", 1))
+                    .maxTime(2, java.util.concurrent.TimeUnit.SECONDS).first();
+            requireActive.run();
+            if (current == null || !Boolean.FALSE.equals(current.get("closed"))
+                    || !task.generation().toString().equals(current.get("taskGeneration"))
+                    || scheduleRevision != null && !scheduleRevision.equals(current.get("revision")))
+                return Optional.empty();
+            if (!(current.get("modes") instanceof Document)) throw unreadable("mode");
+            return Optional.of(mode(current, ValidationMode.FULL).getLong("nextStartSequence"));
+        });
+    }
+
     static ValidationTaskStore taskDefinitions(MongoClient client, MongoDatabase database, String cluster, Runnable active,
             MongoConfigurationArtifactStore artifacts) {
         return nativeTaskDefinitions(client, database, cluster, active, artifacts);
