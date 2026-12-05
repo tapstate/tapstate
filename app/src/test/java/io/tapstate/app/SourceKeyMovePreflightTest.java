@@ -625,6 +625,62 @@ class SourceKeyMovePreflightTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void selectedTargetsKeepTheSoftDeletedRowAfterItLeavesAFilter(boolean nativeWriter) throws Exception {
+        var fixture = new Fixture();
+        FILTERED_WRITES.clear();
+        filteredWritesDone = new CompletableFuture<>();
+        transformedWrite = new CountDownLatch(2);
+        var rows = List.of(filterUpdate(1, 10, true, true, 11, false, true),
+                Envelope.delete(2, "orders", filterImage(20, true, true), null)
+                        .withPosition(new ChainPosition(new SourceOrder(1, 2), "p2")),
+                filterUpdate(3, 30, false, true, 31, true, true),
+                filterUpdate(4, 40, false, true, 41, false, true),
+                filterUpdate(7, 70, true, true, 70, true, true));
+        var frontier = new FrontierBinding(Map.of("input", "orders"));
+        byte axis = frontier.axes().axisOf("orders");
+        var source = fixture.source(List.of("id"), rows,
+                order -> new Watermark(FrontierOrders.pack("orders", order), axis));
+        var filter = Step.inline("visible", FromClause.list(FromRef.literal("input")),
+                new TransformBody.Filter("op == 'd' ? before.first : after.first"), null);
+        var map = Step.inline("soft-delete", FromClause.list(FromRef.literal("visible")),
+                new TransformBody.MapProjection(Map.of("external_id", FieldRule.rename("order_no")), "deleted"), null);
+        var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")), List.of(filter, map), null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("soft-delete")),
+                        List.of(new SyncElement("legacy", "target", null, null, null),
+                                new SyncElement("selected", "other_target", null, null, null)), null, null), null, null);
+        var bindings = new DagBindings(key -> source, step -> StoreBackedDagSource.transformPort(step, List.of()),
+                element -> new FilterTargetFactory(element.id(), 4), ref -> List.of(((FromRef.Literal) ref).ref()));
+        String selected = "serve.selected";
+        var width = new NodeParallelism(selected, 4, NodeParallelism.Origin.EXPLICIT,
+                NodeParallelism.Scope.NATIVE, 2, 2, 4, List.of());
+        var shape = new ExecutionShape(2, nativeWriter ? Map.of(selected, width) : Map.of(), Map.of(), Map.of(selected,
+                Map.of("orders", new SinkTarget("orders", List.of("tenant", "external_id"), true))));
+        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, null, frontier, shape));
+        try {
+            CompletableFuture.anyOf(job.getFuture(), filteredWritesDone).get(20, TimeUnit.SECONDS);
+            assertThat(filteredWritesDone).isCompleted();
+            for (String target : List.of("legacy", "selected")) {
+                var actual = List.copyOf(FILTERED_WRITES.get(target));
+                assertThat(actual).extracting(Envelope::ts).containsExactlyInAnyOrder(1L, 2L, 3L, 7L);
+                assertThat(actual).allSatisfy(row -> assertThat(row.position().token()).isEqualTo("p" + row.ts()));
+                assertThat(actual).filteredOn(row -> row.ts() <= 2).hasSize(2).allSatisfy(row -> {
+                    assertThat(row.op()).isEqualTo(Op.UPDATE);
+                    assertThat(row.before()).containsEntry("external_id", row.ts() * 10).containsEntry("deleted", false);
+                    assertThat(row.after()).containsEntry("external_id", row.ts() * 10).containsEntry("deleted", true);
+                });
+                assertThat(actual).filteredOn(row -> row.ts() == 3).singleElement().satisfies(row -> {
+                    assertThat(row.op()).isEqualTo(target.equals("selected") ? Op.INSERT : Op.UPDATE);
+                    assertThat(row.after()).containsEntry("external_id", 31L).containsEntry("deleted", false);
+                });
+            }
+            assertThat(fixture.pending.get()).isNull();
+        } finally {
+            if (!job.getFuture().isDone()) job.cancel();
+        }
+    }
+
     private static Envelope filterUpdate(long sequence, long oldNumber, boolean oldFirst, boolean oldSecond,
             long newNumber, boolean newFirst, boolean newSecond) {
         return Envelope.update(sequence, "orders", filterImage(oldNumber, oldFirst, oldSecond),
@@ -1074,7 +1130,9 @@ class SourceKeyMovePreflightTest {
         }
     }
 
-    private record FilterTargetFactory(String destination) implements SupplierEx<SinkWriter>, PreparesTargets {
+    private record FilterTargetFactory(String destination, int expectedRows) implements SupplierEx<SinkWriter>, PreparesTargets {
+        FilterTargetFactory(String destination) { this(destination, 0); }
+
         @Override public void prepareTargets(HazelcastInstance member) {}
         @Override public boolean supportsParallelKeyMoves() { return true; }
 
@@ -1088,8 +1146,14 @@ class SourceKeyMovePreflightTest {
                 @Override public java.util.concurrent.CompletionStage<WriteResult> write(List<Envelope> rows) {
                     var captured = FILTERED_WRITES.computeIfAbsent(destination,
                             ignored -> Collections.synchronizedList(new ArrayList<>()));
-                    captured.addAll(rows);
-                    if (rows.stream().anyMatch(row -> row.ts() == 7)) {
+                    boolean finished;
+                    synchronized (captured) {
+                        int previous = captured.size();
+                        captured.addAll(rows);
+                        finished = expectedRows > 0 ? previous < expectedRows && captured.size() >= expectedRows
+                                : rows.stream().anyMatch(row -> row.ts() == 7);
+                    }
+                    if (finished) {
                         transformedWrite.countDown();
                         if (transformedWrite.getCount() == 0) filteredWritesDone.complete(null);
                     }

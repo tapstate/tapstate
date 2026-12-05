@@ -35,7 +35,8 @@ final class SelectedFilterBranches {
         SupplierEx<TransformPort> factory(String sink, Function<Step, SupplierEx<? extends TransformPort>> bind,
                 Map<String, SinkTarget> targets) {
             var factories = steps.stream().map(step -> new Stage(bind.apply(step),
-                    step.body() instanceof TransformBody.Filter)).toList();
+                    step.body() instanceof TransformBody.Filter,
+                    step.body() instanceof TransformBody.MapProjection map && map.softDelete() != null)).toList();
             return () -> new Projection(sink, factories, targets);
         }
 
@@ -124,16 +125,19 @@ final class SelectedFilterBranches {
         };
     }
 
-    private record Stage(SupplierEx<? extends TransformPort> factory, boolean filter) implements Serializable {}
+    private record Stage(SupplierEx<? extends TransformPort> factory, boolean filter, boolean softDelete)
+            implements Serializable {}
 
     private static final class Projection implements TransformPort {
         private final String sink;
         private final Map<String, SinkTarget> targets;
+        private final List<Stage> stages;
         private final List<TransformPort> ports = new ArrayList<>();
 
         Projection(String sink, List<Stage> stages, Map<String, SinkTarget> targets) {
             this.sink = sink;
             this.targets = targets;
+            this.stages = stages;
             try {
                 for (var stage : stages) {
                     TransformPort port = stage.factory().get();
@@ -158,26 +162,34 @@ final class SelectedFilterBranches {
                 throw new TapstateException(EngineError.ROUTING_KEY_MISSING, Map.of("node", sink, "stream", row.src(),
                         "columns", String.join(", ", selected.keyColumns())), null);
             }
-            for (var port : ports) {
+            for (int i = 0; i < ports.size(); i++) {
+                var port = ports.get(i);
                 if (port instanceof RowFilter filter) {
                     earlier = earlier && filter.visible(row, true);
                     later = later && filter.visible(row, false);
                     if (!earlier && !later) return List.of();
                 } else {
+                    if (earlier && !later && row.op() == Op.UPDATE && stages.get(i).softDelete()) {
+                        row = retraction(row);
+                    }
                     Op inputOp = row.op();
                     row = port.transform(row).getFirst();
                     if (inputOp == Op.DELETE && row.op() == Op.UPDATE) later = earlier;
                 }
             }
             if (earlier && !later && row.op() != Op.DELETE) {
-                return List.of(new Envelope(Op.DELETE, row.ts(), row.src(), row.before(), null,
-                        row.schema(), row.positions(), row.removed()));
+                return List.of(retraction(row));
             }
             if (later && !earlier && row.op() == Op.UPDATE) {
                 return List.of(new Envelope(Op.INSERT, row.ts(), row.src(), null, row.after(),
                         row.schema(), row.positions(), row.removed()));
             }
             return List.of(row);
+        }
+
+        private static Envelope retraction(Envelope row) {
+            return new Envelope(Op.DELETE, row.ts(), row.src(), row.before(), null,
+                    row.schema(), row.positions(), row.removed());
         }
 
         private List<Envelope> legacy(Envelope row) {
