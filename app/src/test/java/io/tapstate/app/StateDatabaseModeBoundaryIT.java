@@ -8,9 +8,14 @@ import io.tapstate.control.core.ArtifactDraft;
 import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.StateDatabasePolicy;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.TransformResource;
+import io.tapstate.runtime.engine.nest.NestBinding;
 import io.tapstate.runtime.engine.nest.NestSettings;
+import io.tapstate.runtime.engine.nest.NestStore;
+import io.tapstate.runtime.engine.nest.NestVertex;
+import io.tapstate.runtime.engine.nest.RootAssembly;
 import io.tapstate.runtime.engine.OperatorMapBinding;
 import io.tapstate.runtime.engine.OperatorMapCapacity;
 import io.tapstate.runtime.engine.OperatorMapCoordinates;
@@ -50,6 +55,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class StateDatabaseModeBoundaryIT {
 
     private static final String OWNER = "mode_owner";
+    private static final String NEST_STEP = "definition";
 
     @Container
     private static final MongoDBContainer MONGO =
@@ -107,14 +113,18 @@ class StateDatabaseModeBoundaryIT {
         // The principal is a controlled test input. This witnesses admission, not Cloud SDK authentication.
         apply.apply("fixture-verified-user", List.of(new ArtifactDraft(null, accepted)));
         var first = routeStoredDefinition();
-        String resolved = first.placement().database();
+        var firstBinding = first.binding();
+        String resolved = firstBinding.placement().database();
         assertThat(resolved).isEqualTo(mode == CloudRuntimeSettings.Mode.CLOUD ? storage.cacheDatabase() : customDatabase);
-        HazelcastInstance member = child.getBean(HazelcastInstance.class);
-        member.getMap(first.mapName()).put(List.of("same-key"), "durable-value");
+        var key = List.of("same-key");
+        Map<String, Object> rootRow = Map.of("id", "same-key", "payload", "durable-value");
+        var state = new RootAssembly();
+        assertThat(state.applyRoot(rootRow, SourceOrder.snapshotRow(0))).isTrue();
+        first.store().save(key, state);
         try (var raw = MongoClients.create(MONGO.getReplicaSetUrl())) {
             var rows = raw.getDatabase(resolved).getCollection(SystemCollections.CACHE_NEST_STATE.collectionName())
                     .find().into(new ArrayList<>());
-            assertThat(rows).as("the original scoped map acknowledged a real selected-database write").hasSize(1);
+            assertThat(rows).as("the original Nest store completed a real selected-database write").hasSize(1);
             Document placement = rows.getFirst().get("_id", Document.class).get("placement", Document.class);
             assertThat(placement.getString("database")).isEqualTo(resolved);
             assertThat(placement.getString("resource")).isEqualTo("NEST_STATE");
@@ -129,18 +139,22 @@ class StateDatabaseModeBoundaryIT {
         context = null;
         start(mode, deploymentDatabase);
         var restarted = routeStoredDefinition();
-        assertThat(restarted.placement()).as("restart retains the complete cold identity and state generation")
-                .isEqualTo(first.placement());
-        assertThat(restarted.mapName()).as("a new execution receives a separate hot map").isNotEqualTo(first.mapName());
-        assertThat(((ExecutionFence) restarted.executionIdentity()).claimGeneration())
+        var restartedBinding = restarted.binding();
+        assertThat(restartedBinding.placement()).as("restart retains the complete cold identity and state generation")
+                .isEqualTo(firstBinding.placement());
+        assertThat(restartedBinding.mapName()).as("a new execution receives a separate hot map")
+                .isNotEqualTo(firstBinding.mapName());
+        assertThat(((ExecutionFence) restartedBinding.executionIdentity()).claimGeneration())
                 .as("the new owner advances the retained claim history")
-                .isGreaterThan(((ExecutionFence) first.executionIdentity()).claimGeneration());
-        assertThat(NativeAppStorage.business(context).getBean(HazelcastInstance.class)
-                .getMap(restarted.mapName()).get(List.of("same-key")))
-                .as("the new authorized member reloads the same cold state").isEqualTo("durable-value");
+                .isGreaterThan(((ExecutionFence) firstBinding.executionIdentity()).claimGeneration());
+        var reloaded = restarted.store().load(key);
+        assertThat(reloaded).as("the new authorized member reloads the same cold state").isNotNull();
+        assertThat(reloaded.render(List.of())).contains(rootRow);
     }
 
-    private OperatorMapBinding routeStoredDefinition() {
+    private record RoutedNest(OperatorMapBinding binding, NestStore<RootAssembly> store) {}
+
+    private RoutedNest routeStoredDefinition() {
         var child = NativeAppStorage.business(context);
         TransformResource resource = (TransformResource) child.getBean(ArtifactStore.class)
                 .get("nest_definition").orElseThrow();
@@ -180,8 +194,8 @@ class StateDatabaseModeBoundaryIT {
         };
         var pass = new PipelineConvergencePass(intent, claim, bound.cache(), active);
         pass.prepareOperatorDatabases(claim, List.of(database), active);
-        pass.recordNestShape(claim, database, OWNER, "definition", java.util.Set.of(OperatorMapCoordinates.path(List.of())));
-        var placement = OperatorMapCoordinates.nest(scope, database, "definition", List.of(),
+        pass.recordNestShape(claim, database, OWNER, NEST_STEP, java.util.Set.of(OperatorMapCoordinates.path(List.of())));
+        var placement = OperatorMapCoordinates.nest(scope, database, NEST_STEP, List.of(),
                 OperatorMapCoordinates.NestMap.STATE, null);
         var binding = new OperatorMapBinding(placement, execution.fence(), execution.fence().operatorExecutionKey());
         var manifest = new OperatorRunManifest(OWNER, execution.fence(), List.of(binding));
@@ -189,7 +203,9 @@ class StateDatabaseModeBoundaryIT {
         new HazelcastOperatorReadiness(member, Duration.ofSeconds(5)).prepare(manifest,
                 List.of(new OperatorMapCapacity(placement, NestSettings.defaults().entriesHeldInMemory())),
                 List.of(ClusterMembershipGate.stableIdOf(member.getCluster().getLocalMember())), active);
-        return binding;
+        var assembler = new NestVertex(List.of(), NEST_STEP, binding.mapName(), nest.root().key(), List.of(), List.of());
+        var store = NestBinding.onMap(manifest).forStep(OWNER, NEST_STEP).bind(member).forAssembler(assembler);
+        return new RoutedNest(binding, store);
     }
 
     private void start(CloudRuntimeSettings.Mode mode, String deploymentDatabase) {
