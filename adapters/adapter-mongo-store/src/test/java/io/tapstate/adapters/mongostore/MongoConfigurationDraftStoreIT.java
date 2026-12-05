@@ -3,6 +3,7 @@ package io.tapstate.adapters.mongostore;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoException;
+import com.mongodb.ReadConcern;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.IndexOptions;
@@ -159,9 +160,7 @@ class MongoConfigurationDraftStoreIT {
     @ParameterizedTest
     @CsvSource({"2, true", "4, false"})
     void publicationAttemptsCommitAtMostThreeTimes(int unknownReplies, boolean confirmed) {
-        withPublicationFault("commitTransaction", unknownReplies, new Document("writeConcernError",
-                new Document("code", 64).append("errmsg", "test commit acknowledgement lost"))
-                .append("errorLabels", List.of(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)),
+        withPublicationFault("commitTransaction", unknownReplies, ambiguousCommitFault(confirmed), confirmed,
                 (store, publication, commands) -> {
                     if (confirmed) {
                         assertThat(store.publishWithGeneration(publication)).isEqualTo(new Published(PipelineDraftMutation.PUBLISHED, 1));
@@ -191,7 +190,7 @@ class MongoConfigurationDraftStoreIT {
     @Test
     void publicationRetriesATransientTransactionBodyFailure() {
         withPublicationFault("find", 1, new Document("errorCode", 112)
-                .append("errorLabels", List.of(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)),
+                .append("errorLabels", List.of(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)), true,
                 (store, publication, commands) -> {
                     assertThat(store.publishWithGeneration(publication)).isEqualTo(new Published(PipelineDraftMutation.PUBLISHED, 1));
                     var starts = commands.stream().filter(command -> command.containsKey("startTransaction")).toList();
@@ -204,32 +203,64 @@ class MongoConfigurationDraftStoreIT {
                 });
     }
 
-    private static void withPublicationFault(String command, int times, Document fault, PublicationScenario scenario) {
-        withConfiguration((domain, database) -> {
+    private static Document ambiguousCommitFault(boolean confirmed) {
+        // A command error prevents execution when exhausting the commit budget.
+        // The recovery case still exercises write-concern replies before the third attempt succeeds.
+        var fault = confirmed
+                ? new Document("writeConcernError", new Document("code", 64).append("errmsg", "test commit acknowledgement lost"))
+                : new Document("errorCode", 1);
+        return fault.append("errorLabels", List.of(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL));
+    }
+
+    private static void withPublicationFault(String command, int times, Document fault, boolean committed,
+            PublicationScenario scenario) {
+        withConfiguration((domain, raw) -> {
+            var database = raw.withReadConcern(ReadConcern.MAJORITY);
             domain.artifacts().create(source("src", "secret"));
-            domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.DAG, null, null, null));
+            var initialDraft = draft("orders", 1, PipelineDraft.Mode.DAG, null, null, null);
+            domain.drafts().create(initialDraft);
             long before = revision(database);
             var publication = publication("orders", 1, null, Map.of());
-            withObservedFault(database, command, times, fault, (store, commands) -> scenario.run(store, publication, commands));
-            assertThat(domain.artifacts().get("orders")).contains(publication.artifact());
-            assertThat(domain.drafts().get("orders").orElseThrow().publishedArtifactHash()).isEqualTo(publication.publishedArtifactHash());
-            assertThat(revision(database)).isEqualTo(before + 1);
+            withObservedFault(database, command, times, fault, (store, commands) -> {
+                scenario.run(store, publication, commands);
+                var saved = domain.drafts().get("orders").orElseThrow();
+                var generation = SystemCollections.OPERATOR_GENERATIONS.on(database).find(new Document("_id", "orders")).first();
+                var scope = SystemCollections.PDK_NOTE_SCOPES.on(database)
+                        .find(new Document("_id.namespace", "pdk.state.orders.capture.src")).first();
+                if (committed) {
+                    assertThat(domain.artifacts().get("orders")).contains(publication.artifact());
+                    assertThat(saved.baseArtifactHash()).isEqualTo(publication.publishedArtifactHash());
+                    assertThat(saved.publishedDraftRevision()).isEqualTo(publication.expectedDraftRevision());
+                    assertThat(saved.publishedArtifactHash()).isEqualTo(publication.publishedArtifactHash());
+                    assertThat(generation).containsEntry("stateGeneration", 1L);
+                    assertThat(scope).isNotNull();
+                    assertThat(revision(database)).isEqualTo(before + 1);
+                } else {
+                    assertThat(domain.artifacts().get("orders")).isEmpty();
+                    assertThat(saved).isEqualTo(initialDraft);
+                    assertThat(generation).isNull();
+                    assertThat(scope).isNull();
+                    assertThat(revision(database)).isEqualTo(before);
+                }
+            });
         });
     }
 
     @ParameterizedTest
     @CsvSource({"2, true", "4, false"})
     void definitionChangesBoundAmbiguousCommits(int unknownReplies, boolean confirmed) {
-        withConfiguration((domain, database) -> {
+        withConfiguration((domain, raw) -> {
+            var database = raw.withReadConcern(ReadConcern.MAJORITY);
             var publication = publishedDefinition(domain);
             var changed = changedDefinition();
             var hash = CanonicalHash.of(changed);
             var change = new PipelineDraft.DefinitionChange("orders", publication.publishedArtifactHash(),
                     changed, hash, Map.of(), draft -> changedDraft(draft, hash));
             long before = revision(database);
-            var fault = new Document("writeConcernError", new Document("code", 64).append("errmsg", "acknowledgement lost"))
-                    .append("errorLabels", List.of(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL));
-            withObservedFault(database, "commitTransaction", unknownReplies, fault, (store, commands) -> {
+            var initialDraft = domain.drafts().get("orders").orElseThrow();
+            var generations = SystemCollections.OPERATOR_GENERATIONS.on(database);
+            var generationBefore = generations.find(new Document("_id", "orders")).first();
+            withObservedFault(database, "commitTransaction", unknownReplies, ambiguousCommitFault(confirmed), (store, commands) -> {
                 if (confirmed) {
                     assertThat(store.changeDefinition(change)).isEqualTo(PipelineDraftMutation.REPLACED);
                 } else {
@@ -246,10 +277,12 @@ class MongoConfigurationDraftStoreIT {
                             assertThat(commit.get("lsid")).isEqualTo(starts.getFirst().get("lsid"));
                             assertThat(commit.get("txnNumber")).isEqualTo(starts.getFirst().get("txnNumber"));
                         });
+
+                assertThat(domain.artifacts().get("orders")).contains(confirmed ? changed : publication.artifact());
+                assertThat(domain.drafts().get("orders")).contains(confirmed ? changedDraft(initialDraft, hash) : initialDraft);
+                assertThat(generations.find(new Document("_id", "orders")).first()).isEqualTo(generationBefore);
+                assertThat(revision(database)).isEqualTo(confirmed ? before + 1 : before);
             });
-            assertThat(domain.artifacts().get("orders")).contains(changed);
-            assertThat(domain.drafts().get("orders").orElseThrow().revision()).isEqualTo(2);
-            assertThat(revision(database)).isEqualTo(before + 1);
         });
     }
 
@@ -271,8 +304,15 @@ class MongoConfigurationDraftStoreIT {
             var admin = observed.getDatabase("admin");
             admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", new Document("times", times))
                     .append("data", fault.append("failCommands", List.of(command)).append("appName", appName)));
-            try { scenario.accept(store, commands); }
-            finally { admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off")); }
+            try {
+                scenario.accept(store, commands);
+            } finally {
+                admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+                if (command.equals("commitTransaction") && fault.containsKey("errorCode") && !commands.isEmpty()) {
+                    // A refused commit leaves a server transaction open. Release it after verifying state.
+                    admin.runCommand(new Document("killSessions", List.of(commands.getFirst().getDocument("lsid"))));
+                }
+            }
         }
     }
 

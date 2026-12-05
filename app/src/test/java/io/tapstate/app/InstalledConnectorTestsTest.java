@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import ch.qos.logback.classic.Logger;
 import io.tapstate.adapters.pdk.SyntheticSinkJars;
 import io.tapstate.control.core.ControlError;
 import io.tapstate.core.common.TapstateException;
@@ -14,6 +15,7 @@ import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import static org.assertj.core.api.Assertions.*;
@@ -95,6 +97,8 @@ class InstalledConnectorTestsTest {
         Path trace = work.resolve("connection-tests");
         Path artifact = SyntheticSinkJars.registeredStorageProbe(work.resolve("build"), trace);
         Path seeds = Files.createDirectory(work.resolve("seeds")); Files.copy(artifact, seeds.resolve("mongodb.jar"));
+        var rootLogger = (Logger) LoggerFactory.getLogger(org.slf4j.Logger.ROOT_LOGGER_NAME);
+        var originalLevel = rootLogger.getLevel();
         try (var context = new SpringApplicationBuilder(Bootstrap.class).web(WebApplicationType.NONE)
                 .environment(CloudFixtureEnvironment.isolated()).run("--tapstate.store.mongo.uri=", "--SDK_STATUS_SENDER_ENABLED=false",
                         "--tapstate.control.auth.jwt-secret=installed-connector-test-key", "--logging.level.root=ERROR",
@@ -112,6 +116,8 @@ class InstalledConnectorTestsTest {
             assertThat(context.getBean(StorageRoot.class).runtime().current()).isEmpty();
             assertThat(context.getBean(StorageRoot.class).runtime().business()).isEmpty();
             assertThat(context.getBeansOfType(com.hazelcast.core.HazelcastInstance.class)).isEmpty();
+        } finally {
+            rootLogger.setLevel(originalLevel);
         }
     }
     private static StorageBinding.Connection connection(String database) {

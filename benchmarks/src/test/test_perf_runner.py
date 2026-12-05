@@ -24,6 +24,17 @@ class PerfRunnerTest(unittest.TestCase):
         cls.catalog = catalog.build_catalog()
         cls.cases = cls.catalog["cases"]
 
+    def test_expiry_marker_precedes_measurement_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / 'workflow-output'
+            with patch.dict(os.environ, {'PERFORMANCE_ENTRY_OUTPUT': str(destination)}), \
+                    patch.object(runner.time, 'time', return_value=100):
+                runner.require_measurement_window(101)
+                self.assertFalse(destination.exists())
+                with self.assertRaisesRegex(ValueError, 'already expired'):
+                    runner.require_measurement_window(100)
+                self.assertEqual('entry=expired\n', destination.read_text())
+
     def test_selection_filters_and_invalid_inputs(self):
         select = lambda filters: runner.select(self.cases, [], filters, "all")
         nest = {case["id"] for case in select(["group=nest"])}

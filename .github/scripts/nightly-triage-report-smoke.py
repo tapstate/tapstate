@@ -121,12 +121,47 @@ class ReportTests(unittest.TestCase):
         self.target['planned_lane'] = 'basic'
         self.assertEqual('original_passed', self.acceptance(ref)['status'])
 
+    def test_managed_dispatch_needs_the_exact_daily_claim(self):
+        ref = self.add_run(2, lane='feature', event='workflow_dispatch')
+        self.add_case(2, mode='REAL_PROCESS')
+        record = self.records[(REPOSITORY, '2', 1)]
+        record['run'].update(display_title=f'Full Nightly Feature Test @ {SHA} | Daily 2026-12-01',
+                             actor={'login': 'github-actions[bot]'})
+        self.assertEqual('not_a_confirmed_planned_attempt', self.acceptance(ref)['status'])
+        record['daily_claim'] = {'slot': '2026-12-01', 'run_id': 2, 'head_sha': SHA}
+        self.assertEqual('original_passed', self.acceptance(ref)['status'])
+        record['run']['actor']['login'] = 'manual'
+        self.assertEqual('not_a_confirmed_planned_attempt', self.acceptance(ref)['status'])
+
     def test_legacy_schedule_needs_actual_workflow_provenance(self):
         ref = self.add_run(2)
         self.add_case(2, mode='REAL_PROCESS')
         self.records[(REPOSITORY, '2', 1)]['run']['path'] = '.github/workflows/unrelated.yml'
         self.assertEqual('not_a_confirmed_planned_attempt', self.acceptance(ref)['status'])
         self.records.clear()
+        self.assertEqual('not_a_confirmed_planned_attempt', self.acceptance(ref)['status'])
+
+    def test_combined_batch_does_not_accept_the_other_lanes_invocation(self):
+        ref = self.add_run(2, lane='batch', event='workflow_dispatch', head='c' * 40, conclusion='failure')
+        slot = '2026-12-01'
+        self.db.execute('UPDATE run_context SET workflow=? WHERE attempt_id=2', (report.BATCH_WORKFLOW,))
+        self.add_case(2, mode='REAL_PROCESS')
+        self.add_case(3, mode='REAL_PROCESS', status='failure')
+        self.db.execute("UPDATE job SET job_key='basic/reactor-regression-results-app' WHERE id=2")
+        self.db.execute("UPDATE job SET attempt_id=2, job_key='feature/reactor-regression-results-app' WHERE id=3")
+        record = self.records[(REPOSITORY, '2', 1)]
+        metadata = record['run']
+        metadata.update(path=report.BATCH_WORKFLOW, display_title=report.title(slot, 1, 'both', SHA),
+                        actor={'login':'github-actions[bot]'})
+        record['batch_claim'] = {'slot': slot, 'generation': 1, 'run_id': 2, 'tested_sha': SHA}
+        receipt = dict(schema=1, repository=REPOSITORY, workflow=report.BATCH_WORKFLOW,
+                       run_id=2, attempt=1, event='workflow_dispatch', daily_slot=slot, generation=1,
+                       scope='both', tested_sha=SHA, head_sha='c'*40, profile='full', eligible=True)
+        record['batch_sources'] = {lane: dict(receipt, lane=lane) for lane in report.LANES}
+        self.assertEqual('original_failed', self.acceptance(ref)['status'])
+        self.target['planned_lane'] = 'basic'
+        self.assertEqual('original_passed', self.acceptance(ref)['status'])
+        record['batch_sources']['basic']['attempt'] = 2
         self.assertEqual('not_a_confirmed_planned_attempt', self.acceptance(ref)['status'])
 
     def test_metadata_head_mismatch_is_missing_provenance(self):

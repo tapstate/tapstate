@@ -15,6 +15,111 @@ maven=(root/'.github/workflows/nightly-maven.yml').read_text()
 prewarm=(root/'.github/workflows/nightly-maven-prewarm.yml').read_text()
 reactor=(root/'.github/workflows/reactor-regression.yml').read_text()
 
+def unscoped_artifacts(text):
+    return (text.replace('${{ env.MAVEN_ARTIFACT_PREFIX }}', '')
+                .replace('${{ env.NIGHTLY_ARTIFACT_PREFIX }}', '')
+                .replace('${{ needs.plan.outputs.artifact-prefix }}', '')
+                .replace('${{ needs.connector-plan.outputs.artifact-prefix }}', '')
+                .replace('${{ needs.connector-jars.outputs.artifact-prefix }}', ''))
+
+def check_artifact_names(text):
+    names = re.findall(r'^          (?:name|pattern): (.*(?:connector-(?:maven-inputs|shard-plan|input-identity|jars|results-|failure-|aggregate)|reactor-regression-(?:plan|mongo-dummy|results-|failure-)).*)$', text, re.M)
+    assert names
+    for name in names:
+        if 'connector-maven-inputs' in name:
+            prefixes = ('${{ env.MAVEN_ARTIFACT_PREFIX }}',)
+        elif 'results-*' in name:
+            prefixes = ("${{ inputs.artifact-lane && format('{0}-*-', inputs.artifact-lane) || '' }}",)
+        else:
+            prefixes = ('${{ env.NIGHTLY_ARTIFACT_PREFIX }}', '${{ needs.plan.outputs.artifact-prefix }}',
+                        '${{ needs.connector-plan.outputs.artifact-prefix }}',
+                        '${{ needs.connector-jars.outputs.artifact-prefix }}')
+        assert name.startswith(prefixes), name
+
+for text in (maven, reactor, workflow):
+    check_artifact_names(text)
+try:
+    check_artifact_names(workflow.replace("pattern: ${{ inputs.artifact-lane && format('{0}-*-', inputs.artifact-lane) || '' }}", 'pattern: '))
+except AssertionError:
+    pass
+else:
+    raise AssertionError('A connector aggregate can read another lane')
+
+assert 'artifact-prefix: ${{ steps.plan.outputs.artifact-prefix }}' in reactor
+assert 'artifact-prefix: ${{ steps.plan.outputs.artifact-prefix }}' in workflow
+assert 'artifact-prefix: ${{ steps.identity.outputs.artifact-prefix }}' in workflow
+
+def check_producing_artifacts(reactor, workflow):
+    reactor_plan = '${{ needs.plan.outputs.artifact-prefix }}'
+    connector_plan = '${{ needs.connector-plan.outputs.artifact-prefix }}'
+    connector_jars = '${{ needs.connector-jars.outputs.artifact-prefix }}'
+    for text, bindings in (
+            (reactor, {'reactor-regression-plan': (reactor_plan, 2),
+                       'reactor-regression-mongo-dummy': (reactor_plan, 1)}),
+            (workflow, {'connector-shard-plan': (connector_plan, 2),
+                        'connector-jars': (connector_jars, 1),
+                        'connector-input-identity': (connector_jars, 1)})):
+        downloads = []
+        for step in re.split(r'^      - ', text, flags=re.M)[1:]:
+            if 'uses: actions/download-artifact@v4' in step:
+                downloads.extend(re.findall(r'^          name: (.+)$', step, re.M))
+        for suffix, (producer, count) in bindings.items():
+            names = [name for name in downloads if name.endswith(suffix)]
+            assert names == [producer + suffix] * count, names
+
+check_producing_artifacts(reactor, workflow)
+swapped = workflow.replace(
+    '${{ needs.connector-plan.outputs.artifact-prefix }}connector-shard-plan',
+    '${{ needs.connector-jars.outputs.artifact-prefix }}connector-shard-plan',
+).replace(
+    '${{ needs.connector-jars.outputs.artifact-prefix }}connector-input-identity',
+    '${{ needs.connector-plan.outputs.artifact-prefix }}connector-input-identity',
+)
+assert swapped != workflow
+try:
+    check_producing_artifacts(reactor, swapped)
+except AssertionError:
+    pass
+else:
+    raise AssertionError('Swapping retained artifact producers survived')
+missing = workflow.replace(
+    '          name: ${{ needs.connector-plan.outputs.artifact-prefix }}connector-shard-plan\n', '', 1)
+try:
+    check_producing_artifacts(reactor, missing)
+except AssertionError:
+    pass
+else:
+    raise AssertionError('Missing retained artifact download survived')
+assert '--family reactor-regression --attempt "$GITHUB_RUN_ATTEMPT"' in reactor
+
+def check_entry_witness(text):
+    steps = re.split(r'^      - ', text, flags=re.M)[1:]
+    before, = (step for step in steps if 'name: Prepare the selected test-entry witness' in step)
+    inspect, = (step for step in steps if 'name: Inspect fresh selected test-entry evidence' in step)
+    entered, = (step for step in steps if 'name: Confirm test entry from fresh reports' in step)
+    absent, = (step for step in steps if 'name: Confirm test entry did not start' in step)
+    assert 'nightly-test-entry.py prepare' in before
+    assert 'nightly-test-entry.py observe' in inspect and 'always()' in inspect
+    assert "steps.test-entry-before.outcome == 'success'" in inspect
+    assert "steps.selected-tests.outcome != 'skipped'" in inspect
+    assert "steps.test-entry.outputs.state == 'entered'" in entered
+    assert "steps.test-entry.outputs.state == 'not-entered'" in absent
+
+for text in (reactor, workflow):
+    check_entry_witness(text)
+    for expected in (
+            "steps.test-entry.outputs.state == 'entered'",
+            "steps.test-entry.outputs.state == 'not-entered'",
+            "steps.test-entry-before.outcome == 'success'"):
+        try:
+            check_entry_witness(text.replace(expected, "true"))
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError('Test-entry witness guard mutation survived: ' + expected)
+
+maven, reactor, workflow = map(unscoped_artifacts, (maven, reactor, workflow))
+
 def check_shared_maven(maven, prewarm, nightly, reactor):
     assert "options: [resume, clean]" in prewarm and "default: resume" in prewarm
     assert "GITHUB_REF" in prewarm and "github.event.repository.default_branch" in prewarm
@@ -51,8 +156,10 @@ def check(text):
     assert 'echo "TAPSTATE_TEST_CLOUD_RELEASE_DIR=$RUNNER_TEMP/cloud-test-release" >> "$GITHUB_ENV"' in witness
     assert witness.index('prepare-test-inputs.py') < witness.index('connector-witnesses.sh run --input-mode')
     assert 'matrix:' not in aggregate and 'if: always()' in aggregate
-    assert 'needs: [connector-plan, connector-witnesses]' in aggregate
-    assert 'connector-witnesses.sh verify --input-mode' in aggregate and 'merge-multiple: true' in aggregate
+    assert 'needs: [connector-plan, connector-jars, connector-witnesses]' in aggregate
+    assert 'connector-witnesses.sh verify --input-mode' in aggregate
+    assert '--family connector --attempt "$GITHUB_RUN_ATTEMPT"' in aggregate
+    assert 'merge-multiple: true' not in aggregate
     assert 'SHARD_RESULT: ${{ needs.connector-witnesses.result }}' in aggregate
     assert 'run: test "$SHARD_RESULT" = success' in aggregate
     assert '.github/scripts/witness-gate.sh\n' in aggregate and '--manifest-only' in aggregate
@@ -185,6 +292,7 @@ except (AssertionError, ValueError):
     pass
 else:
     raise AssertionError('moving offline mode away from the install survived')
-print(f'connector-workflow smoke: fixed check name, verified inputs, complete active admission and {len(mutations) + 1} mutations passed')
+print(f'connector-workflow smoke: fixed check name, verified inputs, complete active admission and {len(mutations) + 9} mutations passed')
 PY
 bash "$here/connector-maven-inputs-smoke.sh"
+python3 -B "$here/nightly-artifact-results-test.py"
