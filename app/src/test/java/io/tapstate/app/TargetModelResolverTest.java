@@ -40,7 +40,7 @@ class TargetModelResolverTest {
         var physical = new SourceTable("orders", fields, List.of("tenant", "id"), List.of(
                 new SourceIndex("duplicate_pk", List.of("tenant", "id"), true),
                 new SourceIndex("ordinary", List.of("external"), false),
-                new SourceIndex("__t__{\"unique\":true}", List.of("external"), true),
+                new SourceIndex("__t__{\"unique\":true}", List.of("tenant"), true),
                 new SourceIndex("__t__{\"unique\":true,\"sparse\":true}", List.of("external", "id"), true)));
         var columns = NodeColumns.known(SourceSchemaCopy.columnsOf(physical));
         var orders = new NodeModelDerivation.SourceNode("orders", "sales", "sales", "orders", "orders", columns);
@@ -62,9 +62,30 @@ class TargetModelResolverTest {
             assertThat(answer.evidence().identities()).hasSize(3);
             var keys = answer.evidence().identities();
             assertThat(keys.getFirst().matches(List.of("tenant", "id"))).isTrue();
-            assertThat(keys.get(1).unavailable()).isEqualTo(NodeModelEvidence.Reason.NULLABILITY_UNPROVEN);
+            assertThat(keys.get(1).unavailable()).isEqualTo(NodeModelEvidence.Reason.PARTIAL_OR_UNVERIFIED_INDEX);
             assertThat(keys.get(2).unavailable()).isEqualTo(NodeModelEvidence.Reason.PARTIAL_OR_UNVERIFIED_INDEX);
         }
+    }
+
+    @Test
+    void aSecondaryIdentityRequiresAnObservationOnTheCurrentDiscovery() {
+        var ordered = List.of("tenant", "external");
+        var fields = List.of(new SourceField("tenant", "int", TapstateType.INT64),
+                new SourceField("external", "varchar", TapstateType.STRING));
+        var indexes = List.of(new SourceIndex("uq_tenant_external", ordered, true));
+        var old = new SourceTable("orders", fields, List.of(), indexes);
+        var observed = new SourceTable("orders", fields, List.of(), indexes, null, List.of(ordered));
+        var input = new NodeModelDerivation.SourceNode("orders", "sales", "sales", "orders", "orders",
+                NodeColumns.known(SourceSchemaCopy.columnsOf(old)));
+
+        var fresh = TargetModelResolver.capturedSourceOutput(input, observed).evidence();
+        assertThat(fresh.identities()).singleElement().satisfies(key -> {
+            assertThat(key.matches(ordered)).isTrue();
+            assertThat(key.matches(List.of("external", "tenant"))).isFalse();
+        });
+        assertThat(TargetModelResolver.capturedSourceOutput(input, old).evidence().identities())
+                .singleElement().satisfies(key -> assertThat(key.unavailable())
+                        .isEqualTo(NodeModelEvidence.Reason.PARTIAL_OR_UNVERIFIED_INDEX));
     }
 
     @Test

@@ -29,7 +29,11 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
     public record Field(TapstateType type, Nullability nullability, Presence presence, Origin origin) {}
 
     /** Only discovered unique indexes and primary keys belong here. Index coverage is independent of nullability. */
-    public record SourceIdentity(Kind kind, List<String> fields, boolean coversEveryRow) {
+    public record SourceIdentity(Kind kind, List<String> fields, boolean coversEveryRow, boolean requiredComponents) {
+        public SourceIdentity(Kind kind, List<String> fields, boolean coversEveryRow) {
+            this(kind, fields, coversEveryRow, false);
+        }
+
         public SourceIdentity {
             Objects.requireNonNull(kind);
             fields = List.copyOf(fields);
@@ -67,15 +71,16 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
     public static NodeModelEvidence source(NodeModelDerivation.SourceNode source, List<SourceIdentity> constraints) {
         var columns = source.model();
         if (columns == null || !columns.known()) return unknown();
-        var primary = new LinkedHashSet<String>();
+        var requiredFields = new LinkedHashSet<String>();
         for (var key : constraints) {
-            if (key.kind() == Kind.PRIMARY_KEY && key.coversEveryRow() && columns.columns().keySet().containsAll(key.fields())) {
-                primary.addAll(key.fields());
+            if ((key.kind() == Kind.PRIMARY_KEY || key.requiredComponents()) && key.coversEveryRow()
+                    && columns.columns().keySet().containsAll(key.fields())) {
+                requiredFields.addAll(key.fields());
             }
         }
         var fields = new LinkedHashMap<String, Field>();
         columns.columns().forEach((name, type) -> {
-            boolean required = primary.contains(name) || !DeclaredColumnType.nullableOf(type);
+            boolean required = requiredFields.contains(name) || !DeclaredColumnType.nullableOf(type);
             fields.put(name, new Field(DeclaredColumnType.typeOf(type), required ? Nullability.NON_NULL : Nullability.UNKNOWN,
                     required ? Presence.REQUIRED : Presence.UNKNOWN, new Origin(source.sourceId(), source.table(), name)));
         });
