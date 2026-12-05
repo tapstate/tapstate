@@ -4,7 +4,7 @@ import io.tapstate.benchmarks.PerfCase;
 
 @PerfCase(
         id = "nest.snapshot.basic.small",
-        version = 1,
+        version = 2,
         description = "Assemble single-level root documents with four children per root.",
         group = "nest",
         operators = {"nest"},
@@ -22,7 +22,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "nest.snapshot.basic.standard",
-        version = 1,
+        version = 2,
         description = "Assemble single-level root documents with four children per root.",
         group = "nest",
         operators = {"nest"},
@@ -40,7 +40,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "nest.snapshot.basic.wide",
-        version = 1,
+        version = 2,
         description = "Assemble single-level root documents with four children per root.",
         group = "nest",
         operators = {"nest"},
@@ -58,7 +58,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "nest.snapshot.basic.large",
-        version = 1,
+        version = 2,
         description = "Assemble single-level root documents with four children per root.",
         group = "nest",
         operators = {"nest"},
@@ -76,7 +76,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "nest.live.basic.standard",
-        version = 1,
+        version = 2,
         description = "Measure event-to-acknowledgement latency for nest with live insert, update and delete.",
         group = "nest",
         operators = {"nest"},
@@ -94,7 +94,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "nest.backlog.basic.standard",
-        version = 1,
+        version = 2,
         description = "Measure catch-up for nest against a fixed insert, update and delete backlog.",
         group = "nest",
         operators = {"nest"},
@@ -112,7 +112,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "nest.live.child-update.standard",
-        version = 1,
+        version = 2,
         description = "Compare uniform and hot-root child mutations with single-level nesting.",
         group = "nest",
         operators = {"nest"},
@@ -131,7 +131,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "nest.snapshot.fanout.wide",
-        version = 2,
+        version = 3,
         description = "Compare ordinary and high Nest fanout with fixed root count.",
         group = "nest",
         operators = {"nest"},

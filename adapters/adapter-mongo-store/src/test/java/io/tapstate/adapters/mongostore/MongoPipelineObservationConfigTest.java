@@ -86,12 +86,22 @@ class MongoPipelineObservationConfigTest {
         verify(f.session).close();
     }
 
+    @Test void revisionMovementRequiresAFreshReadWhenTheIntentStillMatches() {
+        var f = new Fixture();
+        f.root.put("revision", 12L);
+
+        var result = f.read();
+        assertThat(result.changed()).isFalse();
+        assertThat(result.configuration()).isEmpty();
+        verifyNoInteractions(f.artifacts);
+    }
+
     @ParameterizedTest
-    @ValueSource(strings = {"revision", "retired", "generation", "unprepared", "scope", "intent"})
+    @ValueSource(strings = {"retired", "generation", "unprepared", "scope", "intent", "storage"})
     void supersededAuthorityCannotPublishTheOriginalObservation(String change) {
         var f = new Fixture();
+        f.root.put("revision", 12L);
         switch (change) {
-            case "revision" -> f.root.put("revision", 12L);
             case "retired" -> { f.mapping.put("phase", "RETIRED"); f.mapping.put("operationId", Fixture.PREPARATION); }
             case "generation" -> {
                 f.mapping.put("stateGeneration", 2L);
@@ -106,6 +116,8 @@ class MongoPipelineObservationConfigTest {
                         new PipelinePreparation("flow",1,PipelinePreparation.Phase.COMPLETE,scope,Fixture.PREPARATION, f.node)));
             }
             case "intent" -> f.intent.put("intentRevision", 2L);
+            case "storage" -> when(f.bindings.auditedObservationBinding(any(), any(), any(), any(), any(), any(), eq(false)))
+                    .thenReturn(new CachePreparation("setup", new CacheAuthScope("cluster", 2, StorageBinding.Mode.OP, "cache", 1)));
             default -> throw new AssertionError(change);
         }
         assertThat(f.read().changed()).isTrue();

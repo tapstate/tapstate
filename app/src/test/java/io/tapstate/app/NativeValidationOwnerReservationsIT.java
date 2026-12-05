@@ -5,6 +5,10 @@ import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.*;
+import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.SourceOrder;
+import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.*;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.validation.*;
@@ -13,6 +17,8 @@ import io.tapstate.spi.store.*;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
@@ -22,12 +28,130 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
+import java.util.function.BiConsumer;
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 /** Real CONFIG/CACHE domains and native leases; reservation does not execute business validation. */
 @RequiresDocker
 class NativeValidationOwnerReservationsIT {
     @Container static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0")).withCommand("--replSet","docker-rs","--bind_ip_all","--setParameter","enableTestCommands=1");
+
+    @Test void countAdmissionDoesNotDiscardAConfirmedPipelinePosition() {
+        try (var f = new Fixture()) {
+            var request = f.request("FULL", 1);
+            var accepted = f.owners.reserve(request, true);
+            assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+            var spec = new ValidationRunSpec(f.comparison, ValidationMode.FULL, ValidationMethod.COUNT);
+            var identity = new ValidationRunIdentity(accepted.owner(), "task", request.run(), spec.mode(),
+                    spec.fingerprint(), 1, "rules");
+            var start = new ValidationReportAdmission.Start(f.task, 1, 1, request.command().toString(), identity);
+
+            var bound = mock(StorageRuntime.Bound.class);
+            when(bound.preparation()).thenReturn(f.configuration.bindings().cachePreparation().orElseThrow());
+            when(bound.cache()).thenReturn(f.cache);
+            var port = spy(new ThreeLayerStorePort(f.configuration, bound,
+                    scope -> { throw new AssertionError("Monitoring cannot prepare Pipeline state"); }));
+            var pipeline = (PipelineResource) f.configuration.artifacts().get("flow").orElseThrow();
+            var source = (SourceResource) f.configuration.artifacts().get("input").orElseThrow();
+            var chain = SourceCaptureResolution.forPipeline(pipeline, source, null).orElseThrow().chainId().value();
+            var ack = new ChainPosition(new SourceOrder(1, 1), "confirmed-cdc-position");
+            var offset = new ConsumerOffset(SrsConsumerId.of("flow", "input").value(), Map.of("orders", 1L),
+                    ack, List.of(), null, 0L, Map.of("orders", ack), ConsumerProgressKind.DIRECT_SOURCE);
+            var cursor = Optional.of(new SrsMeta(chain, ack, List.of(offset), List.of(), null, 1, null, true));
+            var meta = mock(SrsMetaStore.class);
+            doReturn(meta).when(port).meta();
+            when(meta.read(chain)).thenReturn(cursor);
+            var positions = new StoreBackedSinkPositions(port);
+            var expected = Map.of("orders", ack.token());
+            assertThat(positions.apply("flow")).containsExactlyEntriesOf(expected);
+
+            try (var reservation = f.owners.take(start)) {
+                var admission = reservation.access().countHandles().orElseThrow().admissions();
+                var scope = port.scope("flow");
+                var revision = f.configuration.configurationRevision();
+                // Commit real validation admission after the monitor has fixed its scope and read the cursor.
+                doAnswer(call -> {
+                    var sample = cursor;
+                    assertThat(admission.reserveAndOpen(new ValidationReportAdmission.Open(start, spec)))
+                            .contains(ValidationReportAdmission.Reservation.RESERVED);
+                    return sample;
+                }).doReturn(cursor).when(meta).read(chain);
+
+                var failure = catchThrowable(() -> assertThat(positions.apply("flow")).containsExactlyEntriesOf(expected));
+                var observedRevision = f.configuration.configurationRevision();
+                assertThat(observedRevision).isEqualTo(revision + 1);
+                assertThat(port.scope("flow")).isEqualTo(scope);
+                assertThat(positions.apply("flow")).containsExactlyEntriesOf(expected);
+                assertThat(failure).as("Confirmed position through validation admission at CONFIG revision %s -> %s",
+                        revision, observedRevision).isNull();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void concurrentConfigWritersPreserveValidationDependencyAdmission(boolean changeDependency) throws Exception {
+        try (var f = new Fixture(); var worker = Executors.newSingleThreadExecutor()) {
+            var flow = (PipelineResource) f.configuration.artifacts().get("flow").orElseThrow();
+            var peer = new PipelineResource("other", null, flow.sources(), null, null, flow.serve(), null, null);
+            f.configuration.artifacts().create(peer);
+            var peerScope = new PipelineIntentScope(f.scope.clusterId(), f.scope.bindingVersion(), f.scope.cacheIncarnation(), peer.id(), 1);
+            var intents = f.configuration.intents();
+            assertThat(intents.compareAndSet(peerScope, 0, new DesiredState(peer.id(), PipelineState.RUNNING,
+                    CanonicalHash.of(peer), false))).isTrue();
+            var request = f.request("FULL", 1);
+            var accepted = f.owners.reserve(request, true);
+            assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+            var spec = new ValidationRunSpec(f.comparison, ValidationMode.FULL, ValidationMethod.COUNT);
+            var identity = new ValidationRunIdentity(accepted.owner(), "task", request.run(), spec.mode(),
+                    spec.fingerprint(), 1, "rules");
+            var start = new ValidationReportAdmission.Start(f.task, 1, 1, request.command().toString(), identity);
+            var writeReached = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var attempts = new AtomicInteger();
+            var field = Class.forName("io.tapstate.adapters.mongostore.MongoCommandObservation").getDeclaredField("COLLECTIONS");
+            field.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            var commands = (ThreadLocal<BiConsumer<String, String>>) field.get(null);
+            try (var reservation = f.owners.take(start)) {
+                var admissions = reservation.access().countHandles().orElseThrow().admissions();
+                var before = f.configuration.configurationRevision();
+                var future = worker.submit(() -> {
+                    commands.set((command, collection) -> {
+                        if (command.equals("update") && collection.equals("configuration_version") && attempts.incrementAndGet() == 1) {
+                            writeReached.countDown();
+                            try {
+                                assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError(interrupted);
+                            }
+                        }
+                    });
+                    try { return admissions.reserveAndOpen(new ValidationReportAdmission.Open(start, spec)); }
+                    finally { commands.remove(); }
+                });
+                try {
+                    assertThat(writeReached.await(10, TimeUnit.SECONDS)).isTrue();
+                    if (changeDependency) {
+                        var input = (SourceResource) f.configuration.artifacts().get("input").orElseThrow();
+                        var next = new SourceResource(input.id(), input.metadata(), input.connector(), Map.of("uri", "mongodb://business.invalid/changed"),
+                                input.mode(), input.tables(), input.srs(), input.execution(), input.experimental());
+                        assertThat(f.configuration.artifacts().replace(input.id(), CanonicalHash.of(input), next)).isEqualTo(ArtifactMutation.REPLACED);
+                    } else {
+                        assertThat(intents.compareAndSet(peerScope, 1, new DesiredState(peer.id(), PipelineState.STOPPED,
+                                CanonicalHash.of(peer), false))).isTrue();
+                    }
+                } finally { release.countDown(); }
+                assertThat(future.get(10, TimeUnit.SECONDS)).contains(changeDependency
+                        ? ValidationReportAdmission.Reservation.STALE : ValidationReportAdmission.Reservation.RESERVED);
+                assertThat(f.configuration.configurationRevision()).isEqualTo(before + (changeDependency ? 1 : 2));
+                assertThat(f.tasks.read("flow", "task").orElseThrow().full().nextStartSequence()).isEqualTo(changeDependency ? 1 : 2);
+                assertThat(attempts.get()).isEqualTo(changeDependency ? 1 : 2);
+            }
+        }
+    }
 
     @Test void aFatalStartupFailureSurvivesACompanionCleanupFailureAndReleasesThePipelineLock(){
         var fatal=new AssertionError("startup failed");var cleanup=new IllegalStateException("companion cleanup failed");

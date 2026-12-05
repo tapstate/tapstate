@@ -3976,6 +3976,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.ValidationAdmissionKeepsPipelineObservationIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Three real validation methods overlap one held CDC observation and exercise independent admission, monitoring, and delivery."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.ValidationHintsSettleWhileCaptureContinuesIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. bothCaptureBatchesReachCandidateAdmission"
