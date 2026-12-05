@@ -400,6 +400,7 @@ class DraftModelSaveRefreshIT {
             assertThat(commands(left, "findAndModify", "derived_schemas")).isOne();
             assertThat(commands(left, "find", "source_schemas")).isEqualTo(2); // CACHE envelope and its field shard.
             assertThat(commands(repeated, "find", "pipeline_drafts")).isOne();
+            verifyClusterScopedQueries(http, base, token, query, path);
             var partial = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, partialCandidate());
             assertThat(partial.status()).as("%s", partial.body()).isEqualTo(200);
             var branches = ((List<?>) partial.body().get("outputs")).stream().map(Map.class::cast).toList();
@@ -419,6 +420,33 @@ class DraftModelSaveRefreshIT {
             assertThat(store.draftModels().current("sync").orElseThrow().revision()).isOne();
             assertThat(OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
                     Map.of("revision", 2, "nodeIds", List.of("salesTarget"))).status()).isEqualTo(412);
+        }
+    }
+
+    private static void verifyClusterScopedQueries(java.net.http.HttpClient http, String base, String token,
+            Map<String, Object> query, String path) throws Exception {
+        var anonymous = OpAuthenticationRequestCostIT.request(http, base, "POST", path, null, query);
+        assertThat(anonymous.status()).isEqualTo(401);
+        assertThat(commands(anonymous, "find", "pipeline_drafts")).isZero();
+        assertThat(writeCommands(anonymous)).isZero();
+
+        var other = NativeAppStorage.create(MONGO, "foreign_draft_query", StorageBinding.Mode.OP, "other-model-cluster");
+        try (var configuration = io.tapstate.adapters.mongostore.MongoConfigurationDomain.open(
+                new MongoConnectionSettings(other.configurationUri(), null, Duration.ofSeconds(5)), other.clusterId())) {
+            var draft = draft(1, "orders");
+            var foreign = new PipelineDraft("other-pipeline", draft.schemaVersion(), draft.revision(), draft.mode(),
+                    draft.name(), null, draft.graph(), null, null, null, null, draft.createdAt(), draft.updatedAt(), draft.updatedBy());
+            assertThat(configuration.drafts().create(foreign)).isEqualTo(PipelineDraftMutation.CREATED);
+            // This is the absent Source referenced by the mixed candidate queried immediately afterwards.
+            configuration.artifacts().save(new SourceResource("unknown-connection", null, "mysql", Map.of("host", "foreign"),
+                    SourceMode.CDC, List.of(TableRef.literal("old")), null, null));
+            assertThat(configuration.artifacts().get("unknown-connection")).isPresent();
+            var invisible = OpAuthenticationRequestCostIT.request(http, base, "POST",
+                    "/api/pipelines/other-pipeline/draft:node-models", token, query);
+            assertThat(invisible.status()).isEqualTo(404);
+            assertThat(invisible.body().containsKey("outputs")).isFalse();
+            assertThat(commands(invisible, "find", "derived_schemas")).isZero();
+            assertThat(writeCommands(invisible)).isZero();
         }
     }
 
