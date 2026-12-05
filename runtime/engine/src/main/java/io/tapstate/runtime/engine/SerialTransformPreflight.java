@@ -42,6 +42,11 @@ final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedR
         prepared.addLast(new Pending(row, output));
     }
 
+    @Override
+    public SourceKeyMovePreflight.Check sourceImages() {
+        return downstream.sourceImages();
+    }
+
     private PreparedTransformRows evaluate(int stage, Envelope row) {
         if (ports.size() == stage) ports.add(stages.get(stage).factory().get());
         long started = timer.begin();

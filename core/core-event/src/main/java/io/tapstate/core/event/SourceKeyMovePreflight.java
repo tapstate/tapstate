@@ -9,6 +9,9 @@ public interface SourceKeyMovePreflight {
     @FunctionalInterface
     interface Check extends Serializable {
         void validate(Envelope row);
+
+        /** An optional check of the original row before any branch or key-move reservation sees it. */
+        default Check sourceImages() { return null; }
     }
 
     /** A checked source row may already carry the results of its pure serial transforms. */

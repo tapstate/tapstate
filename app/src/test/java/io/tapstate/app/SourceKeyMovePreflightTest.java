@@ -311,6 +311,56 @@ class SourceKeyMovePreflightTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"true,false,true", "true,true,true", "false,false,true", "false,true,true",
+            "true,false,false", "true,true,false"})
+    void aSelectedFilterRequiresItsOriginalImageBeforeEitherTargetReceivesTheBatch(
+            boolean selected, boolean deletion, boolean missingOldField) throws Exception {
+        var fixture = new Fixture();
+        WRITES.set(0);
+        targetWrite = new CompletableFuture<>();
+        var complete = Map.<String, Object>of("id", 10L, "tenant", "A", "active", true);
+        var before = missingOldField ? Map.<String, Object>of("id", 10L, "tenant", "A") : complete;
+        var valid = Envelope.update(6, "orders", complete, complete, null)
+                .withPosition(new ChainPosition(new SourceOrder(1, 6), null));
+        var change = (deletion ? Envelope.delete(7, "orders", before, null)
+                : Envelope.update(7, "orders", before, complete, null))
+                .withPosition(new ChainPosition(new SourceOrder(1, 7), null));
+        var map = Step.inline("rename", FromClause.list(FromRef.literal("input")),
+                new TransformBody.MapProjection(Map.of("eligible", FieldRule.rename("active"))), null);
+        var filter = Step.inline("visible", FromClause.list(FromRef.literal("rename")),
+                new TransformBody.Filter("op == 'd' ? !has(before.eligible) || before.eligible : after.eligible"), null);
+        var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")), List.of(map, filter), null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("visible")),
+                        List.of(new SyncElement("legacy", "target", null, null, null),
+                                new SyncElement("selected", "other_target", null, null, null)), null, null), null, null);
+        var source = fixture.source(List.of("id"), List.of(valid, change));
+        var keys = List.of("tenant", "id");
+        var constraints = new TargetKeyConstraints(List.of(keys), true, false,
+                Map.of("tenant", TapstateType.STRING, "id", TapstateType.INT64));
+        var bindings = new DagBindings(key -> source, step -> StoreBackedDagSource.transformPort(step, List.of()),
+                element -> new TargetFactory(constraints, true), ref -> List.of(((FromRef.Literal) ref).ref()));
+        var shape = new ExecutionShape(2, Map.of(), Map.of(), Map.of("serve.selected",
+                Map.of("orders", new SinkTarget("orders", keys, selected))));
+        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, null, null, shape));
+        try {
+            var outcome = CompletableFuture.anyOf(job.getFuture(), targetWrite);
+            if (selected && missingOldField) {
+                assertThatThrownBy(() -> outcome.get(20, TimeUnit.SECONDS))
+                        .hasStackTraceContaining("TS0440012")
+                        .hasStackTraceContaining("visible")
+                        .hasStackTraceContaining("active");
+                assertThat(WRITES.get()).as("the entire source batch is checked before it can reach the two writers").isZero();
+            } else {
+                outcome.get(20, TimeUnit.SECONDS);
+                assertThat(WRITES.get()).isPositive();
+            }
+            assertThat(fixture.pending.get()).as("the unchanged source keys or delete leave no key-move interval").isNull();
+        } finally {
+            if (!job.getFuture().isDone()) job.cancel();
+        }
+    }
+
     @Test
     void aSecondSerialExpansionStartsOnlyAfterTheOriginalIntervalIsArmed() throws Exception {
         var fixture = new Fixture();

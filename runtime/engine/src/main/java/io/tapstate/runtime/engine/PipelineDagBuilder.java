@@ -566,7 +566,7 @@ public final class PipelineDagBuilder {
             connect(dag, verticesOf(sink.upstream(), byKey), vertex, outboundOrdinal, inboundOrdinal, shape);
         }
 
-        bindSourcePreflights(dag, rawSources, sinks, shape, serialPorts);
+        bindSourcePreflights(dag, pipeline, rawSources, sinks, shape, serialPorts);
         // Only once every sink is known: what a source's changes wait for depends on every sink its rows reach.
         // Held against the durable record the acks write, so a graph whose sinks record nothing holds nothing.
         boolean readsSnapshot = pipeline.settings() == null || pipeline.settings().readMode() != ReadMode.CDC_ONLY;
@@ -586,8 +586,11 @@ public final class PipelineDagBuilder {
         return dag;
     }
 
-    private static void bindSourcePreflights(DAG dag, Set<String> rawSources, List<SinkNode> sinks,
+    private static void bindSourcePreflights(DAG dag, PipelineResource pipeline, Set<String> rawSources, List<SinkNode> sinks,
             ExecutionShape shape, Map<String, SourcePreflightStart.SerialPort> serialPorts) {
+        var sinkInputs = new LinkedHashMap<String, List<String>>();
+        sinks.forEach(sink -> sinkInputs.put(sink.name(), sink.upstream()));
+        var sourceImages = SelectedFilterSourceImages.plan(dag, pipeline, rawSources, sinkInputs, shape);
         for (String source : rawSources) {
             var routes = new ArrayList<com.hazelcast.function.FunctionEx<Object, Object>>();
             var targets = new ArrayList<SourcePreflightStart.Target>();
@@ -616,7 +619,8 @@ public final class PipelineDagBuilder {
             }
             dag.getVertex(source).updateMetaSupplier(delegate -> {
                 var checked = SourcePreflightStart.of(delegate, routes, targets,
-                        prefix.ports().isEmpty() || routes.isEmpty() && targets.isEmpty() ? null : prefix);
+                        prefix.ports().isEmpty() || routes.isEmpty() && targets.isEmpty() ? null : prefix,
+                        sourceImages.get(source));
                 return targets.isEmpty() ? checked : PlannedMembersGuard.of(checked, shape.plannedMembers());
             });
         }

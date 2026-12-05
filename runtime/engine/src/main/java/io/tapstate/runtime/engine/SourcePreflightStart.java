@@ -26,6 +26,7 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     private final List<FunctionEx<Object, Object>> routes;
     private final List<Target> targets;
     private final Prefix prefix;
+    private final SourceKeyMovePreflight.Check sourceImages;
     private transient SourceKeyMovePreflight.Check prepared;
     private transient Context context;
 
@@ -40,16 +41,17 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     }
 
     private SourcePreflightStart(ProcessorMetaSupplier delegate, List<FunctionEx<Object, Object>> routes,
-            List<Target> targets, Prefix prefix) {
+            List<Target> targets, Prefix prefix, SourceKeyMovePreflight.Check sourceImages) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.routes = List.copyOf(routes);
         this.targets = List.copyOf(targets);
         this.prefix = prefix;
+        this.sourceImages = sourceImages;
     }
 
     static ProcessorMetaSupplier of(ProcessorMetaSupplier delegate, List<FunctionEx<Object, Object>> routes,
-            List<Target> targets, Prefix prefix) {
-        return new SourcePreflightStart(delegate, routes, targets, prefix);
+            List<Target> targets, Prefix prefix, SourceKeyMovePreflight.Check sourceImages) {
+        return new SourcePreflightStart(delegate, routes, targets, prefix, sourceImages);
     }
 
     @Override public void init(Context context) throws Exception {
@@ -64,7 +66,7 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
             });
             claims.add(Map.copyOf(byStream));
         }
-        prepared = new Prepared(routes, List.copyOf(claims));
+        prepared = new Prepared(routes, List.copyOf(claims), sourceImages);
         delegate.init(context);
     }
 
@@ -92,7 +94,8 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     }
 
     private record Prepared(List<FunctionEx<Object, Object>> routes,
-            List<Map<String, SinkLaneClaims>> targets) implements SourceKeyMovePreflight.Check {
+            List<Map<String, SinkLaneClaims>> targets,
+            SourceKeyMovePreflight.Check sourceImages) implements SourceKeyMovePreflight.Check {
         @Override public void validate(Envelope row) {
             routes.forEach(route -> route.apply(row));
             for (var target : targets) {
