@@ -387,21 +387,21 @@ cohort or reassembly, it keeps durable positions and goes through admission for 
 
 ### After the whole cluster stops
 
-1. Stop all processes through the deployment environment. For a profile or version change, wait
-   until the old node sessions, business leases and outstanding authorization promises can no longer
-   authorize work. Start the compatible binaries together. Keep the existing storage binding and
-   required history. A profile change requires a full stop.
+1. Stop all processes through the deployment environment and leave pipeline intents in place.
+   For a profile or version change, wait until the old node sessions, business leases and
+   outstanding authorization promises can no longer authorize work. Keep the existing storage
+   binding and required history, then start the compatible binaries together.
 2. Wait for bootstrap and qualified quorum. Tapstate uses the same takeover path after a same-version
    restart or a supported stopped upgrade. It selects a pipeline only when the durable record shows
    it actually ran in `RUNNING` before shutdown and the current intent still asks the same pipeline
    instance to run. Pipelines that were paused, stopped, completed or failed stay out of this list.
-3. A valid durable point is resumed. If no point was ever established, a full-load-plus-CDC task
-   starts its full load and then continues with CDC. A CDC-only task starts according to its original
-   configuration and skips the snapshot. An expired or rejected recorded point remains a coded
-   failure with its original diagnostic information. Check the target after native startup and
-   source proof are accepted.
+3. A valid durable point is resumed. If no point was ever established, a snapshot task starts its
+   full load, and a full-load-plus-CDC task continues with CDC after that load. A CDC-only task uses
+   its configured source start position with zero snapshot reads. An expired or rejected recorded
+   point remains a coded failure with its original diagnostic information. Check the target after
+   native startup and source proof are accepted.
 
-For each eligible pipeline, the durable queue records the startup attempt. A confirmed failure is
+The durable queue grants one startup issuance per eligible pipeline for this takeover. A confirmed failure is
 retained and lets the next eligible item proceed. A scan reuses the recorded outcome or pending
 evidence of an already issued startup. Queue scans and capacity waits before issuance leave
 `attempt` unchanged. If an item cannot get capacity, inspect `WAITING_PERMIT` and its reason.
