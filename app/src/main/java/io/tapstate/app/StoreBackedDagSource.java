@@ -1055,7 +1055,8 @@ final class StoreBackedDagSource implements DagSource {
         var draft = PipelineDagBuilder.build(built, bindings, null, frontier, shape, geometry);
         var writers = sinksOf(pipeline, targets, serveLanding, viewLanding, sourceIdByTable(pipeline, sources))
                 .stream().map(ExecutionShapes.Sink::vertex).collect(java.util.stream.Collectors.toUnmodifiableSet());
-        int captures = Math.toIntExact(sources.values().stream().map(SourceVertex::sourceId).distinct().count());
+        // A table may have its own reader. Charging per source vertex covers that case and shared sessions.
+        int captures = sources.size();
         if (captures > 0 && capacitySizing.captureRowsPerSource().isEmpty()) return Optional.empty();
         try {
             var demand = DagCapacityInspection.demand(draft, geometry, sources.keySet(), writers, Set.of(),

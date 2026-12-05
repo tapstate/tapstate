@@ -697,6 +697,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                             cluster.getWorkloadClaimRenewInterval(), owner.memberStorage::requireNode, clock), runtime, buffer, connectors).withSourceOperations(owner.configuration.artifacts()::sourceBinding, signals::source)
                     .withSharedStartupSourceIdentities(owner.configuration::retainedCaptureSourceBinding)
                     .withConnectorExecutions(connectorExecutions)
+                    .withBoundedPdkDeliveries(cluster.getProfile() != ClusterProperties.Profile.SINGLE)
                     .withReadRetries(new RetryPolicies(owner.configuration.retrySettings())::policy);
         }
         @Bean(destroyMethod="close") NativeValidationCaptureRoutes nativeValidationCaptureRoutes(NativeBusinessContext owner,
@@ -730,7 +731,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     () -> ClusterMembershipGate.dataMembers(member), budget, owner.configuration.requiredNotes(), connectors, artifacts,owner::captureRecoveryPinned,boundedLoads::forRun,recovery.capturedStartGuard()).observedInitialLoads(initialLoads::decorate).withRuntimeBindings(connectorExecutions, owner.original.binding().defaultSourceId());
             if (member.getCluster().getLocalMember().getAttribute(ClusterMembershipGate.PROFILE_HASH_ATTRIBUTE) != null)
                 source.withCapacitySizing(new DagCapacityInspection.Sizing(member.getConfig().getJetConfig().getCooperativeThreadCount(),
-                        member.getConfig().getRingbufferConfigs().get("srs.*").getCapacity(), buffer.capacity()));
+                        member.getConfig().getRingbufferConfigs().get("srs.*").getCapacity(), buffer.capacity(),
+                        java.util.OptionalLong.of(io.tapstate.adapters.pdk.PdkCapturePort.boundedStagingRecordsPerSource())));
             return source;
         }
         @Bean(destroyMethod = "close") BoundedPipelinePreviewExecutor boundedPipelinePreviewExecutor(StorePort store, ConnectorProvisioner connectors,

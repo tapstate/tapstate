@@ -40,6 +40,9 @@ final class ExecutionProfileFactory {
         inputs.put("edge-queue-capacity", Integer.toString(PlannedSinkResources.EDGE_QUEUE_RECORDS));
         inputs.put("ring-capacity", Integer.toString(ringCapacity));
         inputs.put("snapshot-handoff-capacity", Integer.toString(snapshot.capacity()));
+        inputs.put("capture-batch-size", Integer.toString(io.tapstate.adapters.pdk.PdkCapturePort.deliveryBatchSize()));
+        inputs.put("cdc-in-flight-batches", Integer.toString(io.tapstate.adapters.pdk.PdkCapturePort.cdcInFlightBatches()));
+        inputs.put("snapshot-in-flight-batches", Integer.toString(io.tapstate.adapters.pdk.PdkCapturePort.snapshotInFlightBatches()));
         addLimit(inputs, environment, ParallelismBudget.MAX_LOCAL_PARALLELISM, ParallelismBudget.DEFAULTS.maxLocalParallelism());
         addLimit(inputs, environment, ParallelismBudget.MAX_BLOCKING_PROCESSORS_PER_MEMBER, ParallelismBudget.DEFAULTS.maxBlockingProcessorsPerMember());
         addLimit(inputs, environment, ParallelismBudget.MAX_CONNECTOR_INSTANCES_PER_MEMBER, ParallelismBudget.DEFAULTS.maxConnectorInstancesPerMember());

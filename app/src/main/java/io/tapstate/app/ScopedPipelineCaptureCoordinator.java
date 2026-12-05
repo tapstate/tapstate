@@ -71,6 +71,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private Function<String,Optional<SourceBindingSnapshot>> sharedStartupSourceIdentities = id -> sourceIdentities.apply(id);
     @FunctionalInterface interface Operations {SourceOperationObserver open(SourceBindingSnapshot identity,String domain,Runnable guard,Runnable local);}
     private Operations operations=(identity,domain,guard,local)->SourceOperationObserver.NONE;
+    private boolean boundedPdkDeliveries;
+
+    ScopedPipelineCaptureCoordinator withBoundedPdkDeliveries(boolean enabled) {
+        boundedPdkDeliveries = enabled;
+        return this;
+    }
     ScopedPipelineCaptureCoordinator withSourceOperations(Function<String,Optional<SourceBindingSnapshot>> identities,
             Operations observers){
         this.sourceIdentities=Objects.requireNonNull(identities);this.operations=Objects.requireNonNull(observers);return this;
@@ -86,7 +92,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             java.util.function.Consumer<io.tapstate.core.common.FailureFact> openingFailure){
         CapturePort port=ports.open(notes,config,guard,snapshot,stream);
         if (port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk) {
-            pdk.withOpeningFailure(openingFailure).withReadRetries(retryPolicies);
+            pdk.withOpeningFailure(openingFailure).withReadRetries(retryPolicies).withBoundedDeliveries(boundedPdkDeliveries);
             if (identity != null) pdk.withOperationObserver(operations.open(identity,domain,guard,local));
         }
         return port;
@@ -1957,7 +1963,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         java.util.function.Function<io.tapstate.runtime.srs.SrsCaptureWriter, CapturePort> open = writer -> {
             CapturePort port=ports.open(opening,config,physical.guard,null,actual -> writer.prepare(actual,opening.preparedModelComparison(config,stores.notes(),connectors,physical.guard)));
             if(port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk){
-                pdk.withOpeningFailure(captured::set).withReadRetries(retryPolicies)
+                pdk.withOpeningFailure(captured::set).withReadRetries(retryPolicies).withBoundedDeliveries(boundedPdkDeliveries)
                         .withStreamRecovery(failure -> {
                             if (owner.physical == physical && physical.live.get()) owner.retry.interrupted(failure);
                         }, () -> {
