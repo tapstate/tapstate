@@ -10,6 +10,12 @@ public interface SourceKeyMovePreflight {
     interface Check extends Serializable {
         void validate(Envelope row);
 
+        /** Prepares downstream checks and reports whether this row needs a recovery interval. */
+        default boolean prepare(Envelope row, boolean sourceCandidate) {
+            if (sourceCandidate) validate(row);
+            return sourceCandidate;
+        }
+
         /** An optional check of the original row before any branch or key-move reservation sees it. */
         default Check sourceImages() { return null; }
     }

@@ -594,6 +594,7 @@ public final class PipelineDagBuilder {
         for (String source : rawSources) {
             var routes = new ArrayList<com.hazelcast.function.FunctionEx<Object, Object>>();
             var targets = new ArrayList<SourcePreflightStart.Target>();
+            var selected = new ArrayList<SourcePreflightStart.Selected>();
             var prefix = serialPrefix(dag, source, serialPorts);
             for (var edge : dag.getOutboundEdges(prefix.terminal())) {
                 String destination = edge.getDestName();
@@ -602,14 +603,11 @@ public final class PipelineDagBuilder {
                 }
                 for (var sink : sinks) {
                     if (destination.equals(sink.name()) && shape.sinkTargets().containsKey(destination)) {
-                        var selected = shape.sinkTargets().get(destination);
-                        routes.add(item -> {
-                            Envelope row = (Envelope) item;
-                            return RoutingKeys.selectedKeyChanges(destination, selected.get(row.src()), row);
-                        });
+                        selected.add(new SourcePreflightStart.Selected(destination, shape.sinkTargetsOf(destination)));
                     }
                     if (!destination.equals(ROUTE_VERTEX_PREFIX + sink.name())) continue;
                     var tables = shape.sinkTargetsOf(sink.name());
+                    selected.add(new SourcePreflightStart.Selected(sink.name(), tables));
                     if (coordinatesMoves(sink, rawSources, tables)) {
                         targets.add(new SourcePreflightStart.Target(sink.name(), tables, (PreparesTargets) sink.writers()));
                     } else {
@@ -618,8 +616,9 @@ public final class PipelineDagBuilder {
                 }
             }
             dag.getVertex(source).updateMetaSupplier(delegate -> {
-                var checked = SourcePreflightStart.of(delegate, routes, targets,
-                        prefix.ports().isEmpty() || routes.isEmpty() && targets.isEmpty() ? null : prefix,
+                var checked = SourcePreflightStart.of(delegate, routes, targets, selected,
+                        prefix.ports().isEmpty() || routes.isEmpty() && targets.isEmpty() && selected.isEmpty()
+                                ? null : prefix,
                         sourceImages.get(source));
                 return targets.isEmpty() ? checked : PlannedMembersGuard.of(checked, shape.plannedMembers());
             });
@@ -952,8 +951,9 @@ public final class PipelineDagBuilder {
         }
         var port = bindings.transformPorts().apply(step);
         if (!wide) {
-            boolean canExpand = !(body instanceof TransformBody.MapProjection || body instanceof TransformBody.Filter);
-            serialPorts.put(step.id(), new SourcePreflightStart.SerialPort(port, canExpand));
+            boolean map = body instanceof TransformBody.MapProjection;
+            boolean canExpand = !(map || body instanceof TransformBody.Filter);
+            serialPorts.put(step.id(), new SourcePreflightStart.SerialPort(port, canExpand, map));
         }
         ProcessorMetaSupplier transform = wide
                 ? TransformProcessor.nativeMetaSupplier(step.id(), port, axes, chainsByOrdinal, shape.plannedMembers())

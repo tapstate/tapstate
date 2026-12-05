@@ -25,14 +25,17 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     private final ProcessorMetaSupplier delegate;
     private final List<FunctionEx<Object, Object>> routes;
     private final List<Target> targets;
+    private final List<Selected> selected;
     private final Prefix prefix;
     private final SourceKeyMovePreflight.Check sourceImages;
-    private transient SourceKeyMovePreflight.Check prepared;
+    private transient Prepared prepared;
     private transient Context context;
 
     record Target(String node, Map<String, SinkTarget> streams, PreparesTargets preparation) implements Serializable {}
 
-    record SerialPort(SupplierEx<? extends TransformPort> factory, boolean canExpand) implements Serializable {}
+    record Selected(String node, Map<String, SinkTarget> streams) implements Serializable {}
+
+    record SerialPort(SupplierEx<? extends TransformPort> factory, boolean canExpand, boolean map) implements Serializable {}
 
     record Prefix(String terminal, List<SerialPort> ports) implements Serializable {
         Prefix {
@@ -41,17 +44,18 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     }
 
     private SourcePreflightStart(ProcessorMetaSupplier delegate, List<FunctionEx<Object, Object>> routes,
-            List<Target> targets, Prefix prefix, SourceKeyMovePreflight.Check sourceImages) {
+            List<Target> targets, List<Selected> selected, Prefix prefix, SourceKeyMovePreflight.Check sourceImages) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.routes = List.copyOf(routes);
         this.targets = List.copyOf(targets);
+        this.selected = List.copyOf(selected);
         this.prefix = prefix;
         this.sourceImages = sourceImages;
     }
 
     static ProcessorMetaSupplier of(ProcessorMetaSupplier delegate, List<FunctionEx<Object, Object>> routes,
-            List<Target> targets, Prefix prefix, SourceKeyMovePreflight.Check sourceImages) {
-        return new SourcePreflightStart(delegate, routes, targets, prefix, sourceImages);
+            List<Target> targets, List<Selected> selected, Prefix prefix, SourceKeyMovePreflight.Check sourceImages) {
+        return new SourcePreflightStart(delegate, routes, targets, selected, prefix, sourceImages);
     }
 
     @Override public void init(Context context) throws Exception {
@@ -66,7 +70,7 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
             });
             claims.add(Map.copyOf(byStream));
         }
-        prepared = new Prepared(routes, List.copyOf(claims), sourceImages);
+        prepared = new Prepared(routes, List.copyOf(claims), selected, sourceImages);
         delegate.init(context);
     }
 
@@ -93,25 +97,43 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
         }
     }
 
-    private record Prepared(List<FunctionEx<Object, Object>> routes,
+    record Prepared(List<FunctionEx<Object, Object>> routes,
             List<Map<String, SinkLaneClaims>> targets,
+            List<Selected> selected,
             SourceKeyMovePreflight.Check sourceImages) implements SourceKeyMovePreflight.Check {
         @Override public void validate(Envelope row) {
+            inspect(row);
+        }
+
+        boolean hasSelectedKey(String stream) {
+            for (var target : selected) {
+                var sinkTarget = target.streams().get(stream);
+                if (sinkTarget != null && sinkTarget.explicitMatchFields()) return true;
+            }
+            return false;
+        }
+
+        boolean inspect(Envelope row) {
             routes.forEach(route -> route.apply(row));
+            boolean moves = false;
+            for (var target : selected) {
+                moves |= RoutingKeys.selectedKeyChanges(target.node(), target.streams().get(row.src()), row);
+            }
             for (var target : targets) {
                 var claims = target.get(row.src());
                 if (claims != null && claims.requiresReservation(row)) claims.describe(row, true);
             }
+            return moves;
         }
     }
 
     private static final class Checked implements ProcessorSupplier {
         private static final long serialVersionUID = 1L;
         private final ProcessorSupplier delegate;
-        private final SourceKeyMovePreflight.Check check;
+        private final Prepared check;
         private final Prefix prefix;
 
-        private Checked(ProcessorSupplier delegate, SourceKeyMovePreflight.Check check, Prefix prefix) {
+        private Checked(ProcessorSupplier delegate, Prepared check, Prefix prefix) {
             this.delegate = delegate;
             this.check = check;
             this.prefix = prefix;

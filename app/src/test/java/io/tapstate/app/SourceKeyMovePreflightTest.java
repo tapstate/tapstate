@@ -270,6 +270,65 @@ class SourceKeyMovePreflightTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"true,true,false", "true,false,false", "false,true,false", "true,true,true"})
+    void aMapCanMoveTheSelectedKeyWhileTheSourceKeyStaysUnchanged(
+            boolean explicitKey, boolean moves, boolean missingOldField) throws Exception {
+        var fixture = new Fixture();
+        TRANSFORMS.set(0);
+        TRANSFORMED_WRITES.clear();
+        INTERVALS_AT_WRITE.clear();
+        transformedWrite = new CountDownLatch(2);
+        var position = new ChainPosition(new SourceOrder(1, 7), null);
+        var before = missingOldField ? Map.<String, Object>of("id", 1L, "tenant", "A")
+                : Map.<String, Object>of("id", 1L, "tenant", "A", "order_no", 10L);
+        var after = Map.<String, Object>of("id", 1L, "tenant", "A", "order_no", moves ? 11L : -10L);
+        var source = fixture.source(List.of("id"), List.of(Envelope.update(7, "orders", before, after, null)
+                .withPosition(position)));
+        var projection = new TransformBody.MapProjection(Map.of("external_id", missingOldField
+                ? FieldRule.rename("order_no")
+                : FieldRule.computed("after.order_no < 0 ? -after.order_no : after.order_no")));
+        var map = Step.inline("map", FromClause.list(FromRef.literal("input")), projection, null);
+        var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")), List.of(map), null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("map")),
+                        List.of(new SyncElement("legacy", "target", null, null, null),
+                                new SyncElement("selected", "other_target", null, null, null)), null, null), null, null);
+        var bindings = new DagBindings(key -> source, step -> {
+            var factory = StoreBackedDagSource.transformPort(step, List.of());
+            return () -> {
+                var port = factory.get();
+                return event -> {
+                    TRANSFORMS.incrementAndGet();
+                    return port.transform(event);
+                };
+            };
+        }, element -> new ObservingTargetFactory(false), ref -> List.of(((FromRef.Literal) ref).ref()));
+        var shape = new ExecutionShape(2, Map.of(), Map.of(), Map.of("serve.selected", Map.of(
+                "orders", new SinkTarget("orders", List.of("tenant", "external_id"), explicitKey))));
+        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, null, null, shape));
+        try {
+            if (missingOldField) {
+                assertThatThrownBy(() -> job.getFuture().get(20, TimeUnit.SECONDS))
+                        .hasStackTraceContaining("TS0440012").hasStackTraceContaining("external_id");
+                assertThat(TRANSFORMED_WRITES).isEmpty();
+                assertThat(fixture.pending.get()).isNull();
+            } else {
+                assertThat(transformedWrite.await(20, TimeUnit.SECONDS)).isTrue();
+                assertThat(TRANSFORMED_WRITES).hasSize(2).allSatisfy(row -> {
+                    assertThat(row.before()).containsEntry("id", 1L).containsEntry("external_id", 10L);
+                    assertThat(row.after()).containsEntry("id", 1L).containsEntry("external_id", moves ? 11L : 10L);
+                    assertThat(row.position()).isEqualTo(position);
+                });
+                int protectedWrites = explicitKey && moves ? 2 : 0;
+                assertThat(INTERVALS_AT_WRITE).hasSize(protectedWrites).allSatisfy(window ->
+                        assertThat(window.ranges()).containsValue(new PipelineKeyMoveWindows.Range(1, 7, 7)));
+            }
+            assertThat(TRANSFORMS.get()).as("admission and both outputs reuse one Map evaluation").isEqualTo(1);
+        } finally {
+            if (!job.getFuture().isDone()) job.cancel();
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({"true,false", "true,true", "false,false"})
     void aSingleWriterRequiresTargetUniquenessOnlyForExplicitMatchFields(
             boolean explicitKey, boolean compatibleIndex) throws Exception {
@@ -521,6 +580,16 @@ class SourceKeyMovePreflightTest {
     }
 
     private static final class ObservingTargetFactory implements SupplierEx<SinkWriter>, PreparesTargets {
+        private final boolean requireInterval;
+
+        private ObservingTargetFactory() {
+            this(true);
+        }
+
+        private ObservingTargetFactory(boolean requireInterval) {
+            this.requireInterval = requireInterval;
+        }
+
         @Override public void prepareTargets(HazelcastInstance member) {}
         @Override public boolean supportsParallelKeyMoves() { return true; }
         @Override public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance member) {
@@ -532,8 +601,10 @@ class SourceKeyMovePreflightTest {
             return new SinkWriter() {
                 @Override public java.util.concurrent.CompletionStage<WriteResult> write(List<Envelope> rows) {
                     var window = currentInterval.get();
-                    assertThat(window).as("the original source interval must be armed before any target write").isNotNull();
-                    INTERVALS_AT_WRITE.add(window);
+                    if (requireInterval) {
+                        assertThat(window).as("the original source interval must be armed before any target write").isNotNull();
+                    }
+                    if (window != null) INTERVALS_AT_WRITE.add(window);
                     TRANSFORMED_WRITES.addAll(rows);
                     rows.forEach(row -> transformedWrite.countDown());
                     return CompletableFuture.completedFuture(new WriteResult(rows.size()));
