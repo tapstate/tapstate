@@ -1,5 +1,12 @@
 package io.tapstate.adapters.mongostore;
 
+import io.tapstate.core.alerting.AlarmKey;
+import io.tapstate.core.alerting.AlertChannelPolicy.Deployment;
+import io.tapstate.core.alerting.AlertConfiguration;
+import io.tapstate.core.alerting.AlertGroupingClock;
+import io.tapstate.core.alerting.BuiltinAlarmTypes;
+import io.tapstate.core.alerting.MessageSettings;
+import java.time.Instant;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
@@ -1227,6 +1234,151 @@ class MongoValidationSchemaIT {
             assertThat(MongoConfigurationDomain.prepareValidationSuccessHandoff(f.settings, "cluster", operation).ready()).isTrue();
             assertThat(runs.find(new Document("_id", runId)).first()).containsEntry("retired", true);
         }
+    }
+
+    @Test void successHandoffUpgradeResumesAndPreservesOwnedRulesAndSubscriptions() {
+        for (var mode : StorageBinding.Mode.values()) {
+            try (var f = new Fixture(0, mode)) {
+                var binding = f.configuration.bindings().load().orElseThrow();
+                var original = f.configuration.bindings().cachePreparation().orElseThrow();
+                f.configuration.prepareInitialValidationSchema(original, f.cache, () -> {});
+                f.configuration.bindings().complete(binding.setup());
+                var deployment = mode == StorageBinding.Mode.OP ? Deployment.ON_PREM : Deployment.CLOUD_MANAGED;
+                var scope = new AlarmKey.Scope(mode == StorageBinding.Mode.OP ? "installation" : "org-from-original-rule", "cluster");
+                var at = Instant.parse("2026-12-05T08:00:00Z");
+                var initial = MongoAlertConfigurationStore.initialRules(scope, deployment, at).stream()
+                        .filter(rule -> !rule.typeId().equals("cluster.engine-unavailable")).toList();
+                var catalog = BuiltinAlarmTypes.catalog();
+                var configuration = new MongoAlertConfigurationStore(f.configDb, scope, catalog, () -> {});
+                var rules = SystemCollections.ALERT_RULES.on(f.configDb);
+                var subscriptions = SystemCollections.ALERT_SUBSCRIPTIONS.on(f.configDb);
+
+                handoffTransaction(f, session -> {
+                    MongoAlertConfigurationStore.initializeRules(session, f.configDb, initial);
+                    for (var template : initial) {
+                        AlertConfiguration.Rule change = switch (template.typeId()) {
+                            case "pipeline.failed" -> changedRule(template, "Renamed manually", template.enabled(), false, at);
+                            case "source.connection-failed" -> changedRule(template, template.name(), false, false, at);
+                            case "validation.failed" -> changedRule(template, template.name(), template.enabled(), true, at);
+                            default -> null;
+                        };
+                        if (change != null) assertThat(configuration.stage(session, template, change))
+                                .isEqualTo(MongoAlertConfigurationStore.Stage.STAGED);
+                    }
+                    var resource = new AlertConfiguration.Resources(Set.of("validation-task"), true, Set.of());
+                    var receiver = AlertConfiguration.Identity.create(AlertConfiguration.Kind.RECEIVER, scope, "old-receiver");
+                    var routeId = AlertConfiguration.Identity.create(AlertConfiguration.Kind.SUBSCRIPTION, scope, "old-route");
+                    var route = new AlertConfiguration.Subscription(AlertConfiguration.Header.create(routeId, deployment, at, "administrator"),
+                            "Existing route", new AlertConfiguration.Match(resource, Set.of("validation.failed"), Set.of()), false,
+                            List.of(new AlertConfiguration.RouteChannel("email", List.of(receiver), MessageSettings.empty())), Set.of(),
+                            new AlertGroupingClock.Policy(Duration.ZERO, Duration.ofSeconds(30), Duration.ofSeconds(120)), List.of());
+                    assertThat(configuration.stage(session, null, route)).isEqualTo(MongoAlertConfigurationStore.Stage.STAGED);
+                    return null;
+                });
+                var originalRules = rules.find().into(new ArrayList<>());
+                var originalSubscriptions = subscriptions.find().into(new ArrayList<>());
+                var originalSchema = f.configSchema();
+                var revision = f.configuration.configurationRevision();
+                var operation = UUID.randomUUID();
+                assertThat(MongoConfigurationDomain.inspectValidationSuccessHandoff(f.settings, "cluster").ready()).isFalse();
+                try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                    assertThat(reopened.configurationRevision()).isEqualTo(revision);
+                }
+                assertThatThrownBy(() -> MongoConfigurationDomain.prepareValidationAlerts(f.settings, "cluster", "foreign", mode, operation))
+                        .isInstanceOf(TapstateException.class);
+                assertThat(f.configSchema()).isEqualTo(originalSchema);
+                assertThat(rules.find()).containsExactlyInAnyOrderElementsOf(originalRules);
+
+                // Commit only the real prepare phase to model process loss before the final CONFIG transaction.
+                try (var connection = MongoConnection.forConfiguration(f.settings)) {
+                    connection.verifyConnectivity();
+                    var bindings = MongoConfigurationDomain.maintenanceBindings(connection, "cluster");
+                    new MongoValidationSuccessHandoffPreparation(connection, "cluster", new MongoReadBudget(Duration.ofSeconds(10)))
+                            .begin(bindings, original, operation, binding);
+                }
+                var interrupted = f.configSchema();
+                assertThat(MongoConfigurationDomain.inspectValidationSuccessHandoff(f.settings, "cluster"))
+                        .isEqualTo(new MongoConfigurationDomain.ValidationSuccessHandoffStatus(operation, false));
+                assertThatThrownBy(() -> MongoConfigurationDomain.open(f.settings, "cluster")).isInstanceOf(TapstateException.class);
+                assertThatThrownBy(() -> MongoConfigurationDomain.prepareValidationAlerts(f.settings, "cluster", "installation", mode, UUID.randomUUID()))
+                        .isInstanceOf(TapstateException.class);
+                assertThat(f.configSchema()).isEqualTo(interrupted);
+                assertThat(rules.find()).containsExactlyInAnyOrderElementsOf(originalRules);
+                assertThat(subscriptions.find()).containsExactlyInAnyOrderElementsOf(originalSubscriptions);
+
+                var ready = MongoConfigurationDomain.prepareValidationAlerts(f.settings, "cluster", "installation", mode, operation);
+                assertThat(ready).isEqualTo(new MongoConfigurationDomain.ValidationSuccessHandoffStatus(operation, true));
+                var added = rules.find(new Document("_id", MongoAlertConfigurationCodec.key(scope, "builtin-cluster.engine-unavailable"))).first();
+                assertThat(added).isNotNull();
+                var afterRules = new ArrayList<>(originalRules);
+                afterRules.add(added);
+                assertThat(rules.find()).containsExactlyInAnyOrderElementsOf(afterRules);
+                assertThat(subscriptions.find()).containsExactlyInAnyOrderElementsOf(originalSubscriptions);
+                assertThat(f.configuration.configurationRevision()).isEqualTo(revision + 1);
+                assertThat(SystemCollections.VALIDATION_SUCCESS_HANDOFFS.on(f.configDb).countDocuments()).isOne();
+                var after = f.configSchema();
+                assertThat(MongoConfigurationDomain.prepareValidationAlerts(f.settings, "cluster", "installation", mode, operation)).isEqualTo(ready);
+                assertThat(f.configSchema()).isEqualTo(after);
+                assertThat(rules.find()).containsExactlyInAnyOrderElementsOf(afterRules);
+                assertThat(f.configuration.configurationRevision()).isEqualTo(revision + 1);
+            }
+        }
+    }
+
+    @Test void successHandoffUpgradeRefusesForeignDefaultNameAndIdWithoutWrites() {
+        try (var f = new Fixture(0)) {
+            var original = f.configuration.bindings().cachePreparation().orElseThrow();
+            f.configuration.prepareInitialValidationSchema(original, f.cache, () -> {});
+            f.configuration.bindings().complete(f.configuration.bindings().load().orElseThrow().setup());
+            var scope = new AlarmKey.Scope("installation", "cluster");
+            var at = Instant.parse("2026-12-05T08:00:00Z");
+            var template = MongoAlertConfigurationStore.initialRules(scope, Deployment.ON_PREM, at).stream()
+                    .filter(rule -> rule.typeId().equals("validation.failed")).findFirst().orElseThrow();
+            var rules = SystemCollections.ALERT_RULES.on(f.configDb);
+            for (String id : List.of("custom-validation-rule", "builtin-validation.failed")) {
+                var identity = AlertConfiguration.Identity.create(AlertConfiguration.Kind.RULE, scope, id);
+                var header = AlertConfiguration.Header.create(identity, Deployment.ON_PREM, at, "administrator");
+                var foreign = new AlertConfiguration.Rule(header, template.name(), template.typeId(), template.typeVersion(),
+                        template.resources(), template.parameters(), null, true, null);
+                var row = MongoAlertConfigurationCodec.write(foreign, 0);
+                rules.insertOne(row);
+                var before = f.configSchema();
+                var revision = f.configuration.configurationRevision();
+                assertThatThrownBy(() -> MongoConfigurationDomain.prepareValidationAlerts(f.settings, "cluster", "installation",
+                        StorageBinding.Mode.OP, UUID.randomUUID())).isInstanceOfSatisfying(TapstateException.class,
+                        refusal -> assertThat(refusal.args()).containsEntry("field", "alert-rule-ownership"));
+                assertThat(f.configSchema()).isEqualTo(before);
+                assertThat(f.configuration.configurationRevision()).isEqualTo(revision);
+                assertThat(rules.find()).containsExactly(row);
+                assertThat(f.configDb.listCollectionNames()).doesNotContain(SystemCollections.VALIDATION_SUCCESS_HANDOFFS.collectionName());
+                rules.deleteOne(new Document("_id", row.get("_id")));
+            }
+        }
+    }
+
+    @Test void successHandoffIsPreparedBeforeAnOriginalInstallationCompletes() {
+        try (var f = new Fixture(0)) {
+            var original = f.configuration.bindings().cachePreparation().orElseThrow();
+            f.configuration.prepareInitialValidationSchema(original, f.cache, () -> {});
+            f.configuration.prepareInitialValidationAlertHandoff(original, () -> {});
+            var expected = new MongoConfigurationDomain.ValidationSuccessHandoffStatus(
+                    MongoConfigurationDomain.initialValidationSchemaOperation(original), true);
+            assertThat(MongoConfigurationDomain.inspectValidationSuccessHandoff(f.settings, "cluster")).isEqualTo(expected);
+            var rules = SystemCollections.ALERT_RULES.on(f.configDb).find().into(new ArrayList<>());
+            assertThat(rules).extracting(row -> row.get("body", Document.class).getString("typeId"))
+                    .containsExactlyInAnyOrder("validation.failed", "cluster.engine-unavailable");
+            f.configuration.prepareInitialValidationAlertHandoff(original, () -> {});
+            f.configuration.bindings().complete(f.configuration.bindings().load().orElseThrow().setup());
+            assertThat(SystemCollections.ALERT_RULES.on(f.configDb).find()).containsExactlyInAnyOrderElementsOf(rules);
+        }
+    }
+
+    private static AlertConfiguration.Rule changedRule(AlertConfiguration.Rule template, String name, boolean enabled,
+            boolean retired, Instant at) {
+        var header = retired ? template.header().retire(at.plusSeconds(1), "administrator")
+                : template.header().next(at.plusSeconds(1), "administrator");
+        return new AlertConfiguration.Rule(header, name, template.typeId(), template.typeVersion(),
+                template.resources(), template.parameters(), template.severityOverride(), enabled, template.metric());
     }
 
     private static <T> T handoffTransaction(Fixture f, java.util.function.Function<com.mongodb.client.ClientSession, T> action) {

@@ -129,7 +129,14 @@ final class MongoValidationSuccessHandoffStore {
 
     /** Reuses the original CONFIG permission's writable transaction. */
     boolean reserveIfPrepared(ClientSession session, Start original, CacheBusinessScope scope) {
-        if (!enabled(session)) return false;
+        return reserveIfPrepared(session, original, scope, false);
+    }
+
+    boolean reserveIfPrepared(ClientSession session, Start original, CacheBusinessScope scope, boolean required) {
+        if (!enabled(session)) {
+            if (required) throw MongoValidationSchema.refused();
+            return false;
+        }
         return reserve(session, original, scope);
     }
 

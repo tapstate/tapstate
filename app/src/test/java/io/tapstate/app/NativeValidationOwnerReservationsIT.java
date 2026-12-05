@@ -511,12 +511,24 @@ class NativeValidationOwnerReservationsIT {
         }
         Fixture(int maxPipelines,int maxOperations,LongSupplier handoffClock,boolean peers,Duration ownerTtl,int cooperativeThreads,boolean handoff,StorageBinding.Mode mode){
             String clusterId=mode==StorageBinding.Mode.CLOUD?"012345678901234567890123":"cluster";
-            configuration=MongoConfigurationBootstrap.prepare(settings,clusterId,"installation","setup",1);
+            String installation = mode == StorageBinding.Mode.CLOUD ? "cloud-" + clusterId : "installation";
+            if (handoff) {
+                var deployment = mode == StorageBinding.Mode.CLOUD
+                        ? io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED
+                        : io.tapstate.core.alerting.AlertChannelPolicy.Deployment.ON_PREM;
+                var scope = new io.tapstate.core.alerting.AlarmKey.Scope(
+                        mode == StorageBinding.Mode.CLOUD ? "111111111111111111111111" : installation, clusterId);
+                configuration = MongoConfigurationBootstrap.prepareWithAlerts(settings, clusterId, installation, "setup", 1, scope, deployment);
+                raw.getDatabase(configName).getCollection("alert_rules").deleteMany(new org.bson.Document("body.typeId",
+                        new org.bson.Document("$in", List.of("validation.failed", "cluster.engine-unavailable"))));
+            } else {
+                configuration = MongoConfigurationBootstrap.prepare(settings, clusterId, installation, "setup", 1);
+            }
             task=new ValidationReportAdmission.Task(clusterId,"flow","task",UUID.randomUUID());
             this.ownerTtl=ownerTtl;
             this.maxPipelines = maxPipelines; this.maxOperations = maxOperations;
             this.handoffClock = handoffClock;
-            var binding = configuration.bindings().commitWithFirstCache(new StorageSetupScope(clusterId, "installation", "setup", 1), mode, endpoint,
+            var binding = configuration.bindings().commitWithFirstCache(new StorageSetupScope(clusterId, installation, "setup", 1), mode, endpoint,
                     new SourceResource(StorageBinding.defaultSourceId(mode), null, "mongodb", Map.of("uri", "mongodb://business.invalid/target"), null, null, null, null));
             scope = binding.preparation().businessScope(); cache.prepareFirstAuth(binding.firstCreation().orElseThrow()); cache.prepareInitialBusiness(binding.preparation(), () -> {});
             if(mode==StorageBinding.Mode.CLOUD)configuration.artifacts().create(
@@ -526,7 +538,12 @@ class NativeValidationOwnerReservationsIT {
             configuration.artifacts().create(new PipelineResource("flow", null, List.of(SourceRef.spec("input", false)), null, null,
                     new ServeBlock.Inline("serving", FromRef.literal("orders"), List.of(new SyncElement("out", "views", null, null, null)), null, null), null, null));
             try (var schema = MongoConfigurationDomain.prepareValidationSchema(settings, clusterId, UUID.randomUUID())) { schema.prepareCache(cache); while (!schema.advance(20).ready()) {} }
-            if(handoff)MongoConfigurationDomain.prepareValidationSuccessHandoff(settings,clusterId,UUID.randomUUID());
+            if (handoff) {
+                configuration.bindings().complete(binding.binding().setup());
+                var prepared = MongoConfigurationDomain.prepareValidationAlerts(settings, clusterId, installation, mode, UUID.randomUUID());
+                assertThat(prepared.ready()).isTrue();
+                configuration.requireValidationHandoffOnAdmission();
+            }
             long nodeAskedAt = System.nanoTime();
             node = cache.workloadClaims(scope).acquire(new WorkloadClaimKey(clusterId, WorkloadClaimType.NODE_SESSION, "node"), new WorkloadOwner("node", "boot"), 1, Duration.ofMinutes(5)).claim();
             var config = new Config().setClusterName("native-owner-" + suffix); config.getJetConfig().setEnabled(true).setCooperativeThreadCount(cooperativeThreads);

@@ -84,6 +84,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     private final int installedSchemaVersion;
     private final boolean openedWithAiOnlySchema;
     private MongoValidationPreparations validationPreparations;
+    private volatile boolean requireValidationHandoff;
     private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
     private record VerifiedAlertSchema(Document marker, long verifiedAt) {}
     // Verification replaces the whole snapshot. Readers only compare the published BSON marker.
@@ -460,9 +461,31 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     }
 
     /** Offline preparation after the installation owner stops and isolates the original writers. */
-    public static ValidationSuccessHandoffStatus prepareValidationSuccessHandoff(MongoConnectionSettings settings,
+    static ValidationSuccessHandoffStatus prepareValidationSuccessHandoff(MongoConnectionSettings settings,
             String clusterId, java.util.UUID operationId) {
-        return MongoValidationSuccessHandoffPreparation.prepare(settings, clusterId, operationId);
+        return MongoValidationSuccessHandoffPreparation.prepare(settings, clusterId, operationId, null, null);
+    }
+
+    /** Offline maintenance with the original installation and deployment binding. */
+    public static ValidationSuccessHandoffStatus prepareValidationAlerts(MongoConnectionSettings settings,
+            String clusterId, String installationId, io.tapstate.spi.store.StorageBinding.Mode mode, java.util.UUID operationId) {
+        return MongoValidationSuccessHandoffPreparation.prepare(settings, clusterId, operationId,
+                Objects.requireNonNull(installationId), Objects.requireNonNull(mode));
+    }
+
+    /** The server requires the prepared capability before admitting any new FULL permission. */
+    public void requireValidationHandoffOnAdmission() {
+        requireOpen();
+        requireValidationHandoff = true;
+    }
+
+    /** Original setup only, before releasing the first business runtime. */
+    public void prepareInitialValidationAlertHandoff(CachePreparation original, Runnable active) {
+        requireOpen();
+        bindings.requireOriginalInitialPreparation(original);
+        var budget = new MongoReadBudget(connection.configurationSettings().serverSelectionTimeout());
+        new MongoValidationSuccessHandoffPreparation(connection, clusterId, budget).prepareInitial(
+                bindings, original, initialValidationSchemaOperation(original), () -> { requireOpen(); active.run(); });
     }
 
     public record ValidationSuccessCompletion(String key, io.tapstate.spi.store.ValidationReportAdmission.Start original,
@@ -2112,13 +2135,15 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             return Optional.of(new CountHandles(
                     new MongoValidationResultStore(client, database, configuration.clusterId, this::requireOpen,
                             new MongoValidationPreparations.Authority(original)),
-                    new MongoValidationAdmissionStore(client, database, configuration.clusterId, this::requireOpen, authority),
+                    new MongoValidationAdmissionStore(client, database, configuration.clusterId, this::requireOpen, authority,
+                            configuration.requireValidationHandoff),
                     cache.validationControlHandle(authority, local)));
         }
         public io.tapstate.spi.store.ValidationRunHistory history() { requireOpen(); return cache.validationHistory(original, local); }
         public io.tapstate.spi.store.ValidationReportAdmission admissions() {
             requireCurrent(); return new MongoValidationAdmissionStore(configuration.connection.client(), configuration.connection.database(), configuration.clusterId,
-                    () -> { configuration.requireOpen(); local.run(); }, new MongoValidationPreparations.Authority(original, countOwner));
+                    () -> { configuration.requireOpen(); local.run(); }, new MongoValidationPreparations.Authority(original, countOwner),
+                    configuration.requireValidationHandoff);
         }
         public io.tapstate.spi.store.ValidationResultStore results() {
             requireCurrent(); return new MongoValidationResultStore(configuration.connection.client(), configuration.connection.database(), configuration.clusterId,

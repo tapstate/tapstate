@@ -53,7 +53,7 @@ class NativeValidationReportHistoryIT {
             try(var material=new AlertStore.PrivateMaterial(null,AlertDeliveryNetworkIT.pem,endpoint)){
                 assertThat(store.saveReceiver(null,receiver,material,false,management)).isEqualTo(AlertStore.Outcome.STAGED);
             }
-            eventRoute(store,scope,management,clock,"explicit-success","webhook",List.of(identity));
+            var route = eventRoute(store,scope,management,clock,"explicit-success","webhook",List.of(identity));
             var accepted=f.owners.reserve(f.request("FULL",1));
             assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
             var access=f.configuration.loadValidationAccess("flow",f.scope,f.cache,()->{});
@@ -76,8 +76,24 @@ class NativeValidationReportHistoryIT {
                 assertThat(store.intent(planned,null).orElseThrow().value().state().summary()).isEqualTo(DeliveryEvidence.Outcome.ACCEPTED);
                 assertThat(received).singleElement().satisfies(payload->assertThat(payload).contains("validation.succeeded",
                         completion.original().run().runId(),"flow","task",completion.completedAt().toString()));
+                assertThat(store.saveDefinition(route, route.retire(clock.instant(), management.subject()), management))
+                        .isEqualTo(AlertStore.Outcome.STAGED);
+                var unmatched = ended(f, access, accepted.owner(), f.task, 1, 2);
+                f.configuration.reconcileValidationSuccessHandoffs(f.cache, f.scope, null, 8, active);
+                var zero = f.configuration.validationSuccessCompletions(null, 8).getFirst();
+                assertThat(zero.original()).isEqualTo(unmatched.admission());
+                var current = store.planning();
+                assertThat(ValidationEventPlanner.freeze(current, successEvent(zero), null, clock, AlertRetentionPolicy.defaults(deployment)))
+                        .isEmpty();
+                assertThat(store.freezeValidationHandoff(zero.original(), zero.completedAt(), current.version(), List.of(), List.of()))
+                        .isTrue();
+                assertThat(store.validationHandoff(zero.original(), zero.completedAt())).hasValueSatisfying(progress ->
+                        assertThat(progress.complete()).isTrue());
+                f.configuration.releaseValidationSuccessHandoff(f.cache, f.scope, zero, active);
                 worker.tick();
+                AlertDeliveryRuntimeIT.settled(worker);
                 assertThat(received).hasSize(1);
+                assertThat(f.raw.getDatabase(f.configName).getCollection("alert_delivery_intents").countDocuments()).isOne();
                 assertThat(f.raw.getDatabase(f.configName).getCollection("alert_episodes").countDocuments()).isZero();
             }
         }finally{server.stop(0);}

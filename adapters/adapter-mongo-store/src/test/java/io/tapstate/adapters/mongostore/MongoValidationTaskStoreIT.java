@@ -1221,6 +1221,40 @@ class MongoValidationTaskStoreIT {
     }
 
 
+    @Test void successHandoffRequiredByServerRefusesUnpreparedFullWithoutRejectingIncremental() {
+        try (var f = new Fixture()) {
+            f.configuration.requireValidationHandoffOnAdmission();
+            var owner = handoffOwner(f, false);
+            var due = java.time.Instant.parse("2026-11-01T00:01:00Z");
+            var dueSettings = new Full(ValidationMethod.COUNT, 1,
+                    new ValidationSchedule.Interval(1, ValidationSchedule.Unit.MINUTES, due.minusSeconds(60), "UTC"), true, 1);
+            var task = handoffTask(f, dueSettings);
+            var manual = owner.start(task, "manual", ValidationMode.FULL);
+            var scheduled = new ValidationReportAdmission.Start(manual.task(), manual.configurationRevision(), manual.sequence(),
+                    ValidationScheduleIdentity.command("cluster", "flow", task.task().taskId(), task.task().generation(), task.revision(), due).toString(),
+                    owner.start(task, "scheduled", ValidationMode.FULL).run());
+            var run = owner.run(task, "atomic");
+            var admissions = owner.access().admissions();
+            var version = f.configuration.configurationRevision();
+            var before = f.document(task.task());
+            for (Runnable attempt : List.<Runnable>of(() -> admissions.reserve(manual),
+                    () -> admissions.reserveScheduled(scheduled, due, intervalCalculator()),
+                    () -> admissions.reserveAndOpen(new ValidationReportAdmission.Open(run.admission(), run.snapshot())))) {
+                assertThatThrownBy(attempt::run).isInstanceOfSatisfying(TapstateException.class,
+                        refusal -> assertThat(refusal.code()).isEqualTo(StoreError.INITIALIZATION_REFUSED));
+            }
+            assertThat(f.document(task.task())).isEqualTo(before);
+            assertThat(f.configuration.configurationRevision()).isEqualTo(version);
+            assertThat(SystemCollections.VALIDATION_REPORTS.on(f.configDb).countDocuments()).isZero();
+            assertThat(f.configDb.listCollectionNames()).doesNotContain(SystemCollections.VALIDATION_SUCCESS_HANDOFFS.collectionName());
+
+            var incremental = f.create(f.denseComparison("flow", 4));
+            assertThat(f.tasks.create(incremental)).isEqualTo(Write.APPLIED);
+            var admitted = owner.start(f.read(incremental.task()), "incremental", ValidationMode.INCREMENTAL);
+            assertThat(admissions.reserve(admitted)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+        }
+    }
+
     @Test void successHandoffCapacityRefusesAllFullEntriesWithoutChangingOriginalConfig() throws Exception {
         try (var f = new Fixture(); var workers = Executors.newFixedThreadPool(2)) {
             var original = handoffOwner(f);

@@ -41,25 +41,32 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
     private final MongoCollection<Document> reports;
     private final MongoValidationPreparations.Authority validation;
     private final MongoCacheRecoveryStore.ValidationClosure recovery;
+    private final boolean requireValidationHandoff;
 
     MongoValidationAdmissionStore(MongoClient client, MongoDatabase database, String clusterId, Runnable requireActive) {
         this(client, database, clusterId, requireActive, null);
     }
     MongoValidationAdmissionStore(MongoClient client, MongoDatabase database, String clusterId, Runnable requireActive,
             MongoValidationPreparations.Authority validation) {
-        this(client, database, clusterId, requireActive, validation, null);
+        this(client, database, clusterId, requireActive, validation, false);
+    }
+    MongoValidationAdmissionStore(MongoClient client, MongoDatabase database, String clusterId, Runnable requireActive,
+            MongoValidationPreparations.Authority validation, boolean requireValidationHandoff) {
+        this(client, database, clusterId, requireActive, validation, null, requireValidationHandoff);
     }
     private MongoValidationAdmissionStore(MongoClient client, MongoDatabase database, String clusterId, Runnable requireActive,
-            MongoValidationPreparations.Authority validation, MongoCacheRecoveryStore.ValidationClosure recovery) {
+            MongoValidationPreparations.Authority validation, MongoCacheRecoveryStore.ValidationClosure recovery,
+            boolean requireValidationHandoff) {
         this.client = Objects.requireNonNull(client); this.database = Objects.requireNonNull(database);
         this.clusterId = Objects.requireNonNull(clusterId); this.requireActive = Objects.requireNonNull(requireActive);
         tasks = SystemCollections.VALIDATION_TASKS.on(database); reports = SystemCollections.VALIDATION_REPORTS.on(database);
         this.validation = validation;
         this.recovery = recovery;
+        this.requireValidationHandoff = requireValidationHandoff;
     }
     static MongoValidationAdmissionStore forRecovery(MongoClient client, MongoDatabase database, String clusterId, Runnable requireActive,
             MongoCacheRecoveryStore.ValidationClosure original) {
-        return new MongoValidationAdmissionStore(client, database, clusterId, requireActive, null, Objects.requireNonNull(original));
+        return new MongoValidationAdmissionStore(client, database, clusterId, requireActive, null, Objects.requireNonNull(original), false);
     }
 
     Optional<Long> fullRecoveryFloor(Task task, Long scheduleRevision) {
@@ -407,8 +414,10 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 // forces a retry of these exact pins instead of admitting a stale snapshot.
                 ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(database), client);
             }
-            if (validation != null && start.run().mode() == ValidationMode.FULL)
-                new MongoValidationSuccessHandoffStore(database, clusterId).reserveIfPrepared(session, start, validation.subject().scope());
+            if (validation != null && start.run().mode() == ValidationMode.FULL) {
+                new MongoValidationSuccessHandoffStore(database, clusterId)
+                        .reserveIfPrepared(session, start, validation.subject().scope(), requireValidationHandoff);
+            }
             var next = new Document("nextStartSequence", start.sequence() + 1)
                     .append("permission", new Document("sequence", start.sequence())
                             .append("phase", snapshot == null ? "OPEN" : "BORN").append("identity", identity(start)));

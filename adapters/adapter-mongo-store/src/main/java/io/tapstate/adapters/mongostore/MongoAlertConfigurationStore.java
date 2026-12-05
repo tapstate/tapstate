@@ -6,6 +6,10 @@ import com.mongodb.client.MongoCollection;
 import io.tapstate.core.alerting.AlarmKey;
 import io.tapstate.core.alerting.AlarmTypeCatalog;
 import io.tapstate.core.alerting.AlertConfiguration;
+import io.tapstate.core.alerting.AlertChannelPolicy.Deployment;
+import io.tapstate.spi.store.StorageBinding;
+import java.time.Instant;
+import java.util.ArrayList;
 import io.tapstate.core.alerting.AlertConfiguration.Definition;
 import io.tapstate.core.alerting.AlertConfiguration.Kind;
 import io.tapstate.core.alerting.AlertReceiver;
@@ -25,6 +29,9 @@ import org.bson.Document;
 final class MongoAlertConfigurationStore {
     static final List<SystemCollections> COLLECTIONS = List.of(SystemCollections.ALERT_RULES,
             SystemCollections.ALERT_RECEIVERS, SystemCollections.ALERT_SUBSCRIPTIONS, SystemCollections.ALERT_SILENCES);
+
+    private static final String BUILTIN_CREATOR = "system:cluster-initialization";
+    private static final List<String> VALIDATION_ALERTS = List.of("validation.failed", "cluster.engine-unavailable");
 
     enum Stage { STAGED, UNCHANGED, CONFLICT }
     private final MongoDatabase configuration;
@@ -70,14 +77,14 @@ final class MongoAlertConfigurationStore {
                 "validation.failed", "Validation failed");
         return catalog.types().stream().filter(type -> type.kind()==io.tapstate.core.alerting.AlarmTypeCatalog.Kind.STATEFUL).map(type -> {
             var identity = AlertConfiguration.Identity.create(Kind.RULE, scope, "builtin-" + type.id());
-            var header = AlertConfiguration.Header.create(identity, deployment, at, "system:cluster-initialization");
+            var header = AlertConfiguration.Header.create(identity, deployment, at, BUILTIN_CREATOR);
             return new AlertConfiguration.Rule(header, Objects.requireNonNull(names.get(type.id()), "initial rule name"), type.id(), type.version(),
                     new AlertConfiguration.Resources(type.resourceKinds(), true, java.util.Set.of()),
                     Map.of(), null, type.enabledByDefault(), null).validated(catalog);
         }).toList();
     }
 
-    /** Called only inside the original CONFIG identity-creation transaction, never on reopen. */
+    /** Called only by original setup or explicit same-transaction enrollment of missing built-ins. */
     static void initializeRules(ClientSession session, MongoDatabase database, List<AlertConfiguration.Rule> rules) {
         if (rules.isEmpty()) return;
         var store = new MongoAlertConfigurationStore(database, rules.getFirst().header().identity().scope(),
@@ -87,6 +94,52 @@ final class MongoAlertConfigurationStore {
                 throw new IllegalStateException("a fresh CONFIG transaction already contains an initial rule");
             }
         }
+    }
+
+    static List<AlertConfiguration.Rule> missingValidationRules(ClientSession session, MongoDatabase database,
+            StorageBinding binding, Instant at) {
+        var rows = SystemCollections.ALERT_RULES.on(database);
+        var setup = binding.setup();
+        var deployment = binding.mode() == StorageBinding.Mode.OP ? Deployment.ON_PREM : Deployment.CLOUD_MANAGED;
+        String authority = setup.installationId();
+        if (deployment == Deployment.CLOUD_MANAGED) {
+            // Any retained system rule can prove the original organization, even after another
+            // default was retired and cleaned up. Conflicting organizations require investigation.
+            var stableIds = io.tapstate.core.alerting.BuiltinAlarmTypes.catalog().types().stream()
+                    .filter(type -> type.kind() == AlarmTypeCatalog.Kind.STATEFUL)
+                    .map(type -> "builtin-" + type.id()).toList();
+            var originals = rows.find(session, new Document("_id.clusterId", setup.clusterId())
+                    .append("_id.id", new Document("$in", stableIds)).append("createdBy", BUILTIN_CREATOR)
+                    .append("deployment", deployment.name())).limit(stableIds.size() + 1).into(new ArrayList<>());
+            if (originals.isEmpty() || originals.size() > stableIds.size())
+                throw MongoValidationSchema.unreadable("alert-rule-authority");
+            authority = originals.getFirst().get("_id", Document.class).getString("authorityId");
+            var originalScope = new AlarmKey.Scope(authority, setup.clusterId());
+            for (var row : originals) {
+                var key = row.get("_id", Document.class);
+                if (!authority.equals(key.get("authorityId"))) throw MongoValidationSchema.unreadable("alert-rule-authority");
+                MongoAlertConfigurationCodec.read(Kind.RULE, originalScope, key.getString("id"), row);
+            }
+        }
+        var scope = new AlarmKey.Scope(authority, setup.clusterId());
+        var catalog = io.tapstate.core.alerting.BuiltinAlarmTypes.catalog();
+        var store = new MongoAlertConfigurationStore(database, scope, catalog, () -> {});
+        var missing = new ArrayList<AlertConfiguration.Rule>(VALIDATION_ALERTS.size());
+        for (var candidate : initialRules(scope, deployment, at)) {
+            if (!VALIDATION_ALERTS.contains(candidate.typeId())) continue;
+            String id = candidate.header().identity().id();
+            var existing = store.load(session, Kind.RULE, id);
+            if (existing.isPresent()) {
+                var rule = (AlertConfiguration.Rule) existing.orElseThrow().definition();
+                if (!BUILTIN_CREATOR.equals(rule.header().createdBy()) || deployment != rule.header().deployment()) throw MongoValidationSchema.unreadable("alert-rule-ownership");
+            }
+            var nameCollision = rows.find(session, new Document("_id.clusterId", scope.clusterId())
+                    .append("_id.authorityId", scope.authorityId()).append("_id.id", new Document("$ne", id))
+                    .append("body.name", candidate.name())).projection(new Document("_id", 1)).first();
+            if (nameCollision != null) throw MongoValidationSchema.unreadable("alert-rule-ownership");
+            if (existing.isEmpty()) missing.add(candidate);
+        }
+        return List.copyOf(missing);
     }
 
     Optional<MongoAlertConfigurationCodec.Stored> load(ClientSession session, Kind kind, String id) {
