@@ -1882,6 +1882,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.APublishedModelAgreesWithTheStartedMapIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: B-CORE, L3 product gap. Published Map output, authenticated model query, start pin and written target must agree for the same captured source model."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.AQuietNestTableResumesAfterRestartIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aQuietTablesFirstChangeReachesTheNestAfterServerRestart"
@@ -3246,6 +3252,13 @@
       "example": "examples/a-large-recompute-finishes-after-the-input-stops/spec.e2e.yml",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended combination, boundary or failure contract. - cdc: { shop_db.customers: { update: { where: { id: 1 }, set: { name: adelaide } } } }"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-map-renames-an-order-key/spec.e2e.yml",
+      "nightly": "basic",
+      "reason": "R-BASIC: The shared Map graph renames the order key and writes the final field values without leaving the original id field."
     },
     {
       "module": "e2e",

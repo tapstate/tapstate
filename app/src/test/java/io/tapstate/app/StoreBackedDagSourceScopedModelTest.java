@@ -6,8 +6,12 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.ParallelismBudget;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.FromClause;
+import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.Step;
+import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.runtime.engine.SinkAckFactory;
 import io.tapstate.runtime.engine.nest.NestSettings;
@@ -17,6 +21,7 @@ import io.tapstate.spi.store.*;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -32,6 +37,76 @@ class StoreBackedDagSourceScopedModelTest {
     private static final PipelineIntentScope SCOPE = new PipelineIntentScope("cluster-a", 1, "cache-a", "p", 7);
     private static final WorkloadClaimFence ORIGINAL = new WorkloadClaimFence(
             new WorkloadClaimKey("cluster-a", WorkloadClaimType.PIPELINE_ACTUATION, "p"), new WorkloadOwner("node-a", "boot-a"), 3, 0, 1);
+
+    @Test
+    void publicationUsesCapturedModelsAndLeavesOnlyTheMissingBranchUnresolved() {
+        var f = fixture(false);
+        var pending = new SourceResource("pending", null, "mysql", Map.of("host", "h"),
+                io.tapstate.core.model.SourceMode.CDC, List.of(io.tapstate.core.model.TableRef.literal("pending_orders")), null, null);
+        var old = f.pipeline;
+        var transforms = new ArrayList<>(old.transforms());
+        transforms.add(io.tapstate.core.model.Step.inline("waiting",
+                io.tapstate.core.model.FromClause.list(io.tapstate.core.model.FromRef.literal("pending.pending_orders")),
+                new io.tapstate.core.model.TransformBody.Filter("true"), null));
+        var pipeline = new PipelineResource("p", null,
+                List.of(io.tapstate.core.model.SourceRef.bare("src"), io.tapstate.core.model.SourceRef.bare("pending")),
+                transforms, null, old.serve(), null, null);
+        var definitions = new java.util.LinkedHashMap<String, io.tapstate.core.model.Resource>();
+        f.store.artifacts().list().forEach(resource -> definitions.put(resource.id(), resource));
+        definitions.put("p", pipeline);
+        definitions.put("pending", pending);
+        var captured = new io.tapstate.control.core.SchemaDerivation.PublishedInputs(definitions,
+                Map.of("src", f.store.schemas().get("src"), "pending", Optional.empty()), Optional.empty());
+        var guarded = mock(StorePort.class, org.mockito.AdditionalAnswers.delegatesTo(f.store));
+        org.mockito.Mockito.doThrow(new AssertionError("publication must use captured source models")).when(guarded).schemas();
+        var source = new StoreBackedDagSource(guarded, f.source.sinkWriterBinder());
+
+        source.recordPublishedModels("p", captured, f.views.models);
+
+        assertThat(f.views.models.latest("p", "original_step")).get()
+                .satisfies(model -> assertThat(model.schema()).containsOnlyKeys("id", "customer_ref"));
+        assertThat(f.views.models.latest("p", "waiting")).isEmpty();
+        assertThat(f.views.models.latest("p", "pending.pending_orders")).isEmpty();
+        assertThat(f.store.derivedSchemas().latest("p", "original_step")).isEmpty();
+        org.mockito.Mockito.verify(guarded, org.mockito.Mockito.never()).schemas();
+    }
+
+    @Test
+    void publicationRefreshesSupportedBranchesOfAStoredJoinThatReadsAStep() {
+        var f = fixture(true);
+        var supportedJoin = (Step.Inline) f.pipeline.transforms().getFirst();
+        var filtered = Step.inline("filtered", FromClause.list(FromRef.literal("src.orders")),
+                new TransformBody.Filter("true"), null);
+        var legacyJoin = Step.inline("legacy_join", FromClause.aliases(Map.of(
+                "o", FromRef.literal("filtered"), "c", FromRef.literal("customers"))), supportedJoin.body(), null);
+        var dependent = Step.inline("legacy_dependent", FromClause.list(FromRef.literal("legacy_join")),
+                new TransformBody.Filter("true"), null);
+        var transforms = new ArrayList<>(f.pipeline.transforms());
+        transforms.addAll(List.of(filtered, legacyJoin, dependent));
+        var stored = new PipelineResource("p", null, f.pipeline.sources(), transforms,
+                null, f.pipeline.serve(), null, null);
+        f.store.artifacts().save(stored);
+        var definitions = new LinkedHashMap<String, io.tapstate.core.model.Resource>();
+        f.store.artifacts().list().forEach(resource -> definitions.put(resource.id(), resource));
+        var captured = new io.tapstate.control.core.SchemaDerivation.PublishedInputs(definitions,
+                Map.of("src", f.store.schemas().get("src"), "customers_src", f.store.schemas().get("customers_src")),
+                Optional.empty());
+
+        f.source.recordPublishedModels("p", captured, f.store.derivedSchemas());
+
+        assertThat(f.store.derivedSchemas().latest("p", "filtered")).get()
+                .satisfies(model -> assertThat(model.schema()).containsOnlyKeys("id", "customer_ref"));
+        assertThat(f.store.derivedSchemas().latest("p", "after_join")).get()
+                .satisfies(model -> assertThat(model.schema()).containsOnlyKeys("order_id", "customer_name"));
+        assertThat(f.store.derivedSchemas().latest("p", "legacy_join")).isEmpty();
+        assertThat(f.store.derivedSchemas().latest("p", "legacy_dependent")).isEmpty();
+        assertThatThrownBy(() -> f.source.prepareStart("p", "default").plan().build(new ExecutionFence(SCOPE, advance(1))))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ActuationError.JOIN_INPUT_NOT_A_TABLE);
+                    assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(
+                            Map.of("step", "legacy_join", "alias", "o", "ref", "filtered"));
+                });
+    }
 
     @Test void actualSourceJoinStepRecordsAndPinsUseOnlyTheAdvancedOriginalPass() {
         var f = fixture(true); var pass = f.pass(() -> {});

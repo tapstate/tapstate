@@ -12,6 +12,7 @@ import io.tapstate.spi.store.RateHistoryStore;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +45,9 @@ public final class RateSampler {
     private static final String DRIVEN = "recordCount";
     private static final String LAG_PREFIX = "lag.";
     private static final String RECORDS_FACT = "tapstate.pipeline.records";
+    private static final String RECORDS_OUT = "records.out";
+    private static final String BYTES_OUT = "bytes.out";
+    private static final Set<String> OUTPUT_COUNTERS = Set.of(RECORDS_OUT, BYTES_OUT);
 
     private final RateHistoryStore history;
     private final Duration interval;
@@ -196,15 +200,23 @@ public final class RateSampler {
         }
         Instant since = countingSince(observation.facts());
         if (since == null && startupEvidence != null && startupEvidence.zeroAt() != null
-                && !counters.containsKey("records.out") && !counters.containsKey("bytes.out")) {
-            counters.put("records.out", 0L);
-            counters.put("bytes.out", 0L);
+                && Collections.disjoint(OUTPUT_COUNTERS, counters.keySet())) {
+            counters.put(RECORDS_OUT, 0L);
+            counters.put(BYTES_OUT, 0L);
         }
         if (counters.isEmpty() && lag.isEmpty()) {
             return null;
         }
         return new RateSample(observation.pipelineId(), observation.observedAt(), counters, lag,
                 since, startupEvidence);
+    }
+
+    /** A confirmed output sample for the same cumulative series used by ordinary observations. */
+    public static RateSample outputBoundary(String pipeline, Instant at, Instant countingSince,
+            RateSample.StartupEvidence evidence, long rows, long bytes, CdcDeliveryTotals cdc) {
+        return new RateSample(pipeline, at, Map.of(RECORDS_OUT, rows, BYTES_OUT, bytes,
+                CdcDeliveryTotals.COUNT_METRIC, cdc.count(), CdcDeliveryTotals.TOTAL_MILLIS_METRIC, cdc.totalMillis()),
+                Map.of(), countingSince, evidence);
     }
 
     /**
