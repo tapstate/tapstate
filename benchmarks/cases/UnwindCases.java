@@ -4,7 +4,7 @@ import io.tapstate.benchmarks.PerfCase;
 
 @PerfCase(
         id = "unwind.snapshot.basic.small",
-        version = 1,
+        version = 2,
         description = "Expand four distinct items per input row.",
         group = "unwind",
         operators = {"unwind"},
@@ -22,7 +22,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "unwind.snapshot.basic.standard",
-        version = 1,
+        version = 2,
         description = "Expand four distinct items per input row.",
         group = "unwind",
         operators = {"unwind"},
@@ -40,7 +40,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "unwind.snapshot.basic.wide",
-        version = 1,
+        version = 2,
         description = "Expand four distinct items per input row.",
         group = "unwind",
         operators = {"unwind"},
@@ -58,7 +58,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "unwind.snapshot.basic.large",
-        version = 1,
+        version = 2,
         description = "Expand four distinct items per input row.",
         group = "unwind",
         operators = {"unwind"},
@@ -76,7 +76,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "unwind.live.basic.standard",
-        version = 1,
+        version = 2,
         description = "Measure event-to-acknowledgement latency for unwind with live insert, update and delete.",
         group = "unwind",
         operators = {"unwind"},
@@ -94,7 +94,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "unwind.backlog.basic.standard",
-        version = 1,
+        version = 2,
         description = "Measure catch-up for unwind against a fixed insert, update and delete backlog.",
         group = "unwind",
         operators = {"unwind"},

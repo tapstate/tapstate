@@ -1,0 +1,276 @@
+package io.tapstate.e2e;
+
+import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.common.JsonReader;
+import io.tapstate.core.common.JsonWriter;
+import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.runtime.scheduler.CaptureMeasurements;
+import io.tapstate.spi.store.StorageBinding;
+import io.tapstate.testsupport.RequiresDocker;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+import org.bson.Document;
+import org.bson.types.ObjectId;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+@RequiresDocker
+class ValidationAdmissionKeepsPipelineObservationIT {
+    private static final String PIPELINE = "validation_flow";
+    private static final List<String> TABLES = List.of("orders", "customers", "order_items");
+    private static final Duration WAIT = Duration.ofSeconds(25);
+
+    @Test @Timeout(150)
+    void eachValidationMethodLeavesTheOriginalCdcObservationPublishable() throws Exception {
+        RealConnectorGate.require("mongodb");
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String sourceName = "validation_src_" + suffix;
+        String targetName = "validation_tgt_" + suffix;
+        String sourceUri = SharedMongo.replicaSetUrl(sourceName);
+        String targetUri = SharedMongo.replicaSetUrl(targetName);
+        try (var storage = PreparedNativeStore.create(); var mongo = MongoClients.create(sourceUri)) {
+            prepareValidation(storage);
+            var source = mongo.getDatabase(sourceName);
+            var target = mongo.getDatabase(targetName);
+            var ids = TABLES.stream().collect(Collectors.toMap(Function.identity(), table -> new ObjectId()));
+            try (var server = InProcessServer.startPrepared(storage); var http = HttpClient.newHttpClient()) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                TABLES.forEach(table -> source.getCollection(table).insertOne(new Document("_id", ids.get(table)).append("value", 0)));
+                control.apply(Map.of("source.tap.yml", """
+                        version: tapstate/v1
+                        kind: source
+                        id: validation_source
+                        connector: mongodb
+                        config: { isUri: true, uri: "%s" }
+                        mode: cdc
+                        tables: [orders, customers, order_items]
+                        """.formatted(sourceUri), "target.tap.yml", """
+                        version: tapstate/v1
+                        kind: source
+                        id: validation_target
+                        connector: mongodb
+                        config: { isUri: true, uri: "%s" }
+                        """.formatted(targetUri), "pipeline.tap.yml", """
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: validation_flow
+                        source: [{id: validation_source, srs: true}]
+                        settings: {read_mode: snapshot_and_cdc}
+                        serve:
+                          from: [validation_source.orders, validation_source.customers, validation_source.order_items]
+                          sync: [{id: out, source: validation_target, write_mode: upsert}]
+                        """));
+                control.discoverSchema("validation_source", "mongodb", Map.of("isUri", true, "uri", sourceUri));
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                awaitTarget(target, ids, 0);
+                var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(mongo.getDatabase(storage.cacheDatabase()));
+                Await.answered("the first confirmed positions", WAIT, () -> reading(observations)
+                        .filter(frame -> frame.get("positions", Document.class).keySet().containsAll(TABLES)));
+                var execution = Await.answered("the original execution generation", WAIT, () -> control.executionGenerationOf(PIPELINE));
+                var owner = control.pipelineControllerOf(PIPELINE).orElseThrow();
+                var revisions = SystemCollections.CONFIGURATION_VERSION.on(mongo.getDatabase(storage.configurationDatabase()));
+                String token = control.mintToken("write");
+                var endpoint = server.baseUrl();
+                var operations = List.of("COUNT", "UNIQUE_KEY", "FULL_COLUMN").stream()
+                        .map(method -> save(http, endpoint, token, method)).toList();
+                assertThat(server.stopPublishingObservations()).isOne();
+                server.awaitObservationWorkersIdle();
+                int value = 0;
+                for (var operation : operations) {
+                    write(source, ids, ++value);
+                    awaitTarget(target, ids, value);
+                    var prior = reading(observations).orElseThrow().getDate("observedAt");
+                    server.forgetCombinedObservation(PIPELINE);
+                    Map<String, Object> start;
+                    try (var held = new PositionSample(server.observationPublisher())) {
+                        assertThat(server.publishObservationsOnce()).isOne();
+                        assertThat(held.entered.await(WAIT.toSeconds(), TimeUnit.SECONDS)).isTrue();
+                        long before = revisions.find().first().getLong("revision");
+                        start = request(http, endpoint, token, "/api/validation:start", operation);
+                        assertThat(start.get("outcome")).isIn("ACCEPTED", "PENDING");
+                        Await.until("validation admission", WAIT, () -> Boolean.TRUE.equals(request(http, endpoint, token,
+                                "/api/validation:progress", operation).get("admitted")), () -> operation.get("task").toString());
+                        long after = revisions.find().first().getLong("revision");
+                        assertThat(after).isGreaterThan(before);
+                        write(source, ids, ++value);
+                        awaitTarget(target, ids, value);
+                        held.release.countDown();
+                        var positions = held.sample.get(WAIT.toSeconds(), TimeUnit.SECONDS);
+                        assertThat(positions).containsKeys(TABLES.toArray(String[]::new));
+                        var published = Await.answered("the held sample to publish", WAIT, () -> reading(observations)
+                                .filter(frame -> frame.getDate("observedAt").after(prior)));
+                        assertThat(published.get("positions", Document.class)).containsAllEntriesOf(positions);
+                        assertThat(published.get("metrics", Document.class)).doesNotContainKey("reconcileFailuresInARow");
+                        System.out.printf("%s published all three positions at CONFIG revision %d -> %d%n", operation.get("task"), before, after);
+                    }
+                    String report = "/api/pipelines/" + PIPELINE + "/validation-tasks/" + operation.get("task") + "/reports/"
+                            + start.get("run") + "?generation=" + operation.get("taskGeneration") + "&sequence=1";
+                    var result = Await.answered("the completed validation report", WAIT, () ->
+                            Optional.of(request(http, endpoint, token, report, null))
+                                    .filter(row -> Boolean.TRUE.equals(row.get("closed")) && row.get("terminal") != null));
+                    assertThat(result).containsEntry("terminal", "COMPLETED");
+                    assertThat((List<?>) result.get("mappings")).hasSize(TABLES.size());
+                    assertThat((List<?>) result.get("tableFailures")).isEmpty();
+                    write(source, ids, ++value);
+                    awaitTarget(target, ids, value);
+                    assertThat(control.state(PIPELINE)).contains(PipelineState.RUNNING);
+                    assertThat(control.pipelineControllerOf(PIPELINE)).contains(owner);
+                    assertThat(control.executionGenerationOf(PIPELINE)).contains(execution);
+                }
+            } finally {
+                source.drop();
+                target.drop();
+            }
+        }
+    }
+
+    private static void prepareValidation(PreparedNativeStore storage) {
+        var settings = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
+        var endpoint = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, storage.cacheUri(), storage.cacheDatabase(), null);
+        try (var schema = MongoConfigurationDomain.prepareValidationSchema(settings, storage.clusterId(), UUID.randomUUID());
+             var cache = MongoCacheDomain.connect(endpoint, Duration.ofSeconds(5), "validation-observation-fixture")) {
+            schema.prepareCache(cache);
+            while (!schema.advance(20).ready()) { }
+        }
+    }
+
+    private static Map<String, Object> save(HttpClient http, URI endpoint, String token, String method) {
+        String task = "task_" + method.toLowerCase(java.util.Locale.ROOT);
+        var mappings = TABLES.stream().map(table -> Map.of("mappingId", table, "outputId", "out",
+                "sourceId", "validation_source", "table", table)).toList();
+        var keys = method.equals("COUNT") ? Map.of() : TABLES.stream().collect(Collectors.toMap(Function.identity(),
+                table -> Map.of("id", UUID.randomUUID().toString(), "fields", List.of(Map.of("source", "_id", "target", "_id")))));
+        var input = Map.of("pipelineId", PIPELINE, "taskId", task, "taskGeneration", UUID.randomUUID().toString(),
+                "expectedRevision", "0", "method", method, "mappings", mappings, "confirmations", keys);
+        var checked = request(http, endpoint, token, "/api/validation:evaluate", input);
+        var saved = request(http, endpoint, token, "/api/validation:save", Map.of("input", input,
+                "fingerprint", checked.get("fingerprint"), "commandId", UUID.randomUUID().toString(), "historyLimit", 10, "scheduleEnabled", false));
+        assertThat(saved).containsEntry("outcome", "APPLIED");
+        return Map.of("context", checked.get("context"), "pipeline", PIPELINE, "task", task, "taskGeneration", saved.get("taskGeneration"),
+                "revision", "1", "sequence", "1", "command", UUID.randomUUID().toString());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> request(HttpClient http, URI endpoint, String token, String path, Map<String, ?> body) {
+        var request = HttpRequest.newBuilder(endpoint.resolve(path)).header("Authorization", "Bearer " + token).timeout(WAIT);
+        if (body == null) request.GET();
+        else request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(JsonWriter.write(body)));
+        try {
+            var response = http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+            assertThat(response.statusCode()).as("%s: %s", path, response.body()).isEqualTo(200);
+            return (Map<String, Object>) JsonReader.parse(response.body());
+        } catch (java.io.IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        }
+    }
+
+    private static Optional<Document> reading(MongoCollection<Document> observations) {
+        return Optional.ofNullable(observations.find(new Document("pipelineId", PIPELINE).append("state", "RUNNING"))
+                .sort(new Document("observedAt", -1)).first());
+    }
+
+    private static void write(MongoDatabase source, Map<String, ObjectId> ids, int value) {
+        ids.forEach((table, id) -> source.getCollection(table).updateOne(new Document("_id", id), new Document("$set", new Document("value", value))));
+    }
+
+    private static void awaitTarget(MongoDatabase target, Map<String, ObjectId> ids, int value) {
+        Await.until("CDC delivery to all three targets", WAIT, () -> ids.entrySet().stream().allMatch(entry ->
+                target.getCollection(entry.getKey()).find(new Document("_id", entry.getValue()).append("value", value)).first() != null),
+                () -> "expected value " + value);
+    }
+
+    private static final class PositionSample implements AutoCloseable {
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final CompletableFuture<Map<String, String>> sample = new CompletableFuture<>();
+        private final Object publisher;
+        private final java.lang.reflect.Field positions;
+        private final java.lang.reflect.Field measurements;
+        private final Object originalPositions;
+        private final Object originalMeasurements;
+
+        @SuppressWarnings("unchecked")
+        PositionSample(Object publisher) throws ReflectiveOperationException {
+            this.publisher = publisher;
+            positions = io.tapstate.runtime.scheduler.ObservationPublisher.class.getDeclaredField("positions");
+            measurements = io.tapstate.runtime.scheduler.ObservationPublisher.class.getDeclaredField("captureMeasurements");
+            positions.setAccessible(true);
+            measurements.setAccessible(true);
+            originalPositions = positions.get(publisher);
+            originalMeasurements = measurements.get(publisher);
+            var delegate = (Function<String, Map<String, String>>) originalPositions;
+            var measured = (BiFunction<String, Instant, CaptureMeasurements>) originalMeasurements;
+            var collections = Class.forName("io.tapstate.adapters.mongostore.MongoCommandObservation").getDeclaredField("COLLECTIONS");
+            collections.setAccessible(true);
+            var commands = (ThreadLocal<BiConsumer<String, String>>) collections.get(null);
+            var armed = new AtomicBoolean(true);
+            positions.set(publisher, (Function<String, Map<String, String>>) id -> {
+                if (!id.equals(PIPELINE) || !armed.compareAndSet(true, false)) return delegate.apply(id);
+                var previous = commands.get();
+                int[] reads = {0};
+                commands.set((name, collection) -> {
+                    if (previous != null) previous.accept(name, collection);
+                    if ("find".equals(name) && "configuration_version".equals(collection) && ++reads[0] == 2) {
+                        entered.countDown();
+                        try {
+                            if (!release.await(WAIT.toSeconds(), TimeUnit.SECONDS)) throw new AssertionError("Position sample was not released");
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(interrupted);
+                        }
+                    }
+                });
+                try {
+                    var result = delegate.apply(id);
+                    sample.complete(result);
+                    return result;
+                } catch (RuntimeException | Error failure) {
+                    sample.completeExceptionally(failure);
+                    throw failure;
+                } finally {
+                    if (previous == null) commands.remove(); else commands.set(previous);
+                }
+            });
+            measurements.set(publisher, (BiFunction<String, Instant, CaptureMeasurements>) (id, at) -> {
+                var result = measured.apply(id, at);
+                return id.equals(PIPELINE) ? new CaptureMeasurements(result.snapshot(), result.runSnapshot(), result.initialLoad(), Optional.empty()) : result;
+            });
+        }
+
+        @Override public void close() throws IllegalAccessException {
+            release.countDown();
+            measurements.set(publisher, originalMeasurements);
+            positions.set(publisher, originalPositions);
+        }
+    }
+}

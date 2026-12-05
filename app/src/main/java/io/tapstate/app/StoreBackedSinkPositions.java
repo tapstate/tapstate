@@ -4,6 +4,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.spi.store.CapturePreparation;
 import io.tapstate.spi.store.ConsumerOffset;
 import io.tapstate.spi.store.ConsumerProgressKind;
 import io.tapstate.spi.store.SrsConsumerId;
@@ -37,54 +38,70 @@ final class StoreBackedSinkPositions implements Function<String, Map<String, Str
     @Override
     public Map<String, String> apply(String pipelineId) {
         Objects.requireNonNull(pipelineId, "pipelineId");
-        Optional<PipelineResource> pipeline = pipeline(pipelineId);
-        if (pipeline.isEmpty()) {
+        var nativeStore = storePort instanceof ThreeLayerStorePort scoped ? scoped : null;
+        long revision = nativeStore == null ? 0 : nativeStore.observationRevision();
+        var pipeline = pipeline(pipelineId).orElse(null);
+        if (pipeline == null) {
             return Map.of();
         }
-        var nativeStore = storePort instanceof ThreeLayerStorePort scoped ? scoped : null;
-        var current = nativeStore == null ? null : nativeStore.planningScope(pipelineId);
+        var scope = nativeStore == null ? null : nativeStore.scope(pipelineId);
+        Map<String, SourceResource> sources = new LinkedHashMap<>();
         Map<String, SourceCaptureResolution> resolutions = new LinkedHashMap<>();
-        Map<String, SourceResource> shared = new LinkedHashMap<>();
-        for (String binding : pipeline.get().sourceBindings()) {
-            var ref = pipeline.get().sourceReference(binding);
+        for (String binding : pipeline.sourceBindings()) {
+            var ref = pipeline.sourceReference(binding);
             SourceResource source = StoredArtifacts.requireSource(storePort.artifacts(), ref.id());
-            SourceCaptureResolution resolution;
-            try {
-                resolution = SourceCaptureResolution.forPipeline(
-                        pipeline.get(), ref, source, SourceDiscovery.model(storePort, source)).orElse(null);
-            } catch (TapstateException unresolved) {
-                if (unresolved.code() == ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED) {
-                    // The read face treats a not-yet-resolvable selection as absent while discovery catches up.
-                    continue;
-                }
-                throw unresolved;
-            }
-            if (resolution == null) continue;
-            resolutions.put(binding, nativeStore == null ? resolution : resolution.forNativeScope(pipeline.get()));
-            boolean direct = ref instanceof io.tapstate.core.model.SourceRef.Spec spec && !spec.srs();
-            if (nativeStore != null && !direct && (pipeline.get().settings() == null
-                    || pipeline.get().settings().readMode() != io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY))
-                shared.put(binding, source);
+            sources.put(binding, source);
+            resolve(pipeline, binding, source, nativeStore != null).ifPresent(value -> resolutions.put(binding, value));
         }
+        Map<String, Optional<CapturePreparation>> captures = new LinkedHashMap<>();
         Map<String, String> positions = new LinkedHashMap<>();
-        resolutions.forEach((sourceId, resolution) -> {
-            if (shared.containsKey(sourceId)) {
-                nativeStore.sharedSinkOffset(current, shared.get(sourceId), resolution)
-                        .ifPresent(offset -> addLabeledPositions(positions, sourceId, resolution, resolutions.values(), offset));
+        resolutions.forEach((binding, resolution) -> {
+            var ref = pipeline.sourceReference(binding);
+            boolean direct = ref instanceof io.tapstate.core.model.SourceRef.Spec spec && !spec.srs();
+            if (nativeStore != null && !direct && (pipeline.settings() == null
+                    || pipeline.settings().readMode() != io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY)) {
+                var prepared = nativeStore.sinkObservationCapture(scope, sources.get(binding), resolution);
+                captures.put(binding, prepared);
+                prepared.flatMap(value -> nativeStore.sharedSinkOffset(scope, value, binding))
+                        .ifPresent(offset -> addLabeledPositions(positions, binding, resolution, resolutions.values(), offset));
                 return;
             }
             boolean singleNode = resolutions.values().stream()
                     .filter(candidate -> candidate.chainId().equals(resolution.chainId())).count() == 1;
             ConsumerOffset offset = storePort.meta().read(resolution.chainId().value())
-                    .flatMap(meta -> meta.consumerOffset(SrsConsumerId.of(pipelineId, sourceId).value())
+                    .flatMap(meta -> meta.consumerOffset(SrsConsumerId.of(pipelineId, binding).value())
                             .or(() -> singleNode ? meta.consumerOffset(pipelineId) : Optional.empty()))
                     .orElse(null);
             if (offset != null) {
-                addLabeledPositions(positions, sourceId, resolution, resolutions.values(), offset);
+                addLabeledPositions(positions, binding, resolution, resolutions.values(), offset);
             }
         });
-        if (current != null) current.verify().run();
+        if (nativeStore != null) nativeStore.verifySinkObservation(scope, revision, () -> {
+            if (!pipeline(pipelineId).filter(pipeline::equals).isPresent()) throw ThreeLayerStorePort.refused();
+            sources.forEach((binding, source) -> {
+                if (storePort.artifacts().get(source.id()).filter(source::equals).isEmpty()
+                        || !resolve(pipeline, binding, source, true).equals(Optional.ofNullable(resolutions.get(binding))))
+                    throw ThreeLayerStorePort.refused();
+            });
+            captures.forEach((binding, prepared) -> {
+                if (!prepared.equals(nativeStore.sinkObservationCapture(scope, sources.get(binding), resolutions.get(binding))))
+                    throw ThreeLayerStorePort.refused();
+            });
+        });
         return positions;
+    }
+
+    private Optional<SourceCaptureResolution> resolve(PipelineResource pipeline, String binding,
+            SourceResource source, boolean nativeScope) {
+        try {
+            var resolution = SourceCaptureResolution.forPipeline(pipeline, pipeline.sourceReference(binding), source,
+                    SourceDiscovery.model(storePort, source));
+            return nativeScope ? resolution.map(value -> value.forNativeScope(pipeline)) : resolution;
+        } catch (TapstateException unresolved) {
+            // A selection awaiting discovery has no position to sample.
+            if (unresolved.code() == ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED) return Optional.empty();
+            throw unresolved;
+        }
     }
 
     private static void addLabeledPositions(Map<String, String> positions, String binding,

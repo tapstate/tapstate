@@ -148,9 +148,9 @@ final class NativeObservationSampling {
                         selection.preparations().get(run.sourceId()).captureId())));
         var checked = configuration.observationConfiguration(config, defaultSource, capturesByBinding);
         if (checked.changed()) return new Attempt(true, Optional.empty());
+        current.run();
         var currentConfig = checked.configuration();
         if (currentConfig.isEmpty() || !matches(currentConfig.get(), facts, selection)) return Attempt.fallback();
-        current.run();
         var sample = captures.observationSample(selection, facts, plans.apply(id), clock.instant());
         if (sample.isEmpty()) return Attempt.fallback();
 

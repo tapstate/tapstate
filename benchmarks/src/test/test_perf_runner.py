@@ -49,8 +49,8 @@ class PerfRunnerTest(unittest.TestCase):
         self.assertEqual([], runner.select(self.cases, [], ["group=nest", "source=dummy"], "all", allow_empty=True))
         case_id = "copy.snapshot.basic.standard"
         for ids, filters, reason in [
-            ([case_id, case_id + "@1"], [], "Duplicate"),
-            ([case_id + "@2"], [], "Version mismatch"),
+            ([case_id, case_id + "@2"], [], "Duplicate"),
+            ([case_id + "@99"], [], "Version mismatch"),
             (["no-such-case"], [], "Unknown case"),
             ([], ["labels=nest"], "Unknown case filter"),
             ([], ["group=nest", "source=dummy"], "zero cases"),
@@ -214,9 +214,9 @@ class PerfRunnerTest(unittest.TestCase):
                 (selection("all"), [], []),
                 (selection("group", group="nest"), [], ["group=nest"]),
                 (selection("filter", filters="operators=nest, profile=wide"), [], ["operators=nest", "profile=wide"]),
-                (selection("ids", case_ids="copy.snapshot.basic.standard@1"), ["copy.snapshot.basic.standard@1"], []),
-                (selection("ids", case_ids="copy.snapshot.basic.standard@1, nest.snapshot.fanout.wide@2"),
-                 ["copy.snapshot.basic.standard@1", "nest.snapshot.fanout.wide@2"], []),
+                (selection("ids", case_ids="copy.snapshot.basic.standard@2"), ["copy.snapshot.basic.standard@2"], []),
+                (selection("ids", case_ids="copy.snapshot.basic.standard@2, nest.snapshot.fanout.wide@3"),
+                 ["copy.snapshot.basic.standard@2", "nest.snapshot.fanout.wide@3"], []),
             ]
             for flags, ids, filters in cases:
                 with self.subTest(selection=flags):

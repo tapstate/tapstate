@@ -47,6 +47,17 @@ public final class MongoWorkloadGenerator {
     private static final Duration IO_TIMEOUT = Duration.ofSeconds(10);
     private static final String HISTORY_MARKERS = "benchmark_source_history";
 
+    public interface PressureObserver {
+        void begin(String phase);
+        void sample(long elapsedNanos, Map<String, Integer> committed);
+    }
+
+    private PressureObserver pressureObserver;
+
+    public void observePressure(PressureObserver observer) {
+        pressureObserver = observer;
+    }
+
     public record HotKeys(int keyPercent, int eventPercent) {
         public HotKeys {
             if (keyPercent <= 0 || keyPercent >= 100 || eventPercent < 0 || eventPercent > 100) {
@@ -243,6 +254,19 @@ public final class MongoWorkloadGenerator {
                     runPhase("backlog", changes.phase(counts), null, null, preparation.source().stringBaseLengths()));
         }
 
+        /** Hold the reader during the seed window, then resume it and keep injecting at the same rate. */
+        public Backlog pacedBacklog(LiveWindow window, Mix override, Runnable resume) {
+            var operationMix = mix(override, null);
+            var changes = new WorkloadChanges(recipe, null);
+            var duration = window.warmup().plus(window.measurement());
+            var counts = changes.allocate(eventsFor(window.eventsPerSecond(), duration), operationMix);
+            changes.validate(changes.allocate(0, operationMix), counts);
+            claim();
+            var batch = runPhase("backlog", changes.phase(counts), window.eventsPerSecond(), duration,
+                    preparation.source().stringBaseLengths(), () -> {}, window.warmup(), resume);
+            return new Backlog(preparation.source(), operationMix, null, batch);
+        }
+
         /** Call after CDC is ready. The callback separates warm-up from scoring and may await target readiness. */
         public Live inject(LiveWindow window, Mix override, HotKeys hotKeys, Runnable afterWarmup) {
             return inject(window, override, hotKeys, afterWarmup, () -> {});
@@ -353,6 +377,12 @@ public final class MongoWorkloadGenerator {
 
     private PhaseReport runPhase(String name, List<WorkloadChanges.Stream> streams, Integer rate,
                                  Duration liveDuration, Map<String, Integer> lengths, Runnable afterWrites) {
+        return runPhase(name, streams, rate, liveDuration, lengths, afterWrites, null, null);
+    }
+
+    private PhaseReport runPhase(String name, List<WorkloadChanges.Stream> streams, Integer rate,
+                                 Duration liveDuration, Map<String, Integer> lengths, Runnable afterWrites,
+                                 Duration seedWindow, Runnable resume) {
         var states = new ArrayList<StreamState>();
         try {
             for (var stream : streams) {
@@ -376,11 +406,12 @@ public final class MongoWorkloadGenerator {
         Throwable primary = null;
         try {
             Long cpu = cpuNanos();
+            if (pressureObserver != null && rate != null) pressureObserver.begin(name);
             long start = nanoClock.getAsLong();
             if (rate == null) {
                 prewriteBatches(states, lengths, delays);
             } else {
-                acknowledgedAfterWindow = injectPaced(states, lengths, rate, scheduledWindow, delays, start);
+                acknowledgedAfterWindow = injectPaced(states, lengths, rate, scheduledWindow, delays, start, seedWindow, resume);
             }
             duration = nanoClock.getAsLong() - start;
             if (scheduledWindow != null) {
@@ -455,11 +486,16 @@ public final class MongoWorkloadGenerator {
     }
 
     private boolean injectPaced(List<StreamState> states, Map<String, Integer> lengths, int rate, long windowNanos,
-                                Delays delays, long start) {
+                                Delays delays, long start, Duration seedWindow, Runnable resume) {
+        long nextSample = start;
+        long scoreStart = start;
+        boolean seeding = seedWindow != null;
         long interval = TimeUnit.SECONDS.toNanos(1) / rate;
         long total = states.stream().mapToLong(state -> state.stream.requested.total()).sum();
         long deadline = start + windowNanos;
         long next = start;
+        boolean late = false;
+        pacing:
         for (long sent = 0; sent < total;) {
             for (var state : states) {
                 if (state.submitted == state.stream.requested.total()) {
@@ -471,19 +507,35 @@ public final class MongoWorkloadGenerator {
                     waitNanos.accept(delay);
                 }
                 if (nanoClock.getAsLong() >= deadline || Thread.currentThread().isInterrupted()) {
-                    return false;
+                    break pacing;
+                }
+                long clock = nanoClock.getAsLong();
+                if (seeding && clock >= start + seedWindow.toNanos()) {
+                    if (pressureObserver != null) samplePressure(states, clock - start);
+                    resume.run();
+                    scoreStart = nanoClock.getAsLong();
+                    deadline = scoreStart + windowNanos - seedWindow.toNanos();
+                    next = scoreStart;
+                    nextSample = scoreStart;
+                    seeding = false;
+                    if (pressureObserver != null) pressureObserver.begin("catch-up");
+                }
+                if (pressureObserver != null && !seeding && clock >= nextSample) {
+                    samplePressure(states, Math.max(0, clock - scoreStart));
+                    nextSample = clock + TimeUnit.SECONDS.toNanos(1);
                 }
                 var event = state.stream.next();
                 var command = write(state.name(), event, lengths.get(state.name()));
                 long now = nanoClock.getAsLong();
                 if (now >= deadline || Thread.currentThread().isInterrupted()) {
-                    return false;
+                    break pacing;
                 }
                 if (!state.write(List.of(command), List.of(event), delays)) {
-                    return false;
+                    break pacing;
                 }
                 if (nanoClock.getAsLong() > deadline) {
-                    return true;
+                    late = true;
+                    break pacing;
                 }
                 sent++;
                 // A missed interval does not create an obligation to catch up to the planned total.
@@ -491,10 +543,18 @@ public final class MongoWorkloadGenerator {
             }
         }
         long remainder;
-        while ((remainder = deadline - nanoClock.getAsLong()) > 0 && !Thread.currentThread().isInterrupted()) {
+        while (!late && (remainder = deadline - nanoClock.getAsLong()) > 0 && !Thread.currentThread().isInterrupted()) {
             waitNanos.accept(remainder);
         }
-        return false;
+        if (seeding) throw new IllegalStateException("Paced backlog never reached the resume boundary");
+        if (pressureObserver != null) samplePressure(states, Math.min(nanoClock.getAsLong(), deadline) - scoreStart);
+        return late;
+    }
+
+    private void samplePressure(List<StreamState> states, long elapsed) {
+        var counts = new LinkedHashMap<String, Integer>();
+        for (var state : states) counts.put(state.name(), state.acknowledged.total());
+        pressureObserver.sample(elapsed, counts);
     }
 
     private WriteModel<BsonDocument> write(String name, Event event, int length) {

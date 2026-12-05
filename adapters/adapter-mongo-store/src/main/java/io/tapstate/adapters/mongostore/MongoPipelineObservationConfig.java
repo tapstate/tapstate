@@ -58,11 +58,13 @@ final class MongoPipelineObservationConfig {
         return StoreIo.call(() -> {
             try (var session = client.startSession(ClientSessionOptions.builder().snapshot(true).build())) {
                 var root = CONFIGURATION_VERSION.on(database).aggregate(session, query).first();
-                if (ConfigurationVersion.revision(root) != before.configurationRevision().orElseThrow())
-                    return MongoConfigurationDomain.ObservationCheck.superseded();
+                boolean revisionMoved = ConfigurationVersion.revision(root) != before.configurationRevision().orElseThrow();
+                var unproven = revisionMoved ? MongoConfigurationDomain.ObservationCheck.superseded()
+                        : MongoConfigurationDomain.ObservationCheck.fallback();
                 var mapping = single(root, "mapping");
                 var intent = single(root, "intent");
-                if (mapping == null || intent == null || MongoPipelineSharedRecoveryFacts.read(mapping).isPresent()) return MongoConfigurationDomain.ObservationCheck.fallback();
+                if (mapping == null || intent == null || MongoPipelineSharedRecoveryFacts.read(mapping).isPresent())
+                    return unproven;
                 var state = MongoPipelineStateMappings.decode(pipeline, mapping);
                 var preparation = MongoPipelinePreparationFacts.decode(pipeline, mapping, scope.clusterId());
                 if (state.phase() != PipelineStateMapping.Phase.ACTIVE || state.stateGeneration() != scope.stateGeneration()
@@ -70,25 +72,26 @@ final class MongoPipelineObservationConfig {
                         || !before.intent().equals(new MongoPipelineIntentStore(client, database, scope.clusterId(), bindings).decode(intent))) {
                     return MongoConfigurationDomain.ObservationCheck.superseded();
                 }
-
                 Map<String, Document> definitions = new HashMap<>();
                 for (var kind : ARTIFACTS) {
-                    if (overflow(root, kind.collectionName(), ids.size())) return MongoConfigurationDomain.ObservationCheck.fallback();
+                    if (overflow(root, kind.collectionName(), ids.size())) return unproven;
                     for (var row : rows(root, kind.collectionName())) {
                         String id = row.getString("_id");
                         var expectedKind = pipeline.equals(id) ? PIPELINES : SOURCES;
                         if (!ids.contains(id) || kind != expectedKind || definitions.put(id, row) != null)
-                            return MongoConfigurationDomain.ObservationCheck.fallback();
+                            return unproven;
                     }
                 }
                 if (!definitions.keySet().equals(ids) || overflow(root, "capture", captureIds.size())
                         || List.of("cluster", "setup", "binding", "recovery", "global").stream()
-                                .anyMatch(field -> single(root, field) == null)) return MongoConfigurationDomain.ObservationCheck.fallback();
+                                .anyMatch(field -> single(root, field) == null)) return unproven;
                 var stored = single(root, "binding");
-                if (!defaultSource.equals(stored.get("defaultSourceId"))) return MongoConfigurationDomain.ObservationCheck.fallback();
+                if (!defaultSource.equals(stored.get("defaultSourceId"))) return unproven;
                 var audited = bindings.auditedObservationBinding(single(root, "cluster"), single(root, "setup"), stored,
                         single(root, "recovery"), definitions.get(defaultSource), single(root, "global"), false);
-                if (!business.equals(audited.businessScope())) return MongoConfigurationDomain.ObservationCheck.fallback();
+                if (!business.equals(audited.businessScope())) return unproven;
+                // The original authority still holds. Read a fresh sample if the two snapshots cannot be paired.
+                if (revisionMoved) return MongoConfigurationDomain.ObservationCheck.fallback();
 
                 if (!(artifacts.decode(definitions.get(pipeline)) instanceof PipelineResource definition)
                         || !Set.copyOf(definition.sourceBindings()).equals(sourceCaptures.keySet())) return MongoConfigurationDomain.ObservationCheck.fallback();

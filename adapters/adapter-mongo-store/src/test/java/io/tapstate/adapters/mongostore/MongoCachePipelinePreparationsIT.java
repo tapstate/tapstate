@@ -419,6 +419,8 @@ class MongoCachePipelinePreparationsIT {
 
     @Test void actuationReturnsTheOriginalObservationRevisionAndRejectsASupersededFrame() {
         withFixture(f -> {
+            f.configuration.artifacts().create(new io.tapstate.core.model.SourceResource("input", null, "mongodb",
+                    Map.of("uri", "mongodb://input.invalid/data"), null, null, null, null));
             var grant = f.issue();
             var reservation = f.preparations().reserveFirst(grant, TTL);
             f.configuration.preparations().complete(f.preparations().seed(reservation, f.configuration.preparations(), AT));
@@ -446,9 +448,12 @@ class MongoCachePipelinePreparationsIT {
             SystemCollections.CONFIGURATION_VERSION.on(f.configDatabase).updateOne(new Document("_id", ConfigurationVersion.ID),
                     new Document("$inc", new Document("revision", 1L)));
             var after = f.configuration.observationConfiguration(reading, "views", captures);
-            assertThat(after.changed()).isTrue();
+            assertThat(after.changed()).isFalse();
             assertThat(after.configuration()).isEmpty();
             assertThat(f.configuration.intents().readForActuation("flow").orElseThrow().configurationRevision()).hasValue(revision + 1);
+            assertThat(f.configuration.intents().compareAndSet(reading.intent().scope(), reading.intent().intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, intent.desired().revision(), false))).isTrue();
+            assertThat(f.configuration.observationConfiguration(reading, "views", captures).changed()).isTrue();
         });
     }
 
