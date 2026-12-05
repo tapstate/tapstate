@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.control.core.DraftModelRefresh.PlannedOutput;
+import io.tapstate.control.core.DraftTableModels;
 import io.tapstate.control.core.PipelineDraftCompiler;
 import io.tapstate.control.core.PipelineDraftCompiler.ModelBranch;
 import io.tapstate.core.model.canonical.CanonicalHash;
@@ -52,7 +53,7 @@ final class DraftModelPlanner {
                 result.add(unresolved(id, "incomplete-draft-node"));
             }
         }
-        return List.copyOf(result);
+        return DraftTableModels.withSummaries(result);
     }
 
     private static PlannedOutput unresolved(String id, String code) {

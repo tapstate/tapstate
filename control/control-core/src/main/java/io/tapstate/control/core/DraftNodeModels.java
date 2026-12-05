@@ -63,7 +63,7 @@ public final class DraftNodeModels {
     public static List<Item> materialize(DraftModelStore store, String pipeline, List<DraftModelRefresh.PlannedOutput> selected) {
         var plans = new LinkedHashMap<String, DraftModelRefresh.PlannedOutput>();
         for (var plan : selected) plans.put(plan.modelId(), plan);
-        var found = store.get(pipeline, plans.keySet());
+        var found = new LinkedHashMap<>(store.get(pipeline, plans.keySet()));
         var results = new ArrayList<Item>();
         for (var entry : plans.entrySet()) {
             var plan = entry.getValue();
@@ -72,8 +72,21 @@ public final class DraftNodeModels {
             } else {
                 var snapshot = found.get(entry.getKey());
                 if (snapshot == null) {
-                    snapshot = plan.snapshot(entry.getKey(), plan.deriveJson().get());
+                    if (!found.keySet().containsAll(plan.members())) {
+                        results.add(item(plan.output(), Phase.BLOCKED, plan.inputFingerprint(), null, "member-model-unavailable"));
+                        continue;
+                    }
+                    String json;
+                    try {
+                        json = plan.members().isEmpty() ? plan.deriveJson().get() : DraftTableModels.render(plan, found);
+                    } catch (RuntimeException failure) {
+                        results.add(item(plan.output(), Phase.FAILED, plan.inputFingerprint(), null,
+                                DraftModelRefresh.failureCode(failure)));
+                        continue;
+                    }
+                    snapshot = plan.snapshot(entry.getKey(), json);
                     store.put(pipeline, snapshot);
+                    found.put(entry.getKey(), snapshot);
                 }
                 results.add(item(plan.output(), Phase.READY, plan.inputFingerprint(), snapshot, null));
             }

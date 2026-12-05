@@ -39,11 +39,19 @@ public final class DraftModelRefresh {
     }
 
     /** The fingerprint covers the model's logical dependencies and physical key evidence for this one stream. */
-    public record PlannedOutput(Output output, String inputFingerprint, String diagnostic, Supplier<String> deriveJson) {
+    public record PlannedOutput(Output output, String inputFingerprint, String diagnostic, Supplier<String> deriveJson,
+            List<String> members) {
+        public PlannedOutput(Output output, String inputFingerprint, String diagnostic, Supplier<String> deriveJson) {
+            this(output, inputFingerprint, diagnostic, deriveJson, List.of());
+        }
+
         public PlannedOutput {
             Objects.requireNonNull(output);
             Objects.requireNonNull(inputFingerprint);
-            if ((diagnostic == null) == (deriveJson == null)) throw new IllegalArgumentException("expected a derivation or a diagnostic");
+            members = List.copyOf(members);
+            if (members.isEmpty() ? (diagnostic == null) == (deriveJson == null) : diagnostic != null || deriveJson != null) {
+                throw new IllegalArgumentException("expected a stream derivation, table summary or diagnostic");
+            }
         }
 
         public Snapshot snapshot(String modelId, String json) {
@@ -99,29 +107,49 @@ public final class DraftModelRefresh {
         for (var entry : pending.entrySet()) {
             var plan = entry.getValue();
             var predecessor = observed.get(plan.output()).version();
+            if (!plan.members().isEmpty()) {
+                var phases = plan.members().stream().map(id -> observed.get(byId.get(id).output()).phase()).toList();
+                if (phases.contains(Phase.FAILED) || phases.contains(Phase.BLOCKED)) {
+                    var blocked = progress(plan, Phase.BLOCKED, null, "member-model-unavailable", null);
+                    if (!store.recordProgress(pipeline, generation, predecessor, blocked)) return clock.instant();
+                    continue;
+                }
+                if (phases.stream().anyMatch(phase -> phase != Phase.READY)) continue;
+            }
             if (!existing.contains(entry.getKey())) {
                 var working = progress(plan, Phase.DERIVING, null, null, clock.instant().plus(LEASE));
                 if (!store.recordProgress(pipeline, generation, predecessor, working)) return clock.instant();
                 predecessor = working.version();
+                // Transient storage errors remain recoverable through the lease; only rule failures are terminal.
+                var members = plan.members().isEmpty() ? java.util.Map.<String, Snapshot>of()
+                        : store.get(pipeline, Set.copyOf(plan.members()));
                 String json;
                 try {
-                    json = Objects.requireNonNull(plan.deriveJson().get());
+                    json = plan.members().isEmpty() ? Objects.requireNonNull(plan.deriveJson().get())
+                            : DraftTableModels.render(plan, members);
                 } catch (RuntimeException failure) {
                     // Scripts and connection details can appear in exception messages. Persist only a bounded code.
-                    var diagnostic = failure instanceof io.tapstate.core.common.TapstateException coded
-                            ? coded.code().code() : "derivation-failed";
-                    if (!store.recordProgress(pipeline, generation, predecessor, progress(plan, Phase.FAILED, null, diagnostic, null))) {
+                    var diagnostic = failureCode(failure);
+                    var failed = progress(plan, Phase.FAILED, null, diagnostic, null);
+                    observed.put(plan.output(), failed);
+                    if (!store.recordProgress(pipeline, generation, predecessor, failed)) {
                         return clock.instant();
                     }
                     continue;
                 }
                 store.put(pipeline, plan.snapshot(entry.getKey(), json));
             }
-            if (!store.recordProgress(pipeline, generation, predecessor, progress(plan, Phase.READY, entry.getKey(), null, null))) {
+            var ready = progress(plan, Phase.READY, entry.getKey(), null, null);
+            observed.put(plan.output(), ready);
+            if (!store.recordProgress(pipeline, generation, predecessor, ready)) {
                 return clock.instant();
             }
         }
         return nextVisit;
+    }
+
+    static String failureCode(RuntimeException failure) {
+        return failure instanceof io.tapstate.core.common.TapstateException coded ? coded.code().code() : "derivation-failed";
     }
 
     private static Progress progress(PlannedOutput plan, Phase phase, String model, String diagnostic, Instant lease) {

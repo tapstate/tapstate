@@ -70,6 +70,74 @@ class DraftModelSaveRefreshIT {
         }
     }
 
+    @Test void streamsLandingInOneTableKeepTheirOwnModelsAndShareOnlyProvenFields() throws Exception {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_table_merge"),
+                null, Duration.ofSeconds(5), "draft-table-summary-it"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, "draft_table_merge_state");
+            seed(store, "salesdb", List.of("orders"));
+            seed(store, "people", List.of("contacts"));
+            for (var source : List.of("salesdb", "people")) {
+                String table = source.equals("salesdb") ? "orders" : "contacts";
+                var fields = List.of(new SourceField("id", "bigint", TapstateType.INT64),
+                        new SourceField(table + "_only", "bigint", TapstateType.INT64));
+                store.schemas().save(new DiscoveredSourceModel(source, "mysql", 1,
+                        new SourceModel(List.of(new SourceTable(table, fields, List.of("id"), List.of())))));
+            }
+            var planner = new DraftModelPlanner(store);
+            var calls = new ConcurrentHashMap<String, AtomicInteger>();
+            try (var worker = new DraftModelWorker(store, draft -> planner.plan(draft, null).stream()
+                    .map(plan -> observed(plan, calls)).toList(), Clock.systemUTC())) {
+                worker.start();
+                var draft = tableMerge(1, "true");
+                assertThat(store.drafts().create(draft)).isEqualTo(PipelineDraftMutation.CREATED);
+                var first = awaitReady(store.draftModels(), 1, 7);
+                var summary = new DraftModelStore.Output("target", "directory", null);
+                var orders = new DraftModelStore.Output("target", "directory", "orders");
+                var contacts = new DraftModelStore.Output("target", "directory", "contacts");
+                var candidate = io.tapstate.control.core.DraftNodeModels.materialize(store.draftModels(), "sync",
+                        planner.plan(draft, Set.of("target")));
+                assertThat(candidate).hasSize(3);
+                var row = candidate.stream().filter(item -> item.stream() == null).findFirst().orElseThrow();
+                assertThat(row.modelId()).isEqualTo(first.get(summary));
+                var model = (Map<?, ?>) row.model();
+                assertThat(model.get("streamModels")).isEqualTo(Map.of("orders", first.get(orders), "contacts", first.get(contacts)));
+                var fields = (List<?>) model.get("fields");
+                var coverage = new java.util.TreeMap<String, Boolean>();
+                for (Object item : fields) {
+                    var field = (Map<?, ?>) item;
+                    coverage.put((String) field.get("name"), (Boolean) field.get("presentInEveryStreamModel"));
+                }
+                assertThat(coverage).isEqualTo(Map.of("id", true, "orders_only", false, "contacts_only", false));
+                assertThat(model.get("candidateKeys")).isEqualTo(List.of());
+                assertThat(model.get("keyDiagnostic")).isEqualTo("cross-stream-uniqueness-unproven");
+                calls.clear();
+                assertThat(store.drafts().replace("sync", 1, tableMerge(2, "false"))).isEqualTo(PipelineDraftMutation.REPLACED);
+                var second = awaitReady(store.draftModels(), 2, 7);
+                assertThat(second.get(contacts)).isEqualTo(first.get(contacts));
+                assertThat(second.get(orders)).isNotEqualTo(first.get(orders));
+                assertThat(second.get(summary)).isNotEqualTo(first.get(summary));
+                assertThat(calls).doesNotContainKey("peopleFilter");
+                assertThat(calls.get("salesFilter").get()).isPositive();
+            }
+        }
+    }
+
+    private static PipelineDraft tableMerge(int revision, String salesFilter) {
+        var draft = draft(revision, "orders");
+        var nodes = new java.util.ArrayList<>(draft.graph().nodes());
+        nodes.removeIf(node -> "target".equals(node.type()));
+        nodes.set(1, new PipelineDraft.Node("salesFilter", "filter", null, null, Map.of("expr", salesFilter), Map.of()));
+        nodes.add(new PipelineDraft.Node("target", "target", null, null, Map.of("tableMappings", List.of(
+                Map.of("sourceTable", "orders", "targetTable", "directory"),
+                Map.of("sourceTable", "contacts", "targetTable", "directory"))), Map.of()));
+        var graph = new PipelineDraft.Graph(nodes, List.of(new PipelineDraft.Edge("1", "salesSource", "salesFilter"),
+                new PipelineDraft.Edge("2", "salesFilter", "target"), new PipelineDraft.Edge("3", "peopleSource", "peopleFilter"),
+                new PipelineDraft.Edge("4", "peopleFilter", "target")), draft.graph().viewport());
+        return new PipelineDraft("sync", 1, revision, draft.mode(), "sync", null, graph, null, null, null, null,
+                draft.createdAt(), draft.updatedAt(), "author");
+    }
+
     @Test void httpQueriesShareSavedSnapshotsAndKeepTwoUnsavedCandidatesSeparate(@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory)
             throws Exception {
         var storage = NativeAppStorage.create(MONGO, "draft_query", StorageBinding.Mode.OP, "draft-query-http");
@@ -214,13 +282,17 @@ class DraftModelSaveRefreshIT {
     }
 
     private static Map<DraftModelStore.Output, String> awaitReady(DraftModelStore store, int revision) throws InterruptedException {
+        return awaitReady(store, revision, 6);
+    }
+
+    private static Map<DraftModelStore.Output, String> awaitReady(DraftModelStore store, int revision, int expectedOutputs) throws InterruptedException {
         long deadline = System.nanoTime() + Duration.ofSeconds(25).toNanos();
         List<DraftModelStore.Progress> rows = List.of();
         while (System.nanoTime() < deadline) {
             var generation = store.current("sync").filter(head -> head.revision() == revision);
             if (generation.isPresent()) {
                 rows = store.progress("sync", generation.get(), Set.of());
-                if (rows.size() == 6 && rows.stream().allMatch(row -> row.phase() == DraftModelStore.Phase.READY)) {
+                if (rows.size() == expectedOutputs && rows.stream().allMatch(row -> row.phase() == DraftModelStore.Phase.READY)) {
                     return rows.stream().collect(java.util.stream.Collectors.toMap(DraftModelStore.Progress::output,
                             DraftModelStore.Progress::modelId));
                 }
