@@ -70,6 +70,60 @@ class DraftModelSaveRefreshIT {
         }
     }
 
+    @Test void changingOneTableInAMultiTableSourceReusesTheSiblingThroughTheSameFilter() throws Exception {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_shared_source"),
+                null, Duration.ofSeconds(5), "draft-shared-source-it"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, "draft_shared_source_state");
+            seed(store, "salesdb", List.of("orders", "contacts", "returns"));
+            var planner = new DraftModelPlanner(store);
+            var calls = new ConcurrentHashMap<String, ConcurrentHashMap<String, AtomicInteger>>();
+            try (var worker = new DraftModelWorker(store, draft -> planner.plan(draft, null).stream()
+                    .map(plan -> observed(plan, calls.computeIfAbsent(String.valueOf(plan.output().stream()),
+                            stream -> new ConcurrentHashMap<>()))).toList(), Clock.systemUTC())) {
+                worker.start();
+                assertThat(store.drafts().create(sharedSource(1, "orders", "true"))).isEqualTo(PipelineDraftMutation.CREATED);
+                var first = awaitReady(store.draftModels(), 1, 6);
+                assertThat(calls.get("contacts").get("filter").get()).isOne();
+                assertThat(calls.get("orders").get("filter").get()).isOne();
+                calls.clear();
+                assertThat(store.drafts().replace("sync", 1, sharedSource(2, "returns", "true"))).isEqualTo(PipelineDraftMutation.REPLACED);
+                var next = awaitReady(store.draftModels(), 2, 6);
+                System.out.println("After replacing one shared Filter input, actual NodeColumns.of by stream: " + calls);
+                var contacts = new DraftModelStore.Output("target", "contacts", "contacts");
+                assertThat(next).containsEntry(contacts, first.get(contacts));
+                assertThat(next).doesNotContainKey(new DraftModelStore.Output("target", "orders", "orders"));
+                assertThat(next).containsKey(new DraftModelStore.Output("target", "returns", "returns"));
+                assertThat(calls.get("contacts")).doesNotContainKey("filter");
+                assertThat(calls.get("returns").get("filter").get()).isOne();
+                for (var node : List.of("source", "filter")) {
+                    var output = new DraftModelStore.Output(node, "contacts", "contacts");
+                    assertThat(next).containsEntry(output, first.get(output));
+                }
+                calls.clear();
+                assertThat(store.drafts().replace("sync", 2, sharedSource(3, "returns", "false"))).isEqualTo(PipelineDraftMutation.REPLACED);
+                var both = awaitReady(store.draftModels(), 3, 6);
+                for (String table : List.of("contacts", "returns")) {
+                    var output = new DraftModelStore.Output("target", table, table);
+                    assertThat(both.get(output)).isNotEqualTo(next.get(output));
+                    assertThat(calls.get(table).get("filter").get()).isOne();
+                }
+            }
+        }
+    }
+
+    private static PipelineDraft sharedSource(int revision, String changingTable, String filter) {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "salesdb", null,
+                        Map.of("tables", List.of(changingTable, "contacts")), Map.of()),
+                new PipelineDraft.Node("filter", "filter", null, null, Map.of("expr", filter), Map.of()),
+                new PipelineDraft.Node("target", "target", null, null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("source-filter", "source", "filter"),
+                        new PipelineDraft.Edge("filter-target", "filter", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        return new PipelineDraft("sync", 1, revision, PipelineDraft.Mode.DAG, "sync", null, graph, null, null, null,
+                null, Instant.EPOCH, Instant.EPOCH.plusSeconds(revision), "author");
+    }
+
     @Test void deletingAndRecreatingADraftFencesTheRemovedRevisionWithoutABuilderQuery() throws Exception {
         try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_deletion"),
                 null, Duration.ofSeconds(5), "draft-delete-it"))) {

@@ -25,6 +25,22 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class NodeModelDerivationTest {
     @Test
+    void streamFingerprintsPreserveInputOrderGroupingAndQualifiedBindingPrecedence() {
+        var columns = NodeColumns.known(Map.of("id", "INT64 NOT NULL"));
+        var orders = new NodeModelDerivation.SourceNode("a.orders", "a", "crm", "orders", "orders", columns);
+        var people = new NodeModelDerivation.SourceNode("a.people", "a", "crm", "people", "people", columns);
+        var alias = new NodeModelDerivation.SourceNode("crm.orders", "crm", "backup", "orders", "backupOrders", columns);
+        var graph = pipeline(List.of(SourceRef.bare("crm"), SourceRef.bare("backup")), List.of());
+        var edit = NodeModelDerivation.prepareEdit(graph, List.of(orders, people, alias), Set.of("crm", "backup"));
+        var inputs = edit.projectedInputs(List.of(FromRef.literal("crm.orders"), FromRef.regex("a\\..*"),
+                FromRef.literal("a.orders")));
+        assertThat(inputs.apply(Set.of("a.orders", "a.people", "crm.orders")))
+                .containsExactly(List.of("crm.orders"), List.of("a.orders", "a.people"), List.of("a.orders"));
+        assertThat(inputs.apply(Set.of("a.people"))).containsExactly(List.of("a.people"));
+        assertThat(inputs.apply(Set.of("unrelated"))).isEmpty();
+    }
+
+    @Test
     void editedBranchReusesTheOtherInputAtAUnion() {
         var sources = List.<SourceRef>of(SourceRef.bare("left"), SourceRef.bare("right"));
         var pipeline = pipeline(sources, List.of(
