@@ -73,6 +73,9 @@ public interface DraftModelStore {
     /** Remove one bounded page outside the current generation. True requests another cleanup pass. */
     boolean pruneProgress(String pipelineId);
 
+    /** Every requested output now has a progress slot, including queued and blocked outputs. */
+    boolean sealManifest(String pipelineId, Refresh generation);
+
     /** Compare the per-output attempt version. A new edit or another attempt invalidates a stale worker. */
     boolean recordProgress(String pipelineId, Refresh generation, UUID previousVersion, Progress next);
 
@@ -89,10 +92,14 @@ public interface DraftModelStore {
     /** Read the revision, selected per-stream status and referenced immutable snapshots in one store observation. */
     Optional<ReadView> readNodes(String pipelineId, long revision, Set<String> nodes);
 
-    enum Claim { ACQUIRED, BUSY, READY }
+    record SweepCursor(String pipeline, String modelId) {}
+    /** One bounded snapshot-header page. Null starts or completes a full sweep of the current store owner. */
+    SweepCursor sweepExpired(SweepCursor after);
+
+    enum Claim { ACQUIRED, BUSY, READY, SUPERSEDED }
 
     /** Expiry is measured by the database. A later attempt fences both completion and release. */
-    Claim claim(String pipelineId, String modelId, UUID attempt, java.time.Duration lease);
+    Claim claim(String pipelineId, long revision, String modelId, UUID attempt, java.time.Duration lease);
     boolean complete(String pipelineId, Snapshot snapshot, UUID attempt);
     boolean release(String pipelineId, String modelId, UUID attempt);
 

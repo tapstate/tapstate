@@ -81,10 +81,12 @@ class DraftModelSaveRefreshIT {
             try (var worker = new DraftModelWorker(store, draft -> planner.plan(draft, null), Clock.systemUTC())) {
                 worker.start();
                 assertThat(store.drafts().create(draft(1, "orders"))).isEqualTo(PipelineDraftMutation.CREATED);
-                awaitReady(store.draftModels(), 1);
+                var removed = Set.copyOf(awaitReady(store.draftModels(), 1).values());
                 assertThat(store.drafts().delete("sync", 1)).isEqualTo(PipelineDraftMutation.DELETED);
                 org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(20)).until(() ->
                         store.draftModels().current("sync").filter(DraftModelStore.Refresh::retired).isPresent());
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(20)).until(() ->
+                        store.draftModels().existing("sync", removed).isEmpty());
                 assertThat(store.drafts().create(draft(1, "returns"))).isEqualTo(PipelineDraftMutation.CREATED);
                 var models = awaitReady(store.draftModels(), 2);
                 assertThat(models).containsKey(new DraftModelStore.Output("salesTarget", "archive_sales", "returns"));
@@ -115,10 +117,10 @@ class DraftModelSaveRefreshIT {
                 return io.tapstate.core.common.JsonWriter.write(Map.of("fields", List.of()));
             });
             var plans = List.of(plan);
-            var first = executor.submit(() -> io.tapstate.control.core.DraftNodeModels.materialize(store1, "sync", plans));
+            var first = executor.submit(() -> io.tapstate.control.core.DraftNodeModels.materialize(store1, "sync", 1, plans));
             try {
                 assertThat(started.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
-                var second = io.tapstate.control.core.DraftNodeModels.materialize(store2, "sync", plans);
+                var second = io.tapstate.control.core.DraftNodeModels.materialize(store2, "sync", 1, plans);
                 assertThat(second.getFirst().phase()).isEqualTo(DraftModelStore.Phase.DERIVING);
                 var saved = new io.tapstate.control.core.DraftModelRefresh(store2, ignored -> plans, Clock.systemUTC());
                 assertThat(saved.refresh(draft(1, "orders"))).isNotNull();
@@ -156,7 +158,7 @@ class DraftModelSaveRefreshIT {
                     (com.hazelcast.function.SupplierEx<io.tapstate.spi.sink.SinkWriter>) () -> null;
             var runtime = new StoreBackedDagSource(startStore, binder);
             for (boolean hit : List.of(false, true)) {
-                if (hit) io.tapstate.control.core.DraftNodeModels.materialize(store.draftModels(), "sync", plans);
+                if (hit) io.tapstate.control.core.DraftNodeModels.materialize(store.draftModels(), "sync", 1, plans);
                 assertThat(store.draftModels().existing("sync", ids)).hasSize(hit ? ids.size() : 0);
                 var calls = new ConcurrentHashMap<String, AtomicInteger>();
                 try (var recording = countRules(calls)) {
@@ -240,7 +242,7 @@ class DraftModelSaveRefreshIT {
                 var summary = new DraftModelStore.Output("target", "directory", null);
                 var orders = new DraftModelStore.Output("target", "directory", "orders");
                 var contacts = new DraftModelStore.Output("target", "directory", "contacts");
-                var candidate = io.tapstate.control.core.DraftNodeModels.materialize(store.draftModels(), "sync",
+                var candidate = io.tapstate.control.core.DraftNodeModels.materialize(store.draftModels(), "sync", 1,
                         planner.plan(draft, Set.of("target")));
                 assertThat(candidate).hasSize(3);
                 var row = candidate.stream().filter(item -> item.stream() == null).findFirst().orElseThrow();

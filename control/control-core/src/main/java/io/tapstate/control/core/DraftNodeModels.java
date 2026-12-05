@@ -55,12 +55,12 @@ public final class DraftNodeModels {
     }
 
     public Answer candidate(PipelineDraft draft, Set<String> nodes, String fingerprint) {
-        var outputs = materialize(stores.get(), draft.pipelineId(), planner.apply(draft, nodes));
+        var outputs = materialize(stores.get(), draft.pipelineId(), draft.revision(), planner.apply(draft, nodes));
         return new Answer(draft.revision(), fingerprint, null, outputs);
     }
 
     /** Materialize the selected output models once, shared by an unsaved candidate query and a bounded data preview. */
-    public static List<Item> materialize(DraftModelStore store, String pipeline, List<DraftModelRefresh.PlannedOutput> selected) {
+    public static List<Item> materialize(DraftModelStore store, String pipeline, long revision, List<DraftModelRefresh.PlannedOutput> selected) {
         var plans = new LinkedHashMap<String, DraftModelRefresh.PlannedOutput>();
         for (var plan : selected) plans.put(plan.modelId(), plan);
         var found = new LinkedHashMap<>(store.get(pipeline, plans.keySet()));
@@ -79,7 +79,7 @@ public final class DraftNodeModels {
                                 null, waiting ? null : "member-model-unavailable"));
                         continue;
                     }
-                    var result = DraftModelComputation.run(store, pipeline, plan, () -> found);
+                    var result = DraftModelComputation.run(store, pipeline, revision, plan, () -> found);
                     if (result.phase() != Phase.READY) {
                         if (result.phase() == Phase.DERIVING) inProgress.add(entry.getKey());
                         results.add(item(plan.output(), result.phase(), plan.inputFingerprint(), null, result.diagnostic()));

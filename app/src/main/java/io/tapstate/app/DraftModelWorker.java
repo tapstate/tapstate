@@ -27,6 +27,7 @@ final class DraftModelWorker implements AutoCloseable {
     private Thread watcher;
     private Thread discoveries;
     private Thread worker;
+    private Thread expiry;
 
     DraftModelWorker(StorePort store, Function<PipelineDraft, List<DraftModelRefresh.PlannedOutput>> planner, Clock clock) {
         this.store = store;
@@ -38,6 +39,30 @@ final class DraftModelWorker implements AutoCloseable {
         watcher = Thread.ofVirtual().name("draft-model-saves").start(() -> watch("draft revisions", this::followSaves));
         discoveries = Thread.ofVirtual().name("draft-source-discoveries").start(() -> watch("source discoveries", this::followDiscoveries));
         worker = Thread.ofVirtual().name("draft-model-derive").start(this::work);
+        expiry = Thread.ofVirtual().name("draft-model-expiry").start(this::expire);
+    }
+
+    private void expire() {
+        io.tapstate.spi.store.DraftModelStore.SweepCursor after = null;
+        while (!closed) {
+            try {
+                long delay;
+                try {
+                    after = store.draftModels().sweepExpired(after);
+                    delay = after == null ? java.time.Duration.ofDays(1).toMillis() : 250;
+                } catch (UnsupportedOperationException unavailable) {
+                    return;
+                } catch (RuntimeException failure) {
+                    if (closed) return;
+                    LOG.warn("Draft snapshot cleanup will retry ({})", code(failure));
+                    delay = 30_000;
+                }
+                Thread.sleep(delay);
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     @FunctionalInterface
@@ -174,6 +199,7 @@ final class DraftModelWorker implements AutoCloseable {
         if (watcher != null) watcher.interrupt();
         if (discoveries != null) discoveries.interrupt();
         if (worker != null) worker.interrupt();
+        if (expiry != null) expiry.interrupt();
         synchronized (due) { due.notifyAll(); }
     }
 }

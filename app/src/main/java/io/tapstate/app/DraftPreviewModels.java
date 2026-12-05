@@ -49,14 +49,14 @@ record DraftPreviewModels(List<DraftNodeModels.Item> outputs, Map<String, List<S
                 null, null, null, null);
         var plans = source.draftModelOutputs(selection.nodeId(), new ModelBranch(upstream, refs, rename), inputs);
         var models = store.draftModels();
-        var rows = DraftNodeModels.materialize(models, id, plans);
+        var rows = DraftNodeModels.materialize(models, id, selection.revision(), plans);
         long delayMillis = 100;
         while (rows.stream().anyMatch(row -> row.phase() == Phase.DERIVING)) {
             checkActive.run();
             Thread.sleep(delayMillis);
             checkActive.run();
             delayMillis = Math.min(1000, delayMillis * 2);
-            rows = DraftNodeModels.materialize(models, id, plans);
+            rows = DraftNodeModels.materialize(models, id, selection.revision(), plans);
         }
         var keys = new LinkedHashMap<String, List<String>>();
         for (var row : rows) {

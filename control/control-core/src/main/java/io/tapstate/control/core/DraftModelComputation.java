@@ -16,10 +16,11 @@ final class DraftModelComputation {
     private static final Duration LEASE = Duration.ofMinutes(2);
     record Result(Phase phase, Snapshot snapshot, String diagnostic) {}
 
-    static Result run(DraftModelStore store, String pipeline, PlannedOutput plan, Supplier<Map<String, Snapshot>> inputs) {
+    static Result run(DraftModelStore store, String pipeline, long revision, PlannedOutput plan, Supplier<Map<String, Snapshot>> inputs) {
         var id = plan.modelId();
         var attempt = UUID.randomUUID();
-        var claim = store.claim(pipeline, id, attempt, LEASE);
+        var claim = store.claim(pipeline, revision, id, attempt, LEASE);
+        if (claim == DraftModelStore.Claim.SUPERSEDED) return new Result(Phase.BLOCKED, null, "draft-revision-superseded");
         if (claim == DraftModelStore.Claim.READY) {
             var model = store.get(pipeline, Set.of(id)).get(id);
             if (model != null) return new Result(Phase.READY, model, null);

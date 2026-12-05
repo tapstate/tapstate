@@ -104,6 +104,7 @@ public final class DraftModelRefresh {
                 pending.put(entry.getKey(), plan);
             }
         }
+        if (!store.sealManifest(pipeline, generation)) return clock.instant();
         var existing = store.existing(pipeline, pending.keySet());
         for (var entry : pending.entrySet()) {
             var plan = entry.getValue();
@@ -121,7 +122,7 @@ public final class DraftModelRefresh {
                 var working = progress(plan, Phase.DERIVING, null, null, clock.instant().plus(LEASE));
                 if (!store.recordProgress(pipeline, generation, predecessor, working)) return clock.instant();
                 predecessor = working.version();
-                var result = DraftModelComputation.run(store, pipeline, plan,
+                var result = DraftModelComputation.run(store, pipeline, draft.revision(), plan,
                         () -> store.get(pipeline, Set.copyOf(plan.members())));
                 if (result.phase() != Phase.READY) {
                     Instant retry = result.phase() == Phase.DERIVING ? clock.instant().plusSeconds(1) : null;

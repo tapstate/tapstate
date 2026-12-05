@@ -28,6 +28,9 @@ import java.util.function.Function;
 /** BSON document keys keep edit snapshots out of runtime history and its pipeline-prefix cleanup. */
 final class MongoDraftModelStore implements DraftModelStore {
     private static final int KEYS_PER_QUERY = 128;
+    private static final com.mongodb.TransactionOptions TRANSACTION = com.mongodb.TransactionOptions.builder()
+            .readConcern(com.mongodb.ReadConcern.SNAPSHOT).writeConcern(com.mongodb.WriteConcern.MAJORITY).build();
+    private static final long RETENTION_MILLIS = java.time.Duration.ofDays(7).toMillis();
     private final MongoCacheMetadataAccess cache;
     private final MongoClient legacy;
     private final MongoCollection<Document> rows;
@@ -49,12 +52,21 @@ final class MongoDraftModelStore implements DraftModelStore {
     }
 
     private Optional<Refresh> current(ClientSession session, String pipeline) {
+        return head(session, pipeline).map(Head::refresh);
+    }
+
+    private record Head(Refresh refresh, boolean sealed) {}
+
+    private Optional<Head> head(ClientSession session, String pipeline) {
         Document row = rows.find(session, new Document("_id", scope("editHead", pipeline))).first();
-        if (row == null) return Optional.empty();
+        return row == null ? Optional.empty() : Optional.of(readHead(row, pipeline));
+    }
+
+    private Head readHead(Document row, String pipeline) {
         requireScope(row, pipeline);
         try {
-            return Optional.of(new Refresh(row.getLong("revision"), UUID.fromString(row.getString("generation")),
-                    row.getString("plan")));
+            return new Head(new Refresh(row.getLong("revision"), UUID.fromString(row.getString("generation")),
+                    row.getString("plan")), Boolean.TRUE.equals(row.get("manifestReady")));
         } catch (IllegalArgumentException | ClassCastException | NullPointerException error) {
             throw invalid(pipeline);
         }
@@ -88,9 +100,10 @@ final class MongoDraftModelStore implements DraftModelStore {
     @Override public boolean pruneProgress(String pipeline) {
         // Only the natural document-key interval for this Pipeline and CACHE owner is eligible.
         // Exclude the complete current-generation interval in the index, even for a very wide draft.
-        var stale = access(false, session -> {
+        record Obsolete(Refresh head, List<Document> keys) {}
+        var page = access(false, session -> {
             var head = current(session, pipeline);
-            if (head.isEmpty()) return List.<Document>of();
+            if (head.isEmpty()) return new Obsolete(null, List.of());
             var first = scope("editProgress", pipeline).append("generation", new MinKey()).append("slot", new MinKey());
             var last = scope("editProgress", pipeline).append("generation", new MaxKey()).append("slot", new MaxKey());
             var current = head.orElseThrow();
@@ -106,9 +119,11 @@ final class MongoDraftModelStore implements DraftModelStore {
                     keys.add(row.get("_id", Document.class));
                 }
             }
-            return keys;
+            return new Obsolete(current, keys);
         });
-        if (stale.isEmpty()) return false;
+        var stale = page.keys();
+        var retired = page.head() != null && page.head().retired();
+        if (stale.isEmpty()) return retired && pruneRetiredModels(pipeline, page.head());
         access(true, session -> {
             var current = current(session, pipeline);
             if (current.isEmpty()) return null;
@@ -121,7 +136,153 @@ final class MongoDraftModelStore implements DraftModelStore {
             }
             return null;
         });
-        return stale.size() == KEYS_PER_QUERY;
+        return stale.size() == KEYS_PER_QUERY || retired && pruneRetiredModels(pipeline, page.head());
+    }
+
+    @Override public boolean sealManifest(String pipeline, Refresh generation) {
+        if (generation.retired()) return false;
+        var filter = new Document("_id", scope("editHead", pipeline)).append("revision", generation.revision())
+                .append("generation", generation.generation().toString());
+        return access(true, session -> rows.updateOne(session, filter,
+                new Document("$set", new Document("manifestReady", true))).getMatchedCount() == 1);
+    }
+
+    private Document modelRange(Object firstPipeline, Object lastPipeline) {
+        var low = new Document("kind", "editModel").append("pipeline", firstPipeline).append("id", new MinKey());
+        var high = new Document("kind", "editModel").append("pipeline", lastPipeline).append("id", new MaxKey());
+        var filter = new Document("_id", new Document("$gte", low).append("$lt", high));
+        if (cache != null) filter.append("cacheScope", cache.scopeDocument());
+        return filter;
+    }
+
+    private boolean pruneRetiredModels(String pipeline, Refresh fence) {
+        var filter = modelRange(pipeline, pipeline).append("$or", List.of(
+                new Document("editRevision", new Document("$exists", false)),
+                new Document("editRevision", new Document("$lte", fence.revision()))));
+        var ids = access(false, session -> rows.find(session, filter).projection(new Document("_id", 1))
+                .sort(new Document("_id", 1)).limit(KEYS_PER_QUERY).map(row -> row.get("_id", Document.class))
+                .into(new ArrayList<>()));
+        if (ids.isEmpty()) return false;
+        access(true, session -> {
+            // Compete with recreation on the head in the same transaction as payload removal.
+            var compare = new Document("_id", scope("editHead", pipeline)).append("revision", fence.revision())
+                    .append("generation", fence.generation().toString());
+            if (rows.updateOne(session, compare, new Document("$inc", new Document("cleanupPage", 1L))).getMatchedCount() == 1) {
+                rows.deleteMany(session, new Document(filter).append("_id", new Document("$in", ids)));
+            }
+            return null;
+        });
+        return ids.size() == KEYS_PER_QUERY;
+    }
+
+    /** Inspect only edit headers. Age uses Mongo time and no model JSON travels through maintenance. */
+    private List<Document> modelHeaders(ClientSession session, Document filter) {
+        var cutoff = new Document("$subtract", List.of("$$NOW", RETENTION_MILLIS));
+        var time = new Document("$ifNull", List.of("$completedAt", "$calculation.until"));
+        var expired = new Document("$and", List.of(new Document("$eq", List.of(new Document("$type", time), "date")),
+                new Document("$lte", List.of(time, cutoff))));
+        var projection = new Document("editModel.node", 1).append("editModel.table", 1).append("editModel.stream", 1)
+                .append("editModel.input", 1).append("completedAt", 1).append("calculation.until", 1).append("cacheScope", 1).append("expired", expired);
+        return rows.aggregate(session, List.of(new Document("$match", filter), new Document("$sort", new Document("_id", 1)),
+                new Document("$limit", KEYS_PER_QUERY), new Document("$project", projection))).into(new ArrayList<>());
+    }
+
+    /** Compare all candidate slots to the current manifests within this store observation. */
+    private List<Document> collectible(ClientSession session, List<Document> page) {
+        var headKeys = new java.util.LinkedHashSet<Document>();
+        for (var row : page) {
+            if (row.get("editModel") != null && Boolean.TRUE.equals(row.get("expired"))) {
+                headKeys.add(scope("editHead", row.get("_id", Document.class).getString("pipeline")));
+            }
+        }
+        var heads = new LinkedHashMap<String, Head>();
+        if (!headKeys.isEmpty()) {
+            try (var cursor = rows.find(session, new Document("_id", new Document("$in", List.copyOf(headKeys)))).iterator()) {
+                while (cursor.hasNext()) {
+                    var row = cursor.next();
+                    String pipeline = row.get("_id", Document.class).getString("pipeline");
+                    heads.put(pipeline, readHead(row, pipeline));
+                }
+            }
+        }
+        var slots = new LinkedHashMap<Document, List<Document>>();
+        var removable = new ArrayList<Document>();
+        for (var row : page) {
+            var key = row.get("_id", Document.class);
+            String pipeline = key.getString("pipeline");
+            requireScope(row, pipeline);
+            if (!key(pipeline, key.getString("id")).equals(key)) throw invalid(pipeline);
+            var model = row.get("editModel", Document.class);
+            if (model != null && row.get("completedAt") == null) {
+                removable.add(row); // Older records get a full retention period on first observation.
+                continue;
+            }
+            if (!Boolean.TRUE.equals(row.get("expired"))) continue;
+            removable.add(row);
+            if (model == null) continue;
+            var head = heads.get(pipeline);
+            if (head != null && !head.refresh().retired()) {
+                if (!head.sealed()) {
+                    // A new generation can still announce an unchanged slot. Retain it until the complete manifest exists.
+                    removable.removeLast();
+                    continue;
+                }
+                var slot = new Output(model.getString("node"), model.getString("table"), model.getString("stream"));
+                slots.computeIfAbsent(progressKey(pipeline, head.refresh(), output(slot)), ignored -> new ArrayList<>()).add(row);
+            }
+        }
+        if (!slots.isEmpty()) {
+            try (var cursor = rows.find(session, new Document("_id", new Document("$in", List.copyOf(slots.keySet()))))
+                    .projection(new Document("modelId", 1).append("input", 1).append("phase", 1).append("cacheScope", 1)).iterator()) {
+                while (cursor.hasNext()) {
+                    var current = cursor.next();
+                    var key = current.get("_id", Document.class);
+                    requireScope(current, key.getString("pipeline"));
+                    var protectedId = current.getString("modelId");
+                    for (var row : slots.get(key)) {
+                        var pending = Phase.QUEUED.name().equals(current.getString("phase"))
+                                || Phase.DERIVING.name().equals(current.getString("phase"));
+                        if (row.get("_id", Document.class).getString("id").equals(protectedId)
+                                || pending && row.get("editModel", Document.class).getString("input").equals(current.getString("input"))) {
+                            removable.remove(row);
+                        }
+                    }
+                }
+            }
+        }
+        return removable;
+    }
+
+    @Override public SweepCursor sweepExpired(SweepCursor after) {
+        var filter = modelRange(new MinKey(), new MaxKey());
+        if (after != null) {
+            var range = filter.get("_id", Document.class);
+            range.remove("$gte");
+            range.append("$gt", key(after.pipeline(), after.modelId()));
+        }
+        record Page(SweepCursor next, List<Document> candidates) {}
+        var page = access(false, session -> {
+            var headers = modelHeaders(session, filter);
+            if (headers.isEmpty()) return new Page(null, List.of());
+            var last = headers.getLast().get("_id", Document.class);
+            var next = headers.size() < KEYS_PER_QUERY ? null : new SweepCursor(last.getString("pipeline"), last.getString("id"));
+            return new Page(next, collectible(session, headers).stream().map(row -> row.get("_id", Document.class)).toList());
+        });
+        if (!page.candidates().isEmpty()) access(true, session -> {
+            var selected = new Document("_id", new Document("$in", page.candidates()));
+            if (cache != null) selected.append("cacheScope", cache.scopeDocument());
+            var remove = new ArrayList<Document>();
+            var date = new ArrayList<Document>();
+            for (var row : collectible(session, modelHeaders(session, selected))) {
+                if (row.get("editModel") != null && row.get("completedAt") == null) date.add(row.get("_id", Document.class));
+                else remove.add(row.get("_id", Document.class));
+            }
+            if (!date.isEmpty()) rows.updateMany(session, new Document("_id", new Document("$in", date)),
+                    new Document("$currentDate", new Document("completedAt", true)));
+            if (!remove.isEmpty()) rows.deleteMany(session, new Document("_id", new Document("$in", remove)));
+            return null;
+        });
+        return page.next();
     }
 
     @Override public boolean recordProgress(String pipeline, Refresh generation, UUID previousVersion, Progress next) {
@@ -138,7 +299,11 @@ final class MongoDraftModelStore implements DraftModelStore {
                         var query = new Document("_id", key(pipeline, next.modelId())).append("editModel.input", next.inputFingerprint())
                                 .append("editModel.node", next.output().node()).append("editModel.stream", next.output().stream())
                                 .append("editModel.table", next.output().table());
-                        if (rows.find(session, query).projection(new Document("_id", 1)).first() == null) throw invalid(pipeline);
+                        // A concurrent collector deleting this same snapshot must conflict with publication.
+                        if (cache != null) query.append("cacheScope", cache.scopeDocument());
+                        var touch = new Document("$set", new Document("lastPublication", next.version().toString()))
+                                .append("$max", new Document("editRevision", generation.revision()));
+                        if (rows.updateOne(session, query, touch).getMatchedCount() == 0) throw invalid(pipeline);
                     }
                     return true;
                 });
@@ -240,7 +405,8 @@ final class MongoDraftModelStore implements DraftModelStore {
                 .append("input", model.inputFingerprint()).append("rule", model.ruleVersion()).append("model", model.modelJson());
     }
 
-    @Override public Claim claim(String pipelineId, String id, UUID attempt, java.time.Duration lease) {
+    @Override public Claim claim(String pipelineId, long revision, String id, UUID attempt, java.time.Duration lease) {
+        if (revision < 1) throw new IllegalArgumentException("positive draft revision required");
         if (lease.toMillis() < 1) throw new IllegalArgumentException("positive model lease required");
         var identity = new Document("_id", key(pipelineId, id));
         if (cache != null) identity.append("cacheScope", cache.scopeDocument());
@@ -249,9 +415,14 @@ final class MongoDraftModelStore implements DraftModelStore {
         var work = new Document("attempt", attempt.toString()).append("until",
                 new Document("$add", List.of("$$NOW", lease.toMillis())));
         var set = new Document("calculation", new Document("$cond", List.of(available, work, "$calculation")));
+        set.append("editRevision", new Document("$cond", List.of(available, revision, "$editRevision")));
         var projection = new Document("editModel.rule", 1).append("calculation", 1).append("cacheScope", 1);
         try {
             return access(true, session -> {
+                var head = current(session, pipelineId).orElse(null);
+                if (head != null && (head.revision() > revision || head.retired() && head.revision() == revision)) {
+                    return Claim.SUPERSEDED;
+                }
                 Document row;
                 try {
                     row = rows.findOneAndUpdate(session, identity, List.of(new Document("$set", set)),
@@ -296,7 +467,8 @@ final class MongoDraftModelStore implements DraftModelStore {
     }
 
     @Override public boolean complete(String pipeline, Snapshot model, UUID attempt) {
-        var change = new Document("$set", new Document("editModel", body(model))).append("$unset", new Document("calculation", ""));
+        var change = new Document("$set", new Document("editModel", body(model))).append("$unset", new Document("calculation", ""))
+                .append("$currentDate", new Document("completedAt", true));
         return access(true, session -> rows.updateOne(session, held(pipeline, model.modelId(), attempt), change).getMatchedCount() == 1);
     }
 
@@ -309,11 +481,12 @@ final class MongoDraftModelStore implements DraftModelStore {
         var body = body(model);
         var expected = new Document("_id", key).append("editModel", body);
         if (cache != null) expected = cache.stamp(expected);
-        Document stored = expected;
+        Document stored = new Document(expected).append("completedAt", new Date());
+        Document identical = expected;
         var filter = new Document("_id", key);
         try {
             access(true, session -> {
-                if (!insertIfMissing(session, filter, stored) && !stored.equals(rows.find(session, filter).first())) {
+                if (!insertIfMissing(session, filter, stored) && rows.find(session, identical).projection(new Document("_id", 1)).first() == null) {
                     throw invalid(pipelineId);
                 }
                 return null;
@@ -397,7 +570,9 @@ final class MongoDraftModelStore implements DraftModelStore {
     private <T> T access(boolean write, Function<ClientSession, T> operation) {
         if (cache != null) return write ? cache.write(operation) : cache.read(operation);
         return StoreIo.call(() -> {
-            try (var session = legacy.startSession()) { return operation.apply(session); }
+            try (var session = legacy.startSession()) {
+                return session.withTransaction(() -> operation.apply(session), TRANSACTION);
+            }
         });
     }
 

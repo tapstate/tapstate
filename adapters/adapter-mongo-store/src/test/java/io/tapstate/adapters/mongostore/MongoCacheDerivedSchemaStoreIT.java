@@ -185,6 +185,94 @@ class MongoCacheDerivedSchemaStoreIT {
         });
     }
 
+    @Test void expiryKeepsTheCurrentOrPendingModelAndGivesOlderUndatedSnapshotsAFullPeriod() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var head = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            var next = new Refresh(2, UUID.randomUUID(), "b".repeat(64));
+            var slot = new Output("target", "archive", "orders");
+            var kept = new DraftModelStore.Snapshot("1".repeat(64), "target", "orders", "archive", "a".repeat(64), 1, "{}");
+            var old = new DraftModelStore.Snapshot("2".repeat(64), "target", "orders", "archive", "b".repeat(64), 1, "{}");
+            var undated = new DraftModelStore.Snapshot("3".repeat(64), "target", "orders", "archive", "c".repeat(64), 1, "{}");
+            var ids = Set.of(kept.modelId(), old.modelId(), undated.modelId());
+            assertThat(store.begin("orders", null, head)).isTrue();
+            store.put("orders", kept); store.put("orders", old); store.put("orders", undated);
+            var ready = new Progress(slot, kept.inputFingerprint(), UUID.randomUUID(), Phase.READY, kept.modelId(), null, null);
+            assertThat(store.recordProgress("orders", head, null, ready)).isTrue();
+            assertThat(store.sealManifest("orders", head)).isTrue();
+            f.rows().updateMany(new Document("_id.id", new Document("$in", List.of(kept.modelId(), old.modelId()))),
+                    new Document("$set", new Document("completedAt", Date.from(Instant.EPOCH))));
+            f.rows().updateOne(new Document("_id.id", undated.modelId()), new Document("$unset", new Document("completedAt", "")));
+            record(f.writer(), "formal"); f.writer().pin("orders", "source.orders", 0);
+            assertThat(store.sweepExpired(null)).isNull();
+            assertThat(store.existing("orders", ids)).containsExactlyInAnyOrder(kept.modelId(), undated.modelId());
+            assertThat(f.rows().find(new Document("_id.id", undated.modelId())).first().getDate("completedAt")).isAfter(Date.from(Instant.EPOCH));
+
+            assertThat(store.begin("orders", head, next)).isTrue();
+            store.pruneProgress("orders");
+            store.sweepExpired(null);
+            assertThat(store.existing("orders", ids)).contains(kept.modelId());
+            var queued = new Progress(slot, kept.inputFingerprint(), UUID.randomUUID(), Phase.QUEUED, null, null, null);
+            assertThat(store.recordProgress("orders", next, null, queued)).isTrue();
+            assertThat(store.sealManifest("orders", next)).isTrue();
+            store.sweepExpired(null);
+            assertThat(store.existing("orders", ids)).contains(kept.modelId());
+            assertThat(store.recordProgress("orders", next, queued.version(), ready)).isTrue();
+            assertThat(store.readNodes("orders", 2, Set.of("target")).orElseThrow().models()).containsOnlyKeys(kept.modelId());
+            assertThat(f.writer().pinned("orders", "source.orders").orElseThrow().version()).isZero();
+        });
+    }
+
+    @Test void expiryResumesAfterTheLastInspectedIdentityAndSkipsAnotherCacheOwner() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var ids = new java.util.LinkedHashSet<String>();
+            var exemplar = new DraftModelStore.Snapshot("0".repeat(64), "target", "orders", "archive", "f".repeat(64), 1, "{}");
+            store.put("orders", exemplar);
+            var original = f.rows().find(new Document("_id.id", exemplar.modelId())).first();
+            var older = Date.from(Instant.EPOCH);
+            f.rows().updateOne(new Document("_id", original.get("_id")), new Document("$set", new Document("completedAt", older)));
+            var copies = new java.util.ArrayList<Document>();
+            for (int i = 1; i < 130; i++) {
+                String id = "%064x".formatted(i);
+                ids.add(id);
+                copies.add(new Document(original).append("_id", new Document(original.get("_id", Document.class)).append("id", id))
+                        .append("completedAt", older));
+            }
+            var otherOwner = new Document(original.get("cacheScope", Document.class)).append("cacheIncarnation", "other-cache");
+            var foreign = new Document(original.get("_id", Document.class)).append("owner", otherOwner);
+            copies.add(new Document(original).append("_id", foreign).append("cacheScope", otherOwner).append("completedAt", older));
+            f.rows().insertMany(copies);
+            var next = store.sweepExpired(null);
+            assertThat(next).isNotNull();
+            assertThat(store.existing("orders", ids)).hasSize(2);
+            assertThat(store.sweepExpired(next)).isNull();
+            assertThat(store.existing("orders", ids)).isEmpty();
+            assertThat(f.rows().countDocuments(new Document("_id", foreign))).isOne();
+        });
+    }
+
+    @Test void retiredPayloadCleanupRejectsAnOldClaimAndPreservesAnAlreadyArrivedNewCandidate() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            String old = "5".repeat(64), upcoming = "6".repeat(64);
+            var attempt = UUID.randomUUID();
+            var newerAttempt = UUID.randomUUID();
+            var duration = Duration.ofMinutes(1);
+            var payload = new DraftModelStore.Snapshot(upcoming, "target", "orders", "archive", "e".repeat(64), 1, "{}");
+            assertThat(store.claim("orders", 1, old, attempt, duration)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(store.retire("orders", 1)).isTrue();
+            assertThat(store.claim("orders", 1, old, UUID.randomUUID(), duration)).isEqualTo(DraftModelStore.Claim.SUPERSEDED);
+            assertThat(store.claim("orders", 2, upcoming, newerAttempt, duration)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(store.complete("orders", payload, newerAttempt)).isTrue();
+            store.pruneProgress("orders");
+            assertThat(f.rows().countDocuments(new Document("_id.id", old))).isZero();
+            assertThat(store.get("orders", Set.of(upcoming))).containsEntry(upcoming, payload);
+            assertThat(store.complete("orders", new DraftModelStore.Snapshot(old, "target", "orders", "archive",
+                    "a".repeat(64), 1, "{}"), attempt)).isFalse();
+        });
+    }
+
     @Test void sharedDraftCalculationsAdmitOneWorkerAndFenceExpiredAttempts() {
         withFixture(f -> {
             var one = f.domain.draftModels(BUSINESS, ACTIVE);
@@ -193,19 +281,19 @@ class MongoCacheDerivedSchemaStoreIT {
             String id = snapshot.modelId();
             UUID first = UUID.randomUUID(), second = UUID.randomUUID();
             var lease = Duration.ofMinutes(2);
-            assertThat(one.claim("p", id, first, lease)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
-            assertThat(two.claim("p", id, second, lease)).isEqualTo(DraftModelStore.Claim.BUSY);
+            assertThat(one.claim("p", 1, id, first, lease)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(two.claim("p", 1, id, second, lease)).isEqualTo(DraftModelStore.Claim.BUSY);
             assertThat(two.get("p", Set.of(id))).isEmpty();
             assertThat(two.existing("p", Set.of(id))).isEmpty();
             assertThat(two.complete("p", snapshot, second)).isFalse();
             // A crashed worker cannot release its slot. Move only its existing expiry into the past.
             assertThat(f.rows().updateOne(new Document("calculation.attempt", first.toString()),
                     new Document("$set", new Document("calculation.until", Date.from(Instant.EPOCH)))).getMatchedCount()).isOne();
-            assertThat(two.claim("p", id, second, lease)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(two.claim("p", 1, id, second, lease)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
             assertThat(one.complete("p", snapshot, first)).isFalse();
             assertThat(one.release("p", id, first)).isFalse();
             assertThat(two.complete("p", snapshot, second)).isTrue();
-            assertThat(one.claim("p", id, first, lease)).isEqualTo(DraftModelStore.Claim.READY);
+            assertThat(one.claim("p", 1, id, first, lease)).isEqualTo(DraftModelStore.Claim.READY);
             assertThat(two.release("p", id, second)).isFalse();
             assertThat(one.get("p", Set.of(id))).containsEntry(id, snapshot);
         });
