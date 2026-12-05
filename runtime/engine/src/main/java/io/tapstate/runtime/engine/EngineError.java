@@ -87,10 +87,9 @@ public enum EngineError implements TapstateErrorCode {
     /**
      * Running: a chain's durable position has stopped moving for long enough to be worth saying so, while
      * nothing else about the pipeline has changed. {@code chain} is the chain, {@code minutes} how long it
-     * has been pinned, {@code gap} how far the bound combined for it has run on meanwhile and
-     * {@code cause} which of the two pins it is — held back by changes still pending upstream, or starved
-     * of positions to advance to. The two are worked on from opposite ends, which is why the reading that
-     * tells them apart is carried rather than only the duration.
+     * has been pinned, and {@code gap} how far the bound combined for it has run on meanwhile.
+     * A measured gap identifies the {@code cause} as either held back by changes still pending upstream
+     * or starved of positions to advance to. When the gap is unmeasured, both fields are unknown.
      *
      * <p>A warning because nothing failed: the pipeline runs, its queues are short and its error count is
      * zero. That is exactly why it is said out loud — what a pinned position consumes is the source's log

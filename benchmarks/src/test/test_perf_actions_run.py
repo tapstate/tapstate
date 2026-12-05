@@ -678,13 +678,18 @@ class ActionsRunTest(unittest.TestCase):
             with patch.object(actions_watch, "api", side_effect=[
                 {"workflow_runs": nightlies}, {"workflow_runs": []}, {"workflow_runs": []}, {"workflow_runs": runs},
             ]), patch.object(actions_watch, "trusted_artifacts", return_value=[]), \
+                    patch.object(actions_watch, "latest_state",
+                                 return_value={"active": {}, "updated_at": now.isoformat()}), \
                     patch.object(actions_watch, "read_scheduled_report", side_effect=forbidden), \
                     patch.object(actions_watch, "stop_expiring_run", return_value=receipt) as cancel:
-                with self.assertRaises(subprocess.CalledProcessError):
-                    actions_watch.prepare(output, "example/repo", "main", now=now)
+                actions_watch.prepare(output, "example/repo", "main", now=now)
             cancel.assert_called_once_with("example/repo", runs[0], now)
             check = catalog.read_json(output / "health.json")
             self.assertEqual(receipt, check["budget_cancellations"]["122"])
             self.assertEqual([123], [item["run_id"] for item in check["report_errors"]])
             self.assertEqual("report-unreadable", check["observations"][0]["status"])
-            self.assertFalse((output / "card.json").exists())
+            self.assertEqual("performance-expired", check["status"])
+            self.assertEqual(122, check["performance_run_id"])
+            self.assertTrue((output / "card.json").exists())
+            state = catalog.read_json(output / "next-state.json")
+            self.assertNotIn(check["observations"][0]["due_at"], state["settled_slots"])

@@ -1,0 +1,10 @@
+version: tapstate/v1
+kind: pipeline
+id: shared_model
+source: src
+settings: { read_mode: snapshot_only }
+transforms:
+  - { id: mapped, from: orders, type: map, fields: { order_no: "$id" } }
+serve:
+  from: mapped
+  sync: [{ source: target }]

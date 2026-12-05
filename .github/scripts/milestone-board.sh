@@ -9,6 +9,7 @@ repo='tapstate/tapstate'
 owner='tapstate'
 project_number=8
 progress_label='status:in-progress'
+backlog_label='status:backlog'
 
 error() { printf 'milestone board: %s\n' "$*" >&2; }
 die() { error "$*"; exit 1; }
@@ -177,11 +178,16 @@ upsert_issue() {
   # Shared projects also use label-filtered views. Milestone membership determines
   # visibility in the milestone view, so removing it needs no Project item deletion.
   [[ -n $title ]] || return 0
-  state=$(jq -r --arg label "$progress_label" '
+  state=$(jq -r --arg progress "$progress_label" --arg backlog "$backlog_label" '
     if .state == "closed" then "Done"
-    elif any(.labels[]?; .name == $label) then "In Progress"
+    elif any(.labels[]?; .name == $progress) then "In Progress"
+    elif any(.labels[]?; .name == $backlog) then "Backlog"
     else "Todo" end' <<<"$issue") || return
   option_id=$(status_option_id "$state") || return
+  if [[ -z $option_id ]]; then
+    error "project Status has no '$state' option for issue #$number"
+    return 1
+  fi
   item_id=$(project_item_for_issue "$issue_id") || return
   if [[ -z $item_id ]]; then
     result=$(gh api graphql -f project="$project_id" -f issue="$issue_id" -f query='

@@ -12,6 +12,7 @@ import subprocess
 from urllib.parse import quote
 
 import nightly_chain as chain
+from nightly_batch_control import LANES, WORKFLOW as BATCH_WORKFLOW, run_matches, title
 
 
 CAUSE_ROUTES = {
@@ -38,7 +39,7 @@ CASE_QUERY = """
 """
 LATER_RUNS_QUERY = """
     SELECT run, attempt FROM run_attempt
-    WHERE repository = ? AND attempt = 1 AND event IN ('schedule', 'workflow_run')
+    WHERE repository = ? AND attempt = 1 AND event IN ('schedule', 'workflow_run', 'workflow_dispatch')
       AND completed_at IS NOT NULL AND started_at > ?
     ORDER BY started_at DESC, id DESC
 """
@@ -95,21 +96,54 @@ def planned_lane(run):
     return run.get('lane') or 'legacy'
 
 
-def planned_run(db, repository, run, run_records):
+def recorded_claim(record, slot):
+    claim = record.get('daily_claim') or {}
+    if claim.get('slot') == slot:
+        return claim.get('run_id'), claim.get('head_sha')
+    return None
+
+
+def planned_batch_lane(run, record, lane):
+    if lane not in LANES or run['profile'] != 'full' or run['scheduled_root'] != 1:
+        return False
+    metadata = record['run']
+    claim = record.get('batch_claim') or {}
+    receipt = (record.get('batch_sources') or {}).get(lane) or {}
+    slot, sha = run['plan_date'], tested_sha(run)
+    generation, scope = claim.get('generation'), receipt.get('scope')
+    if (type(generation) is not int or generation < 1 or scope not in ('both', lane)
+            or claim.get('slot') != slot or claim.get('run_id') != metadata['id']
+            or claim.get('tested_sha') != sha):
+        return False
+    expected = {'schema': 1, 'repository': record['repository']['full_name'],
+                'workflow': BATCH_WORKFLOW, 'lane': lane, 'run_id': metadata['id'], 'attempt': 1,
+                'event': 'workflow_dispatch', 'daily_slot': slot, 'generation': generation,
+                'tested_sha': sha, 'head_sha': metadata['head_sha'], 'profile': 'full', 'eligible': True}
+    return (all(receipt.get(key) == value for key, value in expected.items())
+            and run_matches(metadata, record['repository'], title(slot, generation, scope, sha)))
+
+
+def planned_run(db, repository, run, run_records, lane=None):
     if run['attempt'] != 1 or not run['completed_at'] or not tested_sha(run):
         return False
     record = run_records.get((repository, run['run'], run['attempt']))
     if not run_metadata_matches(repository, run, record):
         return False
     workflow = record['run'].get('path', '').split('@', 1)[0]
+    if workflow == BATCH_WORKFLOW:
+        return run.get('workflow') == workflow and planned_batch_lane(run, record, lane)
     lane = planned_lane(run)
     expected = f'.github/workflows/nightly-{lane}-test.yml' if lane != 'legacy' else '.github/workflows/nightly-test.yml'
     if workflow != expected or run.get('workflow') and run['workflow'] != workflow:
         return False
-    if run['event'] == 'schedule':
-        return ((lane == 'legacy' and run['profile'] in (None, 'legacy', 'full'))
-                or (lane == 'feature' and run['profile'] == 'full' and run['scheduled_root'] == 1
-                    and chain.feature_root(record['run'], record['repository'])))
+    if lane == 'legacy' and run['event'] == 'schedule':
+        return run['profile'] in (None, 'legacy', 'full')
+    if lane == 'feature':
+        slot = chain.dispatched_slot(record['run'], record['repository'])
+        return (run['profile'] == 'full' and run['scheduled_root'] == 1
+                and (slot is None or slot == run['plan_date'])
+                and chain.feature_root(record['run'], record['repository'],
+                                       lookup_claim=lambda repo, slot: recorded_claim(record, slot)))
     if not (run['event'] == 'workflow_run' and lane == 'basic' and run['profile'] == 'full'
             and run['scheduled_root'] == 1 and run['root_run'] and run['parent_run'] == run['root_run']):
         return False
@@ -118,13 +152,15 @@ def planned_run(db, repository, run, run_records):
     if not root_record:
         return False
     linked = chain.basic_root(record['run'], record['repository'],
-                              lambda number: root_record['run'] if str(number) == str(run['root_run']) else {})
+                              lambda number: root_record['run'] if str(number) == str(run['root_run']) else {},
+                              lookup_claim=lambda repo, slot: recorded_claim(root_record, slot))
     return bool(root and linked and root['lane'] == 'feature'
                 and planned_run(db, repository, root, run_records)
                 and root['plan_date'] == run['plan_date'] and tested_sha(root) == tested_sha(run))
 
 
 def job_family(key):
+    key = re.sub(r'^(?:basic|feature)(?:/|-[1-9][0-9]*-)', '', key)
     if key.startswith(('connector-results-', 'connector-failure-')):
         return 'real_connectors'
     if key.startswith(('reactor-regression-results-', 'reactor-regression-failure-')):
@@ -299,6 +335,10 @@ def case_rows(db, repo, repository, run, target, ref):
     query = (run['id'], target['module'], target['class'], method, method, method)
     for row in db.execute(CASE_QUERY, query):
         row = dict(row)
+        if run.get('workflow') == BATCH_WORKFLOW:
+            lane = target.get('planned_lane')
+            if lane not in LANES or not row['job_key'].startswith(f'{lane}/'):
+                continue
         if ref.get('job_id') and str(ref['job_id']) != row['github_job_id']:
             similar.append(row)
             continue
@@ -360,9 +400,10 @@ def read_acceptance(db, repo, repository, repair, target, reference, run_records
         return evidence | {'status': 'missing_archive'}
     sha = tested_sha(run)
     evidence |= {'tested_sha': sha, 'event': run['event'], 'run_conclusion': run['conclusion']}
-    if not planned_run(db, repository, run, run_records):
+    lane = target.get('planned_lane')
+    if not planned_run(db, repository, run, run_records, lane):
         return evidence | {'status': 'not_a_confirmed_planned_attempt'}
-    if planned_lane(run) != 'legacy' and target.get('planned_lane') != planned_lane(run):
+    if planned_lane(run) not in ('legacy', 'batch') and lane != planned_lane(run):
         return evidence | {'status': 'planned_lane_mismatch_or_unresolved'}
     contains_fix = includes_repair(repo, repair, sha)
     if contains_fix is not True:
@@ -403,8 +444,9 @@ def planned_references(db, repo, repository, repair, case, run_records):
     for row in db.execute(LATER_RUNS_QUERY, (repository, original['started_at'])):
         reference = dict(row)
         run = run_row(db, repository, reference)
-        if (run and planned_run(db, repository, run, run_records)
-                and (planned_lane(run) == 'legacy' or case['selector'].get('planned_lane') == planned_lane(run))
+        lane = case['selector'].get('planned_lane')
+        if (run and planned_run(db, repository, run, run_records, lane)
+                and (planned_lane(run) in ('legacy', 'batch') or lane == planned_lane(run))
                 and includes_repair(repo, repair, tested_sha(run)) is True):
             return [reference]
     return []

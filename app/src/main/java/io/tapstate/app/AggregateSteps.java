@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.NodeColumns;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.AggregateStepRules;
 import io.tapstate.core.dsl.aggregate.AggregateError;
