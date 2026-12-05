@@ -688,7 +688,14 @@ final class StoreBackedDagSource implements DagSource {
         for (Step step : pipeline.transforms()) {
             var isolated = new PipelineResource(pipeline.id(), null, List.of(io.tapstate.core.model.SourceRef.bare("input")),
                     List.of(step), null, null, null, null);
-            logical.put(step.id(), CanonicalHash.of(isolated));
+            String stepHash = CanonicalHash.of(isolated);
+            if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest
+                    && nest.root().embed() != null && nest.root().embed().stream()
+                    .anyMatch(embed -> embed.as() == io.tapstate.core.model.EmbedAs.FLAT)) {
+                // Snapshots created before flat child fields were inferred contain only the root row.
+                stepHash = CanonicalHash.ofText("flat-fields-v1/" + stepHash);
+            }
+            logical.put(step.id(), stepHash);
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Js) js.add(step.id());
         }
         var result = new ArrayList<PlannedOutput>();

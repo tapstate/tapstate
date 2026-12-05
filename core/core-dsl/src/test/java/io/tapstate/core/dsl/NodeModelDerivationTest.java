@@ -401,6 +401,36 @@ class NodeModelDerivationTest {
     }
 
     @Test
+    void flatChildFieldsAreConditionalAndKeepTheirOriginsWhileOnlyTheRootIdentifiesTheDocument() {
+        var root = source("orders", "sales", "orders", Map.of("order_id", "INT64 NULL", "status", "STRING NULL"));
+        var child = source("accounts", "billing", "accounts", Map.of("account_no", "INT64 NULL", "customer_name", "STRING NULL"));
+        var note = new io.tapstate.core.model.Embed("note", Map.of("account_fk", "account_no"),
+                io.tapstate.core.model.EmbedAs.ARRAY, "notes", null, null, null, null);
+        var flat = new io.tapstate.core.model.Embed("account", Map.of("account_no", "order_id"),
+                io.tapstate.core.model.EmbedAs.FLAT, null, null, null, null, List.of(note));
+        var from = FromClause.aliases(Map.of("parent", FromRef.literal("orders"), "account", FromRef.literal("accounts"),
+                "note", FromRef.literal("notes")));
+        var nested = Step.inline("merged", from, new TransformBody.Nest(null, null,
+                new NestRoot("parent", null, null, null, List.of(flat))), null);
+        var notes = source("notes", "notes_db", "notes", Map.of("account_fk", "INT64 NULL", "note_id", "INT64 NULL"));
+        var graph = pipeline(List.of(SourceRef.bare("orders"), SourceRef.bare("accounts"), SourceRef.bare("notes")), List.of(nested));
+        var rootKey = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("order_id"), true);
+        var childKey = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("account_no"), true);
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(root, child, notes), Set.of("orders", "accounts", "notes"),
+                Map.of(), false, Map.of("orders", List.of(rootKey), "accounts", List.of(childKey)));
+        var model = result.outputs().get("merged");
+        assertThat(model.fields()).containsOnlyKeys("order_id", "status", "account_no", "customer_name", "notes");
+        var number = model.fields().get("account_no");
+        assertThat(number.presence()).isEqualTo(NodeModelEvidence.Presence.CONDITIONAL);
+        assertThat(number.nullability()).isEqualTo(NodeModelEvidence.Nullability.NON_NULL);
+        assertThat(number.origin()).isEqualTo(new NodeModelEvidence.Origin("billing", "accounts", "account_no"));
+        assertThat(model.fields().get("notes")).isEqualTo(new NodeModelEvidence.Field(TapstateType.ARRAY,
+                NodeModelEvidence.Nullability.NON_NULL, NodeModelEvidence.Presence.CONDITIONAL, null));
+        assertThat(model.fields().get("status").type()).isEqualTo(TapstateType.STRING);
+        assertThat(model.identities()).singleElement().satisfies(key -> assertThat(key.matches(List.of("order_id"))).isTrue());
+    }
+
+    @Test
     void unwindRequiresTheCompleteParentAndANonNullableUniqueLocatorAcrossEveryExpansion() {
         var source = source("db", "db", "orders", Map.of("tenant", "STRING NULL", "id", "INT64 NULL",
                 "items", "ARRAY NULL", "children", "ARRAY NULL"));
