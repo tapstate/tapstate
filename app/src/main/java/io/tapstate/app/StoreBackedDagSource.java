@@ -680,13 +680,22 @@ final class StoreBackedDagSource implements DagSource {
         var bindings = Set.copyOf(pipeline.sourceBindings());
         var edit = NodeModelDerivation.prepareEdit(pipeline, sources, bindings);
         var lineage = edit.streamDependencies(branch.outputs());
+        var terminals = edit.projectedInputs(branch.outputs());
         var streamModels = edit.streamModels();
         var fingerprints = new HashMap<String, String>();
         var logical = new HashMap<String, String>();
+        var flowInputs = new HashMap<String, Function<Set<String>, List<List<String>>>>();
         var js = new HashSet<String>();
         for (Step step : pipeline.transforms()) {
+            Step definition = step;
+            if (step instanceof Step.Inline inline && inline.from() instanceof FromClause.Flow flow) {
+                flowInputs.put(step.id(), edit.projectedInputs(flow.refs()));
+                // Hash the body once, including large scripts; the per-stream wiring is added below.
+                definition = Step.inline(step.id(), FromClause.list(FromRef.literal("input")), inline.body(),
+                        inline.execution(), inline.experimental());
+            }
             var isolated = new PipelineResource(pipeline.id(), null, List.of(io.tapstate.core.model.SourceRef.bare("input")),
-                    List.of(step), null, null, null, null);
+                    List.of(definition), null, null, null, null);
             logical.put(step.id(), CanonicalHash.of(isolated));
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Js) js.add(step.id());
         }
@@ -698,11 +707,14 @@ final class StoreBackedDagSource implements DagSource {
             var dependencies = lineage.apply(stream);
             var sourceTables = new ArrayList<String>();
             var physical = new java.util.TreeMap<String, String>();
-            var statements = new java.util.TreeMap<String, String>();
+            var statements = new java.util.TreeMap<String, Object>();
             boolean missing = dependencies.isEmpty();
             SourceVertex origin = null;
             for (String id : dependencies) {
-                if (logical.containsKey(id)) statements.put(id, logical.get(id));
+                if (logical.containsKey(id)) {
+                    var flow = flowInputs.get(id);
+                    statements.put(id, flow == null ? logical.get(id) : List.of(logical.get(id), flow.apply(dependencies)));
+                }
                 var source = graph.vertices.get(id);
                 if (source == null) continue;
                 if (source.stream().equals(stream)) origin = source;
@@ -715,7 +727,7 @@ final class StoreBackedDagSource implements DagSource {
             sourceTables.sort(String::compareTo);
             String physicalId = CanonicalHash.ofText(JsonWriter.write(physical));
             String fingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(physical, statements,
-                    branch.outputs().stream().map(StoreBackedDagSource::referenceOf).toList())));
+                    terminals.apply(dependencies))));
             String diagnostic = missing ? "source-model-missing" : !java.util.Collections.disjoint(js, dependencies)
                     ? "js-output-unknown" : null;
             SourceVertex direct = origin;

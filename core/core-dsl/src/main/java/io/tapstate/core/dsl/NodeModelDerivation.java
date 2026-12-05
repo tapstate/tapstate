@@ -113,6 +113,7 @@ public final class NodeModelDerivation {
         private final Map<String, Set<String>> parents = new LinkedHashMap<>();
         private final Map<String, String> sourceByStream = new LinkedHashMap<>();
         private final Set<String> assemblies = new LinkedHashSet<>();
+        private final Map<FromRef, List<String>> resolvedReferences = new java.util.concurrent.ConcurrentHashMap<>();
 
         private EditGraph(PipelineResource pipeline, ReferenceGraph graph) {
             this.pipeline = pipeline;
@@ -130,10 +131,14 @@ public final class NodeModelDerivation {
             if (pipeline.view() instanceof ViewBlock.Inline view) index(view.id(), List.of(flowInput(view.from())));
         }
 
+        private List<String> producers(FromRef ref) {
+            return resolvedReferences.computeIfAbsent(ref, key -> graph.upstreams(key, new ArrayList<>()));
+        }
+
         private void index(String node, List<InputRef> inputs) {
             for (InputRef input : inputs) {
                 // Resolution diagnostics are returned by derive for the selected branch.
-                for (String key : graph.upstreams(input.reference(), new ArrayList<>())) {
+                for (String key : producers(input.reference())) {
                     consumers.computeIfAbsent(key, ignored -> new LinkedHashSet<>()).add(node);
                     parents.computeIfAbsent(node, ignored -> new LinkedHashSet<>()).add(key);
                 }
@@ -147,7 +152,7 @@ public final class NodeModelDerivation {
          */
         public java.util.function.Function<String, Set<String>> streamDependencies(List<FromRef> terminals) {
             var roots = new LinkedHashSet<String>();
-            for (var ref : terminals) roots.addAll(graph.upstreams(ref, new ArrayList<>()));
+            for (var ref : terminals) roots.addAll(producers(ref));
             var upstream = ancestors(roots);
             return stream -> {
                 String origin = assemblies.contains(stream) ? stream : sourceByStream.get(stream);
@@ -161,6 +166,38 @@ public final class NodeModelDerivation {
                     }
                 }
                 return Collections.unmodifiableSet(result);
+            };
+        }
+
+        /**
+         * Index a flow's resolved producers once. A stream fingerprint needs their order and grouping
+         * (one regex may merge several producers), but only for producers on that stream's dependency path.
+         */
+        public java.util.function.Function<Set<String>, List<List<String>>> projectedInputs(List<FromRef> references) {
+            record Input(int group, int order, String producer) {}
+            var byProducer = new HashMap<String, List<Input>>();
+            int order = 0;
+            for (int group = 0; group < references.size(); group++) {
+                for (String key : producers(references.get(group))) {
+                    byProducer.computeIfAbsent(key, ignored -> new ArrayList<>()).add(new Input(group, order++, key));
+                }
+            }
+            return dependencies -> {
+                var active = new ArrayList<Input>();
+                if (dependencies.size() < byProducer.size()) {
+                    for (String key : dependencies) active.addAll(byProducer.getOrDefault(key, List.of()));
+                } else {
+                    byProducer.forEach((key, positions) -> { if (dependencies.contains(key)) active.addAll(positions); });
+                }
+                active.sort(java.util.Comparator.comparingInt(Input::order));
+                var result = new ArrayList<List<String>>();
+                int previous = -1;
+                for (var input : active) {
+                    if (input.group() != previous) result.add(new ArrayList<>());
+                    result.getLast().add(input.producer());
+                    previous = input.group();
+                }
+                return result;
             };
         }
 
@@ -498,9 +535,18 @@ public final class NodeModelDerivation {
                 String sourceId = name.substring(0, dot);
                 String table = name.substring(dot + 1);
                 if (keysByBinding.containsKey(sourceId) || keysBySource.containsKey(sourceId)) {
-                    List<String> qualified = keysByBinding.getOrDefault(sourceId,
-                            keysBySource.getOrDefault(sourceId, List.of()));
-                    List<String> matches = qualified.stream().filter(key -> vertices.get(key).table().equals(table)).toList();
+                    boolean binding = keysByBinding.containsKey(sourceId);
+                    var scope = binding ? keysByBinding.get(sourceId) : keysBySource.get(sourceId);
+                    var sameTable = keysByTable.getOrDefault(table, List.of());
+                    List<String> matches;
+                    if (scope.size() <= sameTable.size()) {
+                        matches = scope.stream().filter(key -> table.equals(vertices.get(key).table())).toList();
+                    } else {
+                        matches = sameTable.stream().filter(key -> {
+                            var vertex = vertices.get(key);
+                            return sourceId.equals(binding ? vertex.binding() : vertex.sourceId());
+                        }).toList();
+                    }
                     if (matches.isEmpty()) {
                         failures.add(new ResolutionFailure(ResolutionFailureKind.SOURCE_TABLE_NOT_DISCOVERED,
                                 name, sourceId, table, List.of(), null));
