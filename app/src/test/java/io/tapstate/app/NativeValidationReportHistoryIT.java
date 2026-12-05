@@ -78,7 +78,7 @@ class NativeValidationReportHistoryIT {
                         completion.original().run().runId(),"flow","task",completion.completedAt().toString()));
                 assertThat(store.saveDefinition(route, route.retire(clock.instant(), management.subject()), management))
                         .isEqualTo(AlertStore.Outcome.STAGED);
-                var unmatched = ended(f, access, accepted.owner(), f.task, 1, 2);
+                var unmatched = ended(f, access, nextOwner(f, access), f.task, 1, 2);
                 f.configuration.reconcileValidationSuccessHandoffs(f.cache, f.scope, null, 8, active);
                 var zero = f.configuration.validationSuccessCompletions(null, 8).getFirst();
                 assertThat(zero.original()).isEqualTo(unmatched.admission());
