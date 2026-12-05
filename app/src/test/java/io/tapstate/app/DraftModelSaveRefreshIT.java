@@ -148,9 +148,9 @@ class DraftModelSaveRefreshIT {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void savingAChainRunsEachRowTransformOnceAcrossItsNodeAndTargetModels(boolean renameKey) throws Exception {
-        String database = renameKey ? "draft_map_chain" : "draft_filter_chain";
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"filter", "map", "aggregate"})
+    void savingAChainRunsEachRowTransformOnceAcrossItsNodeAndTargetModels(String kind) throws Exception {
+        String database = "draft_" + kind + "_chain";
         try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl(database),
                 null, Duration.ofSeconds(5), "draft-chain-it"))) {
             connection.verify();
@@ -160,7 +160,7 @@ class DraftModelSaveRefreshIT {
             var calls = new ConcurrentHashMap<String, AtomicInteger>();
             java.util.function.Function<PipelineDraft, List<PlannedOutput>> observed = draft -> planner.plan(draft, null).stream()
                     .map(plan -> observed(plan, calls)).toList();
-            assertThat(store.drafts().create(chain(1, renameKey))).isEqualTo(PipelineDraftMutation.CREATED);
+            assertThat(store.drafts().create(chain(1, kind))).isEqualTo(PipelineDraftMutation.CREATED);
             Map<DraftModelStore.Output, String> first;
             try (var worker = new DraftModelWorker(store, observed, Clock.systemUTC())) {
                 worker.start();
@@ -169,7 +169,7 @@ class DraftModelSaveRefreshIT {
                 assertThat(calls.get("second").get()).isOne();
             }
             calls.clear();
-            assertThat(store.drafts().replace("sync", 1, chain(2, renameKey))).isEqualTo(PipelineDraftMutation.REPLACED);
+            assertThat(store.drafts().replace("sync", 1, chain(2, kind))).isEqualTo(PipelineDraftMutation.REPLACED);
             try (var worker = new DraftModelWorker(store, observed, Clock.systemUTC())) {
                 worker.start();
                 var next = awaitReady(store.draftModels(), 2, 4);
@@ -182,21 +182,25 @@ class DraftModelSaveRefreshIT {
                 }
                 assertThat(calls).doesNotContainKey("first");
                 assertThat(calls.get("second").get()).isOne();
-                var target = new DraftModelStore.Output("target", "orders", "orders");
-                String expected = planner.plan(chain(2, renameKey), Set.of("target")).getFirst().deriveJson().get();
+                var target = next.keySet().stream().filter(output -> output.node().equals("target")).findFirst().orElseThrow();
+                String expected = planner.plan(chain(2, kind), Set.of("target")).getFirst().deriveJson().get();
                 String stored = store.draftModels().get("sync", Set.of(next.get(target))).get(next.get(target)).modelJson();
                 assertThat(stored).isEqualTo(expected);
-                if (renameKey) assertThat(stored).contains("order_no");
+                if ("map".equals(kind)) assertThat(stored).contains("order_no");
+                if ("aggregate".equals(kind)) assertThat(stored).contains("group_id", "counted");
             }
         }
     }
 
-    private static PipelineDraft chain(int revision, boolean renameKey) {
+    private static PipelineDraft chain(int revision, String kind) {
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("source", "source", "salesdb", "orders", Map.of(), Map.of()),
-                renameKey ? new PipelineDraft.Node("first", "map", null, null,
-                        Map.of("fields", Map.of("order_no", Map.of("sourceField", "id"))), Map.of())
-                        : new PipelineDraft.Node("first", "filter", null, null, Map.of("expr", "true"), Map.of()),
+                new PipelineDraft.Node("first", kind, null, null, switch (kind) {
+                    case "map" -> Map.of("fields", Map.of("order_no", Map.of("sourceField", "id")));
+                    case "aggregate" -> Map.of("key", List.of("id"), "groupBy", Map.of("group_id", "$id"),
+                            "fields", Map.of("counted", Map.of("count", true)));
+                    default -> Map.of("expr", "true");
+                }, Map.of("editorKind", "transform")),
                 new PipelineDraft.Node("second", "filter", null, null, Map.of("expr", revision == 1 ? "true" : "false"), Map.of()),
                 new PipelineDraft.Node("target", "target", null, null, Map.of(), Map.of())),
                 List.of(new PipelineDraft.Edge("1", "source", "first"), new PipelineDraft.Edge("2", "first", "second"),

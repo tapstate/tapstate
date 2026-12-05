@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.dsl.EditStreamCache;
 import io.tapstate.core.dsl.NodeColumns;
@@ -22,7 +23,7 @@ import java.util.Optional;
 
 /** One captured source definition and physical model per connection for the entire edit or candidate. */
 final class DraftModelInputs implements ArtifactStore {
-    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final ObjectMapper JSON = new ObjectMapper().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
     private final ArtifactStore artifacts;
     private final SchemaStore schemas;
     private final Map<String, Optional<Resource>> definitions = new HashMap<>();
@@ -31,11 +32,17 @@ final class DraftModelInputs implements ArtifactStore {
     private final Map<List<String>, String> physical = new HashMap<>();
     record Materialized(TargetTable table, NodeColumns columns) {}
     private final Map<List<String>, Materialized> materialized = new HashMap<>();
-    final DraftModelCheckpoints<NodeColumns> checkpoints = new DraftModelCheckpoints<>(stage -> {
+    private final Map<List<String>, TargetTable> assemblies = new HashMap<>();
+    record SavedOutput(NodeColumns columns, TargetTable assemblyBase) {}
+
+    final DraftModelCheckpoints<SavedOutput> checkpoints = new DraftModelCheckpoints<>(stage -> {
         try {
-            return JSON.readerFor(NodeColumns.class).without(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
-                    .readValue(stage.stateJson());
-        } catch (JsonProcessingException invalid) {
+            var state = JSON.readTree(stage.stateJson());
+            if (state.has("assemblyBase")) {
+                return new SavedOutput(null, JSON.treeToValue(state.required("assemblyBase"), TargetTable.class));
+            }
+            return new SavedOutput(JSON.treeToValue(state, NodeColumns.class), null);
+        } catch (JsonProcessingException | IllegalArgumentException invalid) {
             return null;
         }
     });
@@ -81,8 +88,14 @@ final class DraftModelInputs implements ArtifactStore {
         return materialized.computeIfAbsent(List.of(fingerprint, stream), ignored -> derive.get());
     }
 
-    String stageJson(String fingerprint, String stream) {
-        var columns = materialized.get(List.of(fingerprint, stream)).columns();
+    TargetTable assembly(String fingerprint, String stream, java.util.function.Supplier<TargetTable> derive) {
+        return assemblies.computeIfAbsent(List.of(fingerprint, stream), ignored -> derive.get());
+    }
+
+    String stageJson(String fingerprint, String stream, boolean assembly) {
+        var stage = materialized.get(List.of(fingerprint, stream));
+        if (assembly) return json(Map.of("assemblyBase", stage.table()));
+        var columns = stage.columns();
         return columns == null ? null : json(columns);
     }
 

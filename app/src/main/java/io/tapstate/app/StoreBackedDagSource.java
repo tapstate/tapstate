@@ -732,41 +732,34 @@ final class StoreBackedDagSource implements DagSource {
                     ? "js-output-unknown" : null;
             SourceVertex direct = origin;
             var restored = new HashMap<String, NodeColumns>();
+            var assemblyBase = new HashMap<String, TargetTable>();
             String terminalStep = branch.producer() && branch.outputs().size() == 1 && branch.outputs().getFirst() instanceof FromRef.Literal ref
-                    && path.carriers().contains(ref.ref()) && logical.containsKey(ref.ref()) && !ref.ref().equals(path.assembly())
+                    && path.carriers().contains(ref.ref()) && logical.containsKey(ref.ref())
                     ? ref.ref() : null;
             var checkpoint = diagnostic == null && !statements.isEmpty()
-                    ? inputs.checkpoints.checkpoint(edit, branch.outputs(), path, stream, physical, statements, restored,
-                            terminalStep == null ? null : () -> inputs.stageJson(fingerprint, stream))
+                    ? inputs.checkpoints.checkpoint(edit, branch.outputs(), path, stream, physical, statements, (step, saved) -> {
+                        if (saved.assemblyBase() != null && step.equals(path.assembly())) assemblyBase.put(step, saved.assemblyBase());
+                        else if (saved.columns() != null) restored.put(step, saved.columns());
+                    }, terminalStep == null ? null : () -> inputs.stageJson(fingerprint, stream, terminalStep.equals(path.assembly())))
                     : null;
             var plan = new PlannedOutput(output, fingerprint, diagnostic, diagnostic != null ? null : () -> {
                 var actual = inputs.materialize(fingerprint, stream, () -> {
                     TargetTable base;
                     NodeColumns columns;
+                    String originFingerprint = physicalId;
                     if (direct != null) {
                         var table = inputs.table(direct.artifactId(), direct.table());
                         base = TargetModelResolver.toTargetTable(table);
                         columns = NodeColumns.known(SourceSchemaCopy.columnsOf(table));
                     } else {
-                        // Only this assembly's inputs may enter its aggregate/join compilation and model walk.
-                        var selected = new LinkedHashMap<>(graph.vertices);
-                        selected.keySet().retainAll(dependencies);
-                        var steps = pipeline.transforms().stream().filter(step -> dependencies.contains(step.id())).toList();
-                        var slice = new PipelineResource(pipeline.id(), null, pipeline.sources(), steps, null, null, null, null);
-                        var bases = new LinkedHashMap<String, TargetTable>();
-                        selected.values().forEach(source -> bases.put(source.stream(),
-                                TargetModelResolver.toTargetTable(inputs.table(source.artifactId(), source.table()))));
-                        var joins = compiledJoins(slice, sourceTablesByName(selected));
-                        base = assembledTargets(slice, bases, selected, joins).get(stream);
-                        columns = base == null ? null : assembledColumns(base);
-                        if (columns == null) throw previewRefused("assembly output schema unavailable");
-                    }
-                    String originFingerprint = physicalId;
-                    if (path.assembly() != null) {
-                        // The assembly's input program defines its output even when the physical source is unchanged.
                         var assembly = new java.util.TreeMap<>(statements);
                         assembly.keySet().removeIf(id -> path.carriers().contains(id) && !id.equals(path.assembly()));
                         originFingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(physicalId, assembly)));
+                        base = assemblyBase.get(stream);
+                        if (base == null) base = inputs.assembly(originFingerprint, stream, () ->
+                                draftAssembly(pipeline, stream, edit.assemblyInputs(stream), graph.vertices, inputs));
+                        columns = base == null ? null : assembledColumns(base);
+                        if (columns == null) throw previewRefused("assembly output schema unavailable");
                     }
                     var streamModels = edit.streamModels(inputs.stages, originFingerprint, logical, restored);
                     var original = declaredOutputColumns(base, columns);
@@ -786,6 +779,19 @@ final class StoreBackedDagSource implements DagSource {
             result.add(new PlannedOutput(new Output(node, null, null), CanonicalHash.ofText(diagnostic), diagnostic, null));
         }
         return List.copyOf(result);
+    }
+
+    private TargetTable draftAssembly(PipelineResource pipeline, String stream, Set<String> ancestors,
+            Map<String, SourceVertex> vertices, DraftModelInputs inputs) {
+        var selected = new LinkedHashMap<>(vertices);
+        selected.keySet().retainAll(ancestors);
+        var steps = pipeline.transforms().stream().filter(step -> ancestors.contains(step.id())).toList();
+        var slice = new PipelineResource(pipeline.id(), null, pipeline.sources(), steps, null, null, null, null);
+        var bases = new LinkedHashMap<String, TargetTable>();
+        selected.values().forEach(source -> bases.put(source.stream(),
+                TargetModelResolver.toTargetTable(inputs.table(source.artifactId(), source.table()))));
+        var joins = compiledJoins(slice, sourceTablesByName(selected));
+        return assembledTargets(slice, bases, selected, joins).get(stream);
     }
 
     /** Builds the official topology with finite sources and run-scoped, no-external-write sinks. */
