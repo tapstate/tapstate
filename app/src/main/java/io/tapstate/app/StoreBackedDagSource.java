@@ -793,6 +793,11 @@ final class StoreBackedDagSource implements DagSource {
             String terminalStep = branch.producer() && branch.outputs().size() == 1 && branch.outputs().getFirst() instanceof FromRef.Literal ref
                     && path.carriers().contains(ref.ref()) && logical.containsKey(ref.ref())
                     ? ref.ref() : null;
+            var assemblyRows = new DraftAssemblyRows<NodeModelDerivation.StreamOutput>(rows -> {
+                if (editor && path.assembly() != null) {
+                    prepareAssemblyRows(rows, edit, path.assembly(), graph.vertices, inputs, physical, logical, statements);
+                }
+            });
             var checkpoint = editor && diagnostic == null && !statements.isEmpty()
                     ? inputs.checkpoints.checkpoint(edit, branch.outputs(), path, stream, physical, statements, (step, saved) -> {
                         if (saved.assemblyBase() != null && step.equals(path.assembly())) {
@@ -801,7 +806,7 @@ final class StoreBackedDagSource implements DagSource {
                         } else if (saved.columns() != null) {
                             restored.put(step, new NodeModelDerivation.StreamOutput(saved.columns(), saved.evidence()));
                         }
-                    }, terminalStep == null ? null : () -> inputs.stageJson(fingerprint, stream, terminalStep.equals(path.assembly()))) : null;
+                    }, terminalStep == null ? null : () -> inputs.stageJson(fingerprint, stream, terminalStep.equals(path.assembly())), assemblyRows::checkpoints) : null;
             result.add(new StreamModelPlan(output, fingerprint, diagnostic, diagnostic != null ? null
                     : () -> inputs.materialize(fingerprint, stream, () -> {
                     TargetTable base;
@@ -818,7 +823,7 @@ final class StoreBackedDagSource implements DagSource {
                         originFingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(physicalId, assembly)));
                         var assembled = assemblyBase.get(stream);
                         if (assembled == null) assembled = inputs.assembly(originFingerprint, stream, () ->
-                                draftAssembly(pipeline, stream, edit.assemblyInputs(stream), graph.vertices, inputs));
+                                draftAssembly(pipeline, stream, edit, graph.vertices, inputs, assemblyRows));
                         base = assembled.table();
                         originModel = assembled.output();
                     }
@@ -894,9 +899,38 @@ final class StoreBackedDagSource implements DagSource {
                 source.stream(), NodeColumns.known(SourceSchemaCopy.columnsOf(table)));
     }
 
+    private void prepareAssemblyRows(DraftAssemblyRows<NodeModelDerivation.StreamOutput> rows, NodeModelDerivation.EditGraph edit,
+            String assembly, Map<String, SourceVertex> vertices, DraftModelInputs inputs, Map<String, String> physical,
+            Map<String, String> logical, Map<String, Object> statements) {
+        var restored = new HashMap<String, NodeModelDerivation.StreamOutput>();
+        edit.assemblyRowInputs(assembly).forEach((step, key) -> {
+            var source = vertices.get(key);
+            String name = source.sourceId() + "." + source.table();
+            var singleton = Map.of(name, physical.get(name));
+            String fingerprint = CanonicalHash.ofText(JsonWriter.write(singleton));
+            var output = List.<FromRef>of(FromRef.literal(step));
+            var boundary = inputs.checkpoints.checkpoint(edit, output, edit.streamPaths(output).apply(source.stream()),
+                    source.stream(), singleton, statements, (id, saved) -> {
+                        if (saved.columns() != null) restored.put(id, new NodeModelDerivation.StreamOutput(saved.columns(), saved.evidence()));
+                    }, null);
+            rows.add(step, boundary, () -> {
+                var table = inputs.table(source.sourceId(), source.artifactId(), source.table());
+                var base = TargetModelResolver.capturedSourceOutput(draftEvidenceSource(key, source, table), table);
+                var origin = declaredOutputColumns(TargetModelResolver.toTargetTable(table), base.columns());
+                var models = edit.evidenceStreams(inputs::analyzeScript, inputs.stages, fingerprint, logical, restored);
+                var result = models.inputs(source.stream(), new NodeModelDerivation.StreamOutput(origin, base.evidence()), new FromClause.Flow(output));
+                throwResolutionFailures(result.resolutionFailures());
+                var model = result.merged();
+                return model == null || !model.columns().known() ? null :
+                        new NodeModelDerivation.StreamOutput(model.columns().withoutStorageDeclarations(), model.evidence());
+            });
+        });
+    }
+
     /** An assembly consumes all of its own inputs. Subsequent row-wise steps run in the selected stream walk. */
-    private DraftModelInputs.Materialized draftAssembly(PipelineResource pipeline, String stream, Set<String> ancestors,
-            Map<String, SourceVertex> vertices, DraftModelInputs inputs) {
+    private DraftModelInputs.Materialized draftAssembly(PipelineResource pipeline, String stream, NodeModelDerivation.EditGraph edit,
+            Map<String, SourceVertex> vertices, DraftModelInputs inputs, DraftAssemblyRows<NodeModelDerivation.StreamOutput> rows) {
+        var ancestors = edit.assemblyInputs(stream);
         var selected = new LinkedHashMap<>(vertices);
         selected.keySet().retainAll(ancestors);
         var steps = pipeline.transforms().stream().filter(step -> ancestors.contains(step.id())).toList();
@@ -913,8 +947,11 @@ final class StoreBackedDagSource implements DagSource {
         var joins = compiledJoins(slice, sourceTablesByName(selected));
         var plans = new LinkedHashMap<String, io.tapstate.core.sql.JoinPlan>();
         joins.forEach((node, join) -> plans.put(node, join.plan()));
-        var result = NodeModelDerivation.deriveWithEvidence(slice, sources, Set.copyOf(slice.sourceBindings()), plans, false, constraints,
-                inputs::analyzeScript);
+        var boundaries = rows.evaluate();
+        var result = boundaries.isEmpty()
+                ? NodeModelDerivation.deriveWithEvidence(slice, sources, Set.copyOf(slice.sourceBindings()), plans, false, constraints, inputs::analyzeScript)
+                : NodeModelDerivation.deriveAssemblyWithEvidence(slice, sources, plans, constraints, inputs::analyzeScript,
+                        edit.neededFor(stream, boundaries.keySet()), boundaries);
         throwResolutionFailures(result.derivation().resolutionFailures());
         var base = assembledTargets(slice, bases, selected, joins, result.derivation()).get(stream);
         var evidence = result.outputs().get(stream);

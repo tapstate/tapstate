@@ -145,6 +145,14 @@ public record NodeColumns(Map<String, String> columns, List<String> key, String 
                 stringTypes, unwindSourceIdFields, keyCandidates, legacyDecimalDeclarations);
     }
 
+    /** Physical row targets carry extra storage declarations. A whole-graph assembly starts with logical types only.
+     * A single-input Map, Filter, Union or Unwind can pass or remove these descriptors but never creates one. */
+    public NodeColumns withoutStorageDeclarations() {
+        if (numericTypes.isEmpty() && stringTypes.isEmpty() && legacyDecimalDeclarations.isEmpty()) return this;
+        return new NodeColumns(columns, key, unknownBecause, origins, expanded, Map.of(), unchangedFields,
+                Map.of(), unwindSourceIdFields, keyCandidates, Map.of());
+    }
+
     public NodeColumns withNumericTypes(Map<String, NumericType> types) {
         return new NodeColumns(columns, key, unknownBecause, origins, expanded, types, unchangedFields,
                 stringTypes, unwindSourceIdFields, keyCandidates, legacyDecimalDeclarations);

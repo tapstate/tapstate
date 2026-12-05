@@ -119,11 +119,32 @@ public final class NodeModelDerivation {
     public static EvidenceResult deriveWithEvidence(PipelineResource pipeline, List<SourceNode> sources,
             Set<String> sourceIds, Map<String, JoinPlan> joins, boolean incompleteSources,
             Map<String, List<NodeModelEvidence.SourceIdentity>> constraints, JsNodeModel.Analyzer scripts) {
+        var evidence = sourceEvidence(sources, constraints, scripts);
+        return deriveWithEvidence(pipeline, sources, sourceIds, joins, incompleteSources, evidence);
+    }
+
+    /** Assemble current input branches from verified row models, retaining their output identity proofs. */
+    public static EvidenceResult deriveAssemblyWithEvidence(PipelineResource pipeline, List<SourceNode> sources,
+            Map<String, JoinPlan> joins, Map<String, List<NodeModelEvidence.SourceIdentity>> constraints, JsNodeModel.Analyzer scripts,
+            Set<String> selected, Map<String, StreamOutput> boundaries) {
+        var evidence = sourceEvidence(sources, constraints, scripts);
+        var supplied = new LinkedHashMap<String, NodeDerivation>();
+        boundaries.forEach((id, model) -> {
+            var columns = model.columns();
+            supplied.put(id, new NodeDerivation(columns, columns, Map.of(), null, false, List.of()));
+            evidence.outputs.put(id, model.evidence());
+        });
+        var graph = references(pipeline, sources, Set.copyOf(pipeline.sourceBindings()));
+        return new EvidenceResult(derive(pipeline, graph, joins, false, selected, supplied, evidence), evidence.outputs);
+    }
+
+    private static EvidenceWalk sourceEvidence(List<SourceNode> sources,
+            Map<String, List<NodeModelEvidence.SourceIdentity>> constraints, JsNodeModel.Analyzer scripts) {
         var evidence = new EvidenceWalk(scripts, false);
         for (var source : sources) {
             evidence.outputs.put(source.key(), NodeModelEvidence.source(source, constraints.getOrDefault(source.key(), List.of())));
         }
-        return deriveWithEvidence(pipeline, sources, sourceIds, joins, incompleteSources, evidence);
+        return evidence;
     }
 
     /**
@@ -225,10 +246,10 @@ public final class NodeModelDerivation {
         }
 
         /** Stop each incoming path at its nearest retained row model. Never hide a resolution diagnostic. */
-        public void visitUpstreamStages(List<FromRef> outputs, StreamPath path, java.util.function.Predicate<String> restored) {
-            if (unresolved) return;
+        public boolean visitUpstreamStages(List<FromRef> outputs, StreamPath path, java.util.function.Predicate<String> restored) {
+            if (unresolved) return false;
             // A target also needs the assembly's original table descriptors, even when a later row stage is available.
-            if (path.assembly() != null) restored.test(path.assembly());
+            boolean assemblyRestored = path.assembly() != null && restored.test(path.assembly());
             var pending = new ArrayDeque<String>();
             outputs.forEach(ref -> pending.addAll(producers(ref)));
             var seen = new HashSet<String>();
@@ -237,6 +258,62 @@ public final class NodeModelDerivation {
                 if (!seen.add(id) || !path.carriers().contains(id) || assemblies.contains(id)) continue;
                 if (parents.containsKey(id) && !restored.test(id)) pending.addAll(parents.get(id));
             }
+            return assemblyRestored;
+        }
+
+        /** A row-wise prefix with one physical input has the same complete model in both graph walks. */
+        public Map<String, String> assemblyRowInputs(String assembly) {
+            if (unresolved) return Map.of();
+            var found = new LinkedHashMap<String, String>();
+            var pending = new ArrayDeque<>(parents.getOrDefault(assembly, Set.of()));
+            var seen = new HashSet<String>();
+            while (!pending.isEmpty()) {
+                String id = pending.removeFirst();
+                if (!seen.add(id) || graph.vertices().containsKey(id)) continue;
+                String origin = linearSource(id);
+                if (origin != null) found.put(id, origin);
+                else pending.addAll(parents.getOrDefault(id, Set.of()));
+            }
+            return found;
+        }
+
+        private Map<String, String> linearParents;
+        private final Map<String, String> linearOrigins = new HashMap<>();
+
+        private String linearSource(String id) {
+            if (linearParents == null) {
+                linearParents = new HashMap<>();
+                for (var step : pipeline.transforms()) {
+                    if (!(step instanceof Step.Inline row) || !(row.body() instanceof TransformBody.MapProjection
+                            || row.body() instanceof TransformBody.Filter || row.body() instanceof TransformBody.Unwind
+                            || row.body() instanceof TransformBody.Union)) continue;
+                    var inputs = parents.getOrDefault(row.id(), Set.of());
+                    if (inputs.size() == 1 && inputsOf(row.from()).size() == 1) linearParents.put(row.id(), inputs.iterator().next());
+                }
+            }
+
+            var seen = new HashSet<String>();
+            while (id != null && !graph.vertices().containsKey(id)) {
+                if (linearOrigins.containsKey(id)) {
+                    id = linearOrigins.get(id);
+                    break;
+                }
+                id = seen.add(id) ? linearParents.get(id) : null;
+            }
+            for (String row : seen) linearOrigins.put(row, id);
+            return id;
+        }
+
+        /** Select every input needed for this assembly, stopping at verified complete row models. */
+        public Set<String> neededFor(String assembly, Set<String> supplied) {
+            var selected = new LinkedHashSet<String>();
+            var pending = new ArrayDeque<>(List.of(assembly));
+            while (!pending.isEmpty()) {
+                String id = pending.removeFirst();
+                if (supplied.contains(id) || !selected.add(id)) continue;
+                pending.addAll(parents.getOrDefault(id, Set.of()));
+            }
+            return selected;
         }
 
         private void index(String node, List<InputRef> inputs) {

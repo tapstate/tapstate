@@ -148,7 +148,7 @@ class DraftModelSaveRefreshIT {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"filter", "map", "js", "aggregate"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"filter", "map", "js", "aggregate", "filter-before-aggregate", "map-before-aggregate"})
     void savingAChainRunsEachRowTransformOnceAcrossItsNodeAndTargetModels(String kind) throws Exception {
         String database = "draft_" + kind + "_chain";
         try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl(database),
@@ -190,14 +190,22 @@ class DraftModelSaveRefreshIT {
                 if ("map".equals(kind)) assertThat(stored).contains("order_no");
                 if ("js".equals(kind)) assertThat(stored).contains("scriptExits", "status", "vip_code");
                 if ("aggregate".equals(kind)) assertThat(stored).contains("group_id", "counted");
+                if (kind.endsWith("-before-aggregate")) assertThat(stored).contains("group_id", "recounted").doesNotContain("\"counted\"");
             }
         }
     }
 
     private static PipelineDraft chain(int revision, String kind) {
+        String first = kind.replace("-before-aggregate", "");
+        String group = first.equals("map") ? "order_no" : "id";
+        var second = kind.endsWith("-before-aggregate")
+                ? new PipelineDraft.Node("second", "aggregate", null, null, Map.of("key", List.of(group),
+                        "groupBy", Map.of("group_id", "$" + group),
+                        "fields", Map.of(revision == 1 ? "counted" : "recounted", Map.of("count", true))), Map.of("editorKind", "transform"))
+                : new PipelineDraft.Node("second", "filter", null, null, Map.of("expr", revision == 1 ? "true" : "false"), Map.of());
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("source", "source", "salesdb", "orders", Map.of(), Map.of()),
-                new PipelineDraft.Node("first", kind, null, null, switch (kind) {
+                new PipelineDraft.Node("first", first, null, null, switch (first) {
                     case "map" -> Map.of("fields", Map.of("order_no", Map.of("sourceField", "id")));
                     case "aggregate" -> Map.of("key", List.of("id"), "groupBy", Map.of("group_id", "$id"),
                             "fields", Map.of("counted", Map.of("count", true)));
@@ -211,7 +219,7 @@ class DraftModelSaveRefreshIT {
                             """);
                     default -> Map.of("expr", "true");
                 }, Map.of("editorKind", "transform")),
-                new PipelineDraft.Node("second", "filter", null, null, Map.of("expr", revision == 1 ? "true" : "false"), Map.of()),
+                second,
                 new PipelineDraft.Node("target", "target", null, null, Map.of(), Map.of())),
                 List.of(new PipelineDraft.Edge("1", "source", "first"), new PipelineDraft.Edge("2", "first", "second"),
                         new PipelineDraft.Edge("3", "second", "target")), new PipelineDraft.Viewport(0, 0, 1));
