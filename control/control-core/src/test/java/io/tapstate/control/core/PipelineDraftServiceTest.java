@@ -356,6 +356,21 @@ class PipelineDraftServiceTest {
     }
 
     @Test
+    void publicationWithoutAModelProviderPreservesTheDraftWithItsExplicitSelection() {
+        var template = draft(6, "alice", null, null, null, NOW, NOW);
+        var output = new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "orders", "matchFields", List.of("order_no")));
+        var candidate = new PipelineDraft("orders", 1, 6, PipelineDraft.Mode.WIZARD, "Orders", "", null,
+                new PipelineDraft.Wizard(template.wizard().root(), List.of(), List.of(), output),
+                null, null, null, NOW, NOW, "alice");
+        store.seed(candidate);
+        assertThatThrownBy(() -> service.publish("orders", 6, null, "alice"))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(PipelineDraftError.INVALID));
+        assertThat(store.lastPublication).isNull();
+        assertThat(store.get("orders")).contains(candidate);
+    }
+
+    @Test
     void previewsAndPublishesWizardJavaScriptAndUnwind() {
         PipelineDraft template = draft(6, "alice", null, null, null, NOW, NOW);
         PipelineDraft complete = new PipelineDraft(template.pipelineId(), template.schemaVersion(),

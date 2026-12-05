@@ -371,6 +371,10 @@ public final class PipelineDraftService {
             return new PublishResult(PipelineDraftMutation.ARTIFACT_CONFLICT, null, null);
         }
         PipelineResource candidate = compile(pipelineId, draft);
+        if (validation == null && SchemaDerivation.needsMatchFieldProof(candidate, Map.of())) {
+            throw new TapstateException(PipelineDraftError.INVALID,
+                    Map.of("id", pipelineId, "reason", "target match-field verification unavailable"), null);
+        }
         var planned = validation == null ? null : validation.captureDraftPublication(updatedBy, candidate);
         ApplyPlan plan = planned == null ? null : planned.plan();
         PipelineResource artifact = plan == null ? candidate

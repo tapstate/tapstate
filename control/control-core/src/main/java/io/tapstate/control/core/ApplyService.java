@@ -272,10 +272,10 @@ public final class ApplyService {
             var inventory = store.draftPublicationInventory(pipeline);
             if (inventory.isPresent()) {
                 return planResourcesAndWorkspace(resources, preconditions, scope,
-                        publicationReads(pipeline, inventory.orElseThrow(), true));
+                        publicationReads(pipeline, inventory.orElseThrow(), true), false);
             }
         }
-        return planResourcesAndWorkspace(resources, preconditions, scope);
+        return planResourcesAndWorkspace(resources, preconditions, scope, null, scope != ValidationScope.ONLINE_SOURCE);
     }
 
     private MergedSource mergeSource(SourceResource submitted, Set<String> fields) {
@@ -332,6 +332,12 @@ public final class ApplyService {
     private CandidateWorkspacePlan planResourcesAndWorkspace(
             List<Resource> submitted, Map<String, String> preconditions, ValidationScope validationScope,
             PublicationReads publication) {
+        return planResourcesAndWorkspace(submitted, preconditions, validationScope, publication, true);
+    }
+
+    private CandidateWorkspacePlan planResourcesAndWorkspace(
+            List<Resource> submitted, Map<String, String> preconditions, ValidationScope validationScope,
+            PublicationReads publication, boolean verifyMatchFields) {
         Objects.requireNonNull(submitted, "submitted");
         Objects.requireNonNull(preconditions, "preconditions");
         Objects.requireNonNull(validationScope, "validationScope");
@@ -343,7 +349,8 @@ public final class ApplyService {
                         null);
             }
         }
-        (publication == null ? store.managedDefaultSourceId() : publication.managedSource()).ifPresent(managed -> {
+        var managedSource = publication == null ? store.managedDefaultSourceId() : publication.managedSource();
+        managedSource.ifPresent(managed -> {
             for (Resource resource : submitted) {
                 if (resource instanceof PipelineResource pipeline && pipeline.sourceIds().contains(managed)
                         || resource instanceof SourceResource source && storeMarked(source))
@@ -387,7 +394,8 @@ public final class ApplyService {
         }
         // Read once and handed to both: the gate judges the batch against it, then the advisory pass
         // advises on the same reading rather than paying a second round trip for a possibly different one.
-        Map<String, List<DiscoveredTable>> discovered = discoveredTables(validationResources, publication);
+        var observedModels = publication == null ? new LinkedHashMap<String, Optional<DiscoveredSourceModel>>() : publication.models();
+        Map<String, List<DiscoveredTable>> discovered = discoveredTables(validationResources, observedModels);
         RowExpressionTypeRules.validate(validationResources, discovered);
         WriteKeyRules.validate(validationResources, discovered);
         // Judged over the submitted resources and resolved against the whole candidate workspace.
@@ -412,6 +420,16 @@ public final class ApplyService {
             validatedById.put(resource.id(), resource);
             if (resource instanceof SourceResource source) {
                 batchSources.put(source.id(), source);
+            }
+        }
+        if (verifyMatchFields) {
+            SchemaDerivation.PublishedInputs captured = null;
+            for (Resource value : validated) {
+                if (value instanceof PipelineResource pipeline && submittedIds.contains(pipeline.id())
+                        && SchemaDerivation.needsMatchFieldProof(pipeline, validatedById)) {
+                    if (captured == null) captured = new SchemaDerivation.PublishedInputs(validatedById, observedModels, managedSource);
+                    derivation.validateMatchFields(pipeline, captured);
+                }
             }
         }
         Set<String> replacedConnectors = submitted.stream()
@@ -972,7 +990,8 @@ public final class ApplyService {
         ONLINE_SOURCE
     }
 
-    private Map<String, List<DiscoveredTable>> discoveredTables(List<Resource> resources, PublicationReads publication) {
+    private Map<String, List<DiscoveredTable>> discoveredTables(List<Resource> resources,
+            Map<String, Optional<DiscoveredSourceModel>> observedModels) {
         Map<String, List<DiscoveredTable>> bySource = new LinkedHashMap<>();
         if (resources.stream().noneMatch(PipelineResource.class::isInstance)) {
             return bySource;
@@ -981,8 +1000,7 @@ public final class ApplyService {
             if (!(resource instanceof SourceResource source)) {
                 continue;
             }
-            var observed = publication == null ? schemas.get(source.id())
-                    : publication.models().computeIfAbsent(source.id(), schemas::get);
+            var observed = observedModels.computeIfAbsent(source.id(), schemas::get);
             observed
                     .filter(discovered -> discovered.connectorId().equals(source.connector()))
                     .ifPresent(discovered -> {

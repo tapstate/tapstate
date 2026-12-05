@@ -1,6 +1,11 @@
 package io.tapstate.control.core;
 
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
+import io.tapstate.core.model.ServeBlock;
+import io.tapstate.core.model.ServeResource;
+import io.tapstate.core.model.SyncElement;
 import io.tapstate.spi.store.DiscoveredSourceModel;
 import java.util.Map;
 import java.util.Optional;
@@ -43,6 +48,21 @@ public interface SchemaDerivation {
             definitions = Map.copyOf(definitions);
             models = Map.copyOf(models);
         }
+    }
+
+    /** Only explicit target selections require an output proof before publication. */
+    static boolean needsMatchFieldProof(PipelineResource pipeline, Map<String, Resource> definitions) {
+        var sync = switch (pipeline.serve()) {
+            case null -> null;
+            case ServeBlock.Inline inline -> inline.sync();
+            case ServeBlock.Use use -> definitions.get(use.use()) instanceof ServeResource target ? target.sync() : null;
+        };
+        return sync != null && sync.stream().anyMatch(SyncElement::hasMatchFields);
+    }
+
+    default void validateMatchFields(PipelineResource pipeline, PublishedInputs inputs) {
+        throw new TapstateException(ControlError.MALFORMED_REQUEST,
+                Map.of("reason", "target match-field verification unavailable for " + pipeline.id()), null);
     }
 
     default void derivePublishedDraft(String pipelineId, PublishedInputs inputs, long stateGeneration) {

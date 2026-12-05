@@ -41,8 +41,7 @@ public final class MatchFieldsRules {
 
     /** Checks an authored selection before canonical serialization can omit an empty collection. */
     public static void validateElement(SyncElement element, String elementPath) {
-        boolean declaresMatchFields = element.matchFields() != null || element.matchFieldsByTable() != null;
-        if (!declaresMatchFields) {
+        if (!element.hasMatchFields()) {
             return;
         }
         if (element.writeMode() != null && element.writeMode() != WriteMode.UPSERT) {
@@ -66,6 +65,30 @@ public final class MatchFieldsRules {
                 }
                 validateFields(entry.getValue(), elementPath + ".match_fields_by_table." + table);
             }
+        }
+    }
+
+    public static DslException unavailableOutput(String node, String table, String reason) {
+        String path = table == null ? node + ".match_fields" : node + "." + table + ".match_fields";
+        return invalid(path, reason, "an output model with a proven unique key for this target table");
+    }
+
+    /** Validates a selection against the current producer model for one final target table. */
+    public static void validateOutput(String node, String table, List<String> fields, NodeModelEvidence evidence) {
+        String path = node + "." + table + ".match_fields";
+        for (var name : fields) {
+            var field = evidence.fields().get(name);
+            if (field == null || field.presence() != NodeModelEvidence.Presence.REQUIRED
+                    || field.nullability() != NodeModelEvidence.Nullability.NON_NULL || field.type() == null
+                    || switch (field.type()) {
+                        case UNKNOWN, JSON, MAP, ARRAY -> true;
+                        default -> false;
+                    }) {
+                throw invalid(path, name, "a required non-null scalar output field with a known type");
+            }
+        }
+        if (evidence.identities().stream().noneMatch(candidate -> candidate.matches(fields))) {
+            throw invalid(path, fields.toString(), "a complete ordered key proven unique for this output");
         }
     }
 

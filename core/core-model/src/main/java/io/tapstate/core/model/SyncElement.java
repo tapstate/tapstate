@@ -66,6 +66,10 @@ public record SyncElement(
         }
     }
 
+    public boolean hasMatchFields() {
+        return matchFields != null || matchFieldsByTable != null;
+    }
+
     /** Returns the explicit ordered selection for a final physical table, if one applies. */
     public Optional<List<String>> matchFieldsForTable(String finalPhysicalTable) {
         if (finalPhysicalTable != null && matchFieldsByTable != null

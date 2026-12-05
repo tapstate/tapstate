@@ -162,6 +162,41 @@ class SchemaRefreshAllNodesTest {
     }
 
     @Test
+    void publicationChecksTheRenamedKeyAgainstCurrentSourceEvidenceBeforeWriting() {
+        var store = new InMemoryStorePort();
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var discovery = org.mockito.Mockito.spy(store.schemas());
+        var apply = new ApplyService(TapstateCatalog::load, store.artifacts(), audit, discovery,
+                PlanAdvisories.none(), new StoreBackedDerivedSchemas(store, audit));
+        DRAFTS.subList(0, 2).forEach(draft -> store.artifacts().save(new DslParser().parse(draft.content())));
+        discover(store, false);
+        String text = """
+                version: tapstate/v1
+                kind: pipeline
+                id: keyed
+                source: orders_src
+                transforms:
+                  - { id: projected, from: orders_src.orders, type: map, fields: { order_no: "$id" } }
+                serve:
+                  from: projected
+                  sync:
+                    - { id: out, source: views, rename: { prefix: archive_ }, match_fields_by_table: { archive_orders: [order_no] } }
+                """;
+        PipelineResource pipeline = (PipelineResource) new DslParser().parse(text);
+        assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
+        org.mockito.Mockito.verify(discovery).get("orders_src");
+        var fields = store.schemas().get("orders_src").orElseThrow().model().tables().getFirst().fields();
+        store.schemas().save(new DiscoveredSourceModel("orders_src", "mysql", 2,
+                new SourceModel(List.of(new SourceTable("orders", fields, List.of("secret"), List.of())))));
+        // Keep the same tabular shape and the old selection. The new primary key belongs to another column.
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.planDraftPublication("alice", pipeline))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class,
+                        error -> assertThat(error.path()).contains("archive_orders.match_fields"));
+        assertThat(store.artifacts().get("keyed")).isEmpty();
+        assertThat(store.derivedSchemas().latest("keyed", "projected")).isEmpty();
+    }
+
+    @Test
     void aRealMidRefreshStoreFailureIsVisibleAndAnUnchangedApplyRepairsIt() {
         InMemoryStorePort backing = new InMemoryStorePort();
         StorePort store = mock(StorePort.class, delegatesTo(backing));

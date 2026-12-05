@@ -166,6 +166,11 @@ final class StoreBackedDerivedSchemas implements DerivedSchemas, SchemaDerivatio
     }
 
     @Override
+    public void validateMatchFields(PipelineResource pipeline, PublishedInputs inputs) {
+        joins.validateMatchFields(pipeline, inputs);
+    }
+
+    @Override
     public void derivePublishedDraft(String pipelineId, PublishedInputs inputs, long stateGeneration) {
         if (commands == null || stateGeneration == 0) {
             derive(pipelineId);

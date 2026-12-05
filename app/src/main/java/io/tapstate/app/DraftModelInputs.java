@@ -13,6 +13,7 @@ import io.tapstate.spi.sink.TargetField;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.SchemaStore;
+import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SourceTable;
 
@@ -21,12 +22,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 
 /** One captured source definition and physical model per connection for the entire edit or candidate. */
 final class DraftModelInputs implements ArtifactStore {
     private static final ObjectMapper JSON = new ObjectMapper();
     private final ArtifactStore artifacts;
-    private final SchemaStore schemas;
+    private final Function<String, Optional<DiscoveredSourceModel>> schemas;
     private final Map<String, Optional<Resource>> definitions = new HashMap<>();
     private final Map<String, Optional<SourceModel>> models = new HashMap<>();
     private final Map<String, Map<String, SourceTable>> tables = new HashMap<>();
@@ -38,6 +40,10 @@ final class DraftModelInputs implements ArtifactStore {
     private final Optional<String> managedSource;
 
     DraftModelInputs(ArtifactStore artifacts, SchemaStore schemas) {
+        this(artifacts, schemas::get);
+    }
+
+    DraftModelInputs(ArtifactStore artifacts, Function<String, Optional<DiscoveredSourceModel>> schemas) {
         this.artifacts = artifacts;
         this.schemas = schemas;
         this.managedSource = artifacts.managedDefaultSourceId();
@@ -53,7 +59,7 @@ final class DraftModelInputs implements ArtifactStore {
     }
 
     SourceModel model(SourceResource source) {
-        return models.computeIfAbsent(source.id(), id -> Optional.ofNullable(SourceDiscovery.matched(schemas.get(id), source)))
+        return models.computeIfAbsent(source.id(), id -> Optional.ofNullable(SourceDiscovery.matched(schemas.apply(id), source)))
                 .orElse(null);
     }
 
