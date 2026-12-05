@@ -264,6 +264,96 @@ class SrsReplicaCatchUpRecoveryIT {
         }
     }
 
+    @Test
+    void selectedCompositeKeyReplaysAnInsertedRowAfterRestartWithoutRescanning() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        record LogicalRow(long sourceId, long oid, String name) {}
+        try (var f = new SrsLogJobRecoveryIT.Fixture()) {
+            var input = f.source.getCollection(A);
+            input.insertMany(List.of(row(11, "from-scan").append("oid", 11L),
+                    row(12, "second-scanned").append("oid", 12L)));
+            String chain;
+            String capture;
+            Document cut;
+            long inserted;
+            try (var process = f.debuggableProcess()) {
+                var control = f.configure(process);
+                chain = f.warm(control);
+                capture = f.documents.chain(chain).getString("captureId");
+                var selection = Map.of("kind", "SELECTED", "fields", List.of("oid", "name"));
+                var configured = control.sourceResponse("PUT", "/api/sources/" + SOURCE + "/srs" + suffix(A, capture),
+                        Map.of("enabled", true, "rowKey", selection), null);
+                assertThat(configured.statusCode()).as(configured.body()).isEqualTo(200);
+                var ready = Await.answered("the selected composite-key replica to finish its scan", WAIT, () -> {
+                    var candidate = control.srsDetails(SOURCE, suffix(A, capture));
+                    return "READY".equals(candidate.get("state")) ? java.util.Optional.of(candidate) : java.util.Optional.empty();
+                });
+                assertThat(ready).containsEntry("rowKey", selection);
+                var replica = f.cache.getCollection((String) ready.get("collection"));
+                var scanned = replica.find(new Document("oid", 11L).append("name", "from-scan")).first();
+                assertThat(scanned).isNotNull();
+                assertThat(scanned.get("_id", Document.class).keySet()).containsExactly("oid", "name");
+
+                String copy = SrsLogJobRecoveryIT.pipeline(A);
+                control.lifecycle(copy, LifecycleVerb.PAUSE);
+                Await.until("the business reader to quiesce before queuing the replay insert", WAIT,
+                        () -> control.state(copy).filter(PipelineState.PAUSED::equals).isPresent(),
+                        () -> control.state(copy).toString());
+
+                var vm = process.attachDebugger();
+                var replay = arm(vm, "replay", null);
+                var held = await(vm, replay, System.nanoTime() + WAIT.toNanos()).events();
+                try {
+                    replay.disable();
+                    cut = replicaControl(f, A);
+                    assertThat(cut).containsEntry("phase", "READY").containsEntry("write", null);
+                    input.insertOne(row(13, "from-cold-replay").append("oid", 11L));
+                    var key = new Document("_id.ring", SrsRingbuffer.ringName(chain, A)).append("op", "i")
+                            .append("after._id", 13).append("after.oid", 11L).append("after.name", "from-cold-replay");
+                    var stored = Await.answered("the composite-key row to reach the durable log", WAIT,
+                            () -> java.util.Optional.ofNullable(f.events.find(key).first()));
+                    inserted = SrsLogJobRecoveryIT.logSequence(stored);
+                    assertThat(inserted).isEqualTo(cut.getLong("acknowledgedThrough") + 1);
+                    Await.until("the source checkpoint to cover the insert while replica replay is held", WAIT,
+                            () -> SrsLogJobRecoveryIT.frontier(f.checkpoint(chain), A) >= inserted,
+                            () -> f.checkpoint(chain).toJson());
+                    assertThat(replica.countDocuments(new Document("oid", 11L))).isOne();
+                    assertThat(replicaControl(f, A)).isEqualTo(cut);
+                    process.kill();
+                } finally {
+                    if (process.isAlive()) held.resume();
+                }
+            }
+
+            assertThat(replicaControl(f, A)).isEqualTo(cut);
+            try (var process = (RealProcessServer) Tiers.REAL_PROCESS.launch(f.storage)) {
+                var control = new ControlPlane(process.baseUrl());
+                f.storage.loginAndAwaitBusiness(control);
+                var replica = f.cache.getCollection(cut.getString("collection"));
+                Await.until("the same replica to durably acknowledge the queued insert after restart", WAIT, () -> {
+                    var current = replicaControl(f, A);
+                    return "READY".equals(current.getString("phase")) && current.getLong("acknowledgedThrough") == inserted;
+                }, () -> replicaControl(f, A) + " " + control.srsDetails(SOURCE, suffix(A, capture)));
+                assertThat(replicaControl(f, A)).containsEntry("collection", cut.getString("collection"))
+                        .containsEntry("generation", cut.getLong("generation"));
+                assertThat(Files.readString(process.output())).doesNotContain("Snapshot read started for table " + A);
+                var replayed = replica.find(new Document("oid", 11L).append("name", "from-cold-replay")).first();
+                assertThat(replayed).isNotNull();
+                assertThat(replayed.get("_id", Document.class).keySet()).containsExactly("oid", "name");
+                var expected = input.find().map(row -> new LogicalRow(row.get("_id", Number.class).longValue(),
+                        row.get("oid", Number.class).longValue(), row.getString("name"))).into(new ArrayList<>());
+                // With a selected composite identity, the source _id is stored separately from the virtual replica _id.
+                var actual = replica.find().map(row -> new LogicalRow(row.get("_srs_source_id", Number.class).longValue(),
+                        row.get("oid", Number.class).longValue(), row.getString("name"))).into(new ArrayList<>());
+                assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
+                assertThat(replica.countDocuments(new Document("oid", 11L))).isEqualTo(2);
+                System.out.printf("SRS composite replica generation=%d ACK %d -> %d rows=%d%n",
+                        cut.getLong("generation"), cut.getLong("acknowledgedThrough"), inserted, actual.size());
+            }
+        }
+    }
+
     private static long loggedUpdate(SrsLogJobRecoveryIT.Fixture f, String chain, int id, String field, Object value) {
         var filter = new Document("_id.ring", SrsRingbuffer.ringName(chain, A))
                 .append("op", "u").append("after._id", id).append("after." + field, value).append("rowDelta.set", field);
