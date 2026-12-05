@@ -66,12 +66,17 @@ final class DraftModelInputs implements ArtifactStore {
     }
 
     SourceTable table(String id, String name) {
-        return tables.computeIfAbsent(id, sourceId -> {
-            var index = new LinkedHashMap<String, SourceTable>();
-            get(sourceId).filter(SourceResource.class::isInstance).map(SourceResource.class::cast).map(this::model)
-                    .ifPresent(model -> model.tables().forEach(table -> index.putIfAbsent(table.name(), table)));
-            return index;
-        }).get(name);
+        var source = get(id).filter(SourceResource.class::isInstance).map(SourceResource.class::cast).orElse(null);
+        var model = source == null ? null : model(source);
+        return model == null ? null : tableIndex(source.id(), model).get(name);
+    }
+
+    private Map<String, SourceTable> tableIndex(String sourceId, SourceModel model) {
+        return tables.computeIfAbsent(sourceId, ignored -> TargetModelResolver.tablesByName(model));
+    }
+
+    SourceTableSelection.Names outputNames(SourceResource source, SourceModel model) {
+        return SourceTableSelection.forIndexedOutputNames(source, model == null ? null : tableIndex(source.id(), model).keySet());
     }
 
     String physicalFingerprint(String source, String name) {

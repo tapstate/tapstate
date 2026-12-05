@@ -1632,7 +1632,8 @@ final class StoreBackedDagSource implements DagSource {
         if (failures == null) {
             selected = SourceCaptureResolution.forPipeline(pipeline, ref, source, discovered);
         } else {
-            SourceTableSelection.Names names = SourceTableSelection.forOutputNames(source, discovered);
+            SourceTableSelection.Names names = artifactStore instanceof DraftModelInputs edit
+                    ? edit.outputNames(source, discovered) : SourceTableSelection.forOutputNames(source, discovered);
             if (!names.unresolved().isEmpty()) failures.put(ref.binding(), new ArrayList<>(names.unresolved()));
             selected = SourceCaptureResolution.forSelectedTables(pipeline, ref, source,
                     PipelineTableSelection.forOutputNames(pipeline, ref, names.tables(), editTerminal));
@@ -1657,6 +1658,14 @@ final class StoreBackedDagSource implements DagSource {
 
     private SourceModel modelForVertex(SourceVertex vertex) {
         return modelInputs.apply(vertex.sourceId(), StoredArtifacts.requireSource(artifacts(), vertex.artifactId()));
+    }
+
+    private SourceTable tableForVertex(SourceVertex vertex) {
+        if (artifactStore instanceof DraftModelInputs edit) {
+            return edit.table(vertex.artifactId(), vertex.table());
+        }
+        SourceModel model = modelForVertex(vertex);
+        return model == null ? null : discoveredTable(model, vertex.table());
     }
 
     /** Keeps each discovered model attached to the stream that reads that source's table. */
@@ -2098,9 +2107,7 @@ final class StoreBackedDagSource implements DagSource {
      * a source having moved.
      */
     private NodeColumns discoveredColumns(SourceVertex vertex) {
-        SourceResource source = StoredArtifacts.requireSource(artifacts(), vertex.artifactId());
-        SourceModel discovered = modelInputs.apply(vertex.sourceId(), source);
-        SourceTable table = discovered == null ? null : discoveredTable(discovered, vertex.table());
+        SourceTable table = tableForVertex(vertex);
         return table == null ? null : NodeColumns.known(SourceSchemaCopy.columnsOf(table));
     }
 
@@ -3738,18 +3745,21 @@ final class StoreBackedDagSource implements DagSource {
                     throw new TapstateException(ActuationError.JOIN_INPUT_NOT_A_TABLE,
                             Map.of("step", step.id(), "alias", alias, "ref", referenceOf(ref)), null);
                 }
-                NestTable resolved = nestTable(ref, sourceTables);
-                List<io.tapstate.core.sql.SourceColumn> columns =
-                        columnsOf(resolved.name(), sourceTables);
-                keyByTable.put(resolved.name(), resolved.primaryKey());
-                keyByTable.put(alias, resolved.primaryKey());
+                String tableName = nestTableName(ref, sourceTables);
+                SourceVertex vertex = sourceTables.get(tableName);
+                SourceTable table = vertex == null ? null : tableForVertex(vertex);
+                List<String> key = ref instanceof FromRef.Literal && table != null ? table.primaryKey() : List.of();
+                List<io.tapstate.core.sql.SourceColumn> columns = table == null ? List.of() : table.fields().stream()
+                        .map(field -> new io.tapstate.core.sql.SourceColumn(field.name(), field.type(), true)).toList();
+                keyByTable.put(tableName, key);
+                keyByTable.put(alias, key);
                 // Both spellings answer with the real table, because the plan calls a source whichever
                 // of the two the SQL wrote and the target has to be named after the table either way.
-                tableByName.put(resolved.name(), resolved.name());
-                tableByName.put(alias, resolved.name());
+                tableByName.put(tableName, tableName);
+                tableByName.put(alias, tableName);
                 tables.add(new io.tapstate.core.sql.SourceTable(alias, columns));
-                if (!alias.equals(resolved.name())) {
-                    tables.add(new io.tapstate.core.sql.SourceTable(resolved.name(), columns));
+                if (!alias.equals(tableName)) {
+                    tables.add(new io.tapstate.core.sql.SourceTable(tableName, columns));
                 }
             });
         }
@@ -3845,22 +3855,6 @@ final class StoreBackedDagSource implements DagSource {
             }
         }
         return true;
-    }
-
-    /** The columns of one table, in the shared type vocabulary the plan is derived against. */
-    private List<io.tapstate.core.sql.SourceColumn> columnsOf(String table,
-            Map<String, SourceVertex> sourceTables) {
-        SourceVertex sourceTable = sourceTables.get(table);
-        if (sourceTable == null) {
-            return List.of();
-        }
-        return Optional.ofNullable(modelForVertex(sourceTable))
-                .flatMap(model -> model.tables().stream()
-                        .filter(t -> t.name().equals(sourceTable.table())).findFirst())
-                .map(t -> t.fields().stream()
-                        .map(f -> new io.tapstate.core.sql.SourceColumn(f.name(), f.type(), true))
-                        .toList())
-                .orElse(List.of());
     }
 
     /**
@@ -4065,9 +4059,7 @@ final class StoreBackedDagSource implements DagSource {
         String resolvedTable = nestTableName(ref, sourceTables);
         SourceVertex sourceTable = ref instanceof FromRef.Literal ? sourceTables.get(resolvedTable) : null;
         if (sourceTable == null) return new NestTable(resolvedTable, List.of());
-        String physicalTable = sourceTable.table();
-        return Optional.ofNullable(modelForVertex(sourceTable))
-                .flatMap(model -> model.tables().stream().filter(t -> t.name().equals(physicalTable)).findFirst())
+        return Optional.ofNullable(tableForVertex(sourceTable))
                 .map(discovered -> new NestTable(
                         resolvedTable,
                         discovered.primaryKey(),
