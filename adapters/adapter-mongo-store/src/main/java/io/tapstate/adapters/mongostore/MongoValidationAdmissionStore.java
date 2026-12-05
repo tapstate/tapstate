@@ -379,6 +379,8 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 // forces a retry of these exact pins instead of admitting a stale snapshot.
                 ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(database), client);
             }
+            if (validation != null && start.run().mode() == ValidationMode.FULL)
+                new MongoValidationSuccessHandoffStore(database, clusterId).reserveIfPrepared(session, start, validation.subject().scope());
             var next = new Document("nextStartSequence", start.sequence() + 1)
                     .append("permission", new Document("sequence", start.sequence())
                             .append("phase", snapshot == null ? "OPEN" : "BORN").append("identity", identity(start)));
@@ -658,14 +660,15 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                 || !Set.of("OPEN", "BORN").contains(phase(held))) throw unreadable("original-permission");
         return task;
     }
-    void requireBornInTransaction(ClientSession session, Start start) {
+    boolean requireBornInTransaction(ClientSession session, Start start) {
         var task = requireOriginalInTransaction(session, start, false);
         var report = reports.find(session, new Document("_id", reportId(start.run()))).first();
         requireBornReport(task, report, start);
+        return requireHandoffReservation(session, start);
     }
 
     /** Reads the original task, epoch, schema coverage and immutable report in the same CONFIG snapshot. */
-    void requireCountBornInTransaction(ClientSession session, Start start) {
+    boolean requireCountBornInTransaction(ClientSession session, Start start) {
         requireStart(start);
         if (validation == null || !validation.manualCount()) throw unreadable("count-report-authority");
         var reportId = reportId(start.run());
@@ -688,6 +691,20 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         MongoValidationSchema.requireMutationReady(schema);
         MongoValidationSchema.requireTaskCoverage(schema, task);
         requireBornReport(task, MongoValidationClaimObservation.one(row, "report", reportId), start);
+        return requireHandoffReservation(session, start, schema);
+    }
+
+    private boolean requireHandoffReservation(ClientSession session, Start start) {
+        if (validation == null || start.run().mode() != ValidationMode.FULL) return false;
+        var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database)
+                .find(session, new Document("_id", "config")).first();
+        return requireHandoffReservation(session, start, schema);
+    }
+
+    private boolean requireHandoffReservation(ClientSession session, Start start, Document schema) {
+        return validation != null && start.run().mode() == ValidationMode.FULL
+                && new MongoValidationSuccessHandoffStore(database, clusterId)
+                .requireReservationIfPrepared(session, start, validation.subject().scope(), schema);
     }
 
     private static void requireBornReport(Document task, Document report, Start start) {
@@ -697,11 +714,12 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         if (task.containsKey("definition")) requireSnapshot(report, start);
         if (report.getBoolean("closed")) throw unreadable("original-report-closed");
     }
-    void requireRunSnapshotInTransaction(ClientSession session, Start start, io.tapstate.core.validation.ValidationRunSpec snapshot) {
+    boolean requireRunSnapshotInTransaction(ClientSession session, Start start, io.tapstate.core.validation.ValidationRunSpec snapshot) {
         var task=requireOriginalInTransaction(session,start,false);
         if (task.containsKey("definition") && snapshot == null)
             throw new TapstateException(ValidationError.INVALID_CONTRACT, Map.of("field", "control.specSnapshot"), null);
         if (snapshot != null) new Open(start, snapshot);
+        return requireHandoffReservation(session, start);
     }
     boolean savedDelayInTransaction(ClientSession session, Start start, long revision, java.util.UUID command, long delayMillis) {
         var task = task(session, start); if (task == null || Boolean.TRUE.equals(task.get("closed"))) return false;
@@ -821,11 +839,8 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         return transaction(admission, requireAdditionalAuthority, work, false);
     }
 
-    void requireCountStartSnapshot(Start start) {
-        transaction(false, () -> {}, session -> {
-            requireCountBornInTransaction(session, start);
-            return null;
-        }, true);
+    boolean requireCountStartSnapshot(Start start) {
+        return transaction(false, () -> {}, session -> requireCountBornInTransaction(session, start), true);
     }
 
     private <T> T transaction(boolean admission, Runnable requireAdditionalAuthority, Function<ClientSession, T> work,

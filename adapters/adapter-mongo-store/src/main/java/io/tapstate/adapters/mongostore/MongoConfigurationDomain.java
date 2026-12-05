@@ -465,6 +465,44 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         return MongoValidationSuccessHandoffPreparation.prepare(settings, clusterId, operationId);
     }
 
+    public record ValidationSuccessCompletion(String key, io.tapstate.spi.store.ValidationReportAdmission.Start original,
+            java.time.Instant completedAt) {}
+
+    /** Original successes after CONFIG has durable possession of the completion time. */
+    public List<ValidationSuccessCompletion> validationSuccessCompletions(String after, int limit) {
+        requireOpen();
+        var store = new MongoValidationSuccessHandoffStore(connection.database(), clusterId);
+        return new MongoReadBudget(java.time.Duration.ofSeconds(5)).transaction(connection.client(), session ->
+                store.completed(session, after, limit).stream()
+                        .map(value -> new ValidationSuccessCompletion(value.key(), value.original(), value.completedAt())).toList());
+    }
+
+    /** Advances one bounded page independently of the report/task directory and of pipeline ownership. */
+    public Optional<String> reconcileValidationSuccessHandoffs(MongoCacheDomain cache, CacheBusinessScope scope,
+            String after, int limit, Runnable active) {
+        requireOpen();
+        active.run();
+        var budget = new MongoReadBudget(java.time.Duration.ofSeconds(5));
+        var store = new MongoValidationSuccessHandoffStore(connection.database(), clusterId);
+        var pending = budget.transaction(connection.client(), session -> store.pending(session, after, limit));
+        if (pending.isEmpty()) return Optional.empty();
+        var binding = bindings.load().orElseThrow(MongoValidationSchema::refused);
+        cache.requireRecoveryTarget(binding);
+        for (var entry : pending) {
+            if (!scope.equals(entry.scope())) continue;
+            requireOpen();
+            active.run();
+            var evidence = cache.validationSuccessHandoffEvidence(scope, entry.original(), budget);
+            if (evidence.terminal() == null && !evidence.fencedWithoutRun()) continue;
+            budget.transaction(connection.client(), session -> {
+                requireOpen();
+                active.run();
+                return store.settle(session, entry.original(), scope, evidence);
+            });
+        }
+        return Optional.of(pending.getLast().key());
+    }
+
     /** Load-only progress. Absence does not authorize a normal access path to create identities. */
     public java.util.Optional<io.tapstate.spi.store.SourceIdentityPreparation> sourceIdentityPreparation() {
         var budget = new MongoReadBudget(java.time.Duration.ofSeconds(5)); requireOpen();

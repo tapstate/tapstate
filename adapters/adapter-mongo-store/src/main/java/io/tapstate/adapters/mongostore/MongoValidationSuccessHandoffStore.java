@@ -7,6 +7,8 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.validation.ValidationError;
 import io.tapstate.core.validation.ValidationMode;
+import io.tapstate.core.validation.ValidationRunState;
+import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.ValidationReportAdmission.Start;
 import org.bson.Document;
 
@@ -27,6 +29,11 @@ final class MongoValidationSuccessHandoffStore {
     static final String SCAN_INDEX = "validation_success_handoffs_phase";
     private static final String QUOTA = "quota";
     private static final String RESERVED = "RESERVED";
+    private static final String COMPLETED = "COMPLETED";
+
+    record Entry(Start original, CacheBusinessScope scope, Instant completedAt) {
+        String key() { return MongoValidationSuccessHandoffStore.key(original); }
+    }
 
     private final MongoDatabase database;
     private final MongoCollection<Document> rows;
@@ -43,15 +50,28 @@ final class MongoValidationSuccessHandoffStore {
                 .append("reservations", 0).append("batches", 0).append("batchBytes", 0L));
     }
 
-    /** Must join the caller's original CONFIG admission transaction. */
-    boolean reserve(ClientSession session, Start original) {
-        requireReady(session);
-        if (!cluster.equals(original.task().clusterId()) || original.run().mode() != ValidationMode.FULL)
-            throw MongoValidationSchema.refused();
-        var row = reservation(original);
+    /** Reuses the original CONFIG permission's writable transaction. */
+    boolean reserveIfPrepared(ClientSession session, Start original, CacheBusinessScope scope) {
+        if (!enabled(session)) return false;
+        return reserve(session, original, scope);
+    }
+
+    boolean requireReservationIfPrepared(ClientSession session, Start original, CacheBusinessScope scope, Document schema) {
+        if (!enabled(schema)) return false;
+        var row = rows.find(session, new Document("_id", key(original))).first();
+        if (row == null) throw MongoValidationSchema.unreadable("success-handoff-reservation");
+        requireOriginal(row, original, scope);
+        return true;
+    }
+
+    private boolean reserve(ClientSession session, Start original, CacheBusinessScope scope) {
+        requireQuota(session);
+        if (!cluster.equals(original.task().clusterId()) || !cluster.equals(scope.clusterId())
+                || original.run().mode() != ValidationMode.FULL) throw MongoValidationSchema.refused();
+        var row = reservation(original, scope);
         var existing = rows.find(session, id(row)).first();
         if (existing != null) {
-            if (!row.get("original").equals(existing.get("original"))) throw MongoValidationSchema.refused();
+            requireOriginal(existing, original, scope);
             return false;
         }
         charge(session, new Document("reservations", new Document("$lt", RESERVATION_SLOTS)),
@@ -60,20 +80,92 @@ final class MongoValidationSuccessHandoffStore {
         return true;
     }
 
-    /** The retained phase is at most one bounded page in immutable key order. */
-    List<Start> pending(ClientSession session, String after, int limit) {
-        requireReady(session);
+    List<Entry> pending(ClientSession session, String after, int limit) {
+        return page(session, RESERVED, after, limit);
+    }
+
+    List<Entry> completed(ClientSession session, String after, int limit) {
+        return page(session, COMPLETED, after, limit);
+    }
+
+    private List<Entry> page(ClientSession session, String phase, String after, int limit) {
         if (limit < 1 || limit > MAX_BATCH_TARGETS) throw new IllegalArgumentException("handoff page size");
-        var filter = new Document("phase", RESERVED);
+        if (!enabled(session)) return List.of();
+        requireQuota(session);
+        var filter = new Document("phase", phase);
         if (after != null) filter.append("_id", new Document("$gt", after));
-        var result = new ArrayList<Start>();
-        for (var row : rows.find(session, filter).sort(new Document("_id", 1)).hintString(SCAN_INDEX).limit(limit)) {
-            var original = MongoValidationAdmissionStore.decodeIdentity(row.get("original", Document.class));
-            if (!cluster.equals(original.task().clusterId()) || !key(original).equals(row.get("_id")))
-                throw MongoValidationSchema.refused();
-            result.add(original);
-        }
+        var result = new ArrayList<Entry>();
+        for (var row : rows.find(session, filter).sort(new Document("_id", 1)).hintString(SCAN_INDEX).limit(limit))
+            result.add(entry(row));
         return List.copyOf(result);
+    }
+
+    boolean awaitingTerminal(ClientSession session, Start original) {
+        var row = rows.find(session, new Document("_id", key(original))).first();
+        if (row == null) return false;
+        var entry = entry(row);
+        if (!original.equals(entry.original())) throw MongoValidationSchema.refused();
+        return entry.completedAt() == null;
+    }
+
+    /** Receives a proven CACHE result after the original CACHE transaction has committed. */
+    boolean settle(ClientSession session, Start original, CacheBusinessScope scope,
+            MongoValidationControlStore.HandoffEvidence evidence) {
+        var prepared = enabled(session);
+        var row = prepared ? rows.find(session, new Document("_id", key(original))).first() : null;
+        if (row == null) {
+            if (evidence.required() && evidence.terminal() == ValidationRunState.COMPLETED)
+                throw MongoValidationSchema.unreadable("success-handoff-reservation");
+            return false;
+        }
+        var current = requireOriginal(row, original, scope);
+        if (evidence.terminal() == ValidationRunState.COMPLETED) {
+            var endedAt = evidence.endedAt();
+            if (endedAt == null) throw MongoValidationSchema.refused();
+            if (current.completedAt() != null) {
+                if (!endedAt.equals(current.completedAt())) throw MongoValidationSchema.refused();
+                return false;
+            }
+            var completion = new Document("phase", COMPLETED).append("completedAt", time(endedAt));
+            if (rows.updateOne(session, row, new Document("$set", completion)).getMatchedCount() != 1)
+                throw MongoValidationSchema.refused();
+            return true;
+        }
+        if (current.completedAt() != null) {
+            if (evidence.terminal() != null) throw MongoValidationSchema.refused();
+            return false;
+        }
+        if (evidence.terminal() == null && !evidence.fencedWithoutRun()) return false;
+        requireQuota(session);
+        if (rows.deleteOne(session, row).getDeletedCount() != 1 || rows.updateOne(session,
+                new Document("_id", QUOTA).append("clusterId", cluster).append("reservations", new Document("$gt", 0)),
+                new Document("$inc", new Document("reservations", -1))).getMatchedCount() != 1)
+            throw MongoValidationSchema.refused();
+        return true;
+    }
+
+    private Entry requireOriginal(Document row, Start original, CacheBusinessScope scope) {
+        var recorded = entry(row);
+        if (!original.equals(recorded.original()) || !scope.equals(recorded.scope())) throw MongoValidationSchema.refused();
+        return recorded;
+    }
+
+    private Entry entry(Document row) {
+        var original = MongoValidationAdmissionStore.decodeIdentity(row.get("original", Document.class));
+        if (!cluster.equals(original.task().clusterId()) || original.run().mode() != ValidationMode.FULL
+                || !key(original).equals(row.get("_id")) || MongoValidationTaskCodec.bsonBytes(row) > RESERVATION_BYTES)
+            throw MongoValidationSchema.refused();
+        if (!(row.get("bindingVersion") instanceof Long version) || version < 1 || version == Long.MAX_VALUE
+                || !(row.get("cacheIncarnation") instanceof String incarnation) || incarnation.isBlank())
+            throw MongoValidationSchema.unreadable("success-handoff-scope");
+        var scope = new CacheBusinessScope(cluster, version, incarnation);
+        if (RESERVED.equals(row.get("phase")) && !row.containsKey("completedAt")) return new Entry(original, scope, null);
+        if (COMPLETED.equals(row.get("phase")) && row.get("completedAt") instanceof Document time
+                && time.get("seconds") instanceof Long seconds && time.get("nanos") instanceof Integer nanos
+                && nanos >= 0 && nanos < 1_000_000_000
+                && seconds >= Instant.MIN.getEpochSecond() && seconds <= Instant.MAX.getEpochSecond())
+            return new Entry(original, scope, Instant.ofEpochSecond(seconds, nanos));
+        throw MongoValidationSchema.refused();
     }
 
     /** Writes one immutable batch. The caller owns atomic publication of the complete target set. */
@@ -81,7 +173,8 @@ final class MongoValidationSuccessHandoffStore {
         requireReady(session);
         var reservation = rows.find(session, new Document("_id", key(original))).first();
         if (reservation == null || !cluster.equals(original.task().clusterId())
-                || !MongoValidationAdmissionStore.identity(original).equals(reservation.get("original")))
+                || !MongoValidationAdmissionStore.identity(original).equals(reservation.get("original"))
+                || entry(reservation).completedAt() == null)
             throw MongoValidationSchema.refused();
         var row = batch(original, ordinal, targets);
         var existing = rows.find(session, id(row)).first();
@@ -103,15 +196,19 @@ final class MongoValidationSuccessHandoffStore {
         return CanonicalHash.ofText(preimage.toJson());
     }
 
-    static Document reservation(Start original) {
+    static Document reservation(Start original, CacheBusinessScope scope) {
         var row = new Document("_id", key(original)).append("phase", RESERVED)
-                .append("original", MongoValidationAdmissionStore.identity(original));
+                .append("original", MongoValidationAdmissionStore.identity(original))
+                .append("bindingVersion", scope.bindingVersion()).append("cacheIncarnation", scope.cacheIncarnation());
         // Budget the eventual original completion fact with the largest encoded timestamp.
-        var completed = new Document(row).append("completedAt", new Document("seconds", Instant.MAX.getEpochSecond())
-                .append("nanos", Instant.MAX.getNano()));
+        var completed = new Document(row).append("phase", COMPLETED).append("completedAt", time(Instant.MAX));
         if (MongoValidationTaskCodec.bsonBytes(completed) > RESERVATION_BYTES)
             throw capacity("validation.successHandoffReservationBytes");
         return row;
+    }
+
+    private static Document time(Instant instant) {
+        return new Document("seconds", instant.getEpochSecond()).append("nanos", instant.getNano());
     }
 
     static Document batch(Start original, int ordinal, List<Document> targets) {
@@ -141,14 +238,22 @@ final class MongoValidationSuccessHandoffStore {
             throw MongoValidationSchema.refused();
     }
 
-    private void requireReady(ClientSession session) {
+    boolean enabled(ClientSession session) {
         if (!session.hasActiveTransaction()) throw new IllegalStateException("handoff storage needs the original CONFIG transaction");
         var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database)
                 .find(session, new Document("_id", "config")).first();
+        return enabled(schema);
+    }
+
+    private boolean enabled(Document schema) {
+        if (!MongoValidationSchema.configurationDeclaresValidation(schema)) return false;
         var validation = MongoValidationSchema.readyConfiguration(schema);
-        if (!cluster.equals(MongoValidationSchema.scope(validation).clusterId())
-                || !validation.containsKey(MongoValidationSuccessHandoffPreparation.FIELD))
-            throw MongoValidationSchema.refused();
+        if (!cluster.equals(MongoValidationSchema.scope(validation).clusterId())) throw MongoValidationSchema.refused();
+        return MongoValidationSuccessHandoffPreparation.ready(validation);
+    }
+
+    private void requireReady(ClientSession session) {
+        if (!enabled(session)) throw MongoValidationSchema.refused();
         requireQuota(session);
     }
 

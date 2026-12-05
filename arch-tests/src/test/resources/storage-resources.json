@@ -4906,14 +4906,14 @@
     {
       "id": "mongo.config.validation_tasks",
       "resourceVersion": 2,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "validation_tasks"
       ],
-      "responsibility": "Pipeline-bound validation configuration and bounded report-birth permissions. Task row format 2 additionally retains one FULL scheduled-admission high-watermark for the current configuration revision; manual FULL starts preserve it. No request history or per-occurrence rows. Comparison format 2 retains ordered source and target key paths for runtime binding; format 1 remains readable.",
+      "responsibility": "Pipeline-bound validation configuration and bounded report-birth permissions. Task row format 2 additionally retains one FULL scheduled-admission high-watermark for the current configuration revision; manual FULL starts preserve it. No request history or per-occurrence rows. Comparison format 2 retains ordered source and target key paths for runtime binding; format 1 remains readable. With prepared handoff storage, the original CONFIG transaction charges one independently bounded handoff for each newly admitted FULL. Capacity refusal rolls back the original permission and scheduled watermark. Incremental admissions still use their original capacity.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore"
       ],
@@ -4931,14 +4931,14 @@
     {
       "id": "mongo.config.validation_reports",
       "resourceVersion": 1,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "validation_reports"
       ],
-      "responsibility": "Original validation report identity, publication epoch, known terminal mirror and retained bounded scope/diagnostic summaries. Only the exact OPEN task permission may create a report; publish never creates one. Report snapshots accept comparison formats 1 and 2. Per-pair failures are published to the original report and open epoch in the same CONFIG transaction. Stored per-pair diagnostic codes accept both legacy lowercase identifiers and canonical TS product codes with nonzero module and serial components. New product failures retain their canonical code; historical records are neither rewritten nor assigned guessed codes.",
+      "responsibility": "Original validation report identity, publication epoch, known terminal mirror and retained bounded scope/diagnostic summaries. Only the exact OPEN task permission may create a report; publish never creates one. Report snapshots accept comparison formats 1 and 2. Per-pair failures are published to the original report and open epoch in the same CONFIG transaction. Stored per-pair diagnostic codes accept both legacy lowercase identifiers and canonical TS product codes with nonzero module and serial components. New product failures retain their canonical code; historical records are neither rewritten nor assigned guessed codes. Atomic FULL admission and report birth include the handoff reservation in the same CONFIG transaction when prepared.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationResultStore",
         "io.tapstate.adapters.mongostore.MongoValidationAdmissionStore"
@@ -4985,15 +4985,15 @@
     },
     {
       "id": "mongo.config.validation_success_handoffs",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "validation_success_handoffs"
       ],
-      "responsibility": "The original FULL completion handoff and bounded space for frozen notification target batches. Stable SHA-256 key of original Cluster, Pipeline, task generation and run identity, with exact stored preimage verification. Batch keys are derived from that original key and ordinal. An ascending phase and _id index supports bounded resumption. No TTL or implicit collection creation.",
+      "responsibility": "The original FULL completion handoff and bounded space for frozen notification target batches. Stable SHA-256 key of original Cluster, Pipeline, task generation and run identity, with exact stored preimage verification. Batch keys are derived from that original key and ordinal. An ascending phase and _id index supports bounded resumption. No TTL or implicit collection creation. Reservations capture the original CACHE binding version and incarnation. A bounded scan observes the exact original retired CACHE row and commits its immutable completion time in CONFIG. Release without success requires the exact retired non-success row or an absent run under a permanently superseded CACHE write fence. Unknown results stay reserved. Closed tasks and removed reports do not prevent replay.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationSuccessHandoffStore",
         "io.tapstate.adapters.mongostore.MongoValidationSuccessHandoffPreparation"
@@ -5004,7 +5004,7 @@
       ],
       "recovery": "validation-success-handoff-v1",
       "consistency": "validation-success-handoff-v1",
-      "growth": "One quota row per trusted CONFIG Cluster. At most 4,096 original reservations charged 16 KiB each (64 MiB). Frozen target batches are separately charged their exact BSON bytes, with at most 256 batches, at most 100 targets and 8 MiB per batch, and at most 128 MiB in the Cluster. Each target is bounded by the delivery intent BSON limit. Quota counters and protected rows are updated in the same transaction.",
+      "growth": "One quota row per trusted CONFIG Cluster. At most 4,096 original reservations charged 16 KiB each (64 MiB). Frozen target batches are separately charged their exact BSON bytes, with at most 256 batches, at most 100 targets and 8 MiB per batch, and at most 128 MiB in the Cluster. Each target is bounded by the delivery intent BSON limit. Quota counters and protected rows are updated in the same transaction. The frozen completion time is charged against the original reservation. A non-success settlement removes that reservation and returns its charge in the same CONFIG transaction.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSchemaIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSuccessHandoffStoreTest.java"
@@ -5012,15 +5012,15 @@
     },
     {
       "id": "mongo.cache.validation_runs",
-      "resourceVersion": 2,
-      "proposalVersion": 3,
+      "resourceVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "validation_runs"
       ],
-      "responsibility": "Original validation runs and Pipeline owner/counting control, task-mode slots and problem-limit latch, with separate immutable run identities and six execution states. No business rows, pending keys or resumable checkpoints. Birth/control/run identities retain independent CONFIG generation/preparation. One current Pipeline root also arbitrates PREPARED/CANCELLED/RETIRED first-birth outcomes and the closing gate; no production pipelineScope authorizes it. Immutable run snapshots accept comparison formats 1 and 2; original retirement and recovery retain the same fenced run identity.",
+      "responsibility": "Original validation runs and Pipeline owner/counting control, task-mode slots and problem-limit latch, with separate immutable run identities and six execution states. No business rows, pending keys or resumable checkpoints. Birth/control/run identities retain independent CONFIG generation/preparation. One current Pipeline root also arbitrates PREPARED/CANCELLED/RETIRED first-birth outcomes and the closing gate; no production pipelineScope authorizes it. Immutable run snapshots accept comparison formats 1 and 2; original retirement and recovery retain the same fenced run identity. Before normal expiration of a tracked FULL terminal, settle its exact immutable CACHE result against the original CONFIG handoff. New tracked FULL joins retain one immutable handoff-required boolean witnessed by the exact CONFIG reservation. Legacy rows have no flag. Retirement and freeing the active slot precede the independently committed handoff. Missing CONFIG proof cannot authorize expiration of a flagged success. Absent runs only support handoff cancellation when the original CACHE write generation or preparation is permanently fenced.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoValidationControlStore",
         "io.tapstate.adapters.mongostore.MongoValidationCachePreparations"

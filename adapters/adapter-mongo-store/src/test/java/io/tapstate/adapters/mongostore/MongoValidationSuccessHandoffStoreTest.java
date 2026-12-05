@@ -26,7 +26,7 @@ class MongoValidationSuccessHandoffStoreTest {
         var owner = new ValidationOwner(maximum, maximum, maximum, maximum, Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE);
         var run = new ValidationRunIdentity(owner, maximum, maximum, ValidationMode.FULL, maximum, Long.MAX_VALUE, maximum);
         var original = new Start(new Task(maximum, maximum, maximum, GENERATION), Long.MAX_VALUE, Long.MAX_VALUE - 1, maximum, run);
-        var row = MongoValidationSuccessHandoffStore.reservation(original);
+        var row = MongoValidationSuccessHandoffStore.reservation(original, new io.tapstate.spi.store.CacheBusinessScope(maximum, Long.MAX_VALUE - 1, maximum));
         var complete = new Document(row).append("completedAt", new Document("seconds", Instant.MAX.getEpochSecond())
                 .append("nanos", Instant.MAX.getNano()));
         assertThat(MongoValidationTaskCodec.bsonBytes(complete)).isBetween(13 * 1024, MongoValidationSuccessHandoffStore.RESERVATION_BYTES);

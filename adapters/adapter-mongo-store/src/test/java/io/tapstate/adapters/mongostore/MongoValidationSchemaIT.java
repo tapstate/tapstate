@@ -1120,7 +1120,7 @@ class MongoValidationSchemaIT {
             var quota = new Document("_id", "quota");
             var store = new MongoValidationSuccessHandoffStore(f.configDb, "cluster");
             var start = MongoValidationSuccessHandoffStoreTest.start("cluster", "already-held");
-            assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.reserve(session, start))).isTrue();
+            assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.reserveIfPrepared(session, start, f.scope))).isTrue();
             table.updateOne(quota, new Document("$set", new Document("reservations", MongoValidationSuccessHandoffStore.RESERVATION_SLOTS - 1)));
             int contenders = MongoValidationControlStore.MAX_ACTIVE_RUNS;
             var waiting = new CountDownLatch(contenders);
@@ -1135,7 +1135,7 @@ class MongoValidationSchemaIT {
                         waiting.countDown();
                         assertThat(release.await(5, TimeUnit.SECONDS)).isTrue();
                         try {
-                            return handoffTransaction(f, session -> store.reserve(session, candidate));
+                            return handoffTransaction(f, session -> store.reserveIfPrepared(session, candidate, f.scope));
                         } catch (TapstateException refused) {
                             assertThat(refused.code()).isEqualTo(io.tapstate.core.validation.ValidationError.VALUE_LIMIT_EXCEEDED);
                             assertThat(refused.args()).containsEntry("limit", "validation.successHandoffReservations");
@@ -1148,16 +1148,16 @@ class MongoValidationSchemaIT {
                 var winners = new ArrayList<ValidationReportAdmission.Start>();
                 for (int i = 0; i < contenders; i++) if (futures.get(i).get(20, TimeUnit.SECONDS)) winners.add(attempted.get(i));
                 assertThat(winners).hasSize(1);
-                assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.reserve(session, winners.getFirst()))).isFalse();
+                assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.reserveIfPrepared(session, winners.getFirst(), f.scope))).isFalse();
             }
-            assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.reserve(session, start))).isFalse();
+            assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.reserveIfPrepared(session, start, f.scope))).isFalse();
             assertThat(table.find(quota).first().getInteger("reservations")).isEqualTo(MongoValidationSuccessHandoffStore.RESERVATION_SLOTS);
             var page = handoffTransaction(f, session -> store.pending(session, null, 1));
             assertThat(page).hasSize(1);
-            var next = handoffTransaction(f, session -> store.pending(session, MongoValidationSuccessHandoffStore.key(page.getFirst()), 1));
+            var next = handoffTransaction(f, session -> store.pending(session, page.getFirst().key(), 1));
             assertThat(next).hasSize(1).doesNotContainAnyElementsOf(page);
             var foreign = MongoValidationSuccessHandoffStoreTest.start("other-cluster", "already-held");
-            assertThatThrownBy(() -> handoffTransaction(f, session -> store.reserve(session, foreign))).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> handoffTransaction(f, session -> store.reserveIfPrepared(session, foreign, f.scope))).isInstanceOf(TapstateException.class);
             assertThat(table.countDocuments()).isEqualTo(3);
         }
     }
@@ -1171,7 +1171,10 @@ class MongoValidationSchemaIT {
             var quotaId = new Document("_id", "quota");
             var store = new MongoValidationSuccessHandoffStore(f.configDb, "cluster");
             var original = MongoValidationSuccessHandoffStoreTest.start("cluster", "run");
-            assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.reserve(session, original))).isTrue();
+            assertThat(MongoValidationSchemaIT.<Boolean>handoffTransaction(f, session -> store.reserveIfPrepared(session, original, f.scope))).isTrue();
+            handoffTransaction(f, session -> store.settle(session, original, f.scope,
+                    new MongoValidationControlStore.HandoffEvidence(io.tapstate.core.validation.ValidationRunState.COMPLETED,
+                            java.time.Instant.parse("2026-12-05T05:00:00Z"), false, true)));
             var targets = java.util.stream.IntStream.range(0, 101).mapToObj(i -> new Document("target", "receiver-" + i)).toList();
             var first = targets.subList(0, 100);
             var last = targets.subList(100, 101);

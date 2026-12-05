@@ -1220,6 +1220,330 @@ class MongoValidationTaskStoreIT {
         };
     }
 
+
+    @Test void successHandoffCapacityRefusesAllFullEntriesWithoutChangingOriginalConfig() throws Exception {
+        try (var f = new Fixture(); var workers = Executors.newFixedThreadPool(2)) {
+            var original = handoffOwner(f);
+            var due = java.time.Instant.parse("2026-11-01T00:01:00Z");
+            var dueSettings = new Full(ValidationMethod.COUNT, 1,
+                    new ValidationSchedule.Interval(1, ValidationSchedule.Unit.MINUTES, due.minusSeconds(60), "UTC"), true, 1);
+            var manual = handoffTask(f, null);
+            var scheduled = handoffTask(f, dueSettings);
+            var atomic = handoffTask(f, null);
+            var manualStart = original.start(manual, "manual", ValidationMode.FULL);
+            var oldRevision = f.configuration.configurationRevision();
+            var scheduledRun = original.start(scheduled, "scheduled", ValidationMode.FULL);
+            var scheduledStart = new ValidationReportAdmission.Start(scheduledRun.task(), scheduledRun.configurationRevision(),
+                    scheduledRun.sequence(), ValidationScheduleIdentity.command("cluster", "flow", scheduled.task().taskId(),
+                    scheduled.task().generation(), scheduled.revision(), due).toString(), scheduledRun.run());
+            var atomicStart = original.start(atomic, "atomic", ValidationMode.FULL);
+            var atomicSpec = new ValidationRunSpec(atomic.comparison(), ValidationMode.FULL, atomic.settings().full().method());
+            var admissions = original.access().admissions();
+            var full = MongoValidationSuccessHandoffStore.RESERVATION_SLOTS;
+            var rows = handoffRows(f);
+            var quota = new Document("_id", "quota");
+            rows.updateOne(quota, new Document("$set", new Document("reservations", full)));
+            var preimages = List.of(f.document(manual.task()), f.document(scheduled.task()), f.document(atomic.task()));
+            var reports = SystemCollections.VALIDATION_REPORTS.on(f.configDb);
+            var reserveAtomic = new ValidationReportAdmission.Open(atomicStart, atomicSpec);
+            for (Runnable attempt : List.<Runnable>of(() -> admissions.reserve(manualStart),
+                    () -> admissions.reserveScheduled(scheduledStart, due, intervalCalculator()),
+                    () -> admissions.reserveAndOpen(reserveAtomic))) {
+                assertThatThrownBy(attempt::run).isInstanceOfSatisfying(TapstateException.class, refusal -> {
+                    assertThat(refusal.code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED);
+                    assertThat(refusal.args()).containsEntry("limit", "validation.successHandoffReservations");
+                });
+            }
+            assertThat(List.of(f.document(manual.task()), f.document(scheduled.task()), f.document(atomic.task())))
+                    .isEqualTo(preimages);
+            assertThat(f.configuration.configurationRevision()).isEqualTo(oldRevision);
+            assertThat(reports.countDocuments()).isZero();
+            assertThat(rows.countDocuments()).isOne();
+
+            var incremental = f.create(f.denseComparison("flow", 4));
+            assertThat(f.tasks.create(incremental)).isEqualTo(Write.APPLIED);
+            var incrementalStart = original.start(f.read(incremental.task()), "incremental", ValidationMode.INCREMENTAL);
+            assertThat(admissions.reserve(incrementalStart)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+            assertThat(rows.countDocuments()).isOne();
+
+            rows.updateOne(quota, new Document("$set", new Document("reservations", full - 1)));
+            var gate = new CountDownLatch(1);
+            var dueFuture = workers.submit(() -> handoffRace(gate, () -> admissions.reserveScheduled(scheduledStart, due, intervalCalculator())));
+            var atomicFuture = workers.submit(() -> handoffRace(gate, () -> admissions.reserveAndOpen(reserveAtomic).orElseThrow()));
+            gate.countDown();
+            boolean dueWon = dueFuture.get(15, TimeUnit.SECONDS);
+            boolean atomicWon = atomicFuture.get(15, TimeUnit.SECONDS);
+            assertThat(dueWon).isNotEqualTo(atomicWon);
+            assertThat(rows.find(quota).first()).containsEntry("reservations", full);
+            assertThat(rows.countDocuments()).isEqualTo(2);
+            if (dueWon) {
+                assertThat(f.document(atomic.task())).isEqualTo(preimages.get(2));
+                assertThat(f.read(scheduled.task()).full().scheduledAdmission().lastDue()).isEqualTo(due);
+                assertThat(reports.countDocuments()).isZero();
+                assertThat(admissions.reserveScheduled(scheduledStart, due, intervalCalculator()))
+                        .isEqualTo(ValidationReportAdmission.Reservation.DUPLICATE);
+            } else {
+                assertThat(f.document(scheduled.task())).isEqualTo(preimages.get(1));
+                assertThat(reports.countDocuments()).isOne();
+                assertThat(admissions.reserveAndOpen(reserveAtomic))
+                        .contains(ValidationReportAdmission.Reservation.DUPLICATE);
+            }
+            assertThat(rows.countDocuments()).isEqualTo(2);
+        }
+    }
+
+    @Test void successHandoffReplaysTheOriginalCompletionAfterTakeoverAndTaskClosure() {
+        try (var f = new Fixture()) {
+            var original = handoffOwner(f);
+            var task = handoffTask(f, null);
+            var run = original.run(task, "replay");
+            completeHandoffRun(original.access(), run);
+            var before = original.access().control().read(original.owner(), run).orElseThrow();
+            assertThat(before.state()).isEqualTo(ValidationRunState.COMPLETED);
+            assertThat(before.retired()).isFalse();
+            f.configuration.reconcileValidationSuccessHandoffs(f.cache, f.scope, null, 8, () -> {});
+            assertThat(f.configuration.validationSuccessCompletions(null, 8)).isEmpty();
+            var successor = replaceHandoffOwner(original);
+            assertThat(original.access().control().terminateLostOwner(new ValidationControlStore.LostOwner(successor.owner(), run, run.report())))
+                    .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            assertThat(f.tasks.close(task.task())).isEqualTo(ValidationReportAdmission.Closure.CLOSED);
+
+            // A reopened CONFIG connection and the pending row suffice even for a closed task.
+            try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                assertThat(reopened.validationSuccessCompletions(null, 8)).isEmpty();
+                reopened.reconcileValidationSuccessHandoffs(f.cache, f.scope, null, 8, () -> {});
+                var expected = new MongoConfigurationDomain.ValidationSuccessCompletion(
+                        MongoValidationSuccessHandoffStore.key(run.admission()), run.admission(), before.endedAt());
+                assertThat(reopened.validationSuccessCompletions(null, 8)).containsExactly(expected);
+                reopened.reconcileValidationSuccessHandoffs(f.cache, f.scope, null, 8, () -> {});
+                assertThat(reopened.validationSuccessCompletions(null, 8)).containsExactly(expected);
+            }
+        }
+    }
+
+    @Test void successHandoffExpiresCacheOnlyAfterCopyingTheOriginalRetiredSuccess() {
+        try (var f = new Fixture()) {
+            var original = handoffOwner(f);
+            var task = handoffTask(f, null);
+            var run = original.run(task, "expiry");
+            completeHandoffRun(original.access(), run);
+            var control = original.access().control();
+            assertThat(control.retire(new ValidationControlStore.Retirement(run, run.report(), ValidationRunState.COMPLETED)))
+                    .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            var receipt = control.read(original.owner(), run).orElseThrow();
+            // Model a closed report already absent at the cleanup boundary.
+            SystemCollections.VALIDATION_REPORTS.on(f.configDb).deleteOne(new Document("_id", MongoValidationAdmissionStore.reportId(run.identity())));
+            assertThat(f.configuration.validationSuccessCompletions(null, 8)).isEmpty();
+            assertThat(control.expire(new ValidationControlStore.Expiration(original.owner(), receipt)))
+                    .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            assertThat(control.read(original.owner(), run)).isEmpty();
+            assertThat(f.configuration.validationSuccessCompletions(null, 8)).singleElement().satisfies(
+                    complete -> {
+                        assertThat(complete.original()).isEqualTo(run.admission());
+                        assertThat(complete.completedAt()).isEqualTo(receipt.endedAt());
+                    });
+        }
+    }
+
+    @Test void successHandoffReleasesFailedAndPermanentlyFencedStartsButKeepsAmbiguousAbsence() {
+        try (var f = new Fixture()) {
+            var original = handoffOwner(f);
+            var task = handoffTask(f, null);
+            var failedTask = handoffTask(f, null);
+            var neverJoined = original.run(task, "missing");
+            var failed = original.run(failedTask, "failed");
+            var admission = original.access().admissions();
+            assertThat(admission.reserve(neverJoined.admission())).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+            assertThat(admission.close(neverJoined.admission())).isEqualTo(ValidationReportAdmission.Closure.CLOSED);
+            assertThat(admission.reserve(failed.admission())).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+            assertThat(admission.close(failed.admission())).isEqualTo(ValidationReportAdmission.Closure.CLOSED);
+            assertThat(original.access().control().abandonClosedStart(new ValidationControlStore.Abandonment(failed, ValidationRunState.FAILED)))
+                    .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+
+            f.configuration.reconcileValidationSuccessHandoffs(f.cache, f.scope, null, 8, () -> {});
+            var ledger = handoffRows(f);
+            assertThat(ledger.find(new Document("_id", "quota")).first()).containsEntry("reservations", 1);
+            assertThat(ledger.find(new Document("_id", MongoValidationSuccessHandoffStore.key(neverJoined.admission()))).first()).isNotNull();
+            var successor = replaceHandoffOwner(original);
+            assertThat(successor.owner().claimGeneration()).isGreaterThan(original.owner().claimGeneration());
+            f.configuration.reconcileValidationSuccessHandoffs(f.cache, f.scope, null, 8, () -> {});
+            f.configuration.reconcileValidationSuccessHandoffs(f.cache, f.scope, null, 8, () -> {});
+            assertThat(ledger.find(new Document("_id", "quota")).first()).containsEntry("reservations", 0);
+            assertThat(ledger.countDocuments()).isOne();
+            assertThat(f.configuration.validationSuccessCompletions(null, 8)).isEmpty();
+        }
+    }
+
+
+    @Test void successHandoffKeepsExpiredReportsUntilConfigOwnsTheCompletion() {
+        try (var f = new Fixture()) {
+            var firstOwner = handoffOwner(f);
+            var task = handoffTask(f, new Full(ValidationMethod.COUNT, 1, null, false, 1));
+            var first = firstOwner.run(task, "older");
+            completeHandoffRun(firstOwner.access(), first);
+            var firstReceipt = retireHandoff(firstOwner, first);
+            var successor = replaceHandoffOwner(firstOwner);
+            var second = successor.run(f.read(task.task()), "newer", 2);
+            completeHandoffRun(successor.access(), second);
+            var secondReceipt = retireHandoff(successor, second);
+            assertThat(secondReceipt.endedAt()).isAfter(firstReceipt.endedAt());
+
+            var reportRows = SystemCollections.VALIDATION_REPORTS.on(f.configDb);
+            var reports = successor.access().reports();
+            var retention = new ValidationReports.Retention(task.task(), ValidationMode.FULL, 1, List.of(firstReceipt, secondReceipt));
+            assertThat(reports.retain(retention)).isEqualTo(new ValidationReports.Cleanup(0, 1, true));
+            assertThat(reportRows.countDocuments()).isEqualTo(2);
+
+            f.configuration.reconcileValidationSuccessHandoffs(f.cache, f.scope, null, 8, () -> {});
+            assertThat(reports.retain(retention)).isEqualTo(new ValidationReports.Cleanup(1, 1, false));
+            var oldId = new Document("_id", MongoValidationAdmissionStore.reportId(first.identity()));
+            assertThat(reportRows.find(oldId).first()).isNull();
+            assertThat(f.configuration.validationSuccessCompletions(null, 8).stream().map(MongoConfigurationDomain.ValidationSuccessCompletion::original))
+                    .containsExactlyInAnyOrder(first.admission(), second.admission());
+        }
+    }
+
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void successHandoffKeepsTheLastCacheReceiptWhenThePromisedConfigRowIsMissing(boolean optimizedCount) {
+        try (var f = new Fixture()) {
+            var task = handoffTask(f, null);
+            HandoffOwner original;
+            if (optimizedCount) {
+                MongoConfigurationDomain.prepareValidationSuccessHandoff(f.settings, "cluster", UUID.randomUUID());
+                var node = f.cache.workloadClaims(f.scope).acquire(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
+                        new WorkloadOwner("node", "boot"), 1, TTL).claim();
+                var access = f.configuration.prepareCountValidationAccess("flow", f.scope, f.cache,
+                        WorkloadClaimFence.from(node), 1, TTL, () -> {});
+                var claim = access.takeInitialCountClaim().orElseThrow();
+                original = new HandoffOwner(access.forManualCount(ValidationClaims.owner("flow", claim)), claim);
+            } else original = handoffOwner(f);
+            var run = original.run(task, "missing-handoff");
+            if (optimizedCount) {
+                var handles = original.access().countHandles().orElseThrow();
+                assertThat(handles.admissions().reserveAndOpen(new ValidationReportAdmission.Open(run.admission(), run.snapshot())))
+                        .contains(ValidationReportAdmission.Reservation.RESERVED);
+                assertThat(handles.control().joinRunning(run)).contains(ValidationControlStore.Join.JOINED);
+                assertThat(handles.admissions().close(run.admission())).isEqualTo(ValidationReportAdmission.Closure.CLOSED);
+                assertThat(handles.control().transition(new ValidationControlStore.Transition(run, ValidationRunState.RUNNING, ValidationRunState.COMPLETED)))
+                        .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            } else completeHandoffRun(original.access(), run);
+            var receipt = retireHandoff(original, run);
+            // Leave the quota and schema intact, but make the exact original transfer proof unreadable.
+            handoffRows(f).deleteOne(new Document("_id", MongoValidationSuccessHandoffStore.key(run.admission())));
+            SystemCollections.VALIDATION_REPORTS.on(f.configDb).deleteOne(new Document("_id", MongoValidationAdmissionStore.reportId(run.identity())));
+            var control = original.access().control();
+            assertThatThrownBy(() -> control.expire(new ValidationControlStore.Expiration(original.owner(), receipt)))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(control.read(original.owner(), run)).contains(receipt);
+            assertThat(f.configuration.validationSuccessCompletions(null, 8)).isEmpty();
+        }
+    }
+
+
+    @Test void successHandoffAllowsExpiryOfACompletionRetiredBeforePreparation() {
+        try (var f = new Fixture()) {
+            var legacy = handoffOwner(f, false);
+            var run = legacy.run(handoffTask(f, null), "before-prepare");
+            completeHandoffRun(legacy.access(), run);
+            var receipt = retireHandoff(legacy, run);
+            assertThat(legacy.access().claims().release(legacy.claim())).isTrue();
+            var claims = f.cache.workloadClaims(f.scope);
+            var nodeKey = new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node");
+            assertThat(claims.release(claims.read(nodeKey).orElseThrow().claim())).isTrue();
+
+            var current = handoffOwner(f);
+            SystemCollections.VALIDATION_REPORTS.on(f.configDb).deleteOne(new Document("_id", MongoValidationAdmissionStore.reportId(run.identity())));
+            var control = current.access().control();
+            assertThat(control.expire(new ValidationControlStore.Expiration(current.owner(), receipt)))
+                    .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            assertThat(control.read(current.owner(), run)).isEmpty();
+            assertThat(f.configuration.validationSuccessCompletions(null, 8)).isEmpty();
+        }
+    }
+
+    private static ValidationControlStore.Status retireHandoff(HandoffOwner owner, ValidationControlStore.Run original) {
+        var control = owner.access().control();
+        assertThat(control.retire(new ValidationControlStore.Retirement(original, original.report(), ValidationRunState.COMPLETED)))
+                .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+        return control.read(owner.owner(), original).orElseThrow();
+    }
+
+    private static void completeHandoffRun(MongoConfigurationDomain.ValidationAccess access, ValidationControlStore.Run run) {
+        var admission = access.admissions();
+        var control = access.control();
+        assertThat(admission.reserve(run.admission())).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+        assertThat(control.join(run)).isEqualTo(ValidationControlStore.Join.JOINED);
+        assertThat(admission.open(new ValidationReportAdmission.Open(run.admission(), run.snapshot())))
+                .isEqualTo(ValidationReportAdmission.Birth.CREATED);
+        assertThat(control.transition(new ValidationControlStore.Transition(run, ValidationRunState.STARTING, ValidationRunState.RUNNING)))
+                .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+        assertThat(admission.close(run.admission())).isEqualTo(ValidationReportAdmission.Closure.CLOSED);
+        assertThat(control.transition(new ValidationControlStore.Transition(run, ValidationRunState.RUNNING, ValidationRunState.COMPLETED)))
+                .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+    }
+
+    private static boolean handoffRace(CountDownLatch gate, java.util.function.Supplier<ValidationReportAdmission.Reservation> reserve)
+            throws InterruptedException {
+        assertThat(gate.await(5, TimeUnit.SECONDS)).isTrue();
+        try {
+            assertThat(reserve.get()).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+            return true;
+        } catch (TapstateException capacity) {
+            assertThat(capacity.code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED);
+            assertThat(capacity.args()).containsEntry("limit", "validation.successHandoffReservations");
+            return false;
+        }
+    }
+
+    private static Snapshot handoffTask(Fixture f, Full full) {
+        var input = f.create("flow");
+        if (full != null) input = new Create(input.task(), input.comparison(), new Settings(full, input.settings().incremental()), input.commandId());
+        assertThat(f.tasks.create(input)).isEqualTo(Write.APPLIED);
+        return f.read(input.task());
+    }
+
+    private static com.mongodb.client.MongoCollection<Document> handoffRows(Fixture f) {
+        return SystemCollections.VALIDATION_SUCCESS_HANDOFFS.on(f.configDb);
+    }
+
+    private record HandoffOwner(MongoConfigurationDomain.ValidationAccess access, WorkloadClaim claim) {
+        ValidationOwner owner() { return ValidationClaims.owner("flow", claim); }
+        ValidationReportAdmission.Start start(Snapshot task, String run, ValidationMode mode) {
+            var spec = new ValidationRunSpec(task.comparison(), mode, mode == ValidationMode.FULL
+                    ? task.settings().full().method() : ValidationMethod.FULL_COLUMN);
+            var identity = new ValidationRunIdentity(owner(), task.task().taskId(), run, mode, spec.fingerprint(),
+                    task.comparison().mappingRevision(), task.comparison().comparisonRulesVersion());
+            return new ValidationReportAdmission.Start(task.task(), task.revision(), task.mode(mode).nextStartSequence(),
+                    UUID.randomUUID().toString(), identity);
+        }
+        ValidationControlStore.Run run(Snapshot task, String run) { return run(task, run, 1); }
+        ValidationControlStore.Run run(Snapshot task, String run, long countingGeneration) {
+            var spec = new ValidationRunSpec(task.comparison(), ValidationMode.FULL, task.settings().full().method());
+            var original = start(task, run, ValidationMode.FULL);
+            return new ValidationControlStore.Run(original.run(), countingGeneration, original, spec);
+        }
+    }
+
+    private static HandoffOwner handoffOwner(Fixture f) { return handoffOwner(f, true); }
+
+    private static HandoffOwner handoffOwner(Fixture f, boolean prepare) {
+        if (prepare) MongoConfigurationDomain.prepareValidationSuccessHandoff(f.settings, "cluster", UUID.randomUUID());
+        var node = f.cache.workloadClaims(f.scope).acquire(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
+                new WorkloadOwner("node", "boot"), 1, TTL).claim();
+        var access = f.configuration.prepareValidationAccess("flow", f.scope, f.cache, WorkloadClaimFence.from(node), () -> {});
+        var claim = access.claims().acquire(ValidationClaims.key("cluster", "flow"), node.owner(), 1, TTL).claim();
+        return new HandoffOwner(access, access.claims().advanceExecution(claim, 1, Set.of(node.owner().nodeId())).orElseThrow());
+    }
+
+    private static HandoffOwner replaceHandoffOwner(HandoffOwner original) {
+        var claims = original.access().claims();
+        assertThat(claims.release(original.claim())).isTrue();
+        var acquired = claims.acquire(original.claim().key(), original.claim().owner(), 1, TTL).claim();
+        return new HandoffOwner(original.access(), claims.advanceExecution(acquired, 1, Set.of(acquired.owner().nodeId())).orElseThrow());
+    }
+
     static final class Fixture implements AutoCloseable {
         final String suffix = UUID.randomUUID().toString().replace("-", "");
         final com.mongodb.client.MongoClient configClient = MongoClients.create(CONFIG.getReplicaSetUrl()), cacheClient = MongoClients.create(CACHE.getReplicaSetUrl());

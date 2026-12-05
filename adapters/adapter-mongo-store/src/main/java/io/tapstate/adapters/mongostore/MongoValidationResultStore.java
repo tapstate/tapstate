@@ -182,6 +182,8 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if (!countRetention) admission.fenceRetention(session);
             int keep=command.mode()==ValidationMode.FULL?current.settings().full().historyLimit():current.settings().incremental().historyLimit();
             if(keep!=command.keep())return new Cleanup(0,0,true);
+            var handoffs = new MongoValidationSuccessHandoffStore(database, clusterId);
+            boolean protectHandoffs = command.mode() == ValidationMode.FULL && handoffs.enabled(session);
             var filter=new Document("_id.clusterId",clusterId).append("_id.pipelineId",command.task().pipelineId()).append("_id.taskId",command.task().taskId())
                     .append("admission.mode",command.mode().name()).append("admission.taskGeneration",command.task().generation().toString());
             var rows=reports.find(session,filter).sort(new Document("openVersion",-1)).limit(1025)
@@ -206,6 +208,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                         ||!copy.run().admission().equals(start(row))))throw invalid("report.conflictingPendingTerminal");
                 if(!Boolean.TRUE.equals(row.getBoolean("closed"))||end(row,pending)==null){blocked=true;continue;}
                 if(retained++<keep)continue;
+                if (protectHandoffs && handoffs.awaitingTerminal(session, start(row))) { blocked=true; continue; }
                 if (countRetention && removed == 0) admission.fenceRetention(session);
                 var exact=new Document("_id",row.get("_id")).append("openVersion",row.get("openVersion")).append("admission",row.get("admission"))
                         .append("closed",true);
