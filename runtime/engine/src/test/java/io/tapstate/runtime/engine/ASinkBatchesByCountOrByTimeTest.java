@@ -308,29 +308,41 @@ class ASinkBatchesByCountOrByTimeTest {
     }
 
     @Test
-    void aNativeLaneMoveIsIsolatedAndAcknowledgedAfterItsWrite() throws Exception {
+    void aConfirmedLaneMoveKeepsIndependentCdcRowsInTheirOrdinaryBatch() throws Exception {
         var writer = new ManualWriter();
         var confirmed = new ArrayList<SinkLaneAcks.Ticket>();
         var sink = sink(writer, null, null, 32, 20)
                 .withLaneCoordination().withLaneAcknowledgments(confirmed::add);
         var ticket = laneTicket(2);
         var move = Envelope.update(2, "orders", Map.of("id", 1), Map.of("id", 2), null);
-        var input = inbox(row("orders", 4), new SinkLaneCommand.Move("new", move, ticket), row("orders", 1));
+        var left = Envelope.update(1, "orders", Map.of("id", 4), Map.of("id", 4), null);
+        var right = Envelope.update(3, "orders", Map.of("id", 5), Map.of("id", 5), null);
+        var input = inbox(left, new SinkLaneCommand.Move("new", move, ticket), right);
 
         sink.process(0, input);
-        assertThat(writer.batches).containsExactly(List.of(4));
+        assertThat(writer.batches).containsExactly(List.of(2));
         assertThat(confirmed).isEmpty();
         writer.pending.getFirst().complete(new WriteResult(1));
-        sink.tryProcess();
-        assertThat(writer.batches).containsExactly(List.of(4), List.of(2));
-        assertThat(confirmed).isEmpty();
-        writer.pending.getLast().complete(new WriteResult(1));
         sink.tryProcess();
         assertThat(confirmed).containsExactly(ticket);
         sink.process(0, input);
         elapse(20);
         sink.tryProcess();
-        assertThat(writer.batches).containsExactly(List.of(4), List.of(2), List.of(1));
+        assertThat(writer.batches).containsExactly(List.of(2), List.of(4, 5));
+    }
+
+    @Test
+    void aCoordinatedMoveStillWaitsForAnEarlierSnapshotRowOnItsWriter() throws Exception {
+        var writer = new ManualWriter();
+        var sink = sink(writer, null, null, 32, 20)
+                .withLaneCoordination().withLaneAcknowledgments(ignored -> {});
+        var snapshot = Envelope.read(1, "orders", Map.of("id", 4), null);
+        var move = Envelope.update(2, "orders", Map.of("id", 1), Map.of("id", 2), null);
+        sink.process(0, inbox(snapshot, new SinkLaneCommand.Move("new", move, laneTicket(2))));
+        assertThat(writer.batches).containsExactly(List.of(4));
+        writer.completeAll();
+        sink.tryProcess();
+        assertThat(writer.batches).containsExactly(List.of(4), List.of(2));
     }
 
     @Test

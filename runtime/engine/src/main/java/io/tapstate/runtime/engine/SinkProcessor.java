@@ -632,7 +632,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             wrote = true;
         }
         while (inFlight.size() < maxInFlight) {
-            if (queuedMove != null && queued.isEmpty()) {
+            if (queuedMove != null && canDispatchMove()) {
                 if (!inFlight.isEmpty()) return wrote;
                 var batch = List.of(queuedMove.row());
                 inFlight.add(new InFlightBatch(settlementOf(batch), positionsOf(batch), DeliveredRows.of(batch),
@@ -665,6 +665,18 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         // A saturated in-flight set leaves the queues as they are, and once they are full the inbox too; Jet
         // backpressures upstream until reapSettled frees a slot on a later call.
         return wrote;
+    }
+
+    private boolean canDispatchMove() {
+        if (queued.isEmpty()) return true;
+        if (queuedMove.reply() == null) return false;
+        // The router has fenced all conflicting CDC writes. Snapshot and DDL rows still follow writer order.
+        for (var buffer : queued.values()) {
+            for (var entry : buffer) {
+                if (entry.row().op() == Op.READ || entry.row().op() == Op.DDL) return false;
+            }
+        }
+        return true;
     }
 
     /**
