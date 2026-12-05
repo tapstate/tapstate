@@ -147,6 +147,37 @@ class DraftModelSaveRefreshIT {
         }
     }
 
+    @Test void savingAChainRunsEachRowTransformOnceAcrossItsNodeAndTargetModels() throws Exception {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_chain"),
+                null, Duration.ofSeconds(5), "draft-chain-it"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, "draft_chain_state");
+            seed(store, "salesdb", List.of("orders"));
+            var planner = new DraftModelPlanner(store);
+            var calls = new ConcurrentHashMap<String, AtomicInteger>();
+            try (var worker = new DraftModelWorker(store, draft -> planner.plan(draft, null).stream()
+                    .map(plan -> observed(plan, calls)).toList(), Clock.systemUTC())) {
+                worker.start();
+                assertThat(store.drafts().create(chain(1))).isEqualTo(PipelineDraftMutation.CREATED);
+                awaitReady(store.draftModels(), 1, 4);
+                assertThat(calls.get("first").get()).isOne();
+                assertThat(calls.get("second").get()).isOne();
+            }
+        }
+    }
+
+    private static PipelineDraft chain(int revision) {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "salesdb", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("first", "filter", null, null, Map.of("expr", "true"), Map.of()),
+                new PipelineDraft.Node("second", "filter", null, null, Map.of("expr", revision == 1 ? "true" : "false"), Map.of()),
+                new PipelineDraft.Node("target", "target", null, null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("1", "source", "first"), new PipelineDraft.Edge("2", "first", "second"),
+                        new PipelineDraft.Edge("3", "second", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        return new PipelineDraft("sync", 1, revision, PipelineDraft.Mode.DAG, "sync", null, graph, null, null, null,
+                null, Instant.EPOCH, Instant.EPOCH.plusSeconds(revision), "author");
+    }
+
     private static PipelineDraft aggregateWithRawBranch(int revision, boolean throughFilter) {
         var nodes = List.of(
                 new PipelineDraft.Node("source", "source", "salesdb", "orders", Map.of(), Map.of()),

@@ -5,6 +5,8 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.adapters.transform.JsOutputAnalysis;
+import io.tapstate.core.dsl.EditStreamCache;
+import io.tapstate.core.dsl.NodeModelDerivation.StreamOutput;
 import io.tapstate.core.dsl.JsNodeModel;
 import io.tapstate.core.dsl.NodeModelEvidence;
 import io.tapstate.core.model.Resource;
@@ -53,6 +55,7 @@ final class DraftModelInputs implements ArtifactStore {
 
     private final Map<List<String>, Materialized> materialized = new HashMap<>();
     private final JsNodeModel.Analyzer scripts = JsOutputAnalysis.forDerivation();
+    final EditStreamCache<StreamOutput> stages = new EditStreamCache<>();
     private final Optional<String> managedSource;
 
     DraftModelInputs(ArtifactStore artifacts, SchemaStore schemas) {

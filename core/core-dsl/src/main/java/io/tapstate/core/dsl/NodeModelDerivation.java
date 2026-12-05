@@ -323,6 +323,25 @@ public final class NodeModelDerivation {
             return evidenceStreamsFor(pipeline, graph, scripts);
         }
 
+        public StreamEvidenceModels evidenceStreams(JsNodeModel.Analyzer scripts, EditStreamCache<StreamOutput> cache,
+                String originFingerprint, Map<String, String> statements) {
+            var rules = new EvidenceRules(scripts);
+            return (stream, origin, terminal) -> {
+                var walk = new StreamDerivation<>(pipeline, graph, stream, cache.origin(stream, originFingerprint, origin),
+                        rules, cache, statements);
+                return new StreamEvidenceResult(walk.inputs(terminal), distinctFailures(walk.failures));
+            };
+        }
+
+        public StreamModels streamModels(EditStreamCache<NodeColumns> cache, String originFingerprint,
+                Map<String, String> statements) {
+            return (stream, origin, terminal) -> {
+                var walk = new StreamDerivation<>(pipeline, graph, stream, cache.origin(stream, originFingerprint, origin),
+                        COLUMNS, cache, statements);
+                return new StreamResult(walk.inputs(terminal), distinctFailures(walk.failures));
+            };
+        }
+
         public StreamModels streamModels() {
             return streams(pipeline, graph);
         }
@@ -457,7 +476,7 @@ public final class NodeModelDerivation {
 
     private static StreamModels streams(PipelineResource pipeline, ReferenceGraph graph) {
         return (stream, origin, terminal) -> {
-            var walk = new StreamDerivation<>(pipeline, graph, stream, origin, COLUMNS);
+            var walk = new StreamDerivation<>(pipeline, graph, stream, origin, COLUMNS, null, Map.of());
             return new StreamResult(walk.inputs(terminal), distinctFailures(walk.failures));
         };
     }
@@ -494,7 +513,7 @@ public final class NodeModelDerivation {
     private static StreamEvidenceModels evidenceStreamsFor(PipelineResource pipeline, ReferenceGraph graph, JsNodeModel.Analyzer scripts) {
         var rules = scripts == null ? EVIDENCE : new EvidenceRules(scripts);
         return (stream, origin, terminal) -> {
-            var walk = new StreamDerivation<>(pipeline, graph, stream, origin, rules);
+            var walk = new StreamDerivation<>(pipeline, graph, stream, origin, rules, null, Map.of());
             return new StreamEvidenceResult(walk.inputs(terminal), distinctFailures(walk.failures));
         };
     }
@@ -589,11 +608,16 @@ public final class NodeModelDerivation {
         private final String stream;
         private final T origin;
         private final StreamRules<T> rules;
+        private final EditStreamCache<T> cache;
+        private final Map<String, String> statements;
         private final Set<String> visiting = new HashSet<>();
         private final Map<String, T> completed = new HashMap<>();
         private final List<ResolutionFailure> failures = new ArrayList<>();
 
-        private StreamDerivation(PipelineResource pipeline, ReferenceGraph graph, String stream, T origin, StreamRules<T> rules) {
+        private StreamDerivation(PipelineResource pipeline, ReferenceGraph graph, String stream, T origin, StreamRules<T> rules,
+                EditStreamCache<T> cache, Map<String, String> statements) {
+            this.cache = cache;
+            this.statements = statements;
             this.pipeline = pipeline;
             this.graph = graph;
             this.stream = stream;
@@ -612,7 +636,9 @@ public final class NodeModelDerivation {
                 T columns = atKey(key);
                 if (columns != null) reached.add(columns);
             }
-            return reached.isEmpty() ? null : rules.merge(reached);
+            if (reached.isEmpty()) return null;
+            if (cache == null || reached.size() == 1) return rules.merge(reached);
+            return cache.apply("merge", reached, () -> rules.merge(reached));
         }
 
         private T atKey(String key) {
@@ -636,7 +662,9 @@ public final class NodeModelDerivation {
                 return inline.id().equals(stream) ? origin : null;
             }
             Map<String, T> upstream = inputs(inline.from());
-            return upstream.isEmpty() ? null : rules.step(inline, upstream);
+            if (upstream.isEmpty()) return null;
+            if (cache == null) return rules.step(inline, upstream);
+            return cache.apply(Objects.requireNonNull(statements.get(key)), upstream.values(), () -> rules.step(inline, upstream));
         }
 
         private Map<String, T> inputs(FromClause from) {
