@@ -12,6 +12,7 @@ import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.DockerGate;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -153,6 +154,112 @@ class SrsSourceShutdownRecoveryIT {
         }
     }
 
+    @Test
+    void maximumSourceRetentionProtectsAnUnreadEventAndContinuesPruningAfterTheLastStop() {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        String peer = SOURCE + "_peer";
+        String a = TABLES.getFirst();
+        String b = TABLES.getLast();
+        try (var fixture = new SrsLogJobRecoveryIT.Fixture();
+                var process = Tiers.REAL_PROCESS.launch(fixture.storage)) {
+            var control = fixture.configure(process, Map.of(b, peer));
+            Await.until("both Copies to finish their initial snapshots", WAIT,
+                    () -> TABLES.stream().allMatch(table -> fixture.target.getCollection(table)
+                            .countDocuments(new org.bson.Document("oid", 1)) == 1),
+                    () -> TABLES.stream().map(table -> control.failure(pipeline(table))).toList().toString());
+            String chain = fixture.documents.miningChainIds().iterator().next();
+            String capture = fixture.documents.chain(chain).getString("captureId");
+            assertThat(control.srsDetails(SOURCE, "")).containsEntry("retention", "7d");
+            assertThat(control.srsDetails(peer, "")).containsEntry("capture", capture);
+            var suffix = "/replicas/" + a + "?capture=" + capture;
+            String replicaPath = PATH + "/srs" + suffix;
+            ok(replica(control, replicaPath, true, null));
+            var beforeEdit = Await.answered("the original A replica to be ready", WAIT, () -> {
+                var status = control.srsDetails(SOURCE, suffix);
+                return "READY".equals(status.get("state")) ? java.util.Optional.of(status) : java.util.Optional.empty();
+            });
+            String tokenBeforeEdit = fixture.documents.sourceReadOffset(chain);
+            Object membership = fixture.documents.chain(chain).get("requestedTables");
+            ok(logs(control, fixture, SOURCE, true, "3d"));
+            Await.until("the saved Source to use three days while the chain retains seven", WAIT,
+                    () -> "3d".equals(control.srsDetails(SOURCE, "").get("retention"))
+                            && effectiveDays(fixture, chain, a) == 7,
+                    () -> fixture.documents.chain(chain).toJson());
+            var afterEdit = control.srsDetails(SOURCE, suffix);
+            assertThat(afterEdit).containsEntry("generation", beforeEdit.get("generation"))
+                    .containsEntry("collection", beforeEdit.get("collection"))
+                    .containsEntry("keyVersion", beforeEdit.get("keyVersion"));
+            assertThat(fixture.documents.sourceReadOffset(chain)).isEqualTo(tokenBeforeEdit);
+            assertThat(fixture.documents.chain(chain).get("requestedTables")).isEqualTo(membership);
+            fixture.writeMixedBatch(2);
+            Await.until("the shared A consumer to confirm its warmup", WAIT, () -> fixture.sequence(chain, a) >= 0,
+                    () -> String.valueOf(control.failure(pipeline(a))));
+            control.lifecycle(pipeline(a), LifecycleVerb.PAUSE);
+            Await.until("A to pause with its durable checkpoint", WAIT,
+                    () -> control.state(pipeline(a)).filter(PipelineState.PAUSED::equals).isPresent(),
+                    () -> control.state(pipeline(a)).toString());
+            long heldAck = fixture.sequence(chain, a);
+            fixture.writeMixedBatch(3, 2);
+            Await.until("two new A markers to be retained", WAIT,
+                    () -> fixture.marks(chain, a, 3).size() == 1 && fixture.marks(chain, a, 4).size() == 1,
+                    () -> fixture.documents.chain(chain).toJson());
+            var older = fixture.marks(chain, a, 3).getFirst();
+            var newer = fixture.marks(chain, a, 4).getFirst();
+            ageEvent(fixture, older, 8);
+            ageEvent(fixture, newer, 4);
+            Await.until("the 8-day-old unread marker to expire", WAIT,
+                    () -> fixture.marks(chain, a, 3).isEmpty(), () -> fixture.documents.chain(chain).toJson());
+            assertThat(fixture.marks(chain, a, 4)).as("7-day peer protects the four-day marker").hasSize(1);
+            assertThat(fixture.sequence(chain, a)).isEqualTo(heldAck);
+            assertThat(fixture.documents.chain(chain)).containsEntry("captureId", capture);
+
+            ok(replica(control, replicaPath, false, ((Number) beforeEdit.get("keyVersion")).longValue()));
+            ok(logs(control, fixture, SOURCE, false, "3d"));
+            Await.until("the other Source's Copy to apply both markers", WAIT,
+                    () -> fixture.target.getCollection(b).countDocuments(new org.bson.Document(
+                            "oid", new org.bson.Document("$in", java.util.List.of(3, 4)))) == 2,
+                    () -> String.valueOf(control.failure(pipeline(b))));
+            var expected = fixture.source.getCollection(b).find().sort(new org.bson.Document("oid", 1))
+                    .map(SrsSourceShutdownRecoveryIT::rowValue).into(new java.util.ArrayList<>());
+            assertThat(fixture.target.getCollection(b).find().sort(new org.bson.Document("oid", 1))
+                    .map(SrsSourceShutdownRecoveryIT::rowValue).into(new java.util.ArrayList<>()))
+                    .containsExactlyElementsOf(expected);
+
+            control.lifecycle(pipeline(b), LifecycleVerb.PAUSE);
+            Await.until("B to pause before the final Source closes", WAIT,
+                    () -> control.state(pipeline(b)).filter(PipelineState.PAUSED::equals).isPresent(),
+                    () -> control.state(pipeline(b)).toString());
+            ok(logs(control, fixture, peer, false, "7d"));
+            Await.until("the original physical chain to enter trim-only maintenance", WAIT, () -> {
+                var policy = fixture.documents.chain(chain).get("retentionPolicy", org.bson.Document.class);
+                return policy != null && Boolean.TRUE.equals(policy.get("trimOnly"));
+            }, () -> fixture.documents.chain(chain).toJson());
+            String lastSourceToken = fixture.documents.sourceReadOffset(chain);
+            assertThat(lastSourceToken).isNotBlank();
+            assertThat(effectiveDays(fixture, chain, a)).isEqualTo(7);
+            ageEvent(fixture, newer, 8);
+            Await.until("trim-only maintenance to expire the remaining unread marker", WAIT,
+                    () -> fixture.marks(chain, a, 4).isEmpty(), () -> fixture.documents.chain(chain).toJson());
+            assertThat(fixture.documents.sourceReadOffset(chain)).isEqualTo(lastSourceToken);
+            assertThat(fixture.sequence(chain, a)).isEqualTo(heldAck);
+        }
+    }
+
+    private static void ageEvent(SrsLogJobRecoveryIT.Fixture fixture, org.bson.Document event, int days) {
+        assertThat(fixture.events.updateOne(new org.bson.Document("_id", event.get("_id")),
+                new org.bson.Document("$set", new org.bson.Document("ts",
+                        Instant.now().minus(Duration.ofDays(days)).toEpochMilli()))).getModifiedCount()).isOne();
+    }
+
+    private static int effectiveDays(SrsLogJobRecoveryIT.Fixture fixture, String chain, String table) {
+        var policy = fixture.documents.chain(chain).get("retentionPolicy", org.bson.Document.class);
+        if (policy == null) return -1;
+        return policy.getList("tables", org.bson.Document.class).stream()
+                .filter(row -> table.equals(row.getString("table"))).findFirst()
+                .map(row -> row.getInteger("days")).orElse(-1);
+    }
+
     private static org.assertj.core.groups.Tuple rowValue(org.bson.Document row) {
         return org.assertj.core.groups.Tuple.tuple(((Number) row.get("oid")).longValue(), row.getString("name"));
     }
@@ -169,12 +276,19 @@ class SrsSourceShutdownRecoveryIT {
     }
 
     private static HttpResponse<String> logs(ControlPlane control, SrsLogJobRecoveryIT.Fixture fixture, boolean enabled) {
-        var current = control.sourceResponse("GET", PATH, null, null);
+        return logs(control, fixture, SOURCE, enabled, null);
+    }
+
+    private static HttpResponse<String> logs(ControlPlane control, SrsLogJobRecoveryIT.Fixture fixture, String source,
+            boolean enabled, String retention) {
+        var path = "/api/sources/" + source;
+        var current = control.sourceResponse("GET", path, null, null);
         ok(current);
-        return control.sourceResponse("PUT", PATH, Map.of("id", SOURCE, "connector", "mongodb", "mode", "cdc",
+        var srs = retention == null ? Map.of("enabled", enabled) : Map.of("enabled", enabled, "retention", retention);
+        return control.sourceResponse("PUT", path, Map.of("id", source, "connector", "mongodb", "mode", "cdc",
                 "config", Map.of("uri", fixture.inputUri, "database", fixture.source.getName(), "isUri", true),
                 "tables", TABLES.stream().map(table -> Map.of("type", "literal", "name", table)).toList(),
-                "srs", Map.of("enabled", enabled)), current.headers().firstValue("ETag").orElseThrow());
+                "srs", srs), current.headers().firstValue("ETag").orElseThrow());
     }
 
     private static boolean isOk(HttpResponse<?> response) { return response.statusCode() == 200; }
