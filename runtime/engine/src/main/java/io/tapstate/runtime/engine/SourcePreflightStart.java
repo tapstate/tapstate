@@ -7,15 +7,18 @@ import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.ProcessorSupplier;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceKeyMovePreflight;
 import io.tapstate.spi.transform.TransformPort;
 import java.io.Serializable;
 import java.security.Permission;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 
 /** Binds downstream routing checks and prepared target evidence to this execution's source. */
@@ -65,8 +68,15 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     @Override public void init(Context context) throws Exception {
         this.context = context;
         var claims = new ArrayList<Map<String, SinkLaneClaims>>();
-        for (var target : targets) claims.add(prepareClaims(context, target));
-        prepared = new Prepared(routes, List.copyOf(claims), selected, sourceImages);
+        var explicitMoves = new LinkedHashSet<String>();
+        for (var target : targets) {
+            var byStream = prepareClaims(context, target);
+            claims.add(byStream);
+            byStream.forEach((stream, claim) -> {
+                if (claim.explicitMatchFields()) explicitMoves.add(stream);
+            });
+        }
+        prepared = new Prepared(routes, List.copyOf(claims), selected, sourceImages, Set.copyOf(explicitMoves));
         var projected = new ArrayList<SelectedFilterBranches.PreparedTarget>();
         for (var branch : filterBranches) {
             var coordination = branch.coordination();
@@ -117,9 +127,15 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     record Prepared(List<FunctionEx<Object, Object>> routes,
             List<Map<String, SinkLaneClaims>> targets,
             List<Selected> selected,
-            SourceKeyMovePreflight.Check sourceImages) implements SourceKeyMovePreflight.Check {
+            SourceKeyMovePreflight.Check sourceImages,
+            Set<String> explicitMoves) implements SourceKeyMovePreflight.Check {
         @Override public void validate(Envelope row) {
             inspect(row);
+        }
+
+        @Override public boolean prepare(Envelope row, boolean sourceCandidate) {
+            if (!sourceCandidate && (row.op() != Op.UPDATE || !explicitMoves.contains(row.src()))) return false;
+            return inspect(row) || sourceCandidate;
         }
 
         boolean hasSelectedKey(String stream) {
@@ -138,7 +154,10 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
             }
             for (var target : targets) {
                 var claims = target.get(row.src());
-                if (claims != null && claims.requiresReservation(row)) claims.describe(row, true);
+                if (claims != null) {
+                    boolean reservedUpdate = claims.validateAdmission(row);
+                    moves |= reservedUpdate && claims.explicitMatchFields();
+                }
             }
             return moves;
         }

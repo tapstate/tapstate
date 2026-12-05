@@ -182,10 +182,7 @@ final class SelectedFilterBranches {
                 for (var output : port.transform(row)) {
                     if (target.partitionCheck() != null) target.partitionCheck().apply(output);
                     moves |= RoutingKeys.selectedKeyChanges(target.sink(), selected, output);
-                    if (claims != null && claims.requiresReservation(output)) {
-                        claims.describe(output, true);
-                        moves |= output.op() == Op.UPDATE;
-                    }
+                    if (claims != null) moves |= claims.validateAdmission(output);
                 }
             }
             return moves;

@@ -583,8 +583,8 @@ class SourceKeyMovePreflightTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void nativeProjectionKeepsTwoInputsToTheSameTableInConflictOrder(boolean confirmed) throws Exception {
+    @CsvSource({"true,true", "false,true", "true,false", "false,false"})
+    void nativeInputsToTheSameTableKeepConflictOrder(boolean confirmed, boolean projected) throws Exception {
         var fixture = new Fixture();
         var run = new NativeProjectionRun();
         nativeProjection = run;
@@ -594,18 +594,19 @@ class SourceKeyMovePreflightTest {
         byte archiveAxis = axes.axisOf("archive");
         var orders = fixture.feed("input", "orders", List.of("id"),
                 order -> new Watermark(FrontierOrders.pack("orders", order), ordersAxis));
-        orders.append(List.of(nativeUpdate(1, nativeImage("A", 10, "old", true),
-                nativeImage("A", 11, "new", true))));
+        orders.append(List.of(nativeUpdate(1, sharedTargetImage("A", 10, "old", projected),
+                sharedTargetImage("A", projected ? 11 : 10, "new", projected))));
         var archive = fixture.feed("archive", "archive", List.of("id"),
                 order -> new Watermark(FrontierOrders.pack("archive", order), archiveAxis));
-        var union = Step.inline("merge", FromClause.list(FromRef.literal("input"), FromRef.literal("archive")),
-                new TransformBody.Union(), null);
+        var inputs = FromClause.list(FromRef.literal("input"), FromRef.literal("archive"));
+        var union = Step.inline("merge", inputs, new TransformBody.Union(), null);
         var filter = Step.inline("visible", FromClause.list(FromRef.literal("merge")),
                 new TransformBody.Filter("after.first == true"), null);
         var map = Step.inline("map", FromClause.list(FromRef.literal("visible")),
                 new TransformBody.MapProjection(Map.of("external_id", FieldRule.rename("order_no"))), null);
         var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input"), SourceRef.bare("archive")),
-                List.of(union, filter, map), null, new ServeBlock.Inline(null, FromClause.list(FromRef.literal("map")),
+                projected ? List.of(union, filter, map) : null, null,
+                new ServeBlock.Inline(null, projected ? FromClause.list(FromRef.literal("map")) : inputs,
                         List.of(new SyncElement("s", "target", null, null, null)), null, null), null, null);
         var sources = Map.of("input", orders.supplier(), "archive", archive.supplier());
         var bindings = new DagBindings(sources::get, step -> StoreBackedDagSource.transformPort(step, List.of()),
@@ -621,10 +622,12 @@ class SourceKeyMovePreflightTest {
                 ignored -> new NativeFilterAck("", "archive"), frontier, shape));
         try {
             CompletableFuture.anyOf(job.getFuture(), run.moving).get(20, TimeUnit.SECONDS);
+            assertThat(fixture.pending.get().ranges()).containsValue(new PipelineKeyMoveWindows.Range(1, 1, 1));
             var archiveRows = new ArrayList<Envelope>();
+            long conflictingKey = projected ? 10L : 13L;
             for (long i = 3; i <= 15; i++) {
-                var stable = i == 3 ? nativeImage("A", 10, "old", true)
-                        : nativeImage("B", 100 + i, "independent-" + i, true);
+                var stable = i == 3 ? sharedTargetImage("A", conflictingKey, "old", projected)
+                        : sharedTargetImage("B", 100 + i, "independent-" + i, projected);
                 archiveRows.add(Envelope.update(i, "archive", stable, stable, null)
                         .withPosition(new ChainPosition(new SourceOrder(1, i), "archive-" + i)));
             }
@@ -646,11 +649,19 @@ class SourceKeyMovePreflightTest {
             assertThat(run.writes.stream().filter(row -> row.ts() == 3)).singleElement().satisfies(row -> {
                 assertThat(row.src()).isEqualTo("archive");
                 assertThat(row.position().token()).isEqualTo("archive-3");
-                assertThat(row.after()).containsEntry("external_id", 10L);
+                assertThat(row.after()).containsEntry("external_id", conflictingKey);
             });
         } finally {
             if (!job.getFuture().isDone()) job.cancel();
         }
+    }
+
+    private static Map<String, Object> sharedTargetImage(String tenant, long number, String email, boolean projected) {
+        var source = nativeImage(tenant, number, email, true);
+        if (projected) return source;
+        var direct = new java.util.LinkedHashMap<>(source);
+        direct.put("external_id", number);
+        return direct;
     }
 
     private static final class NativeProjectionRun {
