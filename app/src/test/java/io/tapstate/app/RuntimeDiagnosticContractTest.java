@@ -14,16 +14,23 @@ class RuntimeDiagnosticContractTest {
         var codes = new ArrayList<TapstateErrorCode>();
         codes.addAll(List.of(AlertError.values()));
         codes.addAll(List.of(CaptureError.values()));
-        assertThat(codes).hasSize(21);
+        var srsCodesWithoutHistoricalAliases = Set.of(
+                srsDiagnostic(CaptureError.SRS_EVENT_TIME_UNAVAILABLE, "TS0350014", "chain", "table"),
+                srsDiagnostic(CaptureError.SRS_TIME_START_UNPROVEN, "TS0350015", "ring", "requested"),
+                srsDiagnostic(CaptureError.SRS_TIME_START_TRIMMED, "TS0350016", "ring", "requested", "retiredTime"),
+                srsDiagnostic(CaptureError.SRS_RESUME_WINDOW_EXPIRED, "TS0350017", "ring", "sequence", "trimmedThrough"));
+        assertThat(codes).hasSize(25).extracting(TapstateErrorCode::code).doesNotHaveDuplicates();
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {
-            String legacy = (code instanceof AlertError ? "alert." : "capture.")
-                    + ((Enum<?>) code).name().toLowerCase(Locale.ROOT).replace('_', '-');
             var params = new HashMap<String, Object>();
             code.placeholders().forEach(name -> params.put(name, "value-" + name));
             assertThat(code.severity()).isEqualTo(code == CaptureError.OBSERVER_FAILED ? Severity.WARNING : Severity.ERROR);
             assertThat(code.code()).matches("TS03[45](?!0000)[0-9]{4}");
-            assertThat(catalog.render(code.code(), params)).isEqualTo(catalog.render(legacy, params));
+            if (!srsCodesWithoutHistoricalAliases.contains(code)) {
+                String legacy = (code instanceof AlertError ? "alert." : "capture.")
+                        + ((Enum<?>) code).name().toLowerCase(Locale.ROOT).replace('_', '-');
+                assertThat(catalog.render(code.code(), params)).isEqualTo(catalog.render(legacy, params));
+            }
             var messages = new HashSet<String>();
             for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
                 var text = catalog.render(code.code(), params, locale);
@@ -34,5 +41,11 @@ class RuntimeDiagnosticContractTest {
             }
             assertThat(messages).hasSize(3);
         }
+    }
+
+    private static CaptureError srsDiagnostic(CaptureError diagnostic, String code, String... parameters) {
+        assertThat(diagnostic.code()).isEqualTo(code);
+        assertThat(diagnostic.placeholders()).containsExactlyInAnyOrder(parameters);
+        return diagnostic;
     }
 }
