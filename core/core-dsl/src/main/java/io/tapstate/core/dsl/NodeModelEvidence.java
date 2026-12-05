@@ -280,7 +280,7 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
         return result;
     }
 
-    private static NodeModelEvidence unknown() {
+    static NodeModelEvidence unknown() {
         return new NodeModelEvidence(Map.of(), List.of(), Reason.UNKNOWN_OUTPUT);
     }
 

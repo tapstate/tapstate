@@ -54,7 +54,13 @@ public final class JsOutputAnalysis {
         return prepare(script).analyze(events);
     }
 
-    /** One parse and scope walk can serve distinct table models captured by the same edit. */
+    /** A single planning operation can reuse parsed scripts across nodes and table models. */
+    public static Analyzer forDerivation() {
+        Map<String, Prepared> scripts = new HashMap<>();
+        return (source, events) -> scripts.computeIfAbsent(source, JsOutputAnalysis::prepare).analyze(events);
+    }
+
+    /** Reuse syntax and lexical bindings on distinct captured inputs. */
     public static Prepared prepare(String script) {
         try {
             var functions = JsModelParser.parse(script);

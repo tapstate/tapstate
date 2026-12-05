@@ -133,7 +133,7 @@ final class TargetModelResolver {
      * A discovered model's tables by name, first of a repeated name winning - which is the one the
      * per-table search this replaces would have found.
      */
-    private static Map<String, SourceTable> tablesByName(SourceModel discovered) {
+    static Map<String, SourceTable> tablesByName(SourceModel discovered) {
         Map<String, SourceTable> byName = new LinkedHashMap<>();
         if (discovered != null) {
             discovered.tables().forEach(table -> byName.putIfAbsent(table.name(), table));

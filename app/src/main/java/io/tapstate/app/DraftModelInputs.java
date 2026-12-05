@@ -34,7 +34,7 @@ final class DraftModelInputs implements ArtifactStore {
     record Materialized(TargetTable table, NodeModelEvidence evidence) {}
 
     private final Map<List<String>, Materialized> materialized = new HashMap<>();
-    private final Map<String, JsOutputAnalysis.Prepared> scripts = new HashMap<>();
+    private final JsNodeModel.Analyzer scripts = JsOutputAnalysis.forDerivation();
     private final Optional<String> managedSource;
 
     DraftModelInputs(ArtifactStore artifacts, SchemaStore schemas) {
@@ -44,7 +44,7 @@ final class DraftModelInputs implements ArtifactStore {
     }
 
     List<JsNodeModel.Analysis> analyzeScript(String script, List<JsNodeModel.Event> events) {
-        return scripts.computeIfAbsent(script, JsOutputAnalysis::prepare).analyze(events);
+        return scripts.analyze(script, events);
     }
 
     void captureDefinitions(java.util.Set<String> ids) {

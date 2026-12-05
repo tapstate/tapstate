@@ -19,6 +19,8 @@ import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.dsl.PipelineInputs;
 import io.tapstate.core.dsl.KeyProjection;
 import io.tapstate.core.dsl.NodeColumns;
+import io.tapstate.adapters.transform.JsOutputAnalysis;
+import io.tapstate.core.dsl.JsNodeModel;
 import io.tapstate.core.dsl.NodeModelDerivation;
 import io.tapstate.core.dsl.NodeModelEvidence;
 import io.tapstate.core.dsl.aggregate.AggregateStepSpec;
@@ -979,7 +981,8 @@ final class StoreBackedDagSource implements DagSource {
         // downstream is worked out from it. Reading the discovery directly instead would let a
         // re-discovery change the shape of this run's input while the run is already using it.
         var copy = staged == null ? sourceSchemaCopy : new SourceSchemaCopy(staged);
-        List<String> derivedSteps = new ArrayList<>(copySourceSchemas(pipelineId, sourceVertices, copy));
+        var scripts = scriptAnalysis(pipeline);
+        List<String> derivedSteps = new ArrayList<>(copySourceSchemas(pipelineId, sourceVertices, copy, scripts));
         Map<String, String> sourceKeyByTable = sourceKeyByTable(sourceVertices);
         Map<String, List<String>> sourceKeysById = sourceKeysById(sourceVertices);
         Set<String> stepIds = stepIds(pipeline);
@@ -1013,7 +1016,7 @@ final class StoreBackedDagSource implements DagSource {
         // between - so a reader asking what it produces at one of those cannot tell a step whose model
         // was never derived from a step that could not be described.
         derivedSteps.addAll(recordStepSchemas(pipelineId,
-                deriveSteps(pipeline, sourceVertices, compiledJoins, sourceColumns), stepRecorder));
+                deriveSteps(pipeline, sourceVertices, compiledJoins, sourceColumns, false, scripts), stepRecorder));
         if (staged == null) pinWhatThisRunHolds(pipelineId, derivedSteps);
         else modelRecords.recordAndPinMany(pipelineId, staged.changes);
         // An assembly emits under its step id. Seed its output model before resolving the rows that
@@ -1379,17 +1382,17 @@ final class StoreBackedDagSource implements DagSource {
      * undiscovered source is allowed, and a start that actually needs the model refuses by name before it
      * binds anything.
      */
-    private List<String> copySourceSchemas(String pipelineId, Map<String, SourceVertex> sourceVertices, SourceSchemaCopy copy) {
+    private List<String> copySourceSchemas(String pipelineId, Map<String, SourceVertex> sourceVertices, SourceSchemaCopy copy, ScriptDerivationInputs scripts) {
         List<String> copied = new ArrayList<>();
         var discoveredBySource = new LinkedHashMap<String, Map<String, SourceTable>>();
         for (SourceVertex vertex : sourceVertices.values()) {
             var tables = discoveredBySource.computeIfAbsent(vertex.sourceId(), binding -> {
                 SourceModel discovered = modelForVertex(vertex);
-                var byName = new LinkedHashMap<String, SourceTable>();
-                if (discovered != null) discovered.tables().forEach(table -> byName.putIfAbsent(table.name(), table));
-                return byName;
+                return TargetModelResolver.tablesByName(discovered);
             });
-            if (copy.copy(pipelineId, vertex.sourceId(), vertex.table(), tables.get(vertex.table()))) {
+            var table = tables.get(vertex.table());
+            if (scripts != null && table != null) scripts.capture(vertex.sourceId(), vertex.artifactId(), table);
+            if (copy.copy(pipelineId, vertex.sourceId(), vertex.table(), table)) {
                 copied.add(SourceSchemaCopy.nodeId(vertex.sourceId(), vertex.table()));
             }
         }
@@ -1406,15 +1409,17 @@ final class StoreBackedDagSource implements DagSource {
      * run: pinning from one would tell a reader that a job which never saw these columns is producing
      * them.
      */
-    List<String> copySourceSchemas(String pipelineId) {
+    CopiedSourceModels copySourceSchemas(String pipelineId) {
         PipelineResource pipeline = PipelineInlining.inline(
                 StoredArtifacts.requirePipeline(artifacts(), pipelineId), artifacts());
-        return copySourceSchemas(pipeline);
+        return new CopiedSourceModels(pipeline, copySourceSchemas(pipeline));
     }
 
-    private List<String> copySourceSchemas(PipelineResource pipeline) {
+    record CopiedSourceModels(PipelineResource pipeline, ScriptDerivationInputs scripts) {}
+
+    private ScriptDerivationInputs copySourceSchemas(PipelineResource pipeline) {
         String pipelineId = pipeline.id();
-        List<String> copied = new ArrayList<>();
+        var scripts = scriptAnalysis(pipeline);
         for (var ref : pipeline.sources()) {
             String sourceId = ref.id();
             if (artifacts().managedDefaultSourceId().filter(sourceId::equals).isPresent())
@@ -1426,11 +1431,19 @@ final class StoreBackedDagSource implements DagSource {
             if (discovered == null) {
                 continue;
             }
-            copied.addAll(sourceSchemaCopy.copyBatch(pipelineId, ref.binding(),
-                    SourceTableSelection.resolve(source, discovered).stream()
-                            .map(table -> discoveredTable(discovered, table)).filter(Objects::nonNull).toList()));
+            var names = SourceTableSelection.resolve(source, discovered);
+            List<SourceTable> tables;
+            if (names.size() == 1) {
+                var table = discoveredTable(discovered, names.getFirst());
+                tables = table == null ? List.of() : List.of(table);
+            } else {
+                var byName = TargetModelResolver.tablesByName(discovered);
+                tables = names.stream().map(byName::get).filter(Objects::nonNull).toList();
+            }
+            sourceSchemaCopy.copyBatch(pipelineId, ref.binding(), tables);
+            if (scripts != null) tables.forEach(table -> scripts.capture(ref.binding(), sourceId, table));
         }
-        return copied;
+        return scripts;
     }
 
     /**
@@ -1870,12 +1883,44 @@ final class StoreBackedDagSource implements DagSource {
     /** Derives models from captured inputs; recording and pinning remain owned by the caller. */
     private StepDerivations deriveSteps(PipelineResource pipeline, Map<String, SourceVertex> sourceVertices,
             Map<String, CompiledJoin> compiledJoins, Function<SourceVertex, NodeColumns> sourceColumns) {
-        return deriveSteps(pipeline, sourceVertices, compiledJoins, sourceColumns, false);
+        return deriveSteps(pipeline, sourceVertices, compiledJoins, sourceColumns, false, null);
+    }
+
+    /** Physical constraints captured by the same source-copy operation that feeds formal history. */
+    private static final class ScriptDerivationInputs {
+        private final JsNodeModel.Analyzer analyzer = JsOutputAnalysis.forDerivation();
+        private final Map<String, NodeModelEvidence> tables = new LinkedHashMap<>();
+
+        void capture(String binding, String physicalSource, SourceTable table) {
+            String key = SourceSchemaCopy.nodeId(binding, table.name());
+            var source = new NodeModelDerivation.SourceNode(key, binding, physicalSource, table.name(), table.name(),
+                    NodeColumns.known(SourceSchemaCopy.columnsOf(table)));
+            tables.put(key, TargetModelResolver.capturedSourceOutput(source, table).evidence());
+        }
+
+        Map<String, NodeModelEvidence> inputs(List<NodeModelDerivation.SourceNode> sources) {
+            var result = new LinkedHashMap<String, NodeModelEvidence>();
+            for (var source : sources) {
+                var input = tables.get(SourceSchemaCopy.nodeId(source.binding(), source.table()));
+                if (input != null) result.put(source.key(), input);
+            }
+            return result;
+        }
+    }
+
+    private static ScriptDerivationInputs scriptAnalysis(PipelineResource pipeline) {
+        if (pipeline.transforms() == null) return null;
+        for (Step step : pipeline.transforms()) {
+            if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Js) {
+                return new ScriptDerivationInputs();
+            }
+        }
+        return null;
     }
 
     private StepDerivations deriveSteps(PipelineResource pipeline, Map<String, SourceVertex> sourceVertices,
             Map<String, CompiledJoin> compiledJoins, Function<SourceVertex, NodeColumns> sourceColumns,
-            boolean incompleteSources) {
+            boolean incompleteSources, ScriptDerivationInputs scripts) {
         List<NodeModelDerivation.SourceNode> sources = capturedSources(sourceVertices, sourceColumns);
         Set<String> sourceIds = new LinkedHashSet<>();
         if (pipeline.sources() != null) {
@@ -1886,8 +1931,10 @@ final class StoreBackedDagSource implements DagSource {
         }
         Map<String, io.tapstate.core.sql.JoinPlan> plans = new LinkedHashMap<>();
         compiledJoins.forEach((step, join) -> plans.put(step, join.plan()));
-        NodeModelDerivation.Result result = NodeModelDerivation.derive(
-                pipeline, sources, sourceIds, plans, incompleteSources);
+        NodeModelDerivation.Result result = scripts == null
+                ? NodeModelDerivation.derive(pipeline, sources, sourceIds, plans, incompleteSources)
+                : NodeModelDerivation.deriveForRecording(pipeline, sources, sourceIds, plans, incompleteSources,
+                        scripts.inputs(sources), scripts.analyzer).derivation();
         throwResolutionFailures(result.resolutionFailures());
 
         Map<String, Recordable> recordable = new LinkedHashMap<>();
@@ -1931,13 +1978,11 @@ final class StoreBackedDagSource implements DagSource {
      * baselines nor moves the versions held by an assembled run. Undiscovered inputs leave only the
      * affected branches unresolved, so an independent discovered branch still refreshes.
      */
-    void refreshStepSchemas(String pipelineId) {
-        PipelineResource pipeline = PipelineInlining.inline(
-                StoredArtifacts.requirePipeline(artifacts(), pipelineId), artifacts());
-        refreshStepSchemas(pipeline);
+    void refreshStepSchemas(CopiedSourceModels copied) {
+        refreshStepSchemas(copied.pipeline(), copied.scripts());
     }
 
-    private void refreshStepSchemas(PipelineResource pipeline) {
+    private void refreshStepSchemas(PipelineResource pipeline, ScriptDerivationInputs scripts) {
         String pipelineId = pipeline.id();
         Map<String, SourceVertex> vertices = sourceVertices(pipeline, true);
         Map<String, List<String>> keysBySource = sourceKeysById(vertices);
@@ -1948,7 +1993,7 @@ final class StoreBackedDagSource implements DagSource {
             var recorded = sourceModels.get(SourceSchemaCopy.nodeId(vertex.sourceId(),vertex.table()));
             return recorded == null ? null : NodeColumns.known(recorded.schema());
         };
-        StepDerivations captured = deriveSteps(pipeline, vertices, Map.of(), copied, incomplete);
+        StepDerivations captured = deriveSteps(pipeline, vertices, Map.of(), copied, incomplete, scripts);
         Map<String, CompiledJoin> compiled = new LinkedHashMap<>();
         Set<String> steps = stepIds(pipeline);
         for (Step step : pipeline.transforms() == null ? List.<Step>of() : pipeline.transforms()) {
@@ -1959,7 +2004,7 @@ final class StoreBackedDagSource implements DagSource {
                 compiled.put(step.id(), compileJoin(inline, join, sourceTablesByName(vertices), steps));
             }
         }
-        StepDerivations result = compiled.isEmpty() ? captured : deriveSteps(pipeline, vertices, compiled, copied, incomplete);
+        StepDerivations result = compiled.isEmpty() ? captured : deriveSteps(pipeline, vertices, compiled, copied, incomplete, scripts);
         recordStepSchemas(pipelineId, result);
     }
 
@@ -2004,8 +2049,8 @@ final class StoreBackedDagSource implements DagSource {
                 sourcePlacement, captured, requireMarkedStore, members, parallelismBudget, staged,
                 source -> SourceDiscovery.matched(inputs.models().getOrDefault(source.id(), Optional.empty()), source));
         var pipeline = PipelineInlining.inline(StoredArtifacts.requirePipeline(captured, pipelineId), captured);
-        deriving.copySourceSchemas(pipeline);
-        deriving.refreshStepSchemas(pipeline);
+        var scripts = deriving.copySourceSchemas(pipeline);
+        deriving.refreshStepSchemas(pipeline, scripts);
         records.recordMany(pipelineId, changes);
     }
 
