@@ -1,0 +1,104 @@
+{
+  "version": 1,
+  "graph": [
+    {
+      "id": "live_contacts",
+      "operator": "filter"
+    },
+    {
+      "id": "contact_fields",
+      "operator": "map"
+    },
+    {
+      "id": "player",
+      "operator": "nest"
+    }
+  ],
+  "inputs": {
+    "connectors": {
+      "crm": "postgres",
+      "wagers": "mysql"
+    },
+    "tables": [
+      {
+        "name": "players",
+        "source": "crm",
+        "rows_per_player": 1
+      },
+      {
+        "name": "contacts",
+        "source": "crm",
+        "rows_per_player": 3,
+        "soft_deleted_percent": 10,
+        "parent": "players",
+        "as": "array",
+        "path": "contacts"
+      },
+      {
+        "name": "bets",
+        "source": "wagers",
+        "rows_per_player": 10,
+        "parent": "players",
+        "as": "rollup",
+        "fields": ["bets", "total_wagered", "last_game"]
+      }
+    ],
+    "rows": "The effective row count is fourteen rows per player, plus two probe players."
+  },
+  "additional_source_connectors": [
+    "mysql"
+  ],
+  "parameters": {
+    "generator": "deterministic-player360-v1",
+    "allow_manual_mix_override": false,
+    "seed": 360,
+    "pipeline": "Filter soft-deleted contacts, drop deleted_at, then nest contacts as an array and roll bets up into count, sum and latest game. Both embeds track key changes.",
+    "steps": {
+      "rate_multipliers": [1, 2, 4, 8],
+      "rate": "The effective load rate is the first step's business mutations per second.",
+      "seconds": "Each step lasts the effective measurement seconds; its first warm-up seconds are not scored.",
+      "stop": "The ladder stops after the first step that is not held."
+    },
+    "held": {
+      "probe_p99_seconds": 2,
+      "probe_grace_seconds": 2,
+      "backlog_growth_seconds_of_input": 2,
+      "rule": "A step is held when the p99 of its scored probes, with unobserved probes counted as unbounded, is at most two seconds and the unconfirmed source backlog grows by at most two seconds of offered input over the scored window."
+    },
+    "probes": {
+      "events_per_second": 10,
+      "paths": ["PostgreSQL player name update", "MySQL latest bet insert observed through the rollup"],
+      "clock": "Source statement completion to majority MongoDB change-stream or poll observation on the fixture host"
+    },
+    "burst": {
+      "events": "The effective backlog events",
+      "max_submission_events_per_second": 1000,
+      "start": "After the ladder drains, submit the burst with the same mix and one final probe per source.",
+      "finish": "Every committed burst mutation reaches its per-table persisted and confirmed frontier and both final probes are observed."
+    },
+    "weights": {
+      "bet_insert": 45,
+      "bet_insert_late": 5,
+      "bet_update": 8,
+      "bet_delete": 4,
+      "bet_move": 3,
+      "player_update": 15,
+      "contact_insert": 8,
+      "contact_soft_toggle": 8,
+      "contact_move": 3,
+      "contact_rekey": 1
+    },
+    "mutation": "Each mutation is one source row change in its own transaction and always changes the row it addresses."
+  },
+  "expected": {
+    "readback": [
+      "After the burst drains, compare every player document with the source rows: name and tier, the set of live contacts, bet count, total wagered and latest game.",
+      "No document is missing, duplicated or present without a source player."
+    ]
+  },
+  "completion": {
+    "target_unit": "majority-visible MongoDB player document write",
+    "evidence": "Per-step probe latency and backlog samples, burst frontier and probe observation, and majority target readback.",
+    "comparison": "Endpoint p95 of the first step's probes and the burst completion time."
+  }
+}
