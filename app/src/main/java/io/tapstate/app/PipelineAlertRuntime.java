@@ -669,8 +669,10 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         } finally {inputAdmission.leave();}
     }
 
-    void cacheRttInput(AlarmKey.Resource resource, Runnable publisher, AlertInput.CacheLatency input) {
+    boolean cacheRttInput(AlarmKey.Resource resource, Runnable publisher, AlertInput.CacheLatency input) {
+        if (servicesReady.getCount() != 0) return false;
         resourceInput(resource, CacheRtt.TYPE, 0, resource.incarnation(), publisher, publisher, input, () -> {}, true);
+        return true;
     }
 
     private void requireCacheRttOwner() {

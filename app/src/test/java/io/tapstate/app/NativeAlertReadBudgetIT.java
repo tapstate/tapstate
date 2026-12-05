@@ -62,6 +62,12 @@ class NativeAlertReadBudgetIT {
                 assertThat(grown.body()).isEqualTo(full.body());
                 assertThat(grown.commands().started()).as("unrelated scope growth adds no commands").isLessThanOrEqualTo(full.commands().started()+2);
                 assertThat(grown.commands().bytes()).as("unrelated rows are not returned for enrichment").isLessThanOrEqualTo(full.commands().bytes()+4096);
+                var catalog = observe(http, root, token, "catalog", Map.of());
+                var health = observe(http, root, token, "health", Map.of());
+                assertThat(AlertHttpModel.object(health.body().get("cacheRtt"))).containsEntry("status", "COMPLETE");
+                assertThat(health.commands().commands()).isEqualTo(catalog.commands().commands()).doesNotContainKey("ping");
+                System.out.println("CACHE_RTT_HTTP_READ_BUDGET catalog=" + catalog.commands().commands()
+                        + " health=" + health.commands().commands());
                 observer.getDatabase(storage.configurationDatabase()).getCollection("users").updateOne(new Document("_id","operator"),new Document("$set",new Document("role","read")));
                 var refused=post(http,root,"/api/alerts/configuration/list",token,Map.of("kind","RULE","limit",1),null);
                 assertThat(refused.statusCode()).as(refused.body()).isEqualTo(409);
@@ -83,12 +89,19 @@ class NativeAlertReadBudgetIT {
         var registration=new FilterRegistrationBean<OncePerRequestFilter>(filter);registration.setOrder(Integer.MIN_VALUE);return registration;
     }
     private static Read read(HttpClient http,String root,String token,int limit)throws Exception{
+        var read = observe(http, root, token, "configuration/list", Map.of("kind", "RULE", "limit", limit));
+        var observed = read.commands();
+        assertThat(observed.started()).isPositive().isLessThanOrEqualTo(64);
+        System.out.println("ALERT_HTTP_READ_BUDGET limit="+limit+" commands="+observed.commands()+" bytes="+observed.bytes());
+        return read;
+    }
+
+    private static Read observe(HttpClient http,String root,String token,String operation,Map<String,?> input)throws Exception{
         String id=UUID.randomUUID().toString();var result=new CompletableFuture<CloudReadCommandProbe.Observation>();TRACES.put(id,result);
         try{
-            var response=post(http,root,"/api/alerts/configuration/list",token,Map.of("kind","RULE","limit",limit),id);
+            var response=post(http,root,"/api/alerts/"+operation,token,input,id);
             assertThat(response.statusCode()).as(response.body()).isEqualTo(200);var observed=result.get(5,TimeUnit.SECONDS);
-            assertThat(observed.completed()).isEqualTo(observed.started());assertThat(observed.started()).isPositive().isLessThanOrEqualTo(64);
-            System.out.println("ALERT_HTTP_READ_BUDGET limit="+limit+" commands="+observed.commands()+" bytes="+observed.bytes());
+            assertThat(observed.completed()).isEqualTo(observed.started());
             return new Read(AlertHttpModel.object(JsonReader.parse(response.body())),observed);
         }finally{TRACES.remove(id);}
     }

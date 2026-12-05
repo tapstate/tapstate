@@ -22,7 +22,9 @@ class MongoCacheLatencyProbeIT {
         String uri = MONGO.getReplicaSetUrl(database);
         var commands = new ArrayList<String>();
         var binding = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, uri, database, null);
-        try (var observer = MongoClients.create(uri); var probe = new MongoCacheLatencyProbe(binding)) {
+        try (var observer = MongoClients.create(uri);
+                var cache = MongoCacheDomain.connect(binding, java.time.Duration.ofSeconds(5), "cache-latency-fixture");
+                var probe = cache.latencyProbe()) {
             MongoCommandObservation.CURRENT.set(commands::add);
             try {
                 var warmed = probe.measure();
@@ -32,11 +34,21 @@ class MongoCacheLatencyProbeIT {
                 commands.clear();
                 observer.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand")
                         .append("mode", new Document("times", 2))
-                        .append("data", new Document("failCommands", java.util.List.of("ping")).append("errorCode", 13)));
+                        .append("data", new Document("failCommands", java.util.List.of("ping")).append("errorCode", 13)
+                                .append("appName", "tapstate-cache-latency")));
                 commands.clear();
                 var partial = probe.measure();
                 assertThat(partial.samples()).isEqualTo(3);
                 assertThat(partial.medianNanos()).isPositive();
+                assertThat(commands).containsExactlyElementsOf(Collections.nCopies(5, "ping"));
+                observer.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand")
+                        .append("mode", new Document("times", 5))
+                        .append("data", new Document("failCommands", java.util.List.of("ping"))
+                                .append("appName", "tapstate-cache-latency").append("blockConnection", true).append("blockTimeMS", 300)));
+                commands.clear();
+                var slow = probe.measure();
+                assertThat(slow.samples()).isEqualTo(5);
+                assertThat(slow.medianNanos()).isGreaterThanOrEqualTo(250_000_000L).isLessThan(2_000_000_000L);
                 assertThat(commands).containsExactlyElementsOf(Collections.nCopies(5, "ping"));
                 assertThat(observer.getDatabase(database).listCollectionNames()).isEmpty();
             } finally {

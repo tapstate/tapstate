@@ -13,6 +13,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
@@ -28,6 +29,7 @@ class CacheRttMonitorTest {
         var n2 = node("n2");
         var input = new ArrayList<AlertInput.CacheLatency>();
         var proof = new ArrayList<Runnable>();
+        var evaluatorReady = new AtomicBoolean();
         var attempts = new AtomicInteger();
         var closes = new AtomicInteger();
         Clock clock = new Clock() {
@@ -40,13 +42,17 @@ class CacheRttMonitorTest {
             if (round == 2) selection.set(n2);
             return round == 3 ? new Ping(2, 5, 3, null) : new Ping(5, 5, 3, 12_000_000L);
         }, closes::incrementAndGet, "binding", MetricsExport.none(), (sample, guard) -> {
+            if (!evaluatorReady.get()) return false;
             input.add(sample);
             proof.add(guard);
+            return true;
         })) {
             monitor.runOnce();
             assertThat(attempts).hasValue(0);
             selection.set(n1);
             monitor.runOnce();
+            assertThat(input).isEmpty();
+            evaluatorReady.set(true);
             monitor.runOnce();
             assertThat(attempts).hasValue(1);
             assertThat(monitor.diagnostics()).containsEntry("status", "COMPLETE");

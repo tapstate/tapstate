@@ -366,9 +366,12 @@ public final class MongoConnection implements AutoCloseable {
     }
 
     MongoClient openCacheLatencyClient(com.mongodb.event.CommandListener listener) {
-        var uri = parseConnectionString(settings.uri(), ConnectionString::new);
-        return MongoClients.create(MongoClientSettings.builder(buildClientSettings(uri))
+        var original = verifiedSettings;
+        if (original == null) throw new IllegalStateException("store connection not verified");
+        return MongoClients.create(MongoClientSettings.builder(original)
                 .addCommandListener(listener)
+                .applicationName("tapstate-cache-latency")
+                .applyToClusterSettings(cluster -> cluster.serverSelectionTimeout(2, TimeUnit.SECONDS))
                 .applyToSocketSettings(socket -> socket.connectTimeout(2, TimeUnit.SECONDS))
                 .applyToConnectionPoolSettings(pool -> pool.minSize(0).maxSize(1))
                 .build());

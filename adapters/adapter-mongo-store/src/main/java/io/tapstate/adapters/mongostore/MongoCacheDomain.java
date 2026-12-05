@@ -78,6 +78,12 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return expected;
     }
 
+    /** A dedicated client is opened lazily from this binding's already verified options. */
+    public MongoCacheLatencyProbe latencyProbe() {
+        businessActive();
+        return new MongoCacheLatencyProbe(connection, database.getName());
+    }
+
     /** Request-time validation keeps the original generation and bounds every dependency read. */
     public CacheAuthScope loadAuthScope(CacheAuthScope expected, Duration timeout) {
         return loadAuthScope(expected, new MongoReadBudget(timeout));

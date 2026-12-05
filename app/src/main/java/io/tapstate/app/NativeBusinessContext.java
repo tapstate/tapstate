@@ -147,7 +147,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         var auth = original.preparation().authScope();
         var binding = auth.cacheIncarnation() + ":" + auth.bindingVersion();
         var resource = new io.tapstate.core.alerting.AlarmKey.Resource("cluster-storage", "cache", binding);
-        var probe = new io.tapstate.adapters.mongostore.MongoCacheLatencyProbe(original.binding().cache());
+        var probe = original.cache().latencyProbe();
         var alerts = alertRuntime.get();
         java.util.function.Supplier<WorkloadClaimFence> selected = () -> selectedStoragePublisher(member, membership, node);
         alerts.cacheRttOwner(() -> selected.get() != null);

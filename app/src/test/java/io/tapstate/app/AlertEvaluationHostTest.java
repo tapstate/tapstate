@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.core.alerting.*;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.AlertStore;
 import java.time.*;
 import java.util.*;

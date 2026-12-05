@@ -61,6 +61,9 @@ class AlertEvaluationHostIT {
                         : AlertNotificationPlannerIT.access();
                 String id = "builtin-" + CacheRtt.TYPE;
                 assertThat(f.store.definition(AlertConfiguration.Kind.RULE, id, access)).isEmpty();
+                String sourceDatabase = new com.mongodb.ConnectionString(f.settings.uri()).getDatabase();
+                String archive = "/tmp/" + sourceDatabase + ".archive";
+                runMongoTool("mongodump", "--quiet", "--db=" + sourceDatabase, "--archive=" + archive);
                 f.configuration.alertsForBoundRuntime(f.storeHost, catalog, f.clock);
                 var seeded = (AlertConfiguration.Rule) f.store.definition(AlertConfiguration.Kind.RULE, id, access).orElseThrow();
                 assertThat(seeded.enabled()).isTrue();
@@ -82,8 +85,69 @@ class AlertEvaluationHostIT {
                     assertThat(store.definition(AlertConfiguration.Kind.RULE, id, access)).contains(settled);
                     assertThat(settled.header().active()).isFalse();
                 }
+                String restoredDatabase = sourceDatabase + "_restored";
+                String restoredUri = MONGO.getReplicaSetUrl(restoredDatabase);
+                try (var observer = MongoClients.create(restoredUri)) {
+                    runMongoTool("mongorestore", "--quiet", "--archive=" + archive,
+                            "--nsFrom=" + sourceDatabase + ".*", "--nsTo=" + restoredDatabase + ".*");
+                    var settings = new MongoConnectionSettings(restoredUri, null, Duration.ofSeconds(5));
+                    try (var restored = MongoConfigurationDomain.open(settings, scope.clusterId())) {
+                        var restoredStore = restored.alerts(f.storeHost, catalog, f.clock);
+                        assertThat(restoredStore.definition(AlertConfiguration.Kind.RULE, id, access)).isEmpty();
+                        assertThat(restoredStore.definition(AlertConfiguration.Kind.RULE, f.rule.header().identity().id(), access))
+                                .contains(f.rule);
+                    } finally {
+                        observer.getDatabase(restoredDatabase).drop();
+                    }
+                }
             });
         }
+    }
+
+    private static void runMongoTool(String... command) {
+        try {
+            var result = MONGO.execInContainer(command);
+            assertThat(result.getExitCode()).as(result.getStderr()).isZero();
+        } catch (java.io.IOException | InterruptedException failed) {
+            throw new AssertionError("MongoDB fixture tool did not complete", failed);
+        }
+    }
+
+    @Test void cacheRttPersistsTheSameEpisodeWithMajorAndRecoveryEvidenceInConfig() {
+        withFixture(f -> {
+            var catalog = BuiltinAlarmTypes.catalog();
+            var auth = f.configuration.bindings().cachePreparation().orElseThrow().authScope();
+            var resource = new AlarmKey.Resource("cluster-storage", "cache", auth.cacheIncarnation() + ":" + auth.bindingVersion());
+            var original = f.storeHost;
+            var storeHost = new AlertStore.Host(original.scope(), original.setup(), original.deployment(), ACTIVE, null, null,
+                    requested -> resource.equals(requested) ? Optional.of(new AlertStore.StorageEvidence(resource,
+                            AlertStore.StorageRole.CACHE, auth, null)) : Optional.empty(), original.availableChannels());
+            var store = f.configuration.alertsForBoundRuntime(storeHost, catalog, f.clock);
+            var rule = (AlertConfiguration.Rule) store.definition(AlertConfiguration.Kind.RULE, "builtin-" + CacheRtt.TYPE,
+                    AlertNotificationPlannerIT.access()).orElseThrow();
+            var binding = new AlertEvaluationHost.Binding(rule, resource, resource.incarnation(), 0, ACTIVE,
+                    () -> AlertStore.EvaluationProof.operation(ACTIVE));
+            var first = new AlertEvaluationHost(store, catalog, original.deployment(), f.clock, "publisher-a", ACTIVE);
+            var second = new AlertEvaluationHost(store, catalog, original.deployment(), f.clock, "publisher-b", ACTIVE);
+            long[] readings = {12, 12, 12, 12, 28, 12, 5, 5, 5, 5};
+            for (int i = 0; i < readings.length; i++) {
+                f.now.set(T.plusSeconds(i * 300L));
+                var evaluator = i < 5 ? first : second;
+                assertThat(evaluator.accept(binding, i, new AlertInput.CacheLatency(f.clock.instant(), i < 5 ? "n1" : "n2",
+                        5, readings[i] * 1_000_000, i == 0 || i == 5))).isEqualTo(AlertEvaluationHost.Result.ACCEPTED);
+            }
+            try (var reopened = MongoConfigurationDomain.open(f.settings, original.scope().clusterId())) {
+                var retained = reopened.alerts(storeHost, catalog, f.clock).history(binding.key(), 0, 10, f.reads()).rows();
+                assertThat(retained).hasSize(1);
+                var episode = retained.getFirst();
+                assertThat(episode.value().number()).isOne();
+                assertThat(episode.value().severity()).isEqualTo(AlarmSeverity.MAJOR);
+                assertThat(episode.value().endReason()).isEqualTo(AlertSnapshot.EndReason.RECOVERED);
+                var evidence = CacheRttEvidence.read(episode);
+                assertThat(evidence.get("latest").toString()).contains("nodeId=n2", "p50Millis=5");
+                assertThat(evidence.get("majorReading").toString()).contains("nodeId=n1", "p50Millis=28");
+            }
+        });
     }
     @Test void hotReadsCheckTheLiveMarkerAndBackgroundVerificationDetectsIndexDrift() {
         withFixture(f->{
