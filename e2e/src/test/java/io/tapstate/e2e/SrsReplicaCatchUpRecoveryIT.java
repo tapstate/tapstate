@@ -37,14 +37,11 @@ class SrsReplicaCatchUpRecoveryIT {
             String capture;
             Document cut;
             long deletion;
+            Map<String, Long> copiesAtCrash;
             try (var process = f.debuggableProcess()) {
                 var control = f.configure(process);
                 chain = f.warm(control);
                 capture = f.documents.chain(chain).getString("captureId");
-                for (String table : List.of(A, B)) control.lifecycle(SrsLogJobRecoveryIT.pipeline(table), LifecycleVerb.PAUSE);
-                Await.until("the business readers to quiesce", WAIT, () -> List.of(A, B).stream()
-                        .allMatch(table -> control.state(SrsLogJobRecoveryIT.pipeline(table)).filter(PipelineState.PAUSED::equals).isPresent()),
-                        () -> List.of(A, B).stream().map(table -> control.state(SrsLogJobRecoveryIT.pipeline(table))).toList().toString());
                 var seed = new ArrayList<Document>();
                 for (int id = 1; id <= 400; id++) seed.add(row(id, "seed-" + id));
                 var input = f.source.getCollection(D);
@@ -107,6 +104,19 @@ class SrsReplicaCatchUpRecoveryIT {
                             assertThat(cut.getLong("catchUpThrough")).isGreaterThan(deletion);
                             assertThat(cut.get("write")).isNull();
                             assertThat(f.cache.getCollection(cut.getString("collection")).countDocuments(new Document("_id", 1))).isOne();
+                            var beforeMarker = f.confirmed(chain);
+                            f.writeMixedBatch(3);
+                            f.awaitTargets(control, chain, 3, beforeMarker);
+                            var atCrash = f.confirmed(chain);
+                            copiesAtCrash = atCrash;
+                            Await.until("the A/B durable log frontiers to cover the Copy ACKs during D's held replay", WAIT,
+                                    () -> atCrash.entrySet().stream().allMatch(entry ->
+                                            SrsLogJobRecoveryIT.frontier(f.checkpoint(chain), entry.getKey()) >= entry.getValue()),
+                                    () -> f.checkpoint(chain).toJson());
+                            for (String table : List.of(A, B))
+                                assertThat(control.state(SrsLogJobRecoveryIT.pipeline(table))).contains(PipelineState.RUNNING);
+                            assertThat(control(f)).isEqualTo(cut);
+                            System.out.printf("SRS Copies advanced during D's held replay: %s -> %s%n", beforeMarker, copiesAtCrash);
                             System.out.printf("SRS catch-up crash generation=%d ack=%d delete=%d through=%d%n",
                                     cut.getLong("generation"), ack, deletion, cut.getLong("catchUpThrough"));
                             process.kill();
@@ -121,10 +131,21 @@ class SrsReplicaCatchUpRecoveryIT {
                 }
             }
             assertThat(control(f)).isEqualTo(cut);
+            assertThat(f.confirmed(chain)).isEqualTo(copiesAtCrash);
             f.source.getCollection(D).insertOne(row(2000, "after-crash"));
+            f.writeMixedBatch(4);
             try (var process = (RealProcessServer) Tiers.REAL_PROCESS.launch(f.storage)) {
                 var control = new ControlPlane(process.baseUrl());
                 f.storage.loginAndAwaitBusiness(control);
+                f.awaitTargets(control, chain, 4, copiesAtCrash);
+                var recoveredCopies = f.confirmed(chain);
+                Await.until("both recovered A/B checkpoints to cover their new Copy ACKs", WAIT,
+                        () -> recoveredCopies.entrySet().stream().allMatch(entry ->
+                                SrsLogJobRecoveryIT.frontier(f.checkpoint(chain), entry.getKey()) >= entry.getValue()),
+                        () -> f.checkpoint(chain).toJson());
+                for (String table : List.of(A, B))
+                    assertThat(control.state(SrsLogJobRecoveryIT.pipeline(table))).contains(PipelineState.RUNNING);
+                System.out.printf("SRS Copies advanced after D's replay crash: %s -> %s%n", copiesAtCrash, recoveredCopies);
                 var target = f.cache.getCollection(cut.getString("collection"));
                 Await.until("D to resume from its confirmed batch and catch up past the delete", WAIT, () -> {
                     var current = control(f);
@@ -133,11 +154,15 @@ class SrsReplicaCatchUpRecoveryIT {
                 }, () -> control(f).toJson() + " " + control.srsDetails(SOURCE, suffix(D, capture)));
                 assertThat(control(f)).containsEntry("collection", cut.getString("collection"))
                         .containsEntry("generation", cut.getLong("generation"));
-                assertThat(Files.readString(process.output())).doesNotContain("Snapshot read started for table " + D);
+                assertThat(Files.readString(process.output())).doesNotContain(
+                        "Snapshot read started for table " + A,
+                        "Snapshot read started for table " + B,
+                        "Snapshot read started for table " + D);
                 assertThat(target.find().sort(new Document("_id", 1)).map(SrsReplicaCatchUpRecoveryIT::rowValue).into(new ArrayList<>()))
                         .containsExactlyElementsOf(f.source.getCollection(D).find().sort(new Document("_id", 1))
                                 .map(SrsReplicaCatchUpRecoveryIT::rowValue).into(new ArrayList<>()));
                 assertThat(f.documents.miningChainIds()).containsExactly(chain);
+                assertThat(f.documents.chain(chain)).containsEntry("captureId", capture);
             }
         }
     }
@@ -450,6 +475,102 @@ class SrsReplicaCatchUpRecoveryIT {
             }
             System.out.printf("SRS expired replica event=%d priorAck=%d rebuild=%d while Copies advanced %s -> %s%n",
                     expired, cut.getLong("acknowledgedThrough"), rebuiltGeneration, beforeNext, f.confirmed(chain));
+        }
+    }
+
+    @Test
+    void savedRowKeySurvivesAProcessExitBeforeTheMappedReplicaCanStartRebuilding() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        try (var f = new SrsLogJobRecoveryIT.Fixture();
+                var configuration = io.tapstate.adapters.mongostore.MongoConfigurationDomain.openExisting(
+                        new io.tapstate.adapters.mongostore.MongoConnectionSettings(f.storage.configurationUri(), null,
+                                Duration.ofSeconds(5)));
+                var cache = io.tapstate.adapters.mongostore.MongoCacheDomain.connect(
+                        configuration.bindings().load().orElseThrow().cache(), Duration.ofSeconds(5), "replica-key-cut")) {
+            var scope = configuration.bindings().cachePreparation().orElseThrow().businessScope();
+            var selected = Map.of("kind", "SELECTED", "fields", List.of("oid", "name"));
+            var expectedKey = new io.tapstate.spi.store.SrsReplicaSettingsStore.RowKey(
+                    io.tapstate.spi.store.SrsReplicaSettingsStore.KeyKind.SELECTED, List.of("oid", "name"));
+            var primary = List.of("_id");
+            var previousKey = List.<Map<String, Object>>of(Map.of("_id", 1));
+            String capture;
+            Document cut;
+            io.tapstate.spi.store.SrsReplicaSettingsStore.Identity identity;
+            io.tapstate.spi.store.SrsReplicaId replicaId;
+            io.tapstate.spi.store.SrsReplicaLookup lookup;
+            io.tapstate.spi.store.SrsReplicaSettingsStore.Settings savedKey;
+            try (var process = f.debuggableProcess()) {
+                var control = f.configure(process);
+                String chain = f.warm(control);
+                capture = f.documents.chain(chain).getString("captureId");
+                enable(control, A, capture);
+                Await.until("A's discovered-key replica to finish the original scan", WAIT,
+                        () -> "READY".equals(control.srsDetails(SOURCE, suffix(A, capture)).get("state")),
+                        () -> control.srsDetails(SOURCE, suffix(A, capture)).toString());
+                identity = new io.tapstate.spi.store.SrsReplicaSettingsStore.Identity(SOURCE, capture, f.source.getName(), "", A);
+                replicaId = new io.tapstate.spi.store.SrsReplicaId(scope, SOURCE, capture, f.source.getName(), "", A);
+                lookup = cache.srsReplicaLookup(scope, () -> { });
+
+                var vm = process.attachDebugger();
+                var replay = arm(vm, "replay", null);
+                var held = await(vm, replay, System.nanoTime() + WAIT.toNanos()).events();
+                try {
+                    replay.disable();
+                    cut = replicaControl(f, A);
+                    assertThat(cut).containsEntry("phase", "READY").containsEntry("write", null);
+                    long generation = cut.getLong("generation");
+                    long oldVersion = cut.getLong("keyVersion");
+                    long through = cut.getLong("acknowledgedThrough");
+                    assertThat(lookup.matching(replicaId, generation, oldVersion, through, primary, previousKey).orElseThrow())
+                            .hasSize(1);
+                    var changed = control.sourceResponse("PUT", "/api/sources/" + SOURCE + "/srs" + suffix(A, capture),
+                            Map.of("enabled", true, "expectedKeyVersion", oldVersion, "rowKey", selected), null);
+                    assertThat(changed.statusCode()).as(changed.body()).isEqualTo(200);
+                    savedKey = configuration.srsReplicaSettings().get(identity).orElseThrow();
+                    assertThat(savedKey.keyVersion()).isEqualTo(oldVersion + 1);
+                    assertThat(savedKey.rowKey()).isEqualTo(expectedKey);
+                    var waiting = control.srsDetails(SOURCE, suffix(A, capture));
+                    assertThat(waiting).containsEntry("state", "BUILDING").containsEntry("rowKey", selected)
+                            .containsEntry("collection", cut.getString("collection"));
+                    assertThat(replicaControl(f, A)).isEqualTo(cut);
+                    assertThat(lookup.matching(replicaId, generation, savedKey.keyVersion(), through, primary, previousKey)).isEmpty();
+                    process.kill();
+                } finally {
+                    if (process.isAlive()) held.resume();
+                }
+            }
+
+            assertThat(configuration.srsReplicaSettings().get(identity)).contains(savedKey);
+            assertThat(replicaControl(f, A)).isEqualTo(cut);
+            try (var process = Tiers.REAL_PROCESS.launch(f.storage)) {
+                var control = new ControlPlane(process.baseUrl());
+                f.storage.loginAndAwaitBusiness(control);
+                long nextGeneration = cut.getLong("generation") + 1;
+                var ready = Await.answered("the original mapped replica to rebuild using the saved key", WAIT, () -> {
+                    var current = replicaControl(f, A);
+                    return "READY".equals(current.getString("phase")) && current.getLong("generation") == nextGeneration
+                            && current.getLong("keyVersion") == savedKey.keyVersion()
+                            ? java.util.Optional.of(current) : java.util.Optional.empty();
+                });
+                String collection = cut.getString("collection");
+                assertThat(ready).containsEntry("collection", collection);
+                assertThat(lookup.matching(replicaId, cut.getLong("generation"), cut.getLong("keyVersion"),
+                        cut.getLong("acknowledgedThrough"), primary, previousKey)).isEmpty();
+                var rows = f.cache.getCollection(collection);
+                var sample = rows.find(new Document("oid", 1).append("name", "snapshot")).first();
+                assertThat(sample).isNotNull();
+                var physicalKey = sample.get("_id", Document.class);
+                assertThat(physicalKey.keySet()).containsExactly("oid", "name");
+                assertThat(lookup.matching(replicaId, nextGeneration, savedKey.keyVersion(), ready.getLong("acknowledgedThrough"),
+                        primary, List.of(Map.of("_id", physicalKey))).orElseThrow()).hasSize(1);
+                var projector = new io.tapstate.runtime.srs.SrsReplicaRows(collection, expectedKey.fields(), "_id", "_srs_source_id");
+                assertThat(rows.find().map(row -> assignmentRow(new Document(projector.restore(row)))).into(new ArrayList<>()))
+                        .containsExactlyInAnyOrderElementsOf(f.source.getCollection(A).find()
+                                .map(SrsReplicaCatchUpRecoveryIT::assignmentRow).into(new ArrayList<>()));
+                System.out.printf("SRS saved key version=%d recovered generation=%d collection=%s%n",
+                        savedKey.keyVersion(), nextGeneration, collection);
+            }
         }
     }
 
