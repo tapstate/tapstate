@@ -2331,25 +2331,28 @@
     {
       "id": "mongo.store.derived_schemas",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "derived_schemas"
       ],
-      "responsibility": "Derived model versions and required pins.",
+      "responsibility": "Published model history and execution pins keep string keys. Editable Pipelines also retain immutable model snapshots and per-revision model progress under distinct BSON document keys. Edit rows carry the authoring Pipeline identity and never use the runtime scope.pipelineId selector.",
       "writers": [
-        "io.tapstate.adapters.mongostore.MongoDerivedSchemaStore"
+        "io.tapstate.adapters.mongostore.MongoDerivedSchemaStore",
+        "io.tapstate.adapters.mongostore.MongoDraftModelStore"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.MongoDerivedSchemaStore"
+        "io.tapstate.adapters.mongostore.MongoDerivedSchemaStore",
+        "io.tapstate.adapters.mongostore.MongoDraftModelStore"
       ],
       "recovery": "legacy-preserve",
       "consistency": "legacy",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "growth": "One immutable model per Pipeline, logical output and dependency fingerprint, shared by saved drafts, unsaved candidates and preview. Keep models referenced by the current manifest. Collect superseded unreferenced edit models separately from published versions and pins.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoDerivedSchemaStoreIT.java"
       ]
     },
     {
@@ -3785,23 +3788,25 @@
     {
       "id": "mongo.cache.derived_schemas",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "derived_schemas"
       ],
-      "responsibility": "Derived model versions and required pins.",
+      "responsibility": "Published model history and execution pins keep string keys. Editable Pipelines also retain immutable model snapshots and per-revision model progress under distinct BSON document keys. Edit rows carry the authoring Pipeline identity and never use the runtime scope.pipelineId selector.",
       "writers": [
-        "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStore"
+        "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStore",
+        "io.tapstate.adapters.mongostore.MongoDraftModelStore"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStore"
+        "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStore",
+        "io.tapstate.adapters.mongostore.MongoDraftModelStore"
       ],
       "recovery": "runtime-state",
       "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "growth": "One immutable model per Pipeline, logical output and dependency fingerprint, shared by saved drafts, unsaved candidates and preview. Keep models referenced by the current manifest. Collect superseded unreferenced edit models separately from published versions and pins.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheDerivedSchemaStoreIT.java"
       ]

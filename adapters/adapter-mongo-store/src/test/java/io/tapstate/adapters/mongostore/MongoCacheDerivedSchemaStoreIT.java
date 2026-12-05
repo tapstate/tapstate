@@ -60,6 +60,33 @@ class MongoCacheDerivedSchemaStoreIT {
     }
     private static void record(DerivedSchemaStore store, String type) { store.record("orders", "source.orders", columns(type), "statement", "sources", "derivation"); }
 
+    @Test void editModelsAreImmutableAndOutsideRuntimeHistoryAndCleanup() {
+        withFixture(f -> {
+            var edits = f.domain.draftModels(BUSINESS, ACTIVE);
+            var first = new io.tapstate.spi.store.DraftModelStore.Snapshot("1".repeat(64), "target", "orders", "archive",
+                    "a".repeat(64), 1, "{\"field\":\"id\"}");
+            var second = new io.tapstate.spi.store.DraftModelStore.Snapshot("2".repeat(64), "target", "returns", "archive",
+                    "b".repeat(64), 1, "{\"field\":\"refund_id\"}");
+            edits.put("orders", first);
+            edits.put("orders", first);
+            edits.put("orders", second);
+            var keys = new java.util.LinkedHashSet<String>();
+            keys.add(first.modelId());
+            for (int i = 0; i < 129; i++) keys.add("%064x".formatted(i));
+            keys.add(second.modelId());
+            assertThat(edits.get("other", keys)).isEmpty();
+            assertThat(f.writer().latest("orders", "target")).isEmpty();
+            record(f.writer(), "text");
+            f.writer().delete("orders");
+            assertThat(edits.get("orders", keys)).containsExactlyInAnyOrderEntriesOf(
+                    Map.of(first.modelId(), first, second.modelId(), second));
+            var changed = new io.tapstate.spi.store.DraftModelStore.Snapshot(first.modelId(), "target", "orders", "archive",
+                    first.inputFingerprint(), 1, "{}");
+            assertCode(() -> edits.put("orders", changed), IoError.DOCUMENT_UNREADABLE);
+            assertThat(edits.get("orders", keys)).containsEntry(first.modelId(), first);
+        });
+    }
+
     @Test void aStartupBatchPinsTheVersionsItRecords() {
         withFixture(f -> {
             var store = f.writer();
