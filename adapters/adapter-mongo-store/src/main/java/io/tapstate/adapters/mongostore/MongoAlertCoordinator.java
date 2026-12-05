@@ -90,6 +90,27 @@ final class MongoAlertCoordinator implements AlertStore {
             return false;
         });
     }
+    /** New versions may add the missing default to a bound CONFIG with the current alert capability. */
+    void ensureCacheRttRule() {
+        var candidate = MongoAlertConfigurationStore.initialRules(host.scope(), host.deployment(), clock.instant()).stream()
+                .filter(rule -> io.tapstate.core.alerting.CacheRtt.TYPE.equals(rule.typeId())).findFirst().orElseThrow();
+        String id = candidate.header().identity().id();
+        domain.alertTransaction(new MongoReadBudget(Duration.ofSeconds(10)), session -> {
+            host.locallyActive().run();
+            if (definitions.load(session, Kind.RULE, id).isPresent()) return null;
+            var reading = currentHost(session, true);
+            domain.requireVerifiedAlertSchema(reading.marker());
+            if (reading.cache() == null) throw stale("cache-binding");
+            keyFence(session, reading);
+            ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(db), db);
+            if (definitions.stage(session, null, candidate) != MongoAlertConfigurationStore.Stage.STAGED) {
+                throw new IllegalStateException("default rule creation changed within the transaction snapshot");
+            }
+            host.locallyActive().run();
+            return null;
+        });
+    }
+
     private <T>T tx(Access access,boolean write,boolean authoring,Function<ClientSession,T> action) {
         return tx(access,write,authoring,null,action);
     }

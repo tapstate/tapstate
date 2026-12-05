@@ -26,6 +26,8 @@ class NativeAlertManagementIT {
         var storage=NativeAppStorage.createOnPremWithAdmin(MONGO,"native_alert","alert-operator","isolated-native-password");
         try(var observer=MongoClients.create(storage.configurationUri())){
             var configuration=observer.getDatabase(storage.configurationDatabase());
+            var rttRule = new Document("_id.id", "builtin-cluster.cache-rtt-high");
+            assertThat(configuration.getCollection("alert_rules").find(rttRule).first()).isNull();
             var setup=configuration.getCollection("storage_setup").find(new Document("_id","cluster")).first();
             var oldMinute=java.time.Instant.now().minusSeconds(7200).truncatedTo(java.time.temporal.ChronoUnit.MINUTES);
             var expiredQuotaId=new Document("authorityId",setup.getString("installationId")).append("clusterId",storage.clusterId()).append("minute",oldMinute.toString());
@@ -40,7 +42,14 @@ class NativeAlertManagementIT {
                 await().atMost(Duration.ofSeconds(20)).untilAsserted(()->{var catalog=post(client,root,"/api/alerts/catalog",token,Map.of());assertThat(catalog.statusCode()).isEqualTo(200);assertThat(AlertHttpModel.object(JsonReader.parse(catalog.body()))).containsEntry("clusterId",storage.clusterId()).containsEntry("deployment","ON_PREM");});
                 await().atMost(Duration.ofSeconds(30)).untilAsserted(()->{
                     var read=post(client,root,"/api/alerts/health",token,Map.of());assertThat(read.statusCode()).isEqualTo(200);
-                    assertThat(AlertHttpModel.object(AlertHttpModel.object(JsonReader.parse(read.body())).get("maintenance"))).containsEntry("capacitySampleStale",false);
+                    var diagnostics = AlertHttpModel.object(JsonReader.parse(read.body()));
+                    assertThat(AlertHttpModel.object(diagnostics.get("maintenance"))).containsEntry("capacitySampleStale",false);
+                    assertThat(AlertHttpModel.object(diagnostics.get("cacheRtt"))).containsEntry("status", "COMPLETE")
+                            .containsEntry("samples", 5L).containsKey("p50Millis");
+                    var stored = configuration.getCollection("alert_rules").find(rttRule).first();
+                    assertThat(stored).isNotNull();
+                    assertThat(stored.get("body", Document.class)).containsEntry("enabled", true);
+                    assertThat(read.body()).doesNotContain(storage.cacheUri(), "isolated-native-password");
                 });
                 var form=Map.of("name","Native UI rule","typeId","pipeline.failed","typeVersion",1,"resourceKinds",List.of("pipeline"),"allResources",true,"resources",List.of(),"parameters",Map.of(),"severity","DEFAULT","enabled",true);
                 var saved=post(client,root,"/api/alerts/configuration/save",token,Map.of("kind","RULE","id","native-rule","etag","0","form",form));assertThat(saved.statusCode()).isEqualTo(200);

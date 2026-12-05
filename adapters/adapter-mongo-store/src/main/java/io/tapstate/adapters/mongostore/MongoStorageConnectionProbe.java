@@ -82,6 +82,10 @@ public final class MongoStorageConnectionProbe implements StorageConnectionProbe
     }
 
     private static Ping measurePing(MongoDatabase database) {
+        return measurePing(database, null);
+    }
+
+    static Ping measurePing(MongoDatabase database, java.util.concurrent.atomic.AtomicLong elapsed) {
         var samples = new ArrayList<Long>(PING_TARGET);
         long deadline = System.nanoTime() + PING_ROUND_NANOS;
         for (int i = 0; i < PING_TARGET; i++) {
@@ -89,10 +93,12 @@ public final class MongoStorageConnectionProbe implements StorageConnectionProbe
             long remaining = deadline - start;
             if (remaining <= 0) break;
             try {
+                if (elapsed != null) elapsed.set(-1);
                 database.withTimeout(Math.min(remaining, PING_TIMEOUT_NANOS), TimeUnit.NANOSECONDS)
                         .runCommand(new Document("ping", 1));
                 long end = System.nanoTime();
-                if (deadline - end >= 0) samples.add(end - start);
+                long nanos = elapsed == null ? end - start : elapsed.get();
+                if (deadline - end >= 0 && nanos >= 0) samples.add(nanos);
             } catch (MongoException unavailable) {
                 // A failed command does not contribute a latency sample.
             }
@@ -107,6 +113,8 @@ public final class MongoStorageConnectionProbe implements StorageConnectionProbe
         }
         return new Ping(size, PING_TARGET, PING_MINIMUM, median);
     }
+
+    static Ping unavailablePing() { return new Ping(0, PING_TARGET, PING_MINIMUM, null); }
 
     private static boolean hasCollections(MongoDatabase database) {
         return database.listCollectionNames().first() != null;

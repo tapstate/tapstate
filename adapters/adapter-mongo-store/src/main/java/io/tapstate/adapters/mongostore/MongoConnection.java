@@ -365,6 +365,15 @@ public final class MongoConnection implements AutoCloseable {
         return MongoClients.create(verifiedSettings);
     }
 
+    MongoClient openCacheLatencyClient(com.mongodb.event.CommandListener listener) {
+        var uri = parseConnectionString(settings.uri(), ConnectionString::new);
+        return MongoClients.create(MongoClientSettings.builder(buildClientSettings(uri))
+                .addCommandListener(listener)
+                .applyToSocketSettings(socket -> socket.connectTimeout(2, TimeUnit.SECONDS))
+                .applyToConnectionPoolSettings(pool -> pool.minSize(0).maxSize(1))
+                .build());
+    }
+
     static boolean isTransactionCapableTopology(Document hello) {
         return hello.containsKey("setName") || "isdbgrid".equals(hello.get("msg"));
     }

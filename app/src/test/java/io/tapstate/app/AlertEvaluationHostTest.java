@@ -51,6 +51,74 @@ class AlertEvaluationHostTest {
         assertThat(host.accept(binding, sequence, new AlertInput.Conditions(now.get(), condition, null)))
                 .isEqualTo(AlertEvaluationHost.Result.ACCEPTED);
     }
+
+    @Test void cacheRttPreservesAnEpisodeAcrossHandoffAndRetainsTheUpgradeAndRecoveryEvidence() {
+        var resources = new AlertConfiguration.Resources(Set.of("cluster-storage"), true, Set.of());
+        var rule = new AlertConfiguration.Rule(definition("pipeline.failed").header(), "CACHE RTT high", CacheRtt.TYPE,
+                1, resources, Map.of(), null, true, null).validated(BuiltinAlarmTypes.catalog());
+        var resource = new AlarmKey.Resource("cluster-storage", "cache", "cache-binding");
+        var currentNode = new AtomicReference<>("n1");
+        var a = new AlertEvaluationHost.Binding(rule, resource, resource.incarnation(), 0,
+                () -> { if (!currentNode.get().equals("n1")) throw StorageRuntime.unavailable(); });
+        rtt(host, a, 0, 0, 12L, "n1", true);
+        rtt(host, a, 1, 5, 12L, "n1", false);
+        rtt(host, a, 2, 10, 20L, "n1", false);
+        assertThat(rows.get(a.key()).value().snapshot().status()).isEqualTo(AlertSnapshot.Status.PENDING);
+        rtt(host, a, 3, 15, 12L, "n1", false);
+        assertThat(rows.get(a.key()).value().snapshot().episode().severity()).isEqualTo(AlarmSeverity.WARNING);
+        rtt(host, a, 4, 20, 28L, "n1", false);
+        host.tick(a);
+        rtt(host, a, 5, 25, 12L, "n1", false);
+        rtt(host, a, 6, 30, 28L, "n1", false);
+        assertThat(rows.get(a.key()).value().snapshot().episode().severity()).isEqualTo(AlarmSeverity.MAJOR);
+
+        var fixed = new AlertConfiguration.Rule(rule.header().next(now.get(), "admin"), rule.name(), CacheRtt.TYPE, 1,
+                resources, rule.parameters(), AlarmSeverity.MINOR, true, null).enrolled(rule);
+        host.tick(new AlertEvaluationHost.Binding(fixed, resource, resource.incarnation(), 0, a.requireCurrent()));
+        assertThat(rows.get(a.key()).value().snapshot().episode().severity()).isEqualTo(AlarmSeverity.MINOR);
+        var automatic = new AlertConfiguration.Rule(fixed.header().next(now.get(), "admin"), rule.name(), CacheRtt.TYPE, 1,
+                resources, rule.parameters(), null, true, null).enrolled(fixed);
+        var oldPublisher = new AlertEvaluationHost.Binding(automatic, resource, resource.incarnation(), 0, a.requireCurrent());
+        host.tick(oldPublisher);
+        rtt(host, oldPublisher, 7, 35, 5L, "n1", false);
+        rtt(host, oldPublisher, 8, 40, null, "n1", false);
+        assertThat(rows.get(a.key()).value().snapshot().lastObservedAt()).isEqualTo(T.plusSeconds(35 * 60));
+        assertThat(rows.get(a.key()).value().snapshot().recoverySince()).isNull();
+        rtt(host, oldPublisher, 8, 45, 5L, "n1", false);
+
+        currentNode.set("n2");
+        var restarted = new AlertEvaluationHost(store, BuiltinAlarmTypes.catalog(), AlertChannelPolicy.Deployment.ON_PREM,
+                clock, "owner-b", () -> {});
+        var b = new AlertEvaluationHost.Binding(automatic, resource, resource.incarnation(), 0, () -> {});
+        assertThatThrownBy(() -> rtt(host, oldPublisher, 9, 50, 5L, "n1", false)).isInstanceOf(TapstateException.class);
+        rtt(restarted, b, 9, 50, 5L, "n2", true);
+        rtt(restarted, b, 10, 55, 5L, "n2", false);
+        rtt(restarted, b, 11, 60, 5L, "n2", false);
+        assertThat(rows.get(a.key()).value().snapshot().episode().number()).isOne();
+        assertThat(rows.get(a.key()).value().snapshot().episode().endedAt()).isNull();
+        rtt(restarted, b, 12, 65, 5L, "n2", false);
+        var recovered = rows.get(a.key()).value().episode();
+        assertThat(recovered.value().endReason()).isEqualTo(AlertSnapshot.EndReason.RECOVERED);
+        assertThat(CacheRttEvidence.read(recovered).get("latest").toString()).contains("nodeId=n2", "p50Millis=5");
+        assertThat(CacheRttEvidence.read(recovered).get("majorReading").toString()).contains("nodeId=n1", "p50Millis=28");
+        assertThat(commits.stream().flatMap(commit -> commit.state().transitions().stream()).map(t -> t.value().kind()))
+                .filteredOn(kind -> kind == AlertUpdate.Kind.FIRING || kind == AlertUpdate.Kind.SEVERITY_CHANGED || kind == AlertUpdate.Kind.RESOLVED)
+                .containsExactly(AlertUpdate.Kind.FIRING, AlertUpdate.Kind.SEVERITY_CHANGED, AlertUpdate.Kind.SEVERITY_CHANGED,
+                        AlertUpdate.Kind.SEVERITY_CHANGED, AlertUpdate.Kind.RESOLVED);
+        for (int minutes = 70, sequence = 13; minutes <= 85; minutes += 5, sequence++) {
+            rtt(restarted, b, sequence, minutes, 12L, "n2", false);
+        }
+        assertThat(rows.get(a.key()).value().snapshot().episode().number()).isEqualTo(2);
+        assertThat(rows.get(a.key()).value().snapshot().episode().severity()).isEqualTo(AlarmSeverity.WARNING);
+    }
+
+    private void rtt(AlertEvaluationHost evaluator, AlertEvaluationHost.Binding binding, long sequence,
+            long minute, Long millis, String node, boolean newPublisher) {
+        now.set(T.plusSeconds(minute * 60));
+        assertThat(evaluator.accept(binding, sequence, new AlertInput.CacheLatency(now.get(), node,
+                millis == null ? 2 : 5, millis == null ? null : millis * 1_000_000, newPublisher)))
+                .isEqualTo(AlertEvaluationHost.Result.ACCEPTED);
+    }
     @Test void aLoadedFreshnessHeadKeepsTheProducersIndependentSequence(){
         var rule=definition("pipeline.observation-stale");var binding=binding(rule,"producer");
         var input=new AlertInput.Freshness(T,true,T,T,Duration.ofSeconds(120),Duration.ofSeconds(120));

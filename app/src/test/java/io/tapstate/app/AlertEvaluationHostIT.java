@@ -51,6 +51,40 @@ class AlertEvaluationHostIT {
             }
         });
     }
+
+    @Test void boundRuntimeBackfillsOnceAndRetainsEditedDisabledAndRetiredRules() {
+        for (boolean cloud : List.of(false, true)) {
+            var scope = cloud ? new AlarmKey.Scope("organization-a", SCOPE.clusterId()) : SCOPE;
+            withFixture(false, cloud, scope, f -> {
+                var catalog = BuiltinAlarmTypes.catalog();
+                var access = cloud ? AlertStore.Access.cloud("operator", scope.authorityId(), "ADMIN", ACTIVE, ACTIVE)
+                        : AlertNotificationPlannerIT.access();
+                String id = "builtin-" + CacheRtt.TYPE;
+                assertThat(f.store.definition(AlertConfiguration.Kind.RULE, id, access)).isEmpty();
+                f.configuration.alertsForBoundRuntime(f.storeHost, catalog, f.clock);
+                var seeded = (AlertConfiguration.Rule) f.store.definition(AlertConfiguration.Kind.RULE, id, access).orElseThrow();
+                assertThat(seeded.enabled()).isTrue();
+                assertThat(seeded.parameters().get(CacheRtt.WARNING)).isEqualByComparingTo("5");
+                var tuned = new HashMap<>(seeded.parameters());
+                tuned.put(CacheRtt.WARNING, java.math.BigDecimal.valueOf(8));
+                var edit = new AlertConfiguration.Rule(seeded.header().next(T, "operator"), "Edited", seeded.typeId(),
+                        1, seeded.resources(), tuned, null, false, null);
+                assertThat(f.store.saveDefinition(seeded, edit, access)).isEqualTo(AlertStore.Outcome.STAGED);
+                var disabled = (AlertConfiguration.Rule) f.store.definition(AlertConfiguration.Kind.RULE, id, access).orElseThrow();
+                try (var restarted = MongoConfigurationDomain.open(f.settings, scope.clusterId())) {
+                    var store = restarted.alertsForBoundRuntime(f.storeHost, catalog, f.clock);
+                    assertThat(store.definition(AlertConfiguration.Kind.RULE, id, access)).contains(disabled);
+                    var retired = new AlertConfiguration.Rule(disabled.header().retire(T, "operator"), disabled.name(),
+                            disabled.typeId(), 1, disabled.resources(), disabled.parameters(), null, false, null);
+                    assertThat(store.saveDefinition(disabled, retired, access)).isEqualTo(AlertStore.Outcome.STAGED);
+                    var settled = store.definition(AlertConfiguration.Kind.RULE, id, access).orElseThrow();
+                    restarted.alertsForBoundRuntime(f.storeHost, catalog, f.clock);
+                    assertThat(store.definition(AlertConfiguration.Kind.RULE, id, access)).contains(settled);
+                    assertThat(settled.header().active()).isFalse();
+                }
+            });
+        }
+    }
     @Test void hotReadsCheckTheLiveMarkerAndBackgroundVerificationDetectsIndexDrift() {
         withFixture(f->{
             var key=f.binding(()->null).key();
