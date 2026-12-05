@@ -102,7 +102,7 @@ public final class PipelineDraftCompiler {
                 selected.transforms(), new LinkedHashMap<>(), steps, tables);
         var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft),
                 sourceRefs(Map.of(relationId, binding), branchSourceIds), steps, null, null, null, Map.of());
-        return new ModelBranch(pipeline, List.of(FromRef.literal(terminal)), null);
+        return new ModelBranch(pipeline, List.of(FromRef.literal(terminal)), null, true);
     }
 
     /** Reserve union source names for stable aliases even while a sibling relation is being edited. */
@@ -591,7 +591,11 @@ public final class PipelineDraftCompiler {
     }
 
     /** A selected node's logical output references and optional destination table mapping. */
-    public record ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename) {
+    public record ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename, boolean producer) {
+        public ModelBranch(PipelineResource pipeline, List<FromRef> outputs, RenameSpec rename) {
+            this(pipeline, outputs, rename, false);
+        }
+
         public ModelBranch {
             outputs = List.copyOf(outputs);
         }
@@ -620,7 +624,8 @@ public final class PipelineDraftCompiler {
                 ? graphTargetRename(selected, graph.nodes(), graph.inputs(), graph.bindings(), steps) : null;
         var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft), sourceRefs(active, Set.of()),
                 List.copyOf(steps.values()), null, null, null, Map.of());
-        return new ModelBranch(pipeline, refs.stream().map(PipelineDraftCompiler::graphFromRef).toList(), rename);
+        return new ModelBranch(pipeline, refs.stream().map(PipelineDraftCompiler::graphFromRef).toList(), rename,
+                !"source".equals(selected.type()) && !"target".equals(selected.type()));
     }
 
     private PipelineResource compileGraph(PipelineDraft draft) {

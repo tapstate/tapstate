@@ -29,7 +29,16 @@ final class DraftModelInputs implements ArtifactStore {
     private final Map<String, Optional<SourceModel>> models = new HashMap<>();
     private final Map<String, Map<String, SourceTable>> tables = new HashMap<>();
     private final Map<List<String>, String> physical = new HashMap<>();
-    private final Map<List<String>, TargetTable> materialized = new HashMap<>();
+    record Materialized(TargetTable table, NodeColumns columns) {}
+    private final Map<List<String>, Materialized> materialized = new HashMap<>();
+    final DraftModelCheckpoints<NodeColumns> checkpoints = new DraftModelCheckpoints<>(stage -> {
+        try {
+            return JSON.readerFor(NodeColumns.class).without(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                    .readValue(stage.stateJson());
+        } catch (JsonProcessingException invalid) {
+            return null;
+        }
+    });
     final EditStreamCache<NodeColumns> stages = new EditStreamCache<>();
     private final Optional<String> managedSource;
 
@@ -68,8 +77,13 @@ final class DraftModelInputs implements ArtifactStore {
     }
 
     /** A downstream target rename can reuse the exact producer model already calculated in this edit. */
-    TargetTable materialize(String fingerprint, String stream, java.util.function.Supplier<TargetTable> derive) {
+    Materialized materialize(String fingerprint, String stream, java.util.function.Supplier<Materialized> derive) {
         return materialized.computeIfAbsent(List.of(fingerprint, stream), ignored -> derive.get());
+    }
+
+    String stageJson(String fingerprint, String stream) {
+        var columns = materialized.get(List.of(fingerprint, stream)).columns();
+        return columns == null ? null : json(columns);
     }
 
     static String render(TargetTable table, String physicalFingerprint, List<String> sourceTables) {

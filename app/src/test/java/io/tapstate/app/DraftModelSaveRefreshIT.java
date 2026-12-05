@@ -147,29 +147,56 @@ class DraftModelSaveRefreshIT {
         }
     }
 
-    @Test void savingAChainRunsEachRowTransformOnceAcrossItsNodeAndTargetModels() throws Exception {
-        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_chain"),
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void savingAChainRunsEachRowTransformOnceAcrossItsNodeAndTargetModels(boolean renameKey) throws Exception {
+        String database = renameKey ? "draft_map_chain" : "draft_filter_chain";
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl(database),
                 null, Duration.ofSeconds(5), "draft-chain-it"))) {
             connection.verify();
-            var store = new MongoStorePort(connection, "draft_chain_state");
+            var store = new MongoStorePort(connection, database + "_state");
             seed(store, "salesdb", List.of("orders"));
             var planner = new DraftModelPlanner(store);
             var calls = new ConcurrentHashMap<String, AtomicInteger>();
-            try (var worker = new DraftModelWorker(store, draft -> planner.plan(draft, null).stream()
-                    .map(plan -> observed(plan, calls)).toList(), Clock.systemUTC())) {
+            java.util.function.Function<PipelineDraft, List<PlannedOutput>> observed = draft -> planner.plan(draft, null).stream()
+                    .map(plan -> observed(plan, calls)).toList();
+            assertThat(store.drafts().create(chain(1, renameKey))).isEqualTo(PipelineDraftMutation.CREATED);
+            Map<DraftModelStore.Output, String> first;
+            try (var worker = new DraftModelWorker(store, observed, Clock.systemUTC())) {
                 worker.start();
-                assertThat(store.drafts().create(chain(1))).isEqualTo(PipelineDraftMutation.CREATED);
-                awaitReady(store.draftModels(), 1, 4);
+                first = awaitReady(store.draftModels(), 1, 4);
                 assertThat(calls.get("first").get()).isOne();
                 assertThat(calls.get("second").get()).isOne();
+            }
+            calls.clear();
+            assertThat(store.drafts().replace("sync", 1, chain(2, renameKey))).isEqualTo(PipelineDraftMutation.REPLACED);
+            try (var worker = new DraftModelWorker(store, observed, Clock.systemUTC())) {
+                worker.start();
+                var next = awaitReady(store.draftModels(), 2, 4);
+                for (var entry : first.entrySet()) {
+                    if (Set.of("source", "first").contains(entry.getKey().node())) {
+                        assertThat(next).containsEntry(entry.getKey(), entry.getValue());
+                    } else {
+                        assertThat(next.get(entry.getKey())).isNotEqualTo(entry.getValue());
+                    }
+                }
+                assertThat(calls).doesNotContainKey("first");
+                assertThat(calls.get("second").get()).isOne();
+                var target = new DraftModelStore.Output("target", "orders", "orders");
+                String expected = planner.plan(chain(2, renameKey), Set.of("target")).getFirst().deriveJson().get();
+                String stored = store.draftModels().get("sync", Set.of(next.get(target))).get(next.get(target)).modelJson();
+                assertThat(stored).isEqualTo(expected);
+                if (renameKey) assertThat(stored).contains("order_no");
             }
         }
     }
 
-    private static PipelineDraft chain(int revision) {
+    private static PipelineDraft chain(int revision, boolean renameKey) {
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("source", "source", "salesdb", "orders", Map.of(), Map.of()),
-                new PipelineDraft.Node("first", "filter", null, null, Map.of("expr", "true"), Map.of()),
+                renameKey ? new PipelineDraft.Node("first", "map", null, null,
+                        Map.of("fields", Map.of("order_no", Map.of("sourceField", "id"))), Map.of())
+                        : new PipelineDraft.Node("first", "filter", null, null, Map.of("expr", "true"), Map.of()),
                 new PipelineDraft.Node("second", "filter", null, null, Map.of("expr", revision == 1 ? "true" : "false"), Map.of()),
                 new PipelineDraft.Node("target", "target", null, null, Map.of(), Map.of())),
                 List.of(new PipelineDraft.Edge("1", "source", "first"), new PipelineDraft.Edge("2", "first", "second"),
@@ -750,7 +777,7 @@ class DraftModelSaveRefreshIT {
             try (var calls = countRules(counts)) {
                 return plan.deriveJson().get();
             }
-        });
+        }, plan.members(), plan.checkpoint());
     }
 
     private static org.mockito.MockedStatic<NodeColumns> countRules(ConcurrentHashMap<String, AtomicInteger> counts) {

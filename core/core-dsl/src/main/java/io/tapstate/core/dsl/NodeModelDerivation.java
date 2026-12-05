@@ -131,8 +131,28 @@ public final class NodeModelDerivation {
             if (pipeline.view() instanceof ViewBlock.Inline view) index(view.id(), List.of(flowInput(view.from())));
         }
 
+        private boolean unresolved;
+
         private List<String> producers(FromRef ref) {
-            return resolvedReferences.computeIfAbsent(ref, key -> graph.upstreams(key, new ArrayList<>()));
+            return resolvedReferences.computeIfAbsent(ref, key -> {
+                var failures = new ArrayList<ResolutionFailure>();
+                var result = graph.upstreams(key, failures);
+                if (!failures.isEmpty() || result.isEmpty()) unresolved = true;
+                return result;
+            });
+        }
+
+        /** Stop each incoming path at its nearest retained row model. Never hide a resolution diagnostic. */
+        public void visitUpstreamStages(List<FromRef> outputs, StreamPath path, java.util.function.Predicate<String> restored) {
+            if (unresolved) return;
+            var pending = new ArrayDeque<String>();
+            outputs.forEach(ref -> pending.addAll(producers(ref)));
+            var seen = new HashSet<String>();
+            while (!pending.isEmpty()) {
+                String id = pending.removeFirst();
+                if (!seen.add(id) || !path.carriers().contains(id) || assemblies.contains(id)) continue;
+                if (parents.containsKey(id) && !restored.test(id)) pending.addAll(parents.get(id));
+            }
         }
 
         private void index(String node, List<InputRef> inputs) {
@@ -234,10 +254,11 @@ public final class NodeModelDerivation {
 
         /** Share identical rule invocations across the separately compiled branches of this edit. */
         public StreamModels streamModels(EditStreamCache<NodeColumns> cache, String originFingerprint,
-                Map<String, String> statements) {
+                Map<String, String> statements, Map<String, NodeColumns> restored) {
             return (stream, origin, terminal) -> {
                 var walk = new StreamDerivation(pipeline, graph, stream, cache.origin(stream, originFingerprint, origin),
                         cache, statements);
+                walk.completed.putAll(restored);
                 return new StreamResult(walk.inputs(terminal), distinctFailures(walk.failures));
             };
         }

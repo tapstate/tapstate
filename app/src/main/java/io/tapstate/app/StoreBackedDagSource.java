@@ -731,7 +731,15 @@ final class StoreBackedDagSource implements DagSource {
             String diagnostic = missing ? "source-model-missing" : !java.util.Collections.disjoint(js, dependencies)
                     ? "js-output-unknown" : null;
             SourceVertex direct = origin;
-            result.add(new PlannedOutput(output, fingerprint, diagnostic, diagnostic != null ? null : () -> {
+            var restored = new HashMap<String, NodeColumns>();
+            String terminalStep = branch.producer() && branch.outputs().size() == 1 && branch.outputs().getFirst() instanceof FromRef.Literal ref
+                    && path.carriers().contains(ref.ref()) && logical.containsKey(ref.ref()) && !ref.ref().equals(path.assembly())
+                    ? ref.ref() : null;
+            var checkpoint = diagnostic == null && !statements.isEmpty()
+                    ? inputs.checkpoints.checkpoint(edit, branch.outputs(), path, stream, physical, statements, restored,
+                            terminalStep == null ? null : () -> inputs.stageJson(fingerprint, stream))
+                    : null;
+            var plan = new PlannedOutput(output, fingerprint, diagnostic, diagnostic != null ? null : () -> {
                 var actual = inputs.materialize(fingerprint, stream, () -> {
                     TargetTable base;
                     NodeColumns columns;
@@ -760,13 +768,18 @@ final class StoreBackedDagSource implements DagSource {
                         assembly.keySet().removeIf(id -> path.carriers().contains(id) && !id.equals(path.assembly()));
                         originFingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(physicalId, assembly)));
                     }
-                    var streamModels = edit.streamModels(inputs.stages, originFingerprint, logical);
-                    var published = publishedTarget(streamModels, terminal, stream, base, direct == null, columns);
-                    return published == null ? base : published;
+                    var streamModels = edit.streamModels(inputs.stages, originFingerprint, logical, restored);
+                    var original = declaredOutputColumns(base, columns);
+                    var produced = streamColumns(streamModels, terminal, stream, original);
+                    var published = produced == null ? null : targetAfterSteps(base, direct == null, original, produced);
+                    return new DraftModelInputs.Materialized(published == null ? base : published, produced);
                 });
-                var target = new TargetTable(output.table(), actual.fields(), actual.indexes(), actual.unwindIdentity());
+                var table = actual.table();
+                var target = new TargetTable(output.table(), table.fields(), table.indexes(), table.unwindIdentity());
                 return DraftModelInputs.render(target, physicalId, sourceTables);
-            }));
+            }, List.of(), checkpoint);
+            if (checkpoint != null && terminalStep != null) inputs.checkpoints.register(terminalStep, stream, fingerprint, plan.modelId());
+            result.add(plan);
         }
         if (renamed.isEmpty() || !unresolved.isEmpty()) {
             String diagnostic = unresolved.isEmpty() ? "unresolved-output" : unresolved.getFirst().code();
@@ -1782,6 +1795,12 @@ final class StoreBackedDagSource implements DagSource {
 
     private TargetTable publishedTarget(NodeModelDerivation.StreamModels models, FromClause from, String stream,
             TargetTable base, boolean assembled, NodeColumns original) {
+        var origin = declaredOutputColumns(base, original);
+        var produced = streamColumns(models, from, stream, origin);
+        return produced == null ? null : targetAfterSteps(base, assembled, origin, produced);
+    }
+
+    private static NodeColumns declaredOutputColumns(TargetTable base, NodeColumns original) {
         Map<String, io.tapstate.core.common.NumericType> numbers = new LinkedHashMap<>();
         Map<String, io.tapstate.core.common.StringType> strings = new LinkedHashMap<>();
         Map<String, String> legacyDecimals = new LinkedHashMap<>();
@@ -1792,14 +1811,20 @@ final class StoreBackedDagSource implements DagSource {
             }
             if (field.stringType() != null) strings.put(field.name(), field.stringType());
         }
-        var origin = original.withNumericTypes(numbers).withStringTypes(strings)
+        return original.withNumericTypes(numbers).withStringTypes(strings)
                 .withLegacyDecimalDeclarations(legacyDecimals);
+    }
+
+    private static NodeColumns streamColumns(NodeModelDerivation.StreamModels models, FromClause from, String stream, NodeColumns origin) {
         var streamModel = models.inputs(stream, origin, from);
         throwResolutionFailures(streamModel.resolutionFailures());
         var inputs = streamModel.inputs();
         if (inputs.isEmpty()) return null;
-        NodeColumns produced = inputs.size() == 1 ? inputs.values().iterator().next()
+        return inputs.size() == 1 ? inputs.values().iterator().next()
                 : NodeColumns.of(new TransformBody.Union(), inputs, null);
+    }
+
+    private static TargetTable targetAfterSteps(TargetTable base, boolean assembled, NodeColumns origin, NodeColumns produced) {
         // The caller already has the assembly's target. Only a known change overrides it.
         if (assembled && (!produced.known() || origin.equals(produced))) return null;
         return produced.known() ? publishedAs(base, produced, origin) : unknownTarget(base);

@@ -368,7 +368,7 @@ final class MongoDraftModelStore implements DraftModelStore {
             for (var row : result) {
                 if (row.modelId() != null) keys.put(key(pipeline, row.modelId()), row.modelId());
             }
-            var models = lookup(session, pipeline, keys, null, (id, row) -> decode(pipeline, id, row));
+            var models = lookup(session, pipeline, keys, "editModel", new Document("editStageV1", 0), (id, row) -> decode(pipeline, id, row));
             if (keys.size() != models.size()) throw invalid(pipeline);
             return Optional.of(new ReadView(generation, head.sealed(), result, models));
         });
@@ -473,7 +473,16 @@ final class MongoDraftModelStore implements DraftModelStore {
     }
 
     @Override public boolean complete(String pipeline, Snapshot model, UUID attempt) {
-        var change = new Document("$set", new Document("editModel", body(model))).append("$unset", new Document("calculation", ""))
+        return complete(pipeline, model, attempt, null);
+    }
+
+    @Override public boolean complete(String pipeline, Snapshot model, UUID attempt, String stateJson) {
+        var values = new Document("editModel", body(model));
+        // A checkpoint is expendable. Leave room for the public snapshot and MongoDB's BSON envelope.
+        if (stateJson != null && ((long) model.modelJson().length() + stateJson.length()) * 3 < 15L * 1024 * 1024) {
+            values.append("editStageV1", stateJson);
+        }
+        var change = new Document("$set", values).append("$unset", new Document("calculation", ""))
                 .append("$currentDate", new Document("completedAt", true));
         return access(true, session -> rows.updateOne(session, held(pipeline, model.modelId(), attempt), change).getMatchedCount() == 1);
     }
@@ -523,28 +532,34 @@ final class MongoDraftModelStore implements DraftModelStore {
     }
 
     @Override public Set<String> existing(String pipelineId, Set<String> modelIds) {
-        return lookup(pipelineId, modelIds, new Document("_id", 1).append("cacheScope", 1), (id, row) -> id).keySet();
+        return lookup(pipelineId, modelIds, "editModel", new Document("_id", 1).append("cacheScope", 1), (id, row) -> id).keySet();
     }
 
     @Override public Map<String, Snapshot> get(String pipelineId, Set<String> modelIds) {
-        return lookup(pipelineId, modelIds, null, (id, row) -> decode(pipelineId, id, row));
+        return lookup(pipelineId, modelIds, "editModel", new Document("editStageV1", 0), (id, row) -> decode(pipelineId, id, row));
     }
 
-    private <T> Map<String, T> lookup(String pipelineId, Set<String> modelIds, Document projection,
+    @Override public Map<String, SavedStage> stages(String pipelineId, Set<String> modelIds) {
+        var projection = new Document("cacheScope", 1).append("editStageV1", 1).append("editModel.model", 1);
+        return lookup(pipelineId, modelIds, "editStageV1", projection, (id, row) ->
+                new SavedStage(row.get("editModel", Document.class).getString("model"), row.getString("editStageV1")));
+    }
+
+    private <T> Map<String, T> lookup(String pipelineId, Set<String> modelIds, String field, Document projection,
             java.util.function.BiFunction<String, Document, T> decode) {
         if (modelIds.isEmpty()) return Map.of();
         var requested = new LinkedHashMap<Document, String>();
         for (String id : modelIds) requested.put(key(pipelineId, id), id);
-        return access(false, session -> lookup(session, pipelineId, requested, projection, decode));
+        return access(false, session -> lookup(session, pipelineId, requested, field, projection, decode));
     }
 
     private <T> Map<String, T> lookup(ClientSession session, String pipelineId, Map<Document, String> requested,
-            Document projection, java.util.function.BiFunction<String, Document, T> decode) {
+            String field, Document projection, java.util.function.BiFunction<String, Document, T> decode) {
         var result = new LinkedHashMap<String, T>();
         var keys = new ArrayList<>(requested.keySet());
         for (int i = 0; i < keys.size(); i += KEYS_PER_QUERY) {
             List<Document> page = keys.subList(i, Math.min(i + KEYS_PER_QUERY, keys.size()));
-            var filter = new Document("_id", new Document("$in", page)).append("editModel", new Document("$exists", true));
+            var filter = new Document("_id", new Document("$in", page)).append(field, new Document("$exists", true));
             try (var cursor = rows.find(session, filter).projection(projection).batchSize(64).iterator()) {
                 while (cursor.hasNext()) {
                     var row = cursor.next();

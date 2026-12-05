@@ -30,16 +30,18 @@ final class DraftModelComputation {
         // A store failure propagates so a recovered worker can retry after expiry.
         var members = plan.members().isEmpty() ? Map.<String, Snapshot>of() : inputs.get();
         Snapshot model;
+        String state;
         try {
             String json = plan.members().isEmpty() ? plan.deriveJson().get() : DraftTableModels.render(plan, members);
             model = plan.snapshot(id, json);
+            state = plan.checkpoint() == null ? null : plan.checkpoint().encode();
         } catch (RuntimeException failure) {
             if (store.release(pipeline, id, attempt)) {
                 return new Result(Phase.FAILED, null, DraftModelRefresh.failureCode(failure));
             }
             return new Result(Phase.DERIVING, null, null);
         }
-        return store.complete(pipeline, model, attempt)
-                ? new Result(Phase.READY, model, null) : new Result(Phase.DERIVING, null, null);
+        boolean completed = state == null ? store.complete(pipeline, model, attempt) : store.complete(pipeline, model, attempt, state);
+        return completed ? new Result(Phase.READY, model, null) : new Result(Phase.DERIVING, null, null);
     }
 }
