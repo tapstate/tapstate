@@ -31,7 +31,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
+import static io.tapstate.core.dsl.JsNodeModel.join;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -71,6 +71,7 @@ public final class JsOutputAnalysis {
 
     private final Event event;
     private int remaining = MAX_WORK;
+    private boolean exploredAlternatives;
     private final Summary before = new Summary();
     private final Summary after = new Summary();
 
@@ -121,6 +122,7 @@ public final class JsOutputAnalysis {
     }
 
     private Path fork(Path path) {
+        exploredAlternatives = true;
         charge(1 + path.aliases.size());
         var next = new Path(copy(path.before), copy(path.after));
         next.aliases.putAll(path.aliases);
@@ -259,7 +261,11 @@ public final class JsOutputAnalysis {
         String image = imageName(base.getBase(), path, fn);
         if (image == null) return null;
         var shape = path.image(image);
-        if (shape == null) throw unsupported("property access on absent " + image + " image");
+        if (shape == null) {
+            // A failure on one alternative cannot describe the behavior of an unvisited alternative.
+            var problem = exploredAlternatives ? Diagnostic.UNSUPPORTED : Diagnostic.ABSENT_IMAGE;
+            throw new JsModelParser.Refused(problem, "property access on absent " + image + " image");
+        }
         if (expr instanceof AccessNode access) return new Member(shape, access.getProperty());
         if (expr instanceof IndexNode index) {
             var key = index.getIndex();
@@ -435,13 +441,5 @@ public final class JsOutputAnalysis {
         Image result() { return merged == null ? null : new Image(merged.fields, absent, merged.open); }
     }
 
-    private static Field join(Field left, Field right, boolean otherOpen) {
-        if (right == null) return new Field(otherOpen ? TapstateType.UNKNOWN : left.type(), Presence.CONDITIONAL,
-                otherOpen ? Nulls.MAY_BE_NULL : left.nulls(), null);
-        var type = left.nulls() == Nulls.NULL_ONLY ? right.type() : right.nulls() == Nulls.NULL_ONLY ? left.type()
-                : left.type() == right.type() ? left.type() : TapstateType.UNKNOWN;
-        return new Field(type, left.presence() == right.presence() ? left.presence() : Presence.CONDITIONAL,
-                left.nulls() == right.nulls() ? left.nulls() : Nulls.MAY_BE_NULL,
-                Objects.equals(left.retainedInput(), right.retainedInput()) ? left.retainedInput() : null);
-    }
+
 }

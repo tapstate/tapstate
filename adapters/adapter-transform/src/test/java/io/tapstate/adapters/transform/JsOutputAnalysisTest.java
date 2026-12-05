@@ -10,17 +10,20 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class JsOutputAnalysisTest {
-    private static final Field ID = new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, "id");
-    private static final Field VIP = new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, "vip");
+    private static final Field ID = new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "id"));
+    private static final Field VIP = new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, "vip"));
     private static final Map<String, Field> ROW = Map.of("id", ID, "vip", VIP);
-    private static final Event UPDATE = new Event("u", ROW, ROW);
-    private static final Event DELETE = new Event("d", ROW, null);
+    private static final Map<String, Field> OLD = Map.of(
+            "id", new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "id")),
+            "vip", new Field(TapstateType.BOOLEAN, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, "vip")));
+    private static final Event UPDATE = new Event("u", OLD, ROW);
+    private static final Event DELETE = new Event("d", OLD, null);
 
     @Test void multipleEmitsAndTrailingReturnJoinTheirOwnSnapshots() {
         var output = output("c.emit(r); r.after.code = null; c.emit(r); r.after.code = 'vip'; return r;");
         assertThat(output.minEmissions()).isEqualTo(3);
         assertThat(output.maxEmissions()).isEqualTo(3);
-        assertThat(output.before().fields()).isEqualTo(ROW);
+        assertThat(output.before().fields()).isEqualTo(OLD);
         assertThat(output.after().fields().get("id")).isEqualTo(ID);
         assertThat(output.after().fields().get("code")).isEqualTo(
                 new Field(TapstateType.STRING, Presence.CONDITIONAL, Nulls.MAY_BE_NULL, null));
@@ -61,7 +64,7 @@ class JsOutputAnalysisTest {
 
     @Test void dynamicImageOnlyAffectsThatImageAndLaterKnownWritesCanRecoverFields() {
         var output = output("r.after[r.after.id]=null; r.after.tag='confirmed'; return r;");
-        assertThat(output.before().fields()).isEqualTo(ROW);
+        assertThat(output.before().fields()).isEqualTo(OLD);
         assertThat(output.after().additionalFieldsUnknown()).isTrue();
         assertThat(output.after().fields()).containsOnlyKeys("tag");
         assertThat(output.after().fields().get("tag").type()).isEqualTo(TapstateType.STRING);
@@ -89,11 +92,68 @@ class JsOutputAnalysisTest {
         assertThat(actual.getLast().after()).containsEntry("label", "42");
     }
 
+    @Test void missingAfterImageOnDeleteHasAScopedDiagnosticWhileInsertFieldsRemainVisible() {
+        var result = io.tapstate.core.dsl.JsNodeModel.derive(
+                "function process(r){r.after.code='new';return r;}", ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(result.complete()).isFalse();
+        assertThat(result.rows().fields().get("code")).isEqualTo(
+                new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+        assertThat(result.operations().get(Case.DELETE).diagnostic()).isEqualTo(Diagnostic.ABSENT_IMAGE);
+        assertThat(result.retainedRowFields()).isEmpty();
+    }
+
+    @Test void aFailingBranchOnDeleteCannotHideAnUnanalyzedAlternative() {
+        var script = """
+                function process(r) {
+                    if (r.op === 'd') {
+                        if (r.before.vip) { r.after.x=1; } else { r.op='i'; }
+                    }
+                    return r;
+                }
+                """;
+        var result = io.tapstate.core.dsl.JsNodeModel.derive(script, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(result.operations().get(Case.DELETE).diagnostic()).isEqualTo(Diagnostic.UNSUPPORTED);
+        assertThat(result.rows().additionalFieldsUnknown()).isTrue();
+        assertThat(result.rows().fields().get("id").presence()).isEqualTo(Presence.CONDITIONAL);
+        assertThat(result.retainedRowFields()).isEmpty();
+    }
+
     @Test void hoistedLocalCanNeverBeMistakenForTheGlobalNumberConversion() {
         var script = "function process(r,c){r.after.id=Number(r.after.id);return r;var Number=r.after;}";
         var result = JsOutputAnalysis.analyze(script, List.of(UPDATE)).getFirst();
         assertThat(result.diagnostic()).isEqualTo(Diagnostic.UNSUPPORTED);
         assertThat(result.output()).isNull();
+    }
+
+    @Test void sharedServiceParsesOnceForAllCdcVariantsAndSeparatesInsertFromDelete() {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var result = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r,c) {
+                    if (r.after) { r.after.tag = null; }
+                    if (r.op === 'd') { r.before.deleted=true; }
+                    return r;
+                }
+                """, ROW, OLD, (script, events) -> {
+            calls.incrementAndGet();
+            return JsOutputAnalysis.analyze(script, events);
+        });
+        assertThat(calls.get()).isOne();
+        assertThat(result.complete()).isTrue();
+        assertThat(result.retainedRowFields()).containsExactlyInAnyOrder("vip", "id");
+        assertThat(result.rows().fields()).containsOnlyKeys("id", "vip", "tag");
+        assertThat(result.operations().get(Case.DELETE).output().before().fields()).containsKey("deleted");
+        assertThat(result.operations().get(Case.UPDATE_WITHOUT_BEFORE).output().before()).isNull();
+    }
+
+    @Test void fanoutAndReplayingTheOldImageCannotProveASingleOutputIdentity() {
+        var fanout = io.tapstate.core.dsl.JsNodeModel.derive(
+                "function process(r,c){if(r.after){c.emit(r);}return r;}", ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(fanout.retainedRowFields()).isEmpty();
+        assertThat(fanout.operations().get(Case.INSERT).output().maxEmissions()).isEqualTo(2);
+        var replay = io.tapstate.core.dsl.JsNodeModel.derive(
+                "function process(r){return {after:r.before};}", ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(replay.rows().fields().get("id").retainedInput()).isEqualTo(new Slot(Role.BEFORE,"id"));
+        assertThat(replay.retainedRowFields()).isEmpty();
     }
 
     @Test void opaqueCallsAndExcessPathsDoNotBecomeInputIdentity() {
