@@ -30,7 +30,7 @@ class StorageCommandsTest {
         try (var client = new HttpControlPlaneClient()) {
             var cli = Cli.newCommandLine(); var output = new StringWriter(); cli.setOut(new PrintWriter(output)); cli.setErr(new PrintWriter(output));
             var repl = new Repl(cli,work,client); var base = URI.create("http://127.0.0.1:"+server.getAddress().getPort());
-            repl.session().connect(List.of(base),base,null); repl.session().authenticateMachine("machine-sentinel",List.of(base));
+            repl.session().connect(List.of(base),base,null); repl.session().authenticateMachine("machine-sentinel",List.of(base), "urn:tapstate:cluster:test-cluster");
             Files.writeString(work.resolve("request.json"),"{\"importId\":\"original\",\"transferKey\":\"sentinel-secret\"}");
             repl.dispatch("configuration import commit --file request.json");
             assertThat(repl.lastExitCode()).isEqualTo(Cli.EXIT_OK); assertThat(paths).containsExactly("/api/configuration/import/commit");
@@ -56,7 +56,7 @@ class StorageCommandsTest {
         try(var client=new HttpControlPlaneClient()) {
             var cli=Cli.newCommandLine(); var output=new StringWriter(); cli.setOut(new PrintWriter(output)); cli.setErr(new PrintWriter(output));
             var repl=new Repl(cli,work,client); var base=URI.create("http://127.0.0.1:"+server.getAddress().getPort());
-            repl.session().connect(List.of(base),base,null); repl.session().authenticateMachine("machine",List.of(base));
+            repl.session().connect(List.of(base),base,null); repl.session().authenticateMachine("machine",List.of(base), "urn:tapstate:cluster:test-cluster");
             Files.writeString(work.resolve("request.json"),"{\"scope\":\"CLUSTER\",\"pipelineIds\":[]}");
             repl.dispatch("storage recovery plan --file request.json");
             assertThat(repl.lastExitCode()).isNotEqualTo(Cli.EXIT_OK); assertThat(count).hasValue(1);

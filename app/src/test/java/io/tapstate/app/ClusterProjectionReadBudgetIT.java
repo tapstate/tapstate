@@ -295,7 +295,7 @@ class ClusterProjectionReadBudgetIT {
         var error = work.resolve("cluster-cli.stderr");
         var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Duser.home=" + work, "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
-                "io.tapstate.cli.Cli", "--connect", endpoint.toString(), "cluster", "-o", "json")
+                "io.tapstate.cli.Cli", "--connect", endpoint.toString(), "cluster", "status", "-o", "json")
                 .directory(work.toFile()).redirectOutput(output.toFile()).redirectError(error.toFile());
         builder.environment().put("TAPSTATE_TOKEN", token);
         var process = builder.start();

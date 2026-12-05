@@ -991,7 +991,7 @@ final class Repl {
                     case LoginOutcome.Success success -> {
                         session.reland(verified.seed());
                         session.authenticate(
-                                success.token(), request.username(), null, session.seeds());
+                                success.token(), request.username(), null, session.seeds(), verified.issuer());
                         yield new WorkbenchActionGateway.LoginResult.SignedIn(request.username());
                     }
                     case LoginOutcome.Rejected rejected ->
@@ -1009,7 +1009,7 @@ final class Repl {
                             active.accessToken(),
                             active.record().principal(),
                             null,
-                            namedContext.definition().seeds());
+                            namedContext.definition().seeds(), active.record().issuer());
                     yield new WorkbenchActionGateway.LoginResult.SignedIn(
                             active.record().principal());
                 }
@@ -1123,7 +1123,7 @@ final class Repl {
                 IssuerBinding.Verified verified = new IssuerBinding(controlPlane).verify(context.definition(), null);
                 mutateWorkbenchSession(cancellationToken, () -> {
                     session.connect(context.definition().seeds(), verified.seed(), null);
-                    session.authenticateMachine(machineToken, context.definition().seeds());
+                    session.authenticateMachine(machineToken, context.definition().seeds(), verified.issuer());
                     namedContext = context;
                 });
                 return null;
@@ -1140,7 +1140,7 @@ final class Repl {
                                 active.accessToken(),
                                 active.record().principal(),
                                 null,
-                                context.definition().seeds());
+                                context.definition().seeds(), active.record().issuer());
                         namedContext = context;
                     });
                     return null;
@@ -1155,14 +1155,14 @@ final class Repl {
             return null;
         } catch (io.tapstate.core.common.TapstateException failure) {
             cancellationToken.throwIfCancelled();
-            if (isWorkbenchOffline(failure)) {
+            if (isSessionUnreachable(failure)) {
                 return new WorkbenchRemoteState.Offline();
             }
             return new WorkbenchRemoteState.Diagnostic(failure.code(), Map.of());
         }
     }
 
-    private static boolean isWorkbenchOffline(io.tapstate.core.common.TapstateException failure) {
+    private static boolean isSessionUnreachable(io.tapstate.core.common.TapstateException failure) {
         return failure.code() == CliError.ISSUER_DISCOVERY_FAILED
                 || failure.code() == CliError.AUTH_SESSION_UNREACHABLE;
     }
@@ -1178,7 +1178,7 @@ final class Repl {
             if (failedLanding.equals(member)) {
                 continue;
             }
-            if (controlPlane.isHealthy(member)) {
+            if (eligibleFailoverEndpoint(member, false)) {
                 mutateWorkbenchSession(cancellationToken, () -> session.reland(member));
                 return true;
             }
@@ -1561,20 +1561,45 @@ final class Repl {
             lastExitCode = commandLine.execute(withWorkspace(words));
             return true;
         }
-        if (!session.isConnected() && ONLINE_VERBS.contains(words.get(0)) && contextResolver != null) {
-            int resolved = resolveTarget(words);
-            if (resolved != Cli.EXIT_OK) {
-                lastExitCode = resolved;
-                return true;
-            }
-        }
-        if (session.isConnected() && ONLINE_VERBS.contains(words.get(0))) {
-            lastExitCode = onlineVerb(words);
+        if (ONLINE_VERBS.contains(words.get(0))) {
+            lastExitCode = dispatchOnline(words);
             return true;
         }
         // the offline path already had a status -- picocli returns one -- and it was being discarded
         lastExitCode = commandLine.execute(withWorkspace(words));
         return true;
+    }
+
+    private int dispatchOnline(List<String> words) {
+        boolean previous = quiet;
+        quiet = quiet || machineProjectionOutput(words);
+        try {
+            if (!session.isConnected() && contextResolver != null) {
+                int resolved = resolveTarget(words);
+                if (resolved != Cli.EXIT_OK) {
+                    return resolved;
+                }
+            }
+            return session.isConnected() ? onlineVerb(words) : commandLine.execute(withWorkspace(words));
+        } finally {
+            quiet = previous;
+        }
+    }
+
+    /** Machine output starts before target resolution or credential refresh can print a confirmation. */
+    private static boolean machineProjectionOutput(List<String> words) {
+        switch (words.getFirst()) {
+            case "cluster", "status", "explain" -> {
+                OutputFormat format = OutputFormat.TEXT;
+                for (int i = 1; i + 1 < words.size(); i++) {
+                    if (words.get(i).equals("-o") || words.get(i).equals("--output")) {
+                        format = outputFormat(words.get(++i));
+                    }
+                }
+                return format == OutputFormat.JSON || format == OutputFormat.YAML;
+            }
+            default -> { return false; }
+        }
     }
 
     private boolean explainRunsOffline(List<String> words) {
@@ -1715,8 +1740,6 @@ final class Repl {
         if (words.get(0).equals("connectors")) {
             return connectorsOnline(words);
         }
-        // `cluster` reads the topology and returns a structured list worth machine-reading, so it accepts
-        // an `-o` output flag and takes no operand -- routed here for the same reason `connectors` is.
         if (words.get(0).equals("cluster")) {
             return clusterOnline(words);
         }
@@ -1771,12 +1794,8 @@ final class Repl {
         if (words.get(0).equals("aggregate")) {
             return aggregateOnline(words);
         }
-        // `status` carries `--rate`: wait for the second reading a rate is made of, which it does by
-        // default only at a terminal. It parses its own words for the reason `derived-schema` does -- the
-        // guard below would refuse the flag and leave the verb answering without it while reporting
-        // success.
-        if (words.get(0).equals("status")) {
-            return statusOnline(words);
+        if (words.get(0).equals("status") || words.get(0).equals("explain")) {
+            return pipelineReadOnline(words);
         }
         // Current metrics is positional, while the history form carries a bounded range and selectors.
         // Parse both here so the generic connected-verb guard does not reject the history options.
@@ -1797,9 +1816,7 @@ final class Repl {
             case "get" -> getOnline(words);
             case "ls" -> lsOnline(words);
             case "start", "pause", "resume" -> lifecycleOnline(words);
-            case "status" -> statusOnline(words);
             case "metrics" -> metricsOnline(words);
-            case "explain" -> explainOnline(words);
             case "snapshot" -> snapshotOnline(words);
             case "logs" -> logsOnline(words);
             case "position" -> positionOnline(words);
@@ -1814,16 +1831,36 @@ final class Repl {
         }
         try {
             boolean wasAuthenticated = session.isAuthenticated();
-            authService.resume(namedContext).ifPresent(active -> {
+            resumeAtLanding(wasAuthenticated).ifPresent(active -> {
                 activate(active);
                 if (!wasAuthenticated) {
                     confirm("resumed " + active.record().principal() + "@" + namedContext.name());
                 }
             });
+            if (wasAuthenticated && !session.isConnected()) {
+                return Cli.EXIT_DIAGNOSTIC;
+            }
             return Cli.EXIT_OK;
         } catch (io.tapstate.core.common.TapstateException failure) {
             printDiagnostic(commandLine.getErr(), failure.code(), failure.args());
             return Cli.EXIT_DIAGNOSTIC;
+        }
+    }
+
+    private Optional<AuthService.ActiveSession> resumeAtLanding(boolean wasAuthenticated) {
+        if (!wasAuthenticated) {
+            return authService.resume(namedContext);
+        }
+        try {
+            return authService.resume(namedContext, session.landingNode());
+        } catch (io.tapstate.core.common.TapstateException failure) {
+            boolean wrongCluster = failure.code() == CliError.AUTH_ISSUER_MISMATCH;
+            if (wrongCluster) {
+                printDiagnostic(commandLine.getErr(), failure.code(), failure.args());
+            } else if (!isSessionUnreachable(failure)) {
+                throw failure;
+            }
+            return failover(!wrongCluster) ? authService.resume(namedContext, session.landingNode()) : Optional.empty();
         }
     }
 
@@ -1844,7 +1881,7 @@ final class Repl {
             List<URI> seeds = namedContext == null ? session.seeds() : namedContext.definition().seeds();
             IssuerBinding.Verified verified = new IssuerBinding(controlPlane).verify(seeds, null);
             session.reland(verified.seed());
-            session.authenticateMachine(machineToken, session.members());
+            session.authenticateMachine(machineToken, session.members(), verified.issuer());
             adoptAdvertisedMembers(verified.issuer());
             return Cli.EXIT_OK;
         } catch (io.tapstate.core.common.TapstateException failure) {
@@ -4003,26 +4040,27 @@ final class Repl {
         return String.format(Locale.ROOT, "%.1f %s", size, units[unit]);
     }
 
-    /**
-     * {@code cluster [-o text|json|yaml]} — lists the cluster's members: each one's stable node id, the
-     * runtime identity of this boot of it, where members reach it, where a client reaches its control
-     * face, and what it is to the cluster. Takes no operand; an unknown option is a benign usage line; a
-     * coded refusal renders its code and message.
-     *
-     * <p>Every member answers this identically, so which one the session happens to be landed on does not
-     * change what is printed — the point of asking a cluster rather than a node.
-     */
+    /** Both cluster views use the same versioned topology response. */
     private int clusterOnline(List<String> words) {
-        OutputFormat format = parseFormatOnly("cluster", words);
+        String view = words.size() > 1 && !words.get(1).startsWith("-") ? words.get(1) : null;
+        List<String> options = words;
+        if (view != null) {
+            if (!view.equals("members") && !view.equals("status")) {
+                commandLine.getErr().println("usage: cluster [members|status] [-o text|json|yaml]");
+                commandLine.getErr().flush();
+                return Cli.EXIT_USAGE;
+            }
+            options = new ArrayList<>();
+            options.add("cluster " + view);
+            options.addAll(words.subList(2, words.size()));
+        }
+        OutputFormat format = parseFormatOnly(options.getFirst(), options);
         if (format == null) {
             return Cli.EXIT_USAGE;
         }
-        ClusterMembersOutcome outcome = withFailover(
-                () -> controlPlane.clusterMembers(session.landingNode(), session.credential()),
-                o -> o instanceof ClusterMembersOutcome.Unreachable);
-        return switch (outcome) {
+        return switch (readCluster()) {
             case ClusterMembersOutcome.Listed listed -> {
-                renderCluster(listed, format);
+                renderCluster(listed, format, view);
                 yield Cli.EXIT_OK;
             }
             case ClusterMembersOutcome.Rejected rejected ->
@@ -4031,10 +4069,31 @@ final class Repl {
         };
     }
 
-    private void renderCluster(ClusterMembersOutcome.Listed listed, OutputFormat format) {
+    private ClusterMembersOutcome readCluster() {
+        ClusterMembersOutcome outcome = withFailover(
+                () -> controlPlane.clusterMembers(session.landingNode(), session.credential()),
+                o -> o instanceof ClusterMembersOutcome.Unreachable);
+        if (outcome instanceof ClusterMembersOutcome.Listed listed) {
+            try {
+                IssuerBinding.verifyProjection(session.issuer(), listed.clusterId(), session.landingNode());
+            } catch (io.tapstate.core.common.TapstateException failure) {
+                return new ClusterMembersOutcome.Rejected(failure.code().code(),
+                        MessageCatalog.bundled().render(failure.code(), failure.args()).message());
+            }
+            if (listed.clusterId() != null) {
+                adoptAdvertisedMembers(listed);
+            }
+        }
+        return outcome;
+    }
+
+    private void renderCluster(ClusterMembersOutcome.Listed listed, OutputFormat format, String view) {
         PrintWriter out = commandLine.getOut();
         switch (format) {
             case TEXT -> {
+                if ("status".equals(view)) {
+                    renderClusterStatus(out, listed);
+                }
                 if (listed.members().isEmpty()) {
                     out.println("no members");
                 } else {
@@ -4042,11 +4101,10 @@ final class Repl {
                         out.println(memberHeadline(member));
                     }
                 }
-                for (RemotePipeline pipeline : listed.pipelines()) {
-                    out.println();
-                    out.println(pipelineHeadline(pipeline, listed.members().size()));
-                    for (RemoteVertex vertex : pipeline.vertices()) {
-                        out.println("  " + cell(vertex.name()) + "  " + where(vertex) + backlogOf(vertex));
+                if (!"members".equals(view)) {
+                    for (RemotePipeline pipeline : listed.pipelines()) {
+                        out.println();
+                        renderPipelinePlacement(out, pipeline, listed.members().size());
                     }
                 }
             }
@@ -4056,9 +4114,91 @@ final class Repl {
         out.flush();
     }
 
+    private static void renderClusterStatus(PrintWriter out, ClusterMembersOutcome.Listed listed) {
+        printFacts(out, "cluster", "id", listed.clusterId(), "topologyRevision", listed.topologyRevision());
+        RemoteClusterDetails details = listed.details();
+        if (details == null) {
+            return;
+        }
+        printFacts(out, "profile", "generation", details.profileGeneration(), "hash", details.profileHash());
+        if (details.observation() != null) {
+            var observed = details.observation();
+            printFacts(out, "observation", "revision", observed.revision(), "measuredAt", observed.measuredAt(),
+                    "quorumPresent", observed.quorumPresent(), "qualified", observed.qualified(),
+                    "source", observed.source());
+        }
+        if (details.recovery() != null) {
+            var recovery = details.recovery();
+            printFacts(out, "recovery", "status", recovery.status(), "cause", recovery.cause());
+        }
+        if (details.capacity() != null) {
+            var capacity = details.capacity();
+            printFacts(out, "capacity", "limits", JsonOut.compact(capacity.limits()));
+            capacity.used().forEach((member, used) ->
+                    printFacts(out, "  capacity used", "member", member, "used", JsonOut.compact(used)));
+            if (capacity.lastRefusal() != null) {
+                var refusal = capacity.lastRefusal();
+                printFacts(out, "capacity refusal", "pipeline", refusal.pipeline(), "member", refusal.member(),
+                        "dimension", refusal.dimension());
+            }
+        }
+        if (details.lastProfileRejection() != null) {
+            var rejected = details.lastProfileRejection();
+            printFacts(out, "profile rejection", "node", rejected.nodeId(), "boot", rejected.bootId(),
+                    "state", rejected.state(), "code", rejected.code(), "observedAt", rejected.observedAt());
+        }
+    }
+
     /** The human line: who it is, what it is to the cluster, and the address a reader can use. */
     private static String memberHeadline(RemoteClusterMember member) {
-        return cell(member.nodeId()) + "  " + cell(member.state()) + "  " + cell(member.controlUrl());
+        return cell(member.nodeId()) + "  " + cell(member.state()) + "  " + cell(member.controlUrl())
+                + facts("boot", member.bootId(), "memberUuid", member.memberUuid(), "hzAddress", member.hzAddress(),
+                        "sessionLeased", member.sessionLeased(), "heartbeatDeadline", member.heartbeatDeadline());
+    }
+
+    private static void renderPipelinePlacement(PrintWriter out, RemotePipeline pipeline, int members) {
+        out.println(pipelineHeadline(pipeline, members));
+        if (pipeline.recovery() != null) {
+            var recovery = pipeline.recovery();
+            var reason = recovery.reason();
+            printFacts(out, "  recovery", "status", recovery.status(), "cause", recovery.cause(),
+                    "queuePosition", recovery.queuePosition(), "attempt", recovery.attempt(),
+                    "oldExecution", recovery.oldExecutionGeneration(), "newExecution", recovery.newExecutionGeneration(),
+                    "retryEligibleAt", recovery.retryEligibleAt(), "reason", reason == null ? null : reason.kind(),
+                    "code", reason == null ? null : reason.code(),
+                    "params", reason == null || reason.params().isEmpty() ? null : JsonOut.compact(reason.params()));
+        }
+        printFacts(out, "  placement", "participating", pipeline.participating(), "source", pipeline.participationSource(),
+                "observedExecution", pipeline.executionGeneration(), "measuredAt", pipeline.measuredAt());
+        if (pipeline.controllerClaim() != null) {
+            printFacts(out, "  controller lease", "until", pipeline.controllerClaim().leaseUntil());
+        }
+        for (RemoteClaim capture : pipeline.captureClaims()) {
+            printFacts(out, "  capture", "resource", capture.resourceId(), "owner", capture.ownerNodeId(),
+                    "claim", capture.claimGeneration(), "leaseUntil", capture.leaseUntil());
+        }
+        for (RemoteVertex vertex : pipeline.vertices()) {
+            out.println("  " + cell(vertex.name()) + "  " + where(vertex) + backlogOf(vertex)
+                    + facts("requested", vertex.requested(), "local", vertex.computedLocal(), "effective", vertex.effective()));
+        }
+    }
+
+    private static void printFacts(PrintWriter out, String label, Object... fields) {
+        String values = facts(fields);
+        if (!values.isEmpty()) {
+            out.println(label + values);
+        }
+    }
+
+    /** Shows reported facts even when their value is false or zero. */
+    private static String facts(Object... fields) {
+        StringBuilder line = new StringBuilder();
+        for (int i = 0; i < fields.length; i += 2) {
+            if (fields[i + 1] != null) {
+                line.append("  ").append(fields[i]).append('=').append(fields[i + 1]);
+            }
+        }
+        return line.toString();
     }
 
     /** The topology as an ordered tree for the machine surfaces, omitting what the server did not say. */
@@ -4081,15 +4221,17 @@ final class Repl {
         for (RemotePipeline pipeline : listed.pipelines()) {
             pipelines.add(pipelineMap(pipeline));
         }
-        Map<String, Object> map = new LinkedHashMap<>();
-        putIfPresent(map, "clusterId", listed.clusterId());
-        // Absent rather than zero: nothing committed is not a cluster at revision zero.
-        if (listed.topologyRevision() != null) {
-            map.put("topologyRevision", listed.topologyRevision());
-        }
+        Map<String, Object> map = clusterIdentityMap(listed);
         map.put("members", rows);
         map.put("pipelines", pipelines);
         if (listed.details() != null) clusterDetailsMap(map, listed.details());
+        return map;
+    }
+
+    private static Map<String, Object> clusterIdentityMap(ClusterMembersOutcome.Listed listed) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        putIfPresent(map, "clusterId", listed.clusterId());
+        putIfPresent(map, "topologyRevision", listed.topologyRevision());
         return map;
     }
 
@@ -4171,9 +4313,9 @@ final class Repl {
         if (!pipeline.awaitingRebalance().isEmpty()) {
             line.append("  awaiting rebalance: ").append(String.join(", ", pipeline.awaitingRebalance()));
         }
-        if (pipeline.vertices().isEmpty()) {
+        if (pipeline.vertices().isEmpty() && pipeline.recovery() == null) {
             line.append("  (not running)");
-        } else if (pipeline.measuredFrom().size() < members) {
+        } else if (!pipeline.vertices().isEmpty() && pipeline.measuredFrom().size() < members) {
             line.append("  (measured from ").append(pipeline.measuredFrom().size())
                     .append(" of ").append(members).append(" members)");
         }
@@ -4825,25 +4967,101 @@ final class Repl {
      * The state line above it is unchanged and still the first thing printed, so anything reading it keeps
      * working.
      */
-    private int statusOnline(List<String> words) {
-        String id = streamTargetId(words, "--rate");
+    private int pipelineReadOnline(List<String> words) {
+        String verb = words.getFirst();
+        boolean status = "status".equals(verb);
+        List<String> options = new ArrayList<>(List.of(verb));
+        String id = null;
+        boolean waitForRate = false;
+        for (int i = 1; i < words.size(); i++) {
+            String word = words.get(i);
+            if (word.equals("-o") || word.equals("--output")) {
+                options.add(word);
+                if (i + 1 < words.size()) {
+                    options.add(words.get(++i));
+                }
+            } else if (status && word.equals("--rate")) {
+                waitForRate = true;
+            } else if (id == null && !word.startsWith("-")) {
+                id = word;
+            } else {
+                commandLine.getErr().println(verb + ": unexpected argument " + word);
+                commandLine.getErr().flush();
+                return Cli.EXIT_USAGE;
+            }
+        }
         if (id == null) {
+            readTargetId(List.of(verb));
             return Cli.EXIT_USAGE;
         }
-        boolean waitForRate = words.contains("--rate");
-        ExplainOutcome outcome = readExplanation(id);
+        OutputFormat format = parseFormatOnly(verb, options);
+        if (format == null) {
+            return Cli.EXIT_USAGE;
+        }
+        if (waitForRate && format != OutputFormat.TEXT) {
+            commandLine.getErr().println("status: --rate requires text output");
+            commandLine.getErr().flush();
+            return Cli.EXIT_USAGE;
+        }
+        return pipelineRead(id, status, waitForRate, format);
+    }
+
+    private int pipelineRead(String id, boolean status, boolean waitForRate, OutputFormat format) {
+        ExplainOutcome explanation = readExplanation(id);
+        switch (explanation) {
+            case ExplainOutcome.Unreachable ignored -> { return reportRequestFailed(); }
+            case ExplainOutcome.Rejected rejected -> {
+                if (!io.tapstate.core.common.MonitorErrorDefinitions.NO_OBSERVATION.code().equals(rejected.code())) {
+                    return renderRejection(rejected.code(), rejected.message());
+                }
+            }
+            case ExplainOutcome.Found ignored -> { }
+        }
+        return switch (readCluster()) {
+            case ClusterMembersOutcome.Listed listed -> renderPipelineRead(
+                    id, explanation, listed, status, waitForRate, format);
+            case ClusterMembersOutcome.Rejected refused -> renderRejection(refused.code(), refused.message());
+            case ClusterMembersOutcome.Unreachable ignored -> reportRequestFailed();
+        };
+    }
+
+    private int renderPipelineRead(String id, ExplainOutcome explanation, ClusterMembersOutcome.Listed cluster,
+            boolean status, boolean waitForRate, OutputFormat format) {
+        RemotePipeline placement = cluster.pipelines().stream()
+                .filter(pipeline -> id.equals(pipeline.pipelineId())).findFirst().orElse(null);
+        ExplainOutcome.Found found = explanation instanceof ExplainOutcome.Found answer ? answer : null;
+        if (explanation instanceof ExplainOutcome.Rejected refused
+                && (placement == null || placement.recovery() == null)) {
+            return renderRejection(refused.code(), refused.message());
+        }
         PrintWriter out = commandLine.getOut();
-        return switch (outcome) {
-            case ExplainOutcome.Found found -> {
+        if (format == OutputFormat.TEXT) {
+            if (found != null) {
                 out.println(found.pipelineId() + "  " + found.state().toLowerCase(Locale.ROOT));
                 renderExplanation(out, found);
-                renderMovement(out, id, found, waitForRate);
-                out.flush();
-                yield Cli.EXIT_OK;
             }
-            case ExplainOutcome.Rejected rejected -> renderRejection(rejected.code(), rejected.message());
-            case ExplainOutcome.Unreachable ignored -> reportRequestFailed();
-        };
+            if (placement != null) {
+                renderPipelinePlacement(out, placement, cluster.members().size());
+            }
+            if (status && found != null) {
+                renderMovement(out, id, found, waitForRate);
+            }
+        } else {
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("pipelineId", id);
+            if (found != null) {
+                result.put("explanation", PipelineExplanationOutput.fields(found));
+            }
+            Map<String, Object> facts = clusterIdentityMap(cluster);
+            if (cluster.details() != null) clusterDetailsMap(facts, cluster.details());
+            if (placement != null) {
+                facts.put("pipeline", pipelineMap(placement));
+            }
+            result.put("cluster", facts);
+            out.println(format == OutputFormat.JSON ? JsonOut.write(result) : YamlOut.write(result));
+        }
+        out.flush();
+        return Cli.EXIT_OK;
     }
 
     /**
@@ -5072,25 +5290,6 @@ final class Repl {
                     .append(" max=").append(lag.max()).append('s');
         }
         return line.toString();
-    }
-
-    private int explainOnline(List<String> words) {
-        String id = readTargetId(words);
-        if (id == null) {
-            return Cli.EXIT_USAGE;
-        }
-        ExplainOutcome outcome = readExplanation(id);
-        PrintWriter out = commandLine.getOut();
-        return switch (outcome) {
-            case ExplainOutcome.Found found -> {
-                out.println(found.pipelineId() + "  " + found.state().toLowerCase(Locale.ROOT));
-                renderExplanation(out, found);
-                out.flush();
-                yield Cli.EXIT_OK;
-            }
-            case ExplainOutcome.Rejected rejected -> renderRejection(rejected.code(), rejected.message());
-            case ExplainOutcome.Unreachable ignored -> reportRequestFailed();
-        };
     }
 
     /**
@@ -7096,7 +7295,7 @@ final class Repl {
                 (node, credential) -> controlPlane.login(node, username, credential))) {
             case LoginOutcome.Success success -> {
                 session.reland(verified.seed());
-                session.authenticate(success.token(), username, null, session.members());
+                session.authenticate(success.token(), username, null, session.members(), verified.issuer());
                 adoptAdvertisedMembers(verified.issuer());
                 confirm("logged in as " + username);
                 yield Cli.EXIT_OK;
@@ -7147,7 +7346,8 @@ final class Repl {
 
     private void activate(AuthService.ActiveSession active) {
         session.reland(active.seed());
-        session.authenticate(active.accessToken(), active.record().principal(), null, session.members());
+        session.authenticate(active.accessToken(), active.record().principal(), null, session.members(),
+                active.record().issuer());
         adoptAdvertisedMembers(active.record().issuer());
     }
 
@@ -7184,6 +7384,10 @@ final class Repl {
                 || !IssuerBinding.issuedBy(issuer, listed.clusterId())) {
             return;
         }
+        adoptAdvertisedMembers(listed);
+    }
+
+    private void adoptAdvertisedMembers(ClusterMembersOutcome.Listed listed) {
         List<URI> candidates = new ArrayList<>();
         for (RemoteClusterMember member : listed.members()) {
             if (!"LOST".equals(member.state()) && !"INCOMPATIBLE".equals(member.state()))
@@ -7193,6 +7397,9 @@ final class Repl {
             if (!candidates.contains(seed)) {
                 candidates.add(seed);
             }
+        }
+        if (!candidates.contains(session.landingNode())) {
+            candidates.add(session.landingNode());
         }
         session.useAdvertisedMembers(candidates);
     }
@@ -7221,21 +7428,46 @@ final class Repl {
      * omitted for one node). Returns whether a landing node was kept.
      */
     boolean failover() {
+        return failover(true);
+    }
+
+    private boolean failover(boolean retryLanding) {
         if (!session.isConnected()) {
             return false;
         }
-        for (URI member : session.members()) {
-            if (controlPlane.isHealthy(member)) {
+        URI failed = session.landingNode();
+        List<URI> candidates = new ArrayList<>(session.members());
+        if (candidates.remove(failed) && retryLanding) {
+            candidates.add(failed);
+        }
+        for (URI member : candidates) {
+            if (eligibleFailoverEndpoint(member, true)) {
                 session.reland(member);
-                PrintWriter out = commandLine.getOut();
-                out.println("reconnected to " + hostPort(member));
-                out.flush();
+                confirm("reconnected to " + hostPort(member));
                 return true;
             }
         }
         printDiagnostic(commandLine.getErr(), CliError.CONNECTION_LOST, Map.of());
         session.disconnect();
         return false;
+    }
+
+    /** A healthy endpoint must also prove it belongs to the credential's issuer. */
+    private boolean eligibleFailoverEndpoint(URI member, boolean diagnostics) {
+        if (!controlPlane.isHealthy(member)) {
+            return false;
+        }
+        if (session.isAuthenticated()) {
+            try {
+                new IssuerBinding(controlPlane).verify(List.of(member), session.issuer());
+            } catch (io.tapstate.core.common.TapstateException failure) {
+                if (diagnostics) {
+                    printDiagnostic(commandLine.getErr(), failure.code(), failure.args());
+                }
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Drops the credential while keeping the transport connection; a benign line either way. */

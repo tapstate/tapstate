@@ -841,6 +841,23 @@ class ControlApiTest {
     // ---- the endpoint table is a derivation of the registry ----
 
     @Test
+    void clusterHttpRoutesAreReadOnly() {
+        RequestMappingHandlerMapping mapping =
+                context.getBean("requestMappingHandlerMapping", RequestMappingHandlerMapping.class);
+        var clusterRoutes = mapping.getHandlerMethods().keySet().stream()
+                .filter(info -> info.getPatternValues().stream().anyMatch(path ->
+                        path.equals("/api/cluster") || path.startsWith("/api/cluster/")
+                                || path.startsWith("/api/cluster:")))
+                .toList();
+
+        assertThat(clusterRoutes).singleElement().satisfies(route -> {
+            assertThat(route.getPatternValues()).containsExactly("/api/cluster/members");
+            assertThat(route.getMethodsCondition().getMethods())
+                    .containsExactly(org.springframework.web.bind.annotation.RequestMethod.GET);
+        });
+    }
+
+    @Test
     void everyApiEndpointProjectsARegisteredCliExposedVerb() {
         Set<String> cliExposed = ControlOperations.registry()
                 .exposedOn(Frontend.CLI).stream()

@@ -173,6 +173,7 @@ class ReplTest {
         final List<String> events = new ArrayList<>();
         final List<URI> probed = new ArrayList<>();
         final List<URI> discovered = new ArrayList<>();
+        final Map<URI, String> clusterIds = new HashMap<>();
         /** What the server answers when asked its version; null is a server that does not say. */
         String serverVersion;
         /** The grammars it accepts and the schema version of its store; null in either is a server
@@ -357,8 +358,9 @@ class ReplTest {
         public DiscoveryOutcome discover(URI baseUrl) {
             events.add("discover " + baseUrl);
             discovered.add(baseUrl);
+            String clusterId = clusterIds.getOrDefault(baseUrl, "test-cluster");
             return healthy.contains(baseUrl)
-                    ? new DiscoveryOutcome.Discovered("urn:tapstate:cluster:test-cluster", "test-cluster",
+                    ? new DiscoveryOutcome.Discovered("urn:tapstate:cluster:" + clusterId, clusterId,
                             "tapstate/v1", List.of("password", "machine_token"))
                     : new DiscoveryOutcome.Unreachable();
         }
@@ -1599,6 +1601,76 @@ class ReplTest {
     }
 
     @Test
+    void aSeedThatReturnsFromAnotherClusterNeverReceivesTheBoundCredential() {
+        URI landing = URI.create("http://localhost:7900");
+        URI lateSeed = URI.create("http://localhost:7901");
+        FakeControlPlane client = new FakeControlPlane(landing);
+        client.loginOutcome = new LoginOutcome.Success("jwt");
+        Harness h = harness(Path.of("tap-work"), client, new ScriptedPrompter("pw"));
+        h.repl().dispatch("connect localhost:7900,localhost:7901");
+        h.repl().dispatch("login alice");
+        assertThat(h.repl().session().isAuthenticated()).isTrue();
+        client.clusterCalls.clear();
+
+        client.clusterIds.put(lateSeed, "other-cluster");
+        client.setHealthy(lateSeed);
+        h.repl().dispatch("cluster");
+
+        assertThat(client.clusterCalls).containsExactly("jwt@" + landing);
+        assertThat(h.repl().lastExitCode()).isEqualTo(Cli.EXIT_DIAGNOSTIC);
+        assertThat(h.sink().toString()).contains(CliError.AUTH_ISSUER_MISMATCH.code());
+        assertThat(h.repl().session().isConnected()).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fresh", "refresh", "foreign"})
+    void aWarmNamedContextUsesAnAdvertisedPeerAfterLosingItsOnlySeed(String mode, @TempDir Path home) {
+        URI seed = URI.create("http://127.0.0.1:7900");
+        URI peer = URI.create("http://127.0.0.1:7901");
+        FakeControlPlane client = new FakeControlPlane(seed);
+        Instant now = Instant.parse("2026-08-17T10:00:00Z");
+        String issuer = "urn:tapstate:cluster:test-cluster";
+        client.loginOutcome = new LoginOutcome.Success(
+                "access-login", now.plusSeconds(mode.equals("refresh") ? 30 : 900),
+                issuer, "alice", List.of("read"), "tss_alice.session",
+                now.plusSeconds(3600), now.plusSeconds(7200));
+        client.clusterOutcome = new ClusterMembersOutcome.Listed("test-cluster", 7L, List.of(
+                new RemoteClusterMember("peer", "peer-id", "boot", "peer:5701", peer.toString(), "ACTIVE")),
+                List.of());
+        client.exchangeOutcome = new SessionExchangeOutcome.Success(
+                "access-refreshed", now.plusSeconds(900), issuer, "alice", List.of("read"));
+        Harness h = namedSession(home, client);
+        h.repl().dispatch("auth login alice");
+        assertThat(h.repl().lastExitCode()).isZero();
+        assertThat(h.repl().session().members()).contains(peer);
+        client.clusterCalls.clear();
+        client.setHealthy(peer);
+        if (mode.equals("foreign")) {
+            client.clusterIds.put(peer, "foreign-cluster");
+        }
+
+        h.repl().dispatch("cluster status");
+
+        if (mode.equals("foreign")) {
+            assertThat(h.repl().lastExitCode()).isEqualTo(Cli.EXIT_DIAGNOSTIC);
+            assertThat(h.sink().toString()).contains(CliError.AUTH_ISSUER_MISMATCH.code());
+            assertThat(client.clusterCalls).isEmpty();
+            assertThat(client.sessionCalls).isEmpty();
+            return;
+        }
+        assertThat(h.repl().lastExitCode()).isZero();
+        assertThat(h.repl().session().landingNode()).isEqualTo(peer);
+        assertThat(h.repl().session().seeds()).containsExactly(seed);
+        if (mode.equals("refresh")) {
+            assertThat(client.sessionCalls).containsExactly("exchange tss_alice.session@" + peer);
+            assertThat(client.clusterCalls).containsExactly("access-refreshed@" + peer);
+        } else {
+            assertThat(client.sessionCalls).isEmpty();
+            assertThat(client.clusterCalls).containsExactly("access-login@" + peer);
+        }
+    }
+
+    @Test
     void failoverReconnectsToTheSameSingleNodeWhenItIsStillReachable() {
         // the failover path is not omitted for a single-node member list (L1 exercises the same mechanism)
         FakeControlPlane client = new FakeControlPlane(URI.create("http://n1:7900"));
@@ -1666,6 +1738,14 @@ class ReplTest {
         return h;
     }
 
+    private static Harness onlineSessionAtSecureNode(Path workdir, FakeControlPlane client) {
+        Harness h = harness(workdir, client, new ScriptedPrompter("pw"));
+        URI seed = URI.create("https://node1:7900");
+        h.repl().session().connect(List.of(seed), seed);
+        h.repl().session().authenticate("jwt-tok", "alice", null, List.of(seed), "urn:tapstate:cluster:test-cluster");
+        return h;
+    }
+
     /**
      * The same authenticated session over a prompter the test owns, for a case whose answers are its
      * own. Signing in consumes no answer, so the script starts at the first question the case asks.
@@ -1679,7 +1759,7 @@ class ReplTest {
     private static void authenticateOnNode1(Repl repl) {
         URI seed = URI.create("http://node1:7900");
         repl.session().connect(List.of(seed), seed);
-        repl.session().authenticate("jwt-tok", "alice", null, List.of(seed));
+        repl.session().authenticate("jwt-tok", "alice", null, List.of(seed), "urn:tapstate:cluster:test-cluster");
     }
 
     // ---- the read shell ----
@@ -2000,8 +2080,8 @@ class ReplTest {
 
     @Test
     void tokenListAndRevokeValidateFormatsAndRenderFailures() {
-        FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
-        Harness h = onlineSession(Path.of("tap-work"), client);
+        FakeControlPlane client = new FakeControlPlane(URI.create("https://node1:7900"));
+        Harness h = onlineSessionAtSecureNode(Path.of("tap-work"), client);
 
         assertThat(h.repl().dispatch("token list --output")).isTrue();
         assertThat(h.sink().toString()).contains("unknown or incomplete option");
@@ -2023,7 +2103,7 @@ class ReplTest {
         assertThat(h.repl().dispatch("token list")).isTrue();
         assertThat(h.sink().toString().substring(mark)).contains("TS0330061");
         assertThat(client.tokenCalls).containsExactly(
-                "list jwt-tok@http://node1:7900", "list jwt-tok@http://node1:7900");
+                "list jwt-tok@https://node1:7900", "list jwt-tok@https://node1:7900");
     }
 
     /** An authenticated session whose interpolation reads {@code env} instead of the process environment. */
@@ -2083,8 +2163,8 @@ class ReplTest {
      */
     @Test
     void everyVerbThatNeedsAConnectionIsRoutedOnceThereIsOne() {
-        FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
-        Harness h = onlineSession(Path.of("tap-work"), client);
+        FakeControlPlane client = new FakeControlPlane(URI.create("https://node1:7900"));
+        Harness h = onlineSessionAtSecureNode(Path.of("tap-work"), client);
 
         for (String verb : Cli.CONNECTED_VERBS) {
             int mark = h.sink().toString().length();
@@ -4160,15 +4240,15 @@ class ReplTest {
     @Test
     void applyDoesNotRetryAnAmbiguousWriteAfterFailover(@TempDir Path base) throws Exception {
         copyWorkspace("/ws-valid", base);
-        URI node = URI.create("http://node1:7900");
+        URI node = URI.create("https://node1:7900");
         FakeControlPlane client = new FakeControlPlane(node);
         client.applyOutcome = new ApplyOutcome.Unreachable();
-        Harness h = onlineSession(base, client);
+        Harness h = onlineSessionAtSecureNode(base, client);
         int mark = h.sink().toString().length();
 
         assertThat(h.repl().dispatch("apply")).isTrue();
 
-        assertThat(client.applyCalls).containsExactly("jwt-tok@http://node1:7900 x3");
+        assertThat(client.applyCalls).containsExactly("jwt-tok@https://node1:7900 x3");
         assertThat(h.repl().lastExitCode()).isEqualTo(Cli.EXIT_DIAGNOSTIC);
         assertThat(h.sink().toString().substring(mark)).contains("reconnected to node1:7900", "TS0330061");
         assertThat(h.repl().session().isConnected()).isTrue();
@@ -4178,17 +4258,17 @@ class ReplTest {
     @Test
     void applyReportsTheOriginalTargetAfterFailoverToAnotherNode(@TempDir Path base) throws Exception {
         copyWorkspace("/ws-valid", base);
-        URI first = URI.create("http://node1:7900");
-        URI second = URI.create("http://node2:7900");
+        URI first = URI.create("https://node1:7900");
+        URI second = URI.create("https://node2:7900");
         FakeControlPlane client = new FakeControlPlane(second);
         SplitHarness h = splitStreamHarness(base, client);
         h.repl().session().connect(List.of(first, second), first);
-        h.repl().session().authenticate("jwt-tok", "alice", null, List.of(first, second));
+        h.repl().session().authenticate("jwt-tok", "alice", null, List.of(first, second), "urn:tapstate:cluster:test-cluster");
 
         assertThat(h.repl().dispatch("apply")).isTrue();
 
-        assertThat(client.applyCalls).containsExactly("jwt-tok@http://node1:7900 x3");
-        assertThat(client.probed).containsExactly(first, second);
+        assertThat(client.applyCalls).containsExactly("jwt-tok@https://node1:7900 x3");
+        assertThat(client.probed).containsExactly(second);
         assertThat(h.repl().session().landingNode()).isEqualTo(second);
         assertThat(h.repl().lastExitCode()).isEqualTo(Cli.EXIT_DIAGNOSTIC);
         assertThat(h.out().toString()).contains("reconnected to node2:7900");
@@ -6252,10 +6332,22 @@ class ReplTest {
 
     // --- cluster: the topology read -------------------------------------------------------------
 
+    @ParameterizedTest
+    @ValueSource(strings = {"rebalance", "drain", "cordon", "uncordon", "restart", "rejoin"})
+    void clusterManagementHasNoMutationSubcommand(String verb) {
+        FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
+        Harness h = onlineSession(Path.of("tap-work"), client);
+
+        h.repl().dispatch(List.of("cluster", verb));
+
+        assertThat(h.repl().lastExitCode()).isEqualTo(Cli.EXIT_USAGE);
+        assertThat(client.clusterCalls).isEmpty();
+    }
+
     @Test
     void clusterListsEachMemberWithWhatItIsAndWhereToReachIt() {
         FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
-        client.clusterOutcome = new ClusterMembersOutcome.Listed("cluster-a", 7L, List.of(
+        client.clusterOutcome = new ClusterMembersOutcome.Listed("test-cluster", 7L, List.of(
                 new RemoteClusterMember("node-a", "uuid-a", "boot-a", "[127.0.0.1]:5701",
                         "https://a.example:8443", "ACTIVE"),
                 new RemoteClusterMember("node-b", "uuid-b", "boot-b", "[127.0.0.1]:5702",
@@ -6275,7 +6367,7 @@ class ReplTest {
     @Test
     void aClusterWithNothingCommittedSaysNothingRatherThanRevisionZero() {
         FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
-        client.clusterOutcome = new ClusterMembersOutcome.Listed("cluster-a", null, List.of(
+        client.clusterOutcome = new ClusterMembersOutcome.Listed("test-cluster", null, List.of(
                 new RemoteClusterMember("node-a", "uuid-a", "boot-a", "[127.0.0.1]:5701",
                         "https://a.example:8443", "ACTIVE")), List.of());
         Harness h = onlineSession(Path.of("tap-work"), client);
@@ -6291,15 +6383,15 @@ class ReplTest {
 
     @Test
     void clusterMovesToAnotherMemberWhenTheLandingNodeCannotAnswer() {
-        URI node1 = URI.create("http://node1:7900");
-        URI node2 = URI.create("http://node2:7900");
+        URI node1 = URI.create("https://node1:7900");
+        URI node2 = URI.create("https://node2:7900");
         FakeControlPlane client = new FakeControlPlane(node1, node2);
-        client.clusterOutcome = new ClusterMembersOutcome.Listed("cluster-a", 7L, List.of(
+        client.clusterOutcome = new ClusterMembersOutcome.Listed("test-cluster", 7L, List.of(
                 new RemoteClusterMember("node-a", "uuid-a", "boot-a", "[127.0.0.1]:5701",
                         "https://a.example:8443", "ACTIVE")), List.of());
         Harness h = harness(Path.of("tap-work"), client, new ScriptedPrompter("pw"));
         h.repl().session().connect(List.of(node1, node2), node1);
-        h.repl().session().authenticate("jwt-tok", "alice", null, List.of(node1, node2));
+        h.repl().session().authenticate("jwt-tok", "alice", null, List.of(node1, node2), "urn:tapstate:cluster:test-cluster");
         client.setHealthy(node2);
 
         assertThat(h.repl().dispatch("cluster")).isTrue();
@@ -6307,13 +6399,13 @@ class ReplTest {
         assertThat(client.clusterCalls)
                 .as("the topology is the cluster's answer, so a node that cannot give it is a node to "
                         + "move off, not an answer")
-                .containsExactly("jwt-tok@http://node1:7900", "jwt-tok@http://node2:7900");
+                .containsExactly("jwt-tok@https://node1:7900", "jwt-tok@https://node2:7900");
     }
 
     @Test
     void clusterSaysWhoOwnsEachPipelineAndWhereItsVerticesAreRunning() {
         FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
-        client.clusterOutcome = new ClusterMembersOutcome.Listed("cluster-a", 7L, List.of(
+        client.clusterOutcome = new ClusterMembersOutcome.Listed("test-cluster", 7L, List.of(
                 new RemoteClusterMember("node-a", "uuid-a", "boot-a", "[127.0.0.1]:5701",
                         "https://a.example:8443", "ACTIVE"),
                 new RemoteClusterMember("node-b", "uuid-b", "boot-b", "[127.0.0.1]:5702",
@@ -6338,7 +6430,7 @@ class ReplTest {
     @Test
     void aPipelineTheClusterIsNotRunningIsListedAndSaysSo() {
         FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
-        client.clusterOutcome = new ClusterMembersOutcome.Listed("cluster-a", 7L, List.of(
+        client.clusterOutcome = new ClusterMembersOutcome.Listed("test-cluster", 7L, List.of(
                 new RemoteClusterMember("node-a", "uuid-a", "boot-a", "[127.0.0.1]:5701",
                         "https://a.example:8443", "ACTIVE")),
                 List.of(new RemotePipeline("orders",
@@ -6358,7 +6450,7 @@ class ReplTest {
     @Test
     void aPlacementStillArrivingFromSomeMembersSaysSoRatherThanReadingAsNarrow() {
         FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
-        client.clusterOutcome = new ClusterMembersOutcome.Listed("cluster-a", 7L, List.of(
+        client.clusterOutcome = new ClusterMembersOutcome.Listed("test-cluster", 7L, List.of(
                 new RemoteClusterMember("node-a", "uuid-a", "boot-a", "[127.0.0.1]:5701",
                         "https://a.example:8443", "ACTIVE"),
                 new RemoteClusterMember("node-b", "uuid-b", "boot-b", "[127.0.0.1]:5702",
@@ -6383,7 +6475,7 @@ class ReplTest {
     @Test
     void theMachineSurfacesOmitAVertexParallelismNobodyAskedFor() {
         FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
-        client.clusterOutcome = new ClusterMembersOutcome.Listed("cluster-a", 7L, List.of(
+        client.clusterOutcome = new ClusterMembersOutcome.Listed("test-cluster", 7L, List.of(
                 new RemoteClusterMember("node-a", "uuid-a", "boot-a", "[127.0.0.1]:5701",
                         "https://a.example:8443", "ACTIVE")),
                 List.of(running("orders", "node-b", 3L, 7L)));
@@ -6406,7 +6498,7 @@ class ReplTest {
     @Test
     void clusterSaysHowManyRowsAreQueuedIntoAVertexAndWhichWriterIsBehind() {
         FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
-        client.clusterOutcome = new ClusterMembersOutcome.Listed("cluster-a", 7L, List.of(
+        client.clusterOutcome = new ClusterMembersOutcome.Listed("test-cluster", 7L, List.of(
                 new RemoteClusterMember("node-a", "uuid-a", "boot-a", "[127.0.0.1]:5701",
                         "https://a.example:8443", "ACTIVE")),
                 List.of(new RemotePipeline("orders",
@@ -6437,7 +6529,7 @@ class ReplTest {
     @Test
     void clusterNamesTheMembersARunningPipelineIsGivingNoWorkTo() {
         FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
-        client.clusterOutcome = new ClusterMembersOutcome.Listed("cluster-a", 7L, List.of(
+        client.clusterOutcome = new ClusterMembersOutcome.Listed("test-cluster", 7L, List.of(
                 new RemoteClusterMember("node-a", "uuid-a", "boot-a", "[127.0.0.1]:5701",
                         "https://a.example:8443", "ACTIVE"),
                 new RemoteClusterMember("node-c", "uuid-c", "boot-c", "[127.0.0.1]:5703",
@@ -6493,8 +6585,8 @@ class ReplTest {
 
     @Test
     void aWatchWhoseMemberGoesAwayCarriesOnFromAnotherMember() {
-        URI node1 = URI.create("http://node1:7900");
-        URI node2 = URI.create("http://node2:7900");
+        URI node1 = URI.create("https://node1:7900");
+        URI node2 = URI.create("https://node2:7900");
         FakeControlPlane client = new FakeControlPlane(node1, node2);
         client.watchStates = List.of("RUNNING");
         client.streamEndings.clear();
@@ -6502,7 +6594,7 @@ class ReplTest {
                 FakeControlPlane.StreamEnding.DROPPED, FakeControlPlane.StreamEnding.STOPPED));
         Harness h = harness(Path.of("tap-work"), client, new ScriptedPrompter("pw"));
         h.repl().session().connect(List.of(node1, node2), node1);
-        h.repl().session().authenticate("jwt-tok", "alice", null, List.of(node1, node2));
+        h.repl().session().authenticate("jwt-tok", "alice", null, List.of(node1, node2), "urn:tapstate:cluster:test-cluster");
         client.setHealthy(node2);
 
         assertThat(h.repl().dispatch("status pl1 --watch")).isTrue();
@@ -6510,7 +6602,7 @@ class ReplTest {
         assertThat(client.watchCalls)
                 .as("the member being watched from went away; the watch re-attaches to one that is "
                         + "still there rather than retrying the node that is gone until somebody notices")
-                .containsExactly("jwt-tok@http://node1:7900/pl1", "jwt-tok@http://node2:7900/pl1");
+                .containsExactly("jwt-tok@https://node1:7900/pl1", "jwt-tok@https://node2:7900/pl1");
         assertThat(h.repl().session().landingNode())
                 .as("and the session moved with it, so the next verb does not start by failing over again")
                 .isEqualTo(node2);
@@ -6521,14 +6613,14 @@ class ReplTest {
         // A fresh attach opens with the whole window the node holds, because the server's "already sent"
         // bookkeeping lives in the connection that just went. Reprinting it is what makes a reconnect
         // look like the pipeline logged everything twice.
-        FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
+        FakeControlPlane client = new FakeControlPlane(URI.create("https://node1:7900"));
         client.followBatches = List.of(List.of(
                 new RemoteLogLine(1_700_000_000_000L, "INFO", "submitted job"),
                 new RemoteLogLine(1_700_000_000_100L, "WARN", "slow tick")));
         client.streamEndings.clear();
         client.streamEndings.addAll(List.of(
                 FakeControlPlane.StreamEnding.DROPPED, FakeControlPlane.StreamEnding.STOPPED));
-        Harness h = onlineSession(Path.of("tap-work"), client);
+        Harness h = onlineSessionAtSecureNode(Path.of("tap-work"), client);
         int mark = h.sink().toString().length();
 
         assertThat(h.repl().dispatch("logs pl1 --follow")).isTrue();
@@ -6543,11 +6635,11 @@ class ReplTest {
     void aStreamNoMemberWillServeStopsRatherThanAttachingForever() {
         // The member answers its health probe, so failover keeps re-landing on it, but it serves the
         // stream to nobody. Without a budget this is a loop with no output and no end.
-        FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
+        FakeControlPlane client = new FakeControlPlane(URI.create("https://node1:7900"));
         client.watchStates = List.of();
         client.streamEndings.clear();
         client.streamEndings.add(FakeControlPlane.StreamEnding.DROPPED);
-        Harness h = onlineSession(Path.of("tap-work"), client);
+        Harness h = onlineSessionAtSecureNode(Path.of("tap-work"), client);
         int mark = h.sink().toString().length();
 
         assertThat(h.repl().dispatch("status pl1 --watch")).isTrue();
@@ -6564,7 +6656,7 @@ class ReplTest {
         // and then drops. That is a member serving the follow with nothing new to say, which is what a
         // quiet pipeline sounds like; what tells it apart from a stream nobody serves is that a frame
         // arrived, not that anything in it was worth printing.
-        FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
+        FakeControlPlane client = new FakeControlPlane(URI.create("https://node1:7900"));
         client.followBatches = List.of(List.of(
                 new RemoteLogLine(1_700_000_000_000L, "INFO", "submitted job"),
                 new RemoteLogLine(1_700_000_000_100L, "WARN", "slow tick")));
@@ -6572,7 +6664,7 @@ class ReplTest {
         // Twice as many idle drops in a row as a stream nobody serves is allowed, then the user stops it.
         client.streamEndings.addAll(Collections.nCopies(6, FakeControlPlane.StreamEnding.DROPPED));
         client.streamEndings.add(FakeControlPlane.StreamEnding.STOPPED);
-        Harness h = onlineSession(Path.of("tap-work"), client);
+        Harness h = onlineSessionAtSecureNode(Path.of("tap-work"), client);
         int mark = h.sink().toString().length();
 
         assertThat(h.repl().dispatch("logs pl1 --follow")).isTrue();
@@ -6595,12 +6687,12 @@ class ReplTest {
         // The budget still holds for a follow: a member that takes the connection and then sends nothing
         // at all, attach after attach, has given no sign that it is serving the stream. The user stops it
         // on the attach after the budget, so a follow that never gave up would end there, not hang.
-        FakeControlPlane client = new FakeControlPlane(URI.create("http://node1:7900"));
+        FakeControlPlane client = new FakeControlPlane(URI.create("https://node1:7900"));
         client.followBatches = List.of();
         client.streamEndings.clear();
         client.streamEndings.addAll(Collections.nCopies(3, FakeControlPlane.StreamEnding.DROPPED));
         client.streamEndings.add(FakeControlPlane.StreamEnding.STOPPED);
-        Harness h = onlineSession(Path.of("tap-work"), client);
+        Harness h = onlineSessionAtSecureNode(Path.of("tap-work"), client);
         int mark = h.sink().toString().length();
 
         assertThat(h.repl().dispatch("logs pl1 --follow")).isTrue();
