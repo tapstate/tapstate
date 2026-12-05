@@ -382,7 +382,9 @@ def prepare(output, repository, branch, *, now=None, managed=False):
     health["observed_at"] = now.isoformat()
     slot = health["due_at"]
     marker = actions_health.observation_marker(health)
-    if slots.get(slot) == marker:
+    registered = (managed and performance is not None and nightly_batch_control.record(
+        repository, f"{nightly_batch_control.PERFORMANCE_ALERTS}/registered/{performance['id']}/1") is not None)
+    if registered or slots.get(slot) == marker:
         active, healthy = {}, set()
     else:
         active, healthy = notifications.signals(health)
@@ -470,20 +472,11 @@ def prepare_test(output, repository, run_id, previous_id):
     })
 
 
-def send(output, webhook):
-    card = output / "card.json"
-    if not card.exists():
-        return
-    proposed = catalog.read_json(output / "next-state.json")
-    intent_sha = catalog.digest(proposed)
-
-    def save_receipt(status):
-        runner.write_json(output / "delivery.json", {"status": status, "intent_sha256": intent_sha})
-
+def post_card(card, webhook, save_receipt):
     if not webhook.startswith("https://"):
         save_receipt("rejected")
         raise ValueError("Configure the scheduled Feishu webhook")
-    request = Request(webhook, card.read_bytes(), {"Content-Type": "application/json"}, method="POST")
+    request = Request(webhook, card, {"Content-Type": "application/json"}, method="POST")
     try:
         with urlopen(request, timeout=15) as response:
             receipt = json.loads(response.read(4096))
@@ -505,6 +498,19 @@ def send(output, webhook):
         save_receipt("rejected")
         raise ValueError("Feishu did not accept the notification")
     save_receipt("accepted")
+
+
+def send(output, webhook):
+    card = output / "card.json"
+    if not card.exists():
+        return
+    proposed = catalog.read_json(output / "next-state.json")
+    intent_sha = catalog.digest(proposed)
+
+    def save_receipt(status):
+        runner.write_json(output / "delivery.json", {"status": status, "intent_sha256": intent_sha})
+
+    post_card(card.read_bytes(), webhook, save_receipt)
     committed = output / "accepted-state.json"
     runner.write_json(committed, state_from_intent(proposed))
     committed.replace(output / "state.json")

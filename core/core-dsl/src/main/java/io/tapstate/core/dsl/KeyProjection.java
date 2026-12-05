@@ -1,6 +1,5 @@
-package io.tapstate.app;
+package io.tapstate.core.dsl;
 
-import io.tapstate.core.dsl.RowExpressions;
 import io.tapstate.core.model.FieldRule;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -12,7 +11,7 @@ import java.util.Set;
 import java.util.function.Predicate;
 
 /** The current names of key columns after explicit field renames. */
-final class KeyProjection {
+public final class KeyProjection {
     private KeyProjection() {
     }
 
@@ -21,7 +20,7 @@ final class KeyProjection {
      * so the expansion's before-image check still refuses its absence; removing it here would
      * silently weaken the parent identity. This does not infer identity from computed values.
      */
-    static List<String> renamed(List<String> key, Map<String, FieldRule> rules) {
+    public static List<String> renamed(List<String> key, Map<String, FieldRule> rules) {
         Map<String, String> renamedTo = new LinkedHashMap<>();
         rules.forEach((output, rule) -> {
             if (rule instanceof FieldRule.Rename rename) {
@@ -35,7 +34,7 @@ final class KeyProjection {
         return List.copyOf(names);
     }
 
-    static List<Set<String>> candidates(List<Set<String>> key, Map<String, FieldRule> rules,
+    public static List<Set<String>> candidates(List<Set<String>> key, Map<String, FieldRule> rules,
             Predicate<String> mayContain) {
         Set<String> consumed = consumedColumns(rules);
         return key.stream().map(names -> {
@@ -61,10 +60,10 @@ final class KeyProjection {
         }).toList();
     }
 
-    record GuardedCandidates(List<Set<String>> names, Map<String, String> guardedRenames) {}
+    public record GuardedCandidates(List<Set<String>> names, Map<String, String> guardedRenames) {}
 
     /** A common alias must exist for each ordered key component. */
-    static Optional<List<Set<String>>> sharedCandidates(List<Set<String>> left, List<Set<String>> right,
+    public static Optional<List<Set<String>>> sharedCandidates(List<Set<String>> left, List<Set<String>> right,
             Predicate<String> available) {
         if (left.size() != right.size()) return Optional.empty();
         List<Set<String>> shared = new ArrayList<>(left.size());
@@ -79,7 +78,7 @@ final class KeyProjection {
     }
 
     /** Prefer aliases that survive every possible rename, then guard any required fallback. */
-    static GuardedCandidates guardedCandidates(List<Set<String>> key, Map<String, FieldRule> rules,
+    public static GuardedCandidates guardedCandidates(List<Set<String>> key, Map<String, FieldRule> rules,
             Predicate<String> knownFields, Predicate<String> possibleFields) {
         List<Set<String>> stable = candidates(key, rules, possibleFields);
         if (stable.stream().noneMatch(Set::isEmpty)) return new GuardedCandidates(stable, Map.of());
@@ -108,7 +107,7 @@ final class KeyProjection {
     }
 
     /** Field presence through a map follows the same output, consumption and drop rules as a row. */
-    static Predicate<String> projectedFields(Map<String, FieldRule> rules, Predicate<String> mayContain) {
+    public static Predicate<String> projectedFields(Map<String, FieldRule> rules, Predicate<String> mayContain) {
         Set<String> consumed = consumedColumns(rules);
         return name -> {
             FieldRule rule = rules.get(name);
