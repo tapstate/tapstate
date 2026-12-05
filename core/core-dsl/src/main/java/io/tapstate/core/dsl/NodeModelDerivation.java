@@ -172,7 +172,7 @@ public final class NodeModelDerivation {
                     diagnostics.add(diagnostic(step.id(), null, DiagnosticKind.UNKNOWN_OUTPUT,
                             authored.unknownBecause(), step.id(), null));
                 }
-                if (evidence != null) evidence.put(step.id(), NodeModelEvidence.transform(step.body(), authored, resolved.evidence()));
+                if (evidence != null) evidence.put(step.id(), NodeModelEvidence.transform(step.body(), authored, resolved.evidence(), join));
                 derived.put(step.id(), new NodeDerivation(output, authored, resolved.inputs(), step.body(), inherited, diagnostics));
                 progressed = true;
             }
@@ -183,7 +183,7 @@ public final class NodeModelDerivation {
                     incompleteSources, failures, evidence);
             if (resolved.complete()) {
                 NodeColumns output = NodeColumns.of(view, NodeColumns.merged(resolved.inputs().values()));
-                if (evidence != null) evidence.put(view.id(), NodeModelEvidence.transform(view, output, resolved.evidence()));
+                if (evidence != null) evidence.put(view.id(), NodeModelEvidence.transform(view, output, resolved.evidence(), null));
                 derived.put(view.id(), new NodeDerivation(output, output, resolved.inputs(), view, false, resolved.diagnostics()));
                 resolvedInputs.put(view.id(), resolved.inputs());
             } else if (!resolved.diagnostics().isEmpty()) {
@@ -324,7 +324,7 @@ public final class NodeModelDerivation {
     private static InputResolution inputs(String nodeId, List<InputRef> refs,
             ReferenceGraph graph, Map<String, NodeDerivation> derived,
             boolean incompleteSources, List<ResolutionFailure> failures, Map<String, NodeModelEvidence> evidence) {
-        List<NodeModelEvidence> inputEvidence = evidence == null ? List.of() : new ArrayList<>();
+        List<NodeModelEvidence.Input> inputEvidence = evidence == null ? List.of() : new ArrayList<>();
         Map<String, NodeColumns> inputs = new LinkedHashMap<>();
         List<Diagnostic> diagnostics = new ArrayList<>();
         boolean complete = true;
@@ -360,7 +360,7 @@ public final class NodeModelDerivation {
                         complete = false;
                     } else {
                         reached.add(source.model());
-                        if (evidence != null) inputEvidence.add(evidence.get(key));
+                        if (evidence != null) inputEvidence.add(new NodeModelEvidence.Input(input.key(), evidence.get(key)));
                         if (!source.model().known()) {
                             diagnostics.add(diagnostic(nodeId, referenceOf(ref), DiagnosticKind.UNKNOWN_OUTPUT,
                                     source.model().unknownBecause(), source.key(), source.key()));
@@ -382,7 +382,7 @@ public final class NodeModelDerivation {
                     continue;
                 }
                 reached.add(upstream.output());
-                if (evidence != null) inputEvidence.add(evidence.get(key));
+                if (evidence != null) inputEvidence.add(new NodeModelEvidence.Input(input.key(), evidence.get(key)));
                 for (Diagnostic prior : upstream.diagnostics()) {
                     diagnostics.add(diagnostic(nodeId, prior.reference(), prior.kind(), prior.detail(),
                             prior.originNode(), key));
@@ -516,7 +516,7 @@ public final class NodeModelDerivation {
     }
 
     private record InputResolution(boolean complete, Map<String, NodeColumns> inputs,
-            List<Diagnostic> diagnostics, List<NodeModelEvidence> evidence) { }
+            List<Diagnostic> diagnostics, List<NodeModelEvidence.Input> evidence) { }
 
     private record DiagnosticOrigin(String reference, DiagnosticKind kind, String detail, String originNode) { }
 }

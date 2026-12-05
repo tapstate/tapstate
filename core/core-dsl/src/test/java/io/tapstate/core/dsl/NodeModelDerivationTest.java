@@ -304,6 +304,30 @@ class NodeModelDerivationTest {
         assertThat(result.outputs().get("later").uncertainty()).isEqualTo(NodeModelEvidence.Reason.UNKNOWN_OUTPUT);
     }
 
+    @Test
+    void aSelfJoinCannotReplaceTheFactIdentityWithItsDimensionsIdenticallyNamedKey() {
+        String sql = "SELECT f.active AS fact_flag, d.active AS dim_flag, f.id AS row_id "
+                + "FROM f LEFT JOIN d ON f.id = d.id";
+        var schema = List.of(new SourceColumn("id", TapstateType.INT64, false),
+                new SourceColumn("active", TapstateType.BOOLEAN, false));
+        var compiled = SqlFrontEnd.derive(sql, List.of(new SourceTable("f", schema), new SourceTable("d", schema)));
+        var join = Step.inline("joined", FromClause.aliases(Map.of("f", FromRef.literal("source"),
+                "d", FromRef.literal("source"))), new TransformBody.Join(JoinEngine.BUILTIN, sql), null);
+        var graph = pipeline(List.of(SourceRef.bare("source")), List.of(join,
+                step("project", new TransformBody.MapProjection(Map.of("fact_flag", FieldRule.drop())), "joined")));
+        var source = source("source", "source", "flags", Map.of("id", "INT64 NOT NULL", "active", "BOOLEAN NOT NULL"));
+        var flag = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("active"), true);
+        var numeric = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, List.of("id"), true);
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(source), Set.of("source"),
+                Map.of("joined", compiled), false, Map.of("source", List.of(flag, numeric)));
+        var joined = result.outputs().get("joined");
+        assertThat(joined.identities().getFirst().matches(List.of("fact_flag"))).isTrue();
+        assertThat(joined.identities().getFirst().matches(List.of("dim_flag"))).isFalse();
+        assertThat(joined.fields().get("dim_flag").nullability()).isEqualTo(NodeModelEvidence.Nullability.MAY_BE_NULL);
+        assertThat(joined.identities().get(1).matches(List.of("row_id"))).isFalse();
+        assertThat(result.outputs().get("project").identities().getFirst().matches(List.of("dim_flag"))).isFalse();
+    }
+
     private static NodeModelDerivation.Result derive(PipelineResource graph, List<NodeModelDerivation.SourceNode> sources) {
         return NodeModelDerivation.derive(graph, sources, Set.copyOf(graph.sourceIds()), Map.of(), false);
     }

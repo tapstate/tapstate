@@ -3,6 +3,9 @@ package io.tapstate.core.dsl;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.sql.Expr;
+import io.tapstate.core.sql.Expressions;
+import io.tapstate.core.sql.JoinPlan;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -35,7 +38,7 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
     }
 
     /** One set of equivalent output names per ordered source component, without expanding their Cartesian product. */
-    public record Candidate(SourceIdentity sourceIdentity, List<List<String>> outputNames, Reason unavailable) {
+    public record Candidate(String source, String table, SourceIdentity sourceIdentity, List<List<String>> outputNames, Reason unavailable) {
         public Candidate {
             outputNames = outputNames.stream().map(List::copyOf).toList();
         }
@@ -69,20 +72,33 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
             fields.put(name, new Field(DeclaredColumnType.typeOf(type), required ? Nullability.NON_NULL : Nullability.UNKNOWN,
                     required ? Presence.REQUIRED : Presence.UNKNOWN, new Origin(source.sourceId(), source.table(), name)));
         });
-        return new NodeModelEvidence(fields, candidates(constraints, fields), null);
+        return new NodeModelEvidence(fields, candidates(source, constraints, fields), null);
     }
 
-    static NodeModelEvidence transform(Object operator, NodeColumns output, List<NodeModelEvidence> inputs) {
+    record Input(String name, NodeModelEvidence model) {}
+
+    static NodeModelEvidence transform(Object operator, NodeColumns output, List<Input> named, JoinPlan join) {
+        var inputs = named.stream().map(Input::model).toList();
         if (!output.known()) return unknown();
+        if (operator instanceof TransformBody.Join && join != null) return joined(join, named);
         if (inputs.size() == 1 && operator instanceof TransformBody.Filter) return inputs.getFirst();
         if (inputs.size() == 1 && operator instanceof TransformBody.MapProjection map) {
             var input = inputs.getFirst();
             if (input.uncertainty == Reason.UNKNOWN_OUTPUT) return unknown();
             var fields = new LinkedHashMap<String, Field>();
             var rules = map.outputFields();
-            output.columns().forEach((name, type) -> fields.put(name, projectedField(name, type, rules.get(name), input.fields)));
-            return new NodeModelEvidence(fields, candidates(input.identities.stream().map(Candidate::sourceIdentity).toList(), fields),
-                    input.uncertainty);
+            var copies = new LinkedHashMap<String, List<String>>();
+            output.columns().forEach((name, type) -> {
+                var rule = rules.get(name);
+                var field = projectedField(name, type, rule, input.fields);
+                fields.put(name, field);
+                if (field.origin != null) {
+                    String from = rule instanceof FieldRule.Rename rename && input.fields.containsKey(rename.sourceField())
+                            ? rename.sourceField() : name;
+                    copies.computeIfAbsent(from, ignored -> new ArrayList<>()).add(name);
+                }
+            });
+            return new NodeModelEvidence(fields, project(input.identities, copies), input.uncertainty);
         }
         if (inputs.stream().anyMatch(input -> input.uncertainty == Reason.UNKNOWN_OUTPUT)) return unknown();
         var fields = new LinkedHashMap<String, Field>();
@@ -92,6 +108,50 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
             output.columns().forEach((name, type) -> fields.put(name, fromType(type, Presence.UNKNOWN)));
         }
         return new NodeModelEvidence(fields, List.of(), inputs.size() > 1 ? Reason.MULTIPLE_INPUTS : Reason.OPERATOR_IDENTITY_UNPROVEN);
+    }
+
+    /** The join driver projects at most one row per fact. A dimension alias never identifies that row. */
+    private static NodeModelEvidence joined(JoinPlan plan, List<Input> inputs) {
+        var byAlias = new LinkedHashMap<String, NodeModelEvidence>();
+        for (var input : inputs) {
+            // Multiple producers under one alias have no shared row-identity domain.
+            if (byAlias.containsKey(input.name)) byAlias.put(input.name, null);
+            else byAlias.put(input.name, input.model);
+        }
+        var aliases = new LinkedHashMap<String, NodeModelEvidence>();
+        plan.from().sources().forEach(source -> aliases.put(source.name(), byAlias.get(source.declared())));
+        var fact = plan.factSource();
+        var fields = new LinkedHashMap<String, Field>();
+        var copies = new LinkedHashMap<String, List<String>>();
+        for (var column : plan.outputFields()) {
+            var field = new Field(column.type(), column.nullable() ? Nullability.MAY_BE_NULL : Nullability.NON_NULL,
+                    Presence.REQUIRED, null);
+            if (column.from() instanceof Expr.Column read) {
+                var relation = aliases.get(read.ref().source());
+                var original = relation == null ? null : relation.fields.get(read.ref().column());
+                if (original != null && original.origin != null && Expressions.preservesColumnCarrier(original.type, column.type())) {
+                    boolean fromFact = read.ref().source().equals(fact.name());
+                    field = new Field(column.type(), fromFact ? original.nullability : field.nullability, Presence.REQUIRED, original.origin);
+                    if (fromFact) copies.computeIfAbsent(read.ref().column(), ignored -> new ArrayList<>()).add(column.name());
+                }
+            }
+            fields.put(column.name(), field);
+        }
+        var source = aliases.get(fact.name());
+        return new NodeModelEvidence(fields, source == null ? List.of() : project(source.identities, copies),
+                source == null ? Reason.OPERATOR_IDENTITY_UNPROVEN : source.uncertainty);
+    }
+
+    private static List<Candidate> project(List<Candidate> input, Map<String, List<String>> copies) {
+        var result = new ArrayList<Candidate>();
+        for (var key : input) {
+            var ordered = key.outputNames.stream().map(component -> component.stream()
+                    .flatMap(alias -> copies.getOrDefault(alias, List.of()).stream()).distinct().toList()).toList();
+            Reason reason = key.unavailable;
+            if (reason == null && ordered.stream().anyMatch(List::isEmpty)) reason = Reason.INCOMPLETE_COMPONENTS;
+            result.add(new Candidate(key.source, key.table, key.sourceIdentity, ordered, reason));
+        }
+        return result;
     }
 
     private static NodeModelEvidence unknown() {
@@ -131,7 +191,7 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
                 DeclaredColumnType.nullableOf(type) ? Nullability.MAY_BE_NULL : Nullability.NON_NULL, presence, null);
     }
 
-    private static List<Candidate> candidates(List<SourceIdentity> constraints, Map<String, Field> fields) {
+    private static List<Candidate> candidates(NodeModelDerivation.SourceNode source, List<SourceIdentity> constraints, Map<String, Field> fields) {
         var aliases = new LinkedHashMap<String, List<String>>();
         fields.forEach((name, field) -> {
             if (field.origin != null) aliases.computeIfAbsent(field.origin.field(), ignored -> new ArrayList<>()).add(name);
@@ -145,7 +205,7 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
             else if (ordered.stream().flatMap(List::stream).anyMatch(name -> fields.get(name).nullability != Nullability.NON_NULL)) {
                 reason = Reason.NULLABILITY_UNPROVEN;
             }
-            result.add(new Candidate(constraint, ordered, reason));
+            result.add(new Candidate(source.sourceId(), source.table(), constraint, ordered, reason));
         }
         return result;
     }
