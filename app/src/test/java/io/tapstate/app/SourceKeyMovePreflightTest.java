@@ -59,6 +59,7 @@ import io.tapstate.spi.store.SrsStoreViews;
 import io.tapstate.spi.store.SrsStores;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -474,7 +475,8 @@ class SourceKeyMovePreflightTest {
     @CsvSource({"serial,match,time", "forked,match,operation", "filtered,match,before",
             "serial,match,schema", "serial,secondary,time", "serial,payload,time",
             "serial,match,clock", "forked,match,calendar", "serial,match,whole-row",
-            "forked,match,time-with-clock-payload", "serial,payload,clock"})
+            "forked,match,time-with-clock-payload", "serial,payload,clock",
+            "filtered,match,clock", "filtered,secondary,clock", "filtered,payload,clock"})
     void aComputedOldKeyRequiresItsOriginalInputs(String path, String use, String dependency) throws Exception {
         var fixture = new Fixture();
         WRITES.set(0);
@@ -806,8 +808,8 @@ class SourceKeyMovePreflightTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void selectedAndLegacyTargetsReceiveTheirOwnFilterVisibilityTransitions(boolean missingEarlierImage) throws Exception {
+    @CsvSource({"false,false", "true,false", "false,true"})
+    void selectedAndLegacyTargetsReceiveTheirOwnFilterVisibilityTransitions(boolean missingEarlierImage, boolean clockPayload) throws Exception {
         var fixture = new Fixture();
         FILTERED_WRITES.clear();
         filteredWritesDone = new CompletableFuture<>();
@@ -825,14 +827,23 @@ class SourceKeyMovePreflightTest {
         var source = fixture.source(List.of("id"), rows);
         var firstFilter = Step.inline("first-filter", FromClause.list(FromRef.literal("input")),
                 new TransformBody.Filter(missingEarlierImage ? "true" : "op == 'd' ? before.first : after.first"), null);
+        var mapped = new LinkedHashMap<String, FieldRule>();
+        mapped.put("external_id", FieldRule.rename("order_no"));
+        mapped.put("derived", FieldRule.computed("after.order_no * 10"));
+        if (clockPayload) mapped.put("audit_clock", FieldRule.computed("now().getFullYear()"));
         var map = Step.inline("map", FromClause.list(FromRef.literal("first-filter")),
-                new TransformBody.MapProjection(Map.of("external_id", FieldRule.rename("order_no"),
-                        "derived", FieldRule.computed("after.order_no * 10"))), null);
-        var finalFilter = Step.inline("final-filter", FromClause.list(FromRef.literal("map")),
+                new TransformBody.MapProjection(mapped), null);
+        var stages = new ArrayList<Step>(List.of(firstFilter, map));
+        if (clockPayload) {
+            stages.add(Step.inline("audit", FromClause.list(FromRef.literal("map")), new TransformBody.MapProjection(
+                    Map.of("next_year", FieldRule.computed("after.audit_clock + 1"))), null));
+        }
+        var finalFilter = Step.inline("final-filter", FromClause.list(FromRef.literal(stages.getLast().id())),
                 new TransformBody.Filter(missingEarlierImage ? "true"
                         : "op == 'd' ? before.second : op == 'u' && after.second"), null);
+        stages.add(finalFilter);
         var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")),
-                List.of(firstFilter, map, finalFilter), null,
+                stages, null,
                 new ServeBlock.Inline(null, FromClause.list(FromRef.literal("final-filter")),
                         List.of(new SyncElement("legacy", "target", null, null, null),
                                 new SyncElement("selected", "other_target", null, null, null)), null, null), null, null);
@@ -858,6 +869,10 @@ class SourceKeyMovePreflightTest {
                     .containsExactly("1:INSERT", "3:UPDATE", "4:DELETE", "6:DELETE", "7:UPDATE");
             assertThat(selected).allSatisfy(row -> assertThat(row.position().token()).isEqualTo("p" + row.ts()));
             assertThat(selected.getFirst().before()).isNull();
+            if (clockPayload) {
+                var written = selected.getFirst().after();
+                assertThat(((Number) written.get("next_year")).longValue()).isEqualTo(((Number) written.get("audit_clock")).longValue() + 1);
+            }
             assertThat(selected.getFirst().after()).containsEntry("external_id", 11L);
             assertThat(selected.get(1).before()).containsEntry("external_id", 30L).containsEntry("derived", 300L);
             assertThat(selected.get(1).after()).containsEntry("external_id", 31L).containsEntry("derived", 310L);

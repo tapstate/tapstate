@@ -633,7 +633,8 @@ public final class PipelineDagBuilder {
                 connect(dag, verticesOf(input, byKey), vertex, outboundOrdinal, inboundOrdinal, shape);
                 projected.add(branch);
                 sourceBranches.computeIfAbsent(path.source(), ignored -> new ArrayList<>())
-                        .add(path.preflight(sink.name(), targets, port, shape.isNative(sink.name()), coordination));
+                        .add(path.preflight(sink.name(), targets, path.admissionFactory(sink.name(), bindings.transformPorts(), targets, port),
+                                shape.isNative(sink.name()), coordination));
             }
             wired.add(new SinkNode(sink.name(), List.copyOf(projected), sink.writers(), sink.batch(), coordination, sink.group()));
         }

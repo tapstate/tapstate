@@ -28,17 +28,29 @@ final class SelectedFilterBranches {
 
     private SelectedFilterBranches() {}
 
-    record Path(String source, List<Step.Inline> steps) {
+    record Path(String source, List<Step.Inline> steps, SelectedMapAdmission admission) {
         boolean filtersRows() {
             return steps.stream().anyMatch(step -> step.body() instanceof TransformBody.Filter);
         }
 
         SupplierEx<TransformPort> factory(String sink, Function<Step, SupplierEx<? extends TransformPort>> bind,
                 Map<String, SinkTarget> targets) {
-            var factories = steps.stream().map(step -> new Stage(bind.apply(step),
+            return factory(sink, bind, targets, steps);
+        }
+
+        private SupplierEx<TransformPort> factory(String sink, Function<Step, SupplierEx<? extends TransformPort>> bind,
+                Map<String, SinkTarget> targets, List<Step.Inline> program) {
+            var factories = program.stream().map(step -> new Stage(bind.apply(step),
                     step.body() instanceof TransformBody.Filter,
                     step.body() instanceof TransformBody.MapProjection map && map.softDelete() != null)).toList();
             return () -> new Projection(sink, factories, targets);
+        }
+
+        SupplierEx<TransformPort> admissionFactory(String sink, Function<Step, SupplierEx<? extends TransformPort>> bind,
+                Map<String, SinkTarget> targets, SupplierEx<TransformPort> full) {
+            // A mixed sink may also use a legacy stream's physical claims. Preserve its authored input.
+            return admission == null || targets.values().stream().anyMatch(target -> !target.explicitMatchFields())
+                    ? full : factory(sink, bind, targets, admission.steps());
         }
 
         SourceTarget preflight(String sink, Map<String, SinkTarget> targets, SupplierEx<TransformPort> port,
@@ -50,7 +62,7 @@ final class SelectedFilterBranches {
             var partitionCheck = rowPartitioned && coordination == null ? RoutingKeys.forSink(sink, targets, false) : null;
             var computedInputs = coordination == null ? Map.<String, EarlierInputs>of() : earlierComputedInputs();
             return new SourceTarget(sink, targets, port, partitionCheck, coordination, filtersRows(),
-                    Map.copyOf(keyInputs), computedInputs);
+                    Map.copyOf(keyInputs), computedInputs, admission == null ? Set.of() : admission.omitted());
         }
 
         private EarlierInputs earlierInputs(List<String> targetColumns, boolean computedOnly) {
@@ -93,39 +105,48 @@ final class SelectedFilterBranches {
             Map<String, Step.Inline> steps, ExecutionShape shape) {
         var paths = new ArrayList<Path>();
         var sources = new LinkedHashSet<String>();
+        var expressions = new java.util.HashMap<String, RowExpressions.RowInputs>();
+        Function<String, RowExpressions.RowInputs> analyze = expr -> expressions.computeIfAbsent(expr, RowExpressions::rowInputs);
         for (String input : upstream) {
-            if (!collect(dag, input, rawSources, steps, shape, List.of(), sources, paths)) return List.of();
+            if (!collect(dag, input, rawSources, steps, shape, List.of(), sources, paths, analyze)) return List.of();
         }
         return paths.stream().anyMatch(path -> !path.steps().isEmpty()) ? List.copyOf(paths) : List.of();
     }
 
     private static boolean collect(DAG dag, String vertex, Set<String> rawSources, Map<String, Step.Inline> steps,
-            ExecutionShape shape, List<Step.Inline> downstream, Set<String> sources, List<Path> paths) {
+            ExecutionShape shape, List<Step.Inline> downstream, Set<String> sources, List<Path> paths,
+            Function<String, RowExpressions.RowInputs> analyze) {
         if (rawSources.contains(vertex)) {
             if (!sources.add(vertex)) return false;
-            paths.add(new Path(vertex, List.copyOf(downstream)));
+            SelectedMapAdmission admission = null;
+            if (downstream.stream().anyMatch(step -> !replayable(step.body(), analyze))) {
+                if (downstream.stream().noneMatch(step -> step.body() instanceof TransformBody.Filter)) return false;
+                admission = SelectedMapAdmission.forFilteredPath(downstream, analyze);
+                if (admission == null) return false;
+            }
+            paths.add(new Path(vertex, List.copyOf(downstream), admission));
             return true;
         }
         var step = steps.get(vertex);
         if (step == null || shape.isNative(vertex)) return false;
         List<Step.Inline> path = downstream;
         if (!(step.body() instanceof TransformBody.Union)) {
-            if (!replayable(step.body())) return false;
+            if (!(step.body() instanceof TransformBody.MapProjection || step.body() instanceof TransformBody.Filter)) return false;
             path = new ArrayList<>(downstream);
             path.addFirst(step);
         }
         for (var edge : dag.getInboundEdges(vertex)) {
-            if (!collect(dag, edge.getSourceName(), rawSources, steps, shape, path, sources, paths)) return false;
+            if (!collect(dag, edge.getSourceName(), rawSources, steps, shape, path, sources, paths, analyze)) return false;
         }
         return true;
     }
 
-    private static boolean replayable(TransformBody body) {
+    private static boolean replayable(TransformBody body, Function<String, RowExpressions.RowInputs> analyze) {
         return switch (body) {
-            case TransformBody.Filter filter -> RowExpressions.supportsImageReplay(filter.expr());
+            case TransformBody.Filter filter -> analyze.apply(filter.expr()).supportsImageReplay();
             case TransformBody.MapProjection map -> map.fields().values().stream().noneMatch(rule ->
                     rule instanceof FieldRule.Computed computed
-                            && !RowExpressions.supportsImageReplay(computed.celExpr()));
+                            && !analyze.apply(computed.celExpr()).supportsImageReplay());
             default -> false;
         };
     }
@@ -211,13 +232,27 @@ final class SelectedFilterBranches {
 
     record SourceTarget(String sink, Map<String, SinkTarget> targets, SupplierEx<TransformPort> factory,
             FunctionEx<Object, Object> partitionCheck, SourcePreflightStart.Target coordination,
-            boolean filtersRows, Map<String, EarlierInputs> earlierKeyInputs, Map<String, EarlierInputs> earlierComputedInputs)
+            boolean filtersRows, Map<String, EarlierInputs> earlierKeyInputs, Map<String, EarlierInputs> earlierComputedInputs, Set<String> omitted)
             implements Serializable {}
 
     record PreparedTarget(SourceTarget target, Map<String, SinkLaneClaims> claims,
-            Map<String, EarlierInputs> earlierKeyInputs) implements Serializable {
+            Map<String, EarlierInputs> earlierKeyInputs, Map<String, List<String>> unavailableKeys) implements Serializable {
         PreparedTarget(SourceTarget target, Map<String, SinkLaneClaims> claims) {
-            this(target, claims, requiredEarlierInputs(target, claims));
+            this(target, claims, requiredEarlierInputs(target, claims), unavailableKeys(target, claims));
+        }
+
+        private static Map<String, List<String>> unavailableKeys(SourceTarget target, Map<String, SinkLaneClaims> claims) {
+            if (target.omitted().isEmpty()) return Map.of();
+            var result = new LinkedHashMap<String, List<String>>();
+            target.targets().forEach((stream, sink) -> {
+                if (!sink.explicitMatchFields()) return;
+                var keys = new LinkedHashSet<>(sink.keyColumns());
+                var claim = claims.get(stream);
+                if (claim != null) claim.secondaryKeys().forEach(keys::addAll);
+                keys.retainAll(target.omitted());
+                if (!keys.isEmpty()) result.put(stream, List.copyOf(keys));
+            });
+            return Map.copyOf(result);
         }
 
         private static Map<String, EarlierInputs> requiredEarlierInputs(SourceTarget target, Map<String, SinkLaneClaims> claims) {
@@ -278,6 +313,11 @@ final class SelectedFilterBranches {
                     ports.set(i, port);
                 }
                 for (var output : port.transform(row)) {
+                    var unavailable = branch.unavailableKeys().get(row.src());
+                    if (unavailable != null) {
+                        branch.inputsOf(row).requireBefore(row, target.sink());
+                        throw SelectedFilterSourceImages.missingEarlierImage(row, target.sink(), unavailable);
+                    }
                     if (target.filtersRows() && output.before() != null) {
                         branch.inputsOf(row).requireBefore(row, target.sink());
                     }

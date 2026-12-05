@@ -139,7 +139,7 @@ final class SelectedFilterSourceImages {
         }
     }
 
-    private static TapstateException missingEarlierImage(Envelope row, String node, List<String> columns) {
+    static TapstateException missingEarlierImage(Envelope row, String node, List<String> columns) {
         return new TapstateException(EngineError.ROUTING_KEY_MISSING,
                 Map.of("node", node, "stream", row.src(), "columns", String.join(", ", columns)), null);
     }
