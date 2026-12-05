@@ -1,868 +1,694 @@
 {
   "cases": {
-    "aggregate.backlog.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "observed_whole_case_seconds": 251.073,
-      "seconds": 374,
-      "workload_sha256": "96f42d04e6bb564e0b78f7ab6cbbc312919cf836624782368d21bbb779bc733f"
-    },
-    "aggregate.live.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
+    "aggregate.backlog.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 1293,
-        "qualification_case": "filter.live.basic.standard",
-        "qualification_estimate_seconds": 324,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 990
+        "reference_case": "aggregate.backlog.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1115
       },
-      "seconds": 1677,
-      "workload_sha256": "d68c72a75059235e956fd124d430861767dc6781a29d3d973e20712a968a50ff"
+      "seconds": 1454,
+      "workload_sha256": "0e68d871406812854486bcd71dc2681ef5683f5d91d3ae1d56555216d66be426"
     },
-    "aggregate.snapshot.basic.large@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44876206343",
+    "aggregate.live.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 306.073,
-        "qualification_case": "filter.snapshot.basic.large",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "join.snapshot.basic.large@1",
-        "representative_whole_case_seconds": 306.073,
-        "scheduled_window_seconds": 0
+        "reference_case": "aggregate.live.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1132
+      },
+      "seconds": 1475,
+      "workload_sha256": "1dae8ac3a7c3c7b5ac90394eda1ce88e8ec02509bd716bb8dbfce65ed92eaa78"
+    },
+    "aggregate.snapshot.basic.large@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "aggregate.snapshot.basic.large@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 184
+      },
+      "seconds": 289,
+      "workload_sha256": "00b6c59db84f3e5ff96c1ce4b3573a9ae61116d766615cca2b65396b95362cc4"
+    },
+    "aggregate.snapshot.basic.small@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "aggregate.snapshot.basic.small@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 190
+      },
+      "seconds": 297,
+      "workload_sha256": "d90f89e1c4a1c73eedadb308c18f14cefd86d827e19ed383a2ee8003f3051607"
+    },
+    "aggregate.snapshot.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "aggregate.snapshot.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 291
+      },
+      "seconds": 423,
+      "workload_sha256": "66af9239314e362509051b300852a4cf04d30a52e80ba430353f568f2f2e33fb"
+    },
+    "aggregate.snapshot.basic.wide@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "aggregate.snapshot.basic.wide@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 200
+      },
+      "seconds": 310,
+      "workload_sha256": "dec92c3df8f322549d1a0be49b5d370e7543123aaebde5f14d2ab7af01709ff1"
+    },
+    "copy.backlog.fixed-iud.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "copy.backlog.fixed-iud.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1088
+      },
+      "seconds": 1420,
+      "workload_sha256": "4b9a0fb851aa378c28e6f29daeac2f44e7266d3c262c9b62792525f84f3bf025"
+    },
+    "copy.live.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "copy.live.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1104
+      },
+      "seconds": 1440,
+      "workload_sha256": "b41681484ce671828ed272ec9f7b3c692382f72664952723de2e4feedbeb1a43"
+    },
+    "copy.live.handoff.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "copy.live.handoff.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1209
+      },
+      "seconds": 1571,
+      "workload_sha256": "73f28d3eddc35bb4186963439b92d436145c36fd020beae375c5239533edea72"
+    },
+    "copy.live.slow-target.large@3": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "copy.live.slow-target.large@2",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 2404
+      },
+      "seconds": 3065,
+      "workload_sha256": "1181eb6ba670af13b5637225b6e14337cc43925a7be5326eeed91b1caa65ff47"
+    },
+    "copy.snapshot.basic.large@3": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "copy.snapshot.basic.large@2",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 350
+      },
+      "seconds": 498,
+      "workload_sha256": "a57b6d3884e513ca762b7cb2a77a5762bcfa3fbcf00c6f192b1a862968e6d1fd"
+    },
+    "copy.snapshot.basic.small@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "copy.snapshot.basic.small@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1185
+      },
+      "seconds": 1542,
+      "workload_sha256": "8864b5348d560d68ca8eb8bf49bacbce979fa8e6fe542f9d57a0b1ca5104d4eb"
+    },
+    "copy.snapshot.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "copy.snapshot.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 323
+      },
+      "seconds": 464,
+      "workload_sha256": "4444bbe5be1e5f2fd9690270970fc3f59ebac7460b89ffd046f9885724b8f322"
+    },
+    "copy.snapshot.basic.wide@3": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "copy.snapshot.basic.wide@2",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 624
+      },
+      "seconds": 839,
+      "workload_sha256": "00899c77b34117ec26669543eec24256d7293059e3c25e09989ca2ac5d0a104a"
+    },
+    "copy.snapshot.dummy-baseline.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "copy.snapshot.dummy-baseline.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1032
+      },
+      "seconds": 1350,
+      "workload_sha256": "d079d2bfa319ac92a4a3ca3b203b2b8f0fddc08228f7b4e0480a82ffcf20931b"
+    },
+    "filter.backlog.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "filter.backlog.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1089
+      },
+      "seconds": 1421,
+      "workload_sha256": "a1313795088185673eb1a5e78f81c7004b7bb9d5f116ec9b3a3423711aed5b7a"
+    },
+    "filter.live.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "filter.live.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1101
+      },
+      "seconds": 1436,
+      "workload_sha256": "2743c74a095d84c091916fe31e80c44a3b33802548b3863fff6b30934f1c10e0"
+    },
+    "filter.snapshot.basic.large@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "filter.snapshot.basic.large@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 394
+      },
+      "seconds": 553,
+      "workload_sha256": "e7b840135d257a2b8ca5deb0fc2e98b08d59483d81bc683eedc3b8ee55479d79"
+    },
+    "filter.snapshot.basic.small@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "filter.snapshot.basic.small@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 919
+      },
+      "seconds": 1209,
+      "workload_sha256": "61127eb4a36358358de8d80bd7e3c72ea8516d74a21fa3f530f482caedd6f304"
+    },
+    "filter.snapshot.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "filter.snapshot.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 745
+      },
+      "seconds": 991,
+      "workload_sha256": "86c469d71f5828f126971fb04ea770f7b580bd93d82c9c9cbfeeace1eb94fccd"
+    },
+    "filter.snapshot.basic.wide@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "filter.snapshot.basic.wide@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 390
+      },
+      "seconds": 547,
+      "workload_sha256": "065b20cd238152b33ed24dd051be6842026aa9865eaf7f8f82010ced0dc7f029"
+    },
+    "join.backlog.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "join.backlog.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1378
+      },
+      "seconds": 1783,
+      "workload_sha256": "f76dc9a958ca4bbe3ff054d2cce05b306413d019f4557a11bdc057567e7830f1"
+    },
+    "join.backlog.composite-key.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "join.backlog.composite-key.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1461
+      },
+      "seconds": 1886,
+      "workload_sha256": "1e839b9b0460a381933f4eadee73fcf8c7bdd7a0a0da412e0a705e2b5de6cce4"
+    },
+    "join.backlog.rekey.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "join.backlog.rekey.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1405
+      },
+      "seconds": 1816,
+      "workload_sha256": "e6623e39487c296543ed1f05202bc6a5500bc95e0f99de95282ed1b57719b93f"
+    },
+    "join.lifecycle.release.standard@3": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "join.lifecycle.release.standard@2",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1270
+      },
+      "seconds": 1647,
+      "workload_sha256": "f087881a5c73e936e2f2dc4dad48a2182f7690fa73340caac54d238a15f73e0d"
+    },
+    "join.live.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "join.live.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1348
+      },
+      "seconds": 1744,
+      "workload_sha256": "a40fb9b6679bff1fdd38573d023bfd4f98cbe8a1f5ec7535f0ea42f7347e385b"
+    },
+    "join.live.hot-update.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "join.live.hot-update.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 5453
+      },
+      "seconds": 6876,
+      "workload_sha256": "fb08b788f014ea7f7e156b9ff23a4e3e3850fc82a105821ee19551f437a6698e"
+    },
+    "join.live.hot-update.wide@3": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "join.live.hot-update.wide@2",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 4713
+      },
+      "seconds": 5951,
+      "workload_sha256": "20e2fa659c7a922b7b2f8e1996604b3be68863b96530e14cdf22b7ba028b0a37"
+    },
+    "join.live.late-dimension.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "join.live.late-dimension.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 661
+      },
+      "seconds": 886,
+      "workload_sha256": "b816e51d70ef86f62c6d0e4edc1196e1412620b2d23893d61f90eea18f7e56d1"
+    },
+    "join.live.steady-state.standard@3": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "join.live.steady-state.standard@2",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1458
+      },
+      "seconds": 1883,
+      "workload_sha256": "720e22470808c7cc706f4fb5a3dcdb2dd0f407a2304a2626c4a68e6a7b5ac3fc"
+    },
+    "join.snapshot.basic.large@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "join.snapshot.basic.large@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 602
+      },
+      "seconds": 813,
+      "workload_sha256": "6a60c4bd876a87dc89f008b82f00635bcc06929955beb57a2cff339a6e3486dd"
+    },
+    "join.snapshot.basic.small@2": {
+      "evidence": "https://github.com/tapstate/tapstate/issues/1352",
+      "projection": {
+        "reference_case": "join.snapshot.basic.small@1",
+        "reference_repeats": 0,
+        "before_hosted_headroom_seconds": 3600
+      },
+      "seconds": 4560,
+      "workload_sha256": "a94d1f8b94543bb2a4eac319557d898721612bd454fef8f03eada985a2658a41"
+    },
+    "join.snapshot.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/issues/1352",
+      "projection": {
+        "reference_case": "join.snapshot.basic.standard@1",
+        "reference_repeats": 0,
+        "before_hosted_headroom_seconds": 3600
+      },
+      "seconds": 4560,
+      "workload_sha256": "6bbd86800d04b200b83021d873f18299252655f6f02f5283d07d1466734e2fa2"
+    },
+    "join.snapshot.basic.wide@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "join.snapshot.basic.wide@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1643
+      },
+      "seconds": 2113,
+      "workload_sha256": "4a0787314a9e25a1adfc941194c254bed0a4d6d67d5858cb8ca53796f458687e"
+    },
+    "js.backlog.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "js.backlog.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1102
+      },
+      "seconds": 1438,
+      "workload_sha256": "817a1d4ab3f40eb66c9672381d77e110d1d6837d5058c95c9d5213cd03fe9b9c"
+    },
+    "js.live.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "js.live.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1119
+      },
+      "seconds": 1459,
+      "workload_sha256": "dcf1f65bb601ca1ba15f503447162e952ca65c1356ef3bc4d2bb48ed69b3620d"
+    },
+    "js.snapshot.basic.large@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "js.snapshot.basic.large@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 406
+      },
+      "seconds": 567,
+      "workload_sha256": "ceb372f290eabda344bb83d258f50657ad59b4b73b38fbd268170397874979ab"
+    },
+    "js.snapshot.basic.small@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "js.snapshot.basic.small@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 857
+      },
+      "seconds": 1132,
+      "workload_sha256": "a9f5177d6ece55d8e797975bce0995f62b23f8bc49feb45e8410f2be73a2afba"
+    },
+    "js.snapshot.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "js.snapshot.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1033
+      },
+      "seconds": 1351,
+      "workload_sha256": "3aef95f9f4942ba46da2b4840e48ba458015a72586ede83afc583c09c3876bd0"
+    },
+    "js.snapshot.basic.wide@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "js.snapshot.basic.wide@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 509
+      },
+      "seconds": 696,
+      "workload_sha256": "9913a453585afbb8f9337b82aa3b349ae44928c69f8912b29e82962c0747ade7"
+    },
+    "map.backlog.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "map.backlog.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1090
+      },
+      "seconds": 1423,
+      "workload_sha256": "4b256ea3cf9a9ac787812aee08254d4e849f296d6f17f60b44f79f3fd60babe4"
+    },
+    "map.live.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "map.live.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1125
+      },
+      "seconds": 1466,
+      "workload_sha256": "4e5648144d2eda4f5a2e1cd6ecf662a44c7e468443a0fac5186bfb6c4aedf945"
+    },
+    "map.snapshot.basic.large@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "map.snapshot.basic.large@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 392
+      },
+      "seconds": 550,
+      "workload_sha256": "cd6dc47ace367df8a7764c4a36139dbd71431e53ea5d7a97f9f193c8cd027d32"
+    },
+    "map.snapshot.basic.small@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "map.snapshot.basic.small@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 682
+      },
+      "seconds": 912,
+      "workload_sha256": "2ea0c72c6c1ca7a16e0ac7f85bb07b3740e1adcc2f5f85aa3512bf87c4940b74"
+    },
+    "map.snapshot.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "map.snapshot.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 844
+      },
+      "seconds": 1114,
+      "workload_sha256": "93e2dcdc6e44b9dea3fd6ff6f3bcd88cfb92699102ad13dae42652615263c799"
+    },
+    "map.snapshot.basic.wide@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "map.snapshot.basic.wide@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 363
+      },
+      "seconds": 514,
+      "workload_sha256": "7c89f145834c69b70a5186d5867b2ad6cd53a23ece69bee7e4ea0ef2855290cb"
+    },
+    "mixed.snapshot.double-map.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "mixed.snapshot.double-map.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1067
+      },
+      "seconds": 1394,
+      "workload_sha256": "cd3ae49ba3c05ed7a025d6c182b31d53e648843166e23cfd7c78b1da4c270bee"
+    },
+    "nest.backlog.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "nest.backlog.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1123
+      },
+      "seconds": 1463,
+      "workload_sha256": "782ff9cc87ae1cbcfa6f4d068922bb52e9c4f761bbf811aad79e6bd7c84c3e87"
+    },
+    "nest.live.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "nest.live.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1136
+      },
+      "seconds": 1480,
+      "workload_sha256": "4d89704efa9661875bb8d103a8bcde9f312ccd905ea989b0a496bdf0105edc13"
+    },
+    "nest.live.child-update.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "nest.live.child-update.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 2412
+      },
+      "seconds": 3075,
+      "workload_sha256": "c7d853e3409e4e2b9a980707194477f4f7f2af5a5eca6f63371e7bae9be77b26"
+    },
+    "nest.live.customer360.sustained@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "nest.live.customer360.sustained@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 3054
+      },
+      "seconds": 3877,
+      "workload_sha256": "6bad5968f0a44ad9f88e4e4a43e389c7c0f714dc28d3aa08b34530798d82b116"
+    },
+    "nest.snapshot.banking.deep@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "nest.snapshot.banking.deep@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1862
+      },
+      "seconds": 2387,
+      "workload_sha256": "500d69e74f86f92df4e908d16657457efe56b638b27b83ea6e14fac425e2ed8b"
+    },
+    "nest.snapshot.basic.large@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
+      "projection": {
+        "reference_case": "nest.snapshot.basic.large@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 306
       },
       "seconds": 443,
-      "workload_sha256": "1cb36d9539786795835a0a8ad1e3933c7df8cb739d9d661b18850377abda46bb"
+      "workload_sha256": "919bd1b74a8c9611c0192962ceed74f199214541a5d203b742f5d9c4ba84c21f"
     },
-    "aggregate.snapshot.basic.small@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44876206343",
-      "observed_whole_case_seconds": 97.12,
-      "seconds": 182,
-      "workload_sha256": "f8cf392d52f7dba7698ea1535bb10052550912937b7bf43bfeb12830a252132b"
-    },
-    "aggregate.snapshot.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
+    "nest.snapshot.basic.small@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 246,
-        "qualification_case": "filter.snapshot.basic.standard",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "map.snapshot.basic.standard@1",
-        "representative_whole_case_seconds": 157.72,
-        "scheduled_window_seconds": 0
+        "reference_case": "nest.snapshot.basic.small@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 376
       },
-      "seconds": 368,
-      "workload_sha256": "8f8b3021afdfbfe4935202d954dd3e6632cff3eea38436cccaae97490dfb2b9f"
+      "seconds": 530,
+      "workload_sha256": "af8af5eb7a8a5d505e8bef5e5a112e4fdba141cdd406c64e474229f431b0db97"
     },
-    "aggregate.snapshot.basic.wide@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
+    "nest.snapshot.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 353.466,
-        "qualification_case": "filter.snapshot.basic.wide",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "nest.snapshot.fanout.wide@2",
-        "representative_whole_case_seconds": 353.466,
-        "scheduled_window_seconds": 0
+        "reference_case": "nest.snapshot.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 543
       },
-      "seconds": 502,
-      "workload_sha256": "0a6d82aa8024ac082508c07f4022f8b501e9e435940febe7f7e4e58a80ceb10c"
+      "seconds": 738,
+      "workload_sha256": "863c78a1e29c833ed3562806a51ff4ac84f780d30f22fe7c385de78c244b52ca"
     },
-    "copy.backlog.fixed-iud.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "observed_whole_case_seconds": 220.869,
-      "seconds": 337,
-      "workload_sha256": "db643bad6ddc4cffb19bd07b1b816ff408f85f6b2c215ab8aada2598a943d6f8"
-    },
-    "copy.live.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
+    "nest.snapshot.basic.wide@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 1156,
-        "qualification_case": "copy.live.basic.standard",
-        "qualification_estimate_seconds": 187,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 990
+        "reference_case": "nest.snapshot.basic.wide@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 234
       },
-      "same_workload_sample": {
-        "elapsed_seconds": 1127.99,
-        "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-        "repeat_statuses": [
-          "completed",
-          "measurement-incomplete",
-          "completed"
-        ]
-      },
-      "seconds": 1505,
-      "workload_sha256": "ed9e2f90f45cab4abf4464c59305ffd8307300cf45eb09d288e4000b2cfd2763"
+      "seconds": 352,
+      "workload_sha256": "9e0e2e49ba0734a0ac769d056133f151c17429c20186b2a18916e723d51f1969"
     },
-    "copy.live.handoff.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
+    "nest.snapshot.fanout.wide@3": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 1293,
-        "qualification_case": "copy.live.handoff.standard",
-        "qualification_estimate_seconds": 324,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 990
+        "reference_case": "nest.snapshot.fanout.wide@2",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 744
       },
-      "seconds": 1677,
-      "workload_sha256": "790fea86c0bc287dc8b2f50c9231b38d5e0cebed5392a9a362e6c72ede0b6514"
+      "seconds": 990,
+      "workload_sha256": "04d5e39202a4d6083791789e2812902e4e62a25d0219d44b4662d2fb2e887368"
     },
-    "copy.live.slow-target.large@2": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
+    "union.backlog.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 2386,
-        "qualification_case": "copy.live.slow-target.large",
-        "qualification_estimate_seconds": 448,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 1980
+        "reference_case": "union.backlog.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1101
       },
-      "seconds": 3043,
-      "workload_sha256": "58606c2cdc5861ba9a3c81dfbf55d74a5e08cc1db23ca86da84bb03c296d39dc"
+      "seconds": 1436,
+      "workload_sha256": "b3c805dff0b15a6b5f8f55a8894a7c8917b54b4c8a9eb5ed4e31f61656095812"
     },
-    "copy.snapshot.basic.large@2": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44876206343",
+    "union.live.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 306.073,
-        "qualification_case": "copy.snapshot.basic.large",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "join.snapshot.basic.large@1",
-        "representative_whole_case_seconds": 306.073,
-        "scheduled_window_seconds": 0
+        "reference_case": "union.live.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1101
       },
-      "seconds": 443,
-      "workload_sha256": "9dabec1f0447c46ebf4058115664618552b22b10ff6926f366e324ea3ecfb1b7"
+      "seconds": 1436,
+      "workload_sha256": "e917b548433490281f78b1ad686803c44a14086fd5788917d272100801c33ae2"
     },
-    "copy.snapshot.basic.small@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
+    "union.snapshot.basic.large@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 246,
-        "qualification_case": "copy.snapshot.basic.small",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "filter.snapshot.basic.small@1",
-        "representative_whole_case_seconds": 111.359,
-        "scheduled_window_seconds": 0
+        "reference_case": "union.snapshot.basic.large@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 387
       },
-      "seconds": 368,
-      "workload_sha256": "f0b112998387818eef4477e3e5e0e112a1801ef13dea7c926616678a70ac71c4"
+      "seconds": 544,
+      "workload_sha256": "0c6f4888fe6430c69ebeb3de066dc9ef172f0243f977f9374b74454a5796e0eb"
     },
-    "copy.snapshot.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "observed_whole_case_seconds": 98.158,
-      "seconds": 183,
-      "workload_sha256": "28a8438ce7b0f45ba347504e491c918b26ff7177a43ea6b314ccebddb1036722"
-    },
-    "copy.snapshot.basic.wide@2": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
+    "union.snapshot.basic.small@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 353.466,
-        "qualification_case": "copy.snapshot.basic.wide",
-        "qualification_estimate_seconds": 164,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "nest.snapshot.fanout.wide@2",
-        "representative_whole_case_seconds": 353.466,
-        "scheduled_window_seconds": 0
+        "reference_case": "union.snapshot.basic.small@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 772
       },
-      "seconds": 502,
-      "workload_sha256": "de1cacf261d94e3839148b5bcaf0ad7601b877136867c98a97accd3ec42db2db"
+      "seconds": 1025,
+      "workload_sha256": "475e07c119ad0e203647b4979d85e51869fbb28e07dac55f7b13a16ef68d3e0f"
     },
-    "copy.snapshot.dummy-baseline.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "observed_whole_case_seconds": 142.178,
-      "seconds": 238,
-      "workload_sha256": "b3aa2dded550a7796d06bb13c2ec0b6d2bbd595870c7fd1c096e71d2d8ab6abe"
-    },
-    "filter.backlog.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
+    "union.snapshot.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 251.073,
-        "qualification_case": "filter.backlog.basic.standard",
-        "qualification_estimate_seconds": 200,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "aggregate.backlog.basic.standard@1",
-        "representative_whole_case_seconds": 251.073,
-        "scheduled_window_seconds": 0
+        "reference_case": "union.snapshot.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1167
       },
-      "seconds": 374,
-      "workload_sha256": "fe3bf8d0d9a50a5599810cda5e3f12bd4a82d09ccc62c43d0ca260a4eef357a0"
+      "seconds": 1518,
+      "workload_sha256": "c0501714a7f30b8375fd0e4b2af047c532e0ec48b714b51c1a13e4a8c1c583b2"
     },
-    "filter.live.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
+    "union.snapshot.basic.wide@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 1293,
-        "qualification_case": "filter.live.basic.standard",
-        "qualification_estimate_seconds": 324,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 990
+        "reference_case": "union.snapshot.basic.wide@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 619
       },
-      "seconds": 1677,
-      "workload_sha256": "dbb7734da07411a0281fa8d6e34560f7c5809b7929c3424a042021342e5d5ac2"
+      "seconds": 834,
+      "workload_sha256": "7b5a2e0f10bbb68a36d519785596bd7b5bf6077456fde1be656de74d614c8885"
     },
-    "filter.snapshot.basic.large@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44876206343",
+    "unwind.backlog.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 306.073,
-        "qualification_case": "filter.snapshot.basic.large",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "join.snapshot.basic.large@1",
-        "representative_whole_case_seconds": 306.073,
-        "scheduled_window_seconds": 0
+        "reference_case": "unwind.backlog.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1149
       },
-      "seconds": 443,
-      "workload_sha256": "665a99e66bf423adbc1ae18fa8271772d35b8d1ab0b147fee1fd186889fb2daf"
+      "seconds": 1496,
+      "workload_sha256": "ad568e894b041e3cdb7b7a3a2c2f604e18bea6d21df89ed7cb1f0d5f725530a2"
     },
-    "filter.snapshot.basic.small@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "observed_whole_case_seconds": 111.359,
-      "seconds": 200,
-      "workload_sha256": "62dc55eba13eededfd8d71f0e8588a8cdf4c2a2cf79815203e08a5d2e744bb33"
-    },
-    "filter.snapshot.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
+    "unwind.live.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 246,
-        "qualification_case": "filter.snapshot.basic.standard",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "map.snapshot.basic.standard@1",
-        "representative_whole_case_seconds": 157.72,
-        "scheduled_window_seconds": 0
+        "reference_case": "unwind.live.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1146
       },
-      "seconds": 368,
-      "workload_sha256": "191182d627213dc1220c13df962cf6b30ffd70a3edb1466afe7045cd169238b1"
+      "seconds": 1492,
+      "workload_sha256": "bf94f9766ab64c024ebdd4a63f85d4516733211176cabd879855c8b1e4300dcc"
     },
-    "filter.snapshot.basic.wide@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
+    "unwind.snapshot.basic.large@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 353.466,
-        "qualification_case": "filter.snapshot.basic.wide",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "nest.snapshot.fanout.wide@2",
-        "representative_whole_case_seconds": 353.466,
-        "scheduled_window_seconds": 0
+        "reference_case": "unwind.snapshot.basic.large@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 671
       },
-      "seconds": 502,
-      "workload_sha256": "8dcca32653c6112d6ac7cd14366ffcb7bc7d1829a1d729d9b58646c7a3171f30"
+      "seconds": 898,
+      "workload_sha256": "3853209abe20b3d19b744a1577172738af7cf770d4467a16f41b919681a66cb9"
     },
-    "join.backlog.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
+    "unwind.snapshot.basic.small@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "before_hosted_headroom_seconds": 251.073,
-        "qualification_case": "join.backlog.basic.standard",
-        "qualification_estimate_seconds": 186,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "aggregate.backlog.basic.standard@1",
-        "representative_whole_case_seconds": 251.073,
-        "scheduled_window_seconds": 0
+        "reference_case": "unwind.snapshot.basic.small@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 1074
       },
-      "seconds": 374,
-      "workload_sha256": "52fdcd91aa93211a7e74509913e90fd8b0bd4893c4048508c2b5954936932171"
+      "seconds": 1402,
+      "workload_sha256": "566c20386c382496a5b1428a3f7b754785fc9686b5e0c915af57d3e8c1b72831"
     },
-    "join.backlog.composite-key.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/46446147991/attempts/1",
+    "unwind.snapshot.basic.standard@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "basis": "Conservative allowance for three new Join repeats, pending a same-workload hosted measurement.",
-        "before_hosted_headroom_seconds": 1200,
-        "representative_case": "join.backlog.basic.standard@1",
-        "scheduled_window_seconds": 0
+        "reference_case": "unwind.snapshot.basic.standard@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 2316
       },
-      "seconds": 1560,
-      "workload_sha256": "edd0b6e352155aeb22b2a3175c698793ada0620b56e4892255112e01a3f585a3"
+      "seconds": 2954,
+      "workload_sha256": "f33d1768120f6f0fb8e70074edb27314f0f6243de545c4bbda32e3de578b63c8"
     },
-    "join.backlog.rekey.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/46446147991/attempts/1",
+    "unwind.snapshot.basic.wide@2": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
-        "basis": "Conservative allowance for three new Join repeats, pending a same-workload hosted measurement.",
-        "before_hosted_headroom_seconds": 1200,
-        "representative_case": "join.backlog.basic.standard@1",
-        "scheduled_window_seconds": 0
+        "reference_case": "unwind.snapshot.basic.wide@1",
+        "reference_repeats": 3,
+        "before_hosted_headroom_seconds": 745
       },
-      "seconds": 1560,
-      "workload_sha256": "ad08b6487d50393377180b8eae3fb4c51510a1b2133ac3a089dc1097cde313c1"
-    },
-    "join.lifecycle.release.standard@2": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "observed_whole_case_seconds": 1233.695,
-      "seconds": 1603,
-      "workload_sha256": "8f2e93d5c7f2b9bab37462662c6ac74d01e416677f8e210cf91c4d758c081f52"
-    },
-    "join.live.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 1293,
-        "qualification_case": "join.live.basic.standard",
-        "qualification_estimate_seconds": 324,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 990
-      },
-      "seconds": 1677,
-      "workload_sha256": "25e6fca26a1e8e7b880fef3997c5366aa1e2ee4390643b508028de9e6bff5771"
-    },
-    "join.live.hot-update.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 5161.545,
-        "qualification_case": "join.live.hot-update.standard",
-        "qualification_estimate_seconds": 420,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 1980
-      },
-      "seconds": 6512,
-      "single_repeat_sample": {
-        "case": "join.live.hot-update.wide@2",
-        "elapsed_seconds": 1720.515,
-        "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879500135"
-      },
-      "workload_sha256": "484ccdf0763c5a91a6a5d6605021b477d05b2d12da77266f7531221840526476"
-    },
-    "join.live.hot-update.wide@2": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 5161.545,
-        "qualification_case": "join.live.hot-update.wide",
-        "qualification_estimate_seconds": 724,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 1980
-      },
-      "seconds": 6512,
-      "single_repeat_sample": {
-        "case": "join.live.hot-update.wide@2",
-        "elapsed_seconds": 1720.515,
-        "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879500135"
-      },
-      "workload_sha256": "48e619bedb0d72dd07d9ae72fecfc19d198fc15400864bb78f0f1a8c68d1f6c1"
-    },
-    "join.live.late-dimension.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/46446147991/attempts/1",
-      "projection": {
-        "basis": "Conservative allowance for three new Join repeats, pending a same-workload hosted measurement.",
-        "before_hosted_headroom_seconds": 1400,
-        "representative_case": "join.live.hot-update.standard@1",
-        "scheduled_window_seconds": 120
-      },
-      "seconds": 1810,
-      "workload_sha256": "b29797a93c881dfed55b082989c38b9e65d0ba627bd35d7663061731615acd83"
-    },
-    "join.live.steady-state.standard@2": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 1293,
-        "qualification_case": "join.live.steady-state.standard",
-        "qualification_estimate_seconds": 324,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 990
-      },
-      "seconds": 1677,
-      "workload_sha256": "ec4092e7d87df13054b27fb2213d55e578adc5b2a1fdea94ffb91054d098450f"
-    },
-    "join.snapshot.basic.large@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44876206343",
-      "observed_whole_case_seconds": 306.073,
-      "seconds": 443,
-      "workload_sha256": "2fb262ba2c7297145a45f7b1a052e876c4fb8a5d149e4a6ef18829a7d1a479ea"
-    },
-    "join.snapshot.basic.small@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 246,
-        "qualification_case": "join.snapshot.basic.small",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "filter.snapshot.basic.small@1",
-        "representative_whole_case_seconds": 111.359,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 368,
-      "workload_sha256": "79a591ee9be1bc37ec833b9622f2baa7c03fc8eb1035246c381253ae04245813"
-    },
-    "join.snapshot.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 246,
-        "qualification_case": "join.snapshot.basic.standard",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "map.snapshot.basic.standard@1",
-        "representative_whole_case_seconds": 157.72,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 368,
-      "workload_sha256": "73b1f33290dcefe421cc4facb61c7cb984761c27ae7937869cf187741ad8e3b4"
-    },
-    "join.snapshot.basic.wide@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 353.466,
-        "qualification_case": "join.snapshot.basic.wide",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "nest.snapshot.fanout.wide@2",
-        "representative_whole_case_seconds": 353.466,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 502,
-      "workload_sha256": "be7c6ac68e7f1b831204c4fc02f2425bdb32582bcc4f9266ec50b8468450a591"
-    },
-    "js.backlog.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 251.073,
-        "qualification_case": "js.backlog.basic.standard",
-        "qualification_estimate_seconds": 200,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "aggregate.backlog.basic.standard@1",
-        "representative_whole_case_seconds": 251.073,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 374,
-      "workload_sha256": "a3aa69799adb072d568596dd98b5b91408597e5bbe67870d20f0f9420a730cf5"
-    },
-    "js.live.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 1146,
-        "qualification_case": "js.live.basic.standard",
-        "qualification_estimate_seconds": 177,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 990
-      },
-      "seconds": 1493,
-      "workload_sha256": "69304d4dbe97dab96c01eff867faf53d2ef4cec3ced9f94941f9630387a686cc"
-    },
-    "js.snapshot.basic.large@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "observed_whole_case_seconds": 128.679,
-      "seconds": 221,
-      "workload_sha256": "8403830ecc7a0c3e588da8ad7af165a8d9bcdc9507f6c1833b2e1f8f2f74e78a"
-    },
-    "js.snapshot.basic.small@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 111.359,
-        "qualification_case": "js.snapshot.basic.small",
-        "qualification_estimate_seconds": 88,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "filter.snapshot.basic.small@1",
-        "representative_whole_case_seconds": 111.359,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 200,
-      "workload_sha256": "0330d5b63e935c71702c67b18b00caed21f318fb846c94d31aad7b4e7d282b9b"
-    },
-    "js.snapshot.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 157.72,
-        "qualification_case": "js.snapshot.basic.standard",
-        "qualification_estimate_seconds": 93,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "map.snapshot.basic.standard@1",
-        "representative_whole_case_seconds": 157.72,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 258,
-      "workload_sha256": "01dbf45b2fed0d261cf071be29e52b5d6e3b68033e00d5183d28e8e8596e8b69"
-    },
-    "js.snapshot.basic.wide@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 353.466,
-        "qualification_case": "js.snapshot.basic.wide",
-        "qualification_estimate_seconds": 95,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "nest.snapshot.fanout.wide@2",
-        "representative_whole_case_seconds": 353.466,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 502,
-      "workload_sha256": "793ebec60b77f0323eef563560827c967a9e710ea168e9aad0c4be3a3e6763be"
-    },
-    "map.backlog.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 251.073,
-        "qualification_case": "map.backlog.basic.standard",
-        "qualification_estimate_seconds": 200,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "aggregate.backlog.basic.standard@1",
-        "representative_whole_case_seconds": 251.073,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 374,
-      "workload_sha256": "0cf4229104c177e52631b8c68f3433b76a514d3ff3c797eb73333bd2a0d656ef"
-    },
-    "map.live.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 1293,
-        "qualification_case": "map.live.basic.standard",
-        "qualification_estimate_seconds": 324,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 990
-      },
-      "seconds": 1677,
-      "workload_sha256": "3649bc67787e124a4033314c8f762f0d3dc535c1155c30e5bce58c3b58732e23"
-    },
-    "map.snapshot.basic.large@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44876206343",
-      "projection": {
-        "before_hosted_headroom_seconds": 306.073,
-        "qualification_case": "map.snapshot.basic.large",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "join.snapshot.basic.large@1",
-        "representative_whole_case_seconds": 306.073,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 443,
-      "workload_sha256": "b742d9f3981f035284f0f7c562e25c82785edff0572359551570bb7a12fef942"
-    },
-    "map.snapshot.basic.small@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 246,
-        "qualification_case": "map.snapshot.basic.small",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "filter.snapshot.basic.small@1",
-        "representative_whole_case_seconds": 111.359,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 368,
-      "workload_sha256": "bc29ecf36432bf0509f26ce2e33f0c150d84cc03bc34b834f73d46ee821b89c7"
-    },
-    "map.snapshot.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "observed_whole_case_seconds": 157.72,
-      "seconds": 258,
-      "workload_sha256": "30a6ddf024c330355bc782d7d4ec37ddb9817d6bb592b2c94e2cd4ba57c54ff8"
-    },
-    "map.snapshot.basic.wide@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 353.466,
-        "qualification_case": "map.snapshot.basic.wide",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "nest.snapshot.fanout.wide@2",
-        "representative_whole_case_seconds": 353.466,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 502,
-      "workload_sha256": "2ba4811aceb9ff776a1f64a6a667886f2f87dfffbe6815e3401f7fdc9e54f714"
-    },
-    "mixed.snapshot.double-map.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 157.72,
-        "qualification_case": "mixed.snapshot.double-map.standard",
-        "qualification_estimate_seconds": 95,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "map.snapshot.basic.standard@1",
-        "representative_whole_case_seconds": 157.72,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 258,
-      "workload_sha256": "cdfd208cbca48e636523f83f87b0763aa0a9c1db2b823b59dabd5ab0aeb6188d"
-    },
-    "nest.backlog.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 251.073,
-        "qualification_case": "nest.backlog.basic.standard",
-        "qualification_estimate_seconds": 167,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "aggregate.backlog.basic.standard@1",
-        "representative_whole_case_seconds": 251.073,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 374,
-      "workload_sha256": "b8aa0458899912685fcdf306c0748e941c163430b7105b45d9236624385de568"
-    },
-    "nest.live.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 1293,
-        "qualification_case": "nest.live.basic.standard",
-        "qualification_estimate_seconds": 324,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 990
-      },
-      "seconds": 1677,
-      "workload_sha256": "07501a2566d123516bf9bdc4006e2bec9a781eb030b9811b1b047d815bd4f97e"
-    },
-    "nest.live.child-update.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 2506.65,
-        "qualification_case": "nest.live.child-update.standard",
-        "qualification_estimate_seconds": 346,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 1980
-      },
-      "seconds": 3194,
-      "single_repeat_sample": {
-        "case": "nest.live.child-update.standard@1",
-        "elapsed_seconds": 835.55,
-        "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879500135"
-      },
-      "workload_sha256": "2fca59d5acad9ea8d8647330671c3ae54519d1cbee921635e2ef21881572b4c9"
-    },
-    "nest.live.customer360.sustained@1": {
-      "evidence": "https://github.com/tapstate/tapstate/issues/1206",
-      "projection": {
-        "note": "Conservative budget for three repeats, based on the issue reproducer. Hosted qualification is pending.",
-        "qualification_case": "nest.live.customer360.sustained@1"
-      },
-      "seconds": 6600,
-      "workload_sha256": "1a99f28544a1c2c6aca519b75b077c692bbeaeb304a7a6152381df3ebbec1d70"
-    },
-    "nest.snapshot.banking.deep@1": {
-      "evidence": "https://github.com/tapstate/tapstate/issues/1279",
-      "projection": {
-        "note": "Conservative budget for three repeats, based on the issue reproducer. Hosted qualification is pending.",
-        "qualification_case": "nest.snapshot.banking.deep@1"
-      },
-      "seconds": 4000,
-      "workload_sha256": "945c8961f64835cb9553271c9dfc1553cb4172dde7983e5de317b3696239aeb7"
-    },
-    "nest.snapshot.basic.large@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44876206343",
-      "projection": {
-        "before_hosted_headroom_seconds": 306.073,
-        "qualification_case": "nest.snapshot.basic.large",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "join.snapshot.basic.large@1",
-        "representative_whole_case_seconds": 306.073,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 443,
-      "workload_sha256": "7d933d7f10535ea48e00a74f29f29d890f41754a741713d088ba4786cbb6171c"
-    },
-    "nest.snapshot.basic.small@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 246,
-        "qualification_case": "nest.snapshot.basic.small",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "filter.snapshot.basic.small@1",
-        "representative_whole_case_seconds": 111.359,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 368,
-      "workload_sha256": "572b7e97123bb8c08c5a2957ab1dfa7a79ba65eda160e55d0b5d46979145e62c"
-    },
-    "nest.snapshot.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 246,
-        "qualification_case": "nest.snapshot.basic.standard",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "map.snapshot.basic.standard@1",
-        "representative_whole_case_seconds": 157.72,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 368,
-      "workload_sha256": "36feba5f0621406554868eaac4347c74fceefa8142f8afa1e10afd0092e22a3b"
-    },
-    "nest.snapshot.basic.wide@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "observed_whole_case_seconds": 176.592,
-      "seconds": 281,
-      "workload_sha256": "43fce117508a6a21af151d4fb0ebc5d3a9d643a5a28cd691c0e82ecaf7147c40"
-    },
-    "nest.snapshot.fanout.wide@2": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "observed_whole_case_seconds": 353.466,
-      "seconds": 502,
-      "workload_sha256": "046fc5497df13a309bdf398bf76ac022ade7904a622d1133665e6dca966fead5"
-    },
-    "union.backlog.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44876206343",
-      "observed_whole_case_seconds": 217.636,
-      "seconds": 333,
-      "workload_sha256": "56605476ae06a28d7f0f34319eee939b8909bf1c1955c5beb1953d167d0ef570"
-    },
-    "union.live.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 1188.234,
-        "qualification_case": "union.live.basic.standard",
-        "qualification_estimate_seconds": 186,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 990
-      },
-      "seconds": 1546,
-      "single_repeat_sample": {
-        "case": "union.live.basic.standard@1",
-        "elapsed_seconds": 396.078,
-        "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879889351"
-      },
-      "workload_sha256": "a13b5db39f70c2761dc36eb8136a4098e46f0dd0203d746a8eba6cdf0592335d"
-    },
-    "union.snapshot.basic.large@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44876206343",
-      "projection": {
-        "before_hosted_headroom_seconds": 306.073,
-        "qualification_case": "union.snapshot.basic.large",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "join.snapshot.basic.large@1",
-        "representative_whole_case_seconds": 306.073,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 443,
-      "workload_sha256": "bec53022c446eb61fd8f20ea09a3177e7fc7a2d6434818fc804224e0ed01dceb"
-    },
-    "union.snapshot.basic.small@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 246,
-        "qualification_case": "union.snapshot.basic.small",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "filter.snapshot.basic.small@1",
-        "representative_whole_case_seconds": 111.359,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 368,
-      "workload_sha256": "528803c8ec8af208f28dd69507ab5a8b620b9cef37a876626fa22ae0f536d860"
-    },
-    "union.snapshot.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 246,
-        "qualification_case": "union.snapshot.basic.standard",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "map.snapshot.basic.standard@1",
-        "representative_whole_case_seconds": 157.72,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 368,
-      "workload_sha256": "29bf343e3811a23e53a000b37ad8671a39d99d1efad311a43b0870aa30a6e7cb"
-    },
-    "union.snapshot.basic.wide@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 353.466,
-        "qualification_case": "union.snapshot.basic.wide",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "nest.snapshot.fanout.wide@2",
-        "representative_whole_case_seconds": 353.466,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 502,
-      "workload_sha256": "b519c0495b9962791897b845fd8fbf72f97b36afbbd0aaa3fe6ce873b9708e08"
-    },
-    "unwind.backlog.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 251.073,
-        "qualification_case": "unwind.backlog.basic.standard",
-        "qualification_estimate_seconds": 200,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "aggregate.backlog.basic.standard@1",
-        "representative_whole_case_seconds": 251.073,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 374,
-      "workload_sha256": "bf623b3e759246402d04bad66c4c1be4370c4053027832ed00108c7cfc7ef9d8"
-    },
-    "unwind.live.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 1293,
-        "qualification_case": "unwind.live.basic.standard",
-        "qualification_estimate_seconds": 324,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "copy.live.basic.standard@1",
-        "representative_whole_case_seconds": 1127.99,
-        "scheduled_window_seconds": 990
-      },
-      "seconds": 1677,
-      "workload_sha256": "b6ab04d8b6a784e118d68924e804d43c18d36d36d94b23ed15cfe850783b83ec"
-    },
-    "unwind.snapshot.basic.large@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44876206343",
-      "observed_whole_case_seconds": 148.03,
-      "seconds": 246,
-      "workload_sha256": "eebbbc77eecc232e93fc54f1a0b5618f59eab37cbeb7c272eddd896e0b8dda16"
-    },
-    "unwind.snapshot.basic.small@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 246,
-        "qualification_case": "unwind.snapshot.basic.small",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "filter.snapshot.basic.small@1",
-        "representative_whole_case_seconds": 111.359,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 368,
-      "workload_sha256": "79f436a3550bd8117ef288bec12c1e6b60557f6d3efd5de744d0575cf3647887"
-    },
-    "unwind.snapshot.basic.standard@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44879070030",
-      "projection": {
-        "before_hosted_headroom_seconds": 246,
-        "qualification_case": "unwind.snapshot.basic.standard",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "map.snapshot.basic.standard@1",
-        "representative_whole_case_seconds": 157.72,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 368,
-      "workload_sha256": "24e36730998e9bd0068fd3a34c421d51c5d12343ce5a593209fbb3102be2761a"
-    },
-    "unwind.snapshot.basic.wide@1": {
-      "evidence": "https://github.com/tapstate/tapstate/actions/runs/44874613768",
-      "projection": {
-        "before_hosted_headroom_seconds": 353.466,
-        "qualification_case": "unwind.snapshot.basic.wide",
-        "qualification_estimate_seconds": 246,
-        "qualification_evidence": "https://github.com/tapstate/tapstate/actions/runs/44480025319",
-        "representative_case": "nest.snapshot.fanout.wide@2",
-        "representative_whole_case_seconds": 353.466,
-        "scheduled_window_seconds": 0
-      },
-      "seconds": 502,
-      "workload_sha256": "6612f72b127e1683429b074ecce7dafc4b1d437924e70a2e2fbc78de1965aa68"
+      "seconds": 991,
+      "workload_sha256": "5ac0e51147442675b22e522abd98631320086f2a78628c2b47eeb78fdd7f1231"
     }
   },
   "environment": "ubuntu-24.04-x64-op",

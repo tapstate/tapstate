@@ -4,7 +4,7 @@ import io.tapstate.benchmarks.PerfCase;
 
 @PerfCase(
         id = "js.snapshot.basic.small",
-        version = 1,
+        version = 2,
         description = "Apply a deterministic integer and string script to a bounded collection.",
         group = "js",
         operators = {"js"},
@@ -21,7 +21,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "js.snapshot.basic.standard",
-        version = 1,
+        version = 2,
         description = "Apply a deterministic integer and string script to a bounded collection.",
         group = "js",
         operators = {"js"},
@@ -38,7 +38,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "js.snapshot.basic.wide",
-        version = 1,
+        version = 2,
         description = "Apply a deterministic integer and string script to a bounded collection.",
         group = "js",
         operators = {"js"},
@@ -55,7 +55,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "js.snapshot.basic.large",
-        version = 1,
+        version = 2,
         description = "Apply a deterministic integer and string script to a bounded collection.",
         group = "js",
         operators = {"js"},
@@ -72,7 +72,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "js.live.basic.standard",
-        version = 1,
+        version = 2,
         description = "Measure event-to-acknowledgement latency for js with live insert, update and delete.",
         group = "js",
         operators = {"js"},
@@ -89,7 +89,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "js.backlog.basic.standard",
-        version = 1,
+        version = 2,
         description = "Measure catch-up for js against a fixed insert, update and delete backlog.",
         group = "js",
         operators = {"js"},

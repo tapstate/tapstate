@@ -445,6 +445,14 @@ final class InProcessServer implements ServerHandle {
         return publishers.getFirst();
     }
 
+    /** Forces the next scheduled sample to exercise the normal position reader. */
+    void forgetCombinedObservation(String pipeline) throws ReflectiveOperationException {
+        Object sampling = field(field(convergenceDriver(), "scoped"), "observations");
+        var forget = sampling.getClass().getDeclaredMethod("forget", String.class);
+        forget.setAccessible(true);
+        forget.invoke(sampling, pipeline);
+    }
+
     /** Hold one real start between committing capture preparation and opening the shared origin. */
     @SuppressWarnings("unchecked")
     AutoCloseable beforeResolvingSharedCaptureSource(String sourceId, Consumer<Object> before) throws ReflectiveOperationException {

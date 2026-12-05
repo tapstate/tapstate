@@ -1916,7 +1916,17 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             owner.physical.close();owner.physical=null;
             before=current.chains().load(owner.prepared.chainId()).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
         }
-        if(before.epoch()>0 && before.checkpoint()==null && before.resumeOverride() == null)throw new TapstateException(IoError.SRS_CHECKPOINT_UNPROVEN,Map.of("chain",owner.prepared.chainId()),null);
+        if (before.epoch() > 0 && before.checkpoint() == null && before.resumeOverride() == null)
+            throw new TapstateException(IoError.SHARED_CDC_START_CHECKPOINT_UNPROVEN, Map.of("chain", chainId), null);
+        if (firstSharedEpoch(owner, before)) {
+            var unopened = before;
+            var streams = servingSelection(unopened, requested);
+            var first = new NativeSrsCaptureRunUnit.FirstEpoch(unopened,
+                    () -> publishFirstEpoch(current, owner, unopened, streams));
+            owner.configured = configured.retained();
+            startPreparedTail(owner, unopened, configured, openingFailure, recoverMismatch, streams, first);
+            return configured.startupArtifact() == null ? null : configured;
+        }
         SrsChainState opened;
         if (owner.handoff != null && before.checkpoint() == null) {
             var handoff = owner.handoff;
@@ -1955,10 +1965,42 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         return requested;
     }
 
+    private boolean firstSharedEpoch(Owner owner, SrsChainState state) {
+        return stores.sources().supportsAdmittedCaptureStartup() && !owner.positionEditsRestricted
+                && owner.handoff == null && state.epoch() == 0 && state.resumeToken() == null;
+    }
+
+    private static Set<String> servingSelection(SrsChainState state, Set<String> requested) {
+        var tables = new TreeSet<>(state.requestedTables());
+        tables.addAll(requested);
+        return tables;
+    }
+
+    private SrsChainState publishFirstEpoch(SrsStores current, Owner owner, SrsChainState unopened,
+            Set<String> streams) {
+        var chain = unopened.miningChainId();
+        var published = current.chains().openServingEpochForStartup(chain, 0, unopened.consumerRevision(), streams, owner.fence);
+        if (published.isPresent()) return published.orElseThrow();
+
+        var refreshed = current.consumers().attachedWithChain(chain);
+        if (!firstSharedEpoch(owner, refreshed.chain())) throw refused();
+        var demand = requestedTables(refreshed.topology());
+        if (demand.isEmpty() || !servingSelection(refreshed.chain(), demand).equals(streams))
+            throw new RingNotOpenYet(new CaptureId(owner.prepared.captureId()));
+        return current.chains().openServingEpochForStartup(chain, 0, refreshed.chain().consumerRevision(), streams, owner.fence)
+                .orElseThrow(() -> new RingNotOpenYet(new CaptureId(owner.prepared.captureId())));
+    }
+
     private void startPreparedTail(Owner owner, SrsChainState opened, ConfiguredCaptureRun opening,
             java.util.function.Consumer<io.tapstate.core.common.FailureFact> openingFailure, boolean recoverMismatch) {
+        startPreparedTail(owner, opened, opening, openingFailure, recoverMismatch, opened.servingTables(), null);
+    }
+
+    private void startPreparedTail(Owner owner, SrsChainState opened, ConfiguredCaptureRun opening,
+            java.util.function.Consumer<io.tapstate.core.common.FailureFact> openingFailure, boolean recoverMismatch,
+            Set<String> streams, NativeSrsCaptureRunUnit.FirstEpoch first) {
         owner.require();if(owner.physical!=null || owner.configured==null || !opened.miningChainId().equals(owner.prepared.chainId()))throw refused();
-        var config=owner.config.forStreams(opened.servingTables().stream().sorted().toList());
+        var config=owner.config.forStreams(streams.stream().sorted().toList());
         var start=opened.resumeToken()==null?CaptureStart.present():CaptureStart.resume(new SourcePosition(opened.resumeToken()));
         var physical=new Physical(owner);owner.physical=physical;
         var captured = new AtomicReference<io.tapstate.core.common.FailureFact>();
@@ -1981,7 +2023,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             return port;
         };
         try {
-            physical.tail = opening.startupArtifact() == null
+            physical.tail = first != null
+                    ? runtime.startFirstTail(stores.scope(), first, owner.fence, config, open, physical.guard, opening.startupArtifact() != null)
+                    : opening.startupArtifact() == null
                     ? runtime.startTail(stores.scope(), opened, owner.fence, config, start, open, physical.guard, owner.positionEditsRestricted)
                     : runtime.startTail(stores.scope(), opened, owner.fence, config, start, open, physical.guard, owner.positionEditsRestricted, true);
         } catch(RuntimeException|Error failure) {
@@ -2302,7 +2346,11 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var snapshot = sample == null ? retentionSnapshot(owner, current) : sample.snapshot();
         String chainId = owner.prepared.chainId();
         var original = owner.physical;
-        ensureTail(owner, current, false, snapshot, openingFailure, false);
+        try {
+            ensureTail(owner, current, false, snapshot, openingFailure, false);
+        } catch (RingNotOpenYet changedSelection) {
+            return;
+        }
         try {
             // An epoch change replaces the physical tail. Read retention floors again for the new epoch.
             if (snapshot != null && owner.physical == original)
