@@ -400,6 +400,9 @@ class DraftModelSaveRefreshIT {
             assertThat(commands(left, "findAndModify", "derived_schemas")).isOne();
             assertThat(commands(left, "find", "source_schemas")).isEqualTo(2); // CACHE envelope and its field shard.
             assertThat(commands(repeated, "find", "pipeline_drafts")).isOne();
+            verifyClusterScopedQueries(http, base, token, query, path);
+            store.artifacts().save(new SourceResource("awaiting-discovery", null, "mysql", Map.of("host", "fixture"),
+                    SourceMode.CDC, List.of(TableRef.literal("line_items")), null, null));
             var partial = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, partialCandidate());
             assertThat(partial.status()).as("%s", partial.body()).isEqualTo(200);
             var branches = ((List<?>) partial.body().get("outputs")).stream().map(Map.class::cast).toList();
@@ -410,6 +413,10 @@ class DraftModelSaveRefreshIT {
             }).anySatisfy(row -> {
                 assertThat(row.get("nodeId")).isEqualTo("missingTarget");
                 assertThat(row.get("diagnostic")).isEqualTo(io.tapstate.core.dsl.DslError.MISSING_REFERENCE.code());
+                assertThat(row.get("modelId")).isNull();
+            }).anySatisfy(row -> {
+                assertThat(row.get("nodeId")).isEqualTo("undiscoveredTarget");
+                assertThat(row.get("diagnostic")).isEqualTo("source-model-missing");
                 assertThat(row.get("modelId")).isNull();
             });
             verifyCompoundIdentity(http, base, token, store, path);
@@ -492,6 +499,33 @@ class DraftModelSaveRefreshIT {
         var insert = (Map<?, ?>) problems.get("INSERT");
         assertThat(insert.get("diagnostic")).isEqualTo("SYNTAX");
         assertThat(insert.get("detail").toString()).contains("line", "column");
+    }
+
+    private static void verifyClusterScopedQueries(java.net.http.HttpClient http, String base, String token,
+            Map<String, Object> query, String path) throws Exception {
+        var anonymous = OpAuthenticationRequestCostIT.request(http, base, "POST", path, null, query);
+        assertThat(anonymous.status()).isEqualTo(401);
+        assertThat(commands(anonymous, "find", "pipeline_drafts")).isZero();
+        assertThat(writeCommands(anonymous)).isZero();
+
+        var other = NativeAppStorage.create(MONGO, "foreign_draft_query", StorageBinding.Mode.OP, "other-model-cluster");
+        try (var configuration = io.tapstate.adapters.mongostore.MongoConfigurationDomain.open(
+                new MongoConnectionSettings(other.configurationUri(), null, Duration.ofSeconds(5)), other.clusterId())) {
+            var draft = draft(1, "orders");
+            var foreign = new PipelineDraft("other-pipeline", draft.schemaVersion(), draft.revision(), draft.mode(),
+                    draft.name(), null, draft.graph(), null, null, null, null, draft.createdAt(), draft.updatedAt(), draft.updatedBy());
+            assertThat(configuration.drafts().create(foreign)).isEqualTo(PipelineDraftMutation.CREATED);
+            // This is the absent Source referenced by the mixed candidate queried immediately afterwards.
+            configuration.artifacts().save(new SourceResource("unknown-connection", null, "mysql", Map.of("host", "foreign"),
+                    SourceMode.CDC, List.of(TableRef.literal("old")), null, null));
+            assertThat(configuration.artifacts().get("unknown-connection")).isPresent();
+            var invisible = OpAuthenticationRequestCostIT.request(http, base, "POST",
+                    "/api/pipelines/other-pipeline/draft:node-models", token, query);
+            assertThat(invisible.status()).isEqualTo(404);
+            assertThat(invisible.body().containsKey("outputs")).isFalse();
+            assertThat(commands(invisible, "find", "derived_schemas")).isZero();
+            assertThat(writeCommands(invisible)).isZero();
+        }
     }
 
     private static void verifyFinalTableSelection(java.net.http.HttpClient http, String base, String token,
@@ -624,11 +658,14 @@ class DraftModelSaveRefreshIT {
                 Map.of("id", "s", "type", "source", "sourceId", "salesdb", "table", "orders"),
                 Map.of("id", "healthyTarget", "type", "target", "table", "archive_sales"),
                 Map.of("id", "absent", "type", "source", "sourceId", "unknown-connection", "table", "old"),
-                Map.of("id", "missingTarget", "type", "target", "table", "archive_old")),
+                Map.of("id", "missingTarget", "type", "target", "table", "archive_old"),
+                Map.of("id", "undiscovered", "type", "source", "sourceId", "awaiting-discovery", "table", "line_items"),
+                Map.of("id", "undiscoveredTarget", "type", "target", "table", "archive_lines")),
                 "edges", List.of(Map.of("id", "1", "source", "s", "target", "healthyTarget"),
-                        Map.of("id", "2", "source", "absent", "target", "missingTarget")),
+                        Map.of("id", "2", "source", "absent", "target", "missingTarget"),
+                        Map.of("id", "3", "source", "undiscovered", "target", "undiscoveredTarget")),
                 "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
-        return Map.of("revision", 1, "nodeIds", List.of("healthyTarget", "missingTarget"),
+        return Map.of("revision", 1, "nodeIds", List.of("healthyTarget", "missingTarget", "undiscoveredTarget"),
                 "candidate", Map.of("pipelineId", "sync", "schemaVersion", 1, "mode", "dag", "graph", graph));
     }
 
