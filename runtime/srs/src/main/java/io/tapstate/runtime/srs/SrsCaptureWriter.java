@@ -28,8 +28,10 @@ import java.util.function.Supplier;
 /** One original native capture session: actual models precede its events and complete checkpoints. */
 public final class SrsCaptureWriter implements AutoCloseable {
     private final CacheBusinessScope scope;
-    // The first stream's preflight installs the committed epoch before callbacks are admitted.
-    private volatile SrsChainState opened;
+    private final String chainId;
+    private final String startupResumeToken;
+    // The writer monitor guards the first preflight's transition to the committed epoch.
+    private SrsChainState opened;
     private Supplier<SrsChainState> publishFirstEpoch;
     private final Set<String> streams;
     private final WorkloadClaimFence fence;
@@ -75,6 +77,8 @@ public final class SrsCaptureWriter implements AutoCloseable {
         this.batchCheckpoints = batchCheckpoints;
         this.scope = Objects.requireNonNull(scope, "scope");
         this.opened = Objects.requireNonNull(opened, "opened");
+        this.chainId = opened.miningChainId();
+        this.startupResumeToken = opened.resumeToken();
         this.streams = Set.copyOf(streams);
         this.publishFirstEpoch = publishFirstEpoch;
         this.fence = Objects.requireNonNull(originalCapture, "originalCapture");
@@ -118,10 +122,9 @@ public final class SrsCaptureWriter implements AutoCloseable {
         prepareTables(actualTables, true, Objects.requireNonNull(comparison, "comparison"));
     }
 
-    SrsChainState opened() {
-        var committed = opened;
-        if (committed.epoch() == 0) throw unproven();
-        return committed;
+    synchronized SrsChainState opened() {
+        if (opened.epoch() == 0) throw unproven();
+        return opened;
     }
 
     /** Publishes only tables this snapshot session actually reads; it grants no CDC preparation receipt. */
@@ -242,8 +245,8 @@ public final class SrsCaptureWriter implements AutoCloseable {
         Objects.requireNonNull(start, "start"); Objects.requireNonNull(health, "health");
         requireActive();
         if (!Set.copyOf(config.streams()).equals(streams)) throw unproven();
-        if (opened.resumeToken() != null && (!(start instanceof CaptureStart.Resume resume)
-                || !opened.resumeToken().equals(resume.position().token()))) throw unproven();
+        if (startupResumeToken != null && (!(start instanceof CaptureStart.Resume resume)
+                || !startupResumeToken.equals(resume.position().token()))) throw unproven();
         if (!started.compareAndSet(false, true)) throw unproven();
         try {
             Subscription source = observation.start(health.recording(new CaptureStartedListener() {
@@ -353,7 +356,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
         guard.run();
     }
     private TapstateException unproven() {
-        return new TapstateException(IoError.SRS_CHECKPOINT_UNPROVEN, Map.of("chain", opened.miningChainId()), null);
+        return new TapstateException(IoError.SRS_CHECKPOINT_UNPROVEN, Map.of("chain", chainId), null);
     }
     private TapstateException unavailable(String table) {
         return new TapstateException(IoError.SRS_MODEL_UNAVAILABLE,
