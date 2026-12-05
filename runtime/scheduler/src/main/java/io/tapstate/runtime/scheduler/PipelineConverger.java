@@ -212,7 +212,7 @@ public final class PipelineConverger {
                 return markFailed(pipelineId, current, new FailureFact(terminalLeaseFailure.orElseThrow()));
             }
             var leaseLoss = actuator.leaseLoss(pipelineId);
-            if (leaseLoss.isPresent()) {
+            if (leaseLoss.isPresent() && (!rebuilds.durable() || carrying)) {
                 var lost = leaseLoss.orElseThrow();
                 return recoverLease(pipelineId, current, intentRevision, recovery, lost.executionGeneration(), lost.cause());
             }
@@ -253,6 +253,9 @@ public final class PipelineConverger {
         // resuming the job. Submitting is absent-safe, and the guard is "no job is carrying it"
         // rather than "this process did not start it", so the next tick actuates nothing.
         if (!carrying) {
+            var orphan = rebuilds.orphan(pipelineId);
+            if (orphan == RebuildAdmission.Orphan.WAIT) return ConvergeResult.recovering(current);
+            if (orphan == RebuildAdmission.Orphan.REBUILD) return startRecovery(pipelineId, current);
             if (recovery != null) {
                 return recoverLease(pipelineId, current, intentRevision, recovery, recovery.failedExecution(),
                         new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null));
@@ -308,7 +311,42 @@ public final class PipelineConverger {
         return ConvergeResult.converged(applied.next());
     }
 
+    private ConvergeResult startRecovery(String pipelineId, CheckpointDoc current) {
+        if (!stillOriginalIntent.getAsBoolean()) return ConvergeResult.superseded();
+        try {
+            if (!actuator.startRecovery(pipelineId)) return ConvergeResult.recovering(current);
+        } catch (TapstateException refused) {
+            if (refused.code() == IoError.PIPELINE_INTENT_FENCED) return ConvergeResult.superseded();
+            if (refused.code() == IoError.WORKLOAD_CLAIM_FENCED || refused.code() == IoError.STORE_UNAVAILABLE)
+                return ConvergeResult.recovering(current);
+            if (StateJson.parse(current.stateJson()) == PipelineState.FAILED)
+                return ConvergeResult.failed(current, refused);
+            return failedWith(pipelineId, current, refused);
+        }
+        if (StateJson.parse(current.stateJson()) == PipelineState.RUNNING) return ConvergeResult.converged(current);
+        return recordRecoveryRunning(pipelineId, current);
+    }
+
+    private ConvergeResult recordRecoveryRunning(String pipelineId, CheckpointDoc current) {
+        var recorded = state.compareAndSwap(pipelineId, current.epoch(), StateJson.of(PipelineState.RUNNING), clock.instant());
+        return recorded instanceof CasOutcome.Applied applied
+                ? ConvergeResult.converged(applied.next()) : ConvergeResult.superseded();
+    }
+
     private ConvergeResult convergeFailed(String pipelineId, PipelineState target, CheckpointDoc current) {
+        if (target == PipelineState.RUNNING && rebuilds.observingSuccessor(pipelineId)) {
+            if (!stillOriginalIntent.getAsBoolean()) return ConvergeResult.superseded();
+            var failure = actuator.failureFact(pipelineId);
+            if (failure.isPresent()) {
+                rebuilds.recordFailure(pipelineId, failure.orElseThrow().cause());
+                actuator.stop(pipelineId, false);
+                return ConvergeResult.failed(current, failure.orElseThrow());
+            }
+            var completed = actuator.completion(pipelineId);
+            if (completed.isPresent()) return completeRun(pipelineId, current, completed.orElseThrow());
+            if (actuator.recoveredJobRunning(pipelineId)) return recordRecoveryRunning(pipelineId, current);
+            return ConvergeResult.recovering(current);
+        }
         // A run that died because the cluster changed under it is the one death this loop may answer
         // by itself, and it is asked here rather than where the death was observed so that the
         // failure is recorded and published first: whatever is decided next, nobody is left reading a
@@ -316,7 +354,8 @@ public final class PipelineConverger {
         // a yes that never runs out is a restart loop wearing the word "recovery". It is asked only of
         // a pipeline meant to run: a rebuild starts a run, which is not what a paused intent asks for.
         if (target == PipelineState.RUNNING && rebuilds.admits(pipelineId)) {
-            return driveTo(pipelineId, target, false, current, false, true, false);
+            return rebuilds.durable() ? startRecovery(pipelineId, current)
+                    : driveTo(pipelineId, target, false, current, false, true, false);
         }
         // Otherwise a failed run stays failed: re-driving it toward RUNNING would restart the dead job
         // on every tick, and toward PAUSED would try every tick to hold a job that is gone, be refused,
@@ -488,7 +527,7 @@ public final class PipelineConverger {
         if (StateJson.parse(current.stateJson()) == PipelineState.FAILED) return ConvergeResult.converged(current);
         var outcome = state.fail(pipelineId, current.epoch(), clock.instant(), terminalFailure.apply(fact));
         if (!(outcome instanceof CasOutcome.Applied applied)) return ConvergeResult.superseded();
-        rebuilds.recordFailure(pipelineId);
+        rebuilds.recordFailure(pipelineId, fact.cause());
         try {
             actuator.stop(pipelineId, false);
         } catch (TapstateException refused) {

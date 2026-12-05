@@ -94,6 +94,20 @@ final class PipelineConvergencePass {
         @Override public void delete(String pipelineId) { throw fenced(); }
     };
 
+    private java.util.function.BooleanSupplier currentIntent = () -> true;
+    void verifyIntentWith(java.util.function.BooleanSupplier verify) { currentIntent = verify; }
+    void requireCurrentIntent() {
+        if (!currentIntent.getAsBoolean())
+            throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+    }
+
+    private io.tapstate.spi.store.ClusterRecoveryStore.Item recovery;
+    void recovering(io.tapstate.spi.store.ClusterRecoveryStore.Item item) { recovery = item; }
+    io.tapstate.spi.store.ClusterRecoveryStore.Item recovery() { return recovery; }
+
+    private io.tapstate.spi.store.WorkloadClaim priorClaim;
+    Optional<io.tapstate.spi.store.WorkloadClaim> priorClaim() { return Optional.ofNullable(priorClaim); }
+
     private long displacedExecution;
     private TapstateException renewalFailure;
 
@@ -104,6 +118,7 @@ final class PipelineConvergencePass {
             PipelineStoreViews views, Runnable requireActive,
             java.util.function.Consumer<PipelineConvergencePass> advancedObserver) {
         this(intent, WorkloadClaimFence.from(persisted), views, requireActive, advancedObserver);
+        this.priorClaim = persisted;
         if (persisted.executionGeneration() > 0
                 && persisted.contextExecutionGeneration() == persisted.executionGeneration()
                 && persisted.executionClaimGeneration() > 0
@@ -241,6 +256,19 @@ final class PipelineConvergencePass {
     /** Called before any later start step may throw; no other pass or asynchronous DAG retains this object. */
     void advanced(WorkloadClaimFence actual) {
         advance(actual, false);
+    }
+
+    void rebasedForStart(WorkloadClaimFence next) {
+        var before = claim.get();
+        if (before.equals(next)) return;
+        if (!before.key().equals(next.key()) || !before.owner().equals(next.owner())
+                || before.claimGeneration() != next.claimGeneration()
+                || before.executionGeneration() != next.executionGeneration()
+                || next.topologyRevision() <= before.topologyRevision()
+                || !claim.compareAndSet(before, next)) {
+            throw fenced();
+        }
+        advancedObserver.accept(this);
     }
 
     /** Only a new submission, after the old run retires, may adopt a forward committed topology. */

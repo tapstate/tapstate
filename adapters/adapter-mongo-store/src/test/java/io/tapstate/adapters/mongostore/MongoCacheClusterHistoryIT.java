@@ -6,11 +6,15 @@ import com.mongodb.WriteConcern;
 import com.mongodb.client.MongoClients;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.CachePreparation;
 import io.tapstate.spi.store.ClusterCapacity;
 import io.tapstate.spi.store.ClusterExecutionProfile;
+import io.tapstate.spi.store.ClusterRecoveryStore;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineCachePreparations;
 import io.tapstate.spi.store.PipelineIntentScope;
@@ -33,6 +37,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -392,6 +397,191 @@ class MongoCacheClusterHistoryIT {
                 assertThat(client.listDatabaseNames().into(new ArrayList<>())).doesNotContain(db.getName());
             }
         }
+    }
+
+    @Test void aNewRecoveryHolderKeepsFifoAndCannotReplayAnAllocatedColdStart() throws Exception {
+        try (var client = MongoClients.create(MONGO.getReplicaSetUrl())) {
+            var db = client.getDatabase("cluster_queue_" + UUID.randomUUID().toString().replace("-", ""));
+            var endpoint = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+                    MONGO.getReplicaSetUrl(), db.getName(), null);
+            var original = new CachePreparation("original-business", new CacheAuthScope("cluster", 1,
+                    StorageBinding.Mode.OP, "cache", 1));
+            try (var cache = MongoCacheDomain.connect(endpoint, Duration.ofSeconds(10), "cluster-queue-it")) {
+                Runnable active = () -> {};
+                cache.prepareAuth(original.authScope(), original.operationId(), active);
+                cache.prepareConfirmedInitialBusiness(original, active);
+                var first = preparedPipeline(original, "a-first");
+                var second = preparedPipeline(original, "b-second");
+                var waiting = preparedPipeline(original, "c-unknown-demand");
+                var completed = preparedPipeline(original, "d-completed");
+                var poisoned = preparedPipeline(original, "e-poisoned");
+                var entries = List.of(first, second, waiting, completed, poisoned);
+                entries.forEach(item -> insertLegacyPipeline(db, item));
+                SystemCollections.CACHE_PIPELINE_STATE.on(db).updateOne(new Document("_id", completed.pipelineId()),
+                        new Document("$set", new Document("stateJson", "COMPLETED")));
+                new MongoCacheClusterRecoveryPreparation(client, db, original, Duration.ofDays(15), active)
+                        .prepare(after -> new MongoCacheClusterRecoveryPreparation.Page(0, after == null ? entries : List.of(), false));
+                var business = original.businessScope();
+                var claims = cache.workloadClaims(business);
+                var node = new WorkloadOwner("member", "first-boot");
+                var peer = new WorkloadOwner("peer", "peer-boot");
+                var last = new WorkloadOwner("other", "other-boot");
+                var ceilings = new java.util.HashMap<String, String>();
+                ClusterCapacity.ZERO.amounts().keySet().forEach(dimension -> ceilings.put("cluster-capacity." + dimension, "10"));
+                ceilings.put("deployment", "PRODUCTION_HA");
+                ceilings.put("bootstrap-members", "3");
+                ceilings.put("profile-protocol", "2");
+                ceilings.put("max-concurrent-rebuilds", "1");
+                var profile = new ClusterExecutionProfile(ceilings);
+                var ttl = Duration.ofMinutes(1);
+                var admitted = claims.acquireClusterNode(nodeKey(node.nodeId()), node, profile, ttl).orElseThrow().attempt().claim();
+                var peerSession = claims.acquireClusterNode(nodeKey(peer.nodeId()), peer, profile, ttl).orElseThrow().attempt().claim();
+                var lastSession = claims.acquireClusterNode(nodeKey(last.nodeId()), last, profile, ttl).orElseThrow().attempt().claim();
+                var nodes = Set.of(node.nodeId(), peer.nodeId(), last.nodeId());
+                var members = nodes.stream().sorted().toList();
+                var membership = cache.clusterMembership(business, WorkloadClaimFence.from(admitted), active);
+                var peerMembership = cache.clusterMembership(business, WorkloadClaimFence.from(peerSession), active);
+                var lastMembership = cache.clusterMembership(business, WorkloadClaimFence.from(lastSession), active);
+                var committed = membership.createIfAbsent("cluster", nodes);
+                var observed = List.of(nativeMember(node, 18001), nativeMember(peer, 18002), nativeMember(last, 18003));
+                var queue = cache.clusterRecovery(business, active);
+                var a = claims.acquirePipeline(first.scope(), node, 1, ttl).claim();
+                var b = claims.acquirePipeline(second.scope(), node, 1, ttl).claim();
+                var unknown = claims.acquirePipeline(waiting.scope(), node, 1, ttl).claim();
+                var done = claims.acquirePipeline(completed.scope(), node, 1, ttl).claim();
+                var bad = claims.acquirePipeline(poisoned.scope(), node, 1, ttl).claim();
+                var cold = ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART;
+                var demand = Optional.of(new ClusterCapacity(6, 1, 1, 2, 3, 4));
+                var firstIntent = running(first);
+                var secondIntent = running(second);
+                var waitingIntent = running(waiting);
+                var aFence = WorkloadClaimFence.from(a);
+                var bFence = WorkloadClaimFence.from(b);
+                var unknownFence = WorkloadClaimFence.from(unknown);
+                queue.discover(waitingIntent, unknownFence, cold).orElseThrow();
+                assertThat(queue.ready(waitingIntent, unknownFence, members, Optional.empty())).isFalse();
+                var poisonedIntent = running(poisoned);
+                var badFence = WorkloadClaimFence.from(bad);
+                queue.discover(poisonedIntent, badFence, ClusterRecoveryStore.Cause.MEMBER_LOSS).orElseThrow();
+                queue.ready(poisonedIntent, badFence, members, Optional.of(new ClusterCapacity(11, 1, 1, 1, 1, 1)));
+                var firstItem = queue.discover(firstIntent, aFence, cold).orElseThrow();
+                assertThat(queue.discover(firstIntent, aFence, cold)).contains(firstItem);
+                assertThat(queue.discover(secondIntent, bFence, cold).orElseThrow().sequence()).isGreaterThan(firstItem.sequence());
+                assertThat(queue.discover(running(completed), WorkloadClaimFence.from(done), cold)).isEmpty();
+                assertThat(queue.ready(firstIntent, aFence, members, demand)).isFalse();
+                assertThat(queue.ready(secondIntent, bFence, members, demand)).isFalse();
+
+                var key = new WorkloadClaimKey("cluster", WorkloadClaimType.CLUSTER_RECOVERY, "cluster");
+                var holder = claims.acquire(key, node, 1, ttl).claim();
+                queue.coordinate(WorkloadClaimFence.from(holder), Set.of(node.nodeId()), 1, Duration.ZERO);
+                assertThat(queue.ready(firstIntent, aFence, members, demand)).isFalse();
+                queue.coordinate(WorkloadClaimFence.from(holder), nodes, 1, Duration.ZERO);
+                assertThat(queue.ready(firstIntent, aFence, members, demand)).isFalse();
+                for (int round = 0; round < 2; round++) {
+                    membership.publishNativeView(committed, observed, Duration.ofSeconds(40));
+                    peerMembership.publishNativeView(committed, observed, Duration.ofSeconds(40));
+                    lastMembership.publishNativeView(committed, observed, Duration.ofSeconds(40));
+                }
+                peerMembership.publishNativeView(committed, observed.subList(0, 2), Duration.ofSeconds(40));
+                queue.coordinate(WorkloadClaimFence.from(holder), nodes, 1, Duration.ZERO);
+                assertThat(queue.ready(firstIntent, aFence, members, demand)).isFalse();
+                assertThat(queue.read(poisoned.scope()).orElseThrow().attempts()).isZero();
+                peerMembership.publishNativeView(committed, observed, Duration.ofSeconds(40));
+                membership.publishNativeView(committed, observed, Duration.ofSeconds(2));
+                assertExpiredCohortIsRefused(client, db, business, WorkloadClaimFence.from(holder), nodes);
+                membership.publishNativeView(committed, observed, Duration.ofSeconds(40));
+                queue.coordinate(WorkloadClaimFence.from(holder), nodes, 1, Duration.ZERO);
+                assertThat(queue.ready(firstIntent, aFence, members, demand)).isTrue();
+                assertThat(queue.ready(secondIntent, bFence, members, demand)).isFalse();
+                assertThat(queue.read(waiting.scope()).orElseThrow().attempts()).isZero();
+                assertThat(queue.read(poisoned.scope()).orElseThrow().attempts()).isEqualTo(1);
+                assertThat(cache.clusterCapacity(business).view().orElseThrow().used()).hasSize(3);
+
+                assertThat(claims.release(holder)).isTrue();
+                var replacement = claims.acquire(key, peer, 1, ttl).claim();
+                var recovery = WorkloadClaimFence.from(replacement);
+                queue.coordinate(recovery, nodes, 1, Duration.ZERO);
+                assertThat(queue.ready(firstIntent, aFence, members, demand)).isTrue();
+                var successor = claims.advanceExecution(a, 1, nodes).orElseThrow();
+                var allocated = queue.read(first.scope()).orElseThrow();
+                assertThat(allocated.state()).isEqualTo(ClusterRecoveryStore.State.STARTING);
+                assertThat(allocated.successor()).isEqualTo(a.executionGeneration() + 1);
+                assertThat(allocated.attempts()).isEqualTo(1);
+                assertThat(claims.advanceExecution(a, 1, nodes)).isEmpty();
+
+                assertThat(claims.release(successor)).isTrue();
+                queue.coordinate(recovery, nodes, 1, Duration.ZERO);
+                assertThat(queue.read(first.scope()).orElseThrow().state()).isEqualTo(ClusterRecoveryStore.State.OUTCOME_UNKNOWN);
+                var successorHolder = claims.acquirePipeline(first.scope(), peer, 1, ttl).claim();
+                assertThat(queue.discover(firstIntent, WorkloadClaimFence.from(successorHolder), cold).orElseThrow().sequence())
+                        .isEqualTo(firstItem.sequence());
+                assertThatThrownBy(() -> claims.advanceExecution(successorHolder, 1, nodes))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+                assertThat(queue.ready(secondIntent, bFence, members, demand)).isTrue();
+                var next = claims.advanceExecution(b, 1, nodes).orElseThrow();
+                assertThat(queue.result(secondIntent, WorkloadClaimFence.from(next), false, "original-failure", Duration.ZERO)).isFalse();
+                assertThat(queue.read(second.scope()).orElseThrow().state()).isEqualTo(ClusterRecoveryStore.State.STARTING);
+                cache.clusterCapacity(business).release(second.scope(), WorkloadClaimFence.from(next), next.executionGeneration());
+                queue.coordinate(recovery, nodes, 1, Duration.ZERO);
+                assertThat(queue.read(second.scope()).orElseThrow()).satisfies(item -> {
+                    assertThat(item.state()).isEqualTo(ClusterRecoveryStore.State.REBUILD_FAILED);
+                    assertThat(item.reason()).isEqualTo("original-failure");
+                    assertThat(item.attempts()).isEqualTo(1);
+                });
+                assertThat(queue.read(poisoned.scope()).orElseThrow()).satisfies(item -> {
+                    assertThat(item.attempts()).isEqualTo(3);
+                    assertThat(item.state()).isEqualTo(ClusterRecoveryStore.State.REBUILD_FAILED);
+                });
+            } finally {
+                db.drop();
+            }
+        }
+    }
+
+    private static void assertExpiredCohortIsRefused(com.mongodb.client.MongoClient clock, com.mongodb.client.MongoDatabase db,
+            CacheBusinessScope business, WorkloadClaimFence holder, Set<String> nodes) {
+        var validUntil = SystemCollections.CACHE_CLUSTER_NODE_REGISTRY.on(db)
+                .find(new Document("_id.nodeId", holder.owner().nodeId())).first().get("nativeView", Document.class).getDate("validUntil");
+        var settings = com.mongodb.MongoClientSettings.builder()
+                .applyConnectionString(new com.mongodb.ConnectionString(MONGO.getReplicaSetUrl()))
+                .addCommandListener(MongoCommandObservation.LISTENER).build();
+        try (var observed = MongoClients.create(settings); var session = observed.startSession()) {
+            var paused = new AtomicBoolean();
+            var database = observed.getDatabase(db.getName());
+            MongoCommandObservation.COLLECTIONS.set((command, collection) -> {
+                if (!"update".equals(command) || !"cluster_node_registry".equals(collection) || !paused.compareAndSet(false, true)) return;
+                var admin = clock.getDatabase("admin");
+                long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+                while (admin.runCommand(new Document("hello", 1)).getDate("localTime").before(validUntil)) {
+                    if (System.nanoTime() - deadline >= 0) throw new AssertionError("native view did not expire in Mongo");
+                    try { Thread.sleep(10); }
+                    catch (InterruptedException stopped) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(stopped);
+                    }
+                }
+            });
+            try {
+                var result = session.withTransaction(() -> {
+                    var profile = SystemCollections.CACHE_CLUSTER_EXECUTION_PROFILES.on(database).find(session).first();
+                    return new MongoCacheNativeCohort(database, business).qualify(session, profile, 1, holder, nodes);
+                }, TRANSACTION);
+                assertThat(paused).isTrue();
+                assertThat(result).as("an exact view document cannot authorize after its own deadline").isFalse();
+            } finally {
+                MongoCommandObservation.COLLECTIONS.remove();
+            }
+        }
+    }
+
+    private static io.tapstate.spi.store.ClusterMembershipStore.NativeMember nativeMember(WorkloadOwner owner, int port) {
+        return new io.tapstate.spi.store.ClusterMembershipStore.NativeMember(owner.nodeId(), owner.bootId(),
+                UUID.randomUUID().toString(), "127.0.0.1:" + port);
+    }
+
+    private static PipelineIntentSnapshot running(PipelinePreparation pipeline) {
+        return new PipelineIntentSnapshot(pipeline.scope(), 5,
+                new DesiredState(pipeline.pipelineId(), PipelineState.RUNNING, "original-definition"));
     }
 
     private static Document insertLegacyPipeline(com.mongodb.client.MongoDatabase db, PipelinePreparation pipeline) {

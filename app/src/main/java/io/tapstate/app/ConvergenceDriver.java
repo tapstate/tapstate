@@ -677,6 +677,7 @@ final class ConvergenceDriver implements AutoCloseable {
                     .ifPresent(observed -> runProgress.observation(pass.intent(), pass.claim(), observed)));
         };
         BooleanSupplier currentIntent = () -> currentIntent(pass);
+        pass.verifyIntentWith(currentIntent);
         return converger.convergeScoped(pass.intent(), state, actuator, rebuilds, beforeCompletion, currentIntent,
                 stopOperation, fact -> failureProjection(pipelineId, fact));
     }

@@ -70,56 +70,94 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
 
     @Override public Optional<Refusal> reserve(PipelineIntentScope scope, WorkloadClaimFence command, long execution,
             List<String> members, ClusterCapacity demand) {
+        return transaction(session -> reserve(session, scope, command, execution, members, demand));
+    }
+
+    Optional<Refusal> reserve(ClientSession session, PipelineIntentScope scope, WorkloadClaimFence command,
+            long execution, List<String> members, ClusterCapacity demand) {
         var planned = members.stream().sorted().toList();
         if (planned.isEmpty() || Set.copyOf(planned).size() != planned.size() || planned.stream().anyMatch(String::isBlank)
                 || execution < 1 || execution - 1 != command.executionGeneration() || demand.processors() == 0) throw fenced();
-        return transaction(session -> {
-            String preparation = fence(session, scope, command);
-            var profile = profile(session);
-            long generation = profile.getLong(PROFILE);
-            if (generation < 1) throw fenced();
-            requireCommittedMembers(session, command, planned, profile);
-            requireActiveRoots(session);
-            var original = history.requirePipeline(session, scope, preparation).capacity();
-            var receipt = new Document(PROFILE, generation).append(EXECUTION, execution)
-                    .append(MEMBERS, planned).append(DEMAND, new Document(demand.amounts()));
-            var retained = reservation(original);
-            if (retained != null && !retained.equals(receipt)) throw fenced();
-            var used = occupancy(session, profile, original.get("_id"));
-            var ceiling = ceiling(profile);
-            for (String member : planned) {
-                String exceeded = demand.firstExceeded(used.getOrDefault(member, ClusterCapacity.ZERO), ceiling);
-                if (exceeded != null) {
-                    var refusal = new Refusal(scope.pipelineId(), member, exceeded);
-                    history.replaceRoot(session, CACHE_CLUSTER_EXECUTION_PROFILES, profile,
-                            new Document(profile).append(REFUSAL, new Document("pipeline", refusal.pipeline())
-                                    .append("member", refusal.member()).append("dimension", refusal.dimension())));
-                    return Optional.of(refusal);
-                }
+        String preparation = fence(session, scope, command);
+        var profile = profile(session);
+        long generation = profile.getLong(PROFILE);
+        if (generation < 1) throw fenced();
+        requireCommittedMembers(session, command, planned, profile);
+        if (!new MongoCacheNativeCohort(database, business).qualify(session, profile, command.topologyRevision(), command, Set.copyOf(planned)))
+            return Optional.of(new Refusal(scope.pipelineId(), null, "native-view-unproven"));
+        requireActiveRoots(session);
+        var original = history.requirePipeline(session, scope, preparation).capacity();
+        var receipt = new Document(PROFILE, generation).append(EXECUTION, execution)
+                .append(MEMBERS, planned).append(DEMAND, new Document(demand.amounts()));
+        if (MongoCacheNativeCohort.enabled(profile)) receipt.put("requiresRunningProof", true);
+        var retained = reservation(original);
+        if (retained != null && !retained.equals(receipt)) throw fenced();
+        var used = occupancy(session, profile, original.get("_id"));
+        var ceiling = ceiling(profile);
+        for (String member : planned) {
+            String exceeded = demand.firstExceeded(used.getOrDefault(member, ClusterCapacity.ZERO), ceiling);
+            if (exceeded != null) {
+                var refusal = new Refusal(scope.pipelineId(), member, exceeded);
+                history.replaceRoot(session, CACHE_CLUSTER_EXECUTION_PROFILES, profile,
+                        new Document(profile).append(REFUSAL, new Document("pipeline", refusal.pipeline())
+                                .append("member", refusal.member()).append("dimension", refusal.dimension())));
+                return Optional.of(refusal);
             }
-            var next = new Document(original).append(RECEIPT_COUNT, 1L).append(RECEIPT, receipt);
-            if (retained == null) history.replaceRoot(session, CACHE_CLUSTER_CAPACITY_OCCUPANCY, original, next);
-            for (String member : planned) used.merge(member, demand, ClusterCapacity::plus);
-            history.replaceRoot(session, CACHE_CLUSTER_EXECUTION_PROFILES, profile, withUsage(profile, used));
-            return Optional.empty();
+        }
+        var next = new Document(original).append(RECEIPT_COUNT, 1L).append(RECEIPT, receipt);
+        if (retained == null) history.replaceRoot(session, CACHE_CLUSTER_CAPACITY_OCCUPANCY, original, next);
+        for (String member : planned) used.merge(member, demand, ClusterCapacity::plus);
+        history.replaceRoot(session, CACHE_CLUSTER_EXECUTION_PROFILES, profile, withUsage(profile, used));
+        return Optional.empty();
+    }
+
+
+    @Override public void recordRunning(PipelineIntentScope scope, WorkloadClaimFence execution, long jobId) {
+        transaction(session -> {
+            String preparation = fence(session, scope, execution);
+            var original = history.requirePipeline(session, scope, preparation).capacity();
+            var retained = reservation(original);
+            if (retained == null || !Long.valueOf(execution.executionGeneration()).equals(retained.get(EXECUTION)))
+                throw fenced();
+            var evidence = new Document(EXECUTION, execution.executionGeneration()).append("job", jobId)
+                    .append(PROFILE, retained.get(PROFILE));
+            var saved = original.get("nativeRunning", Document.class);
+            if (saved != null && evidence.get(EXECUTION).equals(saved.get(EXECUTION)) && !evidence.equals(saved))
+                throw fenced();
+            if (!evidence.equals(saved))
+                history.replaceRoot(session, CACHE_CLUSTER_CAPACITY_OCCUPANCY, original,
+                        new Document(original).append("nativeRunning", evidence));
+            return null;
         });
     }
 
     @Override public void release(PipelineIntentScope scope, WorkloadClaimFence command, long execution) {
         transaction(session -> {
             String preparation = fence(session, scope, command);
-            var original = history.requirePipeline(session, scope, preparation).capacity();
-            var retained = reservation(original);
-            if (retained == null) return null;
-            if (!Long.valueOf(execution).equals(retained.get(EXECUTION))) throw fenced();
-            var profile = profile(session);
-            var next = new Document(original).append(RECEIPT_COUNT, 0L);
-            next.remove(RECEIPT);
-            var used = occupancy(session, profile, original.get("_id"));
-            history.replaceRoot(session, CACHE_CLUSTER_CAPACITY_OCCUPANCY, original, next);
-            history.replaceRoot(session, CACHE_CLUSTER_EXECUTION_PROFILES, profile, withUsage(profile, used));
+            release(session, scope, preparation, execution, execution == command.executionGeneration());
             return null;
         });
+    }
+
+    void release(ClientSession session, PipelineIntentScope scope, String preparation, long execution, boolean allocated) {
+        var roots = history.requirePipeline(session, scope, preparation);
+        var original = roots.capacity();
+        var retained = reservation(original);
+        if (retained == null) return;
+        if (!Long.valueOf(execution).equals(retained.get(EXECUTION))) {
+            if ("PERMITTED".equals(roots.queue().get("state"))
+                    && Long.valueOf(Math.incrementExact(execution)).equals(retained.get(EXECUTION))) return;
+            throw fenced();
+        }
+        var profile = profile(session);
+        var next = new Document(original).append(RECEIPT_COUNT, 0L);
+        if (allocated) next.append("lastExecutionGeneration", retained.get(EXECUTION))
+                .append("lastProfileGeneration", retained.get(PROFILE))
+                .append("lastRequiredRunningProof", Boolean.TRUE.equals(retained.get("requiresRunningProof")));
+        next.remove(RECEIPT);
+        var used = occupancy(session, profile, original.get("_id"));
+        history.replaceRoot(session, CACHE_CLUSTER_CAPACITY_OCCUPANCY, original, next);
+        history.replaceRoot(session, CACHE_CLUSTER_EXECUTION_PROFILES, profile, withUsage(profile, used));
     }
 
     @Override public Optional<View> view() {
@@ -136,7 +174,7 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
         });
     }
 
-    private String fence(ClientSession session, PipelineIntentScope scope, WorkloadClaimFence command) {
+    String fence(ClientSession session, PipelineIntentScope scope, WorkloadClaimFence command) {
         if (!business.clusterId().equals(scope.clusterId()) || business.bindingVersion() != scope.bindingVersion()
                 || !business.cacheIncarnation().equals(scope.cacheIncarnation()) || !scope.pipelineId().equals(command.key().resourceId())
                 || command.key().type() != WorkloadClaimType.PIPELINE_ACTUATION || !business.clusterId().equals(command.key().clusterId())) throw fenced();
@@ -154,7 +192,7 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
         return preparation;
     }
 
-    private Document profile(ClientSession session) {
+    Document profile(ClientSession session) {
         var identity = new MongoCacheBusinessIdentity(database, business);
         identity.requireAdmissionState(session);
         return history.profile(session, business, identity.readReadyIdentity(session).getString("businessPreparationId"));
@@ -168,10 +206,16 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
         var committed = Set.copyOf(row.getList("activeNodeIds", String.class));
         // Match the membership gate's existing process-failure policy. The retained deployment
         // mode comes from the admitted profile; a caller cannot choose a different quorum here.
-        boolean processFailureOnly = "PROCESS_FAILURE_ONLY".equals(profile.get("inputs", Document.class).get("deployment"));
+        boolean processFailureOnly = singleSurvivorProfile(profile);
         int required = processFailureOnly ? 1 : committed.size() / 2 + 1;
         if (!committed.containsAll(planned) || !planned.contains(command.owner().nodeId())
                 || planned.size() < required) throw fenced();
+    }
+
+    static boolean singleSurvivorProfile(Document profile) {
+        var input = profile.get("inputs", Document.class);
+        return "PROCESS_FAILURE_ONLY".equals(input.get("deployment"))
+                && (!MongoCacheNativeCohort.enabled(profile) || "2".equals(input.get("bootstrap-members")));
     }
 
     private Map<String, ClusterCapacity> occupancy(ClientSession session, Document profile, Object excludeId) {
@@ -205,7 +249,7 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
         }
     }
 
-    private static Document reservation(Document row) {
+    static Document reservation(Document row) {
         if (Long.valueOf(0).equals(row.get(RECEIPT_COUNT)) && !row.containsKey(RECEIPT)) return null;
         if (!Long.valueOf(1).equals(row.get(RECEIPT_COUNT)) || !(row.get(RECEIPT) instanceof Document receipt)
                 || !(receipt.get(PROFILE) instanceof Long generation) || generation < 1
@@ -223,7 +267,7 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
         return ClusterCapacity.of(values);
     }
 
-    private static Map<String, String> inputs(Document profile) {
+    static Map<String, String> inputs(Document profile) {
         var inputs = new TreeMap<String, String>();
         profile.get("inputs", Document.class).forEach((key, value) -> inputs.put(key, Objects.toString(value)));
         return inputs;
@@ -240,7 +284,7 @@ final class MongoCacheClusterCapacityStore implements ClusterCapacityStore {
         return new Document(profile).append(USAGE, rows);
     }
 
-    private <T> T transaction(Function<ClientSession, T> operation) {
+    <T> T transaction(Function<ClientSession, T> operation) {
         return StoreIo.call(() -> {
             try (var session = client.startSession()) {
                 return session.withTransaction(() -> {

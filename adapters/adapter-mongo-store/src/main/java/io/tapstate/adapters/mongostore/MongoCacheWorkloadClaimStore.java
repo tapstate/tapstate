@@ -603,6 +603,7 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
                         var row = access.state(session, true);
                         access.updateState(session, row, MongoResumeMetrics.advance(row, WorkloadClaimFence.from(expected),
                                 WorkloadClaimFence.from(advanced.orElseThrow()), revision), false);
+                        recordRecoveryAdvance(session, retained, expected, advanced.orElseThrow(), nodeIds);
                         MongoLocalNestWrites.revoke(session, database, retained);
                     }
                     return advanced;
@@ -615,6 +616,7 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
                 access.requirePreparedClaim(advanced.row());
                 access.updateState(session, state, MongoResumeMetrics.advance(state, WorkloadClaimFence.from(expected),
                         WorkloadClaimFence.from(advanced.claim()), revision), false);
+                recordRecoveryAdvance(session, retained, expected, advanced.claim(), nodeIds);
                 MongoLocalNestWrites.revoke(session, database, retained);
                 return Optional.of(advanced.claim());
             }, true));
@@ -627,6 +629,15 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
             return advanced;
         });
     }
+    private void recordRecoveryAdvance(ClientSession session, PipelineIntentScope retained, WorkloadClaim before, WorkloadClaim after,
+            Set<String> nodeIds) {
+        if (profilePreparation(session) == null) return;
+        var row = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)
+                .find(session, new Document("_id", MongoWorkloadClaimStore.id(after.key()))).first();
+        new MongoCacheClusterRecoveryStore(client, database, scope, requireActive)
+                .advanced(session, retained, row, WorkloadClaimFence.from(before), WorkloadClaimFence.from(after), nodeIds);
+    }
+
     @Override public Optional<WorkloadClaim> recordExecutionFailure(WorkloadClaim expected, boolean afterMemberLoss) {
         requireKey(Objects.requireNonNull(expected, "expected").key());
         return transaction(false, (store, session) -> {

@@ -24,6 +24,17 @@ public interface RebuildAdmission {
     /** Whether this pipeline's failed run may be replaced now. Called only while it is failed. */
     boolean admits(String pipelineId);
 
+    enum Orphan { ORDINARY, WAIT, REBUILD }
+
+    /** A profiled cluster resolves the orphan against durable execution history. */
+    default Orphan orphan(String pipelineId) { return Orphan.ORDINARY; }
+
+    default boolean durable() { return false; }
+
+    default boolean observingSuccessor(String pipelineId) { return false; }
+
+    default void recordFailure(String pipelineId, Throwable cause) { recordFailure(pipelineId); }
+
     /** Whether membership or a timer can admit a later retry without a new user intent. */
     default boolean mayAdmitLater() { return true; }
 

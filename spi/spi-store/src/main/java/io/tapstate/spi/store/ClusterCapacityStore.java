@@ -19,6 +19,9 @@ public interface ClusterCapacityStore {
     Optional<Refusal> reserve(PipelineIntentScope scope, WorkloadClaimFence command, long execution,
                               List<String> members, ClusterCapacity demand);
 
+    /** The original native Job reached RUNNING under this exact execution fence. */
+    default void recordRunning(PipelineIntentScope scope, WorkloadClaimFence execution, long jobId) {}
+
     void recordUnknownDemand(PipelineIntentScope scope, WorkloadClaimFence command);
 
     /** The retained run's job and capture must have retired before the caller releases its reservation. */

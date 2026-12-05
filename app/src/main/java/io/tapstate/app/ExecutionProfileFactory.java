@@ -31,7 +31,9 @@ final class ExecutionProfileFactory {
         inputs.put("pipeline-build", fingerprint(StoreBackedDagSource.class));
         inputs.put("cache-business-version", Integer.toString(MongoCacheDomain.CLUSTER_RECOVERY_BUSINESS_VERSION));
         inputs.put("pdk-level", Integer.toString(PdkApiLevels.ENGINE_LEVEL));
+        inputs.put("profile-protocol", "2");
         inputs.put("deployment", cluster.getProfile().name());
+        inputs.put("max-concurrent-rebuilds", Integer.toString(cluster.getMaxConcurrentRebuilds()));
         inputs.put("bootstrap-members", Integer.toString(cluster.getBootstrapMinMembers()));
         inputs.put("heap-tier", environment.getProperty("tapstate.cluster.execution-profile.heap-tier", "default"));
         inputs.put("minimum-heap-bytes", Long.toString(minimumHeap));

@@ -537,6 +537,10 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return new MongoCacheClusterMembershipStore(client, database, expected, null, this::businessActive);
     }
 
+    public io.tapstate.spi.store.ClusterRecoveryStore clusterRecovery(CacheBusinessScope expected, Runnable requireActive) {
+        return new MongoCacheClusterRecoveryStore(client, database, expected, () -> { businessActive(); requireActive.run(); });
+    }
+
     public io.tapstate.spi.store.ClusterCapacityStore clusterCapacity(CacheBusinessScope expected) {
         return new MongoCacheClusterCapacityStore(client, database, expected, this::businessActive);
     }

@@ -845,6 +845,25 @@ final class PipelineActuationOwnership {
         }
     }
 
+    Optional<WorkloadClaimFence> alignStartClaim(PipelineIntentScope scope, WorkloadClaimFence expected) {
+        var topology = membership.committed();
+        if (topology != null && topology.revision() == expected.topologyRevision()) return Optional.of(expected);
+        if (!admission.enter()) return Optional.empty();
+        try {
+            var reserved = reserveAdvance(scope, expected);
+            if (reserved == null) return Optional.empty();
+            try {
+                var current = reserved.original();
+                if (current.topologyRevision() != reserved.planned().revision()) current = rebaseForAdvance(scope, reserved);
+                return Optional.ofNullable(current).map(WorkloadClaimFence::from);
+            } finally {
+                synchronized (this) { reserved.state().executionAdvancing = false; }
+            }
+        } finally {
+            admission.leave();
+        }
+    }
+
     private record ScopedAdvance(Held state, WorkloadClaim original, ClusterMembership planned, Set<String> runMembers) {}
 
     private synchronized ScopedAdvance reserveAdvance(PipelineIntentScope scope, WorkloadClaimFence expected) {

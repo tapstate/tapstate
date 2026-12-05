@@ -452,6 +452,31 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 return held.sources.values().stream().filter(source -> source.run!=null).map(source -> source.run.health().failureFact()).flatMap(Optional::stream).findFirst();
             }
         }
+        @Override public Set<String> recoveryStreams(String pipeline) {
+            requireId(pipeline);
+            var held = session();
+            if (held.bounded) return Set.of();
+            var streams = new java.util.HashSet<String>();
+            for (var source : held.sources.values()) {
+                for (String table : source.selected.tables()) streams.add(held.label(source.id, table));
+            }
+            return Set.copyOf(streams);
+        }
+        @Override public boolean recoverySourcesAccepted(String pipeline) {
+            requireId(pipeline);
+            var held = session();
+            if (held.bounded) return false;
+            requireSession(held);
+            return held.sources.values().stream().allMatch(source -> {
+                if (!source.shared) return source.run != null && source.run.health().receivedSourcePosition();
+                if (source.owner != null) {
+                    var physical = source.owner.physical;
+                    return physical != null && physical.tail != null && physical.tail.health().receivedSourcePosition();
+                }
+                var remote = source.foreign;
+                return remote != null && source.srs.chains().hasAcceptedPosition(source.prepared.chainId(), remote);
+            });
+        }
         @Override public boolean loadDelivered(String pipeline) {
             requireId(pipeline); var held=current();
             if(held==null || !held.snapshot || held.sources.isEmpty())return true;

@@ -92,6 +92,41 @@ class PipelineConvergerTest {
         return new PipelineConverger(desired, state, interleaving, Clock.fixed(T0, ZoneOffset.UTC)).converge("p1");
     }
 
+    @Test void aDurableRecoveryWithALostSubmissionResponseObservesTheSameSuccessor() {
+        desired.save(new DesiredState("p1", RUNNING, REV));
+        state.create("p1", StateJson.of(FAILED), T0);
+        var submitted = new AtomicBoolean();
+        var lostResponse = new TapstateException(new StubCode("test.submission-response-lost"), Map.of(), null);
+        var recovery = new RebuildAdmission() {
+            @Override public boolean durable() { return true; }
+            @Override public boolean admits(String id) { return !submitted.get(); }
+            @Override public boolean observingSuccessor(String id) { return submitted.get(); }
+        };
+        var nativeEngine = new LifecycleActuator() {
+            @Override public void start(String id) {
+                assertThat(submitted.compareAndSet(false, true)).as("native submission is issued once").isTrue();
+                actuator.start(id);
+                throw lostResponse;
+            }
+            @Override public boolean recoveredJobRunning(String id) { return submitted.get(); }
+            @Override public boolean isCarryingAJob(String id) { return submitted.get(); }
+            @Override public void pause(String id) { throw new AssertionError("unexpected pause"); }
+            @Override public void resume(String id) { throw new AssertionError("unexpected resume"); }
+            @Override public void stop(String id, boolean purge) { throw new AssertionError("unexpected stop"); }
+            @Override public Optional<Throwable> failure(String id) { return Optional.empty(); }
+            @Override public Optional<Throwable> lost(String id) { return Optional.empty(); }
+        };
+        var driver = new PipelineConverger(desired, state, nativeEngine, Clock.fixed(T0, ZoneOffset.UTC), recovery);
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "p1", 1);
+        var intent = new io.tapstate.spi.store.PipelineIntentSnapshot(scope, 1, desired.read("p1").orElseThrow());
+        var first = driver.convergeScoped(intent, state, nativeEngine, recovery, ignored -> {}, () -> true);
+        assertThat(first.failure()).containsSame(lostResponse);
+        assertThat(state.read("p1").orElseThrow().stateJson()).isEqualTo(StateJson.of(FAILED));
+        var next = driver.convergeScoped(intent, state, nativeEngine, recovery, ignored -> {}, () -> true);
+        assertThat(next.checkpoint().orElseThrow().stateJson()).isEqualTo(StateJson.of(RUNNING));
+        assertThat(actuator.calls()).containsExactly("start:p1");
+    }
+
     @Test void sinkVerifiedBoundedCompletionStopsTheRunAndNeverRestartsIt() {
         desired.save(new DesiredState("p1",RUNNING,REV));converger.converge("p1");actuator.reset();
         converger.converge("p1");assertThat(state.read("p1").orElseThrow().stateJson()).isEqualTo(StateJson.of(RUNNING));

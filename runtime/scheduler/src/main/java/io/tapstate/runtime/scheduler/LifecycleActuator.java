@@ -33,6 +33,12 @@ public interface LifecycleActuator {
     /** Begins a fresh run of the pipeline: submits its topology as the pipeline's one job. */
     void start(String pipelineId);
 
+    /** False while the durable request still awaits a permit or a usable start plan. */
+    default boolean startRecovery(String pipelineId) {
+        start(pipelineId);
+        return true;
+    }
+
     /** Holds the pipeline's running job so it can be resumed later. */
     void pause(String pipelineId);
 

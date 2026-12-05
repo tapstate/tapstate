@@ -92,6 +92,18 @@ final class MongoCacheClusterMembershipStore implements ClusterMembershipStore {
         });
     }
 
+    @Override public void publishNativeView(ClusterMembership membership, List<NativeMember> members, Duration ttl) {
+        requireCluster(membership.clusterId());
+        if (node == null) throw fenced();
+        access.write(session -> {
+            if (!membership.equals(read(session))) return null;
+            var identity = new MongoCacheBusinessIdentity(database, scope).readReadyIdentity(session);
+            var profile = new MongoCacheClusterHistory(database).profile(session, scope, identity.getString("businessPreparationId"));
+            new MongoCacheNativeCohort(database, scope).publish(session, profile, membership, node, members, ttl);
+            return null;
+        });
+    }
+
     private ClusterMembership read(ClientSession session) {
         Document row = access.collection.find(session, new Document("_id", scope.clusterId())).first();
         if (row == null) throw unreadable(scope);
@@ -105,8 +117,11 @@ final class MongoCacheClusterMembershipStore implements ClusterMembershipStore {
                         || !row.keySet().equals(Set.of("_id", "cacheScope", "phase", "revision"))) throw unreadable(scope);
                 return null;
             }
+            var fields = new java.util.HashSet<>(row.keySet());
+            if (fields.remove("nativeQualificationFence")
+                    && (!(row.get("nativeQualificationFence") instanceof Long fence) || fence < 0)) throw unreadable(scope);
             if (!COMMITTED.equals(row.get("phase")) || revision < 1 || revision == Long.MAX_VALUE
-                    || !row.keySet().equals(Set.of("_id", "cacheScope", "phase", "revision", "activeNodeIds"))
+                    || !fields.equals(Set.of("_id", "cacheScope", "phase", "revision", "activeNodeIds"))
                     || !(row.get("activeNodeIds") instanceof List<?> raw)) throw unreadable(scope);
             var ids = new ArrayList<String>();
             for (Object value : raw) { if (!(value instanceof String id) || id.isBlank()) throw unreadable(scope); ids.add(id); }

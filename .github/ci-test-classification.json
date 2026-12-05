@@ -2392,6 +2392,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.ColdClusterRecoveryIT",
+      "nightly": "feature",
+      "reason": "F-DESIGN L3: The native cluster restores the prior RUNNING execution from its durable position and retains the stopped pipeline after all sessions expire."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.ColdViewsConnectorLoadingIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Exercises first use of a cold Atlas connector, checks private dependency loading and verifies live View statistics after an insert."
