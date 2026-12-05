@@ -2282,18 +2282,19 @@
     {
       "id": "mongo.store.pipeline_drafts",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "pipeline_drafts"
       ],
-      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Existing drafts retain their shape when the option is absent.",
+      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Existing drafts retain their shape when the option is absent. The model worker subscribes to committed draft changes before reading bounded revision-only pages for restart recovery.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoPipelineDraftStore"
       ],
       "readers": [
+        "io.tapstate.adapters.mongostore.MongoDraftRevisionFeed",
         "io.tapstate.adapters.mongostore.MongoPipelineDraftStore"
       ],
       "recovery": "legacy-preserve",
@@ -3088,18 +3089,19 @@
     {
       "id": "mongo.config.pipeline_drafts",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pipeline_drafts"
       ],
-      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Existing drafts retain their shape when the option is absent.",
+      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Existing drafts retain their shape when the option is absent. The model worker subscribes to committed draft changes before reading bounded revision-only pages for restart recovery.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoConfigurationDraftStore"
       ],
       "readers": [
+        "io.tapstate.adapters.mongostore.MongoDraftRevisionFeed",
         "io.tapstate.adapters.mongostore.MongoConfigurationDraftStore"
       ],
       "recovery": "configuration-backup",

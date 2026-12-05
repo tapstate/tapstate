@@ -75,6 +75,10 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
         });
     }
 
+    @Override public RevisionFeed watchRevisions() {
+        return new MongoDraftRevisionFeed(drafts);
+    }
+
     @Override public Optional<PipelineDraft> get(String id) {
         Objects.requireNonNull(id, "id");
         return StoreIo.call(() -> {

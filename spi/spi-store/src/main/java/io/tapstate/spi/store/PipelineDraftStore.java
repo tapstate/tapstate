@@ -17,6 +17,19 @@ public interface PipelineDraftStore {
         return Optional.empty();
     }
 
+    /** Subscribe before replaying saved revisions so an edit committed during recovery is also delivered. */
+    default RevisionFeed watchRevisions() {
+        throw new UnsupportedOperationException("draft revision notifications unavailable");
+    }
+
+    interface RevisionFeed extends AutoCloseable {
+        /** Revision can be absent for a change that requires rereading the current draft. */
+        record Notice(String pipelineId, Long revision, boolean deleted) {}
+        /** One bounded page. Duplicate notices are possible, including across a restart. */
+        List<Notice> poll();
+        @Override void close();
+    }
+
     List<PipelineDraft> list();
 
     /** Metadata-only catalog read; implementations should avoid loading graph and Wizard payloads. */
