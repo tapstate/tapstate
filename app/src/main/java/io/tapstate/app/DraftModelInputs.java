@@ -3,6 +3,8 @@ package io.tapstate.app;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.core.dsl.EditStreamCache;
+import io.tapstate.core.dsl.NodeColumns;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
@@ -28,6 +30,7 @@ final class DraftModelInputs implements ArtifactStore {
     private final Map<String, Map<String, SourceTable>> tables = new HashMap<>();
     private final Map<List<String>, String> physical = new HashMap<>();
     private final Map<List<String>, TargetTable> materialized = new HashMap<>();
+    final EditStreamCache<NodeColumns> stages = new EditStreamCache<>();
     private final Optional<String> managedSource;
 
     DraftModelInputs(ArtifactStore artifacts, SchemaStore schemas) {

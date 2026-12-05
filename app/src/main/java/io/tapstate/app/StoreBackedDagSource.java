@@ -681,7 +681,6 @@ final class StoreBackedDagSource implements DagSource {
         var edit = NodeModelDerivation.prepareEdit(pipeline, sources, bindings);
         var lineage = edit.streamPaths(branch.outputs());
         var terminals = edit.projectedInputs(branch.outputs());
-        var streamModels = edit.streamModels();
         var fingerprints = new HashMap<String, String>();
         var logical = new HashMap<String, String>();
         var flowInputs = new HashMap<String, Function<Set<String>, List<List<String>>>>();
@@ -754,6 +753,14 @@ final class StoreBackedDagSource implements DagSource {
                         columns = base == null ? null : assembledColumns(base);
                         if (columns == null) throw previewRefused("assembly output schema unavailable");
                     }
+                    String originFingerprint = physicalId;
+                    if (path.assembly() != null) {
+                        // The assembly's input program defines its output even when the physical source is unchanged.
+                        var assembly = new java.util.TreeMap<>(statements);
+                        assembly.keySet().removeIf(id -> path.carriers().contains(id) && !id.equals(path.assembly()));
+                        originFingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(physicalId, assembly)));
+                    }
+                    var streamModels = edit.streamModels(inputs.stages, originFingerprint, logical);
                     var published = publishedTarget(streamModels, terminal, stream, base, direct == null, columns);
                     return published == null ? base : published;
                 });

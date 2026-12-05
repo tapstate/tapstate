@@ -232,6 +232,16 @@ public final class NodeModelDerivation {
             return streams(pipeline, graph);
         }
 
+        /** Share identical rule invocations across the separately compiled branches of this edit. */
+        public StreamModels streamModels(EditStreamCache<NodeColumns> cache, String originFingerprint,
+                Map<String, String> statements) {
+            return (stream, origin, terminal) -> {
+                var walk = new StreamDerivation(pipeline, graph, stream, cache.origin(stream, originFingerprint, origin),
+                        cache, statements);
+                return new StreamResult(walk.inputs(terminal), distinctFailures(walk.failures));
+            };
+        }
+
         /** Includes the changed source/step itself. Use both revisions when an edge or producer disappears. */
         public Set<String> affectedBy(Set<String> changed) {
             var affected = new LinkedHashSet<>(changed);
@@ -359,7 +369,7 @@ public final class NodeModelDerivation {
 
     private static StreamModels streams(PipelineResource pipeline, ReferenceGraph graph) {
         return (stream, origin, terminal) -> {
-            var walk = new StreamDerivation(pipeline, graph, stream, origin);
+            var walk = new StreamDerivation(pipeline, graph, stream, origin, null, Map.of());
             return new StreamResult(walk.inputs(terminal), distinctFailures(walk.failures));
         };
     }
@@ -408,11 +418,16 @@ public final class NodeModelDerivation {
         private final ReferenceGraph graph;
         private final String stream;
         private final NodeColumns origin;
+        private final EditStreamCache<NodeColumns> cache;
+        private final Map<String, String> statements;
         private final Set<String> visiting = new HashSet<>();
         private final Map<String, NodeColumns> completed = new HashMap<>();
         private final List<ResolutionFailure> failures = new ArrayList<>();
 
-        private StreamDerivation(PipelineResource pipeline, ReferenceGraph graph, String stream, NodeColumns origin) {
+        private StreamDerivation(PipelineResource pipeline, ReferenceGraph graph, String stream, NodeColumns origin,
+                EditStreamCache<NodeColumns> cache, Map<String, String> statements) {
+            this.cache = cache;
+            this.statements = statements;
             this.pipeline = pipeline;
             this.graph = graph;
             this.stream = stream;
@@ -430,7 +445,9 @@ public final class NodeModelDerivation {
                 NodeColumns columns = atKey(key);
                 if (columns != null) reached.add(columns);
             }
-            return reached.isEmpty() ? null : NodeColumns.merged(reached);
+            if (reached.isEmpty()) return null;
+            if (cache == null || reached.size() == 1) return NodeColumns.merged(reached);
+            return cache.apply("merge", reached, () -> NodeColumns.merged(reached));
         }
 
         private NodeColumns atKey(String key) {
@@ -454,7 +471,10 @@ public final class NodeModelDerivation {
                 return inline.id().equals(stream) ? origin : null;
             }
             Map<String, NodeColumns> upstream = inputs(inline.from());
-            return upstream.isEmpty() ? null : NodeColumns.of(inline.id(), inline.body(), upstream, null);
+            if (upstream.isEmpty()) return null;
+            if (cache == null) return NodeColumns.of(inline.id(), inline.body(), upstream, null);
+            return cache.apply(Objects.requireNonNull(statements.get(key)), upstream.values(),
+                    () -> NodeColumns.of(inline.id(), inline.body(), upstream, null));
         }
 
         private Map<String, NodeColumns> inputs(FromClause from) {
