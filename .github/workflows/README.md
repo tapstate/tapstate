@@ -364,6 +364,16 @@ static contract, L1 is one module, L2 is coordination, and L3 exercises the full
 product or a system recovery. Names and dependencies help locate the code.
 The assertion determines placement. Keep current `Test`, `IT`, and example names.
 
+PR and main run `NodeModelDerivationTest` for ordered key components, field
+origins and operator cardinality. `MapTransformTest` checks the runtime numeric
+values on direct rename and computation. The Nest tests compare inferred fields
+with the documents produced by flat embeds and rollups. The focused runs covered
+20 model cases, one numeric Map case, two flat rendering cases and 19 rollup
+cases, with zero skips. The packaged OP acceptance uses MySQL and MongoDB to
+compare Builder candidates, published columns, pinned start versions and rows
+after dropping or renaming part of a composite key. External connector and
+performance trend coverage stays in the Nightly lanes.
+
 For a review-only recommendation, put the inspected evidence in an array of
 objects in a JSON file and run:
 
