@@ -216,6 +216,24 @@ public final class PdkSinkPort implements SinkPort {
     /** Verify selected keys on existing tables before performing any full-load preparation. */
     public void prepare(SinkConfig config, Map<String, TargetTable> targets,
             Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys) {
+        prepare(config, targets, selectedKeys, java.util.Set.of(), false);
+    }
+
+    /** Creates and verifies missing selected tables; leaves all existing data in place. */
+    public java.util.Set<String> verifySelectedTables(SinkConfig config, Map<String, TargetTable> targets,
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys) {
+        return prepare(config, targets, selectedKeys, java.util.Set.of(), true);
+    }
+
+    /** A table created during cross-sink verification must never subsequently be treated as due for a clear. */
+    public void finishVerifiedPreparation(SinkConfig config, Map<String, TargetTable> targets,
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys, java.util.Set<String> created) {
+        prepare(config, targets, selectedKeys, created, false);
+    }
+
+    private java.util.Set<String> prepare(SinkConfig config, Map<String, TargetTable> targets,
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys,
+            java.util.Set<String> alreadyPrepared, boolean verifyOnly) {
         requireInputs(config);requireActive();
         requireDeferredSupport(config, targets);
         ConnectorRef ref = provisioner.resolve(config.connectorId());
@@ -225,7 +243,7 @@ public final class PdkSinkPort implements SinkPort {
                 config.connectorId(), ref, config.settings(),
                 config.node(), stateStore, null, drive.scopes(), purpose);
         try {
-            connector.underLoader(() -> {
+            return connector.underLoader(() -> {
                 initialize(connector);
                 PdkTargetPreparation preparation = new PdkTargetPreparation(connector.connectorId(),
                         connector.context(), connector.functions(), config.onFullLoad(), config.fullLoad(),
@@ -241,11 +259,15 @@ public final class PdkSinkPort implements SinkPort {
                     }
                     PdkSinkKeyConstraints.checkCatalogs(connector, targets, selectedKeys, missing::contains);
                 }
+                if (verifyOnly) return missing;
                 for (var identity : identities.values()) {
-                    if (!missing.contains(identity.target().name())) prepareTable(connector, preparation, identity.target(), false);
+                    var target = identity.target();
+                    if (!missing.contains(target.name()) && !alreadyPrepared.contains(target.name())) {
+                        prepareTable(connector, preparation, target, false);
+                    }
                 }
                 PdkTargetIdentityPlanner.verifyEagerTargets(connector, config, targets, identities, operationObserver);
-                return null;
+                return missing;
             });
         } catch (TapstateException e) {
             throw e;

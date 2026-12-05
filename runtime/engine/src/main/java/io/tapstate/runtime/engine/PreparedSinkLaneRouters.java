@@ -18,34 +18,36 @@ final class PreparedSinkLaneRouters implements ProcessorMetaSupplier {
     private final String node;
     private final Map<String, SinkTarget> targets;
     private final PreparesTargets preparation;
+    private final TargetPreparationGroup group;
     private final ChainAxes axes;
     private final Map<Integer, List<String>> chains;
     private transient ProcessorMetaSupplier delegate;
     private transient Context context;
 
-    private PreparedSinkLaneRouters(String node, Map<String, SinkTarget> targets, PreparesTargets preparation,
+    private PreparedSinkLaneRouters(String node, Map<String, SinkTarget> targets, PreparesTargets preparation, TargetPreparationGroup group,
             ChainAxes axes, Map<Integer, List<String>> chains) {
         this.node = Objects.requireNonNull(node, "node");
         this.targets = Map.copyOf(targets);
         this.preparation = Objects.requireNonNull(preparation, "preparation");
+        this.group = group;
         this.axes = axes;
         this.chains = chains == null ? Map.of() : chains.entrySet().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
                 Map.Entry::getKey, entry -> List.copyOf(entry.getValue())));
     }
 
-    static ProcessorMetaSupplier of(String node, Map<String, SinkTarget> targets, PreparesTargets preparation,
+    static ProcessorMetaSupplier of(String node, Map<String, SinkTarget> targets, PreparesTargets preparation, TargetPreparationGroup group,
             ChainAxes axes, Map<Integer, List<String>> chains, int plannedMembers) {
         if (!preparation.supportsParallelKeyMoves()) {
             throw new IllegalArgumentException("sink does not support inspected parallel key moves");
         }
-        return PlannedMembersGuard.of(new PreparedSinkLaneRouters(node, targets, preparation, axes, chains),
+        return PlannedMembersGuard.of(new PreparedSinkLaneRouters(node, targets, preparation, group, axes, chains),
                 plannedMembers);
     }
 
     @Override
     public void init(Context context) throws Exception {
         this.context = context;
-        var evidence = evidence(context, node, preparation, targets);
+        var evidence = evidence(context, node, preparation, targets, group);
         String name = node;
         var targetTables = targets;
         var chainAxes = axes;
@@ -70,15 +72,19 @@ final class PreparedSinkLaneRouters implements ProcessorMetaSupplier {
         try {
             if (delegate != null) delegate.close(failure);
         } finally {
-            if (context != null) forget(context, node);
+            if (context != null) {
+                forget(context, node);
+                if (group != null) group.forget(context);
+            }
         }
     }
     @SuppressWarnings("unchecked")
     static Map<String, TargetKeyConstraints> evidence(Context context, String node, PreparesTargets preparation,
-            Map<String, SinkTarget> streams) {
+            Map<String, SinkTarget> streams, TargetPreparationGroup group) {
+        var finish = group == null ? null : group.verify(context).get(node);
         return (Map<String, TargetKeyConstraints>) context.hazelcastInstance().getUserContext()
                 .computeIfAbsent(cacheKey(context, node), ignored -> Map.copyOf(
-                        TargetPreparationStart.prepareConstraints(context, node, preparation, streams)));
+                        finish != null ? finish.finish() : TargetPreparationStart.prepareConstraints(context, node, preparation, streams)));
     }
 
     static void forget(Context context, String node) {

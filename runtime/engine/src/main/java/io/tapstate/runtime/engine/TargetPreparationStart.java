@@ -29,24 +29,27 @@ final class TargetPreparationStart implements ProcessorMetaSupplier {
     private final String node;
     private final PreparesTargets targets;
     private final Map<String, SinkTarget> selected;
+    private final TargetPreparationGroup group;
+    private transient Context context;
 
     private TargetPreparationStart(ProcessorMetaSupplier delegate, String node, PreparesTargets targets,
-            Map<String, SinkTarget> selected) {
+            Map<String, SinkTarget> selected, TargetPreparationGroup group) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.node = node;
         this.targets = targets;
         this.selected = selected;
+        this.group = group;
     }
 
     /** Prepare the tables and verify any selected match keys as each execution starts. */
     static ProcessorMetaSupplier of(ProcessorMetaSupplier delegate, String node, PreparesTargets targets,
-            Map<String, SinkTarget> byStream) {
+            Map<String, SinkTarget> byStream, TargetPreparationGroup group) {
         var selected = byStream.entrySet().stream()
                 .filter(entry -> entry.getValue().explicitMatchFields())
                 .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue));
         return targets == null && selected.isEmpty()
                 ? delegate
-                : new TargetPreparationStart(delegate, node, targets, selected);
+                : new TargetPreparationStart(delegate, node, targets, selected, group);
     }
 
     /** What this vertex prepares as each execution starts. */
@@ -56,29 +59,40 @@ final class TargetPreparationStart implements ProcessorMetaSupplier {
 
     @Override
     public void init(Context context) throws Exception {
+        this.context = context;
+        var finish = group == null ? null : group.verify(context).get(node);
         // Graphs serialized before match fields were carried here have no selected map.
         if (selected == null || selected.isEmpty()) {
             targets.prepareTargets(context.hazelcastInstance());
         } else {
-            Map<String, TargetKeyConstraints> evidence = targets != null && targets.supportsParallelKeyMoves()
-                    ? prepareConstraints(context, node, targets, selected)
-                    : Map.of();
-            selected.forEach((stream, target) -> SinkLaneClaims.requireSelectedKey(node, stream, target,
-                    evidence.getOrDefault(stream, TargetKeyConstraints.unknown())));
+            Map<String, TargetKeyConstraints> evidence = Map.of();
+            if (finish != null) evidence = finish.finish();
+            else if (targets != null && targets.supportsParallelKeyMoves()) {
+                evidence = prepareConstraints(context, node, targets, selected);
+            }
+            for (var entry : selected.entrySet()) {
+                SinkLaneClaims.requireSelectedKey(node, entry.getKey(), entry.getValue(),
+                        evidence.getOrDefault(entry.getKey(), TargetKeyConstraints.unknown()));
+            }
         }
         delegate.init(context);
     }
 
     static Map<String, TargetKeyConstraints> prepareConstraints(Context context, String node,
             PreparesTargets preparation, Map<String, SinkTarget> streams) {
+        var checks = checks(node, streams);
+        return checks.isEmpty() ? preparation.prepareTargetConstraints(context.hazelcastInstance())
+                : preparation.prepareTargetConstraints(context.hazelcastInstance(), checks);
+    }
+
+    static Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks(String node, Map<String, SinkTarget> streams) {
         var checks = new java.util.LinkedHashMap<String, java.util.function.Consumer<TargetKeyConstraints>>();
         streams.forEach((stream, target) -> {
             if (target.explicitMatchFields()) {
                 checks.put(stream, constraints -> SinkLaneClaims.requireSelectedKey(node, stream, target, constraints));
             }
         });
-        return checks.isEmpty() ? preparation.prepareTargetConstraints(context.hazelcastInstance())
-                : preparation.prepareTargetConstraints(context.hazelcastInstance(), Map.copyOf(checks));
+        return Map.copyOf(checks);
     }
 
     /** Never cooperative: preparing a table is a round trip to the target. */
@@ -114,7 +128,11 @@ final class TargetPreparationStart implements ProcessorMetaSupplier {
 
     @Override
     public void close(Throwable error) throws Exception {
-        delegate.close(error);
+        try {
+            delegate.close(error);
+        } finally {
+            if (group != null && context != null) group.forget(context);
+        }
     }
 
     @Override

@@ -551,6 +551,84 @@ class SourceKeyMovePreflightTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"false,true,false,true", "true,true,false,true", "false,false,false,true",
+            "true,false,true,true", "true,true,true,true", "true,true,true,false"})
+    void verifiesAllSelectedSinksBeforeAPeerClears(boolean nativeWriters, boolean selectFirst, boolean validSecond, boolean clear)
+            throws Exception {
+        var fixture = new Fixture();
+        var source = fixture.source(List.of("id"), List.of());
+        var elements = List.of(new SyncElement("first", "a", null, null, null),
+                new SyncElement("second", "b", null, null, null));
+        var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")), null, null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("input")), elements, null, null), null, null);
+        var widths = new java.util.HashMap<String,NodeParallelism>();
+        var streams = new java.util.HashMap<String,Map<String,SinkTarget>>();
+        for (var sync : elements) {
+            var node = "serve." + sync.id();
+            if (nativeWriters) widths.put(node, new NodeParallelism(node, 2, NodeParallelism.Origin.EXPLICIT,
+                    NodeParallelism.Scope.NATIVE, 2, 1, 2, List.of()));
+            boolean explicit = selectFirst || sync.id().equals("second");
+            if (nativeWriters || explicit) streams.put(node, Map.of("orders", new SinkTarget(sync.id(), List.of("id"), explicit)));
+        }
+        var bindings = new DagBindings(key -> source, step -> () -> row -> List.of(row),
+                sync -> new ClearingFactory(sync.id(), validSecond, clear), ref -> List.of(((FromRef.Literal) ref).ref()));
+        var dag = PipelineDagBuilder.build(pipeline, bindings, null, null, new ExecutionShape(2, widths, Map.of(), streams));
+        VERIFIED_SINKS.clear();
+        CLEARED_SINKS.clear();
+        bothPrepared = new CompletableFuture<>();
+        var job = first.getJet().newJob(dag);
+        try {
+            var outcome = CompletableFuture.anyOf(job.getFuture(), bothPrepared);
+            if (validSecond) {
+                outcome.get(20, TimeUnit.SECONDS);
+                assertThat(CLEARED_SINKS).containsExactlyInAnyOrder("first","second");
+            } else {
+                assertThatThrownBy(() -> outcome.get(20, TimeUnit.SECONDS)).hasStackTraceContaining("TS0440017");
+                assertThat(CLEARED_SINKS).isEmpty();
+            }
+            if (clear) assertThat(VERIFIED_SINKS).containsExactlyElementsOf(selectFirst ? List.of("first", "second") : List.of("second"));
+            else assertThat(VERIFIED_SINKS).isEmpty();
+        } finally {
+            if (!job.getFuture().isDone()) job.cancel();
+        }
+    }
+
+    private static final ConcurrentLinkedQueue<String> VERIFIED_SINKS = new ConcurrentLinkedQueue<>();
+    private static final ConcurrentLinkedQueue<String> CLEARED_SINKS = new ConcurrentLinkedQueue<>();
+    private static CompletableFuture<Void> bothPrepared;
+
+    private record ClearingFactory(String name, boolean validSecond, boolean clear) implements SupplierEx<SinkWriter>, FixtureTargetConstraints {
+        @Override public boolean mayClearTargets() { return clear; }
+        @Override public boolean supportsParallelKeyMoves() { return true; }
+
+        private Map<String, TargetKeyConstraints> evidence() {
+            return Map.of("orders", validSecond || name.equals("first")
+                    ? new TargetKeyConstraints(List.of(List.of("id")), true, false, Map.of("id", TapstateType.INT64), true)
+                    : TargetKeyConstraints.unknown());
+        }
+
+        @Override public VerifiedPreparation verifyBeforePeerClear(
+                HazelcastInstance coordinator, Map<String,java.util.function.Consumer<TargetKeyConstraints>> checks) {
+            VERIFIED_SINKS.add(name);
+            var observed = evidence();
+            checks.forEach((stream, check) -> check.accept(observed.get(stream)));
+            return () -> prepareTargetConstraints(coordinator);
+        }
+
+        @Override public void prepareTargets(HazelcastInstance coordinator) {
+            CLEARED_SINKS.add(name);
+            if (CLEARED_SINKS.size() == 2) bothPrepared.complete(null);
+        }
+
+        @Override public Map<String, TargetKeyConstraints> prepareTargetConstraints(HazelcastInstance coordinator) {
+            prepareTargets(coordinator);
+            return evidence();
+        }
+
+        @Override public SinkWriter getEx() { return mock(SinkWriter.class); }
+    }
+
+    @ParameterizedTest
     @CsvSource({"true,false,true", "true,true,true", "true,true,false", "false,false,false"})
     void aSingleWriterRequiresTargetUniquenessOnlyForExplicitMatchFields(
             boolean explicitKey, boolean compatibleIndex, boolean tableWide) throws Exception {

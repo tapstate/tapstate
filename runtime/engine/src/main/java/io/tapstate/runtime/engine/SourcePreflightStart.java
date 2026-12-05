@@ -35,7 +35,7 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     private transient List<SelectedFilterBranches.PreparedTarget> preparedBranches;
     private transient Context context;
 
-    record Target(String node, Map<String, SinkTarget> streams, PreparesTargets preparation) implements Serializable {}
+    record Target(String node, Map<String, SinkTarget> streams, PreparesTargets preparation, TargetPreparationGroup group) implements Serializable {}
 
     record Selected(String node, Map<String, SinkTarget> streams) implements Serializable {}
 
@@ -93,7 +93,7 @@ final class SourcePreflightStart implements ProcessorMetaSupplier {
     }
 
     private static Map<String, SinkLaneClaims> prepareClaims(Context context, Target target) {
-        var evidence = PreparedSinkLaneRouters.evidence(context, target.node(), target.preparation(), target.streams());
+        var evidence = PreparedSinkLaneRouters.evidence(context, target.node(), target.preparation(), target.streams(), target.group());
         return SinkLaneClaims.prepare(target.node(), target.streams(), evidence);
     }
 

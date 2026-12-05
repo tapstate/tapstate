@@ -535,7 +535,7 @@ public final class PipelineDagBuilder {
         // Every sink the graph draws, worked out before any is drawn. Which writers each chain reaches is only
         // known once every sink is, and an execution has to have written that down before any of its writers
         // can report.
-        List<SinkNode> logicalSinks = sinkNodes(pipeline, bindings);
+        List<SinkNode> logicalSinks = guardPeerClears(sinkNodes(pipeline, bindings), shape);
         var sourceBranches = new LinkedHashMap<String, List<SelectedFilterBranches.SourceTarget>>();
         List<SinkNode> sinks = wireTargetInputs(dag, pipeline, bindings, logicalSinks, rawSources, shape,
                 chains, axes, byKey, outboundOrdinal, inboundOrdinal, serialPorts, sourceBranches);
@@ -611,14 +611,14 @@ public final class PipelineDagBuilder {
             if (paths.isEmpty()) {
                 var coordination = directMoveTarget(sink, rawSources, chains, shape, targets);
                 wired.add(coordination == null ? sink
-                        : new SinkNode(sink.name(), sink.upstream(), sink.writers(), sink.batch(), coordination));
+                        : new SinkNode(sink.name(), sink.upstream(), sink.writers(), sink.batch(), coordination, sink.group()));
                 continue;
             }
             var coordination = orderedMoveTarget(sink, paths.stream().map(SelectedFilterBranches.Path::source).toList(),
                     chains, shape, targets);
             if (paths.stream().noneMatch(SelectedFilterBranches.Path::filtersRows)) {
                 mapPaths.put(sink.name(), paths);
-                wired.add(new SinkNode(sink.name(), sink.upstream(), sink.writers(), sink.batch(), coordination));
+                wired.add(new SinkNode(sink.name(), sink.upstream(), sink.writers(), sink.batch(), coordination, sink.group()));
                 continue;
             }
             var projected = new ArrayList<String>();
@@ -635,7 +635,7 @@ public final class PipelineDagBuilder {
                 sourceBranches.computeIfAbsent(path.source(), ignored -> new ArrayList<>())
                         .add(path.preflight(sink.name(), targets, port, shape.isNative(sink.name()), coordination));
             }
-            wired.add(new SinkNode(sink.name(), List.copyOf(projected), sink.writers(), sink.batch(), coordination));
+            wired.add(new SinkNode(sink.name(), List.copyOf(projected), sink.writers(), sink.batch(), coordination, sink.group()));
         }
         bindForkedMapPreflights(dag, bindings, wired, mapPaths, shape, serialPorts, sourceBranches);
         return List.copyOf(wired);
@@ -669,7 +669,7 @@ public final class PipelineDagBuilder {
         if (!shape.isNative(sink.name()) || !rawSources.containsAll(sink.upstream())
                 || !(sink.writers() instanceof PreparesTargets preparation) || !preparation.supportsParallelKeyMoves()) return null;
         if (targets.values().stream().map(SinkTarget::table).distinct().count() == targets.size()) {
-            return new SourcePreflightStart.Target(sink.name(), targets, preparation);
+            return new SourcePreflightStart.Target(sink.name(), targets, preparation, sink.group());
         }
         return orderedMoveTarget(sink, sink.upstream(), chains, shape, targets);
     }
@@ -688,7 +688,7 @@ public final class PipelineDagBuilder {
             var previous = byTable.putIfAbsent(target.table(), target);
             if (previous != null && !SinkLaneClaims.sharesSelectedKey(previous, target)) return null;
         }
-        return new SourcePreflightStart.Target(sink.name(), targets, preparation);
+        return new SourcePreflightStart.Target(sink.name(), targets, preparation, sink.group());
     }
 
     private static void bindSourcePreflights(DAG dag, PipelineResource pipeline, Set<String> rawSources, List<SinkNode> sinks,
@@ -804,11 +804,40 @@ public final class PipelineDagBuilder {
         return gates;
     }
 
+    /** Jet initializes independent vertices concurrently. Verify every peer's selected key before a full-load clear. */
+    private static List<SinkNode> guardPeerClears(List<SinkNode> sinks, ExecutionShape shape) {
+        if (sinks.size() < 2 || shape.sinkTargets().isEmpty()) return sinks;
+        var clearers = new LinkedHashSet<String>();
+        for (var sink : sinks) {
+            if (sink.writers() instanceof PreparesTargets factory && factory.mayClearTargets()) clearers.add(sink.name());
+        }
+        if (clearers.isEmpty()) return sinks;
+        var selected = new ArrayList<TargetPreparationGroup.Selected>();
+        for (var sink : sinks) {
+            var streams = new LinkedHashMap<String,SinkTarget>();
+            shape.sinkTargets().getOrDefault(sink.name(), Map.of()).forEach((stream, target) -> {
+                if (target.explicitMatchFields()) streams.put(stream, target);
+            });
+            if (!streams.isEmpty()) {
+                var preparation = sink.writers() instanceof PreparesTargets factory ? factory : null;
+                selected.add(new TargetPreparationGroup.Selected(sink.name(), Map.copyOf(streams), preparation));
+            }
+        }
+        if (selected.isEmpty() || (selected.size() == 1 && clearers.size() == 1
+                && clearers.contains(selected.getFirst().node()))) return sinks;
+        var group = new TargetPreparationGroup(List.copyOf(selected));
+        var participants = new LinkedHashSet<>(clearers);
+        selected.forEach(sink -> participants.add(sink.node()));
+        return sinks.stream().map(sink -> participants.contains(sink.name())
+                ? new SinkNode(sink.name(), sink.upstream(), sink.writers(), sink.batch(), sink.coordination(), group)
+                : sink).toList();
+    }
+
     /** One sink a graph draws: its vertex, the producers it reads, the writers it opens and the batch it forms. */
     private record SinkNode(String name, List<String> upstream, SupplierEx<? extends SinkWriter> writers,
-            BatchSpec batch, SourcePreflightStart.Target coordination) {
+            BatchSpec batch, SourcePreflightStart.Target coordination, TargetPreparationGroup group) {
         SinkNode(String name, List<String> upstream, SupplierEx<? extends SinkWriter> writers, BatchSpec batch) {
-            this(name, upstream, writers, batch, null);
+            this(name, upstream, writers, batch, null, null);
         }
     }
 
@@ -868,7 +897,7 @@ public final class PipelineDagBuilder {
         var writerLane = RoutingKeys.forSink(name, targets, false);
         var inputs = chains == null ? null : chains.perOrdinal(sink.upstream());
         ProcessorMetaSupplier routing = coordinated
-                ? PreparedSinkLaneRouters.of(name, targets, sink.coordination().preparation(), axes, inputs,
+                ? PreparedSinkLaneRouters.of(name, targets, sink.coordination().preparation(), sink.group(), axes, inputs,
                         shape.plannedMembers())
                 : SinkRouter.metaSupplier(targets, axes, inputs, shape.plannedMembers());
         Vertex router = dag.newVertex(ROUTE_VERTEX_PREFIX + name, routing).localParallelism(local);
@@ -899,7 +928,7 @@ public final class PipelineDagBuilder {
     private static ProcessorMetaSupplier preparingTargets(ProcessorMetaSupplier supplier, SinkNode sink,
             Map<String, SinkTarget> targets) {
         var preparation = sink.writers() instanceof PreparesTargets factory ? factory : null;
-        return TargetPreparationStart.of(supplier, sink.name(), preparation, targets);
+        return TargetPreparationStart.of(supplier, sink.name(), preparation, targets, sink.group());
     }
 
     /**

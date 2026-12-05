@@ -202,6 +202,22 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
     }
 
     @Override
+    public boolean mayClearTargets() {
+        return fullLoad && onFullLoad == OnFullLoad.CLEAR;
+    }
+
+    @Override
+    public VerifiedPreparation verifyBeforePeerClear(
+            HazelcastInstance coordinator, Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks) {
+        if (!supportsParallelKeyMoves()) return PreparesTargets.super.verifyBeforePeerClear(coordinator, checks);
+        var created = preparationPort(coordinator, "preparation").verifySelectedTables(config(), targets, checks);
+        return () -> {
+            preparationPort(coordinator, "preparation").finishVerifiedPreparation(config(), targets, checks, created);
+            return preparationPort(coordinator, "key-constraints").inspectTargetConstraints(config(), targets);
+        };
+    }
+
+    @Override
     public boolean supportsParallelKeyMoves() {
         return Set.of("mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb").contains(connectorId)
                 && purpose == PipelineNode.Purpose.SYNC && writeMode == WriteMode.UPSERT && ddl != DdlPolicy.APPLY

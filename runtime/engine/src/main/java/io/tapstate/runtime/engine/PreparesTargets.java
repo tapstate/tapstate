@@ -22,6 +22,27 @@ public interface PreparesTargets extends Serializable {
      */
     void prepareTargets(HazelcastInstance coordinator);
 
+    /** Remaining target preparation, kept only on the execution's coordinator. */
+    @FunctionalInterface
+    interface VerifiedPreparation {
+        Map<String, TargetKeyConstraints> finish();
+    }
+
+    /** Whether preparing this execution can clear an existing target table. */
+    default boolean mayClearTargets() {
+        return false;
+    }
+
+    /**
+     * Verify every selected table without clearing existing data. The coordinator invokes the returned
+     * preparation only after all selected sinks have passed, before their writers open.
+     */
+    default VerifiedPreparation verifyBeforePeerClear(
+            HazelcastInstance coordinator, Map<String, Consumer<TargetKeyConstraints>> selectedKeys) {
+        selectedKeys.values().iterator().next().accept(TargetKeyConstraints.unknown());
+        throw new IllegalStateException("sink cannot verify selected keys before a peer clears its targets");
+    }
+
     /** Whether native parallel writes can use this factory's inspected equality constraints. */
     default boolean supportsParallelKeyMoves() {
         return false;

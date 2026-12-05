@@ -108,6 +108,24 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
             targets.prepareTargets(coordinator);
         }
 
+        @Override public boolean mayClearTargets() { return targets.mayClearTargets(); }
+
+        @Override
+        public VerifiedPreparation verifyBeforePeerClear(
+                HazelcastInstance coordinator,
+                java.util.Map<String, java.util.function.Consumer<io.tapstate.spi.sink.TargetKeyConstraints>> checks) {
+            var authorization = ExecutionAuthorization.of(coordinator);
+            authorization.require(fence);
+            var finish = targets.verifyBeforePeerClear(coordinator, checks);
+            authorization.require(fence);
+            return () -> {
+                authorization.require(fence);
+                var result = finish.finish();
+                authorization.require(fence);
+                return result;
+            };
+        }
+
         @Override
         public boolean supportsParallelKeyMoves() {
             return targets.supportsParallelKeyMoves();
