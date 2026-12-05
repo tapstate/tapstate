@@ -165,6 +165,7 @@ public class CsvConnector implements TapConnector {
      * read of nothing, and counting polls would make the ledger a measure of how long the case ran.
      */
     private static final String READ_WITNESS = "read_witness";
+    private static final String RESUME_OFFSETS = "resume_offsets";
     /**
      * A test affordance naming a directory through which a case holds a schema discovery part way through
      * reading a resource of this connector's own jar: the discovery reads the resource's first bytes,
@@ -303,7 +304,7 @@ public class CsvConnector implements TapConnector {
                 })
                 .supportStreamRead((context, tables, offset, size, consumer) -> {
                     mintTheIdentityOnce(context);
-                    tail(context, tables, consumer);
+                    tail(context, tables, offset, consumer);
                 })
                 // A streaming source states where its stream stands, and this one does the same. A snapshot
                 // samples it before reading its first row and hands it on as the seam the tail joins at; a
@@ -450,10 +451,19 @@ public class CsvConnector implements TapConnector {
      * Cancellation arrives as an interrupt, a {@code stop}, or both; either ends the loop, because a
      * tail that outlived its cancel would hold the connector's loader open behind it.
      */
-    private void tail(TapConnectionContext context, List<String> tables, StreamReadConsumer consumer) {
+    private void tail(TapConnectionContext context, List<String> tables, Object offset, StreamReadConsumer consumer) {
         Map<String, Long> delivered = new LinkedHashMap<>();
         var connection = context.getConnectionConfig();
-        if (connection != null && Boolean.parseBoolean(String.valueOf(connection.getObject(START_AFTER_EXISTING_ROWS)))) {
+        boolean resumeOffsets = connection != null && Boolean.parseBoolean(String.valueOf(connection.getObject(RESUME_OFFSETS)));
+        if (resumeOffsets) {
+            if (!(offset instanceof Map<?, ?> positions)) throw new IllegalArgumentException("expected saved table offsets");
+            var ends = highWaterMarks(context, tables);
+            for (String table : tables) {
+                if (!(positions.get(table) instanceof Number saved) || saved.longValue() < 0 || saved.longValue() > ends.get(table))
+                    throw new IllegalArgumentException("table offset is unavailable: " + table);
+                delivered.put(table, saved.longValue());
+            }
+        } else if (connection != null && Boolean.parseBoolean(String.valueOf(connection.getObject(START_AFTER_EXISTING_ROWS)))) {
             delivered.putAll(highWaterMarks(context, tables));
         }
         consumer.streamReadStarted();
@@ -480,7 +490,7 @@ public class CsvConnector implements TapConnector {
                 }
                 if (!fresh.isEmpty()) {
                     noteRead(context, "tail", table, fresh.size());
-                    consumer.accept(fresh, null);
+                    consumer.accept(fresh, resumeOffsets ? new LinkedHashMap<>(delivered) : null);
                 }
             }
             if (!pausedBetweenPolls(POLL_MILLIS)) {
