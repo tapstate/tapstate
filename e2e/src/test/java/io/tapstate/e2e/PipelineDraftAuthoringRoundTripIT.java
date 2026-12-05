@@ -3,7 +3,9 @@ package io.tapstate.e2e;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.Step;
+import io.tapstate.core.model.TableRename;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.testsupport.DockerGate;
 import org.junit.jupiter.api.BeforeAll;
@@ -106,6 +108,54 @@ class PipelineDraftAuthoringRoundTripIT {
 
             verifyMarkerUpdates(control, pipeline, endpoint);
         }
+    }
+
+    @Test
+    void aDagDraftPreviewsAndPublishesTheConfiguredAggregateTargetTable(@TempDir Path directory)
+            throws Exception {
+        String pipeline = "aggregate_target_rename";
+        Path input = Files.createDirectory(directory.resolve("input"));
+        Path output = Files.createDirectory(directory.resolve("output"));
+        FileEndpoints.replaceTable(input.resolve("orders.csv"), "id,seq\n1,10\n2,20\n");
+
+        try (var storage = PreparedNativeStore.create();
+                var server = InProcessServer.startPrepared(storage, List.of("--spring.main.web-application-type=servlet"))) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            control.apply(Map.of("input.tap.yml", Workspaces.cdcSourceYaml("input", input),
+                    "output.tap.yml", Workspaces.targetYaml("output", output)));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+
+            var graph = Map.of(
+                    "nodes", List.of(
+                            Map.of("id", "source", "type", "source", "sourceId", "input", "table", "orders"),
+                            Map.of("id", "agg-node", "type", "aggregate",
+                                    "config", Map.of("key", List.of("id"), "groupBy", Map.of("seq", "$seq"),
+                                            "fields", Map.of("order_count", Map.of("count", true))),
+                                    "metadata", Map.of("editorKind", "transform", "stepId", "orders_by_seq")),
+                            Map.of("id", "target", "type", "target", "sourceId", "output", "table", "orders_summary",
+                                    "config", Map.of("onFullLoad", "clear"))),
+                    "edges", List.of(
+                            Map.of("id", "source-aggregate", "source", "source", "target", "agg-node"),
+                            Map.of("id", "aggregate-target", "source", "agg-node", "target", "target")),
+                    "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
+            control.createPipelineDraft(pipeline, Map.of("pipelineId", pipeline, "mode", "dag", "graph", graph));
+
+            String endpoint = "/api/pipelines/" + pipeline + "/draft";
+            var preview = control.sourceRequest("POST", endpoint + ":preview", Map.of("revision", 1), null, 200);
+            assertAggregateTarget((String) ((Map<?, ?>) JsonReader.parse(preview.body())).get("dsl"));
+            control.sourceRequest("POST", endpoint + ":publish", Map.of("revision", 1), null, 200);
+            assertAggregateTarget(control.artifact(pipeline).orElseThrow().canonicalForm());
+        }
+    }
+
+    private static void assertAggregateTarget(String dsl) {
+        var resource = (PipelineResource) new DslParser().parse(dsl);
+        var serve = (ServeBlock.Inline) resource.serve();
+        assertThat(TableRename.apply("orders_by_seq", serve.sync().getFirst().rename()))
+                .isEqualTo("orders_summary");
     }
 
     private record MarkerUpdate(String entered, String stored, Map<String, Object> fields) { }

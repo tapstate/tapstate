@@ -60,6 +60,9 @@ class RoutingTest(DeliveryFixture):
                 messages = self.planned()
                 self.assertEqual([('basic', 'group'), ('feature', 'owner')],
                                  [(m['lane'], m['destination']) for m in messages])
+                self.assertEqual('Nightly Test | Basic | o/r | 2026-12-04', messages[0]['text'].splitlines()[0])
+                self.assertEqual(f'Basic: {basic}', messages[0]['text'].splitlines()[2])
+                self.assertEqual('Nightly Feature | o/r | 2026-12-04', messages[1]['text'].splitlines()[0])
                 keys = [m['key'] for m in messages]
                 identities = identities or keys
                 self.assertEqual(identities, keys)
@@ -72,6 +75,7 @@ class RoutingTest(DeliveryFixture):
         message, = self.planned()
         self.assertEqual(('both', 'owner'), (message['lane'], message['destination']))
         self.assertEqual({'basic', 'feature'}, set(message['results']))
+        self.assertEqual('Nightly Both | o/r | 2026-12-04', message['text'].splitlines()[0])
 
     def test_interrupted_manual_full_can_be_recovered_as_one_private_report(self):
         sha = self.context['tested_sha']

@@ -34,7 +34,8 @@ def command(arguments: list[str], *, timeout: int = 60, input_text: str | None =
 
 
 def api(repo: str, route: str, payload: dict | None = None) -> dict:
-    arguments = ["gh", "api", f"repos/{repo}/{route}"]
+    endpoint = f"repos/{repo}/{route}" if route else f"repos/{repo}"
+    arguments = ["gh", "api", endpoint]
     if payload is not None:
         arguments.extend(("--method", "POST", "--input", "-"))
     output = command(arguments, input_text=json.dumps(payload) if payload is not None else None)

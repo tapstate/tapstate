@@ -21,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -48,6 +49,150 @@ class IndependentCdcRecoveryIT {
     @BeforeAll
     static void requireDocker() {
         DockerGate.require();
+    }
+
+    @Test
+    void aFreshSharedPipelineCanSnapshotAfterFirstSourceInitializationFails(@TempDir Path temporary) throws Exception {
+        try (var fixture = fixture(temporary, "failed_first_shared_start");
+                var server = launch(fixture, List.of("-Xmx768m", "-XX:ActiveProcessorCount=2"))) {
+            var control = prepareSharedStarts(server, fixture);
+            var rejectInit = Files.createFile(fixture.source().resolve(CdcRecoveryFixture.REJECT_SOURCE_INIT));
+            startAndAwaitFailure(control, ROOT_PIPELINE, CdcRecoveryFixture.SOURCE_INIT_FAILURE);
+            assertThat(CdcRecoveryFixture.streams(fixture.source())).isEmpty();
+            assertThat(priority(fixture.rootTarget(), ROOT, "1")).isNull();
+            Map<String, Long> checkpointFreeEpochs = new LinkedHashMap<>();
+            for (String chain : fixture.srs().miningChainIds()) {
+                var retained = fixture.srs().chain(chain);
+                assertThat(retained.get("checkpoint")).isNull();
+                assertThat(retained.getLong("checkpointRevision")).isZero();
+                assertThat(retained.get("resumeOverride")).isNull();
+                assertThat(fixture.srs().largestSequence(chain, ROOT)).isEqualTo(-1);
+                checkpointFreeEpochs.put(chain, retained.getLong("epoch"));
+            }
+
+            Files.delete(rejectInit);
+            discoverSharedSource(control, fixture);
+            control.lifecycle(MAIL_PIPELINE, LifecycleVerb.START);
+            Await.until("the fresh shared pipeline to snapshot the original row or report a failure", TIMEOUT,
+                    () -> "Low".equals(priority(fixture.mailTarget(), ROOT, "1"))
+                            || control.state(MAIL_PIPELINE).filter(PipelineState.FAILED::equals).isPresent(),
+                    () -> control.state(MAIL_PIPELINE) + ", logs=" + control.logs(MAIL_PIPELINE));
+            assertThat(priority(fixture.mailTarget(), ROOT, "1"))
+                    .as("snapshot row from the fresh pipeline, checkpoint-free epochs after first start=%s, state=%s, logs=%s",
+                            checkpointFreeEpochs, control.state(MAIL_PIPELINE), control.logs(MAIL_PIPELINE))
+                    .isEqualTo("Low");
+            assertThat(checkpointFreeEpochs).hasSize(1).containsValue(0L);
+            CdcRecoveryFixture.change(fixture.source(), 1, ROOT, "2", "", "after-retry");
+            awaitPriority(control, fixture, fixture.mailTarget(), ROOT, "2", "after-retry");
+        }
+    }
+
+    @Test
+    void concurrentStartsAfterProcessRestartUseOneFirstSharedEpoch(@TempDir Path temporary) throws Exception {
+        var jvm = List.of("-Xmx768m", "-XX:ActiveProcessorCount=2");
+        try (var fixture = fixture(temporary, "restarted_first_shared_start")) {
+            fixture.storage().retainingConnectorDirectory();
+            var peerTarget = Files.createDirectory(temporary.resolve("peer-target"));
+            String chain;
+            try (var server = launch(fixture, jvm)) {
+                var control = prepareSharedStarts(server, fixture, peerTarget);
+                var rejectInit = Files.createFile(fixture.source().resolve(CdcRecoveryFixture.REJECT_SOURCE_INIT));
+                startAndAwaitFailure(control, ROOT_PIPELINE, CdcRecoveryFixture.SOURCE_INIT_FAILURE);
+                var chains = fixture.srs().miningChainIds();
+                assertThat(chains).hasSize(1);
+                chain = chains.iterator().next();
+                assertThat(fixture.srs().chain(chain).getLong("epoch")).isZero();
+                control.stop(ROOT_PIPELINE, false);
+                awaitState(control, ROOT_PIPELINE, PipelineState.STOPPED);
+                Files.delete(rejectInit);
+                server.kill();
+            }
+
+            try (var server = launch(fixture, jvm); var starts = Executors.newFixedThreadPool(2)) {
+                var control = loggedIn(server, fixture);
+                var joined = new CyclicBarrier(2);
+                var first = starts.submit(() -> {
+                    joined.await(10, TimeUnit.SECONDS);
+                    control.lifecycle(MAIL_PIPELINE, LifecycleVerb.START);
+                    return null;
+                });
+                var second = starts.submit(() -> {
+                    joined.await(10, TimeUnit.SECONDS);
+                    control.lifecycle(RETAINING_PIPELINE, LifecycleVerb.START);
+                    return null;
+                });
+                first.get(30, TimeUnit.SECONDS);
+                second.get(30, TimeUnit.SECONDS);
+                awaitPriority(control, fixture, fixture.mailTarget(), ROOT, "1", "Low");
+                awaitPriority(control, fixture, peerTarget, ROOT, "1", "Low");
+                assertThat(control.state(ROOT_PIPELINE)).contains(PipelineState.STOPPED);
+                assertThat(fixture.srs().miningChainIds()).containsExactly(chain);
+                assertThat(fixture.srs().chain(chain).getLong("epoch")).isOne();
+                assertThat(CdcRecoveryFixture.streams(fixture.source())).hasSize(1);
+            }
+        }
+    }
+
+    @Test
+    void aStartWithoutProofOfProgressKeepsTheOpenedChainAndExplainsRecovery(@TempDir Path temporary) throws Exception {
+        try (var fixture = fixture(temporary, "unproven_first_shared_start");
+                var server = launch(fixture, List.of("-Xmx768m", "-XX:ActiveProcessorCount=2"))) {
+            var control = prepareSharedStarts(server, fixture);
+            var rejectOffset = Files.createFile(fixture.source().resolve(CdcRecoveryFixture.REJECT_SOURCE_OFFSET));
+            startAndAwaitFailure(control, ROOT_PIPELINE, CdcRecoveryFixture.SOURCE_OFFSET_FAILURE);
+            var chains = fixture.srs().miningChainIds();
+            assertThat(chains).hasSize(1);
+            String chain = chains.iterator().next();
+            var opened = fixture.srs().chain(chain);
+            assertThat(opened.getLong("epoch")).isOne();
+            assertThat(opened.get("checkpoint")).isNull();
+
+            Files.delete(rejectOffset);
+            startAndAwaitFailure(control, MAIL_PIPELINE, IoError.SHARED_CDC_START_CHECKPOINT_UNPROVEN.code());
+            assertThat(control.logs(MAIL_PIPELINE)).contains(chain, "earlier shared CDC start",
+                    "Review the earliest pipeline startup logs for this source");
+            assertThat(CdcRecoveryFixture.streams(fixture.source())).isEmpty();
+            assertThat(priority(fixture.mailTarget(), ROOT, "1")).isNull();
+            assertThat(fixture.srs().miningChainIds()).containsExactly(chain);
+            var retained = fixture.srs().chain(chain);
+            for (String field : List.of("epoch", "checkpoint", "checkpointRevision", "resumeOverride", "modelContextHeads")) {
+                assertThat(retained.get(field)).as(field).isEqualTo(opened.get(field));
+            }
+        }
+    }
+
+    private static ControlPlane prepareSharedStarts(ServerHandle server, Fixture fixture) {
+        return prepareSharedStarts(server, fixture, null);
+    }
+
+    private static ControlPlane prepareSharedStarts(ServerHandle server, Fixture fixture, Path peerTarget) {
+        var control = loggedIn(server, fixture);
+        control.registerConnector(E2eConnectorJar.CONNECTOR_ID, fixture.connector());
+        var resources = new LinkedHashMap<>(Map.of(
+                ROOT_SOURCE + ".tap.yml", source(ROOT_SOURCE, fixture.source()),
+                "support_target.tap.yml", target("support_target", fixture.rootTarget(), null),
+                "mail_target.tap.yml", target("mail_target", fixture.mailTarget(), null),
+                ROOT_PIPELINE + ".tap.yml", pipeline(ROOT_PIPELINE, ROOT_SOURCE, "support_target", ROOT, "snapshot_and_cdc", true),
+                MAIL_PIPELINE + ".tap.yml", pipeline(MAIL_PIPELINE, ROOT_SOURCE, "mail_target", ROOT, "snapshot_and_cdc", true)));
+        if (peerTarget != null) {
+            resources.put("peer_target.tap.yml", target("peer_target", peerTarget, null));
+            resources.put(RETAINING_PIPELINE + ".tap.yml", pipeline(RETAINING_PIPELINE, ROOT_SOURCE, "peer_target",
+                    ROOT, "snapshot_and_cdc", true));
+        }
+        control.apply(resources);
+        discoverSharedSource(control, fixture);
+        return control;
+    }
+
+    private static void discoverSharedSource(ControlPlane control, Fixture fixture) {
+        control.discoverSchema(ROOT_SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", fixture.source().toString()));
+    }
+
+    private static void startAndAwaitFailure(ControlPlane control, String pipeline, String diagnostic) {
+        control.lifecycle(pipeline, LifecycleVerb.START);
+        awaitState(control, pipeline, PipelineState.FAILED);
+        Await.until("the failed pipeline to expose its diagnostic", TIMEOUT,
+                () -> control.logs(pipeline).contains(diagnostic), () -> control.logs(pipeline));
     }
 
     @ParameterizedTest
