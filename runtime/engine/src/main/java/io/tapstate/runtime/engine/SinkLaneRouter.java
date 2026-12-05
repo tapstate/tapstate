@@ -43,6 +43,10 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
     private final LevelBounds bounds;
     private SinkLaneAcks replies;
     private PriorSinkWrites ordinary;
+    // A confirmed move drained all preceding owners of its exact unique tuples. Keep only the
+    // most recent proof, and expire it quickly when ordinary traffic resumes.
+    private Set<SinkLaneClaims.Key> confirmedKeys = Set.of();
+    private int ordinarySinceConfirmation;
     private boolean retryBound;
     private boolean boundsChanged;
 
@@ -87,22 +91,39 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
         }
         if (!(item instanceof Envelope row) || row.op() == Op.DDL || row.op() == Op.READ) {
             if (!active.isEmpty() || !waiting.isEmpty()) return false;
+            confirmedKeys = Set.of();
             int edge = item instanceof Envelope e && e.op() == Op.READ && spread.contains(e.src())
                     ? SinkRouter.SPREAD : SinkRouter.BY_KEY;
             return send(edge, item);
         }
         var domain = claims.get(row.src());
-        if (domain == null) return send(SinkRouter.BY_KEY, row);
+        if (domain == null) {
+            confirmedKeys = Set.of();
+            return send(SinkRouter.BY_KEY, row);
+        }
         boolean reserve = domain.requiresReservation(row);
         // Key-stable updates remain plain rows on their usual writer edge.
         if (!reserve && !hasPending(domain.table())) {
-            domain.rememberOrdinary(row, ordinary);
+            rememberOrdinary(domain, row);
             return send(SinkRouter.BY_KEY, row);
         }
         if (active.size() + waiting.size() >= MAX_HELD) return false;
         waiting.add(domain.describe(row, reserve));
         pump();
         return true;
+    }
+
+    private void rememberOrdinary(SinkLaneClaims domain, Envelope row) {
+        domain.rememberOrdinary(row, ordinary);
+        if (confirmedKeys.isEmpty()) return;
+        if (++ordinarySinceConfirmation >= MAX_HELD || confirmedKeys.stream().anyMatch(key ->
+                key.table().equals(domain.table()) && (key.mayMatch(row.before()) || key.mayMatch(row.after())))) {
+            confirmedKeys = Set.of();
+        }
+    }
+
+    private boolean reusableMove(SinkLaneClaims.Row row) {
+        return row.event().op() == Op.UPDATE && !row.tableOrdered();
     }
 
     private boolean hasPending(String table) {
@@ -136,6 +157,8 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
         for (var it = active.iterator(); it.hasNext();) {
             var move = it.next();
             if (move.applied != null && replies.take(move.applied)) {
+                confirmedKeys = reusableMove(move.row) ? move.row.keys() : Set.of();
+                ordinarySinceConfirmation = 0;
                 it.remove();
                 boundsChanged = true;
                 continue;
@@ -168,6 +191,11 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
                 active.add(move);
                 blocked.addAll(row.keys());
                 holdTable(row, pendingTables, orderedTables);
+                if (reusableMove(row) && !confirmedKeys.isEmpty() && confirmedKeys.equals(row.keys())) {
+                    move.applied = replies.reserve();
+                    enqueue(new SinkLaneCommand.Move(row.destination(), row.event(), move.applied));
+                    continue;
+                }
                 for (var lane : ordinary.fences(row)) {
                     var ticket = replies.reserve();
                     move.fences.add(ticket);
@@ -175,7 +203,7 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
                     enqueue(new SinkLaneCommand.Fence(lane, ticket));
                 }
             } else {
-                claims.get(row.event().src()).rememberOrdinary(row.event(), ordinary);
+                rememberOrdinary(claims.get(row.event().src()), row.event());
                 enqueue(row.event());
                 boundsChanged = true;
             }

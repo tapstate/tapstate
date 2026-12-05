@@ -335,6 +335,50 @@ class SinkLaneRouterTest {
     }
 
     @Test
+    void aReverseMoveReusesConfirmedOwnersWhileIndependentUpdatesKeepBatching() throws Exception {
+        try (var f = fixture(true, 32)) {
+            var forward = update(1, 1, "one", 2, "one");
+            var reverse = update(3, 2, "one", 1, "one");
+            confirmFirstMove(f, forward);
+            var ordinary = update(2, 9, "nine", 9, "nine");
+            f.router.process(0, new TestInbox(List.of(ordinary, reverse)));
+            assertThat(f.drain(SinkRouter.BY_KEY)).satisfiesExactly(
+                    row -> assertThat(row).isSameAs(ordinary),
+                    row -> assertThat(((SinkLaneCommand.Move) row).row()).isSameAs(reverse));
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"primary", "secondary", "snapshot"})
+    void aReverseMoveMustFenceAgainAfterAnyInterveningClaimOrSnapshot(String conflict) throws Exception {
+        try (var f = fixture(true, 32)) {
+            confirmFirstMove(f, update(1, 1, "old", 2, "new"));
+            var earlier = switch (conflict) {
+                case "primary" -> update(2, 1, "free", 1, "free");
+                case "secondary" -> update(2, 9, "old", 9, "old");
+                default -> Envelope.read(2, "orders", image(8, "eight"), null);
+            };
+            var reverse = update(3, 2, "new", 1, "old");
+            f.router.process(0, new TestInbox(List.of(earlier, reverse)));
+            var emitted = f.drain(SinkRouter.BY_KEY);
+            var fences = emitted.stream().filter(SinkLaneCommand.Fence.class::isInstance)
+                    .map(SinkLaneCommand.Fence.class::cast).toList();
+            assertThat(emitted).noneMatch(SinkLaneCommand.Move.class::isInstance);
+            assertThat(fences).hasSizeGreaterThanOrEqualTo(2);
+            fences.forEach(f::ack);
+            assertThat(f.onlyMove().row()).isSameAs(reverse);
+        }
+    }
+
+    private static void confirmFirstMove(Fixture f, Envelope move) {
+        f.router.process(0, new TestInbox(List.of(move)));
+        var fences = f.drain(SinkRouter.BY_KEY);
+        assertThat(fences).hasSize(2);
+        fences.forEach(fence -> f.ack((SinkLaneCommand.Fence) fence));
+        f.ack(f.onlyMove());
+    }
+
+    @Test
     void bothKeyOwnersMustConfirmBeforeAMoveAndItsFollowersCanWrite() throws Exception {
         try (var f = fixture(false, 32)) {
             var move = update(10, 1, "one", 2, "one");

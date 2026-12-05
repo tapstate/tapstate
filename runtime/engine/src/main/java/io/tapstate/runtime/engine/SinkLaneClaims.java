@@ -24,6 +24,19 @@ final class SinkLaneClaims implements java.io.Serializable {
     record Key(String table, List<String> columns, List<Object> value) {
         int fingerprint() { return fingerprint(table, columns, value.hashCode()); }
 
+        /** Missing columns cannot rule out a conflict with a prior unique tuple. */
+        boolean mayMatch(Map<String, Object> image) {
+            if (image == null) return false;
+            for (int i = 0; i < columns.size(); i++) {
+                String column = columns.get(i);
+                if (!image.containsKey(column)) continue;
+                Object actual = ConvertedValue.unwrap(image.get(column));
+                if (actual instanceof Number number) actual = number.longValue();
+                if (!Objects.equals(actual, value.get(i))) return false;
+            }
+            return true;
+        }
+
         static int fingerprint(String table, List<String> columns, int tupleHash) {
             return 31 * (31 * table.hashCode() + columns.hashCode()) + tupleHash;
         }
