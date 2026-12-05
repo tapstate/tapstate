@@ -1,6 +1,7 @@
 package io.tapstate.core.dsl;
 
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.sql.Expr;
@@ -21,7 +22,7 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
     public enum Presence { REQUIRED, CONDITIONAL, UNKNOWN }
     public enum Kind { PRIMARY_KEY, UNIQUE_INDEX }
     public enum Reason { INCOMPLETE_COMPONENTS, NULLABILITY_UNPROVEN, PARTIAL_OR_UNVERIFIED_INDEX,
-        MULTIPLE_INPUTS, OPERATOR_IDENTITY_UNPROVEN, UNKNOWN_OUTPUT }
+        MULTIPLE_INPUTS, OPERATOR_IDENTITY_UNPROVEN, PARTIAL_EMBED_MODEL, UNKNOWN_OUTPUT }
 
     public record Origin(String source, String table, String field) {}
     public record Field(TapstateType type, Nullability nullability, Presence presence, Origin origin) {}
@@ -80,6 +81,7 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
     static NodeModelEvidence transform(Object operator, NodeColumns output, List<Input> named, JoinPlan join) {
         var inputs = named.stream().map(Input::model).toList();
         if (!output.known()) return unknown();
+        if (operator instanceof TransformBody.Nest nest) return nested(nest, named);
         if (operator instanceof TransformBody.Join && join != null) return joined(join, named);
         if (inputs.size() == 1 && operator instanceof TransformBody.Filter) return inputs.getFirst();
         if (inputs.size() == 1 && operator instanceof TransformBody.MapProjection map) {
@@ -88,16 +90,31 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
             var fields = new LinkedHashMap<String, Field>();
             var rules = map.outputFields();
             var copies = new LinkedHashMap<String, List<String>>();
-            output.columns().forEach((name, type) -> {
+            // Assembly evidence can carry additional embedded fields outside the legacy column history.
+            var names = new LinkedHashSet<>(output.columns().keySet());
+            var consumed = new LinkedHashSet<String>();
+            rules.forEach((name, rule) -> {
+                if (rule instanceof FieldRule.Rename rename) {
+                    consumed.add(rename.sourceField());
+                    if (input.fields.containsKey(rename.sourceField())) names.add(name);
+                }
+            });
+            for (var name : input.fields.keySet()) {
                 var rule = rules.get(name);
-                var field = projectedField(name, type, rule, input.fields);
+                boolean fallsThrough = rule == null || rule instanceof FieldRule.Rename rename
+                        && !input.fields.containsKey(rename.sourceField());
+                if (!consumed.contains(name) && fallsThrough) names.add(name);
+            }
+            for (var name : names) {
+                var rule = rules.get(name);
+                var field = projectedField(name, output.columns().get(name), rule, input.fields);
                 fields.put(name, field);
                 if (field.origin != null) {
                     String from = rule instanceof FieldRule.Rename rename && input.fields.containsKey(rename.sourceField())
                             ? rename.sourceField() : name;
                     copies.computeIfAbsent(from, ignored -> new ArrayList<>()).add(name);
                 }
-            });
+            }
             return new NodeModelEvidence(fields, project(input.identities, copies), input.uncertainty);
         }
         if (inputs.stream().anyMatch(input -> input.uncertainty == Reason.UNKNOWN_OUTPUT)) return unknown();
@@ -108,6 +125,51 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
             output.columns().forEach((name, type) -> fields.put(name, fromType(type, Presence.UNKNOWN)));
         }
         return new NodeModelEvidence(fields, List.of(), inputs.size() > 1 ? Reason.MULTIPLE_INPUTS : Reason.OPERATOR_IDENTITY_UNPROVEN);
+    }
+
+    private static NodeModelEvidence nested(TransformBody.Nest nest, List<Input> inputs) {
+        var roots = inputs.stream().filter(input -> input.name.equals(nest.root().from())).toList();
+        if (roots.size() != 1 || roots.getFirst().model.uncertainty == Reason.UNKNOWN_OUTPUT) return unknown();
+        var root = roots.getFirst().model;
+        var fields = new LinkedHashMap<>(root.fields);
+        Reason uncertainty = root.uncertainty;
+        for (var embed : nest.root().embed()) {
+            if (embed.as() == EmbedAs.ARRAY) {
+                fields.put(embed.path(), new Field(TapstateType.ARRAY, Nullability.NON_NULL, Presence.REQUIRED, null));
+            } else if (embed.as() == EmbedAs.OBJECT) {
+                var prior = fields.get(embed.path());
+                fields.put(embed.path(), prior == null
+                        ? new Field(TapstateType.MAP, Nullability.NON_NULL, Presence.CONDITIONAL, null)
+                        : new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, prior.presence, null));
+            } else if (embed.as() == EmbedAs.FLAT) {
+                // Flat fields are merged after collision checks. A required root property cannot be replaced.
+                fields.replaceAll((name, field) -> field.presence == Presence.REQUIRED ? field
+                        : new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, Presence.UNKNOWN, null));
+                uncertainty = Reason.PARTIAL_EMBED_MODEL;
+            }
+            if (embed.rollup() != null) {
+                embed.rollup().keySet().forEach(name -> fields.put(name,
+                        new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, Presence.UNKNOWN, null)));
+            }
+        }
+
+        var rootKeys = root.identities.stream().filter(key -> key.unavailable == null).toList();
+        var declared = nest.root().key();
+        List<Candidate> effective;
+        if ("append-only".equals(nest.root().mode())) {
+            effective = List.of();
+        } else if (declared != null && !declared.isEmpty()) {
+            effective = rootKeys.stream().filter(key -> key.matches(declared)).toList();
+        } else {
+            effective = rootKeys.stream().filter(key -> key.sourceIdentity.kind == Kind.PRIMARY_KEY).toList();
+            if (effective.isEmpty() && root.identities.size() == 1) effective = rootKeys;
+        }
+        var retained = new LinkedHashMap<String, List<String>>();
+        root.fields.forEach((name, field) -> {
+            if (field.origin != null && field.equals(fields.get(name))) retained.put(name, List.of(name));
+        });
+        if (effective.isEmpty() && uncertainty == null) uncertainty = Reason.OPERATOR_IDENTITY_UNPROVEN;
+        return new NodeModelEvidence(fields, project(effective, retained), uncertainty);
     }
 
     /** The join driver projects at most one row per fact. A dimension alias never identifies that row. */
@@ -187,6 +249,7 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
     }
 
     private static Field fromType(String type, Presence presence) {
+        if (type == null) return new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, presence, null);
         return new Field(DeclaredColumnType.typeOf(type),
                 DeclaredColumnType.nullableOf(type) ? Nullability.MAY_BE_NULL : Nullability.NON_NULL, presence, null);
     }

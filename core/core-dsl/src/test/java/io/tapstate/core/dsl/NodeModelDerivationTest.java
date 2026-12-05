@@ -328,6 +328,37 @@ class NodeModelDerivationTest {
         assertThat(result.outputs().get("project").identities().getFirst().matches(List.of("dim_flag"))).isFalse();
     }
 
+    @Test
+    void embeddedChildKeyNeverBecomesRootIdentityAndMapSeesTheRenderedArray() {
+        var root = source("orders", "sales", "orders", Map.of("tenant", "STRING NULL", "id", "INT64 NULL"));
+        var child = source("lines", "sales_child", "lines", Map.of("id", "INT64 NULL", "order_id", "INT64 NULL"));
+        var rootKey = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("tenant", "id"), true);
+        var lineKey = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var embed = new io.tapstate.core.model.Embed("child", Map.of("id", "order_id"), io.tapstate.core.model.EmbedAs.ARRAY,
+                "items", List.of("id"), null, null, null, List.of());
+        var from = FromClause.aliases(Map.of("parent", FromRef.literal("orders"), "child", FromRef.literal("lines")));
+        var nested = Step.inline("nested", from,
+                new TransformBody.Nest(null, null, new NestRoot("parent", null, null, null, List.of(embed))), null);
+        var incomplete = Step.inline("weaker", from,
+                new TransformBody.Nest(null, null, new NestRoot("parent", List.of("id"), null, null, List.of(embed))), null);
+        var graph = pipeline(List.of(SourceRef.bare("orders"), SourceRef.bare("lines")), List.of(nested, incomplete,
+                step("project", new TransformBody.MapProjection(Map.of("order_no", FieldRule.rename("id"),
+                        "order_lines", FieldRule.rename("items"))), "nested")));
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(root, child), Set.of("orders", "lines"), Map.of(), false,
+                Map.of("orders", List.of(rootKey), "lines", List.of(lineKey)));
+        var document = result.outputs().get("nested");
+        assertThat(document.identities()).hasSize(1);
+        assertThat(document.identities().getFirst().matches(List.of("tenant", "id"))).isTrue();
+        assertThat(document.fields().get("items").type()).isEqualTo(TapstateType.ARRAY);
+        assertThat(document.fields().get("items").presence()).isEqualTo(NodeModelEvidence.Presence.REQUIRED);
+        var afterMap = result.outputs().get("project");
+        assertThat(afterMap.fields()).containsOnlyKeys("tenant", "order_no", "order_lines");
+        assertThat(afterMap.fields().get("order_lines").type()).isEqualTo(TapstateType.ARRAY);
+        assertThat(afterMap.identities().getFirst().matches(List.of("tenant", "order_no"))).isTrue();
+        assertThat(result.outputs().get("weaker").identities()).isEmpty();
+        assertThat(result.outputs().get("weaker").uncertainty()).isEqualTo(NodeModelEvidence.Reason.OPERATOR_IDENTITY_UNPROVEN);
+    }
+
     private static NodeModelDerivation.Result derive(PipelineResource graph, List<NodeModelDerivation.SourceNode> sources) {
         return NodeModelDerivation.derive(graph, sources, Set.copyOf(graph.sourceIds()), Map.of(), false);
     }
