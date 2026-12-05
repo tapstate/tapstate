@@ -11,6 +11,7 @@ import io.tapstate.core.event.SourceKeyMovePreflight;
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TransformBody;
+import io.tapstate.runtime.engine.SelectedFilterSourceImages.EarlierInputs;
 import io.tapstate.spi.transform.RowFilter;
 import io.tapstate.spi.transform.TransformPort;
 import java.io.Serializable;
@@ -60,14 +61,10 @@ final class SelectedFilterBranches {
                 if (step.body() instanceof TransformBody.MapProjection map) {
                     Set<String> inputs = new LinkedHashSet<>();
                     for (String column : columns) {
-                        if (map.fields().get(column) instanceof FieldRule.Computed rule) {
-                            computed = true;
-                            var reads = RowExpressions.rowInputs(rule.celExpr());
-                            if (reads.requiresOriginalEvent()) eventFields.add(column);
-                            inputs.addAll(reads.columns());
-                        } else {
-                            inputs.addAll(SelectedFilterSourceImages.inputsOf(map, column));
-                        }
+                        computed |= map.fields().get(column) instanceof FieldRule.Computed;
+                        var reads = SelectedFilterSourceImages.inputsOf(map, column);
+                        if (reads.requiresOriginalEvent()) eventFields.add(column);
+                        inputs.addAll(reads.columns());
                     }
                     columns = List.copyOf(inputs);
                 }
@@ -89,15 +86,6 @@ final class SelectedFilterBranches {
                 }
             }
             return Map.copyOf(inputs);
-        }
-    }
-
-    private record EarlierInputs(List<String> columns, List<String> eventFields) implements Serializable {
-        private static final EarlierInputs NONE = new EarlierInputs(List.of(), List.of());
-
-        void requireBefore(Envelope row, String sink) {
-            if (!eventFields.isEmpty()) throw SelectedFilterSourceImages.missingEarlierImage(row, sink, eventFields);
-            SelectedFilterSourceImages.requireBefore(row, sink, columns);
         }
     }
 

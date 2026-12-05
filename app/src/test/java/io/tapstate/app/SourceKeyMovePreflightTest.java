@@ -582,25 +582,29 @@ class SourceKeyMovePreflightTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"true,false,true", "true,true,true", "false,false,true", "false,true,true",
-            "true,false,false", "true,true,false"})
+    @CsvSource({"true,false,missing", "true,true,missing", "false,false,missing", "false,true,missing",
+            "true,false,row", "true,true,row", "true,false,event", "true,true,event", "false,false,event"})
     void aSelectedFilterRequiresItsOriginalImageBeforeEitherTargetReceivesTheBatch(
-            boolean selected, boolean deletion, boolean missingOldField) throws Exception {
+            boolean selected, boolean deletion, String evidence) throws Exception {
         var fixture = new Fixture();
         WRITES.set(0);
         targetWrite = new CompletableFuture<>();
         var complete = Map.<String, Object>of("id", 10L, "tenant", "A", "active", true);
-        var before = missingOldField ? Map.<String, Object>of("id", 10L, "tenant", "A") : complete;
+        var before = evidence.equals("missing") ? Map.<String, Object>of("id", 10L, "tenant", "A") : complete;
         var valid = Envelope.update(6, "orders", complete, complete, null)
                 .withPosition(new ChainPosition(new SourceOrder(1, 6), null));
         var change = (deletion ? Envelope.delete(7, "orders", before, null)
                 : Envelope.update(7, "orders", before, complete, null))
                 .withPosition(new ChainPosition(new SourceOrder(1, 7), null));
-        var map = Step.inline("rename", FromClause.list(FromRef.literal("input")),
-                new TransformBody.MapProjection(Map.of("eligible", FieldRule.rename("active"))), null);
+        var eligibility = evidence.equals("event") ? FieldRule.computed("ts < 7") : FieldRule.rename("active");
+        var map = Step.inline("project", FromClause.list(FromRef.literal("input")),
+                new TransformBody.MapProjection(Map.of("projected_eligibility", eligibility,
+                        "audit", FieldRule.computed("ts"))), null);
+        var rename = Step.inline("rename", FromClause.list(FromRef.literal("project")),
+                new TransformBody.MapProjection(Map.of("eligible", FieldRule.rename("projected_eligibility"))), null);
         var filter = Step.inline("visible", FromClause.list(FromRef.literal("rename")),
                 new TransformBody.Filter("op == 'd' ? !has(before.eligible) || before.eligible : after.eligible"), null);
-        var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")), List.of(map, filter), null,
+        var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")), List.of(map, rename, filter), null,
                 new ServeBlock.Inline(null, FromClause.list(FromRef.literal("visible")),
                         List.of(new SyncElement("legacy", "target", null, null, null),
                                 new SyncElement("selected", "other_target", null, null, null)), null, null), null, null);
@@ -615,11 +619,11 @@ class SourceKeyMovePreflightTest {
         var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, null, null, shape));
         try {
             var outcome = CompletableFuture.anyOf(job.getFuture(), targetWrite);
-            if (selected && missingOldField) {
+            if (selected && !evidence.equals("row")) {
                 assertThatThrownBy(() -> outcome.get(20, TimeUnit.SECONDS))
                         .hasStackTraceContaining("TS0440012")
                         .hasStackTraceContaining("visible")
-                        .hasStackTraceContaining("active");
+                        .hasStackTraceContaining(evidence.equals("event") ? "projected_eligibility" : "active");
                 assertThat(WRITES.get()).as("the entire source batch is checked before it can reach the two writers").isZero();
             } else {
                 outcome.get(20, TimeUnit.SECONDS);
