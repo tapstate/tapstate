@@ -265,7 +265,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      * frontier past and a restart resumes above the change, so the other half is never replayed and this
      * one never asks, leaving the document under neither key with every count reading healthy.
      */
-    private record Owed(Object key, long ts, long awaitedSince, Map<String, ChainPosition> since) {
+    private record Owed(Object key, long ts, long awaitedSince, Map<String, ChainPosition> since,
+            ParkedSubtree.Move move) {
     }
 
     /** An assembler in a job that propagates no frontier: it promises nothing and passes nothing on. */
@@ -642,6 +643,34 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         this.logger = context.logger();
     }
 
+    private NestOutputHistory initialOutputs;
+
+    AssemblerProcessor withOutputTargets(List<NestBinding.OutputTarget> targets) {
+        if (!targets.isEmpty()) initialOutputs = NestOutputHistory.fresh(targets);
+        return this;
+    }
+
+    private RootAssembly newAssembly() {
+        var assembly = new RootAssembly();
+        if (initialOutputs != null) assembly.outputHistory(initialOutputs);
+        return assembly;
+    }
+
+    private NestOutputHistory history(RootAssembly assembly) {
+        var history = assembly.outputHistory();
+        if (history == null || !initialOutputs.outputs().keySet().equals(history.outputs().keySet())) {
+            throw RootMoveAcks.unconfirmed(vertex);
+        }
+        return history;
+    }
+
+    private Envelope recordOutput(RootAssembly assembly, Envelope document) {
+        if (initialOutputs == null) return document;
+        var change = history(assembly).emit(document);
+        assembly.outputHistory(change.next());
+        return change.row();
+    }
+
     AssemblerProcessor withRootHandoverTransport(com.hazelcast.core.HazelcastInstance originalMember) {
         member = originalMember;
         return this;
@@ -824,6 +853,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             else later.confirmAfterSave(ticket, leaving);
             return;
         }
+        document.moveTicket = ticket;
         handle(edge, payload, touched);
         if (!(leaving ? document.assembly.rootDeletedAt(order) : document.assembly.hasRootAt(order))) {
             throw RootMoveAcks.unconfirmed(vertex);
@@ -1034,7 +1064,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 RootAssembly held = prefetchedRoots.get(entry.getKey());
                 if (held != null) previews.put(index++, new Touched(held, false));
                 Envelope event = entry.getValue();
-                RootAssembly incoming = new RootAssembly();
+                RootAssembly incoming = newAssembly();
                 incoming.applyRoot(NestKeys.rowOf(event), NestKeys.orderOf(event), event.positions());
                 previews.put(index++, new Touched(incoming, true));
             }
@@ -1098,7 +1128,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         Map<Object, Touched> wave = new LinkedHashMap<>();
         keys.forEach(key -> {
             RootAssembly state = loaded.get(key);
-            wave.put(key, new Touched(state == null ? new RootAssembly() : state, state == null));
+            wave.put(key, new Touched(state == null ? newAssembly() : state, state == null));
         });
         for (Envelope event : rows) handle(edge, event, wave);
         ChildWrites writes = new ChildWrites();
@@ -1196,7 +1226,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             // below so a wide reference cannot multiply the values retained behind backpressure.
             Map<Object, Touched> wave = new LinkedHashMap<>();
             rows.forEach((key, event) -> {
-                RootAssembly assembly = new RootAssembly();
+                RootAssembly assembly = newAssembly();
                 assembly.applyRoot(NestKeys.rowOf(event), NestKeys.orderOf(event), event.positions());
                 Touched document = new Touched(assembly, true);
                 document.ts = event.ts();
@@ -1217,7 +1247,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         while (entries.hasNext() && retainedBytes < RootWrites.BYTES) {
             var entry = entries.next();
             Envelope event = entry.getValue();
-            RootAssembly assembly = new RootAssembly();
+            RootAssembly assembly = newAssembly();
             assembly.applyRoot(NestKeys.rowOf(event), NestKeys.orderOf(event), event.positions());
             readSnapshotReferences(assembly, snapshots, inspected);
             long renderedBytes = assembly.render(slots, snapshots).map(rendered -> PayloadBytes.of(
@@ -1521,8 +1551,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             // reach, addressed by the key that arrived - which is the only thing this side knows.
             ParkedSubtree.At at = ParkedSubtree.At.ofRoot(key);
             if (previouslySent) document.assembly.coverRootReplay(event.positions());
-            if (!collect(key, document.assembly, at) && !previouslySent) {
-                owed.putIfAbsent(at, new Owed(key, document.ts, clock.millis(), event.positions()));
+            var move = moveIdentity(document, leaving, key, order);
+            if (!collect(key, document.assembly, at, move) && !previouslySent) {
+                owed.putIfAbsent(at, new Owed(key, document.ts, clock.millis(), event.positions(), move));
             }
         }
     }
@@ -1552,10 +1583,20 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             // Children that arrived after this deletion belong to a future reuse of the old key.
             document.assembly.coverRootReplay(event.positions());
         } else {
-            hand(ParkedSubtree.At.ofRoot(arriving), document.assembly.detachEverything(), event.positions());
+            var move = moveIdentity(document, leaving, arriving, order);
+            var transfer = move == null ? null : new ParkedSubtree.Transfer(move, history(document.assembly));
+            hand(ParkedSubtree.At.ofRoot(arriving), document.assembly.detachEverything(), event.positions(), transfer);
+            if (transfer != null) document.assembly.outputHistory(initialOutputs);
             document.assembly.deleteRoot(order, event.positions());
         }
         document.rootDeleted = true;
+        document.rootDeparture = true;
+    }
+
+    private ParkedSubtree.Move moveIdentity(Touched document, List<Object> from, List<Object> to, SourceOrder order) {
+        if (initialOutputs == null) return null;
+        if (document.moveTicket == null) throw RootMoveAcks.unconfirmed(vertex);
+        return new ParkedSubtree.Move(from, to, order, document.moveTicket);
     }
 
     /**
@@ -1578,7 +1619,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             // document without rows that reached nowhere else, and the replay that would move them again
             // resumes above the change that moved them - so nothing looks for them ever again. A failure
             // here costs a retry that parks the same rows twice, which their identities make harmless.
-            hand(ParkedSubtree.At.of(change), assembly.subtreeAt(change.movedFrom()), change.positions());
+            hand(ParkedSubtree.At.of(change), assembly.subtreeAt(change.movedFrom()), change.positions(), null);
             assembly.detachSubtree(change.movedFrom());
             return;
         }
@@ -1591,8 +1632,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         // each of those is waiting for something that is never coming, once per change, for as long as the
         // pipeline runs.
         ParkedSubtree.At at = ParkedSubtree.At.of(change);
-        if (!collect(key, assembly, at)) {
-            owed.put(at, new Owed(key, document.ts, clock.millis(), change.positions()));
+        if (!collect(key, assembly, at, null)) {
+            owed.put(at, new Owed(key, document.ts, clock.millis(), change.positions(), null));
         }
     }
 
@@ -1606,11 +1647,16 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      * move, nothing collects what is parked, and the subtree is gone from both documents with the pipeline
      * running and no error anywhere.
      */
-    private void hand(ParkedSubtree.At at, List<NestElement> subtree, Map<String, ChainPosition> since) {
+    private void hand(ParkedSubtree.At at, List<NestElement> subtree, Map<String, ChainPosition> since,
+            ParkedSubtree.Transfer transfer) {
         if (subtree.isEmpty() && !at.pathId().isEmpty()) {
             return;
         }
         ParkedSubtree held = parking.load(at);
+        if (held != null && (transfer != null || held.transfer() != null)) {
+            if (transfer == null || !transfer.equals(held.transfer())) throw RootMoveAcks.unconfirmed(vertex);
+            return;
+        }
         Held outstanding = handedOver.get(at);
         long parked = (outstanding == null ? 0L : outstanding.changes()) + subtree.size();
         if (parked > parkingLimit) {
@@ -1635,7 +1681,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         // way through therefore leaves pieces nobody reads rather than an address promising pieces that are
         // not there - and the change that started the move is replayed, because the frontier is held below
         // it until it lands, so they are written again.
-        parking.save(at, new ParkedSubtree(first, pieces), held == null);
+        parking.save(at, new ParkedSubtree(first, pieces, transfer), held == null);
         // Kept from the first hand-over onto this address rather than reset by a later one: what the frontier
         // must stay below is the earliest change still in flight, and how long this has been outstanding is
         // measured from when it started rather than from the last thing added to it.
@@ -1653,12 +1699,12 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      * is the one being emptied, and a failure in the gap loses them with the state consistent and nothing
      * anywhere to say a hand-over was ever owed.
      */
-    private boolean collect(Object key, RootAssembly assembly, ParkedSubtree.At at) {
+    private boolean collect(Object key, RootAssembly assembly, ParkedSubtree.At at, ParkedSubtree.Move move) {
         ParkedSubtree waiting = parking.load(at);
         if (waiting == null) {
             return false;
         }
-        takeIn(assembly, at, waiting);
+        takeIn(assembly, at, waiting, move);
         store.save(key, assembly);
         letGoOf(at, waiting.batches());
         handedOver.remove(at);
@@ -1667,10 +1713,20 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     /** Applies a hand-over, whichever pieces it was written in, in the order they were written. */
-    private void takeIn(RootAssembly assembly, ParkedSubtree.At at, ParkedSubtree waiting) {
+    private void takeIn(RootAssembly assembly, ParkedSubtree.At at, ParkedSubtree waiting, ParkedSubtree.Move move) {
+        var transfer = waiting.transfer();
+        if (move != null || transfer != null) {
+            if (move == null || transfer == null || !move.equals(transfer.move())
+                    || !assembly.hasRootAt(move.order())
+                    || !history(assembly).outputs().keySet().equals(transfer.history().outputs().keySet())) {
+                throw RootMoveAcks.unconfirmed(vertex);
+            }
+            if (!assembly.rootSentAt(move.order())) assembly.outputHistory(transfer.history());
+        }
         waiting.changes().forEach(assembly::take);
         for (int piece = 1; piece <= waiting.batches(); piece++) {
             ParkedSubtree more = parking.load(at.piece(piece));
+            if (move != null && more == null) throw RootMoveAcks.unconfirmed(vertex);
             if (more != null) {
                 more.changes().forEach(assembly::take);
             }
@@ -1741,7 +1797,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 landed.put(key, document);
             }
             document.ts = Math.max(document.ts, entry.getValue().ts());
-            takeIn(document.assembly, entry.getKey(), waiting);
+            takeIn(document.assembly, entry.getKey(), waiting, entry.getValue().move());
             taken.put(entry.getKey(), waiting.batches());
             handedOver.remove(entry.getKey());
             pending.remove();
@@ -1907,7 +1963,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         stopWaitingForReference(key);
         Map<String, ChainPosition> unsent = document.assembly.lowestUnsentByChain();
         if (mayGoOutNow(key, unsent)) {
-            writes.emit(emission);
+            writes.emit(recordOutput(document.assembly, emission));
             rememberOutputReferences(document.assembly, resolved);
             documentSent(key, document.assembly);
         } else {
@@ -1952,7 +2008,10 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     private void settleDeleted(Object key, Touched document) {
         if (!document.rootDeleted) return;
         Map<String, ChainPosition> covered = document.assembly.coveredByADeletion();
-        outgoing.add(Envelope.delete(document.ts, outputStream, keyRow(key), null).withPositions(covered));
+        var deletion = Envelope.delete(document.ts, outputStream, keyRow(key), null).withPositions(covered);
+        var output = recordOutput(document.assembly, deletion);
+        if (output != null) outgoing.add(output);
+        else if (!document.rootDeparture) SettledPositions.fold(settledAhead, covered);
         document.assembly.deletionSent();
         deleted.put(key, covered);
         // A removed root has no window left to hold a later arrival back.
@@ -2012,7 +2071,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             if (stagedOutputs != null && isOwedAHandOver(key)) return false;
             // A deep snapshot can save a child waiting for its parent without publishing a root.
             if (stagedOutputs != null) document.emissionBytes = Math.max(0, document.emissionBytes);
-            if (ownedSnapshot && document.emissionBytes >= 0) {
+            if ((ownedSnapshot || initialOutputs != null) && document.emissionBytes >= 0) {
                 document.emissionBytes = Math.max(document.emissionBytes, stateBytes(document));
             }
             return (referenceOnly || ownedSnapshot) && !document.rootDeleted
@@ -2266,7 +2325,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         stopWaitingForReference(entry.getKey());
         Envelope emission = outputDocument(window.ts, outputStream, assembly, slots, rendered.get());
-        outgoing.add(emission);
+        outgoing.add(recordOutput(assembly, emission));
         rememberOutputReferences(assembly, references);
         documentSent(entry.getKey(), assembly);
         Touched document = new Touched(assembly, false);
@@ -2472,7 +2531,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             // out again there. Only the read can answer it - a write that asked would be the very fetch the
             // answer exists to save - and by then the state to be written is there either way, so the two
             // cases are the same object and tell nothing apart.
-            return held == null ? new Touched(new RootAssembly(), true) : new Touched(held, false);
+            return held == null ? new Touched(newAssembly(), true) : new Touched(held, false);
         });
     }
 
@@ -2529,6 +2588,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         private final boolean heldNothing;
 
         private boolean rootDeleted;
+        private boolean rootDeparture;
+        private RootMoveAcks.Ticket moveTicket;
         private RootMoveAcks.Ticket handover;
         private boolean leaving;
         private byte[] encoded;

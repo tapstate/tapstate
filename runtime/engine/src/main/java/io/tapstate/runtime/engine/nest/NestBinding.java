@@ -7,6 +7,7 @@ import io.tapstate.runtime.engine.OperatorStepMaps;
 import io.tapstate.runtime.engine.OperatorMapCoordinates.NestMap;
 import io.tapstate.runtime.engine.ReplayFloorFactory;
 import java.io.Serializable;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -42,8 +43,30 @@ public record NestBinding(
         Optional<CompiledPlan> compiledPlan,
         Map<String, Long> snapshotEpochs) implements Serializable {
 
-    public record CompiledStep(NestTopology topology, NestSettings settings) implements Serializable {
-        public CompiledStep { Objects.requireNonNull(topology, "topology"); Objects.requireNonNull(settings, "settings"); }
+    public record CompiledStep(NestTopology topology, NestSettings settings, List<OutputTarget> outputs)
+            implements Serializable {
+        public CompiledStep {
+            Objects.requireNonNull(topology, "topology");
+            Objects.requireNonNull(settings, "settings");
+            outputs = List.copyOf(outputs);
+        }
+
+        public CompiledStep(NestTopology topology, NestSettings settings) {
+            this(topology, settings, List.of());
+        }
+    }
+
+    /** Keys of the final physical targets bound to this assembly at startup. */
+    public record OutputTarget(String node, String table, String origin, List<String> key, List<String> conflicts)
+            implements Serializable {
+        public OutputTarget {
+            Objects.requireNonNull(node);
+            Objects.requireNonNull(table);
+            Objects.requireNonNull(origin);
+            key = List.copyOf(key);
+            conflicts = List.copyOf(conflicts);
+            if (key.isEmpty()) throw new IllegalArgumentException("empty Nest target key");
+        }
     }
     public record CompiledPlan(String pipelineId, Map<String, CompiledStep> steps) implements Serializable {
         public CompiledPlan { Objects.requireNonNull(pipelineId, "pipelineId"); steps = Map.copyOf(steps); }

@@ -399,6 +399,24 @@ class NodeModelDerivationTest {
     }
 
     @Test
+    void aSeparateOrderedBusinessKeyRemainsSelectableOnlyWithAProvenAssemblyKey() {
+        var root = source("orders", "sales", "orders", Map.of(
+                "id", "INT64 NOT NULL", "tenant", "INT64 NOT NULL", "number", "INT64 NOT NULL"));
+        var keys = List.of(new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true),
+                new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, List.of("tenant", "number"), true, true));
+        var from = FromClause.aliases(Map.of("parent", FromRef.literal("orders")));
+        var steps = new ArrayList<Step>();
+        for (String column : List.of("id", "number")) {
+            steps.add(Step.inline(column, from, new TransformBody.Nest(null, null,
+                    new NestRoot("parent", List.of(column), null, null, List.of())), null));
+        }
+        var result = NodeModelDerivation.deriveWithEvidence(pipeline(List.of(SourceRef.bare("orders")), steps),
+                List.of(root), Set.of("orders"), Map.of(), false, Map.of("orders", keys));
+        MatchFieldsRules.validateOutput("target", "orders", List.of("tenant", "number"), result.outputs().get("id"));
+        assertThat(result.outputs().get("number").identities()).isEmpty();
+    }
+
+    @Test
     void embeddedChildKeyNeverBecomesRootIdentityAndMapSeesTheRenderedArray() {
         var root = source("orders", "sales", "orders", Map.of("tenant", "STRING NULL", "id", "INT64 NULL"));
         var child = source("lines", "sales_child", "lines", Map.of("id", "INT64 NULL", "order_id", "INT64 NULL"));

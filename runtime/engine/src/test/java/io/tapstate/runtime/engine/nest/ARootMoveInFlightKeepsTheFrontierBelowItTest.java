@@ -232,6 +232,45 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
     }
 
     @Test
+    void aRootHandoverTransfersTheOriginalOutputOnceBeforeTheOldKeyCanBeReused() throws Exception {
+        startMember();
+        var roots = stores.forAssembler(TOPOLOGY.assembler());
+        var target = new NestBinding.OutputTarget("dest", "people", "origin",
+                List.of("name"), List.of("customer_id"));
+        var oldOwner = assembler(roots).withOutputTargets(List.of(target));
+        var newOwner = assembler(roots).withOutputTargets(List.of(target));
+        givenACustomerHoldingAPolicy("C1", oldOwner);
+        var move = Envelope.update(MOVED_AT, "customer", row("customer_id", "C1", "name", "n"),
+                row("customer_id", "C2", "name", "next"), null).withOrder(at(MOVED_AT));
+        var out = new TestOutbox(8);
+        var dispatch = dispatcher(out);
+        try {
+            dispatch.process(0, new TestInbox(List.of(move)));
+            var halves = new ArrayList<Object>();
+            out.drainQueueAndReset(0, halves, false);
+            assertThat(halves).hasSize(2);
+            newOwner.process(ROOT_ROWS, new TestInbox(List.of(halves.get(1))));
+            assertThat(drained()).isEmpty();
+            oldOwner.process(ROOT_ROWS, new TestInbox(List.of(halves.getFirst())));
+            assertThat(drained()).isEmpty();
+            newOwner.tryProcess();
+            var sent = drained();
+            assertThat(sent).hasSize(1);
+            var row = (Envelope) sent.getFirst();
+            assertThat(row.op()).isEqualTo(io.tapstate.core.event.Op.UPDATE);
+            assertThat(row.before()).containsEntry("customer_id", "C1").containsEntry("name", "n");
+            assertThat(row.after()).containsEntry("customer_id", "C2").containsEntry("name", "next");
+            assertThat(row.after().toString()).contains("PN-P1");
+            assertThat(dispatch.complete()).isTrue();
+            assertThat(roots.load(List.of("C1")).outputHistory().outputs().get(target).visible()).isFalse();
+            oldOwner.process(ROOT_ROWS, new TestInbox(List.of(customer(MOVED_AT + 1, "C1"))));
+            assertThat(((Envelope) drained().getFirst()).op()).isEqualTo(io.tapstate.core.event.Op.INSERT);
+        } finally {
+            dispatch.close();
+        }
+    }
+
+    @Test
     void aLaterRootWaitsForTheChildAndReplayingTheMovePreservesBothReplacements() throws Exception {
         startMember();
         var roots = stores.forAssembler(TOPOLOGY.assembler());

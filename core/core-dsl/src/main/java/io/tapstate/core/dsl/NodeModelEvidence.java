@@ -229,7 +229,9 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
             if (field == fields.get(name)) retained.put(name, List.of(name));
         });
         if (effective.isEmpty() && uncertainty == null) uncertainty = Reason.OPERATOR_IDENTITY_UNPROVEN;
-        return new NodeModelEvidence(fields, project(effective, retained), uncertainty);
+        // A proven assembly key makes this one document per root. Other complete unique keys
+        // on that same root can identify the document at a destination independently.
+        return new NodeModelEvidence(fields, project(effective.isEmpty() ? List.of() : rootKeys, retained), uncertainty);
     }
 
     /** Flat children contribute their rendered fields only when a live child exists. */
