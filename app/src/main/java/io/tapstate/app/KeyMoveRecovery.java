@@ -1,9 +1,12 @@
 package io.tapstate.app;
 
+import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.SourceOrder;
+import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.spi.store.*;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 
 /** Inspects the old source and writer records before a new source or writer run replaces them. */
 final class KeyMoveRecovery {
@@ -11,6 +14,17 @@ final class KeyMoveRecovery {
 
     static boolean retire(PipelineKeyMoveWindows windows, PipelineKeyMoveWindows.Window window,
             SrsStoreViews views, Runnable active) {
+        return retire(windows, window, views, active, true);
+    }
+
+    // The original live reader already owns the stream. Polling its writer receipts must not rescan its backlog.
+    static boolean retireLive(PipelineKeyMoveWindows windows, PipelineKeyMoveWindows.Window window,
+            SrsStoreViews views, Runnable active) {
+        return retire(windows, window, views, active, false);
+    }
+
+    private static boolean retire(PipelineKeyMoveWindows windows, PipelineKeyMoveWindows.Window window,
+            SrsStoreViews views, Runnable active, boolean recovering) {
         var scope = window.scope();
         var cache = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
         var resumable = new HashMap<PipelineKeyMoveWindows.Stream, SourceOrder>();
@@ -46,10 +60,40 @@ final class KeyMoveRecovery {
                         || order.epoch() != table.model().captureEpoch()) return false;
                 resumable.put(stream, order);
                 recordSettled(settled, stream, writers.withSnapshotEpoch(null));
+                if (recovering) {
+                    var range = window.ranges().get(stream);
+                    if (!range.coveredBy(order) || !range.coveredBy(settled.get(stream))) return false;
+                    var ring = SrsRingbuffer.ringName(stream.chain(), stream.table());
+                    if (!replayable(stores.log(), ring, confirmed, table.sequence(), active)) return false;
+                }
             }
         }
         active.run();
         return windows.retire(window, resumable, settled);
+    }
+
+    // Both ends have already been tied to the same capture epoch. A checkpoint only proves the
+    // high-water mark. Check the original confirmation when retained, then every unread sequence
+    // up to that fixed checkpoint. New arrivals do not extend this scan.
+    private static boolean replayable(SrsLogStore log, String ring, ChainPosition confirmed, long through,
+            Runnable active) {
+        var order = confirmed.order();
+        long first = order.seq();
+        while (first <= through) {
+            active.run();
+            int size = (int) Math.min(256L, through - first + 1);
+            var batch = log.readBatch(ring, first, size);
+            var bounds = batch.bounds();
+            if (bounds.trimmedThrough() > order.seq() || bounds.largestSequence() < through) return false;
+            for (long seq = first; seq < first + size; seq++) {
+                if (seq == bounds.trimmedThrough()) continue;
+                var record = batch.records().get(seq);
+                if (record == null || record.epoch() != order.epoch()) return false;
+                if (seq == order.seq() && !Objects.equals(confirmed.token(), record.srcToken())) return false;
+            }
+            first += size;
+        }
+        return true;
     }
 
     private static boolean original(PipelineKeyMoveWindows.Window window, WorkloadClaimFence claim) {

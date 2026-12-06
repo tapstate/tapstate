@@ -104,7 +104,7 @@ record ScopedKeyMoveGuard(ExecutionFence fence, List<String> keys,
             open = pending.get();
             requireOriginal(open);
             var views = (SrsStoreViews) member.getUserContext().get(SrsStoreViews.USER_CONTEXT_KEY);
-            if (KeyMoveRecovery.retire(windows, open, views, () -> authorization.require(fence))) open = null;
+            if (KeyMoveRecovery.retireLive(windows, open, views, () -> authorization.require(fence))) open = null;
         }
     }
 

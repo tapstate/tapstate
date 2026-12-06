@@ -80,7 +80,16 @@ class DefaultKeyMoveRecoveryIT {
         verifyRecovery(crash);
     }
 
+    @Test
+    void aConfirmedSharedMoveStillNeedsTheOriginalLogPosition() throws Exception {
+        verifyRecovery(Crash.SHARED_NEST_CONFIRMED, true);
+    }
+
     private void verifyRecovery(Crash crash) throws Exception {
+        verifyRecovery(crash, false);
+    }
+
+    private void verifyRecovery(Crash crash, boolean replaceToken) throws Exception {
         boolean explicit = crash != Crash.INFERRED_UNACKED;
         boolean confirmed = crash.confirmed();
         DockerGate.require();
@@ -137,6 +146,25 @@ class DefaultKeyMoveRecoveryIT {
                                 && control.snapshotTables(PIPELINE).values().stream().allMatch(table -> table.landed()),
                         () -> control.pipelineStatus(PIPELINE).toString());
 
+                if (replaceToken) {
+                    // Keep a real subscriber behind the move so retention cannot trim its confirmed record.
+                    String follower = PIPELINE + "_lagging";
+                    String followerDatabase = database + "_lagging";
+                    var copy = targetClient.getDatabase(followerDatabase);
+                    prepareBusinessIndexes(copy);
+                    control.apply(workspace(mysql, target.uriForThisHost(followerDatabase), follower,
+                            "lagging-mongo", connector, crash));
+                    control.lifecycle(follower, LifecycleVerb.START);
+                    Await.until("second subscriber to land its snapshot", BOUND,
+                            () -> copy.getCollection(TABLE).countDocuments(new Document("ID", 1)) == 1
+                                    && !control.snapshotTables(follower).isEmpty()
+                                    && control.snapshotTables(follower).values().stream().allMatch(table -> table.landed()),
+                            () -> control.pipelineStatus(follower).toString());
+                    control.stop(follower, false);
+                    Await.until("second subscriber to retain its earlier position", BOUND,
+                            () -> "STOPPED".equals(control.pipelineStatus(follower).get("displayState")),
+                            () -> control.pipelineStatus(follower).toString());
+                }
                 targetDatabase.runCommand(new Document("profile", 2));
                 sql.executeUpdate("UPDATE MOVE_RECOVERY SET VAL=21 WHERE ID=1");
                 Await.until("the CDC canary to finish its real target command", BOUND,
@@ -189,6 +217,15 @@ class DefaultKeyMoveRecoveryIT {
                 });
             }
 
+            if (replaceToken) {
+                var range = pending.getList("ranges", Document.class).getFirst();
+                String ring = io.tapstate.runtime.srs.SrsRingbuffer.ringName(range.getString("chain"), TABLE);
+                var events = SystemCollections.SRS_EVENTS.on(cacheClient.getDatabase(storage.cacheDatabase()));
+                var atMove = new Document("_id.ring", ring).append("_id.seq", range.get("last"));
+                assertThat(events.updateOne(atMove, new Document("$set", new Document("srcToken", "other-position")))
+                        .getModifiedCount()).as("retained log entry for the confirmed move").isOne();
+            }
+
             // A separate legitimate writer reuses A while Tapstate is down. Its source row agrees with it.
             assertThat(sql.executeUpdate(explicit ? "INSERT INTO MOVE_RECOVERY VALUES (1, 99, 202)"
                     : "INSERT INTO MOVE_RECOVERY VALUES (1, 99)")).isEqualTo(1);
@@ -201,7 +238,7 @@ class DefaultKeyMoveRecoveryIT {
             try (var restarted = Tiers.REAL_PROCESS.launch(storage)) {
                 var control = new ControlPlane(restarted.baseUrl());
                 storage.loginAndAwaitBusiness(control);
-                if (confirmed) {
+                if (confirmed && !replaceToken) {
                     verifyConfirmedResume(control, sql, rows, windows, preserved, crash.nested());
                     return;
                 }
@@ -223,6 +260,8 @@ class DefaultKeyMoveRecoveryIT {
                     verifyBlockedReset(storage, control, crash.shared(), "STOPPED");
                     assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
                 }
+
+                if (replaceToken) return;
 
                 String rebuiltId = PIPELINE + "_rebuilt";
                 String rebuiltDatabase = database + "_rebuilt";
