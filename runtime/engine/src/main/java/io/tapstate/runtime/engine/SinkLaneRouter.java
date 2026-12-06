@@ -109,7 +109,8 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
         }
         if (active.size() + waiting.size() >= MAX_HELD) return false;
         waiting.add(domain.describe(row, reserve));
-        pump();
+        dispatchWaiting();
+        flush();
         return true;
     }
 
@@ -150,31 +151,42 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
     private boolean pump() {
         if (retryBound && !bounds.release(this::emitBound)) return false;
         if (!flush()) return false;
-        if (active.isEmpty() && waiting.isEmpty()) return true;
-        Set<SinkLaneClaims.Key> blocked = new HashSet<>();
-        Set<String> pendingTables = new HashSet<>();
-        Set<String> orderedTables = new HashSet<>();
+        if (active.isEmpty()) return true;
+        boolean released = false;
         for (var it = active.iterator(); it.hasNext();) {
             var move = it.next();
             if (move.applied != null && replies.take(move.applied)) {
                 confirmedKeys = reusableMove(move.row) ? move.row.keys() : Set.of();
                 ordinarySinceConfirmation = 0;
                 it.remove();
+                released = true;
                 boundsChanged = true;
                 continue;
             }
             if (System.nanoTime() - move.started >= ACK_TIMEOUT) throw SinkLaneAcks.unconfirmed();
-            blocked.addAll(move.row.keys());
-            holdTable(move.row, pendingTables, orderedTables);
+            if (move.applied != null) continue;
             move.fences.removeIf(ticket -> {
                 if (!replies.take(ticket)) return false;
                 ordinary.confirmed(ticket);
                 return true;
             });
-            if (move.fences.isEmpty() && move.applied == null) {
+            if (move.fences.isEmpty()) {
                 move.applied = replies.reserve();
                 enqueue(new SinkLaneCommand.Move(move.row.destination(), move.row.event(), move.applied));
             }
+        }
+        // A fence only advances its own move. Other rows stay blocked until that move commits.
+        if (released && !waiting.isEmpty()) dispatchWaiting();
+        return flush();
+    }
+
+    private void dispatchWaiting() {
+        Set<SinkLaneClaims.Key> blocked = new HashSet<>();
+        Set<String> pendingTables = new HashSet<>();
+        Set<String> orderedTables = new HashSet<>();
+        for (var move : active) {
+            blocked.addAll(move.row.keys());
+            holdTable(move.row, pendingTables, orderedTables);
         }
         for (var it = waiting.iterator(); it.hasNext();) {
             var row = it.next();
@@ -208,7 +220,6 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
                 boundsChanged = true;
             }
         }
-        return flush();
     }
 
     private static void holdTable(SinkLaneClaims.Row row, Set<String> pending, Set<String> ordered) {
