@@ -25,7 +25,7 @@ import java.util.Objects;
 record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implements Serializable {
     private static final int VERSION = 1;
 
-    private static Map<String, Object> values(OutputTarget target, String stream, Map<String, Object> row) {
+    static Map<String, Object> values(OutputTarget target, String stream, Map<String, Object> row) {
         var selected = new LinkedHashMap<String, Object>();
         for (String field : target.key()) {
             Object value = row.get(field);
@@ -44,7 +44,9 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
     record Last(boolean visible, Map<String, Object> values, Map<String, ChainPosition> positions)
             implements Serializable {
         Last {
-            values = Collections.unmodifiableMap(new LinkedHashMap<>(values));
+            // Both the decoder and the projection build a private, ordered image for
+            // this Last. Take ownership before exposing it. Conflict values may be null.
+            values = Collections.unmodifiableMap(values);
             positions = Map.copyOf(positions);
             if (visible == values.isEmpty()) throw new IllegalArgumentException("incomplete Nest output identity");
         }
@@ -154,32 +156,50 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
         return new NestOutputHistory(VERSION, initial);
     }
 
-    private static Last advance(OutputTarget target, Map<String, ChainPosition> positions, Envelope document, boolean visible) {
-        var values = visible ? values(target, document.src(), document.after()) : Map.<String, Object>of();
+    private static Last advance(OutputTarget target, Map<String, ChainPosition> positions, Envelope projected) {
+        boolean visible = projected != null;
+        var values = visible ? values(target, projected.src(), projected.after()) : Map.<String, Object>of();
         return new Last(visible, values, positions);
+    }
+
+    // A refresh usually carries one input. Keep the highest position without building
+    // a mutable map when no other chain has to be merged.
+    private static Map<String, ChainPosition> coverage(Map<String, ChainPosition> previous,
+            Map<String, ChainPosition> arrived) {
+        if (arrived.isEmpty()) return previous;
+        if (arrived.size() == 1 && previous.size() <= 1) {
+            var entry = arrived.entrySet().iterator().next();
+            var position = entry.getValue();
+            if (position.order() == null) return previous;
+            var held = previous.get(entry.getKey());
+            if (held != null && held.order().compareTo(position.order()) >= 0) return previous;
+            if (held != null || previous.isEmpty()) return Map.of(entry.getKey(), position);
+        }
+        var positions = new LinkedHashMap<>(previous);
+        SettledPositions.fold(positions, arrived);
+        return Map.copyOf(positions);
     }
 
     record Change(NestOutputHistory next, Envelope row) {}
 
     /** Direct destinations share the assembled row. Preserve the union of their previous key images. */
-    Change emit(NestVertex vertex, Envelope document, boolean visible) {
+    Change emit(NestVertex vertex, Envelope document, Envelope projected) {
+        // Map ports rebuild the row without source positions. Coverage always belongs to
+        // the assembled input, including on filter exit and when several inputs coalesce.
         var first = outputs.entrySet().iterator().next();
         var previous = first.getValue();
-        var positions = new LinkedHashMap<>(previous.positions());
-        SettledPositions.fold(positions, document.positions());
+        var positions = coverage(previous.positions(), document.positions());
         Map<String, Object> before;
         Map<OutputTarget, Last> next;
         if (outputs.size() == 1) {
             before = previous.values();
-            next = Map.of(first.getKey(), advance(first.getKey(), positions, document, visible));
+            next = Map.of(first.getKey(), advance(first.getKey(), positions, projected));
         } else {
             before = new LinkedHashMap<>();
             next = new LinkedHashMap<>();
             // All writers receive one operation and one before image. A partial cutover or
             // conflicting identities cannot be resolved by choosing the last map entry.
             // Compare the old vectors, since folding in the new event can hide a gap.
-            // Share the new immutable vector across all writers.
-            var shared = Map.copyOf(positions);
             for (var entry : outputs.entrySet()) {
                 var last = entry.getValue();
                 if (last.visible() != previous.visible() || !last.positions().equals(previous.positions())) {
@@ -192,13 +212,17 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
                     }
                     before.put(name, field.getValue());
                 }
-                next.put(entry.getKey(), advance(entry.getKey(), shared, document, visible));
+                next.put(entry.getKey(), advance(entry.getKey(), positions, projected));
             }
         }
         var history = new NestOutputHistory(VERSION, next);
-        if (before.isEmpty()) return new Change(history, visible ? document : null);
+        if (before.isEmpty()) {
+            if (projected == null || projected == document) return new Change(history, projected);
+            return new Change(history, projected.withPositions(document.positions()));
+        }
+        boolean visible = projected != null;
         return new Change(history, new Envelope(visible ? Op.UPDATE : Op.DELETE, document.ts(), document.src(),
-                before, visible ? document.after() : null, document.schema(), document.positions(),
-                visible ? document.removed() : null));
+                before, visible ? projected.after() : null, document.schema(), document.positions(),
+                visible ? projected.removed() : null));
     }
 }

@@ -7,12 +7,23 @@ import io.tapstate.adapters.pdk.ConnectorError;
 import io.tapstate.adapters.pdk.ConnectorIntrospector;
 import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.adapters.pdk.PdkSinkPort;
+import io.tapstate.adapters.transform.MapSpec;
+import io.tapstate.adapters.transform.StatelessTransforms;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.Step;
+import io.tapstate.core.model.TransformBody;
+import io.tapstate.runtime.engine.nest.NestOutputReplay;
+import io.tapstate.runtime.engine.nest.NestTable;
+import io.tapstate.runtime.engine.nest.NestTopology;
+import io.tapstate.runtime.engine.nest.RootAssembly;
 import io.tapstate.spi.sink.DdlPolicy;
 import io.tapstate.spi.sink.SinkConfig;
 import io.tapstate.spi.sink.TargetField;
@@ -21,10 +32,13 @@ import io.tapstate.spi.sink.WriteMode;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.testsupport.DockerGate;
 import org.bson.Document;
+import org.bson.types.Binary;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.io.ByteArrayInputStream;
+import java.io.ObjectInputStream;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -482,6 +496,7 @@ class ExplicitTargetKeyIT {
                     + "ACTIVE INT NOT NULL DEFAULT 1, UNIQUE KEY uq_order (TENANT, ORDER_NO))");
             sql.execute("CREATE TABLE ITEMS (ITEM_ID INT PRIMARY KEY, ORDER_ID INT NOT NULL)");
             sql.executeUpdate("INSERT INTO ORDERS (ID, TENANT, ORDER_NO) VALUES (1, 10, 100), (2, 20, 100)");
+            if (inferredPeer) sql.executeUpdate("INSERT INTO ORDERS VALUES (4, 30, 108, 0)");
             sql.executeUpdate("INSERT INTO ITEMS VALUES (5, 1), (6, 1)");
             var rows = client.getDatabase(database).getCollection("live_ORDERS");
             var peer = client.getDatabase(database).getCollection("by_id_ORDERS");
@@ -627,7 +642,7 @@ class ExplicitTargetKeyIT {
 
     private static void verifyRejectedNestChange(ControlPlane control, PreparedNativeStore storage,
             Map<String, String> workspace, MongoCollection<Document> rows, MongoCollection<Document> peer,
-            boolean shared) {
+            boolean shared) throws Exception {
         var pipeline = workspace.get("orders.tap.yml");
         // Only the second target changes. Neither writer may consume the queued move or deletion.
         peer.createIndex(new Document("TENANT", 1).append("NUMBER", 1), new IndexOptions().unique(true));
@@ -648,8 +663,10 @@ class ExplicitTargetKeyIT {
             // Exercise both transitions between inferred and explicit ID, plus a different key.
             String peerSelection = "      match_fields: [ID]\n";
             String edited;
-            if (!pipeline.contains(peerSelection)) edited = pipeline + peerSelection;
-            else if (!shared) edited = pipeline.replace(peerSelection, "");
+            if (!pipeline.contains(peerSelection)) {
+                verifyStoppedNestOutput(pipeline, history, rows, peer);
+                edited = pipeline + peerSelection;
+            } else if (!shared) edited = pipeline.replace(peerSelection, "");
             else edited = pipeline.replace("match_fields: [ID]", "match_fields: [TENANT, NUMBER]");
             workspace.put("orders.tap.yml", edited);
             control.apply(workspace);
@@ -669,6 +686,70 @@ class ExplicitTargetKeyIT {
         assertThat(peer.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(peerBefore);
         workspace.put("orders.tap.yml", pipeline);
         control.apply(workspace);
+    }
+
+    // The live source has already changed ID 2 and deleted ID 3. Reconstruct the stopped
+    // output from the captured roots and the same Map/Filter implementation used by Jet.
+    private static void verifyStoppedNestOutput(String pipeline, List<Document> history,
+            MongoCollection<Document> business, MongoCollection<Document> peer) throws Exception {
+        var steps = ((PipelineResource) new DslParser().parse(pipeline)).transforms();
+        var nest = (TransformBody.Nest) ((Step.Inline) steps.getFirst()).body();
+        var topology = NestTopology.compile(PIPELINE, "assembled", nest, alias -> switch (alias) {
+            case "parent" -> new NestTable("ORDERS", List.of("ID"));
+            case "child" -> new NestTable("ITEMS", List.of("ITEM_ID"));
+            default -> throw new AssertionError(alias);
+        });
+        var projection = (TransformBody.MapProjection) ((Step.Inline) steps.get(1)).body();
+        var filter = (TransformBody.Filter) ((Step.Inline) steps.get(2)).body();
+        var images = new ArrayList<Document>();
+        int hidden = 0;
+        try (var map = StatelessTransforms.map(MapSpec.from(projection));
+                var visible = StatelessTransforms.filter(filter.expr())) {
+            for (var state : history) {
+                assertThat(state.getBoolean("pendingRelease", false)).isFalse();
+                try (var input = new ObjectInputStream(new ByteArrayInputStream(state.get("state", Binary.class).getData()))) {
+                    if (!(input.readObject() instanceof RootAssembly root) || !root.rootPresent()) continue;
+                    var replay = NestOutputReplay.inspect(root, topology, "assembled", List.of(map, visible));
+                    assertThat(replay.positions()).isNotEmpty();
+                    assertThat(replay.targets()).extracting(target -> target.table())
+                            .containsExactlyInAnyOrder("live_ORDERS", "by_id_ORDERS");
+                    if (replay.image().isPresent()) images.add(new Document(ConvertedValue.unwrapRow(replay.image().get())));
+                    else hidden++;
+                }
+            }
+        }
+        assertThat(hidden).isOne();
+        assertThat(images).hasSize(2);
+        assertThat(images).extracting(row -> ((Number) row.get("NUMBER")).longValue()).containsExactlyInAnyOrder(100L, 106L);
+        assertThat(matchesStoppedRows(business, images)).isTrue();
+        assertThat(matchesStoppedRows(peer, images)).isTrue();
+
+        // Keep the same documents, IDs and set of unique business keys. Only the pairing changes.
+        var first = peer.find(new Document("ID", 2)).first();
+        var second = peer.find(new Document("ID", 3)).first();
+        swapBusinessKeys(peer, first, second);
+        assertThat(peer.countDocuments()).isEqualTo(2);
+        assertThat(peer.countDocuments(new Document("_id", first.get("_id")).append("ID", 2)
+                .append("TENANT", 10).append("NUMBER", 106))).isOne();
+        assertThat(peer.countDocuments(new Document("_id", second.get("_id")).append("ID", 3)
+                .append("TENANT", 20).append("NUMBER", 100))).isOne();
+        assertThat(matchesStoppedRows(business, images)).isTrue();
+        assertThat(matchesStoppedRows(peer, images)).isFalse();
+        swapBusinessKeys(peer, second, first);
+        assertThat(matchesStoppedRows(peer, images)).isTrue();
+    }
+
+    private static boolean matchesStoppedRows(MongoCollection<Document> target, List<Document> images) {
+        return target.countDocuments() == images.size() && images.stream().allMatch(row -> target.countDocuments(row) == 1);
+    }
+
+    private static void swapBusinessKeys(MongoCollection<Document> peer, Document first, Document second) {
+        var spare = new Document("TENANT", 99L).append("NUMBER", 999L);
+        var a = new Document("TENANT", first.get("TENANT")).append("NUMBER", first.get("NUMBER"));
+        var b = new Document("TENANT", second.get("TENANT")).append("NUMBER", second.get("NUMBER"));
+        assertThat(peer.updateOne(a, new Document("$set", spare)).getModifiedCount()).isOne();
+        assertThat(peer.updateOne(b, new Document("$set", a)).getModifiedCount()).isOne();
+        assertThat(peer.updateOne(spare, new Document("$set", b)).getModifiedCount()).isOne();
     }
 
     private static Document sourceProgress(PreparedNativeStore storage, boolean shared) {

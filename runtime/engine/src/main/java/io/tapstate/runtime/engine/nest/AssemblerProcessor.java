@@ -677,20 +677,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private Envelope recordOutput(RootAssembly assembly, Envelope document) {
         if (initialOutputs == null) return document;
-        // Evaluate the same Map/Filter ports once, on the complete new document. Visibility
-        // of the previous output comes from the history, including for a root-only delete.
-        boolean visible = document.after() != null;
-        if (visible) {
-            for (var port : outputStages) {
-                var rows = port.transform(document);
-                if (rows.isEmpty()) {
-                    visible = false;
-                    break;
-                }
-                document = rows.getFirst();
-            }
-        }
-        var change = history(assembly).emit(vertex, document, visible);
+        var projected = NestOutputReplay.project(document, outputStages, vertex);
+        var change = history(assembly).emit(vertex, document, projected);
         assembly.outputHistory(change.next());
         return change.row();
     }

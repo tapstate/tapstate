@@ -220,6 +220,10 @@ public final class RootAssembly implements Serializable {
         return rootPresent && order.equals(rootOrder) && missingObjectReferences != null;
     }
 
+    boolean hasUnreleasedOutput() {
+        return holdsAnything() || (rootPresent && missingObjectReferences == null);
+    }
+
     /** The existing state may have been sent before a restart lost the target acknowledgement. */
     void coverRootReplay(Map<String, ChainPosition> positions) {
         fromRoot.add(positions);

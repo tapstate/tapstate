@@ -136,6 +136,64 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
     }
 
     @Test
+    void foldingOnePositionRetainsTheHighestTokenAndOtherInputChains() {
+        var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of());
+        var history = NestOutputHistory.fresh(List.of(target));
+        var vertex = TOPOLOGY.assembler();
+        var current = new ChainPosition(at(2), "current");
+        for (var point : List.of(current, new ChainPosition(at(1), "older"), new ChainPosition(at(2), null),
+                new ChainPosition(null, "unordered"))) {
+            var row = customer(2, "C1", "100").withPosition(point);
+            history = history.emit(vertex, row, row).next();
+            assertThat(history.outputs().get(target).positions()).containsExactlyEntriesOf(Map.of("customer", current));
+        }
+        var child = new ChainPosition(at(3), "child");
+        var changed = customer(3, "C1", "101").withPositions(Map.of("policy", child));
+        var next = history.emit(vertex, changed, changed).next();
+        assertThat(next.outputs().get(target).positions())
+                .containsExactlyInAnyOrderEntriesOf(Map.of("customer", current, "policy", child));
+    }
+
+    @Test
+    void projectedImagesKeepRootAndChildPositionsThroughWindowAndFilterExit() throws Exception {
+        var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("number"), List.of());
+        // Map ports return new envelopes. The runtime owns the coverage of their input.
+        var map = new NestBinding.OutputStage("rename", () -> event -> List.of(Envelope.insert(event.ts(),
+                event.src(), Map.of("number", event.after().get("name")), null)));
+        var filter = new NestBinding.OutputStage("visible", () -> event ->
+                "hidden".equals(event.after().get("number")) ? List.of() : List.of(event));
+        var processor = throttled(WINDOW).withOutputTargets(List.of(target)).withOutputStages(List.of(map, filter));
+        var key = List.of("C1");
+        var root = new ChainPosition(at(1), "root-1");
+        var first = feed(processor, ROOT_ROWS, customer(1, "C1", "100").withPosition(root)).getFirst();
+        assertThat(first.positions()).containsExactlyEntriesOf(Map.of("customer", root));
+        assertThat(store.load(key).outputHistory().outputs().get(target).positions()).isEqualTo(first.positions());
+
+        assertThat(feed(processor, FROM_POLICIES, policyElement(2, "C1", "P1"))).isEmpty();
+        assertThat(feed(processor, ROOT_ROWS, customer(3, "C1", "101"))).isEmpty();
+        clock.advance(WINDOW + 1);
+        var moved = idle(processor).getFirst();
+        assertThat(moved.before()).containsEntry("number", "100");
+        assertThat(moved.positions()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                "policy", new ChainPosition(at(2), null), "customer", new ChainPosition(at(3), null)));
+        assertThat(store.load(key).outputHistory().outputs().get(target).positions()).isEqualTo(moved.positions());
+
+        clock.advance(WINDOW + 1);
+        var exit = feed(processor, ROOT_ROWS, customer(4, "C1", "hidden")).getFirst();
+        assertThat(exit.op()).isEqualTo(Op.DELETE);
+        assertThat(exit.before()).containsEntry("number", "101");
+        assertThat(exit.positions()).containsEntry("customer", new ChainPosition(at(4), null));
+        var hidden = store.load(key).outputHistory().outputs().get(target);
+        assertThat(hidden.visible()).isFalse();
+        assertThat(hidden.positions()).containsAllEntriesOf(exit.positions()).containsEntry("policy", new ChainPosition(at(2), null));
+        try (var rename = map.factory().get(); var visible = filter.factory().get()) {
+            var replay = NestOutputReplay.inspect(store.load(key), TOPOLOGY, "doc", List.of(rename, visible));
+            assertThat(replay.image()).isEmpty();
+            assertThat(replay.positions()).isEqualTo(hidden.positions());
+        }
+    }
+
+    @Test
     void onlyReleasedDocumentsAdvanceEachTargetKeyAcrossWindowsAndRestarts() throws Exception {
         var byName = new NestBinding.OutputTarget("names", "people", "name-origin",
                 List.of("name"), List.of("customer_id"));
@@ -148,6 +206,9 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         assertThat(feed(processor, ROOT_ROWS, customer(3, "C1", "102"))).isEmpty();
         var key = List.of("C1");
         var held = store.load(key);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inspect(held, TOPOLOGY, "doc", List.of()))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
         var previous = held.outputHistory().outputs();
         assertThat(previous.get(byName).values()).containsEntry("name", "100");
         assertThat(previous.get(byId).values()).containsExactlyEntriesOf(Map.of("customer_id", "C1"));
@@ -161,6 +222,10 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes))) {
             store.save(key, (RootAssembly) input.readObject());
         }
+        var replay = NestOutputReplay.inspect(store.load(key), TOPOLOGY, "doc", List.of());
+        assertThat(replay.image()).contains(changed.after());
+        assertThat(replay.positions().get("customer").order()).isEqualTo(at(3));
+        assertThat(replay.targets()).containsExactlyInAnyOrderElementsOf(destinations);
         var restarted = throttled(WINDOW).withOutputTargets(destinations);
         var deleted = feed(restarted, ROOT_ROWS, customerGone(4, "C1")).getFirst();
         assertThat(deleted.op()).isEqualTo(Op.DELETE);
@@ -214,6 +279,10 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(StateWaveSize.encode(root)))) {
             store.save(key, (RootAssembly) input.readObject());
         }
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                NestOutputReplay.inspect(store.load(key), TOPOLOGY, "doc", List.of()))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
         var restarted = throttled(0).withOutputTargets(destinations);
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> feed(restarted, ROOT_ROWS, customerGone(2, "C1")))
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
@@ -226,6 +295,10 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
     void aStoredRootWithoutHistoryCannotInventItsLastOutput() throws Exception {
         var legacy = throttled(WINDOW);
         feed(legacy, ROOT_ROWS, customer(1, "C1", "100"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                NestOutputReplay.inspect(store.load(List.of("C1")), TOPOLOGY, "doc", List.of()))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
         var selected = throttled(WINDOW).withOutputTargets(List.of(
                 new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of())));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> feed(selected, ROOT_ROWS, customer(2, "C1", "101")))
