@@ -13,6 +13,8 @@ import io.tapstate.adapters.transform.StatelessTransforms;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
@@ -506,13 +508,14 @@ class ExplicitTargetKeyIT {
         }
     }
 
-    @Test
-    void inferredNestCanCompareItsStoppedImageBeforeFirstSelection() throws Exception {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void inferredNestCanPrepareItsStoppedImageBeforeFirstSelection(boolean shared) throws Exception {
         DockerGate.require();
         RealConnectorGate.require("mysql", "mongodb-atlas");
         String database = "nest_" + UUID.randomUUID().toString().replace("-", "");
         try (var target = NetworkedMongo.start()) {
-            verifyNestedOrders(database, target.uriForThisHost(database), true, false, NestSelection.INFERRED, true);
+            verifyNestedOrders(database, target.uriForThisHost(database), true, shared, NestSelection.INFERRED, true);
         }
     }
 
@@ -632,7 +635,7 @@ class ExplicitTargetKeyIT {
             if (inferred) {
                 stopAfterConfirmedMoves(control, storage);
                 sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=999 WHERE ID=1");
-                verifyInferredNest((InProcessServer) server, storage, rows, proposed);
+                verifyInferredNest((InProcessServer) server, storage, rows, proposed, shared);
                 return;
             }
             sql.executeUpdate("UPDATE ITEMS SET ORDER_ID=2 WHERE ITEM_ID=6");
@@ -695,29 +698,58 @@ class ExplicitTargetKeyIT {
     }
 
     private static void verifyInferredNest(InProcessServer server, PreparedNativeStore storage,
-            MongoCollection<Document> rows, String proposed) throws Exception {
+            MongoCollection<Document> rows, String proposed, boolean shared) throws Exception {
         var intent = NativePipelineScopes.intent(storage, PIPELINE);
         var candidate = (PipelineResource) new DslParser().parse(proposed);
         try (var cache = MongoClients.create(storage.cacheUri())) {
             var db = cache.getDatabase(storage.cacheDatabase());
             long epoch = db.getCollection("pipeline_state").find(new Document("_id", PIPELINE)).first().getLong("epoch");
-            var position = sourceProgress(storage, false);
+            var position = sourceProgress(storage, shared);
             var roots = db.getCollection("nest_state");
             var original = roots.find().into(new ArrayList<>());
             assertThat(original).isNotEmpty();
             assertThat(server.verifyStoppedNestRows(intent, epoch, candidate)).isNotBlank();
+            var staged = new LinkedHashMap<String, byte[]>();
+            var interrupted = new IllegalStateException("interrupted first selection");
             assertThatThrownBy(() -> server.prepareStoppedNestRows(intent, epoch, candidate, (key, value) -> {
-                throw new AssertionError("inferred comparison cannot supply original emission tokens");
-            })).isInstanceOf(TapstateException.class);
+                staged.put(key, value);
+                throw interrupted;
+            })).isSameAs(interrupted);
+            assertThat(staged).hasSize(1);
+            staged.clear();
+            assertThat(server.prepareStoppedNestRows(intent, epoch, candidate,
+                    (key, value) -> assertThat(staged.put(key, value)).isNull()))
+                    .isEqualTo(io.tapstate.core.model.canonical.CanonicalHash.of(candidate));
+            var expected = new LinkedHashMap<String, ChainPosition>();
+            for (var entry : position.get(shared ? "progress" : "cursor", Document.class)
+                    .getList("sinkAckedByTable", Document.class)) {
+                var point = entry.get("position", Document.class);
+                expected.put(entry.getString("table"), new ChainPosition(
+                        new SourceOrder(point.getLong("epoch"), point.getLong("sequence")), point.getString("token")));
+            }
+            assertThat(expected.keySet()).containsExactlyInAnyOrder("ORDERS", "ITEMS");
+            var replayed = replayStoppedRoots(proposed, staged);
+            assertThat(replayed).hasSize(3);
+            var numbers = new ArrayList<Long>();
+            for (var replay : replayed.values()) {
+                assertThat(replay.positions().equals(expected)).isTrue();
+                replay.image().ifPresent(row -> numbers.add(((Number) ConvertedValue.unwrap(row.get("NUMBER"))).longValue()));
+                assertThat(replay.targets()).hasSize(2).allSatisfy(target -> {
+                    if (target.table().equals("live_ORDERS")) assertThat(target.key()).containsExactly("TENANT", "NUMBER");
+                    else assertThat(target.key()).containsExactly("ID");
+                });
+            }
+            assertThat(numbers).containsExactlyInAnyOrder(100L, 102L);
             var address = new Document("_id", "a");
             assertThat(rows.updateOne(address, new Document("$set", new Document("NUMBER", 999))).getModifiedCount()).isOne();
-            assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, candidate))
-                    .isInstanceOfSatisfying(TapstateException.class, error -> {
-                        assertThat(error.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
-                        assertThat(error.args()).containsEntry("table", "live_ORDERS");
-                    });
+            assertThatThrownBy(() -> server.prepareStoppedNestRows(intent, epoch, candidate, (key, value) -> {
+                throw new AssertionError("mismatched initial image reached the receiver");
+            })).isInstanceOfSatisfying(TapstateException.class, error -> {
+                assertThat(error.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                assertThat(error.args()).containsEntry("table", "live_ORDERS");
+            });
             assertThat(roots.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
-            assertThat(sourceProgress(storage, false)).isEqualTo(position);
+            assertThat(sourceProgress(storage, shared)).isEqualTo(position);
         }
     }
 

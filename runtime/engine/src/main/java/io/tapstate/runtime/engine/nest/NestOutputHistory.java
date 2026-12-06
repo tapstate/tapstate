@@ -150,10 +150,14 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
         return count;
     }
 
+    static NestOutputHistory initialized(Map<OutputTarget, Last> outputs) {
+        return new NestOutputHistory(VERSION, outputs);
+    }
+
     static NestOutputHistory fresh(List<OutputTarget> targets) {
         var initial = new LinkedHashMap<OutputTarget, Last>();
         for (var target : targets) initial.put(target, new Last(false, Map.of(), Map.of()));
-        return new NestOutputHistory(VERSION, initial);
+        return initialized(initial);
     }
 
     private static Last advance(OutputTarget target, Map<String, ChainPosition> positions, Envelope projected) {

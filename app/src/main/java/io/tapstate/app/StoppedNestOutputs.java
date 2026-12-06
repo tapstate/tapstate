@@ -18,14 +18,14 @@ import java.util.function.BiConsumer;
 /** Replay one root at a time with the same target identities and projection factories as the original DAG. */
 record StoppedNestOutputs(PipelineIntentScope scope, OperatorCoordinatePlan coordinates, String step,
         NestBinding.CompiledStep compiled, Map<String, ChainPosition> confirmations,
-        List<SinkPreparationStore.Input> preparations, Map<List<String>, ChainPosition> inferredPaths) {
+        List<SinkPreparationStore.Input> preparations, NestOutputReplay.InferredCutoff baseline) {
     @Override public String toString() {
         return "StoppedNestOutputs[step=" + step + ", inputs=" + confirmations.size() + "]";
     }
 
     Map<OperatorPlacement, Long> inspect(NativeStoppedTerminalRecheck.Scan scan,
             BiConsumer<String, NestOutputReplay.Stored> visitor) {
-        if (!inferredPaths.isEmpty()) throw ThreeLayerStorePort.refused();
+        if (baseline != null) throw ThreeLayerStorePort.refused();
         var expected = Set.copyOf(compiled.outputs());
         return visitRoots(scan, (key, bytes, stages) -> {
             var stored = NestOutputReplay.readStored(key, bytes, compiled.topology(), step, stages);
@@ -37,11 +37,10 @@ record StoppedNestOutputs(PipelineIntentScope scope, OperatorCoordinatePlan coor
         });
     }
 
-    Map<OperatorPlacement, Long> compareInferred(NativeStoppedTerminalRecheck.Scan scan,
-            java.util.function.Consumer<Map<String, Object>> accept) {
-        if (inferredPaths.isEmpty()) throw ThreeLayerStorePort.refused();
-        return visitRoots(scan, (key, bytes, stages) -> NestOutputReplay.inferredImage(
-                key, bytes, compiled.topology(), step, stages, inferredPaths).ifPresent(accept));
+    Map<OperatorPlacement, Long> candidates(NativeStoppedTerminalRecheck.Scan scan,
+            BiConsumer<String, NestOutputReplay.Stored> visitor) {
+        if (baseline == null) return inspect(scan, visitor);
+        return visitRoots(scan, (key, bytes, stages) -> visitor.accept(key, baseline.candidate(key, bytes, step, stages)));
     }
 
     private interface RootVisitor {

@@ -227,6 +227,37 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
     }
 
     @Test
+    void firstSelectionUsesTheVerifiedWriterCutoffAndMovesFromTheStoppedBusinessKey() throws Exception {
+        var key = List.of("C1");
+        var address = NestStateKeys.nameOf(key);
+        var original = new NestBinding.OutputTarget("names", "people", "old", List.of("customer_id"), List.of());
+        var selected = new NestBinding.OutputTarget("names", "people", "new", List.of("name"), List.of("customer_id"));
+        var compiled = new NestBinding.CompiledStep(TOPOLOGY, NestSettings.defaults(), List.of(original), List.of());
+        var aliases = Map.of("customer", "customers", "policy", "policies", "claim", "claims");
+        var cutoff = Map.of("customers", new ChainPosition(at(8), "customers-8"),
+                "policies", new ChainPosition(at(4), "policies-4"), "claims", new ChainPosition(at(3), "claims-3"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new NestOutputReplay.InferredCutoff(compiled, aliases,
+                Map.of("customers", cutoff.get("customers")))).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        var baseline = new NestOutputReplay.InferredCutoff(compiled, aliases, cutoff);
+        var first = throttled(0);
+        feed(first, ROOT_ROWS, customer(1, "C1", "100"));
+        feed(first, FROM_POLICIES, policyElement(2, "C1", "P1"));
+        var bytes = StateWaveSize.encode(store.load(key));
+        var candidate = baseline.candidate(address, bytes, "doc", List.of()).prepare(List.of(selected));
+        assertThat(store.load(key).outputHistory()).isNull();
+        var replay = NestOutputReplay.inspectStored(address, candidate, TOPOLOGY, "doc", List.of());
+        assertThat(replay.positions()).isEqualTo(cutoff);
+        assertThat(replay.targets()).containsExactly(selected);
+        store.save(key, (RootAssembly) NestStateMapStore.decodeState(TOPOLOGY.assembler().mapName(), candidate));
+        var resumed = throttled(0).withOutputTargets(List.of(selected));
+        var move = feed(resumed, ROOT_ROWS, customer(9, "C1", "101")).getFirst();
+        assertThat(move.op()).isEqualTo(Op.UPDATE);
+        assertThat(move.before()).containsEntry("name", "100").containsEntry("customer_id", "C1");
+        assertThat(move.after()).containsEntry("name", "101");
+        assertThat(feed(resumed, ROOT_ROWS, customerGone(10, "C1")).getFirst().before()).containsEntry("name", "101");
+    }
+
+    @Test
     void stoppedRootMustMatchItsAddressBeforeAnyProjection() throws Exception {
         var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of());
         var processor = throttled(0).withOutputTargets(List.of(target));

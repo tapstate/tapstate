@@ -47,8 +47,12 @@ public record NestOutputReplay(Optional<Map<String, Object>> image, Map<String, 
      */
     public static Optional<Map<String, Object>> inferredImage(String stateKey, byte[] state, NestTopology topology,
             String stream, List<TransformPort> stages, Map<List<String>, ChainPosition> confirmedByPath) {
+        return inferredImage(decode(stateKey, state, topology.assembler()), topology, stream, stages, confirmedByPath);
+    }
+
+    private static Optional<Map<String, Object>> inferredImage(RootAssembly root, NestTopology topology, String stream,
+            List<TransformPort> stages, Map<List<String>, ChainPosition> confirmedByPath) {
         var vertex = topology.assembler();
-        var root = decode(stateKey, state, vertex);
         if (root.outputHistory() != null) throw RootMoveAcks.unconfirmed(vertex);
         root.visitStoredOrders((path, order) -> {
             var confirmed = confirmedByPath.get(path);
@@ -56,6 +60,43 @@ public record NestOutputReplay(Optional<Map<String, Object>> image, Map<String, 
                     || order.compareTo(confirmed.order()) > 0) throw RootMoveAcks.unconfirmed(vertex);
         });
         return render(root, topology, stream, stages).map(Envelope::after);
+    }
+
+    /**
+     * First selection starts a new baseline at the writers' common durable cutoff. An old element's
+     * order is only a coverage check. Never attach a later token to that element's original order.
+     * The caller must keep every candidate private until all destinations have matched.
+     */
+    public static final class InferredCutoff {
+        private final NestTopology topology;
+        private final Map<List<String>, ChainPosition> byPath;
+        private final Map<String, ChainPosition> positions;
+        private final Set<NestBinding.OutputTarget> previous;
+
+        public InferredCutoff(NestBinding.CompiledStep compiled, Map<String, String> chainsByAlias,
+                Map<String, ChainPosition> confirmations) {
+            topology = compiled.topology();
+            previous = Set.copyOf(compiled.outputs());
+            var paths = new LinkedHashMap<List<String>, ChainPosition>();
+            var inputs = new LinkedHashMap<String, ChainPosition>();
+            for (var input : topology.streams()) {
+                var chain = chainsByAlias.get(input.alias());
+                var point = chain == null ? null : confirmations.get(chain);
+                if (point == null || point.order() == null || point.order().epoch() < 1
+                        || paths.put(input.pathId(), point) != null) throw RootMoveAcks.unconfirmed(topology.assembler());
+                inputs.put(chain, point);
+            }
+            if (previous.isEmpty() || !paths.containsKey(List.of())) throw RootMoveAcks.unconfirmed(topology.assembler());
+            byPath = Map.copyOf(paths);
+            positions = Map.copyOf(inputs);
+        }
+
+        public Stored candidate(String stateKey, byte[] state, String stream, List<TransformPort> stages) {
+            var vertex = topology.assembler();
+            var root = decode(stateKey, state, vertex);
+            var image = inferredImage(root, topology, stream, stages, byPath);
+            return new Stored(root, vertex, stream, new NestOutputReplay(image, positions, previous, root.rootPresent()));
+        }
     }
 
     /** A private decode of one original root. Candidate bytes have no authority to replace active state. */
@@ -86,7 +127,7 @@ public record NestOutputReplay(Optional<Map<String, Object>> image, Map<String, 
                 next.put(target, new NestOutputHistory.Last(replay.image().isPresent(), values, replay.positions()));
             }
             if (!remaining.isEmpty()) throw RootMoveAcks.unconfirmed(vertex);
-            root.outputHistory(new NestOutputHistory(root.outputHistory().version(), next));
+            root.outputHistory(NestOutputHistory.initialized(next));
             return StateWaveSize.encode(root);
         }
     }

@@ -3182,17 +3182,12 @@ final class StoreBackedDagSource implements DagSource {
             var position = coverage.confirmed(vertex.sourceId(), vertex.table());
             if (position == null || confirmations.put(vertex.stream(), position) != null) throw ThreeLayerStorePort.refused();
         }
-        var paths = new LinkedHashMap<List<String>, io.tapstate.core.event.ChainPosition>();
-        if (inferred) {
-            for (var stream : compiled.topology().streams()) {
-                var table = tables.get(stream.alias());
-                var position = table == null ? null : confirmations.get(table.name());
-                if (position == null || paths.put(stream.pathId(), position) != null) throw ThreeLayerStorePort.refused();
-            }
-            if (!paths.containsKey(List.of())) throw ThreeLayerStorePort.refused();
-        }
+        var chainsByAlias = new LinkedHashMap<String, String>();
+        if (inferred) tables.forEach((alias, table) -> chainsByAlias.put(alias, table.name()));
+        var baseline = inferred ? new io.tapstate.runtime.engine.nest.NestOutputReplay.InferredCutoff(
+                compiled, chainsByAlias, confirmations) : null;
         return new StoppedNestOutputs(scope, coordinates, step, compiled, Map.copyOf(confirmations),
-                List.copyOf(targets), Map.copyOf(paths));
+                List.copyOf(targets), baseline);
     }
 
     private static Map<String, NestBinding.CompiledStep> bindNestOutputs(
