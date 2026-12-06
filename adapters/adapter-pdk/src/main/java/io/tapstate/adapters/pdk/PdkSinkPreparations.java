@@ -74,6 +74,14 @@ public final class PdkSinkPreparations {
     SinkPreparationStore.Attempt begin(TargetTable target){return store.begin(input(target));}
     void complete(SinkPreparationStore.Attempt original,boolean created){store.complete(original,new SinkPreparationStore.Result(created));}
     void requireReady(TargetTable target){if(load(target).phase()!=SinkPreparationStore.Phase.READY)throw new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED,Map.of("pipeline",scope.pipelineId()),null);}
+    java.util.Set<String> readyTables(java.util.Collection<TargetTable> targets) {
+        var inputs = targets.stream().map(this::input).distinct().toList();
+        var ready = new java.util.HashSet<String>();
+        for (var receipt : store.loadMany(inputs)) {
+            if (receipt.phase() == SinkPreparationStore.Phase.READY) ready.add(receipt.input().key().target());
+        }
+        return ready;
+    }
     void requireReady(java.util.Collection<TargetTable> targets) {
         var inputs = targets.stream().map(this::input).distinct().filter(input -> !opening.ready.contains(input)).toList();
         if (inputs.isEmpty()) return;

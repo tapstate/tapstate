@@ -2,9 +2,20 @@ package io.tapstate.e2e;
 
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.model.IndexOptions;
+import io.tapstate.adapters.pdk.ConnectorError;
+import io.tapstate.adapters.pdk.ConnectorIntrospector;
+import io.tapstate.adapters.pdk.ConnectorRef;
+import io.tapstate.adapters.pdk.PdkSinkPort;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.spi.sink.DdlPolicy;
+import io.tapstate.spi.sink.SinkConfig;
+import io.tapstate.spi.sink.TargetField;
+import io.tapstate.spi.sink.TargetTable;
+import io.tapstate.spi.sink.WriteMode;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.testsupport.DockerGate;
 import org.bson.Document;
@@ -14,14 +25,48 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ExplicitTargetKeyIT {
     private static final String PIPELINE = "copy_by_order";
     private static final Duration BOUND = Duration.ofMinutes(2);
+
+    @Test
+    void anExistingUniqueIndexCanStillContainTheWrongBsonType() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb-atlas");
+        var jars = List.of(ConnectorJars.pathFor("mongodb-atlas"));
+        var info = new ConnectorIntrospector().introspect(jars);
+        var ref = new ConnectorRef(jars, info.className(), info.pdkApiVersion(), null, info.spec());
+        var sink = new PdkSinkPort(id -> ref);
+        String database = "types_" + UUID.randomUUID().toString().replace("-", "");
+        String uri = SharedMongo.replicaSetUrl(database);
+        var config = new SinkConfig("mongodb-atlas", Map.of("isUri", true, "uri", uri), WriteMode.UPSERT, DdlPolicy.FAIL);
+        var target = new TargetTable("orders", List.of(
+                new TargetField("tenant", "varchar", true, TapstateType.STRING),
+                new TargetField("number", "bigint", true, TapstateType.INT64)), List.of(), null, List.of("tenant", "number"));
+        try (var client = MongoClients.create(uri);
+                AutoCloseable cleanup = () -> client.getDatabase(database).drop()) {
+            var rows = client.getDatabase(database).getCollection("orders");
+            rows.createIndex(new Document("tenant", 1).append("number", 1), new IndexOptions().unique(true));
+            rows.insertMany(List.of(new Document("tenant", "A").append("number", 42L),
+                    new Document("tenant", "B").append("number", 42),
+                    new Document("tenant", "A").append("number", "42")));
+            Runnable verify = () -> sink.verifySelectedTables(config, Map.of("orders", target),
+                    Map.of("orders", proof -> assertThat(proof.provesTableWideUniqueness()).isTrue()));
+            assertThatThrownBy(verify::run).isInstanceOfSatisfying(TapstateException.class, failure ->
+                    assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED));
+            assertThat(rows.countDocuments()).isEqualTo(3);
+            rows.deleteOne(new Document("number", "42"));
+            verify.run();
+            assertThat(rows.countDocuments()).isEqualTo(2);
+        }
+    }
 
     @Test
     void anOrderedBusinessKeyMatchesExistingDocumentsThenMovesOnlyItsOwnTenant() throws Exception {

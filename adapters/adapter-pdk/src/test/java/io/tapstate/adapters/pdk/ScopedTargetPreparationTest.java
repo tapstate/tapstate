@@ -15,6 +15,29 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.*;
 
 class ScopedTargetPreparationTest {
+    @Test
+    void checksStoredKeyTypesOnceAndSkipsTheTargetQueryOnResume(@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory)
+            throws Throwable {
+        var target = new TargetTable("orders", List.of(
+                new TargetField("id", "bigint", true, io.tapstate.core.common.TapstateType.INT64),
+                new TargetField("tenant", "text", false, io.tapstate.core.common.TapstateType.STRING)),
+                List.of(), null, List.of("tenant", "id"));
+        var store = new Receipts(new ArrayList<>(), target);
+        var receipts = binding(store);
+        var calls = new ArrayList<String>();
+        try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(directory), Map.of())) {
+            connector.functions().supportExecuteCommandFunction((context, command, out) -> {
+                calls.add(command.getCommand());
+                assertThat(command.getParams().get("pipeline").toString()).contains("$tenant", "$id", "string", "int", "long");
+                out.accept(new io.tapdata.pdk.apis.entity.ExecuteResult<>().result(List.of(Map.of("invalid", List.of()))));
+            });
+            PdkSinkKeyConstraints.verifyStoredKeys(connector, List.of(target), receipts);
+            receipts.complete(receipts.begin(target), false);
+            PdkSinkKeyConstraints.verifyStoredKeys(connector, List.of(target), binding(store));
+            assertThat(calls).containsExactly("aggregate");
+        }
+    }
+
     private static final PipelineIntentScope SCOPE=new PipelineIntentScope("cluster",1,"cache","pipeline",7);
     private static final PipelineNode NODE=new PipelineNode("pipeline","sink");
     private static final WorkloadClaimFence CLAIM=new WorkloadClaimFence(new WorkloadClaimKey("cluster",WorkloadClaimType.PIPELINE_ACTUATION,"pipeline"),new WorkloadOwner("node","boot"),3,4,1);

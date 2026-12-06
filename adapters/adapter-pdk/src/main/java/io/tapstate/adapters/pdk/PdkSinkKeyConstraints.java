@@ -1,5 +1,6 @@
 package io.tapstate.adapters.pdk;
 
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.spi.sink.TargetKeyConstraints;
 import io.tapstate.spi.sink.TargetTable;
@@ -12,6 +13,36 @@ import java.util.Set;
 /** Reads the complete target catalog without relying on the portable index projection. */
 final class PdkSinkKeyConstraints {
     private PdkSinkKeyConstraints() { }
+
+    /** At first adoption only. A unique MongoDB index can contain both "42" and the integer 42. */
+    static void verifyStoredKeys(PdkConnector connector, List<TargetTable> existing,
+            PdkSinkPreparations preparations) throws Throwable {
+        if (existing.isEmpty()) return;
+        Set<String> ready = preparations == null ? Set.of() : preparations.readyTables(existing);
+        for (var target : existing) {
+            if (ready.contains(target.name())) continue;
+            var valid = new ArrayList<Map<String, Object>>();
+            for (var field : target.fields()) {
+                if (!target.matchFields().contains(field.name())) continue;
+                var allowed = switch (field.inferredType()) {
+                    case INT64 -> List.of("int", "long");
+                    case STRING -> List.of("string");
+                    case null, default -> throw new IllegalStateException("unverified match field " + field.name());
+                };
+                valid.add(Map.of("$in", List.of(Map.of("$type", "$" + field.name()), allowed)));
+            }
+            // Return only a count. The facet distinguishes a valid empty result from a missing reply.
+            var pipeline = List.of(Map.of("$match", Map.of("$expr", Map.of("$not", List.of(Map.of("$and", valid))))),
+                    Map.of("$limit", 1), Map.of("$facet", Map.of("invalid", List.of(Map.of("$count", "n")))));
+            var rows = PdkIdentityIndexes.execute(connector, "aggregate",
+                    Map.of("collection", target.name(), "pipeline", pipeline));
+            if (rows.size() != 1 || !(rows.getFirst().get("invalid") instanceof List<?> invalid) || !invalid.isEmpty()) {
+                throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                        Map.of("connector", connector.connectorId(), "table", target.name(),
+                                "detail", "cannot verify stored BSON types for match_fields " + target.matchFields()), null);
+            }
+        }
+    }
 
     /** Check all selected existing collections before preparation can clear or index any collection. */
     static Set<String> checkExisting(PdkConnector connector, Map<String, TargetTable> targets,

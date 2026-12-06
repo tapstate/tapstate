@@ -216,24 +216,26 @@ public final class PdkSinkPort implements SinkPort {
     /** Verify selected keys on existing tables before performing any full-load preparation. */
     public void prepare(SinkConfig config, Map<String, TargetTable> targets,
             Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys) {
-        prepare(config, targets, selectedKeys, java.util.Set.of(), false);
+        prepare(config, targets, selectedKeys, java.util.Set.of(), PreparationPass.COMPLETE);
     }
 
     /** Creates and verifies missing selected tables; leaves all existing data in place. */
     public java.util.Set<String> verifySelectedTables(SinkConfig config, Map<String, TargetTable> targets,
             Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys) {
-        return prepare(config, targets, selectedKeys, java.util.Set.of(), true);
+        return prepare(config, targets, selectedKeys, java.util.Set.of(), PreparationPass.VERIFY);
     }
 
     /** A table created during cross-sink verification must never subsequently be treated as due for a clear. */
     public void finishVerifiedPreparation(SinkConfig config, Map<String, TargetTable> targets,
             Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys, java.util.Set<String> created) {
-        prepare(config, targets, selectedKeys, created, false);
+        prepare(config, targets, selectedKeys, created, PreparationPass.FINISH);
     }
+
+    private enum PreparationPass { COMPLETE, VERIFY, FINISH }
 
     private java.util.Set<String> prepare(SinkConfig config, Map<String, TargetTable> targets,
             Map<String, java.util.function.Consumer<TargetKeyConstraints>> selectedKeys,
-            java.util.Set<String> alreadyPrepared, boolean verifyOnly) {
+            java.util.Set<String> alreadyPrepared, PreparationPass pass) {
         requireInputs(config);requireActive();
         requireDeferredSupport(config, targets);
         ConnectorRef ref = provisioner.resolve(config.connectorId());
@@ -253,13 +255,20 @@ public final class PdkSinkPort implements SinkPort {
                 PdkTargetIdentityPlanner.requireSame(config, plannedIdentities, identities);
                 var missing = selectedKeys.isEmpty() ? java.util.Set.<String>of()
                         : PdkSinkKeyConstraints.checkExisting(connector, targets, selectedKeys);
+                if (pass != PreparationPass.FINISH && !selectedKeys.isEmpty()
+                        && !(config.fullLoad() && config.onFullLoad() == io.tapstate.spi.sink.OnFullLoad.CLEAR)) {
+                    var existing = selectedKeys.keySet().stream().map(targets::get)
+                            .filter(target -> target.matchFields() != null && !missing.contains(target.name()))
+                            .distinct().toList();
+                    PdkSinkKeyConstraints.verifyStoredKeys(connector, existing, preparations);
+                }
                 if (!missing.isEmpty()) {
                     for (var identity : identities.values()) {
                         if (missing.contains(identity.target().name())) prepareTable(connector, preparation, identity.target(), true);
                     }
                     PdkSinkKeyConstraints.checkCatalogs(connector, targets, selectedKeys, missing::contains);
                 }
-                if (verifyOnly) return missing;
+                if (pass == PreparationPass.VERIFY) return missing;
                 for (var identity : identities.values()) {
                     var target = identity.target();
                     if (!missing.contains(target.name()) && !alreadyPrepared.contains(target.name())) {

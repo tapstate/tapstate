@@ -30,6 +30,22 @@ class PdkSinkKeyConstraintsTest {
             List.of(new TargetIndex(List.of("owner"), true)));
 
     @Test
+    void refusesAnIncompatibleExistingKeyOrAnIncompleteTypeCheck(@TempDir Path directory) {
+        var target = new TargetTable("orders", TARGET.fields(), TARGET.indexes(), null, List.of("id"));
+        try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(directory), Map.of())) {
+            for (var result : List.of(List.of(), List.of(Map.of("invalid", List.of(Map.of("n", 1)))), List.of(Map.of()))) {
+                connector.functions().supportExecuteCommandFunction((context, command, out) ->
+                        out.accept(new ExecuteResult<>().result(result)));
+                assertThatThrownBy(() -> PdkSinkKeyConstraints.verifyStoredKeys(connector, List.of(target), null))
+                        .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                            assertThat(failure.args()).containsEntry("table", "orders");
+                        });
+            }
+        }
+    }
+
+    @Test
     void requestsTheCompleteCollectionCatalogThroughTheExistingCommand(@TempDir Path directory) throws Throwable {
         var rows = catalog(Map.of(), List.of(index("_id_", Map.of("_id", 1), Map.of())));
         try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(directory), Map.of())) {
