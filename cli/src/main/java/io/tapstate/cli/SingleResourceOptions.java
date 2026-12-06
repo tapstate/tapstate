@@ -16,7 +16,7 @@ abstract class SingleResourceOptions {
     boolean nonInteractive;
 
     @Option(names = "--type", paramLabel = "TYPE",
-            description = "Transform type: filter, map, js, union, nest or join.")
+            description = "Transform type: filter, map, unwind, js, union, nest or join.")
     String type;
 
     @Option(names = {"-c", "--connector"}, paramLabel = "ID",
