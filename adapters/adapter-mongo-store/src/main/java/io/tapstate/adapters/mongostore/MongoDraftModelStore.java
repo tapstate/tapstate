@@ -435,12 +435,12 @@ final class MongoDraftModelStore implements DraftModelStore {
         var projection = new Document("editModel.rule", 1).append("calculation", 1).append("cacheScope", 1);
         try {
             return access(true, session -> {
-                var head = current(session, pipelineId).orElse(null);
-                if (head != null && (head.revision() > revision || head.retired() && head.revision() == revision)) {
-                    return Claim.SUPERSEDED;
-                }
                 Document row;
                 try {
+                    var head = claimHead(session, pipelineId);
+                    if (head != null && (head.revision() > revision || head.retired() && head.revision() == revision)) {
+                        return Claim.SUPERSEDED;
+                    }
                     row = rows.findOneAndUpdate(session, identity, List.of(new Document("$set", set)),
                             new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER).projection(projection));
                 } catch (com.mongodb.MongoWriteException conflict) {
@@ -457,6 +457,19 @@ final class MongoDraftModelStore implements DraftModelStore {
             // before reporting READY so retirement cannot remove a model still stamped with an old revision.
             return Claim.BUSY;
         }
+    }
+
+    private Refresh claimHead(ClientSession session, String pipeline) {
+        if (cache != null) return current(session, pipeline).orElse(null);
+        // Legacy transactions have no CACHE admission fence. Write the same key as retirement
+        // even for a candidate whose saved generation has not arrived yet.
+        var key = new Document("_id", scope("editHead", pipeline));
+        var previous = rows.findOneAndUpdate(session, key, new Document("$inc", new Document("cleanupPage", 1L)),
+                new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.BEFORE));
+        if (previous != null) return readHead(previous, pipeline).refresh();
+        // The temporary lock must never become a visible generation.
+        rows.deleteOne(session, key);
+        return null;
     }
 
     private static Document missing(String field) {
@@ -495,8 +508,10 @@ final class MongoDraftModelStore implements DraftModelStore {
 
     @Override public boolean complete(String pipeline, Snapshot model, UUID attempt, String stateJson) {
         var values = new Document("editModel", body(model));
-        // A checkpoint is expendable. Leave room for the public snapshot and MongoDB's BSON envelope.
-        if (stateJson != null && ((long) model.modelJson().length() + stateJson.length()) * 3 < 15L * 1024 * 1024) {
+        int available = publicationBudget(pipeline, model);
+        // A checkpoint is expendable. Reserve its BSON field overhead before adding the payload.
+        if (stateJson != null && (long) stateJson.length() * 3 + STAGE_OVERHEAD <= available
+                && ((long) model.modelJson().length() + stateJson.length()) * 3 < 15L * 1024 * 1024) {
             values.append("editStageV1", stateJson);
         }
         var change = new Document("$set", values).append("$unset", new Document("calculation", ""))
@@ -508,7 +523,26 @@ final class MongoDraftModelStore implements DraftModelStore {
         return access(true, session -> rows.deleteOne(session, held(pipeline, id, attempt)).getDeletedCount() == 1);
     }
 
+    private static final int STAGE_OVERHEAD = MongoConnectionDiagnostic.bsonSize(new Document("editStageV1", ""))
+            - MongoConnectionDiagnostic.bsonSize(new Document());
+
+    // Include the fields added by READY before accepting a snapshot that later reads will reuse.
+    // Size only the metadata on the common path. BSON strings need at most three bytes per UTF-16 unit.
+    private int publicationBudget(String pipeline, Snapshot model) {
+        var envelope = new Document("_id", key(pipeline, model.modelId()))
+                .append("editModel", body(model).append("model", ""))
+                .append("completedAt", new Date()).append("editRevision", 1L)
+                .append("lastPublication", new UUID(0, 0).toString());
+        int remaining = 16 * 1024 * 1024 - MongoConnectionDiagnostic.bsonSize(cache == null ? envelope : cache.stamp(envelope));
+        long upper = (long) model.modelJson().length() * 3;
+        if (upper <= remaining) return remaining - (int) upper;
+        int bytes = model.modelJson().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        if (bytes > remaining) throw new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", pipeline), null);
+        return remaining - bytes;
+    }
+
     @Override public void put(String pipelineId, Snapshot model) {
+        publicationBudget(pipelineId, model);
         Document key = key(pipelineId, model.modelId());
         var body = body(model);
         var expected = new Document("_id", key).append("editModel", body);

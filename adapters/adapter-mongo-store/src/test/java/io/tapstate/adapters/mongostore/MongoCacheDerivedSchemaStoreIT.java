@@ -279,6 +279,63 @@ class MongoCacheDerivedSchemaStoreIT {
         });
     }
 
+    @Test void completionReservesRoomForPublicationBeforeMakingTheModelReusable() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var head = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            assertThat(store.begin("orders", null, head)).isTrue();
+            var sample = new DraftModelStore.Snapshot("1".repeat(64), "target", "orders", "archive", "b".repeat(64), 1, "{}");
+            var attempt = UUID.randomUUID();
+            assertThat(store.claim("orders", 1, sample.modelId(), attempt, Duration.ofMinutes(1))).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(store.complete("orders", sample, attempt)).isTrue();
+            var row = f.rows().find(new Document("_id.id", sample.modelId())).first();
+            int space = 16 * 1024 * 1024 - MongoConnectionDiagnostic.bsonSize(row);
+            var huge = new DraftModelStore.Snapshot("2".repeat(64), "target", "orders", "archive",
+                    sample.inputFingerprint(), 1, "\"" + "a".repeat(space - 1) + "\"");
+            assertThat(store.claim("orders", 1, huge.modelId(), attempt, Duration.ofMinutes(1))).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertCode(() -> store.complete("orders", huge, attempt), IoError.DOCUMENT_TOO_LARGE);
+            assertThat(store.release("orders", huge.modelId(), attempt)).isTrue();
+            assertThat(store.existing("orders", Set.of(huge.modelId()))).isEmpty();
+            var fits = new DraftModelStore.Snapshot("3".repeat(64), "target", "orders", "archive",
+                    sample.inputFingerprint(), 1, huge.modelJson().substring(0, space - 256) + "\"");
+            assertThat(store.claim("orders", 1, fits.modelId(), attempt, Duration.ofMinutes(1))).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(store.complete("orders", fits, attempt, "optional")).isTrue();
+            var ready = new Progress(new Output("target", "archive", "orders"), fits.inputFingerprint(),
+                    UUID.randomUUID(), Phase.READY, fits.modelId(), null, null);
+            assertThat(store.recordProgress("orders", head, null, ready)).isTrue();
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void legacyClaimCannotInsertBehindRetirement(boolean hasHead) {
+        withFixture(f -> {
+            var store = new MongoDraftModelStore(f.client, f.rows());
+            if (hasHead) assertThat(store.begin("orders", null, new Refresh(1, UUID.randomUUID(), "a".repeat(64)))).isTrue();
+            var retired = new java.util.concurrent.atomic.AtomicBoolean();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    if (event.getCommandName().equalsIgnoreCase("findAndModify") && retired.compareAndSet(false, true)) {
+                        store.retire("orders", 1);
+                        store.pruneProgress("orders");
+                    }
+                }
+            };
+            try (var observed = client(listener)) {
+                var rows = observed.getDatabase(f.database.getName()).getCollection(f.rows().getNamespace().getCollectionName());
+                var candidate = new MongoDraftModelStore(observed, rows);
+                var result = candidate.claim("orders", 1, "2".repeat(64), UUID.randomUUID(), Duration.ofMinutes(1));
+                assertThat(retired).isTrue();
+                assertThat(store.current("orders")).contains(Refresh.retired(1));
+                assertThat(result).isEqualTo(DraftModelStore.Claim.SUPERSEDED);
+                assertThat(f.rows().countDocuments(new Document("_id.kind", "editModel"))).isZero();
+                assertThat(candidate.claim("orders", 2, "2".repeat(64), UUID.randomUUID(), Duration.ofMinutes(1)))
+                        .isEqualTo(DraftModelStore.Claim.ACQUIRED);
+                assertThat(store.current("orders")).contains(Refresh.retired(1));
+            }
+        });
+    }
+
     @Test void reusedReadyClaimSurvivesCleanupOfItsOriginalRevision() {
         withFixture(f -> {
             var store = f.domain.draftModels(BUSINESS, ACTIVE);
