@@ -630,7 +630,7 @@ class ExplicitTargetKeyIT {
             if (projected) sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=107 WHERE ID=2");
             sql.executeUpdate("DELETE FROM ORDERS WHERE ID=3");
             if (server instanceof InProcessServer local) {
-                verifyStoppedNestOutput(onlineStoppedRoots(local, storage, peer, pipeline, shared), rows, peer);
+                verifyStoppedNestOutput(onlineStoppedRoots(local, storage, rows, peer, pipeline, shared), rows, peer);
                 resumeNestedOrders(control, storage, workspace, rows, peer, projected, shared, number);
             } else if (inferredPeer) {
                 // Process-backed leases are local to the server JVM. Only acquire a timed
@@ -719,7 +719,7 @@ class ExplicitTargetKeyIT {
     }
 
     private static List<NestOutputReplay> onlineStoppedRoots(InProcessServer server, PreparedNativeStore storage,
-            MongoCollection<Document> peer, String pipeline, boolean shared) throws Exception {
+            MongoCollection<Document> business, MongoCollection<Document> peer, String pipeline, boolean shared) throws Exception {
         var intent = NativePipelineScopes.intent(storage, PIPELINE);
         var root = OperatorMapCoordinates.nest(intent.scope(), storage.cacheDatabase(), "assembled", List.of(),
                 OperatorMapCoordinates.NestMap.STATE, null);
@@ -820,6 +820,18 @@ class ExplicitTargetKeyIT {
                     } else assertThat(previous.targets()).contains(target);
                 });
             });
+            // The first writer still matches on TENANT and NUMBER. Its inferred ID participates in conflict ordering.
+            var original = business.find(new Document("ID", 2)).first();
+            var address = new Document("_id", original.get("_id"));
+            try {
+                assertThat(business.updateOne(address, new Document("$set", new Document("ID", 99)))
+                        .getModifiedCount()).isOne();
+                assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, candidate))
+                        .isInstanceOfSatisfying(TapstateException.class, error ->
+                                assertThat(error.args()).containsEntry("table", "live_ORDERS"));
+            } finally {
+                business.replaceOne(address, original);
+            }
             var first = peer.find(new Document("ID", 2)).first();
             var second = peer.find(new Document("ID", 3)).first();
             swapBusinessKeys(peer, first, second);

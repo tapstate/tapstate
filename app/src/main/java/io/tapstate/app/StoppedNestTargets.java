@@ -19,7 +19,6 @@ import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ConnectionConfig;
 import io.tapstate.spi.store.OperatorPlacement;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -99,12 +98,11 @@ final class StoppedNestTargets implements AutoCloseable {
                 var hash = CanonicalHash.of(resource);
                 var target = candidates.get(output.node());
                 var proposed = target.writeKey();
-                var fields = new LinkedHashSet<>(output.key());
-                fields.addAll(proposed);
+                var fields = StoppedKeyPairs.historyColumns(output, proposed);
                 PdkValidationReads.Metadata metadata;
                 var probe = resources.admitRead(false, NativeValidationPdkRows.rowReadBytes(connector));
                 try (probe; var read = PdkValidationReads.inspect(connection, connector, hash, output.table(),
-                        List.copyOf(fields), PdkValidationReads.ModelScope.STRUCTURAL, guard,
+                        fields, PdkValidationReads.ModelScope.STRUCTURAL, guard,
                         probe.queryExecutor(), probe.decodeExecutor(), StoppedKeyPairs.LIMITS)) {
                     probe.retain(read, read.workersExited(), CompletableFuture.allOf(
                             read.rowsReleased().toCompletableFuture(), read.cleanupCompleted().toCompletableFuture()));

@@ -21,7 +21,7 @@ final class StoppedKeyPairs implements AutoCloseable {
     private final NestBinding.OutputTarget target;
     private final ValidationKeyBinding original;
     private final ValidationKeyBinding proposed;
-    private final List<ValidationKeyBinding.Component> projection;
+    private final ValidationKeyBinding history;
     private final ValidationSortedRows expected;
     private final Runnable guard;
 
@@ -34,8 +34,10 @@ final class StoppedKeyPairs implements AutoCloseable {
         var fields = ValidationKeyMetadata.describe(model).fields();
         original = binding(fields, target.key());
         proposed = binding(fields, candidate);
-        projection = Stream.concat(original.components().stream(), proposed.components().stream()).distinct().toList();
-        if (projection.size() > ValidationKey.MAX_COMPONENTS) throw mismatch();
+        // A later CDC move uses the other unique columns from this same before image for ordering.
+        var columns = historyColumns(target, candidate);
+        if (columns.size() > ValidationKey.MAX_COMPONENTS) throw mismatch();
+        history = binding(fields, columns);
         expected = new ValidationSortedRows(row -> key(original, row), LIMITS, guard, chunkBytes);
     }
 
@@ -50,11 +52,15 @@ final class StoppedKeyPairs implements AutoCloseable {
         return new ValidationKeyBinding(target.node(), components, Set.of(), LIMITS);
     }
 
-    List<ValidationKeyBinding.Component> projection() { return projection; }
+    static List<String> historyColumns(NestBinding.OutputTarget target, List<String> candidate) {
+        return Stream.of(target.key(), candidate, target.conflicts()).flatMap(List::stream).distinct().toList();
+    }
+
+    List<ValidationKeyBinding.Component> projection() { return history.components(); }
 
     void accept(Map<String, Object> image) {
         var selected = new LinkedHashMap<String, Object>();
-        for (var component : projection) {
+        for (var component : projection()) {
             var name = component.path().getFirst();
             selected.put(name, ConvertedValue.unwrap(image.get(name)));
         }
@@ -68,8 +74,9 @@ final class StoppedKeyPairs implements AutoCloseable {
             for (var next = expected.next(); next.isPresent(); next = expected.next()) {
                 try (var before = next.orElseThrow(); var after = actual.next().orElseThrow(this::mismatch)) {
                     var oldKey = key(original, before.values());
-                    if (oldKey.equals(previous) || !oldKey.equals(key(original, after.values()))
-                            || !key(proposed, before.values()).equals(key(proposed, after.values()))) throw mismatch();
+                    if (oldKey.equals(previous) || !key(history, before.values()).equals(key(history, after.values()))) {
+                        throw mismatch();
+                    }
                     previous = oldKey;
                     candidates.append(before.values());
                 }
