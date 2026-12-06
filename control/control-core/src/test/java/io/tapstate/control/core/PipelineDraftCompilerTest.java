@@ -30,6 +30,159 @@ class PipelineDraftCompilerTest {
     private final PipelineDraftCompiler compiler = new PipelineDraftCompiler();
 
     @Test
+    void twoRelationsCanReadTheSameTableWithDifferentPreprocessingAndAnUnfinishedDestination() {
+        var template = wizardDraft();
+        var first = template.wizard().related().getFirst();
+        var second = new PipelineDraft.Related("other", first.parentId(), first.sourceId(), first.table(),
+                first.relation(), List.of(new PipelineDraft.Transform("otherMap", "map", Map.of("external_id", "$id"))));
+        var unfinished = new PipelineDraft.Related("unfinished", first.parentId(), null, null,
+                first.relation(), List.of());
+        var draft = withWizard(template, template.wizard().root(), List.of(first, second, unfinished), List.of(), null);
+        var left = compiler.compileWizardRelationModel(draft, first.id());
+        var right = compiler.compileWizardRelationModel(draft, second.id());
+        assertThat(left.outputs()).containsExactly(FromRef.literal(first.id() + "__pre"));
+        assertThat(right.outputs()).containsExactly(FromRef.literal(second.id() + "__pre"));
+        assertThat(left.pipeline().transforms()).hasSize(1);
+        assertThat(right.pipeline().transforms()).hasSize(1);
+        var leftMap = (Step.Inline) left.pipeline().transforms().getFirst();
+        var rightMap = (Step.Inline) right.pipeline().transforms().getFirst();
+        assertThat(leftMap.from()).isEqualTo(rightMap.from());
+        assertThat(leftMap.body()).isNotEqualTo(rightMap.body());
+        assertThat(right.pipeline().serve()).isNull();
+    }
+
+    @Test
+    void wizardTargetUsesThePublishedNestAndGlobalTransformsEvenBeforeChoosingADestinationConnection() {
+        var draft = wizardDraft();
+        var wizard = draft.wizard();
+        var published = compiler.compile(draft);
+        var output = new PipelineDraft.Output("atlas", Map.of("table", "customer_archive"));
+        var edit = withWizard(draft, wizard.root(), wizard.related(), wizard.transforms(), output);
+        var branch = compiler.compileWizardTargetModel(edit);
+        assertThat(branch.pipeline().transforms()).isEqualTo(published.transforms());
+        assertThat(branch.pipeline().sources()).isEqualTo(published.sources());
+        assertThat(branch.outputs()).containsExactly(FromRef.literal(published.transforms().getLast().id()));
+        assertThat(TableRename.apply(wizard.root().table(), branch.rename())).isEqualTo("customer_archive");
+        assertThat(branch.pipeline().serve()).isNull();
+    }
+
+    @Test
+    void selectedBranchesEnforceTerminalCardinalityBeforeExpandingRepeatedEdges() {
+        var source = new PipelineDraft.Node("s", "source", "mysql", "orders", Map.of(), Map.of());
+        var view = new PipelineDraft.Node("v", "view", null, null, Map.of(), Map.of("viewId", "published"));
+        var target = new PipelineDraft.Node("t", "target", "mongo", "archive", Map.of(), Map.of());
+        var edges = List.of(new PipelineDraft.Edge("read", "s", "v"), new PipelineDraft.Edge("write", "v", "t"));
+        var viewport = new PipelineDraft.Viewport(0, 0, 1);
+        var valid = dagDraft(new PipelineDraft.Graph(List.of(source, view, target), edges, viewport));
+        assertThat(compiler.compileGraphModelBranch(valid, "t").outputs()).containsExactly(FromRef.literal("mysql.orders"));
+        assertThat(PipelineDraftCompiler.matchesViewNode(valid, "v", "published")).isTrue();
+        assertThat(PipelineDraftCompiler.matchesViewNode(valid, "s", "published")).isFalse();
+        assertThat(PipelineDraftCompiler.matchesViewNode(valid, "unknown", "published")).isFalse();
+        assertThat(PipelineDraftCompiler.matchesViewNode(valid, "v", "v")).isFalse();
+        for (String type : List.of("view", "target")) {
+            var repeated = new PipelineDraft.Node("v", type, null, null, Map.of(), Map.of());
+            var doubled = new java.util.ArrayList<>(edges);
+            doubled.add(new PipelineDraft.Edge("duplicate", "s", "v"));
+            var invalid = dagDraft(new PipelineDraft.Graph(List.of(source, repeated, target), doubled, viewport));
+            assertThatThrownBy(() -> compiler.compileGraphModelBranch(invalid, "t"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(type);
+            assertThat(compiler.compileGraphModelBranch(invalid, "s").outputs()).containsExactly(FromRef.literal("mysql.orders"));
+        }
+    }
+
+    @Test
+    void cachedTargetsCannotBeExpandedAgainThroughASiblingInput() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "mysql", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("first", "target", null, null, Map.of(), Map.of()),
+                new PipelineDraft.Node("second", "target", null, null, Map.of(), Map.of()),
+                new PipelineDraft.Node("end", "union", null, null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("1", "s", "first"), new PipelineDraft.Edge("2", "first", "end"),
+                        new PipelineDraft.Edge("3", "first", "second"), new PipelineDraft.Edge("4", "first", "second"),
+                        new PipelineDraft.Edge("5", "second", "end")), new PipelineDraft.Viewport(0, 0, 1));
+        assertThatThrownBy(() -> compiler.compileGraphModelBranch(dagDraft(graph), "end"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("more than one target");
+    }
+
+    @Test
+    void wizardModelLimitsApplyToTheChosenPathOnly() {
+        var template = wizardDraft();
+        var wizard = template.wizard();
+        var longChain = java.util.stream.IntStream.range(0, 129).mapToObj(i ->
+                new PipelineDraft.Transform("step" + i, "filter", Map.of("expr", "true"))).toList();
+        var root = new PipelineDraft.Root("orders", "crm", "orders", List.of("id"), longChain);
+        var draft = withWizard(template, root, wizard.related(), List.of(), wizard.output());
+        assertThatThrownBy(() -> compiler.compileWizardRelationModel(draft, "orders")).hasMessageContaining("depth");
+        assertThatThrownBy(() -> compiler.compileWizardTargetModel(draft)).hasMessageContaining("depth");
+        assertThat(compiler.compileWizardRelationModel(draft, "claim").outputs()).isNotEmpty();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"db.orders", "hist.orders"})
+    void rejectsDottedStepsThatCanResolveToRawSourceTables(String stepId) {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "db", "orders", Map.of(), Map.of("sourceAlias", "hist")),
+                new PipelineDraft.Node("filtered", "filter", null, null,
+                        Map.of("expr", "id > 0"), Map.of("stepId", stepId)),
+                new PipelineDraft.Node("combined", "union", null, null,
+                        Map.of("from", List.of(stepId)), Map.of())),
+                List.of(new PipelineDraft.Edge("link", "s", "filtered")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = dagDraft(graph);
+        assertThatThrownBy(() -> compiler.compile(draft)).hasMessageContaining("conflicts").hasMessageContaining(stepId);
+        assertThatThrownBy(() -> compiler.compileGraphModelBranch(draft, "combined"))
+                .hasMessageContaining("conflicts").hasMessageContaining(stepId);
+        assertThat(compiler.compileGraphModelBranch(draft, "s").outputs()).containsExactly(FromRef.literal("hist.orders"));
+    }
+
+    @Test
+    void connectedTableWinsOverUnrelatedPhysicalSourceAlias() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("a", "source", "db", "orders", Map.of(), Map.of("sourceAlias", "hist")),
+                new PipelineDraft.Node("b", "source", "crm", "db", Map.of(), Map.of()),
+                new PipelineDraft.Node("combined", "union", null, null,
+                        Map.of("from", List.of("db")), Map.of())),
+                List.of(new PipelineDraft.Edge("link", "b", "combined")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = dagDraft(graph);
+        var selected = compiler.compileGraphModelBranch(draft, "combined").pipeline();
+        for (var pipeline : List.of(compiler.compile(draft), selected)) {
+            assertThat(pipeline.transforms().getFirst().from()).isEqualTo(FromClause.list(FromRef.literal("crm.db")));
+        }
+        assertThat(selected.sourceBindings()).containsExactly("crm");
+    }
+
+    @Test
+    void modelBranchKeepsExplicitSourcesOutsideTheCanvasWalk() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("h", "source", "archive_db", "archive", Map.of(), Map.of("sourceAlias", "history")),
+                new PipelineDraft.Node("unused", "source", "other", "people", Map.of(), Map.of()),
+                new PipelineDraft.Node("combined", "union", null, null,
+                        Map.of("from", List.of("crm.orders", "history.archive")), Map.of())),
+                List.of(new PipelineDraft.Edge("link", "s", "combined")), new PipelineDraft.Viewport(0, 0, 1));
+        var branch = compiler.compileGraphModelBranch(dagDraft(graph), "combined");
+        assertThat(branch.pipeline().sourceBindings()).containsExactly("crm", "history");
+        assertThat(branch.pipeline().sourceIds()).containsExactly("crm", "archive_db");
+    }
+
+    @Test
+    void modelBranchKeepsTheTargetTableMappingWithoutCompilingAnUnfinishedSibling() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("orders", "source", "mysql", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("archive", "target", null, "orders_archive", Map.of(), Map.of()),
+                new PipelineDraft.Node("unready", "source", "other", null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("copy", "orders", "archive"),
+                        new PipelineDraft.Edge("unfinished", "gone", "unready")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        var draft = dagDraft(graph);
+        var selected = compiler.compileGraphModelBranch(draft, "archive");
+        assertThat(selected.outputs()).containsExactly(FromRef.literal("mysql.orders"));
+        assertThat(selected.pipeline().sourceBindings()).containsExactly("mysql");
+        assertThat(TableRename.apply("orders", selected.rename())).isEqualTo("orders_archive");
+        assertThat(selected.pipeline().serve()).isNull();
+        assertThatThrownBy(() -> compiler.compile(draft)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void compilesWizardTreeWithStableAliasesAndRecursiveShapes() {
         PipelineDraft draft = wizardDraft();
 

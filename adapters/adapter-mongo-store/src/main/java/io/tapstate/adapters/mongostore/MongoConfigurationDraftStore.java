@@ -48,8 +48,16 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
     private final MongoConfigurationArtifactStore artifacts;
     private final EncryptedDraftCodec codec;
 
+    private final ModelWatchTiming watchTiming;
+
     MongoConfigurationDraftStore(MongoClient client, MongoDatabase database, SourceConfigCipherProvider ciphers,
             MongoConfigurationArtifactStore artifacts) {
+        this(client, database, ciphers, artifacts, ModelWatchTiming.DEFAULT);
+    }
+
+    MongoConfigurationDraftStore(MongoClient client, MongoDatabase database, SourceConfigCipherProvider ciphers,
+            MongoConfigurationArtifactStore artifacts, ModelWatchTiming watchTiming) {
+        this.watchTiming = watchTiming;
         this.client = Objects.requireNonNull(client, "client");
         this.database = Objects.requireNonNull(database, "database");
         this.drafts = SystemCollections.CONFIG_PIPELINE_DRAFTS.on(database).withReadConcern(ReadConcern.MAJORITY)
@@ -73,6 +81,19 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
                 while (cursor.hasNext()) codec.verify(cursor.next());
             }
         });
+    }
+
+    @Override public io.tapstate.spi.store.SchemaStore.PublicationFeed watchSourceDefinitions() {
+        return MongoSchemaPublicationFeed.definitions(SystemCollections.SOURCES.on(database), watchTiming);
+    }
+
+    @Override public RevisionFeed watchRevisions() {
+        return new MongoDraftRevisionFeed(drafts, watchTiming);
+    }
+
+    @Override public Optional<Long> deletedRevision(String id) {
+        return transaction(session -> Optional.ofNullable(drafts.find(session,
+                new Document("_id", id).append(DELETED, true)).first()).map(codec::tombstoneRevision));
     }
 
     @Override public Optional<PipelineDraft> get(String id) {

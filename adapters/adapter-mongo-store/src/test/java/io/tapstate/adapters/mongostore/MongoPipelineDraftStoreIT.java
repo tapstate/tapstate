@@ -109,7 +109,16 @@ class MongoPipelineDraftStoreIT {
             assertThat(store.get("orders").orElseThrow().revision()).isEqualTo(2);
 
             assertThat(store.delete("orders", 1)).isEqualTo(PipelineDraftMutation.REVISION_CONFLICT);
-            assertThat(store.delete("orders", 2)).isEqualTo(PipelineDraftMutation.DELETED);
+            try (var feed = store.watchRevisions()) {
+                assertThat(feed.poll()).hasSize(2);
+                assertThat(store.delete("orders", 2)).isEqualTo(PipelineDraftMutation.DELETED);
+                var notices = feed.poll();
+                for (int poll = 0; notices.isEmpty() && poll < 10; poll++) notices = feed.poll();
+                assertThat(notices).singleElement().satisfies(notice -> {
+                    assertThat(notice.pipelineId()).isEqualTo("orders");
+                    assertThat(notice.deleted()).isTrue();
+                });
+            }
             assertThat(store.delete("orders", 2)).isEqualTo(PipelineDraftMutation.NOT_FOUND);
             assertThat(store.list()).extracting(PipelineDraft::pipelineId).containsExactly("customers");
 
