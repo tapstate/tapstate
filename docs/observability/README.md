@@ -486,6 +486,12 @@ publisher, reset counter, expired sample, and measured zero from collapsing into
 
 ### Resume after editing the match fields
 
+If validation reports `target-namespace-not-proven-distinct`, check the final
+collection names after applying each sync node's rename rules. Two MongoDB
+connection strings can reach the same replica set through different hosts.
+Use distinct collection names or specify distinct databases for collections
+with the same name. This check also covers a peer using its inferred key.
+
 `TS0480050` identifies the sync node and final table whose ordered match fields
 changed. Startup checks the whole target list before opening writers. Adding,
 removing or reordering fields can change which document an update will find.

@@ -195,6 +195,15 @@ class SchemaRefreshAllNodesTest {
                         assertThat(failure.path()).isEqualTo("selected.live_orders.match_fields"));
         var independent = parser.parse(definition.replace("orders: live_orders", "orders: archive_orders"));
         assertThat(apply.planDraftPublication("alice", independent).artifacts()).hasSize(1);
+        // One replica set can be reached through entirely different seed lists or DNS aliases.
+        for (String alias : List.of("mongodb://c/orders", "mongodb://c")) {
+            store.artifacts().save(parser.parse(target.replace("id: views", "id: peer")
+                    .replace("uri: u", "uri: '" + alias + "'")));
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.planDraftPublication("alice", pipeline))
+                    .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, failure ->
+                            assertThat(failure.path()).isEqualTo("selected.live_orders.match_fields"));
+            assertThat(apply.planDraftPublication("alice", independent).artifacts()).hasSize(1);
+        }
         store.artifacts().save(parser.parse(target.replace("id: views", "id: peer")
                 .replace("uri: u", "uri: 'mongodb://b/other'")));
         assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);

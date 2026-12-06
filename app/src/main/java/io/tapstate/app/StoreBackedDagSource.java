@@ -893,7 +893,7 @@ final class StoreBackedDagSource implements DagSource {
                 var selected = serve.sync().stream().filter(SyncElement::hasMatchFields).findFirst().orElseThrow();
                 throw MatchFieldsRules.unavailableOutput(syncNodeId(selected), null, names.unresolved().getFirst().code());
             }
-            for (var output : captured.sharedOutputTargets(names.outputs())) {
+            for (var output : captured.possibleMatchCollisions(names.outputs())) {
                 shared.computeIfAbsent(output.element(), ignored -> new HashSet<>()).add(output.table());
             }
         }
@@ -921,7 +921,7 @@ final class StoreBackedDagSource implements DagSource {
                 }
                 // Row identity on one stream cannot prove uniqueness over another stream's rows.
                 if (shared.getOrDefault(node, Set.of()).contains(table)) {
-                    throw MatchFieldsRules.unavailableOutput(node, table, "multiple-writers-for-target");
+                    throw MatchFieldsRules.unavailableOutput(node, table, "target-namespace-not-proven-distinct");
                 }
                 if (!seen.add(table)) throw MatchFieldsRules.unavailableOutput(node, table, "cross-stream-uniqueness-unproven");
                 if (plan.diagnostic() != null) throw MatchFieldsRules.unavailableOutput(node, table, plan.diagnostic());
@@ -4770,6 +4770,33 @@ final class StoreBackedDagSource implements DagSource {
             result.put(identity, new PipelineOutputNames.NestMeasurement(key));
         }
         return result;
+    }
+
+    // Disjoint seed lists can name members of the same replica set. A matching writer needs
+    // proof of distinct namespaces, even when a catalog metric would attribute them separately.
+    private Set<PipelineOutputNames.Output> possibleMatchCollisions(List<PipelineOutputNames.Output> outputs) {
+        var databases = new HashMap<String, Optional<String>>();
+        var collisions = new HashSet<PipelineOutputNames.Output>();
+        var byTable = outputs.stream().collect(java.util.stream.Collectors.groupingBy(PipelineOutputNames.Output::table));
+        for (var peers : byTable.values()) {
+            if (peers.size() == 1) continue;
+            var owners = new HashMap<String, PipelineOutputNames.Output>();
+            for (var output : peers) {
+                var database = databases.computeIfAbsent(output.connection(), id -> artifacts().get(id)
+                        .filter(SourceResource.class::isInstance).map(SourceResource.class::cast)
+                        .map(MongoDestination::from).map(MongoDestination::database));
+                if (database.isEmpty()) {
+                    collisions.addAll(peers);
+                    break;
+                }
+                var previous = owners.putIfAbsent(database.get(), output);
+                if (previous != null) {
+                    collisions.add(previous);
+                    collisions.add(output);
+                }
+            }
+        }
+        return collisions;
     }
 
     private Set<PipelineOutputNames.Output> sharedOutputTargets(List<PipelineOutputNames.Output> outputs) {
