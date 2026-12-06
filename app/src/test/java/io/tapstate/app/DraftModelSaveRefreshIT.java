@@ -665,6 +665,44 @@ class DraftModelSaveRefreshIT {
         }
     }
 
+    @Test void aLiveDerivationKeepsBothItsSlotAndItsModelPastTheOriginalLease() throws Exception {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_renewal"),
+                null, Duration.ofSeconds(5), "draft-renewal-it"));
+                var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            connection.verify();
+            var models = new MongoStorePort(connection, "draft_renewal_state").draftModels();
+            var started = new java.util.concurrent.CountDownLatch(1);
+            var finish = new java.util.concurrent.CountDownLatch(1);
+            var calls = new AtomicInteger();
+            var plan = new PlannedOutput(new DraftModelStore.Output("target", "archive", "orders"), "a".repeat(64), null, () -> {
+                if (calls.incrementAndGet() == 1) {
+                    started.countDown();
+                    try {
+                        if (!finish.await(15, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("no release");
+                    } catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
+                }
+                return "{}";
+            });
+            var lease = Duration.ofSeconds(2);
+            var refresh = new io.tapstate.control.core.DraftModelRefresh(models, ignored -> List.of(plan), Clock.systemUTC(), lease);
+            var draft = draft(1, "orders");
+            var first = executor.submit(() -> refresh.refresh(draft));
+            try {
+                assertThat(started.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                var head = models.current("sync").orElseThrow();
+                var initial = models.progress("sync", head, Set.of()).getFirst();
+                Thread.sleep(lease.plusMillis(300));
+                assertThat(models.claim("sync", 1, plan.modelId(), java.util.UUID.randomUUID(), lease))
+                        .isEqualTo(DraftModelStore.Claim.BUSY);
+                assertThat(models.progress("sync", head, Set.of()).getFirst().version()).isNotEqualTo(initial.version());
+                assertThat(refresh.refresh(draft)).isNotNull();
+            } finally { finish.countDown(); }
+            assertThat(first.get(10, java.util.concurrent.TimeUnit.SECONDS)).isNull();
+            assertThat(models.readNodes("sync", 1, Set.of("target")).orElseThrow().models()).containsOnlyKeys(plan.modelId());
+            assertThat(calls).hasValue(1);
+        }
+    }
+
     @Test void oversizedTableSummaryFailsOnceAndKeepsItsMembers() throws Exception {
         try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_summary_limit"),
                 null, Duration.ofSeconds(5), "draft-summary-limit-it"))) {

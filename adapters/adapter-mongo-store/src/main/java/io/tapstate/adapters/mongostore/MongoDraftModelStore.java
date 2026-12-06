@@ -480,6 +480,14 @@ final class MongoDraftModelStore implements DraftModelStore {
         return filter;
     }
 
+    @Override public boolean renew(String pipeline, String id, UUID attempt, java.time.Duration lease) {
+        if (lease.toMillis() < 1) throw new IllegalArgumentException("positive model lease required");
+        var until = new Document("$add", List.of("$$NOW", lease.toMillis()));
+        var update = new Document("$set", new Document("calculation.until", until));
+        return access(true, session -> rows.updateOne(session, held(pipeline, id, attempt), List.of(update))
+                .getMatchedCount() == 1);
+    }
+
     @Override public boolean complete(String pipeline, Snapshot model, UUID attempt) {
         return complete(pipeline, model, attempt, null);
     }

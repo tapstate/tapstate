@@ -11,17 +11,25 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /** Candidate queries, saved refreshes and previews compete for the same immutable output only on a cache miss. */
 final class DraftModelComputation {
-    private static final Duration LEASE = Duration.ofMinutes(2);
+    static final Duration LEASE = Duration.ofMinutes(2);
     record Result(Phase phase, Snapshot snapshot, String diagnostic) {}
 
     static Result run(DraftModelStore store, String pipeline, long revision, PlannedOutput plan, Supplier<Map<String, Snapshot>> inputs) {
+        return run(store, pipeline, revision, plan, inputs, LEASE, () -> true);
+    }
+
+    static Result run(DraftModelStore store, String pipeline, long revision, PlannedOutput plan,
+            Supplier<Map<String, Snapshot>> inputs, Duration lease, BooleanSupplier renewSlot) {
         var id = plan.modelId();
         var attempt = UUID.randomUUID();
-        var claim = store.claim(pipeline, revision, id, attempt, LEASE);
+        var claim = store.claim(pipeline, revision, id, attempt, lease);
         if (claim == DraftModelStore.Claim.SUPERSEDED) return new Result(Phase.BLOCKED, null, "draft-revision-superseded");
         if (claim == DraftModelStore.Claim.READY) {
             var model = store.get(pipeline, Set.of(id)).get(id);
@@ -29,6 +37,40 @@ final class DraftModelComputation {
         }
         if (claim != DraftModelStore.Claim.ACQUIRED) return new Result(Phase.DERIVING, null, null);
 
+        try (var renewal = new Renewal(lease, () -> store.renew(pipeline, id, attempt, lease) && renewSlot.getAsBoolean())) {
+            return derive(store, pipeline, plan, inputs, attempt);
+        }
+    }
+
+    // No store traffic for short derivations. Closing waits for an in-flight progress CAS so the
+    // caller publishes against its final version. A lost claim cannot be recreated by renewal.
+    private static final class Renewal implements AutoCloseable {
+        private final CountDownLatch stopped = new CountDownLatch(1);
+
+        Renewal(Duration lease, BooleanSupplier renew) {
+            Thread.ofVirtual().name("draft-model-renewal").start(() -> {
+                try {
+                    while (!stopped.await(lease.toMillis() / 3, TimeUnit.MILLISECONDS)) {
+                        synchronized (this) {
+                            if (stopped.getCount() == 0 || !renew.getAsBoolean()) return;
+                        }
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                } catch (RuntimeException unavailable) {
+                    // Completion still checks ownership. A competing worker can recover an expired lease.
+                    System.getLogger(DraftModelComputation.class.getName()).log(System.Logger.Level.WARNING,
+                            "Draft model renewal failed: " + DraftModelRefresh.failureCode(unavailable));
+                }
+            });
+        }
+
+        @Override public synchronized void close() { stopped.countDown(); }
+    }
+
+    private static Result derive(DraftModelStore store, String pipeline, PlannedOutput plan,
+            Supplier<Map<String, Snapshot>> inputs, UUID attempt) {
+        var id = plan.modelId();
         // A store failure propagates so a recovered worker can retry after expiry.
         var members = plan.members().isEmpty() ? Map.<String, Snapshot>of() : inputs.get();
         Snapshot model;
