@@ -316,7 +316,7 @@ final class StoreBackedDagSource implements DagSource {
         StoreBackedDagSource captured = new StoreBackedDagSource(
                 storePort, sinkWriterBinder, nestSettings, storeReachability, sourcePlacement, snapshot,
                 requireMarkedStore, members, parallelismBudget, records, models::modelForBinding, boundedLoads, CapturedStartGuard.NONE, initialReceipts);
-        captured.requireVerifiedMatchPlan(pipeline);
+        captured.requireVerifiedMatchPlan(pipeline, pass);
         captured.requireDiscovered(pipeline);
         Map<String, String> sinkConnectors = captured.sinkConnectors(pipelineId);
         connectorInputs.accept(Set.copyOf(sinkConnectors.values()), inspection.connectorHashes());
@@ -427,21 +427,35 @@ final class StoreBackedDagSource implements DagSource {
     public void validateStart(String pipelineId) {
         PipelineResource pipeline = PipelineInlining.inline(
                 StoredArtifacts.requirePipeline(artifacts(), pipelineId), artifacts());
-        requireVerifiedMatchPlan(pipeline);
+        requireVerifiedMatchPlan(pipeline, null);
         requireDiscovered(pipeline);
     }
 
     /** Refuse an explicit key before capture or model recording can start under an inferred key. */
-    private void requireVerifiedMatchPlan(PipelineResource pipeline) {
-        if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null) {
-            for (SyncElement element : serve.sync()) {
-                if (element.hasMatchFields()) {
-                    validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs));
-                    throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
-                            Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
-                }
-            }
+    private void requireVerifiedMatchPlan(PipelineResource pipeline, PipelineConvergencePass pass) {
+        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return;
+        var selection = serve.sync().stream().filter(SyncElement::hasMatchFields).findFirst();
+        if (selection.isEmpty()) return;
+
+        validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs));
+        var element = selection.orElseThrow();
+        // An intent changes on every stop/start. The original preparation roster binds the
+        // ordered keys across intents. A cleared generation cannot prove that earlier cutoff.
+        if (pass == null || pass.scope().stateGeneration() != 1 || !supportsSelectedKeys(pipeline, serve, element)) {
+            throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
+                    Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
         }
+    }
+
+    private boolean supportsSelectedKeys(PipelineResource pipeline, ServeBlock.Inline serve, SyncElement element) {
+        if (pipeline.sources().size() != 1 || pipeline.view() != null || serve.sync().size() != 1) return false;
+        if (!(pipeline.sources().getFirst() instanceof io.tapstate.core.model.SourceRef.Spec ref) || ref.srs()) return false;
+        if (ddl(element.ddl()) != DdlPolicy.FAIL || writeMode(element.writeMode()) != WriteMode.UPSERT) return false;
+        String connector = StoredArtifacts.requireSource(artifacts(), element.source()).connector();
+        if (!Set.of("mongodb", "mongodb-atlas").contains(connector)) return false;
+        return pipeline.transforms() == null || pipeline.transforms().stream().allMatch(step ->
+                step instanceof Step.Inline inline && (inline.body() instanceof TransformBody.MapProjection
+                        || inline.body() instanceof TransformBody.Filter));
     }
 
     /**
@@ -1154,7 +1168,7 @@ final class StoreBackedDagSource implements DagSource {
     }
     private Function<ExecutionFence,PlannedDag> plannedTopology(
             String pipelineId,PipelineResource pipeline,boolean freshFullLoad,PreparedOperators operators) {
-        requireVerifiedMatchPlan(pipeline);
+        if (operators == null) requireVerifiedMatchPlan(pipeline, null);
         // Expanded before anything reads the blocks, so every later step - target resolution included -
         // sees one shape rather than having to know a reference from a body.
         Map<String, SourceVertex> sourceVertices = sourceVertices(pipeline);
