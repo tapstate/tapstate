@@ -430,7 +430,7 @@ public final class PipelineDraftCompiler {
         List<Embed> result = new ArrayList<>();
         for (PipelineDraft.Related related : children.getOrDefault(parentId, List.of())) {
             PipelineDraft.Relation relation = related.relation();
-            if (relation.shape().holdsRows() && relation.arrayKey().isEmpty()) {
+            if (relation.shape().holdsRows() && relation.arrayKey().isEmpty() && relation.key().isEmpty()) {
                 throw new IllegalArgumentException(shapeName(relation) + " relation requires an array key");
             }
             if (!relation.shape().hasPath() && relation.path() != null
@@ -469,7 +469,7 @@ public final class PipelineDraftCompiler {
                 }
             }
             List<String> key = relation.key().isEmpty() ? null : relation.key();
-            List<String> arrayKey = relation.shape().holdsRows() ? relation.arrayKey() : null;
+            List<String> arrayKey = relation.arrayKey().isEmpty() ? null : relation.arrayKey();
             EmbedAs shape = switch (relation.shape()) {
                 case FLAT -> EmbedAs.FLAT;
                 case OBJECT -> EmbedAs.OBJECT;
