@@ -156,6 +156,30 @@ class JsOutputAnalysisTest {
         assertThat(replay.retainedRowFields()).isEmpty();
     }
 
+    @Test void emittedRowsWithoutAnAfterImageCannotProveAKey() {
+        var input = io.tapstate.core.event.Envelope.insert(1L, "orders", Map.of("id", 7L, "vip", true), null);
+        for (String condition : List.of("r.op === 'i'", "r.after.vip")) {
+            String script = "function process(r){if(r.after){if (" + condition + ") return {before:r.before};} return r;}";
+            var actual = StatelessTransforms.js(script).transform(input);
+            assertThat(actual).hasSize(1);
+            assertThat(actual.getFirst().after()).isNull();
+            var result = io.tapstate.core.dsl.JsNodeModel.derive(script, ROW, OLD, JsOutputAnalysis::analyze);
+            assertThat(result.operations().get(Case.INSERT).output().maxEmissions()).isOne();
+            assertThat(result.retainedRowFields()).isEmpty();
+            assertThat(result.rows().sometimesAbsent()).isTrue();
+            assertThat(result.rows().fields()).containsKey("id");
+        }
+        var onlyMissing = io.tapstate.core.dsl.JsNodeModel.derive(
+                "function process(r,c){c.emit({before:r.before}); return null;}", ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(onlyMissing.rows().sometimesAbsent()).isTrue();
+        assertThat(onlyMissing.rows().fields()).isEmpty();
+        var dropped = io.tapstate.core.dsl.JsNodeModel.derive(
+                "function process(r){if(r.op === 'i') return null; return r;}", ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(dropped.operations().get(Case.INSERT).output().maxEmissions()).isZero();
+        assertThat(dropped.rows().sometimesAbsent()).isFalse();
+        assertThat(dropped.retainedRowFields()).contains("id");
+    }
+
     @Test void opaqueCallsAndExcessPathsDoNotBecomeInputIdentity() {
         var problems = List.of("function process(r,c){helper(r);return r;}",
                 "function process(r,c){" + "if(r.after.vip){r.after.v=true;}".repeat(8) + "return r;}");

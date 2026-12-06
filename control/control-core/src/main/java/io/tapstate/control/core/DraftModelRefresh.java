@@ -27,7 +27,7 @@ import java.util.function.Supplier;
 /** Materializes saved outputs; a valid immutable model can be shared even after an edit is undone. */
 public final class DraftModelRefresh {
     public enum ModelRule {
-        ORDERED_KEYS(2), JAVASCRIPT(3);
+        ORDERED_KEYS(2), JAVASCRIPT(4);
 
         private final int version;
         ModelRule(int version) { this.version = version; }

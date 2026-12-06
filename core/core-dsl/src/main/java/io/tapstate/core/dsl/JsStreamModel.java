@@ -47,7 +47,7 @@ final class JsStreamModel {
                 case NON_NULL -> NodeModelEvidence.Nullability.NON_NULL;
                 case MAY_BE_NULL -> NodeModelEvidence.Nullability.MAY_BE_NULL;
             };
-            boolean required = field.presence() == JsNodeModel.Presence.REQUIRED;
+            boolean required = !rows.sometimesAbsent() && field.presence() == JsNodeModel.Presence.REQUIRED;
             fields.put(name, new NodeModelEvidence.Field(field.type(), nullability,
                     required ? NodeModelEvidence.Presence.REQUIRED : NodeModelEvidence.Presence.CONDITIONAL,
                     original == null ? null : original.origin()));
@@ -58,14 +58,15 @@ final class JsStreamModel {
                 if (origin != null) origins.put(name, origin);
             }
         });
-        var reason = !derived.complete() || rows != null && rows.additionalFieldsUnknown() ? NodeModelEvidence.Reason.JS_PARTIAL
+        boolean partial = !derived.complete() || rows != null && (rows.sometimesAbsent() || rows.additionalFieldsUnknown());
+        var reason = partial ? NodeModelEvidence.Reason.JS_PARTIAL
                 : rows == null ? NodeModelEvidence.Reason.JS_NO_ROWS : input.uncertainty();
         var evidence = new NodeModelEvidence(fields, NodeModelEvidence.project(input.identities(), retained),
                 reason, Map.of(node, exits));
         boolean expanded = derived.operations().values().stream().anyMatch(result ->
                 result.output() != null && result.output().maxEmissions() > 1);
         var preservedValues = new java.util.LinkedHashSet<String>();
-        if (rows != null) rows.fields().forEach((name, field) -> {
+        if (rows != null && !rows.sometimesAbsent()) rows.fields().forEach((name, field) -> {
             if (new JsNodeModel.Slot(JsNodeModel.Role.AFTER, name).equals(field.retainedInput())
                     && upstream.unchangedFields().contains(name)) preservedValues.add(name);
         });
