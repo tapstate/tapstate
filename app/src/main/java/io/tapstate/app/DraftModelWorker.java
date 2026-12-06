@@ -9,7 +9,10 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Clock;
 import java.time.Instant;
-import java.util.LinkedHashMap;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.TreeSet;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
@@ -21,11 +24,17 @@ final class DraftModelWorker implements AutoCloseable {
     private final StorePort store;
     private final Function<PipelineDraft, List<DraftModelRefresh.PlannedOutput>> planner;
     private final Clock clock;
-    private final Map<String, Instant> due = new LinkedHashMap<>();
+    // A failing pipeline retains one deadline, never a slot in the bounded save inbox.
+    private record Retry(String pipeline, Instant due) {}
+    private final LinkedHashSet<String> inbox = new LinkedHashSet<>();
+    private final Map<String, Retry> scheduled = new HashMap<>();
+    private final TreeSet<Retry> retries = new TreeSet<>(Comparator.comparing(Retry::due).thenComparing(Retry::pipeline));
+    private boolean lastWasRetry;
     private volatile boolean closed;
     private final DraftSourceDependencies sources = new DraftSourceDependencies();
     private Thread watcher;
     private Thread discoveries;
+    private Thread definitions;
     private Thread worker;
     private Thread expiry;
 
@@ -37,7 +46,10 @@ final class DraftModelWorker implements AutoCloseable {
 
     void start() {
         watcher = Thread.ofVirtual().name("draft-model-saves").start(() -> watch("draft revisions", this::followSaves));
-        discoveries = Thread.ofVirtual().name("draft-source-discoveries").start(() -> watch("source discoveries", this::followDiscoveries));
+        discoveries = Thread.ofVirtual().name("draft-source-discoveries").start(() ->
+                watch("source discoveries", () -> followSources(store.schemas().watchPublications())));
+        definitions = Thread.ofVirtual().name("draft-source-definitions").start(() ->
+                watch("source definitions", () -> followSources(store.drafts().watchSourceDefinitions())));
         worker = Thread.ofVirtual().name("draft-model-derive").start(this::work);
         expiry = Thread.ofVirtual().name("draft-model-expiry").start(this::expire);
     }
@@ -76,8 +88,8 @@ final class DraftModelWorker implements AutoCloseable {
         }
     }
 
-    private void followDiscoveries() throws InterruptedException {
-        try (var feed = store.schemas().watchPublications()) {
+    private void followSources(io.tapstate.spi.store.SchemaStore.PublicationFeed feed) throws InterruptedException {
+        try (feed) {
             // Subscribe first. Existing definitions cover a missed event, new drafts register before reading schemas.
             for (var id : sources.pipelines()) enqueue(id);
             while (!closed) {
@@ -87,11 +99,13 @@ final class DraftModelWorker implements AutoCloseable {
     }
 
     private void enqueue(String id) throws InterruptedException {
-        synchronized (due) {
-            while (!closed && !due.containsKey(id) && due.size() >= CAPACITY) due.wait();
+        synchronized (inbox) {
+            while (!closed && !inbox.contains(id) && inbox.size() >= CAPACITY) inbox.wait();
             if (!closed) {
-                due.put(id, Instant.MIN);
-                due.notifyAll();
+                var retry = scheduled.remove(id);
+                if (retry != null) retries.remove(retry);
+                inbox.add(id);
+                inbox.notifyAll();
             }
         }
     }
@@ -164,27 +178,37 @@ final class DraftModelWorker implements AutoCloseable {
     }
 
     private void schedule(String id, Instant retry) {
-        synchronized (due) {
-            due.merge(id, retry, (earlier, later) -> earlier.isBefore(later) ? earlier : later);
-            due.notifyAll();
+        synchronized (inbox) {
+            if (inbox.contains(id)) return;
+            var previous = scheduled.get(id);
+            if (previous != null && !retry.isBefore(previous.due())) return;
+            if (previous != null) retries.remove(previous);
+            var next = new Retry(id, retry);
+            scheduled.put(id, next);
+            retries.add(next);
+            inbox.notifyAll();
         }
     }
 
     private String take(boolean moreCleanup) throws InterruptedException {
-        synchronized (due) {
+        synchronized (inbox) {
             while (!closed) {
-                var first = due.entrySet().stream().min(Map.Entry.comparingByValue()).orElse(null);
-                if (moreCleanup && (first == null || first.getValue().isAfter(clock.instant()))) return null;
-                if (first == null) {
-                    due.wait();
-                } else if (!first.getValue().isAfter(clock.instant())) {
-                    String id = first.getKey();
-                    due.remove(id);
-                    due.notifyAll();
-                    return id;
-                } else {
-                    due.wait(Math.max(1, first.getValue().toEpochMilli() - clock.millis()));
+                var first = retries.isEmpty() ? null : retries.first();
+                if (first != null && !first.due().isAfter(clock.instant()) && (inbox.isEmpty() || !lastWasRetry)) {
+                    lastWasRetry = true;
+                    retries.removeFirst();
+                    scheduled.remove(first.pipeline());
+                    return first.pipeline();
                 }
+                if (!inbox.isEmpty()) {
+                    lastWasRetry = false;
+                    String id = inbox.removeFirst();
+                    inbox.notifyAll();
+                    return id;
+                }
+                if (moreCleanup) return null;
+                if (first == null) inbox.wait();
+                else inbox.wait(Math.max(1, first.due().toEpochMilli() - clock.millis()));
             }
             return null;
         }
@@ -198,8 +222,9 @@ final class DraftModelWorker implements AutoCloseable {
         closed = true;
         if (watcher != null) watcher.interrupt();
         if (discoveries != null) discoveries.interrupt();
+        if (definitions != null) definitions.interrupt();
         if (worker != null) worker.interrupt();
         if (expiry != null) expiry.interrupt();
-        synchronized (due) { due.notifyAll(); }
+        synchronized (inbox) { inbox.notifyAll(); }
     }
 }

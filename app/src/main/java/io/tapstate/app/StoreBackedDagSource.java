@@ -738,7 +738,7 @@ final class StoreBackedDagSource implements DagSource {
 
     private record StreamModelPlan(Output output, String fingerprint, String diagnostic,
             Supplier<DraftModelInputs.Materialized> derive, String physicalId, List<String> sourceTables, ModelRule rule,
-            SourceVertex firstKeylessSource, String producer, StageCheckpoint checkpoint) {
+            SourceVertex firstKeylessSource, String producer, String logicalStream, StageCheckpoint checkpoint) {
         PlannedOutput forEditor(DraftModelInputs inputs) {
             var plan = new PlannedOutput(output, fingerprint, diagnostic, derive == null ? null : () -> {
                 var actual = derive.get();
@@ -746,7 +746,7 @@ final class StoreBackedDagSource implements DagSource {
                 var target = new TargetTable(output.table(), table.fields(), table.indexes(), table.unwindIdentity());
                 return DraftModelInputs.render(target, actual.output().evidence(), physicalId, sourceTables);
             }, List.of(), rule, checkpoint);
-            if (producer != null && checkpoint != null) inputs.checkpoints.register(producer, output.stream(), fingerprint, plan.modelId());
+            if (producer != null && checkpoint != null) inputs.checkpoints.register(producer, logicalStream, fingerprint, plan.modelId());
             return plan;
         }
     }
@@ -767,13 +767,20 @@ final class StoreBackedDagSource implements DagSource {
         var streams = new LinkedHashSet<String>();
         for (var ref : branch.outputs()) graph.collect(ref, streams, new HashSet<>());
         var names = outputModelsWithoutColumns(pipeline, graph.vertices, streams);
-        streams = new LinkedHashSet<>(landing(pipeline.id(), streams, names, graph.forwardedStreams));
+        var landedBy = new LinkedHashMap<String, String>();
+        streams = new LinkedHashSet<>(landing(pipeline.id(), streams, names, graph.forwardedStreams, landedBy));
         var owners = sourceIdByTable(pipeline, graph.vertices, graph.assemblies);
         var sources = capturedSources(graph.vertices, ignored -> null);
         var bindings = Set.copyOf(pipeline.sourceBindings());
         var edit = NodeModelDerivation.prepareEdit(pipeline, sources, bindings);
         var lineage = edit.streamPaths(branch.outputs());
-        var terminals = edit.projectedInputs(branch.outputs());
+        // A second disconnected use of a connection can change a compiler-generated
+        // binding. Only qualified streams need the binding to disambiguate inputs.
+        Function<String, String> producerName = id -> {
+            var source = graph.vertices.get(id);
+            return source == null ? id : draftSourceName(source);
+        };
+        var terminals = edit.projectedInputs(branch.outputs(), producerName);
         var fingerprints = new HashMap<String, String>();
         var logical = new HashMap<String, String>();
         var flowInputs = new HashMap<String, Function<Set<String>, List<List<String>>>>();
@@ -781,7 +788,7 @@ final class StoreBackedDagSource implements DagSource {
         for (Step step : pipeline.transforms()) {
             Step definition = step;
             if (step instanceof Step.Inline inline && inline.from() instanceof FromClause.Flow flow) {
-                flowInputs.put(step.id(), edit.projectedInputs(flow.refs()));
+                flowInputs.put(step.id(), edit.projectedInputs(flow.refs(), producerName));
                 // Hash the body once, including large scripts; the per-stream wiring is added below.
                 definition = Step.inline(step.id(), FromClause.list(FromRef.literal("input")), inline.body(),
                         inline.execution(), inline.experimental());
@@ -801,9 +808,11 @@ final class StoreBackedDagSource implements DagSource {
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Js) scripts.add(step.id());
         }
         var result = new ArrayList<StreamModelPlan>();
-        for (String stream : streams) {
-            var tableName = TargetModelResolver.renameForStream(stream, names.get(stream), branch.rename(), owners).name();
-            var output = new Output(node, tableName, stream);
+        for (String arriving : streams) {
+            // Use the logical Nest stream for model derivation, and the arriving stream for sink routing.
+            String stream = landedBy.getOrDefault(arriving, arriving);
+            var tableName = TargetModelResolver.renameForStream(arriving, names.get(arriving), branch.rename(), owners).name();
+            var output = new Output(node, tableName, arriving);
             if (requestedTable != null && !requestedTable.equals(output.table())) continue;
             var path = lineage.apply(stream);
             var dependencies = path.dependencies();
@@ -824,7 +833,7 @@ final class StoreBackedDagSource implements DagSource {
                 String table = SourceSchemaCopy.nodeId(source.artifactId(), source.table());
                 sourceTables.add(table);
                 String identity = fingerprints.computeIfAbsent(id, key -> inputs.physicalFingerprint(source.sourceId(), source.artifactId(), source.table()));
-                physical.put(source.sourceId() + "." + source.table(), identity);
+                physical.put(draftSourceName(source), identity);
                 var captured = inputs.table(source.sourceId(), source.artifactId(), source.table());
                 missing |= captured == null;
                 if (firstKeyless == null && captured != null && captured.primaryKey().isEmpty()) firstKeyless = source;
@@ -886,14 +895,19 @@ final class StoreBackedDagSource implements DagSource {
                     if (produced == null) throw previewRefused("stream output schema unavailable");
                     var target = targetAfterSteps(base, direct == null, original, produced.columns());
                     return new DraftModelInputs.Materialized(target == null ? base : target, produced);
-                }), physicalId, List.copyOf(sourceTables), rule, firstKeyless, terminalStep, checkpoint));
+                }), physicalId, List.copyOf(sourceTables), rule, firstKeyless, terminalStep, stream, checkpoint));
         }
         if (streams.isEmpty() || !unresolved.isEmpty()) {
             String diagnostic = unresolved.isEmpty() ? "unresolved-output" : unresolved.getFirst().code();
             result.add(new StreamModelPlan(new Output(node, null, null), CanonicalHash.ofText(diagnostic), diagnostic,
-                    null, null, List.of(), ModelRule.ORDERED_KEYS, null, null, null));
+                    null, null, List.of(), ModelRule.ORDERED_KEYS, null, null, null, null));
         }
         return new StreamModelPlans(List.copyOf(result), names, owners);
+    }
+
+    private static String draftSourceName(SourceVertex source) {
+        String name = source.stream().equals(source.table()) ? source.artifactId() : source.sourceId();
+        return name + "." + source.table();
     }
 
     /** Checks captured producer evidence before a definition is written; target constraints belong to start. */
@@ -980,7 +994,7 @@ final class StoreBackedDagSource implements DagSource {
         var restored = new HashMap<String, NodeModelDerivation.StreamOutput>();
         edit.assemblyRowInputs(assembly).forEach((step, key) -> {
             var source = vertices.get(key);
-            String name = source.sourceId() + "." + source.table();
+            String name = draftSourceName(source);
             var singleton = Map.of(name, physical.get(name));
             String fingerprint = CanonicalHash.ofText(JsonWriter.write(singleton));
             var output = List.<FromRef>of(FromRef.literal(step));
@@ -1813,7 +1827,9 @@ final class StoreBackedDagSource implements DagSource {
             try {
                 addSourceVertices(pipeline, ref, skipUndiscovered, vertices, failures, editTerminal);
             } catch (TapstateException unavailable) {
-                if (failures == null) throw unavailable;
+                // A transient read failure must reach the worker retry loop, not become a
+                // durable model diagnostic for a draft whose inputs have not changed.
+                if (failures == null || editTerminal != null && unavailable.code() == IoError.STORE_UNAVAILABLE) throw unavailable;
                 failures.computeIfAbsent(binding, ignored -> new ArrayList<>()).add(unavailable);
             }
         }
@@ -3627,8 +3643,12 @@ final class StoreBackedDagSource implements DagSource {
      */
     private static Set<String> landing(String pipelineId, Set<String> streams, Map<String, TargetTable> targets,
             Map<String, Set<String>> passedOn) {
+        return landing(pipelineId, streams, targets, passedOn, new LinkedHashMap<>());
+    }
+
+    private static Set<String> landing(String pipelineId, Set<String> streams, Map<String, TargetTable> targets,
+            Map<String, Set<String>> passedOn, Map<String, String> landedBy) {
         Set<String> landing = new LinkedHashSet<>(streams);
-        Map<String, String> landedBy = new LinkedHashMap<>();
         for (String stream : streams) {
             TargetTable target = targets.get(stream);
             if (target == null || !passedOn.containsKey(stream)) {

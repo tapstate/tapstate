@@ -39,8 +39,15 @@ final class DraftModelPlanner {
             compile = compiler.prepareGraphModelBranches(draft);
         } else {
             var wizard = draft.wizard();
-            String target = wizard.output() == null ? null : PipelineDraftCompiler.wizardSyncId(wizard.output().config());
-            compile = id -> id.equals(target) ? compiler.compileWizardTargetModel(draft) : compiler.compileWizardRelationModel(draft, id);
+            String target = PipelineDraftCompiler.wizardModelTarget(wizard);
+            compile = id -> {
+                if (!id.equals(target)) return compiler.compileWizardRelationModel(draft, id);
+                if (wizard.root() != null && id.equals(wizard.root().id())
+                        || wizard.related().stream().anyMatch(child -> id.equals(child.id()))) {
+                    throw new IllegalArgumentException("duplicate wizard output identity");
+                }
+                return compiler.compileWizardTargetModel(draft);
+            };
         }
 
         var result = new ArrayList<PlannedOutput>();

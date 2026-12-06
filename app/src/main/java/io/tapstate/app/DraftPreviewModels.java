@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.control.core.DraftNodeModels;
+import io.tapstate.control.core.PipelineDraftCompiler;
 import io.tapstate.control.core.PipelineDraftCompiler.ModelBranch;
 import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.core.common.TapstateException;
@@ -45,6 +46,9 @@ record DraftPreviewModels(List<DraftNodeModels.Item> outputs, Map<String, List<S
             sync = serve.sync().getFirst();
             rename = sync.rename();
         } else if (selected.view() instanceof ViewBlock.Inline view) {
+            if (!PipelineDraftCompiler.matchesViewNode(draft, selection.nodeId(), outputId)) {
+                throw refused("draft node and preview view differ");
+            }
             refs = List.of(view.from());
             viewKey = List.of(view.primaryKey());
         } else {

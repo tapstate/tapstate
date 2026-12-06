@@ -18,9 +18,7 @@ final class DraftSourceDependencies {
             draft.graph().nodes().stream().filter(node -> "source".equals(node.type()))
                     .map(PipelineDraft.Node::sourceId).forEach(next::add);
         } else if (draft != null) {
-            var wizard = draft.wizard();
-            if (wizard.root() != null) next.add(wizard.root().sourceId());
-            wizard.related().forEach(relation -> next.add(relation.sourceId()));
+            next.addAll(io.tapstate.control.core.PipelineDraftCompiler.wizardModelSources(draft.wizard()));
         }
         next.removeIf(source -> source == null || source.isBlank());
         var previous = byPipeline.getOrDefault(pipeline, Set.of());

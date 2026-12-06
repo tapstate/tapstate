@@ -36,7 +36,7 @@ class DraftModelSaveRefreshIT {
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"));
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"", "maxPoolSize=2&waitQueueTimeoutMS=4000", "maxPoolSize=1&timeoutMS=5000"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"", "maxPoolSize=3&waitQueueTimeoutMS=4000", "maxPoolSize=2&waitQueueTimeoutMS=4000", "maxPoolSize=1&timeoutMS=5000"})
     void sameShapeSourceSwapRefreshesOnlyTheAffectedBranchWithoutAQuery(String options) throws Exception {
         String database = "draft_models_" + java.util.UUID.randomUUID().toString().replace("-", "");
         String uri = MONGO.getReplicaSetUrl(database);
@@ -312,6 +312,144 @@ class DraftModelSaveRefreshIT {
                         new PipelineDraft.Edge("filter-target", "filter", "target")), new PipelineDraft.Viewport(0, 0, 1));
         return new PipelineDraft("sync", 1, revision, PipelineDraft.Mode.DAG, "sync", null, graph, null, null, null,
                 null, Instant.EPOCH, Instant.EPOCH.plusSeconds(revision), "author");
+    }
+
+    @Test void forwardedNestKeepsItsArrivingStreamAndDownstreamProjection() {
+        var store = new InMemoryStorePort();
+        seed(store, "salesdb", List.of("orders"));
+        var planner = new DraftModelPlanner(store);
+        var ids = new java.util.HashSet<String>();
+        for (var name : List.of("external_id", "changed_id")) {
+            var nodes = List.of(
+                    new PipelineDraft.Node("source", "source", "salesdb", "orders", Map.of(), Map.of()),
+                    new PipelineDraft.Node("forwarded", "nest", null, null, Map.of("from", Map.of("o", "salesdb.orders"),
+                            "root", Map.of("from", "o", "key", List.of("id"))), Map.of("editorKind", "transform")),
+                    new PipelineDraft.Node("project", "map", null, null,
+                            Map.of("fields", Map.of(name, Map.of("sourceField", "id"))), Map.of()),
+                    new PipelineDraft.Node("target", "target", null, null, Map.of(), Map.of()));
+            var graph = new PipelineDraft.Graph(nodes, List.of(new PipelineDraft.Edge("in", "source", "forwarded"),
+                    new PipelineDraft.Edge("out", "forwarded", "project"), new PipelineDraft.Edge("write", "project", "target")),
+                    new PipelineDraft.Viewport(0, 0, 1));
+            var draft = new PipelineDraft("sync", 1, 1, PipelineDraft.Mode.DAG, "sync", null, graph, null, null, null,
+                    null, Instant.EPOCH, Instant.EPOCH, "author");
+            var plan = planner.plan(draft, Set.of("target")).getFirst();
+            assertThat(plan.diagnostic()).isNull();
+            assertThat(plan.output().stream()).isEqualTo("orders");
+            assertThat(plan.deriveJson().get()).contains(name);
+            assertThat(ids.add(plan.modelId())).isTrue();
+        }
+    }
+
+    @Test void unionOnlySourceNotificationsReachWizardBranchesAndTargets() {
+        var store = new InMemoryStorePort();
+        var deps = new DraftSourceDependencies();
+        seed(store, "salesdb", List.of("orders"));
+        seed(store, "history", List.of("previous"));
+        var root = new PipelineDraft.Root("root", "salesdb", "orders", List.of("id"), List.of(
+                new PipelineDraft.Transform("combine", "union", Map.of("from", List.of("history.previous")))));
+        var child = new PipelineDraft.Related("child", "root", "childdb", "rows",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("id", "id")),
+                        PipelineDraft.Shape.ARRAY, "children", List.of("id")), List.of(
+                        new PipelineDraft.Transform("older", "union", Map.of("from", List.of("legacy.rows")))));
+        var step = new PipelineDraft.Transform("final", "union", Map.of("from", List.of("archive.other")));
+        for (boolean named : List.of(false, true)) {
+            var output = new PipelineDraft.Output("atlas", named ? Map.of("syncId", "root", "table", "out") : Map.of("syncId", "root"));
+            var wizard = new PipelineDraft.Wizard(root, List.of(child), List.of(step), output);
+            var draft = new PipelineDraft("sync", 1, 1, PipelineDraft.Mode.WIZARD, "sync", null, null, wizard, null, null,
+                    null, Instant.EPOCH, Instant.EPOCH, "author");
+            deps.update("sync", draft);
+            for (String source : List.of("history", "legacy", "archive")) {
+                assertThat(deps.consumers(List.of(source))).containsExactly("sync");
+            }
+            var plans = new DraftModelPlanner(store).plan(draft, Set.of("root"));
+            if (named) assertThat(plans.getFirst().diagnostic()).isEqualTo("incomplete-draft-node");
+            else assertThat(plans).extracting(plan -> plan.output().stream()).containsExactlyInAnyOrder("orders", "previous");
+        }
+        deps.update("sync", null);
+        assertThat(deps.consumers(List.of("history", "legacy", "archive"))).isEmpty();
+    }
+
+    @Test void delayedRetriesDoNotFillTheSaveInbox() throws Exception {
+        var store = Mockito.mock(StorePort.class);
+        var drafts = Mockito.mock(PipelineDraftStore.class);
+        var feed = Mockito.mock(PipelineDraftStore.RevisionFeed.class);
+        var models = Mockito.mock(DraftModelStore.class);
+        Mockito.when(store.drafts()).thenReturn(drafts);
+        Mockito.when(store.draftModels()).thenReturn(models);
+        Mockito.when(store.schemas()).thenReturn(Mockito.mock(SchemaStore.class));
+        Mockito.when(store.schemas().watchPublications()).thenThrow(UnsupportedOperationException.class);
+        Mockito.when(drafts.watchSourceDefinitions()).thenThrow(UnsupportedOperationException.class);
+        Mockito.when(drafts.watchRevisions()).thenReturn(feed);
+        var backlog = java.util.stream.IntStream.range(0, 129)
+                .mapToObj(i -> new PipelineDraftStore.RevisionFeed.Notice("failed" + i, 1L, false)).toList();
+        var healthy = new PipelineDraftStore.RevisionFeed.Notice("healthy", 1L, false);
+        Mockito.when(feed.poll()).thenReturn(backlog).thenReturn(List.of(healthy)).thenThrow(UnsupportedOperationException.class);
+        var reached = new java.util.concurrent.CountDownLatch(1);
+        Mockito.when(drafts.get(Mockito.anyString())).thenAnswer(call -> {
+            if (!"healthy".equals(call.getArgument(0))) throw new IllegalStateException("unavailable definition");
+            reached.countDown();
+            return java.util.Optional.empty();
+        });
+        try (var worker = new DraftModelWorker(store, ignored -> List.of(), Clock.fixed(Instant.EPOCH, java.time.ZoneOffset.UTC))) {
+            worker.start();
+            assertThat(reached.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test void removingAndRestoringASourceRefreshesItsConsumersWithoutEditingTheDraft() throws Exception {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("definition_changes"),
+                null, Duration.ofSeconds(5), "definition-changes"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, "definition_changes_state");
+            seed(store, "salesdb", List.of("orders"));
+            seed(store, "people", List.of("contacts"));
+            var sales = store.artifacts().get("salesdb").orElseThrow();
+            var planner = new DraftModelPlanner(store);
+            var calls = new ConcurrentHashMap<String, AtomicInteger>();
+            try (var worker = new DraftModelWorker(store, draft -> planner.plan(draft, null).stream()
+                    .map(plan -> observed(plan, calls)).toList(), Clock.systemUTC())) {
+                worker.start();
+                assertThat(store.drafts().create(draft(1, "orders"))).isEqualTo(PipelineDraftMutation.CREATED);
+                var first = awaitReady(store.draftModels(), 1);
+                calls.clear();
+                assertThat(store.artifacts().delete("salesdb", io.tapstate.core.model.canonical.CanonicalHash.of(sales)))
+                        .isEqualTo(ArtifactMutation.DELETED);
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> {
+                    var view = store.draftModels().readNodes("sync", 1, Set.of("salesTarget"), null).orElseThrow();
+                    return view.progress().stream().anyMatch(row -> row.phase() == DraftModelStore.Phase.BLOCKED);
+                });
+                assertThat(store.artifacts().create(sales)).isEqualTo(ArtifactMutation.CREATED);
+                assertThat(awaitReady(store.draftModels(), 1)).isEqualTo(first);
+                assertThat(calls).doesNotContainKey("peopleFilter");
+            }
+        }
+    }
+
+    @Test void addingAnIndependentConfiguredInputOnTheSameConnectionReusesTheExistingBranch() throws Exception {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("additional_input"),
+                null, Duration.ofSeconds(5), "additional-input"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, "additional_input_state");
+            seed(store, "salesdb", List.of("orders", "returns"));
+            var planner = new DraftModelPlanner(store);
+            var calls = new ConcurrentHashMap<String, AtomicInteger>();
+            var refresh = new io.tapstate.control.core.DraftModelRefresh(store.draftModels(), draft -> planner.plan(draft, null)
+                    .stream().map(plan -> observed(plan, calls)).toList(), Clock.systemUTC());
+            var graph = draft(1, "orders").graph();
+            var nodes = new java.util.ArrayList<>(graph.nodes().subList(0, 3));
+            var configs = Map.of("salesSource", Map.<String, Object>of("preImage", false));
+            for (int revision = 1; revision <= 2; revision++) {
+                if (revision == 2) nodes.add(new PipelineDraft.Node("extra", "source", "salesdb", "returns", Map.of(), Map.of()));
+                var edited = new PipelineDraft.Graph(nodes, graph.edges().subList(0, 2), graph.viewport(), configs);
+                var draft = new PipelineDraft("sync", 1, revision, PipelineDraft.Mode.DAG, "sync", null, edited,
+                        null, null, null, null, Instant.EPOCH, Instant.EPOCH.plusSeconds(revision), "author");
+                calls.clear();
+                assertThat(refresh.refresh(draft)).isNull();
+                awaitReady(store.draftModels(), revision, nodes.size());
+                if (revision == 1) assertThat(calls.get("salesFilter").get()).isOne();
+                else assertThat(calls).doesNotContainKey("salesFilter");
+            }
+        }
     }
 
     @Test void deletingAndRecreatingADraftFencesTheRemovedRevisionWithoutABuilderQuery() throws Exception {

@@ -25,6 +25,11 @@ public interface PipelineDraftStore {
         throw new UnsupportedOperationException("draft revision notifications unavailable");
     }
 
+    /** Source edits, including deletion, can invalidate a saved model before another discovery. */
+    default SchemaStore.PublicationFeed watchSourceDefinitions() {
+        throw new UnsupportedOperationException("source definition notifications unavailable");
+    }
+
     interface RevisionFeed extends AutoCloseable {
         /** Revision can be absent for a change that requires rereading the current draft. */
         record Notice(String pipelineId, Long revision, boolean deleted) {}
