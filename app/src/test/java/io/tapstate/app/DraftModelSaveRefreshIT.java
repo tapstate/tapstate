@@ -1257,7 +1257,7 @@ class DraftModelSaveRefreshIT {
         assertThat(response.status()).as("%s", response.body()).isEqualTo(200);
         var row = firstOutput(response);
         String modelId = (String) row.get("modelId");
-        assertThat(store.draftModels().get("sync", Set.of(modelId)).get(modelId).ruleVersion()).isEqualTo(3);
+        assertThat(store.draftModels().get("sync", Set.of(modelId)).get(modelId).ruleVersion()).isEqualTo(4);
         var model = (Map<?, ?>) row.get("model");
         var fields = (Map<?, ?>) model.get("fieldEvidence");
         var vip = (Map<?, ?>) fields.get("vip_code");
@@ -1270,6 +1270,15 @@ class DraftModelSaveRefreshIT {
         var repeat = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token, fanout);
         assertThat(firstOutput(repeat).get("modelId")).isEqualTo(row.get("modelId"));
         assertThat(writeCommands(repeat)).isZero();
+
+        var missingImage = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
+                candidate("billing", "js", Map.of("script",
+                        "function process(r){if(r.op === 'i') return {before:r.before}; return r;}")));
+        var incomplete = (Map<?, ?>) firstOutput(missingImage).get("model");
+        assertThat(incomplete.get("candidateKeys")).isEqualTo(List.of());
+        assertThat(incomplete.get("modelUncertainty")).isEqualTo("JS_PARTIAL");
+        var id = (Map<?, ?>) ((Map<?, ?>) incomplete.get("fieldEvidence")).get("id");
+        assertThat(id.get("presence")).isEqualTo("CONDITIONAL");
 
         var invalid = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
                 candidate("billing", "js", Map.of("script", "function process( {")));

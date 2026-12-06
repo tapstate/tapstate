@@ -81,6 +81,7 @@ public final class JsNodeModel {
         int i = 0;
         boolean complete = true;
         boolean mayExpand = false;
+        boolean missingAfter = false;
         boolean unknownRows = false;
         Image rows = null;
         for (var kind : variants.keySet()) {
@@ -94,9 +95,15 @@ public final class JsNodeModel {
                 continue;
             }
             var output = analysis.output();
-            if (!writesRow || output.after() == null) continue;
+            if (!writesRow || output.maxEmissions() == 0) continue;
             mayExpand |= output.maxEmissions() > 1;
-            rows = mergeImages(rows, output.after());
+            // A returned event with no after image is distinct from returning null (no event).
+            if (output.after() == null) missingAfter = true;
+            else rows = mergeImages(rows, output.after());
+        }
+        if (missingAfter) {
+            rows = rows == null ? new Image(Map.of(), true, false)
+                    : new Image(rows.fields(), true, rows.additionalFieldsUnknown());
         }
         if (unknownRows && rows != null) {
             var partial = new LinkedHashMap<String, Field>();
@@ -105,7 +112,7 @@ public final class JsNodeModel {
             rows = new Image(partial, true, true);
         }
         var retained = new LinkedHashSet<String>();
-        if (rows != null && !mayExpand && complete) {
+        if (rows != null && !rows.sometimesAbsent() && !mayExpand && complete) {
             rows.fields().forEach((name, field) -> {
                 if (field.presence() == Presence.REQUIRED && field.nulls() == Nulls.NON_NULL
                         && new Slot(Role.AFTER, name).equals(field.retainedInput())) retained.add(name);
