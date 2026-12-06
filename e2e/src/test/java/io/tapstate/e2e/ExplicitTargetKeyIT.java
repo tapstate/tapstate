@@ -216,25 +216,31 @@ class ExplicitTargetKeyIT {
             if (shared) {
                 assertThat(returns.find().into(new ArrayList<>())).containsExactly(
                         new Document("_id", "r").append("ID", 7L).append("REF_NO", 43L));
-            } else if (!project) {
+            }
+            if (!project) {
                 try (var cache = MongoClients.create(storage.cacheUri())) {
                     var receipts = cache.getDatabase(storage.cacheDatabase()).getCollection("sink_preparations");
                     var original = receipts.find().into(new ArrayList<>());
-                    assertThat(original).singleElement().satisfies(receipt -> {
-                        assertThat(receipt.getString("phase")).isEqualTo("READY");
-                        assertThat(receipt.get("input", Document.class).getList("matchFields", String.class)).hasSize(2);
-                    });
+                    assertThat(original).allSatisfy(receipt -> assertThat(receipt.getString("phase")).isEqualTo("READY"));
+                    assertThat(original).extracting(receipt ->
+                            receipt.get("input", Document.class).getList("matchFields", String.class).size())
+                            .containsExactlyInAnyOrderElementsOf(shared ? List.of(2, 1) : List.of(2));
                     var originalPipeline = workspace.get("orders.tap.yml");
-                    workspace.put("orders.tap.yml", originalPipeline.replace("[TENANT, ORDER_NO]", "[ID]"));
+                    // Only RETURNS uses the default. Its refusal must also hold back ORDERS.
+                    workspace.put("orders.tap.yml", originalPipeline.replace(shared ? "[REF_NO]" : "[TENANT, ORDER_NO]", "[ID]"));
                     control.apply(workspace);
                     sql.executeUpdate("UPDATE ORDERS SET VAL=77 WHERE ID=1");
+                    if (shared) sql.executeUpdate("UPDATE RETURNS SET REF_NO=44 WHERE ID=7");
                     control.lifecycle(PIPELINE, LifecycleVerb.START);
                     Await.until("a different match key requires a verified cutoff", BOUND,
                             () -> control.failure(PIPELINE).isPresent(), () -> control.pipelineStatus(PIPELINE).toString());
                     var failure = control.failure(PIPELINE).orElseThrow();
                     assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED.code());
-                    assertThat(failure.params()).containsEntry("pipeline", PIPELINE).containsEntry("table", "live_ORDERS");
-                    assertThat(receipts.find().into(new ArrayList<>())).isEqualTo(original);
+                    assertThat(failure.params()).containsEntry("pipeline", PIPELINE)
+                            .containsEntry("table", shared ? "live_RETURNS" : "live_ORDERS");
+                    assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
+                    if (shared) assertThat(returns.find().into(new ArrayList<>())).containsExactly(
+                            new Document("_id", "r").append("ID", 7L).append("REF_NO", 43L));
                     assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                             order(key, "a", 1, 10, 43, 66), order(key, "b", 2, 20, 42, 22));
                     stopAndSettle(control);
@@ -242,10 +248,13 @@ class ExplicitTargetKeyIT {
                     control.apply(workspace);
                     control.lifecycle(PIPELINE, LifecycleVerb.START);
                     Await.until("restore the original match fields and catch up without a new full load", BOUND,
-                            () -> rows.countDocuments(order(key, "a", 1, 10, 43, 77)) == 1,
+                            () -> rows.countDocuments(order(key, "a", 1, 10, 43, 77)) == 1
+                                    && (!shared || returns.countDocuments(new Document("_id", "r").append("REF_NO", 44)) == 1),
                             () -> control.pipelineStatus(PIPELINE).toString());
                     stopAndSettle(control);
-                    assertThat(receipts.find().into(new ArrayList<>())).isEqualTo(original);
+                    assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
+                    if (shared) assertThat(returns.find().into(new ArrayList<>())).containsExactly(
+                            new Document("_id", "r").append("ID", 7L).append("REF_NO", 44L));
                     assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                             order(key, "a", 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
                 }
