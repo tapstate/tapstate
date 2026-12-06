@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.mongostore.MongoDestination;
 import io.tapstate.control.core.AuditContext;
 import io.tapstate.control.core.AuditGate;
 import io.tapstate.control.core.ControlOperations;
@@ -163,6 +164,13 @@ final class StoreBackedDerivedSchemas implements DerivedSchemas, SchemaDerivatio
         refuseUnlessAtRest(pipelineId);
         var copied = joins.copySourceSchemas(pipelineId);
         joins.refreshStepSchemas(copied);
+    }
+
+    @Override
+    public boolean sameTargetDatabase(SourceResource original, SourceResource replacement) {
+        var before = MongoDestination.from(original);
+        var after = MongoDestination.from(replacement);
+        return before != null && after != null && before.database().equals(after.database());
     }
 
     @Override

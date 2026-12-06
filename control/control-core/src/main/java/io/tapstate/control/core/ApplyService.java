@@ -490,7 +490,7 @@ public final class ApplyService {
         return new CandidateWorkspacePlan(plan, List.copyOf(candidateById.values()));
     }
 
-    private static List<PipelineResource> changedMatchFieldConsumers(List<Resource> submitted, List<Resource> stored,
+    private List<PipelineResource> changedMatchFieldConsumers(List<Resource> submitted, List<Resource> stored,
             Set<String> submittedIds, Map<String, Resource> candidate) {
         var serves = new LinkedHashSet<String>();
         var transforms = new LinkedHashSet<String>();
@@ -499,28 +499,43 @@ public final class ApplyService {
                     && serve.sync().stream().anyMatch(SyncElement::hasMatchFields)) serves.add(serve.id());
             if (resource instanceof TransformResource transform) transforms.add(transform.id());
         }
-        if (serves.isEmpty() && transforms.isEmpty()) return List.of();
+        var editedConnections = new LinkedHashMap<String, SourceResource>();
         for (var previous : stored) {
             if (!submittedIds.contains(previous.id())) continue;
             var next = candidate.get(previous.id());
+            if (previous instanceof SourceResource prior && next instanceof SourceResource replacement
+                    && (!prior.connector().equals(replacement.connector()) || !prior.config().equals(replacement.config()))) {
+                editedConnections.put(prior.id(), prior);
+            }
             if (previous instanceof ServeResource prior && next instanceof ServeResource serve
                     && Objects.equals(prior.sync(), serve.sync())) serves.remove(prior.id());
             if (previous instanceof TransformResource prior && next instanceof TransformResource transform
                     && prior.body().equals(transform.body())) transforms.remove(prior.id());
         }
-        if (serves.isEmpty() && transforms.isEmpty()) return List.of();
+        if (serves.isEmpty() && transforms.isEmpty() && editedConnections.isEmpty()) return List.of();
+        // Resolve each edited destination at most once, and only for pipelines with competing writers.
+        var moved = new LinkedHashMap<String, Boolean>();
+        java.util.function.Predicate<String> movedTarget = id -> editedConnections.containsKey(id)
+                && moved.computeIfAbsent(id, key -> !derivation.sameTargetDatabase(
+                        editedConnections.get(key), (SourceResource) candidate.get(key)));
         var consumers = new ArrayList<PipelineResource>();
         for (var resource : stored) {
             if (!(resource instanceof PipelineResource pipeline) || submittedIds.contains(pipeline.id())) continue;
-            if (pipeline.serve() instanceof ServeBlock.Use use && serves.contains(use.use())) {
-                consumers.add(pipeline);
-            } else if (!transforms.isEmpty() && pipeline.transforms() != null
-                    && pipeline.transforms().stream().anyMatch(step -> step instanceof Step.Use use && transforms.contains(use.use()))
-                    && SchemaDerivation.needsMatchFieldProof(pipeline, candidate)) {
+            var sync = SchemaDerivation.syncTargets(pipeline, candidate);
+            if (sync.stream().noneMatch(SyncElement::hasMatchFields)) continue;
+            boolean competingWriters = sync.size() > 1 || pipeline.view() != null;
+            if (usesChangedDefinition(pipeline, serves, transforms)
+                    || competingWriters && sync.stream().map(SyncElement::source).anyMatch(movedTarget)) {
                 consumers.add(pipeline);
             }
         }
         return consumers;
+    }
+
+    private static boolean usesChangedDefinition(PipelineResource pipeline, Set<String> serves, Set<String> transforms) {
+        if (pipeline.serve() instanceof ServeBlock.Use use && serves.contains(use.use())) return true;
+        return !transforms.isEmpty() && pipeline.transforms() != null && pipeline.transforms().stream()
+                .anyMatch(step -> step instanceof Step.Use use && transforms.contains(use.use()));
     }
 
     private static boolean connectorChanged(List<Resource> stored, SourceResource replacement) {

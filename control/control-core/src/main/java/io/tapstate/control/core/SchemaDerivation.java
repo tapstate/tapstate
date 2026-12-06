@@ -5,8 +5,10 @@ import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.ServeResource;
+import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.spi.store.DiscoveredSourceModel;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -52,12 +54,21 @@ public interface SchemaDerivation {
 
     /** Only explicit target selections require an output proof before publication. */
     static boolean needsMatchFieldProof(PipelineResource pipeline, Map<String, Resource> definitions) {
+        return syncTargets(pipeline, definitions).stream().anyMatch(SyncElement::hasMatchFields);
+    }
+
+    static List<SyncElement> syncTargets(PipelineResource pipeline, Map<String, Resource> definitions) {
         var sync = switch (pipeline.serve()) {
             case null -> null;
             case ServeBlock.Inline inline -> inline.sync();
             case ServeBlock.Use use -> definitions.get(use.use()) instanceof ServeResource target ? target.sync() : null;
         };
-        return sync != null && sync.stream().anyMatch(SyncElement::hasMatchFields);
+        return sync == null ? List.of() : sync;
+    }
+
+    /** Compares the database used to distinguish writers without opening a connection. */
+    default boolean sameTargetDatabase(SourceResource original, SourceResource replacement) {
+        return false;
     }
 
     default void validateMatchFields(PipelineResource pipeline, PublishedInputs inputs) {
