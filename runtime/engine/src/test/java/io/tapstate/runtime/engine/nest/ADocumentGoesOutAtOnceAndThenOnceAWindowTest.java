@@ -258,6 +258,41 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
     }
 
     @Test
+    void removingLastSelectionDropsItsHistoryAndReselectingUsesTheLatestInferredOutput() throws Exception {
+        var key = List.of("C1");
+        var address = NestStateKeys.nameOf(key);
+        var business = new NestBinding.OutputTarget("names", "people", "business", List.of("name"), List.of("customer_id"));
+        var inferred = new NestBinding.OutputTarget("names", "people", "inferred", List.of("customer_id"), List.of());
+        var peer = new NestBinding.OutputTarget("ids", "customers", "peer", List.of("customer_id"), List.of());
+        var explicit = List.of(business, peer);
+        var defaults = List.of(inferred, peer);
+        feed(throttled(0).withOutputTargets(explicit), ROOT_ROWS, customer(1, "C1", "100"));
+        byte[] original = StateWaveSize.encode(store.load(key));
+        var stored = NestOutputReplay.readStored(address, original, TOPOLOGY, "doc", List.of());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> stored.prepareInferred(List.of(inferred)))
+                .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        var bytes = stored.prepareInferred(defaults);
+        assertThat(bytes.length).isLessThan(original.length);
+        assertThat(NestOutputReplay.inspectStored(address, original, TOPOLOGY, "doc", List.of()).targets())
+                .containsExactlyInAnyOrder(business, peer);
+        var restored = (RootAssembly) NestStateMapStore.decodeState(TOPOLOGY.assembler().mapName(), bytes);
+        assertThat(restored.outputHistory()).isNull();
+        store.save(key, restored);
+        feed(throttled(0), ROOT_ROWS, customer(2, "C1", "101"));
+        assertThat(store.load(key).outputHistory()).isNull();
+        var compiled = new NestBinding.CompiledStep(TOPOLOGY, NestSettings.defaults(), defaults, List.of());
+        var cutoff = new NestOutputReplay.InferredCutoff(compiled,
+                Map.of("customer", "customer", "policy", "policy", "claim", "claim"),
+                Map.of("customer", new ChainPosition(at(2), "c2"), "policy", new ChainPosition(at(1), "p1"),
+                        "claim", new ChainPosition(at(1), "a1")));
+        var selected = cutoff.candidate(address, StateWaveSize.encode(store.load(key)), "doc", List.of()).prepare(explicit);
+        store.save(key, (RootAssembly) NestStateMapStore.decodeState(TOPOLOGY.assembler().mapName(), selected));
+        var move = feed(throttled(0).withOutputTargets(explicit), ROOT_ROWS, customer(3, "C1", "102")).getFirst();
+        assertThat(move.before()).containsEntry("name", "101");
+        assertThat(move.after()).containsEntry("name", "102");
+    }
+
+    @Test
     void stoppedRootMustMatchItsAddressBeforeAnyProjection() throws Exception {
         var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of());
         var processor = throttled(0).withOutputTargets(List.of(target));

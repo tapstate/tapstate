@@ -145,6 +145,17 @@ public final class RootAssembly implements Serializable {
         outputHistory = Objects.requireNonNull(history);
     }
 
+    /** Encode an isolated stopped candidate, restoring the original even when encoding fails. */
+    byte[] encodeCandidate(NestOutputHistory candidate) {
+        var original = outputHistory;
+        try {
+            outputHistory = candidate;
+            return StateWaveSize.encode(this);
+        } finally {
+            outputHistory = original;
+        }
+    }
+
     private Map<String, Object> rootFields;
 
     private SourceOrder rootOrder;

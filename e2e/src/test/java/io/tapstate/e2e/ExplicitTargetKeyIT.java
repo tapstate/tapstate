@@ -952,6 +952,14 @@ class ExplicitTargetKeyIT {
             assertThat(counts.values().stream().mapToLong(Long::longValue).sum()).isEqualTo(expected);
             assertThat(counts.get(root)).isEqualTo((long) roots.size());
             var parser = new DslParser();
+            var defaults = pipeline.replace("      match_fields: [TENANT, NUMBER]\n", "");
+            assertThat(defaults).doesNotContain("match_fields");
+            var inferred = (PipelineResource) parser.parse(defaults);
+            var unselected = new LinkedHashMap<String, byte[]>();
+            assertThat(server.prepareStoppedNestRows(intent, epoch, inferred,
+                    (key, bytes) -> assertThat(unselected.put(key, bytes)).isNull()))
+                    .isEqualTo(io.tapstate.core.model.canonical.CanonicalHash.of(inferred));
+            assertThat(unselected.keySet()).isEqualTo(roots.keySet());
             var edited = pipeline + "      match_fields: [ID]\n"
                     + "      match_fields_by_table: {by_id_ORDERS: [TENANT, NUMBER]}\n";
             var candidate = (PipelineResource) parser.parse(edited);

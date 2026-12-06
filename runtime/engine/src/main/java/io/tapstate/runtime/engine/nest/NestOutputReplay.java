@@ -116,6 +116,15 @@ public record NestOutputReplay(Optional<Map<String, Object>> image, Map<String, 
         public NestOutputReplay replay() { return replay; }
 
         public byte[] prepare(List<NestBinding.OutputTarget> candidates) {
+            return prepare(candidates, true);
+        }
+
+        /** An inferred writer will not advance explicit history, so retaining it would leave stale keys. */
+        public byte[] prepareInferred(List<NestBinding.OutputTarget> candidates) {
+            return prepare(candidates, false);
+        }
+
+        private byte[] prepare(List<NestBinding.OutputTarget> candidates, boolean trackHistory) {
             var remaining = new LinkedHashMap<String, String>();
             for (var target : replay.targets()) {
                 if (remaining.put(target.node(), target.table()) != null) throw RootMoveAcks.unconfirmed(vertex);
@@ -127,8 +136,7 @@ public record NestOutputReplay(Optional<Map<String, Object>> image, Map<String, 
                 next.put(target, new NestOutputHistory.Last(replay.image().isPresent(), values, replay.positions()));
             }
             if (!remaining.isEmpty()) throw RootMoveAcks.unconfirmed(vertex);
-            root.outputHistory(NestOutputHistory.initialized(next));
-            return StateWaveSize.encode(root);
+            return root.encodeCandidate(trackHistory ? NestOutputHistory.initialized(next) : null);
         }
     }
 

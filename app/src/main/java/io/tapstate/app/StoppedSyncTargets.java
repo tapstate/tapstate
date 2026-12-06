@@ -92,7 +92,8 @@ final class StoppedSyncTargets implements AutoCloseable {
         return compare(pipeline, artifacts, connectors, resources, destinations, guard, accept ->
                 plan.candidates(scan, (key, stored) -> {
                     stored.replay().image().ifPresent(accept);
-                    if (staging != null) staging.accept(key, stored.prepare(candidate.outputs()));
+                    if (staging != null) staging.accept(key, candidate.inferred()
+                            ? stored.prepareInferred(candidate.outputs()) : stored.prepare(candidate.outputs()));
                 }));
     }
 
