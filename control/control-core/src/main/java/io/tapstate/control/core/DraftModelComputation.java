@@ -51,16 +51,18 @@ final class DraftModelComputation {
             Thread.ofVirtual().name("draft-model-renewal").start(() -> {
                 try {
                     while (!stopped.await(lease.toMillis() / 3, TimeUnit.MILLISECONDS)) {
-                        synchronized (this) {
-                            if (stopped.getCount() == 0 || !renew.getAsBoolean()) return;
+                        try {
+                            synchronized (this) {
+                                if (stopped.getCount() == 0 || !renew.getAsBoolean()) return;
+                            }
+                        } catch (RuntimeException unavailable) {
+                            // Retry on the next heartbeat with the same attempt. A lost claim returns false.
+                            System.getLogger(DraftModelComputation.class.getName()).log(System.Logger.Level.WARNING,
+                                    "Draft model renewal failed: " + DraftModelRefresh.failureCode(unavailable));
                         }
                     }
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
-                } catch (RuntimeException unavailable) {
-                    // Completion still checks ownership. A competing worker can recover an expired lease.
-                    System.getLogger(DraftModelComputation.class.getName()).log(System.Logger.Level.WARNING,
-                            "Draft model renewal failed: " + DraftModelRefresh.failureCode(unavailable));
                 }
             });
         }
