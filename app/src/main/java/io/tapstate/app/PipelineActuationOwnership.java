@@ -119,6 +119,21 @@ final class PipelineActuationOwnership {
         private boolean tenureEnded;
         private Control(PipelineIntentScope scope, WorkloadClaimFence claim) { this.scope = scope; this.claim = claim; }
         WorkloadClaimFence claim() { return claim; }
+        /** A stopped job can leave writer leases valid until the claim that ran it ends. */
+        boolean ownsLastExecution() {
+            synchronized (PipelineActuationOwnership.this) {
+                requireHeld();
+                var local = held.get(scope.pipelineId());
+                if (local == null || !scope.equals(local.scope) || local.claim == null
+                        || !WorkloadClaimFence.from(local.claim).equals(claim)) throw ThreeLayerStorePort.refused();
+                var saved = local.claim;
+                if (saved.executionGeneration() == 0 || saved.contextExecutionGeneration() != saved.executionGeneration()
+                        || saved.executionClaimGeneration() <= 0 || saved.executionClaimGeneration() > saved.claimGeneration()) {
+                    throw ThreeLayerStorePort.refused();
+                }
+                return saved.executionClaimGeneration() == saved.claimGeneration();
+            }
+        }
         void requireHeld() {
             synchronized (PipelineActuationOwnership.this) {
                 if (closing || controls.get(scope.pipelineId()) != this || !membership.businessEligible()) throw ThreeLayerStorePort.refused();

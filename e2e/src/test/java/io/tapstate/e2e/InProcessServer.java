@@ -4,7 +4,10 @@ import io.tapstate.app.Bootstrap;
 import io.tapstate.app.IsolatedConnectionDiagnostics;
 import io.tapstate.app.ObservationWorkerFixture;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
+import io.tapstate.spi.store.OperatorPlacement;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
+import io.tapstate.spi.store.PipelineStoreViews;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.testsupport.MongoRenewedTopology;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -56,7 +59,7 @@ final class InProcessServer implements ServerHandle {
         this.ownsStagingDirectory = ownsStagingDirectory;
     }
 
-    void inspectStorageNow() throws ReflectiveOperationException {
+    private Object nativeBusiness() throws ReflectiveOperationException {
         Class<?> rootType = Class.forName("io.tapstate.app.StorageRoot");
         var root = context.getBean(rootType);
         var runtimeMethod = rootType.getDeclaredMethod("runtime");
@@ -64,7 +67,24 @@ final class InProcessServer implements ServerHandle {
         var runtime = runtimeMethod.invoke(root);
         var businessMethod = runtime.getClass().getDeclaredMethod("business");
         businessMethod.setAccessible(true);
-        var business = ((java.util.Optional<?>) businessMethod.invoke(runtime)).orElseThrow();
+        return ((java.util.Optional<?>) businessMethod.invoke(runtime)).orElseThrow();
+    }
+
+    @SuppressWarnings("unchecked")
+    Map<OperatorPlacement, Long> inspectStoppedNest(
+            PipelineIntentSnapshot intent, long epoch,
+            PipelineStoreViews.NestVisitor visitor) throws ReflectiveOperationException {
+        var business = nativeBusiness();
+        var method = business.getClass().getDeclaredMethod("inspectStoppedNest",
+                PipelineIntentSnapshot.class, long.class,
+                PipelineStoreViews.NestVisitor.class);
+        method.setAccessible(true);
+        return (Map<OperatorPlacement, Long>)
+                org.springframework.util.ReflectionUtils.invokeMethod(method, business, intent, epoch, visitor);
+    }
+
+    void inspectStorageNow() throws ReflectiveOperationException {
+        var business = nativeBusiness();
         var field = business.getClass().getDeclaredField("storageInspection");
         field.setAccessible(true);
         var inspection = field.get(business);

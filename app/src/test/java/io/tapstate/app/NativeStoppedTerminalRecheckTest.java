@@ -61,6 +61,63 @@ class NativeStoppedTerminalRecheckTest {
         verifyNoMoreInteractions(f.cache, f.intents, f.operators);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"edit", "restart", "pending", "new-plan", "checkpoint", "takeover"})
+    void onlineInspectionDiscardsRowsIfTheStopOrOutputIsNoLongerSettled(String change) {
+        var f = new Fixture();
+        var ownership = mock(PipelineActuationOwnership.class);
+        var command = mock(PipelineActuationOwnership.Control.class);
+        when(ownership.controlAfterPass(eq(SCOPE), eq(false), any())).thenReturn(command);
+        when(command.claim()).thenReturn(FENCE);
+        var states = mock(StateStore.class);
+        when(f.cache.pipelineStates(SCOPE)).thenReturn(states);
+        when(states.read("p")).thenReturn(Optional.of(CHECKPOINT));
+        var preparations = mock(PipelineStatePreparations.class);
+        var node = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
+                FENCE.owner(), 1, 0, 1);
+        when(f.config.preparations()).thenReturn(preparations);
+        when(preparations.read("p")).thenReturn(Optional.of(new PipelinePreparation("p", 2,
+                PipelinePreparation.Phase.COMPLETE, SCOPE, java.util.UUID.randomUUID().toString(), node)));
+        when(f.config.keyMoveWindows()).thenReturn(mock(PipelineKeyMoveWindows.class));
+        var visitor = mock(PipelineStoreViews.NestVisitor.class);
+        if (change.equals("takeover")) {
+            var next = mock(PipelineActuationOwnership.Control.class);
+            when(command.ownsLastExecution()).thenReturn(true);
+            when(ownership.controlAfterPass(eq(SCOPE), eq(false), any())).thenReturn(command, next);
+            when(next.claim()).thenReturn(new WorkloadClaimFence(FENCE.key(), FENCE.owner(), 5, 10, 3));
+            assertThatThrownBy(() -> f.recheck.inspectNest(ownership, PROCESSED, 7, visitor))
+                    .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+            verify(command).endTenure();
+            verify(command).close();
+            verify(next).close();
+            verify(f.cache, never()).inspectStoppedNest(any(), any(), anyLong(), any(), any());
+            return;
+        }
+        var location = new OperatorPlacement(SCOPE, "cache", OperatorPlacement.Resource.NEST_STATE,
+                "nest", "[]", "state");
+        when(f.cache.inspectStoppedNest(eq(SCOPE), eq(FENCE), eq(7L), any(), any())).thenAnswer(call -> {
+            call.getArgument(3, Runnable.class).run();
+            call.getArgument(4, PipelineStoreViews.NestVisitor.class)
+                    .accept(location, "key", new byte[]{1}, change.equals("pending"));
+            switch (change) {
+                case "edit" -> when(f.config.configurationRevision()).thenReturn(2L);
+                case "checkpoint" -> when(states.read("p")).thenReturn(Optional.of(
+                        new CheckpointDoc("p", "STOPPED", 8, Instant.EPOCH)));
+                case "restart" -> when(f.intents.loadForActuation("p")).thenReturn(Optional.of(
+                        new PipelineIntentSnapshot(SCOPE, 13, new DesiredState("p", PipelineState.RUNNING, "revision", false))));
+                case "new-plan" -> when(f.plans.terminalAt(SCOPE, FENCE)).thenReturn(false);
+            }
+            return java.util.Map.of(location, 1L);
+        });
+        assertThatThrownBy(() -> f.recheck.inspectNest(ownership, PROCESSED, 7, visitor))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(change.equals("pending")
+                                ? IoError.KEY_MOVE_RECOVERY_UNCERTAIN : IoError.WORKLOAD_CLAIM_FENCED));
+        if (change.equals("pending")) verifyNoInteractions(visitor);
+        else verify(visitor).accept(eq(location), eq("key"), any(), eq(false));
+        verify(command).close();
+    }
+
     @Test void localCompletionReceiptsCannotAuthorizeRemoteTenuresOrAChangedTopology() {
         var member = mock(com.hazelcast.core.HazelcastInstance.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
         var local = mock(com.hazelcast.cluster.Member.class);

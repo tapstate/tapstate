@@ -479,7 +479,7 @@ class ExplicitTargetKeyIT {
     }
 
     @ParameterizedTest
-    @CsvSource({"false,false", "true,false", "true,true"})
+    @CsvSource({"false,false", "true,false", "true,true", "false,true"})
     void nestedProjectionRetractsAndReentersByItsLastVisibleKey(boolean shared, boolean inferredPeer) throws Exception {
         DockerGate.require();
         RealConnectorGate.require("mysql", "mongodb-atlas");
@@ -491,6 +491,7 @@ class ExplicitTargetKeyIT {
 
     private static void verifyNestedOrders(String database, String targetUri, boolean projected, boolean shared,
             boolean inferredPeer) throws Exception {
+        var tier = inferredPeer && !shared ? Tiers.IN_PROCESS : Tiers.REAL_PROCESS;
         var mysql = SharedMySql.settings(database);
         String number = projected ? "NUMBER" : "ORDER_NO";
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
@@ -498,7 +499,7 @@ class ExplicitTargetKeyIT {
                 var client = MongoClients.create(targetUri);
                 AutoCloseable dropTarget = () -> client.getDatabase(database).drop();
                 var storage = PreparedNativeStore.create().retainingConnectorDirectory();
-                var server = Tiers.REAL_PROCESS.launch(storage)) {
+                var server = tier.launch(storage)) {
             sql.execute("CREATE TABLE ORDERS (ID INT PRIMARY KEY, TENANT INT NOT NULL, ORDER_NO INT NOT NULL, "
                     + "ACTIVE INT NOT NULL DEFAULT 1, UNIQUE KEY uq_order (TENANT, ORDER_NO))");
             sql.execute("CREATE TABLE ITEMS (ITEM_ID INT PRIMARY KEY, ORDER_ID INT NOT NULL)");
@@ -630,7 +631,10 @@ class ExplicitTargetKeyIT {
             stopAfterConfirmedMoves(control, storage);
             if (projected) sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=107 WHERE ID=2");
             sql.executeUpdate("DELETE FROM ORDERS WHERE ID=3");
-            if (inferredPeer) {
+            if (server instanceof InProcessServer local) {
+                verifyStoppedNestOutput(workspace.get("orders.tap.yml"), onlineStoppedRoots(local, storage), rows, peer);
+                resumeNestedOrders(control, storage, workspace, rows, peer, projected, shared, number);
+            } else if (inferredPeer) {
                 // Process-backed leases are local to the server JVM. Only acquire a timed
                 // inspection claim after that process has given up its ownership.
                 server.close();
@@ -714,6 +718,41 @@ class ExplicitTargetKeyIT {
         assertThat(peer.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(peerBefore);
         workspace.put("orders.tap.yml", pipeline);
         control.apply(workspace);
+    }
+
+    private static List<byte[]> onlineStoppedRoots(InProcessServer server, PreparedNativeStore storage) throws Exception {
+        var intent = NativePipelineScopes.intent(storage, PIPELINE);
+        var root = OperatorMapCoordinates.nest(intent.scope(), storage.cacheDatabase(), "assembled", List.of(),
+                OperatorMapCoordinates.NestMap.STATE, null);
+        try (var client = MongoClients.create(storage.cacheUri())) {
+            var database = client.getDatabase(storage.cacheDatabase());
+            var state = database.getCollection("pipeline_state");
+            var id = new Document("_id", PIPELINE);
+            var checkpoint = state.find(id).first();
+            long epoch = checkpoint.getLong("epoch");
+            var position = sourceProgress(storage, false);
+            var scope = new Document("_id.placement.scope.pipelineId", PIPELINE);
+            long expected = database.getCollection("nest_state").countDocuments(scope);
+            assertThatThrownBy(() -> server.inspectStoppedNest(intent, epoch - 1,
+                    (p, key, bytes, pending) -> { throw new AssertionError("obsolete checkpoint"); }))
+                    .isInstanceOf(TapstateException.class);
+            var failure = new IllegalStateException("interrupt verification");
+            assertThatThrownBy(() -> server.inspectStoppedNest(intent, epoch,
+                    (p, key, bytes, pending) -> { throw failure; })).isSameAs(failure);
+            var roots = new ArrayList<byte[]>();
+            var counts = server.inspectStoppedNest(intent, epoch, (p, key, bytes, pending) -> {
+                assertThat(pending).isFalse();
+                if (p.equals(root)) roots.add(bytes);
+            });
+            assertThat(counts.values().stream().mapToLong(Long::longValue).sum()).isEqualTo(expected);
+            assertThat(counts.get(root)).isEqualTo((long) roots.size());
+            var after = state.find(id).first();
+            assertThat(after.getLong("runtimeWriteFence")).isGreaterThanOrEqualTo(checkpoint.getLong("runtimeWriteFence"));
+            assertThat(after).containsExactlyInAnyOrderEntriesOf(new Document(checkpoint)
+                    .append("runtimeWriteFence", after.getLong("runtimeWriteFence")));
+            assertThat(sourceProgress(storage, false)).isEqualTo(position);
+            return roots;
+        }
     }
 
     // The live source has already changed ID 2 and deleted ID 3. Reconstruct the stopped

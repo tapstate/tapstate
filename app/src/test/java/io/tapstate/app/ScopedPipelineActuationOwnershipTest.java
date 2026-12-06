@@ -722,6 +722,7 @@ class ScopedPipelineActuationOwnershipTest {
         var original=raw.read(KEY).orElseThrow().claim();
         try(var control=owner.control(FIRST)) {
             assertThat(control.claim()).isEqualTo(run.claimFence());
+            assertThat(control.ownsLastExecution()).isTrue();
             assertThat(raw.read(KEY).orElseThrow().leased()).isTrue();
             control.endTenure();control.requireHeld();
             var ended=raw.read(KEY).orElseThrow();
@@ -741,6 +742,9 @@ class ScopedPipelineActuationOwnershipTest {
         assertThat(next.granted()).isTrue();assertThat(next.claim().claimGeneration()).isEqualTo(original.claimGeneration()+1);
         assertThat(next.claim().executionGeneration()).isEqualTo(original.executionGeneration());
         assertThat(next.claim().executionNodeIds()).isEqualTo(original.executionNodeIds());
+        try (var inspection = owner.control(FIRST)) {
+            assertThat(inspection.ownsLastExecution()).isFalse();
+        }
         assertThat(owner.beginExecution(FIRST,WorkloadClaimFence.from(next.claim())).allowed()).isTrue();
         assertThat(raw.read(KEY).orElseThrow().claim().executionGeneration()).isEqualTo(original.executionGeneration()+1);
         verify(store,never()).read(any());verify(store,never()).acquire(any(),any(),anyLong(),any());

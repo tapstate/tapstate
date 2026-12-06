@@ -236,6 +236,16 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         preparer.prepareForStartIntent(scope, inputs, intentRevision);
         preparer.verifyRetainedSources(scope, inputs);
     }
+    Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentSnapshot intent, long epoch,
+            PipelineStoreViews.NestVisitor visitor) {
+        if (!available()) throw StorageRuntime.unavailable();
+        var recheck = new NativeStoppedTerminalRecheck(configuration, original.cache(), context.getBean(Engine.class),
+                context.getBean(HazelcastExecutionPlans.class),
+                new HazelcastOperatorReadiness(context.getBean(HazelcastInstance.class), Duration.ofSeconds(30)),
+                memberStorage::requireNode);
+        return recheck.inspectNest(context.getBean(PipelineActuationOwnership.class), intent, epoch, visitor);
+    }
+
     private StoreBackedDerivedSchemas.Command modelCommand(String pipeline, PipelineActuationOwnership ownership) {
         return modelCommand(pipeline, ownership, false);
     }
