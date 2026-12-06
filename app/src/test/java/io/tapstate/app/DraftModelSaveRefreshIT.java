@@ -35,11 +35,16 @@ import static org.assertj.core.api.Assertions.assertThat;
 class DraftModelSaveRefreshIT {
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"));
 
-    @Test void sameShapeSourceSwapRefreshesOnlyTheAffectedBranchWithoutAQuery() throws Exception {
-        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_models"),
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"", "maxPoolSize=2&waitQueueTimeoutMS=4000", "maxPoolSize=1&timeoutMS=5000"})
+    void sameShapeSourceSwapRefreshesOnlyTheAffectedBranchWithoutAQuery(String options) throws Exception {
+        String database = "draft_models_" + java.util.UUID.randomUUID().toString().replace("-", "");
+        String uri = MONGO.getReplicaSetUrl(database);
+        if (!options.isEmpty()) uri += (uri.contains("?") ? "&" : "?") + options;
+        try (var connection = new MongoConnection(new MongoConnectionSettings(uri,
                 null, Duration.ofSeconds(5), "draft-model-refresh-it"))) {
             connection.verify();
-            var store = new MongoStorePort(connection, "draft_models_state");
+            var store = new MongoStorePort(connection, database + "_state");
             seed(store, "salesdb", List.of("orders", "returns"));
             seed(store, "people", List.of("contacts"));
             var planner = new DraftModelPlanner(store);

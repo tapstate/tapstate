@@ -21,7 +21,10 @@ final class MongoSchemaPublicationFeed implements SchemaStore.PublicationFeed {
     private final MongoChangeStreamCursor<ChangeStreamDocument<Document>> changes;
     private final MongoCacheMetadataAccess cache;
 
-    MongoSchemaPublicationFeed(MongoCollection<Document> collection, MongoCacheMetadataAccess cache) {
+    private final ModelWatchTiming timing;
+
+    MongoSchemaPublicationFeed(MongoCollection<Document> collection, MongoCacheMetadataAccess cache, ModelWatchTiming timing) {
+        this.timing = timing;
         this.cache = cache;
         if (cache != null) cache.read(session -> null);
         var published = new Document("operationType", "replace")
@@ -32,7 +35,7 @@ final class MongoSchemaPublicationFeed implements SchemaStore.PublicationFeed {
         var stages = List.of(new Document("$match", published),
                 new Document("$project", new Document("_id", 1).append("operationType", 1).append("documentKey", 1)));
         changes = StoreIo.call(() -> collection.withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
-                .watch(stages).batchSize(BATCH).maxAwaitTime(30, TimeUnit.SECONDS).cursor());
+                .watch(stages).batchSize(BATCH).maxAwaitTime(timing.awaitMillis(), TimeUnit.MILLISECONDS).cursor());
     }
 
     @Override public List<String> poll() {
@@ -52,6 +55,7 @@ final class MongoSchemaPublicationFeed implements SchemaStore.PublicationFeed {
             } while (events < BATCH && changes.available() > 0);
             return List.copyOf(sources);
         });
+        if (signals.isEmpty()) timing.idle();
         if (cache != null && !signals.isEmpty()) cache.read(session -> null);
         return signals;
     }
