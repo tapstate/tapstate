@@ -182,12 +182,13 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     private final Map<String, Long> oldestQueuedCdcByStream = new LinkedHashMap<>();
     private int queuedRows;
     private Predicate<Envelope> keyMove = row -> false;
+    private Map<String, SinkTarget> nativeTargets = Map.of();
     private QueuedMove queuedMove;
     private boolean laneCoordination;
     private java.util.function.Consumer<SinkLaneAcks.Ticket> laneAcknowledgments;
     private Held<SinkLaneCommand.Fence> queuedFence;
 
-    private record QueuedMove(long order, Envelope row, SinkLaneAcks.Ticket reply) {}
+    private record QueuedMove(long order, List<Envelope> rows, List<SinkLaneAcks.Ticket> replies) {}
 
     // The number the next row taken in gets. A word or a bound taken in waits for every row numbered below it.
     private long nextOrder;
@@ -536,7 +537,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         while (queuedMove == null && queuedFence == null && !inbox.isEmpty() && queuedRows < maxBatchSize) {
             Object item = inbox.poll();
             if (item instanceof SinkLaneCommand command) {
-                enqueueCommand(command);
+                enqueueCommand(command, inbox);
             } else if (item instanceof SettledPositions settled) {
                 if (frontier != null) {
                     holdWord(settled.positions());
@@ -551,14 +552,34 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         }
     }
 
-    private void enqueueCommand(SinkLaneCommand command) {
+    private void enqueueCommand(SinkLaneCommand command, Inbox inbox) {
         if (!laneCoordination) throw new IllegalStateException("lane command reached an uncoordinated writer");
         if (command instanceof SinkLaneCommand.Fence fence) {
             queuedFence = new Held<>(nextOrder, fence);
             return;
         }
         var move = (SinkLaneCommand.Move) command;
-        queuedMove = new QueuedMove(nextOrder++, move.row(), move.reply());
+        var row = move.row();
+        var target = nativeTargets.get(row.src());
+        // The router only releases disjoint reservations together. Take adjacent inserts or
+        // deletes already here, stopping at every fence, bound, stream change or actual move.
+        if (target == null || !target.explicitMatchFields() || (row.op() != Op.INSERT && row.op() != Op.DELETE)
+                || !(inbox.peek() instanceof SinkLaneCommand.Move)) {
+            queuedMove = new QueuedMove(nextOrder++, List.of(row), List.of(move.reply()));
+            return;
+        }
+        var rows = new ArrayList<Envelope>();
+        var replies = new ArrayList<SinkLaneAcks.Ticket>();
+        rows.add(row);
+        replies.add(move.reply());
+        while (queuedRows + rows.size() < maxBatchSize && inbox.peek() instanceof SinkLaneCommand.Move next
+                && next.row().op() == row.op() && next.row().src().equals(row.src())) {
+            inbox.poll();
+            rows.add(next.row());
+            replies.add(next.reply());
+        }
+        queuedMove = new QueuedMove(nextOrder, rows, replies);
+        nextOrder += rows.size();
     }
 
     SinkProcessor withLaneCoordination() {
@@ -575,7 +596,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         if (keyMove.test(row)) {
             // A bulk writer may reorder its input. Submit the native update by itself and
             // require its acceptance before an old-key replacement can enter the target.
-            queuedMove = new QueuedMove(nextOrder++, row, null);
+            queuedMove = new QueuedMove(nextOrder++, List.of(row), List.of());
             return;
         }
         ArrayDeque<Queued> queue = queued.get(row.src());
@@ -592,6 +613,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     }
 
     SinkProcessor withNativeTargets(Map<String, SinkTarget> targets) {
+        nativeTargets = targets;
         keyMove = row -> {
             var target = targets.get(row.src());
             if (target == null) return false;
@@ -634,9 +656,9 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         while (inFlight.size() < maxInFlight) {
             if (queuedMove != null && canDispatchMove()) {
                 if (!inFlight.isEmpty()) return wrote;
-                var batch = List.of(queuedMove.row());
+                var batch = queuedMove.rows();
                 inFlight.add(new InFlightBatch(settlementOf(batch), positionsOf(batch), DeliveredRows.of(batch),
-                        queuedMove.order(), queuedMove.reply(), EngineError.KEY_MOVE_WRITE_UNCONFIRMED));
+                        queuedMove.order(), queuedMove.replies(), EngineError.KEY_MOVE_WRITE_UNCONFIRMED));
                 queuedMove = null;
                 return true;
             }
@@ -659,7 +681,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             // write; this keeps one number per table and operation in it instead.
             var positions = positionsOf(batch);
             var delivered = DeliveredRows.of(batch);
-            inFlight.add(new InFlightBatch(settlementOf(batch), positions, delivered, firstOrder, null,
+            inFlight.add(new InFlightBatch(settlementOf(batch), positions, delivered, firstOrder, List.of(),
                     laneCoordination ? EngineError.KEY_MOVE_WRITE_UNCONFIRMED : EngineError.SINK_WRITE_UNCONFIRMED));
         }
         // A saturated in-flight set leaves the queues as they are, and once they are full the inbox too; Jet
@@ -669,7 +691,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
 
     private boolean canDispatchMove() {
         if (queued.isEmpty()) return true;
-        if (queuedMove.reply() == null) return false;
+        if (queuedMove.replies().isEmpty()) return false;
         // The router has fenced all conflicting CDC writes. Snapshot and DDL rows still follow writer order.
         for (var buffer : queued.values()) {
             for (var entry : buffer) {
@@ -748,9 +770,10 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
                     table, byOp.values().stream().mapToLong(Long::longValue).sum(), Long::sum));
         }
         if (queuedMove != null) {
-            Envelope move = queuedMove.row();
-            queuedByStream.merge(move.src(), 1L, Long::sum);
-            if (DeliveredRows.hasCdcTimestamp(move)) oldestCdc = Math.min(oldestCdc, move.ts());
+            for (Envelope move : queuedMove.rows()) {
+                queuedByStream.merge(move.src(), 1L, Long::sum);
+                if (DeliveredRows.hasCdcTimestamp(move)) oldestCdc = Math.min(oldestCdc, move.ts());
+            }
         }
         delivery.waiting(queuedByStream, inFlightByTable);
         delivery.oldestPendingCdc(oldestCdc == Long.MAX_VALUE ? 0 : oldestCdc);
@@ -940,7 +963,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             try {
                 settled = settle(batch.future());
                 batch.requireConfirmation(settled.result());
-                if (batch.reply() != null) laneAcknowledgments.accept(batch.reply());
+                for (var ticket : batch.replies()) laneAcknowledgments.accept(ticket);
             } catch (RuntimeException | Error failure) {
                 // Recorded here, synchronously, before this rethrow ever reaches Jet's own tasklet
                 // machinery: once the job's terminal result is durable Jet can no longer hand back this
@@ -1081,7 +1104,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
      * first row - the lowest in it, since a stream's rows go in the order they were taken in.
      */
     private record InFlightBatch(CompletableFuture<SettledWrite> future, List<ChainEntry> positions,
-            DeliveredRows delivered, long firstOrder, SinkLaneAcks.Ticket reply, EngineError receiptError) {
+            DeliveredRows delivered, long firstOrder, List<SinkLaneAcks.Ticket> replies, EngineError receiptError) {
         void requireConfirmation(WriteResult receipt) {
             int expected = delivered.rowCount();
             long accepted = receipt == null ? 0L : receipt.acknowledgedRows();
