@@ -1,6 +1,7 @@
 package io.tapstate.core.dsl;
 
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.TransformBody;
@@ -35,7 +36,11 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
     public record Field(TapstateType type, Nullability nullability, Presence presence, Origin origin) {}
 
     /** Only discovered unique indexes and primary keys belong here. Index coverage is independent of nullability. */
-    public record SourceIdentity(Kind kind, List<String> fields, boolean coversEveryRow) {
+    public record SourceIdentity(Kind kind, List<String> fields, boolean coversEveryRow, boolean requiredComponents) {
+        public SourceIdentity(Kind kind, List<String> fields, boolean coversEveryRow) {
+            this(kind, fields, coversEveryRow, false);
+        }
+
         public SourceIdentity {
             Objects.requireNonNull(kind);
             fields = List.copyOf(fields);
@@ -81,15 +86,16 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
     public static NodeModelEvidence source(NodeModelDerivation.SourceNode source, List<SourceIdentity> constraints) {
         var columns = source.model();
         if (columns == null || !columns.known()) return unknown();
-        var primary = new LinkedHashSet<String>();
+        var requiredFields = new LinkedHashSet<String>();
         for (var key : constraints) {
-            if (key.kind() == Kind.PRIMARY_KEY && key.coversEveryRow() && columns.columns().keySet().containsAll(key.fields())) {
-                primary.addAll(key.fields());
+            if ((key.kind() == Kind.PRIMARY_KEY || key.requiredComponents()) && key.coversEveryRow()
+                    && columns.columns().keySet().containsAll(key.fields())) {
+                requiredFields.addAll(key.fields());
             }
         }
         var fields = new LinkedHashMap<String, Field>();
         columns.columns().forEach((name, type) -> {
-            boolean required = primary.contains(name) || !DeclaredColumnType.nullableOf(type);
+            boolean required = requiredFields.contains(name) || !DeclaredColumnType.nullableOf(type);
             fields.put(name, new Field(DeclaredColumnType.typeOf(type), required ? Nullability.NON_NULL : Nullability.UNKNOWN,
                     required ? Presence.REQUIRED : Presence.UNKNOWN, new Origin(source.sourceId(), source.table(), name)));
         });
@@ -202,24 +208,9 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
         var root = roots.getFirst().model;
         var fields = new LinkedHashMap<>(root.fields);
         Reason uncertainty = root.uncertainty;
-        for (var embed : nest.root().embed()) {
-            if (embed.as() == EmbedAs.ARRAY) {
-                fields.put(embed.path(), new Field(TapstateType.ARRAY, Nullability.NON_NULL, Presence.REQUIRED, null));
-            } else if (embed.as() == EmbedAs.OBJECT) {
-                var prior = fields.get(embed.path());
-                fields.put(embed.path(), prior == null
-                        ? new Field(TapstateType.MAP, Nullability.NON_NULL, Presence.CONDITIONAL, null)
-                        : new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, prior.presence, null));
-            } else if (embed.as() == EmbedAs.FLAT) {
-                // Flat fields are merged after collision checks. A required root property cannot be replaced.
-                fields.replaceAll((name, field) -> field.presence == Presence.REQUIRED ? field
-                        : new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, Presence.UNKNOWN, null));
-                uncertainty = Reason.PARTIAL_EMBED_MODEL;
-            }
-            if (embed.rollup() != null) {
-                embed.rollup().keySet().forEach(name -> fields.put(name,
-                        new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, Presence.UNKNOWN, null)));
-            }
+        var aliases = inputsByAlias(inputs);
+        if (addEmbeddedFields(fields, nest.root().embed(), aliases, new NestRollupEvidence(aliases)) && uncertainty == null) {
+            uncertainty = Reason.PARTIAL_EMBED_MODEL;
         }
 
         var rootKeys = root.identities.stream().filter(key -> key.unavailable == null).toList();
@@ -241,14 +232,59 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
         return new NodeModelEvidence(fields, project(effective, retained), uncertainty);
     }
 
-    /** The join driver projects at most one row per fact. A dimension alias never identifies that row. */
-    private static NodeModelEvidence joined(JoinPlan plan, List<Input> inputs) {
+    /** Flat children contribute their rendered fields only when a live child exists. */
+    private static boolean addEmbeddedFields(Map<String, Field> fields, List<Embed> embeds,
+            Map<String, NodeModelEvidence> aliases, NestRollupEvidence rollups) {
+        if (embeds == null) return false;
+        boolean partial = false;
+        for (var embed : embeds) {
+            if (embed.as() == EmbedAs.ARRAY) {
+                fields.put(embed.path(), new Field(TapstateType.ARRAY, Nullability.NON_NULL, Presence.REQUIRED, null));
+            } else if (embed.as() == EmbedAs.OBJECT) {
+                var prior = fields.get(embed.path());
+                fields.put(embed.path(), prior == null
+                        ? new Field(TapstateType.MAP, Nullability.NON_NULL, Presence.CONDITIONAL, null)
+                        : new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, prior.presence, null));
+            }
+            for (var entry : rollups.fields(embed).entrySet()) {
+                fields.put(entry.getKey(), entry.getValue());
+                partial |= entry.getValue().type() == TapstateType.UNKNOWN;
+            }
+        }
+        for (var embed : embeds) {
+            if (embed.as() != EmbedAs.FLAT) continue;
+            var child = aliases.get(embed.from());
+            var contributed = new LinkedHashMap<String, Field>();
+            if (child != null) contributed.putAll(child.fields);
+            partial |= child == null || child.uncertainty != null;
+            partial |= addEmbeddedFields(contributed, embed.embed(), aliases, rollups);
+            for (var entry : contributed.entrySet()) {
+                var field = entry.getValue();
+                if (fields.containsKey(entry.getKey())) {
+                    partial = true;
+                    fields.put(entry.getKey(), new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, Presence.UNKNOWN, null));
+                } else {
+                    fields.put(entry.getKey(), new Field(field.type, field.nullability, Presence.CONDITIONAL, field.origin));
+                }
+            }
+        }
+
+        return partial;
+    }
+
+    private static Map<String, NodeModelEvidence> inputsByAlias(List<Input> inputs) {
         var byAlias = new LinkedHashMap<String, NodeModelEvidence>();
         for (var input : inputs) {
             // Multiple producers under one alias have no shared row-identity domain.
             if (byAlias.containsKey(input.name)) byAlias.put(input.name, null);
             else byAlias.put(input.name, input.model);
         }
+        return byAlias;
+    }
+
+    /** The join driver projects at most one row per fact. A dimension alias never identifies that row. */
+    private static NodeModelEvidence joined(JoinPlan plan, List<Input> inputs) {
+        var byAlias = inputsByAlias(inputs);
         var aliases = new LinkedHashMap<String, NodeModelEvidence>();
         plan.from().sources().forEach(source -> aliases.put(source.name(), byAlias.get(source.declared())));
         var fact = plan.factSource();

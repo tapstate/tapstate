@@ -1,10 +1,13 @@
 package io.tapstate.app;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.adapters.transform.JsOutputAnalysis;
 import io.tapstate.core.dsl.JsNodeModel;
+import io.tapstate.core.dsl.EditStreamCache;
+import io.tapstate.core.dsl.NodeModelDerivation.StreamOutput;
 import io.tapstate.core.dsl.NodeModelEvidence;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.SourceResource;
@@ -24,17 +27,29 @@ import java.util.Optional;
 
 /** One captured source definition and physical model per connection for the entire edit or candidate. */
 final class DraftModelInputs implements ArtifactStore {
-    private static final ObjectMapper JSON = new ObjectMapper();
+    // Older discoveries fingerprint exactly as before. A new positive observation changes the model ID.
+    private interface TableJson {
+        @JsonInclude(JsonInclude.Include.NON_EMPTY) List<List<String>> requiredUniqueKeys();
+    }
+    private interface IdentityJson {
+        @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean requiredComponents();
+    }
+    private static final ObjectMapper JSON = new ObjectMapper()
+            .addMixIn(SourceTable.class, TableJson.class)
+            .addMixIn(NodeModelEvidence.SourceIdentity.class, IdentityJson.class);
     private final ArtifactStore artifacts;
     private final SchemaStore schemas;
     private final Map<String, Optional<Resource>> definitions = new HashMap<>();
     private final Map<String, Optional<SourceModel>> models = new HashMap<>();
     private final Map<String, Map<String, SourceTable>> tables = new HashMap<>();
     private final Map<List<String>, String> physical = new HashMap<>();
-    record Materialized(TargetTable table, NodeModelEvidence evidence) {}
+    record Materialized(TargetTable table, StreamOutput output) {}
 
     private final Map<List<String>, Materialized> materialized = new HashMap<>();
     private final JsNodeModel.Analyzer scripts = JsOutputAnalysis.forDerivation();
+    private final Map<List<String>, Materialized> assemblies = new HashMap<>();
+    final DraftModelCheckpoints<DraftStreamState.Restored> checkpoints = new DraftModelCheckpoints<>(DraftStreamState::restore);
+    final EditStreamCache<StreamOutput> stages = new EditStreamCache<>();
     private final Optional<String> managedSource;
 
     DraftModelInputs(ArtifactStore artifacts, SchemaStore schemas) {
@@ -58,19 +73,28 @@ final class DraftModelInputs implements ArtifactStore {
     }
 
     SourceTable table(String id, String name) {
-        return tables.computeIfAbsent(id, sourceId -> {
-            var index = new LinkedHashMap<String, SourceTable>();
-            get(sourceId).filter(SourceResource.class::isInstance).map(SourceResource.class::cast).map(this::model)
-                    .ifPresent(model -> model.tables().forEach(table -> index.putIfAbsent(table.name(), table)));
-            return index;
-        }).get(name);
+        var source = get(id).filter(SourceResource.class::isInstance).map(SourceResource.class::cast).orElse(null);
+        var model = source == null ? null : model(source);
+        return model == null ? null : tableIndex(source.id(), model).get(name);
+    }
+
+    private Map<String, SourceTable> tableIndex(String sourceId, SourceModel model) {
+        return tables.computeIfAbsent(sourceId, ignored -> TargetModelResolver.tablesByName(model));
+    }
+
+    SourceTableSelection.Names outputNames(SourceResource source, SourceModel model) {
+        return SourceTableSelection.forIndexedOutputNames(source, model == null ? null : tableIndex(source.id(), model).keySet());
     }
 
     String physicalFingerprint(String source, String name) {
         return physical.computeIfAbsent(List.of(source, name), key -> {
             var table = table(source, name);
             if (table == null) return CanonicalHash.ofText(JsonWriter.write(List.of(source, name, "undiscovered")));
-            var shape = new SourceTable(name, table.fields(), table.primaryKey(), table.indexes());
+            var shape = new SourceTable(name, table.fields(), table.primaryKey(), table.indexes(), null, table.requiredUniqueKeys());
+            // Older snapshots could trust a unique index solely because of this user-controlled name.
+            if (table.indexes().stream().anyMatch(index -> index.unique() && index.name().startsWith("__t__"))) {
+                return CanonicalHash.ofText(json(List.of(source, shape, "observed-index-coverage-v1")));
+            }
             return CanonicalHash.ofText(json(List.of(source, shape)));
         });
     }
@@ -78,6 +102,15 @@ final class DraftModelInputs implements ArtifactStore {
     /** A downstream target rename can reuse the exact producer model already calculated in this edit. */
     Materialized materialize(String fingerprint, String stream, java.util.function.Supplier<Materialized> derive) {
         return materialized.computeIfAbsent(List.of(fingerprint, stream), ignored -> derive.get());
+    }
+
+    Materialized assembly(String fingerprint, String stream, java.util.function.Supplier<Materialized> derive) {
+        return assemblies.computeIfAbsent(List.of(fingerprint, stream), ignored -> derive.get());
+    }
+
+    String stageJson(String fingerprint, String stream, boolean assembly) {
+        var stage = materialized.get(List.of(fingerprint, stream));
+        return DraftStreamState.encode(stage.output(), assembly ? stage.table() : null);
     }
 
     static String render(TargetTable table, NodeModelEvidence evidence, String physicalFingerprint, List<String> sourceTables) {

@@ -24,16 +24,23 @@ final class MongoDraftRevisionFeed implements RevisionFeed {
     private String after;
     private boolean scanning = true;
 
-    MongoDraftRevisionFeed(MongoCollection<Document> collection) {
+    private final ModelWatchTiming timing;
+
+    MongoDraftRevisionFeed(MongoCollection<Document> collection, ModelWatchTiming timing) {
+        this.timing = timing;
         drafts = collection.withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary());
         var projection = new Document("_id", 1).append("operationType", 1).append("documentKey", 1)
-                .append("fullDocument.revision", 1).append("fullDocument.deleted", 1);
+                .append("fullDocument.revision", 1).append("fullDocument.deleted", 1)
+                .append("updateDescription.updatedFields.deleted", 1);
         changes = StoreIo.call(() -> drafts.watch(List.of(new Document("$project", projection)))
-                .batchSize(PAGE_SIZE).maxAwaitTime(30, TimeUnit.SECONDS).cursor());
+                .batchSize(PAGE_SIZE).maxAwaitTime(timing.awaitMillis(), TimeUnit.MILLISECONDS).cursor());
     }
 
     @Override public List<Notice> poll() {
-        return StoreIo.call(() -> scanning ? scanPage() : nextChanges());
+        if (scanning) return StoreIo.call(this::scanPage);
+        var notices = StoreIo.call(this::nextChanges);
+        if (notices.isEmpty()) timing.idle();
+        return notices;
     }
 
     private List<Notice> scanPage() {
@@ -67,7 +74,12 @@ final class MongoDraftRevisionFeed implements RevisionFeed {
             var body = event.getFullDocument();
             boolean deleted = switch (event.getOperationType()) {
                 case DELETE -> true;
-                case INSERT, REPLACE, UPDATE -> body != null && Boolean.TRUE.equals(body.get("deleted"));
+                case INSERT, REPLACE -> body != null && Boolean.TRUE.equals(body.get("deleted"));
+                case UPDATE -> {
+                    var update = event.getUpdateDescription();
+                    var fields = update == null ? null : update.getUpdatedFields();
+                    yield fields != null && org.bson.BsonBoolean.TRUE.equals(fields.get("deleted"));
+                }
                 default -> throw unavailable();
             };
             page.add(new Notice(key.getString("_id").getValue(), revision(body), deleted));

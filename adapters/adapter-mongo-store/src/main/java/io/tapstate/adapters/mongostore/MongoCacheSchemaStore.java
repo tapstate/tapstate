@@ -39,14 +39,21 @@ final class MongoCacheSchemaStore implements SchemaStore {
         this(access, false);
     }
 
+    private final ModelWatchTiming watchTiming;
+
     MongoCacheSchemaStore(MongoCacheMetadataAccess access, boolean startPlanning) {
+        this(access, startPlanning, ModelWatchTiming.DEFAULT);
+    }
+
+    MongoCacheSchemaStore(MongoCacheMetadataAccess access, boolean startPlanning, ModelWatchTiming watchTiming) {
+        this.watchTiming = watchTiming;
         this.access = Objects.requireNonNull(access, "access");
         this.rows = access.collection.withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
         this.startPlanning = startPlanning;
     }
 
     @Override public PublicationFeed watchPublications() {
-        return new MongoSchemaPublicationFeed(rows, access);
+        return new MongoSchemaPublicationFeed(rows, access, watchTiming);
     }
 
     @Override public void save(DiscoveredSourceModel discovered) {

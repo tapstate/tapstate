@@ -104,7 +104,14 @@ public interface DraftModelStore {
 
     /** Expiry is measured by the database. A later attempt fences both completion and release. */
     Claim claim(String pipelineId, long revision, String modelId, UUID attempt, java.time.Duration lease);
+    /** Extend an existing calculation only while this exact attempt owns it. Never acquire or recreate it. */
+    boolean renew(String pipelineId, String modelId, UUID attempt, java.time.Duration lease);
     boolean complete(String pipelineId, Snapshot snapshot, UUID attempt);
+    /** Optional, reconstructible editor state. The public snapshot remains immutable and independently readable. */
+    record SavedStage(String modelJson, String stateJson) {}
+    boolean complete(String pipelineId, Snapshot snapshot, UUID attempt, String stateJson);
+    Map<String, SavedStage> stages(String pipelineId, Set<String> modelIds);
+
     boolean release(String pipelineId, String modelId, UUID attempt);
 
     /** Repeated submissions of the same identity must agree with the stored model. */

@@ -18,6 +18,11 @@ public record PipelinePreviewCommand(
 
     public PipelinePreviewCommand(String pipelineId, String outputId, Integer rootLimit, String sampleId,
             List<ArtifactDraft> drafts, String nodeId, long revision) {
-        this(pipelineId, outputId, rootLimit, sampleId, drafts, new DraftModelSelection(nodeId, revision));
+        this(pipelineId, outputId, rootLimit, sampleId, drafts, nodeId, revision, null);
+    }
+
+    public PipelinePreviewCommand(String pipelineId, String outputId, Integer rootLimit, String sampleId,
+            List<ArtifactDraft> drafts, String nodeId, long revision, String candidateViewId) {
+        this(pipelineId, outputId, rootLimit, sampleId, drafts, new DraftModelSelection(nodeId, revision, candidateViewId));
     }
 }

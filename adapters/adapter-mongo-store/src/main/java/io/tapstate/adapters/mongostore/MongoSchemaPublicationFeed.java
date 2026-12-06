@@ -15,24 +15,44 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
-/** Emits the source ID when a published envelope atomically points at a complete generation. */
+/** Project only document IDs from source definitions or completed discovery publications. */
 final class MongoSchemaPublicationFeed implements SchemaStore.PublicationFeed {
     private static final int BATCH = 128;
     private final MongoChangeStreamCursor<ChangeStreamDocument<Document>> changes;
     private final MongoCacheMetadataAccess cache;
 
-    MongoSchemaPublicationFeed(MongoCollection<Document> collection, MongoCacheMetadataAccess cache) {
-        this.cache = cache;
-        if (cache != null) cache.read(session -> null);
+    private final ModelWatchTiming timing;
+
+    MongoSchemaPublicationFeed(MongoCollection<Document> collection, MongoCacheMetadataAccess cache, ModelWatchTiming timing) {
+        this(collection, cache, timing, publications(cache));
+    }
+
+    static MongoSchemaPublicationFeed definitions(MongoCollection<Document> collection, ModelWatchTiming timing) {
+        // In the legacy shared artifact collection a delete carries only the ID. Consumers
+        // intersect these IDs with their subscribed sources before reading any definition.
+        var writes = new Document("operationType", new Document("$in", List.of("insert", "replace", "update", "delete")))
+                .append("documentKey._id", new Document("$type", "string"));
+        return new MongoSchemaPublicationFeed(collection, null, timing, writes);
+    }
+
+    private static Document publications(MongoCacheMetadataAccess cache) {
         var published = new Document("operationType", "replace")
                 .append("fullDocument.modelVersion", MongoSchemaStore.RESOLVED_TYPES)
                 .append("fullDocument.connectorId", new Document("$type", "string"))
                 .append("fullDocument.generation", new Document("$type", "string"));
         if (cache != null) published.append("fullDocument.cacheScope", cache.scopeDocument());
-        var stages = List.of(new Document("$match", published),
+        return published;
+    }
+
+    private MongoSchemaPublicationFeed(MongoCollection<Document> collection, MongoCacheMetadataAccess cache,
+            ModelWatchTiming timing, Document filter) {
+        this.timing = timing;
+        this.cache = cache;
+        if (cache != null) cache.read(session -> null);
+        var stages = List.of(new Document("$match", filter),
                 new Document("$project", new Document("_id", 1).append("operationType", 1).append("documentKey", 1)));
         changes = StoreIo.call(() -> collection.withReadConcern(ReadConcern.MAJORITY).withReadPreference(ReadPreference.primary())
-                .watch(stages).batchSize(BATCH).maxAwaitTime(30, TimeUnit.SECONDS).cursor());
+                .watch(stages).batchSize(BATCH).maxAwaitTime(timing.awaitMillis(), TimeUnit.MILLISECONDS).cursor());
     }
 
     @Override public List<String> poll() {
@@ -52,6 +72,7 @@ final class MongoSchemaPublicationFeed implements SchemaStore.PublicationFeed {
             } while (events < BATCH && changes.available() > 0);
             return List.copyOf(sources);
         });
+        if (signals.isEmpty()) timing.idle();
         if (cache != null && !signals.isEmpty()) cache.read(session -> null);
         return signals;
     }

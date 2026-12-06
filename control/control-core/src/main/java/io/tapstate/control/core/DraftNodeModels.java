@@ -50,11 +50,12 @@ public final class DraftNodeModels {
             }
         }
         var known = PipelineDraftCompiler.modelNodeIds(draft);
+        String limit = PipelineDraftCompiler.graphModelDiagnostic(draft);
         for (String id : missing) {
-            boolean waiting = known.contains(id);
-            if (table != null && waiting && view.map(DraftModelStore.ReadView::manifestComplete).orElse(false)) continue;
-            results.add(item(new Output(id, table, null), waiting ? Phase.QUEUED : Phase.BLOCKED, null, null,
-                    waiting ? null : "unknown-draft-node"));
+            String diagnostic = known.contains(id) ? limit : "unknown-draft-node";
+            if (table != null && diagnostic == null && view.map(DraftModelStore.ReadView::manifestComplete).orElse(false)) continue;
+            results.add(item(new Output(id, table, null), diagnostic == null ? Phase.QUEUED : Phase.BLOCKED,
+                    null, null, diagnostic));
         }
         return new Answer(draft.revision(), fingerprint, view.map(result -> result.refresh().generation()).orElse(null), results);
     }

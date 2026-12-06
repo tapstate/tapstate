@@ -18,7 +18,11 @@ public record PipelinePreviewRequest(
         Instant deadline,
         DraftModelSelection draftModel) implements Serializable {
 
-    public record DraftModelSelection(String nodeId, long revision) implements Serializable {
+    public record DraftModelSelection(String nodeId, long revision, String candidateViewId) implements Serializable {
+        public DraftModelSelection(String nodeId, long revision) {
+            this(nodeId, revision, null);
+        }
+
         public DraftModelSelection {
             requireText(nodeId, "nodeId");
             if (revision < 1) throw new IllegalArgumentException("draft model revision must be positive");
