@@ -501,9 +501,18 @@ the previous selection and publish it, then start the pipeline. Check both
 `match_fields` and the override in `match_fields_by_table` for the renamed
 table. If the table previously relied on its inferred key, restore that default.
 
-To use the new fields when the source and target positions cannot be reconciled,
-follow the independent rebuild procedure below. Appending a snapshot to the
-original target can leave rows that only matched the previous key.
+If you need to preserve the original data and cannot reconcile source and
+target positions, use the independent rebuild below. Appending a snapshot to
+the original target can leave rows that only matched the previous key.
+
+If all earlier writes are settled and you intend to replace **every** sync
+target from a fresh snapshot, first confirm the source still contains all
+the data you need. This operation removes target-only rows and may assign
+new MongoDB `_id` values. Publish the new fields, run `stop <pipeline-id>`
+and confirm the state reset. Wait for the reset to finish. Start with a
+snapshot and select **clear** for every sync target (`on_full_load: clear`).
+CDC-only mode and mixed clear/append policies cannot establish a fresh copy.
+After the rebuild, use `stop <pipeline-id> --keep-state` for a normal restart.
 
 ### Recover after a target key change loses its acknowledgement
 

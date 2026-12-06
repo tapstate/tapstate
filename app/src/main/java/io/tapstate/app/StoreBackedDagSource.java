@@ -439,13 +439,20 @@ final class StoreBackedDagSource implements DagSource {
 
         var verified = validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs));
         var element = selection.orElseThrow();
-        // An intent changes on every stop/start. The original preparation roster binds the
-        // ordered keys across intents. A cleared generation cannot prove that earlier cutoff.
-        if (pass == null || pass.scope().stateGeneration() != 1 || !supportsSelectedKeys(pipeline, serve)) {
+        if (pass == null || !supportsSelectedKeys(pipeline, serve)
+                || (pass.scope().stateGeneration() > 1 && !replacesPreviousTargets(pipeline, serve))) {
             throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
                     Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
         }
         return verified;
+    }
+
+    // A replacement generation has no proof of the old matching scheme. Only a snapshot
+    // with an explicit clear on every writer can discard it. READY receipts still prevent
+    // clearing again on resume, and the captured-start guard checks unresolved moves first.
+    private static boolean replacesPreviousTargets(PipelineResource pipeline, ServeBlock.Inline serve) {
+        if (pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.CDC_ONLY) return false;
+        return serve.sync().stream().allMatch(element -> onFullLoad(element.onFullLoad()) == OnFullLoad.CLEAR);
     }
 
     private boolean supportsSelectedKeys(PipelineResource pipeline, ServeBlock.Inline serve) {

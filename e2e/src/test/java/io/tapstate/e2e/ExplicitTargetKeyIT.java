@@ -276,6 +276,32 @@ class ExplicitTargetKeyIT {
                             new Document("_id", "r").append("ID", 7L).append("REF_NO", 44L));
                     assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                             order(key, "a", 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
+                    if (!shared) {
+                        workspace.put("orders.tap.yml", originalPipeline.replace("[TENANT, ORDER_NO]", "[ID]"));
+                        control.apply(workspace);
+                        var prior = NativePipelineScopes.current(storage, PIPELINE);
+                        control.stop(PIPELINE, true);
+                        NativePipelineScopes.awaitCleared(control, storage, prior, BOUND);
+                        sql.executeUpdate("DELETE FROM ORDERS WHERE ID=2");
+                        sql.executeUpdate("UPDATE ORDERS SET VAL=88 WHERE ID=1");
+                        assertThat(rows.countDocuments()).isEqualTo(2);
+                        control.startAnswering(PIPELINE, "target-not-empty", "clear");
+                        Await.until("an explicitly cleared full load replaces the previous matching scheme", BOUND, () -> {
+                            assertThat(control.failure(PIPELINE)).isEmpty();
+                            return rows.countDocuments() == 1
+                                    && rows.countDocuments(new Document("ID", 1).append("VAL", 88)) == 1;
+                        }, () -> control.pipelineStatus(PIPELINE).toString());
+                        var rebuiltId = rows.find().first().get("_id");
+                        stopAndSettle(control);
+                        sql.executeUpdate("UPDATE ORDERS SET VAL=99 WHERE ID=1");
+                        control.lifecycle(PIPELINE, LifecycleVerb.START);
+                        Await.until("the next start resumes without clearing the rebuilt document", BOUND, () -> {
+                            assertThat(control.failure(PIPELINE)).isEmpty();
+                            return rows.countDocuments(new Document("_id", rebuiltId).append("VAL", 99)) == 1;
+                        }, () -> control.pipelineStatus(PIPELINE).toString());
+                        assertThat(rows.countDocuments()).isOne();
+                        stopAndSettle(control);
+                    }
                 }
             }
         }

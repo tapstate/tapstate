@@ -145,7 +145,7 @@
   },
   "TS0360037": {
     "message": "Pipeline {pipeline} cannot start because sync node {node} has no verified write plan for the selected match fields.",
-    "solution": "Keep the current targets and checkpoint. Use a server that can verify the selected fields and perform updates with that key before starting this configuration."
+    "solution": "Keep the checkpoint and restore the previous match fields to resume. After a state reset, a replacement snapshot requires clear on every sync target. To preserve existing data, rebuild into separate empty targets with a new pipeline."
   },
   "TS0360038": {
     "message": "Sync node {node} has a match field override for {table}, which it does not write.",

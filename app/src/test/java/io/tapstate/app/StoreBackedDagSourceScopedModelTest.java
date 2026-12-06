@@ -195,7 +195,17 @@ class StoreBackedDagSourceScopedModelTest {
         assertThat(calls).hasValue(1);
     }
 
-    @Test void twoRenamedTargetsUseTheValidatedStreamWithoutASecondTerminalWalk() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "1, snapshot_and_cdc, append, append, true",
+            "2, snapshot_and_cdc, clear, clear, true",
+            "3, snapshot_only, clear, clear, true",
+            "2, snapshot_and_cdc, clear, append, false",
+            "2, snapshot_and_cdc, append, clear, false",
+            "2, cdc_only, clear, clear, false"
+    })
+    void twoRenamedTargetsUseTheValidatedStreamWithoutASecondTerminalWalk(
+            long generation, String mode, String firstPolicy, String secondPolicy, boolean admitted) {
         var f = fixture(false);
         var id = new SourceField("id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
         f.store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1,
@@ -205,21 +215,29 @@ class StoreBackedDagSourceScopedModelTest {
                 kind: pipeline
                 id: p
                 source: [{id: src, srs: true}]
+                settings: {read_mode: %s}
                 transforms:
                   - {id: projected, from: orders, type: map, fields: {number: "$id"}}
                 serve:
                   from: projected
                   sync:
-                    - {id: first, source: dest, rename: {prefix: live_}, match_fields: [number]}
-                    - {id: second, source: dest, rename: {prefix: copy_}, match_fields: [number]}
-                """);
+                    - {id: first, source: dest, rename: {prefix: live_}, match_fields: [number], on_full_load: %s}
+                    - {id: second, source: dest, rename: {prefix: copy_}, match_fields: [number], on_full_load: %s}
+                """.formatted(mode, firstPolicy, secondPolicy));
         f.store.artifacts().save(pipeline);
         var pass = mock(PipelineConvergencePass.class);
-        var scope = new PipelineIntentScope("cluster-a", 1, "cache-a", "p", 1);
+        var scope = new PipelineIntentScope("cluster-a", 1, "cache-a", "p", generation);
         when(pass.scope()).thenReturn(scope);
         when(pass.intent()).thenReturn(new PipelineIntentSnapshot(scope, 1,
                 new DesiredState("p", PipelineState.RUNNING, CanonicalHash.of(pipeline))));
         when(pass.derivedSchemas()).thenReturn(f.views.models);
+        if (!admitted) {
+            assertThatThrownBy(() -> f.source.prepareStart(pass, "default"))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED));
+            assertThat(f.views.models.latest("p", "projected")).isEmpty();
+            return;
+        }
         try (var models = org.mockito.Mockito.mockStatic(NodeModelDerivation.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
             f.source.prepareStart(pass, "default").plan();
             models.verify(() -> NodeModelDerivation.prepareStreams(org.mockito.ArgumentMatchers.any(),
