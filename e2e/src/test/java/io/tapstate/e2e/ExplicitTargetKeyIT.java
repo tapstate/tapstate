@@ -1,6 +1,7 @@
 package io.tapstate.e2e;
 
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.IndexOptions;
 import io.tapstate.adapters.pdk.ConnectorError;
 import io.tapstate.adapters.pdk.ConnectorIntrospector;
@@ -598,6 +599,9 @@ class ExplicitTargetKeyIT {
             }
             stopAndSettle(control);
             sql.executeUpdate("DELETE FROM ORDERS WHERE ID=3");
+            if (projected) {
+                verifyRejectedNestChange(control, storage, workspace, rows, peer);
+            }
             control.lifecycle(PIPELINE, LifecycleVerb.START);
             Await.until("restart deletes the original row with the last emitted tuple", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
@@ -608,6 +612,46 @@ class ExplicitTargetKeyIT {
             assertThat(peer.countDocuments(new Document("ID", 2).append(number, 100))).isOne();
             stopAndSettle(control);
         }
+    }
+
+    private static void verifyRejectedNestChange(ControlPlane control, PreparedNativeStore storage,
+            Map<String, String> workspace, MongoCollection<Document> rows, MongoCollection<Document> peer) {
+        var pipeline = workspace.get("orders.tap.yml");
+        // Only the second target changes. Neither writer may consume the queued deletion.
+        peer.createIndex(new Document("TENANT", 1).append("NUMBER", 1), new IndexOptions().unique(true));
+        var businessBefore = rows.find().into(new ArrayList<>());
+        var peerBefore = peer.find().into(new ArrayList<>());
+        try (var cache = MongoClients.create(storage.cacheUri())) {
+            var db = cache.getDatabase(storage.cacheDatabase());
+            var roots = db.getCollection("nest_state");
+            var scope = new Document("_id.placement.scope.pipelineId", PIPELINE);
+            var order = new Document("_id", 1);
+            var history = roots.find(scope).sort(order).into(new ArrayList<>());
+            assertThat(history).isNotEmpty();
+            var receipts = db.getCollection("sink_preparations");
+            var prepared = receipts.find().sort(order).into(new ArrayList<>());
+            assertThat(prepared).hasSize(2);
+            var progress = sourceProgress(storage, false);
+            assertThat(progress).isNotNull();
+            workspace.put("orders.tap.yml", pipeline.replace("match_fields: [ID]",
+                    "match_fields: [TENANT, NUMBER]"));
+            control.apply(workspace);
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            Await.until("changing one Nest target requires verified output history", BOUND,
+                    () -> control.failure(PIPELINE).isPresent(), () -> control.pipelineStatus(PIPELINE).toString());
+            var failure = control.failure(PIPELINE).orElseThrow();
+            assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED.code());
+            assertThat(failure.params()).containsEntry("table", "by_id_ORDERS");
+            stopAndSettle(control);
+            assertThat(progress.equals(sourceProgress(storage, false))).as("capture progress").isTrue();
+            assertThat(history.equals(roots.find(scope).sort(order).into(new ArrayList<>())))
+                    .as("retained Nest roots and output history").isTrue();
+            assertThat(receipts.find().sort(order).into(new ArrayList<>())).isEqualTo(prepared);
+        }
+        assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(businessBefore);
+        assertThat(peer.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(peerBefore);
+        workspace.put("orders.tap.yml", pipeline);
+        control.apply(workspace);
     }
 
     private static Document sourceProgress(PreparedNativeStore storage, boolean shared) {
