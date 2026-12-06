@@ -220,6 +220,16 @@ public final class RootAssembly implements Serializable {
         return rootPresent && order.equals(rootOrder) && missingObjectReferences != null;
     }
 
+    boolean matchesStoredKey(NestVertex vertex, String stateKey) {
+        if (rootOrder == null) return false;
+        // A tombstone no longer has identity fields. Its history must independently prove
+        // that no target is visible, and it cannot supply a new document identity.
+        if (!rootPresent) return rootFields == null;
+        if (rootFields == null) return false;
+        var key = NestKeys.valuesOf(rootFields, vertex.partitionKey(), vertex.mapName());
+        return !key.contains(null) && NestStateKeys.nameOf(key).equals(stateKey);
+    }
+
     boolean hasUnreleasedOutput() {
         return holdsAnything() || (rootPresent && missingObjectReferences == null);
     }

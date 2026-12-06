@@ -14,11 +14,20 @@ import java.util.Set;
  * A filtered row has an empty image. Missing history cannot establish that a row was filtered.
  */
 public record NestOutputReplay(Optional<Map<String, Object>> image, Map<String, ChainPosition> positions,
-        Set<NestBinding.OutputTarget> targets) {
+        Set<NestBinding.OutputTarget> targets, boolean rootPresent) {
 
     @Override public String toString() {
         return "NestOutputReplay[visible=" + image.isPresent() + ", sources=" + positions.size()
                 + ", targets=" + targets.size() + "]";
+    }
+
+    /** Validate the physical root address before a projection can rename or discard its key. */
+    public static NestOutputReplay inspectStored(String stateKey, byte[] state, NestTopology topology, String stream,
+            List<TransformPort> stages) {
+        var vertex = topology.assembler();
+        if (!(NestStateMapStore.decodeState(vertex.mapName(), state) instanceof RootAssembly root)
+                || !root.matchesStoredKey(vertex, stateKey)) throw RootMoveAcks.unconfirmed(vertex);
+        return inspect(root, topology, stream, stages);
     }
 
     public static NestOutputReplay inspect(RootAssembly root, NestTopology topology, String stream,
@@ -45,7 +54,7 @@ public record NestOutputReplay(Optional<Map<String, Object>> image, Map<String, 
                 throw RootMoveAcks.unconfirmed(vertex);
             }
         }
-        return new NestOutputReplay(row.map(Envelope::after), positions, history.outputs().keySet());
+        return new NestOutputReplay(row.map(Envelope::after), positions, history.outputs().keySet(), root.rootPresent());
     }
 
     // A root deletion and a filtered image both retract the last visible output.

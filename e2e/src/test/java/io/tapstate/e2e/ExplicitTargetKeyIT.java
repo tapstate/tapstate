@@ -25,7 +25,6 @@ import io.tapstate.runtime.engine.OperatorMapCoordinates;
 import io.tapstate.runtime.engine.nest.NestOutputReplay;
 import io.tapstate.runtime.engine.nest.NestTable;
 import io.tapstate.runtime.engine.nest.NestTopology;
-import io.tapstate.runtime.engine.nest.RootAssembly;
 import io.tapstate.spi.sink.DdlPolicy;
 import io.tapstate.spi.sink.SinkConfig;
 import io.tapstate.spi.sink.TargetField;
@@ -44,8 +43,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
-import java.io.ByteArrayInputStream;
-import java.io.ObjectInputStream;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -720,7 +717,7 @@ class ExplicitTargetKeyIT {
         control.apply(workspace);
     }
 
-    private static List<byte[]> onlineStoppedRoots(InProcessServer server, PreparedNativeStore storage) throws Exception {
+    private static Map<String, byte[]> onlineStoppedRoots(InProcessServer server, PreparedNativeStore storage) throws Exception {
         var intent = NativePipelineScopes.intent(storage, PIPELINE);
         var root = OperatorMapCoordinates.nest(intent.scope(), storage.cacheDatabase(), "assembled", List.of(),
                 OperatorMapCoordinates.NestMap.STATE, null);
@@ -739,10 +736,10 @@ class ExplicitTargetKeyIT {
             var failure = new IllegalStateException("interrupt verification");
             assertThatThrownBy(() -> server.inspectStoppedNest(intent, epoch,
                     (p, key, bytes, pending) -> { throw failure; })).isSameAs(failure);
-            var roots = new ArrayList<byte[]>();
+            var roots = new LinkedHashMap<String, byte[]>();
             var counts = server.inspectStoppedNest(intent, epoch, (p, key, bytes, pending) -> {
                 assertThat(pending).isFalse();
-                if (p.equals(root)) roots.add(bytes);
+                if (p.equals(root)) assertThat(roots.put(key, bytes)).isNull();
             });
             assertThat(counts.values().stream().mapToLong(Long::longValue).sum()).isEqualTo(expected);
             assertThat(counts.get(root)).isEqualTo((long) roots.size());
@@ -757,7 +754,7 @@ class ExplicitTargetKeyIT {
 
     // The live source has already changed ID 2 and deleted ID 3. Reconstruct the stopped
     // output from the captured roots and the same Map/Filter implementation used by Jet.
-    private static List<byte[]> stoppedRoots(PreparedNativeStore storage, long expectedRows) {
+    private static Map<String, byte[]> stoppedRoots(PreparedNativeStore storage, long expectedRows) {
         var scope = NativePipelineScopes.current(storage, PIPELINE);
         var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
         var binding = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
@@ -773,11 +770,11 @@ class ExplicitTargetKeyIT {
             assertThat(attempt.acquired()).isTrue();
             try {
                 var checkpoint = cache.pipelineStates(scope).read(PIPELINE).orElseThrow();
-                var roots = new ArrayList<byte[]>();
+                var roots = new LinkedHashMap<String, byte[]>();
                 var counts = cache.inspectStoppedNest(scope, WorkloadClaimFence.from(attempt.claim()),
                         checkpoint.epoch(), () -> {}, (placement, stateKey, bytes, pending) -> {
                             assertThat(pending).isFalse();
-                            if (root.equals(placement)) roots.add(bytes);
+                            if (root.equals(placement)) assertThat(roots.put(stateKey, bytes)).isNull();
                         });
                 assertThat(counts.values().stream().mapToLong(Long::longValue).sum()).isEqualTo(expectedRows);
                 assertThat(counts.get(root)).isEqualTo((long) roots.size());
@@ -789,7 +786,7 @@ class ExplicitTargetKeyIT {
         }
     }
 
-    private static void verifyStoppedNestOutput(String pipeline, List<byte[]> history,
+    private static void verifyStoppedNestOutput(String pipeline, Map<String, byte[]> history,
             MongoCollection<Document> business, MongoCollection<Document> peer) throws Exception {
         var steps = ((PipelineResource) new DslParser().parse(pipeline)).transforms();
         var nest = (TransformBody.Nest) ((Step.Inline) steps.getFirst()).body();
@@ -804,17 +801,14 @@ class ExplicitTargetKeyIT {
         int hidden = 0;
         try (var map = StatelessTransforms.map(MapSpec.from(projection));
                 var visible = StatelessTransforms.filter(filter.expr())) {
-            for (var state : history) {
-                try (var input = new ObjectInputStream(new ByteArrayInputStream(state))) {
-                    var root = (RootAssembly) input.readObject();
-                    if (!root.rootPresent()) continue;
-                    var replay = NestOutputReplay.inspect(root, topology, "assembled", List.of(map, visible));
-                    assertThat(replay.positions()).isNotEmpty();
-                    assertThat(replay.targets()).extracting(target -> target.table())
-                            .containsExactlyInAnyOrder("live_ORDERS", "by_id_ORDERS");
-                    if (replay.image().isPresent()) images.add(new Document(ConvertedValue.unwrapRow(replay.image().get())));
-                    else hidden++;
-                }
+            for (var state : history.entrySet()) {
+                var replay = NestOutputReplay.inspectStored(state.getKey(), state.getValue(), topology,
+                        "assembled", List.of(map, visible));
+                assertThat(replay.positions()).isNotEmpty();
+                assertThat(replay.targets()).extracting(target -> target.table())
+                        .containsExactlyInAnyOrder("live_ORDERS", "by_id_ORDERS");
+                if (replay.image().isPresent()) images.add(new Document(ConvertedValue.unwrapRow(replay.image().get())));
+                else if (replay.rootPresent()) hidden++;
             }
         }
         assertThat(hidden).isOne();

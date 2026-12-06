@@ -194,6 +194,27 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
     }
 
     @Test
+    void stoppedRootMustMatchItsAddressBeforeAnyProjection() throws Exception {
+        var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of());
+        var processor = throttled(0).withOutputTargets(List.of(target));
+        feed(processor, ROOT_ROWS, customer(1, "C1", "100"));
+        var bytes = StateWaveSize.encode(store.load(List.of("C1")));
+        var other = NestStateKeys.nameOf(List.of("C2"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inspectStored(other, bytes,
+                TOPOLOGY, "doc", List.of(event -> { throw new AssertionError("wrong document projected"); })))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inspectStored(other,
+                StateWaveSize.encode("wrong state type"), TOPOLOGY, "doc", List.of()))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inspectStored(other,
+                Arrays.copyOf(bytes, bytes.length / 2), TOPOLOGY, "doc", List.of()))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE));
+    }
+
+    @Test
     void onlyReleasedDocumentsAdvanceEachTargetKeyAcrossWindowsAndRestarts() throws Exception {
         var byName = new NestBinding.OutputTarget("names", "people", "name-origin",
                 List.of("name"), List.of("customer_id"));
@@ -206,7 +227,8 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         assertThat(feed(processor, ROOT_ROWS, customer(3, "C1", "102"))).isEmpty();
         var key = List.of("C1");
         var held = store.load(key);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inspect(held, TOPOLOGY, "doc", List.of()))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inspectStored(
+                NestStateKeys.nameOf(key), StateWaveSize.encode(held), TOPOLOGY, "doc", List.of()))
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                         error -> assertThat(error.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
         var previous = held.outputHistory().outputs();
@@ -222,7 +244,8 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes))) {
             store.save(key, (RootAssembly) input.readObject());
         }
-        var replay = NestOutputReplay.inspect(store.load(key), TOPOLOGY, "doc", List.of());
+        var replay = NestOutputReplay.inspectStored(NestStateKeys.nameOf(key), bytes, TOPOLOGY, "doc", List.of());
+        assertThat(replay.rootPresent()).isTrue();
         assertThat(replay.image()).contains(changed.after());
         assertThat(replay.positions().get("customer").order()).isEqualTo(at(3));
         assertThat(replay.targets()).containsExactlyInAnyOrderElementsOf(destinations);
@@ -234,6 +257,11 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
             assertThat(last.visible()).isFalse();
             assertThat(last.positions().get("customer").order()).isEqualTo(at(4));
         });
+        var tombstone = NestOutputReplay.inspectStored(NestStateKeys.nameOf(key), StateWaveSize.encode(store.load(key)),
+                TOPOLOGY, "doc", List.of());
+        assertThat(tombstone.rootPresent()).isFalse();
+        assertThat(tombstone.image()).isEmpty();
+        assertThat(tombstone.positions().get("customer").order()).isEqualTo(at(4));
         assertThat(feed(restarted, ROOT_ROWS, customer(5, "C1", "103")).getFirst().op()).isEqualTo(Op.INSERT);
     }
 
