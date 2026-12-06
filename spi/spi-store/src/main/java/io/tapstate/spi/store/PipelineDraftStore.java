@@ -8,6 +8,11 @@ public interface PipelineDraftStore {
 
     Optional<PipelineDraft> get(String pipelineId);
 
+    /** Metadata-only point lookup; adapters should avoid reading or decrypting graph and Wizard payloads. */
+    default Optional<PipelineDraftSummary> findSummary(String pipelineId) {
+        return get(pipelineId).map(PipelineDraftStore::summary);
+    }
+
     /**
      * A point observation of the shared draft/artifact ID namespace in this store's scope.
      * Empty means the store does not implement the combined observation, not that the ID is free.

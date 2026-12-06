@@ -333,6 +333,29 @@ class PipelineApiTest {
         assertThat(replaced.getHeaders().getETag()).isEqualTo("\"2\"");
         assertThat(replaced.getBody()).containsEntry("revision", 2);
 
+        ResponseEntity<Void> unchanged = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"2\"")
+                .retrieve().toBodilessEntity();
+        assertThat(unchanged.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+        assertThat(unchanged.getHeaders().getETag()).isEqualTo("\"2\"");
+        assertThat(unchanged.getHeaders().getCacheControl()).contains("no-store");
+
+        ResponseEntity<Map> refreshed = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"1\"")
+                .retrieve().toEntity(Map.class);
+        assertThat(refreshed.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(refreshed.getHeaders().getETag()).isEqualTo("\"2\"");
+        assertThat(refreshed.getHeaders().getCacheControl()).contains("no-store");
+        assertThat(refreshed.getBody()).containsEntry("revision", 2);
+
+        int missingStatus = client().get().uri("/api/pipelines/missing-draft/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"1\"")
+                .exchange((req, res) -> res.getStatusCode().value());
+        assertThat(missingStatus).isEqualTo(404);
+
         String overlayDraft = """
                 {"pipelineId":"pl1","mode":"wizard","name":"Orders pipeline","description":"Updated definition",
                  "baseArtifactHash":"%s",

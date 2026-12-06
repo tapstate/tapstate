@@ -12,6 +12,7 @@ import io.tapstate.spi.store.PipelineDraftSummary;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -63,7 +64,17 @@ class PipelineDraftController {
 
     @Verb("pipeline-draft.get")
     @GetMapping("/pipelines/{id}/draft")
-    ResponseEntity<Map<String, Object>> get(@PathVariable("id") String id) {
+    ResponseEntity<Map<String, Object>> get(@PathVariable("id") String id,
+            @RequestHeader(name = HttpHeaders.IF_NONE_MATCH, required = false) String ifNoneMatch) {
+        if (ifNoneMatch != null && !ifNoneMatch.isBlank()) {
+            var summary = service().findSummary(id);
+            if (summary.isPresent() && etagMatches(ifNoneMatch, summary.orElseThrow().revision())) {
+                return ResponseEntity.status(HttpStatus.NOT_MODIFIED)
+                        .cacheControl(CacheControl.noStore())
+                        .eTag(etag(summary.orElseThrow().revision()))
+                        .build();
+            }
+        }
         PipelineDraft draft = service().find(id).orElseThrow(() -> error(PipelineDraftError.NOT_FOUND, id));
         return response(draft);
     }
@@ -168,7 +179,10 @@ class PipelineDraftController {
     }
 
     private ResponseEntity<Map<String, Object>> response(PipelineDraft draft) {
-        return ResponseEntity.ok().eTag(etag(draft.revision())).body(PipelineDraftJson.write(json, draft));
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .eTag(etag(draft.revision()))
+                .body(PipelineDraftJson.write(json, draft));
     }
 
     private static Map<String, Object> summaryJson(PipelineDraftSummary draft) {
@@ -239,6 +253,17 @@ class PipelineDraftController {
 
     private static String etag(long revision) {
         return "\"" + revision + "\"";
+    }
+
+    private static boolean etagMatches(String header, long revision) {
+        String expected = etag(revision);
+        for (String candidate : header.split(",")) {
+            String trimmed = candidate.trim();
+            if ("*".equals(trimmed) || expected.equals(trimmed) || ("W/" + expected).equals(trimmed)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void refuse(PipelineDraftMutation outcome, String id) {

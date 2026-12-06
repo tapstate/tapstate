@@ -106,6 +106,10 @@ public final class PipelineDraftService {
         return store.get(Objects.requireNonNull(pipelineId, "pipelineId"));
     }
 
+    public Optional<PipelineDraftSummary> findSummary(String pipelineId) {
+        return store.findSummary(Objects.requireNonNull(pipelineId, "pipelineId"));
+    }
+
     public List<PipelineDraft> list() {
         return store.list();
     }

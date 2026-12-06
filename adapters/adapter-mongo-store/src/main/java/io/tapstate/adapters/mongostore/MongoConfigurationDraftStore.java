@@ -83,6 +83,17 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
         });
     }
 
+    @Override public Optional<PipelineDraftSummary> findSummary(String id) {
+        Objects.requireNonNull(id, "id");
+        return StoreIo.call(() -> {
+            Document row = drafts.find(new Document("_id", id))
+                    .projection(new Document("_id", 1).append("formatVersion", 1).append("revision", 1)
+                            .append("deleted", 1).append("updatedAt", 1).append("summary", 1))
+                    .first();
+            return row == null || deleted(row) ? Optional.empty() : Optional.of(codec.summaryProjection(row));
+        });
+    }
+
     @Override public Optional<Boolean> idOccupied(String id) {
         Objects.requireNonNull(id, "id");
         return Optional.of(StoreIo.call(() -> {
