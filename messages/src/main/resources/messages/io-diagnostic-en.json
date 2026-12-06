@@ -172,8 +172,8 @@
     "solution": "Read the current pipeline definition and draft to verify whether the original change took effect before retrying."
   },
   "TS0480043": {
-    "message": "Pipeline '{pipeline}' stopped before replay because a primary-key change may have reached its target.",
-    "solution": "Check the old and new keys and the saved source position before resuming from a verified baseline."
+    "message": "Pipeline '{pipeline}' stopped because a target key change may have committed before its acknowledgement was saved.",
+    "solution": "Keep the pipeline stopped with its state retained. Restart can proceed when the saved source position and all original writers cover the change. If that evidence is missing, rebuild from the source into an independent target, verify it has caught up, then switch consumers."
   },
   "TS0480044": {
     "message": "Pipeline '{pipeline}' stopped before dispatch because its installation does not support key moves.",

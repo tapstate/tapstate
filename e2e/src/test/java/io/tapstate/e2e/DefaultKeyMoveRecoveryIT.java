@@ -32,7 +32,7 @@ class DefaultKeyMoveRecoveryIT {
         var mysql = SharedMySql.settings("move_recovery_" + suffix);
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
                 var target = NetworkedMongo.startWithTestCommands();
-                var storage = PreparedNativeStore.create();
+                var storage = PreparedNativeStore.create().retainingConnectorDirectory();
                 var targetClient = MongoClients.create(target.uriForThisHost("move_recovery_" + suffix));
                 var configClient = MongoClients.create(storage.configurationUri());
                 var cacheClient = MongoClients.create(storage.cacheUri())) {
@@ -54,7 +54,7 @@ class DefaultKeyMoveRecoveryIT {
                 storage.loginAndAwaitBusiness(control);
                 control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
                 control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
-                control.apply(workspace(mysql, targetUri));
+                control.apply(workspace(mysql, targetUri, PIPELINE, "recovery-mongo"));
                 control.discoverSchema("recovery-mysql", "mysql", mysql);
                 control.lifecycle(PIPELINE, LifecycleVerb.START);
                 Await.until("the initial row and its load acknowledgement", BOUND,
@@ -109,6 +109,36 @@ class DefaultKeyMoveRecoveryIT {
                 assertThat(targetWrites(targetDatabase, database, application)).isEqualTo(writesBeforeRestart);
                 assertThat(rows.find().sort(new Document("ID", 1)).into(new ArrayList<>())).isEqualTo(preserved);
                 assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
+
+                control.stop(PIPELINE, false);
+                Await.until("the original pipeline to stop with its recovery evidence retained", BOUND,
+                        () -> "STOPPED".equals(control.pipelineStatus(PIPELINE).get("displayState")),
+                        () -> control.pipelineStatus(PIPELINE).toString());
+                assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
+
+                String rebuiltId = PIPELINE + "_rebuilt";
+                String rebuiltDatabase = database + "_rebuilt";
+                String rebuiltApplication = application + "-rebuilt";
+                String rebuiltUri = target.uriForThisHost(rebuiltDatabase) + "&appName=" + rebuiltApplication;
+                var rebuilt = targetClient.getDatabase(rebuiltDatabase).getCollection(TABLE);
+                control.apply(workspace(mysql, rebuiltUri, rebuiltId, "recovery-rebuilt-mongo"));
+                control.lifecycle(rebuiltId, LifecycleVerb.START);
+                Await.until("a fresh snapshot contains both current source rows", BOUND,
+                        () -> rebuilt.countDocuments() == 2
+                                && rebuilt.countDocuments(new Document("ID", 1).append("VAL", 99)) == 1
+                                && rebuilt.countDocuments(new Document("ID", 2).append("VAL", 21)) == 1
+                                && control.snapshotTables(rebuiltId).values().stream().anyMatch(table -> table.landed()),
+                        () -> control.pipelineStatus(rebuiltId).toString());
+                assertThat(sql.executeUpdate("UPDATE MOVE_RECOVERY SET VAL=73 WHERE ID=1")).isEqualTo(1);
+                Await.until("the independent copy catches up through the next update at the reused key", BOUND,
+                        () -> rebuilt.countDocuments(new Document("ID", 1).append("VAL", 73)) == 1,
+                        () -> control.pipelineStatus(rebuiltId).toString());
+                assertThat(rebuilt.countDocuments()).isEqualTo(2);
+                assertThat(rebuilt.countDocuments(new Document("ID", 2).append("VAL", 21))).isOne();
+                assertThat(rows.find().sort(new Document("ID", 1)).into(new ArrayList<>())).isEqualTo(preserved);
+                assertThat(targetWrites(targetDatabase, database, application)).isEqualTo(writesBeforeRestart);
+                assertThat(targetWrites(targetDatabase, database, rebuiltApplication)).isZero();
+                assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
             }
         }
     }
@@ -143,7 +173,7 @@ class DefaultKeyMoveRecoveryIT {
                 () -> "original boot=" + boot);
     }
 
-    private static Map<String, String> workspace(Map<String, Object> mysql, String target) {
+    private static Map<String, String> workspace(Map<String, Object> mysql, String target, String pipelineId, String targetId) {
         return Map.of("source.tap.yml", """
                 version: tapstate/v1
                 kind: source
@@ -155,19 +185,19 @@ class DefaultKeyMoveRecoveryIT {
                 """.formatted(JsonWriter.write(mysql)), "target.tap.yml", """
                 version: tapstate/v1
                 kind: source
-                id: recovery-mongo
+                id: %s
                 connector: mongodb
                 config: { uri: "%s" }
-                """.formatted(target), "pipeline.tap.yml", """
+                """.formatted(targetId, target), "pipeline.tap.yml", """
                 version: tapstate/v1
                 kind: pipeline
-                id: default_key_move_recovery
+                id: %s
                 source:
                   - { id: recovery-mysql, srs: false }
                 serve:
                   from: MOVE_RECOVERY
                   sync:
-                    - { source: recovery-mongo, write_mode: upsert }
-                """);
+                    - { source: %s, write_mode: upsert }
+                """.formatted(pipelineId, targetId));
     }
 }

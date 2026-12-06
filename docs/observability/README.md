@@ -484,6 +484,29 @@ history by fetching a new first page instead of caching or extending a completed
 `no-store`, keep gaps as gaps, and leave an absent value unknown. These rules prevent a stopped
 publisher, reset counter, expired sample, and measured zero from collapsing into the same graph.
 
+### Recover after a target key change loses its acknowledgement
+
+`TS0480043` means a target row may already have moved to its new key. A later
+row can reuse the old key. Replaying the update against that key could then
+change the later row. Keep the pipeline's state and target available for
+inspection. To stop it explicitly in the CLI, use `stop <pipeline-id> --keep-state`.
+
+On restart, Tapstate checks the original execution's records. For every affected
+source stream, the saved resume position and the durable progress of every
+participating writer must cover the end of the recorded change interval in the
+same capture epoch. The successor also needs execution ownership. Checking
+which rows currently have the old and new keys cannot establish those facts.
+
+If the original evidence is incomplete, use a new pipeline ID and a separate,
+empty target table, collection, or database. The source must support a fresh
+snapshot and retain its change log through catch-up. Start the new pipeline with
+`read_mode: snapshot_and_cdc`. Wait for its initial load to land, then verify
+that it has applied changes through a known source position. Reconcile row
+counts, business keys and values at that position before moving downstream
+reads to the new target. Check consumers that store MongoDB document IDs
+because rebuilt documents can receive new IDs. Keep the original target and
+pipeline state until reconciliation and cutover are complete.
+
 ## Periodic observation pressure
 
 Regular observations of running Pipelines collect and write in bounded background
