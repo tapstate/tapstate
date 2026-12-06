@@ -268,12 +268,17 @@ public final class NodeModelDerivation {
          * (one regex may merge several producers), but only for producers on that stream's dependency path.
          */
         public java.util.function.Function<Set<String>, List<List<String>>> projectedInputs(List<FromRef> references) {
+            return projectedInputs(references, java.util.function.Function.identity());
+        }
+
+        public java.util.function.Function<Set<String>, List<List<String>>> projectedInputs(List<FromRef> references,
+                java.util.function.Function<String, String> producerName) {
             record Input(int group, int order, String producer) {}
             var byProducer = new HashMap<String, List<Input>>();
             int order = 0;
             for (int group = 0; group < references.size(); group++) {
                 for (String key : producers(references.get(group))) {
-                    byProducer.computeIfAbsent(key, ignored -> new ArrayList<>()).add(new Input(group, order++, key));
+                    byProducer.computeIfAbsent(key, ignored -> new ArrayList<>()).add(new Input(group, order++, producerName.apply(key)));
                 }
             }
             return dependencies -> {

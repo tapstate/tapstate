@@ -50,6 +50,22 @@ import org.junit.jupiter.params.provider.CsvSource;
 class JoinOutputTargetTest {
 
     @Test
+    void temporaryDiscoveryReadFailuresReachTheWorkerRetryLoop() {
+        var store = new InMemoryStorePort();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse(ORDERS_SRC));
+        var definition = (PipelineResource) parser.parse(JOIN_PIPELINE);
+        var schemas = Mockito.mock(io.tapstate.spi.store.SchemaStore.class);
+        var unavailable = new TapstateException(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE,
+                Map.of("detail", "transient read"), null);
+        Mockito.when(schemas.get("orders_src")).thenThrow(unavailable);
+        var inputs = new DraftModelInputs(store.artifacts(), schemas);
+        var draft = new StoreBackedDagSource(store, capturing(new LinkedHashMap<>())).forDraftModels(inputs);
+        var branch = new ModelBranch(definition, List.of(FromRef.literal("widen")), null);
+        assertThatThrownBy(() -> draft.draftModelOutputs("target", branch, inputs, null)).isSameAs(unavailable);
+    }
+
+    @Test
     void editingAJoinIndexesTheDiscoveredCatalogOnceForBothAliases() {
         var pipeline = JOIN_PIPELINE.replace("[ orders_src, customers_src ]", "orders_src");
         var store = new InMemoryStorePort();

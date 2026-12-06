@@ -67,6 +67,57 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void selectedBranchesEnforceTerminalCardinalityBeforeExpandingRepeatedEdges() {
+        var source = new PipelineDraft.Node("s", "source", "mysql", "orders", Map.of(), Map.of());
+        var view = new PipelineDraft.Node("v", "view", null, null, Map.of(), Map.of("viewId", "published"));
+        var target = new PipelineDraft.Node("t", "target", "mongo", "archive", Map.of(), Map.of());
+        var edges = List.of(new PipelineDraft.Edge("read", "s", "v"), new PipelineDraft.Edge("write", "v", "t"));
+        var viewport = new PipelineDraft.Viewport(0, 0, 1);
+        var valid = dagDraft(new PipelineDraft.Graph(List.of(source, view, target), edges, viewport));
+        assertThat(compiler.compileGraphModelBranch(valid, "t").outputs()).containsExactly(FromRef.literal("mysql.orders"));
+        assertThat(PipelineDraftCompiler.matchesViewNode(valid, "v", "published")).isTrue();
+        assertThat(PipelineDraftCompiler.matchesViewNode(valid, "s", "published")).isFalse();
+        assertThat(PipelineDraftCompiler.matchesViewNode(valid, "unknown", "published")).isFalse();
+        assertThat(PipelineDraftCompiler.matchesViewNode(valid, "v", "v")).isFalse();
+        for (String type : List.of("view", "target")) {
+            var repeated = new PipelineDraft.Node("v", type, null, null, Map.of(), Map.of());
+            var doubled = new java.util.ArrayList<>(edges);
+            doubled.add(new PipelineDraft.Edge("duplicate", "s", "v"));
+            var invalid = dagDraft(new PipelineDraft.Graph(List.of(source, repeated, target), doubled, viewport));
+            assertThatThrownBy(() -> compiler.compileGraphModelBranch(invalid, "t"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(type);
+            assertThat(compiler.compileGraphModelBranch(invalid, "s").outputs()).containsExactly(FromRef.literal("mysql.orders"));
+        }
+    }
+
+    @Test
+    void cachedTargetsCannotBeExpandedAgainThroughASiblingInput() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "mysql", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("first", "target", null, null, Map.of(), Map.of()),
+                new PipelineDraft.Node("second", "target", null, null, Map.of(), Map.of()),
+                new PipelineDraft.Node("end", "union", null, null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("1", "s", "first"), new PipelineDraft.Edge("2", "first", "end"),
+                        new PipelineDraft.Edge("3", "first", "second"), new PipelineDraft.Edge("4", "first", "second"),
+                        new PipelineDraft.Edge("5", "second", "end")), new PipelineDraft.Viewport(0, 0, 1));
+        assertThatThrownBy(() -> compiler.compileGraphModelBranch(dagDraft(graph), "end"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("more than one target");
+    }
+
+    @Test
+    void wizardModelLimitsApplyToTheChosenPathOnly() {
+        var template = wizardDraft();
+        var wizard = template.wizard();
+        var longChain = java.util.stream.IntStream.range(0, 129).mapToObj(i ->
+                new PipelineDraft.Transform("step" + i, "filter", Map.of("expr", "true"))).toList();
+        var root = new PipelineDraft.Root("orders", "crm", "orders", List.of("id"), longChain);
+        var draft = withWizard(template, root, wizard.related(), List.of(), wizard.output());
+        assertThatThrownBy(() -> compiler.compileWizardRelationModel(draft, "orders")).hasMessageContaining("depth");
+        assertThatThrownBy(() -> compiler.compileWizardTargetModel(draft)).hasMessageContaining("depth");
+        assertThat(compiler.compileWizardRelationModel(draft, "claim").outputs()).isNotEmpty();
+    }
+
+    @Test
     void modelBranchKeepsTheTargetTableMappingWithoutCompilingAnUnfinishedSibling() {
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("orders", "source", "mysql", "orders", Map.of(), Map.of()),

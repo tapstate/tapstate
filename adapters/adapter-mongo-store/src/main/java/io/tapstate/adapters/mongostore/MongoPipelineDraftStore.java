@@ -71,6 +71,10 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                 .map(row -> tombstoneRevision(row, id)));
     }
 
+    @Override public io.tapstate.spi.store.SchemaStore.PublicationFeed watchSourceDefinitions() {
+        return MongoSchemaPublicationFeed.definitions(artifacts, watchTiming);
+    }
+
     @Override public RevisionFeed watchRevisions() {
         return new MongoDraftRevisionFeed(drafts, watchTiming);
     }

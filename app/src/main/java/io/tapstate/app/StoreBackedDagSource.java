@@ -673,14 +673,21 @@ final class StoreBackedDagSource implements DagSource {
         var streams = new LinkedHashSet<String>();
         for (var ref : branch.outputs()) graph.collect(ref, streams, new HashSet<>());
         var names = outputModelsWithoutColumns(pipeline, graph.vertices, streams);
-        streams = new LinkedHashSet<>(landing(pipeline.id(), streams, names, graph.forwardedStreams));
+        var landedBy = new LinkedHashMap<String, String>();
+        streams = new LinkedHashSet<>(landing(pipeline.id(), streams, names, graph.forwardedStreams, landedBy));
         var renamed = TargetModelResolver.renameAll(names, streams, branch.rename(),
                 sourceIdByTable(pipeline, graph.vertices, graph.assemblies));
         var sources = capturedSources(graph.vertices, ignored -> null);
         var bindings = Set.copyOf(pipeline.sourceBindings());
         var edit = NodeModelDerivation.prepareEdit(pipeline, sources, bindings);
         var lineage = edit.streamPaths(branch.outputs());
-        var terminals = edit.projectedInputs(branch.outputs());
+        // A second disconnected use of a connection can change a compiler-generated
+        // binding. Only qualified streams need the binding to disambiguate inputs.
+        Function<String, String> producerName = id -> {
+            var source = graph.vertices.get(id);
+            return source == null ? id : draftSourceName(source);
+        };
+        var terminals = edit.projectedInputs(branch.outputs(), producerName);
         var fingerprints = new HashMap<String, String>();
         var logical = new HashMap<String, String>();
         var flowInputs = new HashMap<String, Function<Set<String>, List<List<String>>>>();
@@ -688,7 +695,7 @@ final class StoreBackedDagSource implements DagSource {
         for (Step step : pipeline.transforms()) {
             Step definition = step;
             if (step instanceof Step.Inline inline && inline.from() instanceof FromClause.Flow flow) {
-                flowInputs.put(step.id(), edit.projectedInputs(flow.refs()));
+                flowInputs.put(step.id(), edit.projectedInputs(flow.refs(), producerName));
                 // Hash the body once, including large scripts; the per-stream wiring is added below.
                 definition = Step.inline(step.id(), FromClause.list(FromRef.literal("input")), inline.body(),
                         inline.execution(), inline.experimental());
@@ -700,8 +707,10 @@ final class StoreBackedDagSource implements DagSource {
         }
         var result = new ArrayList<PlannedOutput>();
         for (var entry : renamed.entrySet()) {
-            String stream = entry.getKey();
-            var output = new Output(node, entry.getValue().name(), stream);
+            // A Nest without embeds forwards the arriving stream, but its logical
+            // assembly and all subsequent transforms still determine the model.
+            String stream = landedBy.getOrDefault(entry.getKey(), entry.getKey());
+            var output = new Output(node, entry.getValue().name(), entry.getKey());
             if (requestedTable != null && !requestedTable.equals(output.table())) continue;
             var path = lineage.apply(stream);
             var dependencies = path.dependencies();
@@ -721,7 +730,7 @@ final class StoreBackedDagSource implements DagSource {
                 String table = SourceSchemaCopy.nodeId(source.artifactId(), source.table());
                 sourceTables.add(table);
                 String identity = fingerprints.computeIfAbsent(id, key -> inputs.physicalFingerprint(source.artifactId(), source.table()));
-                physical.put(source.sourceId() + "." + source.table(), identity);
+                physical.put(draftSourceName(source), identity);
                 missing |= inputs.table(source.artifactId(), source.table()) == null;
             }
             sourceTables.sort(String::compareTo);
@@ -786,13 +795,18 @@ final class StoreBackedDagSource implements DagSource {
         return List.copyOf(result);
     }
 
+    private static String draftSourceName(SourceVertex source) {
+        String name = source.stream().equals(source.table()) ? source.artifactId() : source.sourceId();
+        return name + "." + source.table();
+    }
+
     private void prepareAssemblyRows(DraftAssemblyRows<NodeColumns> rows, NodeModelDerivation.EditGraph edit,
             String assembly, Map<String, SourceVertex> vertices, DraftModelInputs inputs, Map<String, String> physical,
             Map<String, String> logical, Map<String, Object> statements) {
         var restored = new HashMap<String, NodeColumns>();
         edit.assemblyRowInputs(assembly).forEach((step, key) -> {
             var source = vertices.get(key);
-            String name = source.sourceId() + "." + source.table();
+            String name = draftSourceName(source);
             var singleton = Map.of(name, physical.get(name));
             String fingerprint = CanonicalHash.ofText(JsonWriter.write(singleton));
             var output = List.<FromRef>of(FromRef.literal(step));
@@ -1603,7 +1617,9 @@ final class StoreBackedDagSource implements DagSource {
             try {
                 addSourceVertices(pipeline, ref, skipUndiscovered, vertices, failures, editTerminal);
             } catch (TapstateException unavailable) {
-                if (failures == null) throw unavailable;
+                // A transient read failure must reach the worker retry loop, not become a
+                // durable model diagnostic for a draft whose inputs have not changed.
+                if (failures == null || editTerminal != null && unavailable.code() == IoError.STORE_UNAVAILABLE) throw unavailable;
                 failures.computeIfAbsent(binding, ignored -> new ArrayList<>()).add(unavailable);
             }
         }
@@ -3376,8 +3392,12 @@ final class StoreBackedDagSource implements DagSource {
      */
     private static Set<String> landing(String pipelineId, Set<String> streams, Map<String, TargetTable> targets,
             Map<String, Set<String>> passedOn) {
+        return landing(pipelineId, streams, targets, passedOn, new LinkedHashMap<>());
+    }
+
+    private static Set<String> landing(String pipelineId, Set<String> streams, Map<String, TargetTable> targets,
+            Map<String, Set<String>> passedOn, Map<String, String> landedBy) {
         Set<String> landing = new LinkedHashSet<>(streams);
-        Map<String, String> landedBy = new LinkedHashMap<>();
         for (String stream : streams) {
             TargetTable target = targets.get(stream);
             if (target == null || !passedOn.containsKey(stream)) {

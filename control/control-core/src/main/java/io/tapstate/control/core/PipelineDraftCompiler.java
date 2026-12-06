@@ -97,12 +97,24 @@ public final class PipelineDraftCompiler {
         var binding = sourceBindings(sources, unionSources, configs, Map.of()).get(relationId);
         var steps = new ArrayList<Step>();
         var branchSourceIds = new LinkedHashSet<String>();
+        checkModelDepth(selected.transforms().size());
         addUnionSources(selected.transforms(), branchSourceIds);
         String terminal = compileBranch(relationId, binding.binding() + "." + selected.table(),
                 selected.transforms(), new LinkedHashMap<>(), steps, tables);
         var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft),
                 sourceRefs(Map.of(relationId, binding), branchSourceIds), steps, null, null, null, Map.of());
         return new ModelBranch(pipeline, List.of(FromRef.literal(terminal)), null, true);
+    }
+
+    /** Include union-only sources even while another Wizard input is incomplete. */
+    public static Set<String> wizardModelSources(PipelineDraft.Wizard wizard) {
+        var sources = new LinkedHashSet<String>();
+        for (var input : wizardInputs(wizard)) {
+            if (input.source() != null && !input.source().isBlank()) sources.add(input.source());
+            collectUnionBindings(input.transforms(), sources);
+        }
+        collectUnionBindings(wizard.transforms(), sources);
+        return sources;
     }
 
     /** Reserve union source names for stable aliases even while a sibling relation is being edited. */
@@ -123,11 +135,18 @@ public final class PipelineDraftCompiler {
     }
 
     public ModelBranch compileWizardTargetModel(PipelineDraft draft) {
+        var wizard = draft.wizard();
+        int prefix = wizardInputs(wizard).stream().mapToInt(input -> input.transforms().size()).max().orElse(0);
+        checkModelDepth(prefix + (wizard.related().isEmpty() ? 0 : 1) + wizard.transforms().size());
         var flow = wizardFlow(draft);
-        var output = draft.wizard().output();
+        var output = wizard.output();
         String target = output == null ? null : firstText(output.config(), "table", "destinationTable");
         return new ModelBranch(flow.pipeline(draft, null), List.of(FromRef.literal(flow.terminal())),
                 wizardRename(flow.rootTable(), target));
+    }
+
+    private static void checkModelDepth(int transforms) {
+        if (transforms > MAX_GRAPH_DEPTH) throw new IllegalArgumentException("wizard model exceeds maximum graph depth");
     }
 
     private PipelineResource compileWizard(PipelineDraft draft, boolean allowIncompleteOutput) {
@@ -248,6 +267,12 @@ public final class PipelineDraftCompiler {
     static String graphViewId(PipelineDraft.Node node) {
         String viewId = optionalText(node.metadata(), "viewId");
         return viewId == null ? node.id() : viewId;
+    }
+
+    public static boolean matchesViewNode(PipelineDraft draft, String nodeId, String outputId) {
+        if (draft.mode() != PipelineDraft.Mode.DAG) return false;
+        return draft.graph().nodes().stream().anyMatch(node -> "view".equals(node.type())
+                && node.id().equals(nodeId) && graphViewId(node).equals(outputId));
     }
 
     private static String firstText(Map<String, Object> values, String... names) {
@@ -582,12 +607,16 @@ public final class PipelineDraftCompiler {
             var wizard = draft.wizard();
             if (wizard.root() != null) ids.add(wizard.root().id());
             wizard.related().forEach(child -> ids.add(child.id()));
-            if (wizard.output() != null && firstText(wizard.output().config(), "table", "destinationTable") != null
-                    && !ids.add(wizardSyncId(wizard.output().config()))) {
-                throw new IllegalArgumentException("duplicate wizard output identity");
-            }
+            String target = wizardModelTarget(wizard);
+            if (target != null) ids.add(target);
         }
         return java.util.Collections.unmodifiableSet(ids);
+    }
+
+    public static String wizardModelTarget(PipelineDraft.Wizard wizard) {
+        var output = wizard.output();
+        return output == null || firstText(output.config(), "table", "destinationTable") == null
+                ? null : wizardSyncId(output.config());
     }
 
     /** A selected node's logical output references and optional destination table mapping. */
@@ -851,6 +880,10 @@ public final class PipelineDraftCompiler {
         }
         PipelineDraft.Node node = nodes.get(nodeId);
         if (node == null) throw new IllegalArgumentException("unknown graph input: " + nodeId);
+        if ("target".equals(node.type()) && java.util.stream.Stream.concat(visiting.stream(), outputs.keySet().stream())
+                .anyMatch(id -> !nodeId.equals(id) && "target".equals(nodes.get(id).type()))) {
+            throw new IllegalArgumentException("graph has more than one target node");
+        }
         List<String> result;
         if ("source".equals(node.type())) {
             requiredNodeText(node.sourceId(), "source id", node.id());
@@ -861,7 +894,13 @@ public final class PipelineDraftCompiler {
         } else {
             List<String> refs = new ArrayList<>();
             for (String input : inputs.getOrDefault(nodeId, List.of())) {
-                refs.addAll(graphOutputs(input, nodes, inputs, outputs, visiting, steps, bindings));
+                var upstream = graphOutputs(input, nodes, inputs, outputs, visiting, steps, bindings);
+                // Model queries can select an unfinished graph. Enforce the publication constraints
+                // inside the walk so malformed terminal chains cannot multiply cached references.
+                if ("view".equals(node.type()) && (!refs.isEmpty() || upstream.size() != 1)) {
+                    throw new IllegalArgumentException("view node requires exactly one input: " + node.id());
+                }
+                refs.addAll(upstream);
             }
             if ("view".equals(node.type()) || "target".equals(node.type())) {
                 result = List.copyOf(refs);
