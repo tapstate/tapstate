@@ -33,11 +33,20 @@ final class DraftModelPlanner {
     }
 
     List<PlannedOutput> plan(PipelineDraft draft, Set<String> requested, String table) {
+        // Seal an empty generation for an oversized save. The query can diagnose its
+        // requested nodes from the revision without one progress write per excess node.
+        var limit = PipelineDraftCompiler.graphModelDiagnostic(draft);
+        if (limit != null && requested == null) return List.of();
         var ids = PipelineDraftCompiler.modelNodeIds(draft);
+        if (limit != null) return blocked(requested, ids, limit);
         Function<String, ModelBranch> compile;
         String duplicateOutput = null;
         if (draft.mode() == PipelineDraft.Mode.DAG) {
-            compile = compiler.prepareGraphModelBranches(draft);
+            try {
+                compile = compiler.prepareGraphModelBranches(draft);
+            } catch (IllegalArgumentException invalidGraph) {
+                return blocked(requested == null ? ids : requested, ids, "invalid-draft-graph");
+            }
         } else {
             var wizard = draft.wizard();
             String target = PipelineDraftCompiler.wizardModelTarget(wizard);
@@ -80,6 +89,10 @@ final class DraftModelPlanner {
             }
         });
         return DraftTableModels.withSummaries(result);
+    }
+
+    private static List<PlannedOutput> blocked(Set<String> selected, Set<String> known, String diagnostic) {
+        return selected.stream().map(id -> unresolved(id, known.contains(id) ? diagnostic : "unknown-draft-node")).toList();
     }
 
     private static PlannedOutput unresolved(String id, String code) {
