@@ -37,7 +37,7 @@ final class FilterPort implements RowFilter {
 
     @Override
     public boolean visible(Envelope event, boolean earlierImage) {
-        return Boolean.TRUE.equals(earlierImage && event.op() != Op.DELETE
+        return Boolean.TRUE.equals(earlierImage
                 ? predicate.eval(event, event.before()) : predicate.eval(event));
     }
 }
