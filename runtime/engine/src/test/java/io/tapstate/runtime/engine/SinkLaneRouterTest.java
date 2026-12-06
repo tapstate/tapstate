@@ -380,6 +380,37 @@ class SinkLaneRouterTest {
     }
 
     @Test
+    void aQueuedMoveHoldsItsDestinationUntilBothMovesCommit() throws Exception {
+        try (var f = fixture(false, 32)) {
+            var firstMove = update(1, 1, "one", 2, "one");
+            var secondMove = update(2, 2, "one", 3, "one");
+            var follower = update(3, 3, "one", 3, "one");
+            var independent = insert(4, 9, "nine");
+            f.router.process(0, new TestInbox(List.of(firstMove, secondMove, follower, independent)));
+            var initial = f.drain(SinkRouter.BY_KEY);
+            assertThat(initial).hasSize(3);
+            assertThat(initial.getLast()).isSameAs(independent);
+            f.ack((SinkLaneCommand.Fence) initial.getFirst());
+            f.ack((SinkLaneCommand.Fence) initial.get(1));
+            var firstCommand = f.onlyMove();
+            assertThat(firstCommand.row()).isSameAs(firstMove);
+            f.ack(firstCommand);
+
+            var fences = f.drain(SinkRouter.BY_KEY);
+            assertThat(fences).hasSize(2);
+            fences.forEach(fence -> f.ack((SinkLaneCommand.Fence) fence));
+            var secondCommand = f.onlyMove();
+            assertThat(secondCommand.row()).isSameAs(secondMove);
+            var released = insert(5, 1, "replacement");
+            f.router.process(0, new TestInbox(List.of(released)));
+            assertThat(f.drain(SinkRouter.BY_KEY)).containsExactly(released);
+            f.ack(secondCommand);
+            assertThat(f.drain(SinkRouter.BY_KEY)).containsExactly(follower);
+            assertThat(f.router.complete()).isTrue();
+        }
+    }
+
+    @Test
     void bothKeyOwnersMustConfirmBeforeAMoveAndItsFollowersCanWrite() throws Exception {
         try (var f = fixture(false, 32)) {
             var move = update(10, 1, "one", 2, "one");

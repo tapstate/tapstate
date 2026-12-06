@@ -33,6 +33,14 @@ final class PriorSinkWrites {
             return bits.get(first(hash)) && bits.get(second(hash));
         }
 
+        private boolean mayOwn(SinkLaneClaims.Row row) {
+            if (row.tableOrdered() && contains(row.table().hashCode())) return true;
+            for (var key : row.keys()) {
+                if (contains(key.fingerprint())) return true;
+            }
+            return false;
+        }
+
         private static int first(int hash) {
             return (hash ^ (hash >>> 16)) & (BITS - 1);
         }
@@ -60,10 +68,7 @@ final class PriorSinkWrites {
         for (var entry : recent.entrySet()) {
             if (covered.contains(entry.getKey())) continue;
             var prefix = entry.getValue();
-            if (row.tableOrdered() && prefix.contains(row.table().hashCode())
-                    || row.keys().stream().anyMatch(key -> prefix.contains(key.fingerprint()))) {
-                fences.add(prefix.lane);
-            }
+            if (prefix.mayOwn(row)) fences.add(prefix.lane);
         }
         return fences;
     }

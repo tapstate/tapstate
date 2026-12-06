@@ -39,6 +39,10 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
     private final Map<String, SinkLaneClaims> claims;
     private final List<SinkLaneClaims.Row> waiting = new ArrayList<>();
     private final List<Pending> active = new ArrayList<>();
+    // Active moves and queued rows both block later claims, including transitive conflicts.
+    private final Set<SinkLaneClaims.Key> blocked = new HashSet<>();
+    private final Set<String> pendingTables = new HashSet<>();
+    private final Set<String> orderedTables = new HashSet<>();
     private final ArrayDeque<Output> outbound = new ArrayDeque<>();
     private final LevelBounds bounds;
     private SinkLaneAcks replies;
@@ -103,13 +107,13 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
         }
         boolean reserve = domain.requiresReservation(row);
         // Key-stable updates remain plain rows on their usual writer edge.
-        if (!reserve && !hasPending(domain.table())) {
+        if (!reserve && !pendingTables.contains(domain.table())) {
             rememberOrdinary(domain, row);
             return send(SinkRouter.BY_KEY, row);
         }
         if (active.size() + waiting.size() >= MAX_HELD) return false;
-        waiting.add(domain.describe(row, reserve));
-        dispatchWaiting();
+        var candidate = domain.describe(row, reserve);
+        if (!dispatch(candidate)) waiting.add(candidate);
         flush();
         return true;
     }
@@ -125,13 +129,6 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
 
     private boolean reusableMove(SinkLaneClaims.Row row) {
         return row.event().op() == Op.UPDATE && !row.tableOrdered();
-    }
-
-    private boolean hasPending(String table) {
-        if (active.isEmpty() && waiting.isEmpty()) return false;
-        for (var move : active) if (move.row.table().equals(table)) return true;
-        for (var row : waiting) if (row.table().equals(table)) return true;
-        return false;
     }
 
     private boolean send(int edge, Object item) {
@@ -176,55 +173,53 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
             }
         }
         // A fence only advances its own move. Other rows stay blocked until that move commits.
-        if (released && !waiting.isEmpty()) dispatchWaiting();
+        if (released) reconsiderWaiting();
         return flush();
     }
 
-    private void dispatchWaiting() {
-        Set<SinkLaneClaims.Key> blocked = new HashSet<>();
-        Set<String> pendingTables = new HashSet<>();
-        Set<String> orderedTables = new HashSet<>();
-        for (var move : active) {
-            blocked.addAll(move.row.keys());
-            holdTable(move.row, pendingTables, orderedTables);
-        }
-        for (var it = waiting.iterator(); it.hasNext();) {
-            var row = it.next();
-            String table = row.table();
-            if (orderedTables.contains(table) || (row.tableOrdered() && pendingTables.contains(table))
-                    || !Collections.disjoint(blocked, row.keys())) {
-                blocked.addAll(row.keys());
-                holdTable(row, pendingTables, orderedTables);
-                continue;
-            }
-            it.remove();
-            if (row.reserved()) {
-                var move = new Pending(row);
-                active.add(move);
-                blocked.addAll(row.keys());
-                holdTable(row, pendingTables, orderedTables);
-                if (reusableMove(row) && !confirmedKeys.isEmpty() && confirmedKeys.equals(row.keys())) {
-                    move.applied = replies.reserve();
-                    enqueue(new SinkLaneCommand.Move(row.destination(), row.event(), move.applied));
-                    continue;
-                }
-                for (var lane : ordinary.fences(row)) {
-                    var ticket = replies.reserve();
-                    move.fences.add(ticket);
-                    ordinary.sent(lane, ticket);
-                    enqueue(new SinkLaneCommand.Fence(lane, ticket));
-                }
-            } else {
-                rememberOrdinary(claims.get(row.event().src()), row.event());
-                enqueue(row.event());
-                boundsChanged = true;
-            }
-        }
+    // Only a completed move can release claims. Between completions, check just the new row.
+    private void reconsiderWaiting() {
+        blocked.clear();
+        pendingTables.clear();
+        orderedTables.clear();
+        for (var move : active) hold(move.row);
+        waiting.removeIf(this::dispatch);
     }
 
-    private static void holdTable(SinkLaneClaims.Row row, Set<String> pending, Set<String> ordered) {
-        pending.add(row.table());
-        if (row.tableOrdered()) ordered.add(row.table());
+    private boolean dispatch(SinkLaneClaims.Row row) {
+        String table = row.table();
+        if (orderedTables.contains(table) || (row.tableOrdered() && pendingTables.contains(table))
+                || !Collections.disjoint(blocked, row.keys())) {
+            hold(row);
+            return false;
+        }
+        if (!row.reserved()) {
+            rememberOrdinary(claims.get(row.event().src()), row.event());
+            enqueue(row.event());
+            boundsChanged = true;
+            return true;
+        }
+        var move = new Pending(row);
+        active.add(move);
+        hold(row);
+        if (reusableMove(row) && !confirmedKeys.isEmpty() && confirmedKeys.equals(row.keys())) {
+            move.applied = replies.reserve();
+            enqueue(new SinkLaneCommand.Move(row.destination(), row.event(), move.applied));
+            return true;
+        }
+        for (var lane : ordinary.fences(row)) {
+            var ticket = replies.reserve();
+            move.fences.add(ticket);
+            ordinary.sent(lane, ticket);
+            enqueue(new SinkLaneCommand.Fence(lane, ticket));
+        }
+        return true;
+    }
+
+    private void hold(SinkLaneClaims.Row row) {
+        blocked.addAll(row.keys());
+        pendingTables.add(row.table());
+        if (row.tableOrdered()) orderedTables.add(row.table());
     }
 
     private void enqueue(Object item) {
