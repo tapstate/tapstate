@@ -75,7 +75,7 @@ final class PdkSinkWriter implements SinkWriter {
     private final Runnable letGo;
 
     /** Immutable references to the resolved PDK descriptors shared by all batches of this stream. */
-    private record TableDescriptors(TapTable structure, TapTable write) { }
+    private record TableDescriptors(TapTable structure, TapTable write, boolean deferredDecimal) { }
     private final Map<String, TableDescriptors> tableModels = new LinkedHashMap<>();
     // Blocking connector calls must leave the shared async pool available for engine lifecycle callbacks.
     // Publishes worker identity for self-join avoidance; Thread manages its mutable state.
@@ -208,10 +208,11 @@ final class PdkSinkWriter implements SinkWriter {
         return tableModels.computeIfAbsent(stream, ignored -> {
             TapTable resolved = TargetTapTable.build(target);
             connector.resolveTargetTypes(resolved);
-            if (target.matchFields() == null) return new TableDescriptors(resolved, resolved);
+            boolean deferredDecimal = target.hasDeferredDecimal();
+            if (target.matchFields() == null) return new TableDescriptors(resolved, resolved, deferredDecimal);
             TapTable writeTable = TargetTapTable.buildForWrite(target);
             connector.resolveTargetTypes(writeTable);
-            return new TableDescriptors(resolved, writeTable);
+            return new TableDescriptors(resolved, writeTable, deferredDecimal);
         });
     }
 
@@ -452,9 +453,10 @@ final class PdkSinkWriter implements SinkWriter {
         if (selectedDocumentKey(target)) {
             requireImmutableDocumentId(target, env);
         }
-        var fields = target == null ? Map.<String, io.tapdata.entity.schema.TapField>of()
-                : tableModel(env.src(), target).write().getNameFieldMap();
-        if (target != null && target.hasDeferredDecimal()) {
+        var models = target == null ? null : tableModel(env.src(), target);
+        var fields = models == null ? Map.<String, io.tapdata.entity.schema.TapField>of()
+                : models.write().getNameFieldMap();
+        if (models != null && models.deferredDecimal()) {
             return (TapRecordEvent) TapEventCodec.encode(env, connector.conversions(),
                     PdkDeferredDecimal.fields(target, fields, env.before()),
                     PdkDeferredDecimal.fields(target, fields, env.after()));
