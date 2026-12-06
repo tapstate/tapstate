@@ -530,6 +530,11 @@ If a reset of that stopped pipeline returns HTTP 409 with `TS0480043`, the
 original stop remains in effect. Tapstate retains the source cursor and pending
 batches so it can check the original write on restart.
 
+Manual position changes also return HTTP 409 with `TS0480043` when a pending
+key move needs the selected capture's progress. For a shared capture, this
+includes pending moves in other pipelines that read it. You can still change
+positions on independent captures by submitting them separately.
+
 On restart, Tapstate checks the original execution's records. For every affected
 source stream, the saved resume position and the durable progress of every
 participating writer must cover the end of the recorded change interval in the

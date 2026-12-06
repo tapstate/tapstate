@@ -190,6 +190,17 @@ class DefaultKeyMoveRecoveryIT {
             var key = channel.get("_id", Document.class);
             var batches = documents.directBatches(key);
             assertThat(batches).isNotEmpty();
+            if ("STOPPED".equals(state)) {
+                var point = control.resumePoint(PIPELINE);
+                assertThat(point).containsKeys("chainId", "token");
+                var move = Map.of("chainId", point.get("chainId"), "resumeFrom", Map.of("token", "different-position"));
+                var edit = control.sourceRequest("PUT", "/api/pipelines/" + PIPELINE + "/position",
+                        Map.of("pipelineId", PIPELINE, "chains", List.of(move)), null, 409);
+                assertThat(((Map<?, ?>) JsonReader.parse(edit.body())).get("code")).isEqualTo("TS0480043");
+                assertThat(control.resumePoint(PIPELINE)).isEqualTo(point);
+                assertThat(documents.directChannel(PIPELINE, "recovery-mysql", original.stateGeneration())).isEqualTo(channel);
+                assertThat(documents.directBatches(key)).isEqualTo(batches);
+            }
             var response = control.sourceRequest("POST", "/api/pipelines/" + PIPELINE + ":stop",
                     Map.of("purgeState", true), null, 409);
             assertThat(((Map<?, ?>) JsonReader.parse(response.body())).get("code")).isEqualTo("TS0480043");
