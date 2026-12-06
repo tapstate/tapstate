@@ -138,8 +138,13 @@ final class PdkSinkKeyConstraints {
                 .forEach(field -> guarded.add(field.name()));
         target.indexes().stream().filter(io.tapstate.spi.sink.TargetIndex::unique)
                 .forEach(index -> guarded.addAll(index.fields()));
-        if (keys.stream().anyMatch(columns -> !(generated && columns.equals(List.of("_id")))
-                && !guarded.containsAll(columns))) return TargetKeyConstraints.unknown();
+        for (var columns : keys) {
+            if (generated && columns.equals(List.of("_id"))) continue;
+            // Explicit routing takes its secondary claims from this catalog, including unique
+            // indexes created only on the destination. Legacy routing uses the declared keys.
+            if (target.matchFields() != null) guarded.addAll(columns);
+            else if (!guarded.containsAll(columns)) return TargetKeyConstraints.unknown();
+        }
         var fields = new java.util.HashMap<String, TapstateType>();
         for (var field : target.fields()) {
             if (guarded.contains(field.name())) {
@@ -148,6 +153,7 @@ final class PdkSinkKeyConstraints {
                 fields.put(field.name(), field.inferredType());
             }
         }
+        if (target.matchFields() != null && !fields.keySet().containsAll(guarded)) return TargetKeyConstraints.unknown();
         // Even a sharded collection can yield a single catalog row before its ranges are distributed.
         // A shard-local _id index cannot establish a table-wide identity or safe shard-key changes.
         boolean tableWide = "missing".equals(rows.getFirst().get("shardFieldType"));

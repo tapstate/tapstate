@@ -48,16 +48,21 @@ class ExplicitTargetKeyIT {
     @Test
     void movingAnAbsentOldKeyCannotInsertOrConfirmARow() throws Exception {
         DockerGate.require();
-        var sink = atlasSink();
         String database = "move_" + UUID.randomUUID().toString().replace("-", "");
-        String uri = SharedMongo.replicaSetUrl(database);
+        verifyConditionalMoves(database, SharedMongo.replicaSetUrl(database));
+    }
+
+    static void verifyConditionalMoves(String database, String uri) throws Exception {
+        var sink = atlasSink();
         var config = new SinkConfig("mongodb-atlas", Map.of("isUri", true, "uri", uri), WriteMode.UPSERT, DdlPolicy.FAIL);
         var target = new TargetTable("orders", List.of(
                 new TargetField("tenant", "varchar", true, TapstateType.STRING),
-                new TargetField("number", "bigint", true, TapstateType.INT64)), List.of(), null, List.of("tenant", "number"));
+                new TargetField("number", "bigint", true, TapstateType.INT64),
+                new TargetField("amount", "bigint", false, TapstateType.INT64),
+                new TargetField("reference", "varchar", false, TapstateType.STRING)), List.of(), null, List.of("tenant", "number"));
         long old = 9_007_199_254_740_993L;
         var change = Envelope.update(1, "input", Map.of("tenant", "A", "number", old),
-                Map.of("tenant", "A", "number", old + 1, "amount", 27L), null);
+                Map.of("tenant", "A", "number", old + 1, "amount", 27L, "reference", "first"), null);
         try (var client = MongoClients.create(uri);
                 AutoCloseable cleanup = () -> client.getDatabase(database).drop()) {
             var rows = client.getDatabase(database).getCollection("orders");
@@ -71,13 +76,19 @@ class ExplicitTargetKeyIT {
                 rows.insertOne(new Document("_id", "original").append("tenant", "A").append("number", old).append("stale", 1));
                 var moved = writer.write(List.of(change.withRemoved(java.util.Set.of("stale")))).toCompletableFuture().get();
                 assertThat(moved.acknowledgedRows()).isOne();
-                var original = new Document("_id", "original").append("tenant", "A").append("number", old + 1).append("amount", 27L);
+                var original = new Document("_id", "original").append("tenant", "A").append("number", old + 1)
+                        .append("amount", 27L).append("reference", "first");
                 assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(peer, original);
                 rows.createIndex(new Document("amount", 1), new IndexOptions().unique(true));
-                var occupied = new Document("_id", "occupied").append("tenant", "A").append("number", old + 2).append("amount", 99L);
+                rows.createIndex(new Document("reference", 1), new IndexOptions().unique(true));
+                var occupied = new Document("_id", "occupied").append("tenant", "A").append("number", old + 2)
+                        .append("amount", 99L).append("reference", "taken");
                 rows.insertOne(occupied);
-                for (var conflicting : List.of(Map.<String, Object>of("tenant", "A", "number", old + 2, "amount", 88L),
-                        Map.<String, Object>of("tenant", "A", "number", old + 3, "amount", 99L))) {
+                // Each attempted move violates exactly one index, with all other values free.
+                for (var conflicting : List.of(
+                        Map.<String, Object>of("tenant", "A", "number", old + 2, "amount", 88L, "reference", "free"),
+                        Map.<String, Object>of("tenant", "A", "number", old + 3, "amount", 99L, "reference", "free"),
+                        Map.<String, Object>of("tenant", "A", "number", old + 3, "amount", 88L, "reference", "taken"))) {
                     var conflict = Envelope.update(2, "input", change.after(), conflicting, null);
                     assertThatThrownBy(() -> writer.write(List.of(conflict)).toCompletableFuture().get())
                             .hasCauseInstanceOf(TapstateException.class).hasStackTraceContaining("11000");
@@ -154,6 +165,7 @@ class ExplicitTargetKeyIT {
             var rows = client.getDatabase(database).getCollection("live_ORDERS");
             rows.createIndex(new Document("TENANT", 1).append(key, 1), new IndexOptions().unique(true));
             rows.createIndex(new Document("ID", 1), new IndexOptions().unique(true));
+            if (project) rows.createIndex(new Document("TENANT", 1).append("VAL", 1), new IndexOptions().unique(true));
             rows.insertOne(order(key, "a", 101, 10, 42, 0));
             rows.insertOne(order(key, "b", 102, 20, 42, 0));
 

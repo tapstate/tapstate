@@ -41,6 +41,12 @@ class RealMySqlToAtlasPipelineIT {
     }
 
     @Test
+    void atlasRefusesMissingRowsAndConflictsOnEachUniqueIndex() throws Exception {
+        String database = "ts_move_" + UUID.randomUUID().toString().replace("-", "");
+        ExplicitTargetKeyIT.verifyConditionalMoves(database, inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database));
+    }
+
+    @Test
     void orderedMatchFieldsKeepAtlasDocumentIdentityThroughFilterAndKeyChanges() throws Exception {
         String database = "ts_match_" + UUID.randomUUID().toString().replace("-", "");
         String targetUri = inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database);

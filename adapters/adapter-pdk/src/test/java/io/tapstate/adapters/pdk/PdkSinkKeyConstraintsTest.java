@@ -79,6 +79,31 @@ class PdkSinkKeyConstraintsTest {
     }
 
     @Test
+    void explicitRoutingCanClaimATargetOnlyIndexOnlyWithCompleteScalarOutputTypes() {
+        var keys = new LinkedHashMap<String, Object>();
+        keys.put("owner", 1);
+        keys.put("reference", 1);
+        var rows = catalog(Map.of(), List.of(
+                index("_id_", Map.of("_id", 1), Map.of()),
+                index("id_1", Map.of("id", 1), Map.of("unique", true)),
+                index("extra", keys, Map.of("unique", true))));
+        var missing = new TargetTable("orders", TARGET.fields(), TARGET.indexes(), null, List.of("id"));
+        assertThat(PdkSinkKeyConstraints.mongo(rows, missing).exactScalarEquality()).isFalse();
+        var fields = new ArrayList<>(TARGET.fields());
+        fields.add(new TargetField("reference", "double", false, TapstateType.DOUBLE));
+        var unsupported = new TargetTable("orders", fields, TARGET.indexes(), null, List.of("id"));
+        assertThat(PdkSinkKeyConstraints.mongo(rows, unsupported).exactScalarEquality()).isFalse();
+        fields.set(2, new TargetField("reference", "bigint", false, TapstateType.INT64));
+        var target = new TargetTable("orders", fields, TARGET.indexes(), null, List.of("id"));
+        var proof = PdkSinkKeyConstraints.mongo(rows, target);
+        assertThat(proof.exactScalarEquality()).isTrue();
+        assertThat(proof.uniqueKeys()).contains(List.of("owner", "reference"));
+        assertThat(proof.fieldTypes()).containsEntry("reference", TapstateType.INT64);
+        var inferred = new TargetTable("orders", fields, TARGET.indexes());
+        assertThat(PdkSinkKeyConstraints.mongo(rows, inferred).exactScalarEquality()).isFalse();
+    }
+
+    @Test
     void oneShardCatalogOrAnOlderResponseCannotAttestCollectionWideUniqueness() {
         var metadata = Map.of("options", Map.of(), "indexes", List.of(
                 index("_id_", Map.of("_id", 1), Map.of()), index("id_1", Map.of("id", 1), Map.of("unique", true))));
