@@ -735,7 +735,17 @@
         },
         "from": {
           "description": "The data source this serve block exposes.",
-          "$ref": "#/$defs/FromClause"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/FromRef"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FromRef"
+              }
+            }
+          ]
         },
         "sync": {
           "description": "Tables continuously synchronized to the serving layer.",
@@ -778,7 +788,17 @@
         },
         "from": {
           "description": "The data source this serve block exposes.",
-          "$ref": "#/$defs/FromClause"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/FromRef"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FromRef"
+              }
+            }
+          ]
         }
       },
       "required": [

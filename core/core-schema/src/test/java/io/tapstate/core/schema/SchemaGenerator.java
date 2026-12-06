@@ -2,7 +2,10 @@ package io.tapstate.core.schema;
 
 import io.tapstate.core.model.Doc;
 import io.tapstate.core.model.Embed;
+import io.tapstate.core.model.FromClause;
+import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.Resource;
+import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.YamlFlatten;
@@ -407,8 +410,13 @@ final class SchemaGenerator {
 
     /** A list component whose single-element YAML form is a bare scalar renders as a oneOf. */
     private Json.Obj componentTypeSchema(RecordComponent component) {
-        if (component.isAnnotationPresent(YamlScalarOrList.class)) {
-            Type itemType = ((ParameterizedType) component.getGenericType()).getActualTypeArguments()[0];
+        // A serve block uses flow wiring. CanonicalWriter emits one reference as a
+        // scalar and several as a list. Alias maps belong to Nest and Join steps.
+        boolean serveInput = ServeBlock.class.isAssignableFrom(component.getDeclaringRecord())
+                && component.getType() == FromClause.class;
+        if (serveInput || component.isAnnotationPresent(YamlScalarOrList.class)) {
+            Type itemType = serveInput ? FromRef.class
+                    : ((ParameterizedType) component.getGenericType()).getActualTypeArguments()[0];
             Json.Obj item = typeSchema(itemType);
             Json.Obj array = new Json.Obj(List.of(
                     new Json.Entry("type", new Json.Str("array")),
