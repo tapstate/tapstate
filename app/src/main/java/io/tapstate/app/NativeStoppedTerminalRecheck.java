@@ -62,17 +62,12 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
     }
 
     interface Inspection<T> {
-        T inspect(WorkloadClaimFence claim, Runnable guard, Scan scan);
+        T inspect(WorkloadClaimFence claim, Runnable guard, Scan scan, Runnable requireStopped);
     }
 
     /** The caller may use visited rows only after the same stopped intent and checkpoint pass both checks. */
     <T> T inspectStopped(PipelineActuationOwnership ownership, PipelineIntentSnapshot intent,
             long epoch, Inspection<T> inspection) {
-        return inspectStopped(ownership, intent, epoch, inspection, null);
-    }
-
-    <T> T inspectStopped(PipelineActuationOwnership ownership, PipelineIntentSnapshot intent,
-            long epoch, Inspection<T> inspection, java.util.function.Consumer<Runnable> afterChecks) {
         Objects.requireNonNull(inspection);
         var scope = intent.scope();
         var pipeline = scope.pipelineId();
@@ -94,7 +89,7 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
             if (!terminal(scope, command.claim())) throw ThreeLayerStorePort.refused();
             requireCurrent(intent, preparation, revision, checkpoint);
             if (!command.ownsLastExecution()) {
-                return inspectUnderControl(command, intent, preparation, revision, checkpoint, inspection, afterChecks);
+                return inspectUnderControl(command, intent, preparation, revision, checkpoint, inspection);
             }
             // End the exact writer tenure through the normal release transaction. It revokes
             // local placement fences as well as the claim used by distributed writers.
@@ -109,32 +104,38 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
             command.requireActive();
             if (!terminal(scope, claim)) throw ThreeLayerStorePort.refused();
             requireCurrent(intent, preparation, revision, checkpoint);
-            return inspectUnderControl(command, intent, preparation, revision, checkpoint, inspection, afterChecks);
+            return inspectUnderControl(command, intent, preparation, revision, checkpoint, inspection);
         }
     }
 
     private <T> T inspectUnderControl(PipelineActuationOwnership.Control command,
             PipelineIntentSnapshot intent, PipelinePreparation preparation, long revision, CheckpointDoc checkpoint,
-            Inspection<T> inspection, java.util.function.Consumer<Runnable> afterChecks) {
+            Inspection<T> inspection) {
         var scope = intent.scope();
         Runnable guard = () -> {
             active.run();
             command.requireHeld();
             if (Thread.currentThread().isInterrupted()) throw ThreeLayerStorePort.refused();
         };
-        var result = inspection.inspect(command.claim(), guard, visitor ->
-                cache.inspectStoppedNest(scope, command.claim(), checkpoint.epoch(), guard, (placement, key, state, pending) -> {
-                    if (pending) throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
-                    visitor.accept(placement, key, state, false);
-                }));
-        if (!terminal(scope, command.claim())) throw ThreeLayerStorePort.refused();
-        command.requireActive();
-        requireCurrent(intent, preparation, revision, checkpoint);
-        if (afterChecks != null) {
-            afterChecks.accept(guard);
+        var boundaries = new java.util.ArrayList<Runnable>();
+        Scan scan = visitor -> {
+            var reading = cache.readStoppedNest(scope, command.claim(), checkpoint.epoch(), guard,
+                    (placement, key, state, pending) -> {
+                        if (pending) throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
+                        visitor.accept(placement, key, state, false);
+                    });
+            boundaries.add(reading.requireCurrent());
+            return reading.counts();
+        };
+        Runnable requireStopped = () -> {
+            guard.run();
+            if (!terminal(scope, command.claim())) throw ThreeLayerStorePort.refused();
+            boundaries.forEach(Runnable::run);
             command.requireActive();
             requireCurrent(intent, preparation, revision, checkpoint);
-        }
+        };
+        var result = inspection.inspect(command.claim(), guard, scan, requireStopped);
+        requireStopped.run();
         return result;
     }
 

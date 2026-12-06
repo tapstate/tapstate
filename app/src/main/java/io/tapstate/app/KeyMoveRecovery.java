@@ -73,7 +73,7 @@ final class KeyMoveRecovery {
     }
 
     /** Scan each retained suffix only once, against one fixed checkpoint per shared chain. */
-    static void requireStoppedLogs(SrsStores stores, java.util.Collection<SrsConsumerProgress> consumers, Runnable active) {
+    static Runnable requireStoppedLogs(SrsStores stores, java.util.Collection<SrsConsumerProgress> consumers, Runnable active) {
         var checkpoints = new HashMap<String, SrsCaptureCheckpoint>();
         for (var consumer : consumers) {
             active.run();
@@ -97,6 +97,13 @@ final class KeyMoveRecovery {
                 }
             }
         }
+        Runnable requireRetained = () -> requireRetainedLogs(stores, consumers, checkpoints, active);
+        requireRetained.run();
+        return requireRetained;
+    }
+
+    private static void requireRetainedLogs(SrsStores stores, java.util.Collection<SrsConsumerProgress> consumers,
+            Map<String, SrsCaptureCheckpoint> checkpoints, Runnable active) {
         // Retention runs independently of the stopped pipeline. An earlier ring may have lost
         // its unread prefix while we scanned another table. Do not chase newly arriving rows.
         var latest = new HashMap<String, SrsCaptureCheckpoint>();

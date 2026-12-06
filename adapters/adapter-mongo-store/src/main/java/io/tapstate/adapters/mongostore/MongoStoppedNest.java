@@ -22,7 +22,7 @@ final class MongoStoppedNest {
 
     private record Boundary(long checkpointFence, long writes, Document inventory) {}
 
-    Map<OperatorPlacement, Long> inspect(MongoClient client, Runnable active, PipelineStoreViews.NestVisitor visitor) {
+    MongoCacheDomain.StoppedNestReading inspect(MongoClient client, Runnable active, PipelineStoreViews.NestVisitor visitor) {
         // Run the visitor outside withTransaction: a transient retry must never deliver a prefix twice.
         var original = current(true);
         return MongoCaptureStartupRows.readSnapshot(client, active, session -> {
@@ -37,8 +37,12 @@ final class MongoStoppedNest {
                 var store = new MongoCacheOperatorStateStore(access, placement);
                 counts.put(placement, store.inspectStopped(session, original.inventory(), check, visitor));
             }
-            if (!original.equals(current(true))) throw MongoCachePipelineAccess.claimFenced();
-            return Map.copyOf(counts);
+            Runnable requireCurrent = () -> {
+                active.run();
+                if (!original.equals(current(true))) throw MongoCachePipelineAccess.claimFenced();
+            };
+            requireCurrent.run();
+            return new MongoCacheDomain.StoppedNestReading(Map.copyOf(counts), requireCurrent);
         });
     }
 

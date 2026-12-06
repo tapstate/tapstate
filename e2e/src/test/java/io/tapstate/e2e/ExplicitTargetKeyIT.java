@@ -944,6 +944,25 @@ class ExplicitTargetKeyIT {
             })).isSameAs(failure);
             assertThat(staged).hasSize(1);
             staged.clear();
+            try {
+                assertThatThrownBy(() -> server.prepareStoppedNestRows(intent, epoch, candidate, (key, bytes) -> {
+                    if (staged.isEmpty()) assertThat(receipts.deleteOne(receiptId).getDeletedCount()).isOne();
+                    staged.put(key, bytes);
+                })).isInstanceOf(TapstateException.class);
+                assertThat(staged).isNotEmpty();
+            } finally {
+                receipts.replaceOne(receiptId, receipt, new com.mongodb.client.model.ReplaceOptions().upsert(true));
+            }
+            staged.clear();
+            assertThatThrownBy(() -> server.prepareStoppedNestRows(intent, epoch, candidate, (key, bytes) -> {
+                if (staged.isEmpty()) {
+                    assertThat(claims.updateOne(claimId, new Document("$inc", new Document("fencedPipelineWrites", 1L)))
+                            .getModifiedCount()).isOne();
+                }
+                staged.put(key, bytes);
+            })).isInstanceOf(TapstateException.class);
+            assertThat(staged).isNotEmpty();
+            staged.clear();
             assertThat(server.prepareStoppedNestRows(intent, epoch, candidate,
                     (key, bytes) -> assertThat(staged.put(key, bytes)).isNull()))
                     .isEqualTo(io.tapstate.core.model.canonical.CanonicalHash.of(candidate));

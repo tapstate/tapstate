@@ -62,7 +62,7 @@ class NativeStoppedTerminalRecheckTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"edit", "restart", "pending", "new-plan", "checkpoint", "takeover", "late-edit"})
+    @ValueSource(strings = {"edit", "restart", "pending", "new-plan", "checkpoint", "takeover", "late-edit", "late-plan", "late-write"})
     void onlineInspectionDiscardsRowsIfTheStopOrOutputIsNoLongerSettled(String change) {
         var f = new Fixture();
         var ownership = mock(PipelineActuationOwnership.class);
@@ -85,17 +85,18 @@ class NativeStoppedTerminalRecheckTest {
             when(command.ownsLastExecution()).thenReturn(true);
             when(ownership.controlAfterPass(eq(SCOPE), eq(false), any())).thenReturn(command, next);
             when(next.claim()).thenReturn(new WorkloadClaimFence(FENCE.key(), FENCE.owner(), 5, 10, 3));
-            assertThatThrownBy(() -> f.recheck.inspectStopped(ownership, PROCESSED, 7, (claim, guard, scan) -> scan.read(visitor)))
+            assertThatThrownBy(() -> f.recheck.inspectStopped(ownership, PROCESSED, 7, (claim, guard, scan, requireStopped) -> scan.read(visitor)))
                     .isInstanceOf(io.tapstate.core.common.TapstateException.class);
             verify(command).endTenure();
             verify(command).close();
             verify(next).close();
-            verify(f.cache, never()).inspectStoppedNest(any(), any(), anyLong(), any(), any());
+            verify(f.cache, never()).readStoppedNest(any(), any(), anyLong(), any(), any());
             return;
         }
         var location = new OperatorPlacement(SCOPE, "cache", OperatorPlacement.Resource.NEST_STATE,
                 "nest", "[]", "state");
-        when(f.cache.inspectStoppedNest(eq(SCOPE), eq(FENCE), eq(7L), any(), any())).thenAnswer(call -> {
+        var delivery = new java.util.concurrent.atomic.AtomicBoolean();
+        when(f.cache.readStoppedNest(eq(SCOPE), eq(FENCE), eq(7L), any(), any())).thenAnswer(call -> {
             call.getArgument(3, Runnable.class).run();
             call.getArgument(4, PipelineStoreViews.NestVisitor.class)
                     .accept(location, "key", new byte[]{1}, change.equals("pending"));
@@ -107,18 +108,23 @@ class NativeStoppedTerminalRecheckTest {
                         new PipelineIntentSnapshot(SCOPE, 13, new DesiredState("p", PipelineState.RUNNING, "revision", false))));
                 case "new-plan" -> when(f.plans.terminalAt(SCOPE, FENCE)).thenReturn(false);
             }
-            return java.util.Map.of(location, 1L);
+            return new MongoCacheDomain.StoppedNestReading(java.util.Map.of(location, 1L), () -> {
+                if (change.equals("late-write") && delivery.get()) throw ThreeLayerStorePort.refused();
+            });
         });
-        var delivery = new java.util.concurrent.atomic.AtomicBoolean();
         assertThatThrownBy(() -> f.recheck.inspectStopped(ownership, PROCESSED, 7,
-                (claim, guard, scan) -> scan.read(visitor), guard -> {
+                (claim, guard, scan, requireStopped) -> {
+                    var rows = scan.read(visitor);
+                    requireStopped.run();
                     delivery.set(true);
-                    when(f.config.configurationRevision()).thenReturn(2L);
+                    if (change.equals("late-edit")) when(f.config.configurationRevision()).thenReturn(2L);
+                    if (change.equals("late-plan")) when(f.plans.terminalAt(SCOPE, FENCE)).thenReturn(false);
+                    return rows;
                 }))
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
                         assertThat(failure.code()).isEqualTo(change.equals("pending")
                                 ? IoError.KEY_MOVE_RECOVERY_UNCERTAIN : IoError.WORKLOAD_CLAIM_FENCED));
-        assertThat(delivery.get()).isEqualTo(change.equals("late-edit"));
+        assertThat(delivery.get()).isEqualTo(change.startsWith("late-"));
         if (change.equals("pending")) verifyNoInteractions(visitor);
         else verify(visitor).accept(eq(location), eq("key"), any(), eq(false));
         verify(command).close();

@@ -773,6 +773,14 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
 
     @Override public Map<io.tapstate.spi.store.OperatorPlacement, Long> inspectStoppedNest(PipelineIntentScope scope,
             WorkloadClaimFence original, long stoppedEpoch, Runnable requireActive, NestVisitor visitor) {
+        return readStoppedNest(scope, original, stoppedEpoch, requireActive, visitor).counts();
+    }
+
+    /** The boundary check is valid only while the caller still owns the original stopped claim. */
+    public record StoppedNestReading(Map<io.tapstate.spi.store.OperatorPlacement, Long> counts, Runnable requireCurrent) {}
+
+    public StoppedNestReading readStoppedNest(PipelineIntentScope scope, WorkloadClaimFence original,
+            long stoppedEpoch, Runnable requireActive, NestVisitor visitor) {
         var access = pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive);
         return new MongoStoppedNest(access, stoppedEpoch).inspect(client, requireActive, Objects.requireNonNull(visitor));
     }

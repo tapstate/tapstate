@@ -162,6 +162,24 @@ class KeyMoveRecoveryTest {
     }
 
     @Test
+    void retentionDuringCandidateDeliveryInvalidatesTheScanWithoutRereadingTheBacklog() {
+        var f = new StoppedLog();
+        when(f.chain.checkpoint()).thenReturn(new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(3, 19), "end"),
+                Map.of("orders", new SrsTableCheckpoint(f.model, 13))));
+        when(f.cursor.sinkAckedByTable()).thenReturn(Map.of("orders", new ChainPosition(new SourceOrder(3, 12), "t12")));
+        f.log.store(f.ring, 12, record(3, "t12"));
+        f.log.store(f.ring, 13, record(3, "t13"));
+        var log = spy(f.log);
+        var stores = new SrsStores(f.chains, f.stores.models(), log, f.stores.consumers());
+        var check = KeyMoveRecovery.requireStoppedLogs(stores, List.of(f.consumer), () -> {});
+        log.trim(f.ring, 12);
+        check.run();
+        log.trim(f.ring, 13);
+        assertThatThrownBy(check::run).isInstanceOf(TapstateException.class);
+        verify(log, times(1)).readBatch(anyString(), anyLong(), anyInt());
+    }
+
+    @Test
     void newArrivalsCanAdvanceTheSameChainButCannotReplaceItsCheckpointOrTableModel() {
         var f = new StoppedLog();
         var old = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(3, 19), "end"),

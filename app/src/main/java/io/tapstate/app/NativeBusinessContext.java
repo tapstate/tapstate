@@ -342,7 +342,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 context.getBean(HazelcastExecutionPlans.class),
                 new HazelcastOperatorReadiness(context.getBean(HazelcastInstance.class), Duration.ofSeconds(30)),
                 memberStorage::requireNode);
-        return recheck.inspectStopped(context.getBean(PipelineActuationOwnership.class), intent, epoch, (claim, guard, scan) -> {
+        return recheck.inspectStopped(context.getBean(PipelineActuationOwnership.class), intent, epoch, (claim, guard, scan, requireStopped) -> {
             var scope = intent.scope();
             var captured = capturePreparation(scope);
             var cache = original.cache();
@@ -354,16 +354,27 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             var dag = new StoreBackedDagSource(port, context.getBean(NestSettings.class), captured.snapshot());
             var result = inspection.inspect(dag, captured, targets.stream().map(SinkPreparationStore.Snapshot::input).toList(),
                     coverage, scan, guard);
+            Runnable requireRetained = null;
             if (!coverage.shared().isEmpty()) {
                 var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
-                KeyMoveRecovery.requireStoppedLogs(cache.srs(business, guard), coverage.shared().values(), guard);
+                requireRetained = KeyMoveRecovery.requireStoppedLogs(cache.srs(business, guard), coverage.shared().values(), guard);
             }
-            if (!coverage.equals(StoppedWriterCoverage.capture(cache, scope, claim, captured.inputs(), serve, guard))
-                    || !targets.equals(cache.stoppedNestTargets(scope, claim, captured.inputs(), guard))) {
-                throw ThreeLayerStorePort.refused();
+            Runnable requireReceipts = () -> {
+                if (!coverage.equals(StoppedWriterCoverage.capture(cache, scope, claim, captured.inputs(), serve, guard))
+                        || !targets.equals(cache.stoppedNestTargets(scope, claim, captured.inputs(), guard))) {
+                    throw ThreeLayerStorePort.refused();
+                }
+            };
+            requireReceipts.run();
+            if (afterChecks != null) {
+                requireStopped.run();
+                afterChecks.accept(guard);
+                // Delivery can take as long as the scan. Recheck the original interval without reading it again.
+                if (requireRetained != null) requireRetained.run();
+                requireReceipts.run();
             }
             return result;
-        }, afterChecks);
+        });
     }
 
     private StoreBackedDerivedSchemas.Command modelCommand(String pipeline, PipelineActuationOwnership ownership) {
