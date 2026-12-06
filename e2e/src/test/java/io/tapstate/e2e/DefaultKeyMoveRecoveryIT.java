@@ -29,7 +29,13 @@ class DefaultKeyMoveRecoveryIT {
     private static final Duration BOUND = Duration.ofMinutes(2);
     private static final String HOLD = "waitAfterCommandFinishesExecution";
 
-    private enum Crash { INFERRED_UNACKED, EXPLICIT_UNACKED, DIRECT_CONFIRMED, SHARED_CONFIRMED }
+    private enum Crash {
+        INFERRED_UNACKED, EXPLICIT_UNACKED, DIRECT_CONFIRMED, SHARED_CONFIRMED, NEST_UNACKED, NEST_CONFIRMED;
+
+        boolean nested() {
+            return this == NEST_UNACKED || this == NEST_CONFIRMED;
+        }
+    }
 
     @Test
     void aCrashedMoveCannotReplayOverAnExternalReplacementAtItsOldKey() throws Exception {
@@ -41,6 +47,16 @@ class DefaultKeyMoveRecoveryIT {
         verifyRecovery(Crash.EXPLICIT_UNACKED);
     }
 
+    @Test
+    void aNestedMoveWithALostAcknowledgementLeavesTheOldKeyAlone() throws Exception {
+        verifyRecovery(Crash.NEST_UNACKED);
+    }
+
+    @Test
+    void aConfirmedNestedMoveResumesAndDeletesOnlyTheOriginalDocument() throws Exception {
+        verifyRecovery(Crash.NEST_CONFIRMED);
+    }
+
     @ParameterizedTest
     @EnumSource(value = Crash.class, names = {"DIRECT_CONFIRMED", "SHARED_CONFIRMED"})
     void aConfirmedMoveResumesAfterACrashDuringWindowRetirement(Crash crash) throws Exception {
@@ -49,7 +65,7 @@ class DefaultKeyMoveRecoveryIT {
 
     private void verifyRecovery(Crash crash) throws Exception {
         boolean explicit = crash != Crash.INFERRED_UNACKED;
-        boolean confirmed = crash == Crash.DIRECT_CONFIRMED || crash == Crash.SHARED_CONFIRMED;
+        boolean confirmed = crash == Crash.DIRECT_CONFIRMED || crash == Crash.SHARED_CONFIRMED || crash == Crash.NEST_CONFIRMED;
         DockerGate.require();
         String connector = explicit ? "mongodb-atlas" : "mongodb";
         RealConnectorGate.require("mysql", connector);
@@ -67,6 +83,10 @@ class DefaultKeyMoveRecoveryIT {
                     : "CREATE TABLE MOVE_RECOVERY (ID INT PRIMARY KEY, VAL INT)");
             sql.executeUpdate(explicit ? "INSERT INTO MOVE_RECOVERY VALUES (1, 20, 101)"
                     : "INSERT INTO MOVE_RECOVERY VALUES (1, 20)");
+            if (crash.nested()) {
+                sql.execute("CREATE TABLE MOVE_ITEMS (ITEM_ID INT PRIMARY KEY, PARENT_ID INT NOT NULL)");
+                sql.executeUpdate("INSERT INTO MOVE_ITEMS VALUES (7, 101)");
+            }
             String database = "move_recovery_" + suffix;
             String application = "move-recovery-" + suffix;
             String targetUri = target.uriForThisHost(database) + "&appName=" + application;
@@ -128,6 +148,8 @@ class DefaultKeyMoveRecoveryIT {
                     var moved = rows.find(new Document("_id", originalId)).first();
                     assertThat(moved).containsEntry("ID", 2L);
                     if (explicit) assertThat(moved).containsEntry("ROW_ID", 101L);
+                    if (crash.nested()) assertThat(moved.getList("items", Document.class)).singleElement()
+                            .satisfies(item -> assertThat(item).containsEntry("ITEM_ID", 7L));
                     pending = windows.find(new Document("_id", PIPELINE)).first();
                     assertThat(pending).as("the original CONFIG interval must still exist").isNotNull();
                     originalBoot = originalBoot(storage, cacheClient.getDatabase(storage.cacheDatabase()));
@@ -163,7 +185,7 @@ class DefaultKeyMoveRecoveryIT {
                 var control = new ControlPlane(restarted.baseUrl());
                 storage.loginAndAwaitBusiness(control);
                 if (confirmed) {
-                    verifyConfirmedResume(control, sql, rows, windows, preserved);
+                    verifyConfirmedResume(control, sql, rows, windows, preserved, crash.nested());
                     return;
                 }
                 Await.until("the replacement execution to refuse the ambiguous move before writing", BOUND,
@@ -204,6 +226,10 @@ class DefaultKeyMoveRecoveryIT {
                         () -> rebuilt.countDocuments(new Document("ID", 1).append("VAL", 73)) == 1,
                         () -> control.pipelineStatus(rebuiltId).toString());
                 assertThat(rebuilt.countDocuments()).isEqualTo(2);
+                if (crash.nested()) {
+                    assertThat(rebuilt.countDocuments(new Document("ID", 2).append("items.ITEM_ID", 7))).isOne();
+                    assertThat(rebuilt.countDocuments(new Document("items.ITEM_ID", 7))).isOne();
+                }
                 assertThat(rebuilt.countDocuments(new Document("ID", 2).append("VAL", 21))).isOne();
                 assertThat(rows.find().sort(new Document("ID", 1)).into(new ArrayList<>())).isEqualTo(preserved);
                 assertThat(targetWrites(targetDatabase, database, application)).isEqualTo(writesBeforeRestart);
@@ -214,7 +240,7 @@ class DefaultKeyMoveRecoveryIT {
     }
 
     private static void verifyConfirmedResume(ControlPlane control, Statement sql, MongoCollection<Document> rows,
-            MongoCollection<Document> windows, List<Document> preserved) throws Exception {
+            MongoCollection<Document> windows, List<Document> preserved, boolean nested) throws Exception {
         var replacement = preserved.getFirst();
         var moved = preserved.getLast();
         assertThat(sql.executeUpdate("UPDATE MOVE_RECOVERY SET VAL=73 WHERE ROW_ID=202")).isOne();
@@ -230,8 +256,9 @@ class DefaultKeyMoveRecoveryIT {
         Await.until("a fresh delete to remove only the moved document", BOUND,
                 () -> rows.countDocuments(new Document("_id", moved.get("_id"))) == 0,
                 () -> control.pipelineStatus(PIPELINE).toString());
-        assertThat(rows.find().into(new ArrayList<>())).containsExactly(new Document(replacement)
-                .append("ID", 1L).append("ROW_ID", 202L).append("VAL", 73L));
+        var expected = new Document(replacement).append("ID", 1L).append("ROW_ID", 202L).append("VAL", 73L);
+        if (nested) expected.append("items", List.of());
+        assertThat(rows.find().into(new ArrayList<>())).containsExactly(expected);
         assertThat(control.failure(PIPELINE)).isEmpty();
     }
 
@@ -312,8 +339,8 @@ class DefaultKeyMoveRecoveryIT {
                 connector: mysql
                 config: %s
                 mode: cdc
-                tables: [MOVE_RECOVERY]
-                """.formatted(JsonWriter.write(mysql)), "target.tap.yml", """
+                tables: [%s]
+                """.formatted(JsonWriter.write(mysql), crash.nested() ? "MOVE_RECOVERY, MOVE_ITEMS" : TABLE), "target.tap.yml", """
                 version: tapstate/v1
                 kind: source
                 id: %s
@@ -325,10 +352,20 @@ class DefaultKeyMoveRecoveryIT {
                 id: %s
                 source:
                   - { id: recovery-mysql, srs: %s }
-                serve:
-                  from: MOVE_RECOVERY
+                %sserve:
+                  from: %s
                   sync:
                     - { source: %s, write_mode: upsert%s }
-                """.formatted(pipelineId, crash == Crash.SHARED_CONFIRMED, targetId, explicit ? ", match_fields: [ID]" : ""));
+                """.formatted(pipelineId, crash == Crash.SHARED_CONFIRMED, crash.nested() ? """
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: { orders: MOVE_RECOVERY, items: MOVE_ITEMS }
+                    root:
+                      from: orders
+                      key: [ROW_ID]
+                      embed:
+                        - { from: items, on: { PARENT_ID: ROW_ID }, as: array, path: items, key: [ITEM_ID] }
+                """ : "", crash.nested() ? "assembled" : TABLE, targetId, explicit ? ", match_fields: [ID]" : ""));
     }
 }
