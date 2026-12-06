@@ -137,6 +137,51 @@ class KeyMoveRecoveryTest {
     }
 
     @Test
+    void trimmingAnEarlierTableAfterItsLastBatchInvalidatesTheWholeComparison() {
+        var f = new StoppedLog();
+        var items = new SrsModelKey("channel", "items", "cache", 3, 1);
+        when(f.chain.checkpoint()).thenReturn(new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(3, 19), "end"),
+                Map.of("orders", new SrsTableCheckpoint(f.model, 13), "items", new SrsTableCheckpoint(items, 13))));
+        var cursor = new java.util.LinkedHashMap<String, ChainPosition>();
+        for (var table : List.of("orders", "items")) {
+            cursor.put(table, new ChainPosition(new SourceOrder(3, 12), "t12"));
+            var ring = SrsRingbuffer.ringName("channel", table);
+            f.log.store(ring, 12, record(3, "t12"));
+            f.log.store(ring, 13, record(3, "t13"));
+        }
+        when(f.cursor.sinkAckedByTable()).thenReturn(cursor);
+        var log = spy(f.log);
+        doAnswer(call -> {
+            log.trim(f.ring, 13);
+            return call.callRealMethod();
+        }).when(log).readBatch(eq(SrsRingbuffer.ringName("channel", "items")), anyLong(), anyInt());
+        var stores = new SrsStores(f.chains, f.stores.models(), log, f.stores.consumers());
+        assertThatThrownBy(() -> KeyMoveRecovery.requireStoppedLogs(stores, List.of(f.consumer), () -> {}))
+                .isInstanceOf(TapstateException.class);
+        verify(log, times(2)).readBatch(anyString(), anyLong(), anyInt());
+    }
+
+    @Test
+    void newArrivalsCanAdvanceTheSameChainButCannotReplaceItsCheckpointOrTableModel() {
+        var f = new StoppedLog();
+        var old = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(3, 19), "end"),
+                Map.of("orders", new SrsTableCheckpoint(f.model, 12)));
+        when(f.cursor.sinkAckedByTable()).thenReturn(Map.of("orders", new ChainPosition(new SourceOrder(3, 12), "t12")));
+        f.log.store(f.ring, 12, record(3, "t12"));
+        var advanced = new ChainPosition(new SourceOrder(3, 20), "next");
+        var replacement = new SrsModelKey("channel", "orders", "cache", 4, 1);
+        for (var changed : List.of(new SrsCaptureCheckpoint(advanced, Map.of("orders", new SrsTableCheckpoint(replacement, 12))),
+                new SrsCaptureCheckpoint(new ChainPosition(old.position().order(), "other"), old.tables()),
+                new SrsCaptureCheckpoint(advanced, Map.of("orders", new SrsTableCheckpoint(f.model, 11))))) {
+            when(f.chain.checkpoint()).thenReturn(old, changed);
+            assertThatThrownBy(f::verify).isInstanceOf(TapstateException.class);
+        }
+        when(f.chain.checkpoint()).thenReturn(old,
+                new SrsCaptureCheckpoint(advanced, Map.of("orders", new SrsTableCheckpoint(f.model, 13))));
+        f.verify();
+    }
+
+    @Test
     void aPinnedSnapshotMustStillHaveSequenceZeroWhenTheFirstChangeHasArrived() {
         var f = new StoppedLog();
         var seam = new ChainPosition(SourceOrder.snapshotRow(3), "anchor");

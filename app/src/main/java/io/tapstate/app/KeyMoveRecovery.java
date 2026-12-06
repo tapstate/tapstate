@@ -78,12 +78,7 @@ final class KeyMoveRecovery {
         for (var consumer : consumers) {
             active.run();
             String chain = consumer.context().key().miningChainId();
-            var checkpoint = checkpoints.computeIfAbsent(chain, id -> {
-                var source = stores.chains().load(id).orElseThrow(ThreeLayerStorePort::refused);
-                if (!id.equals(source.miningChainId()) || source.resumeOverride() != null || source.checkpoint() == null
-                        || source.checkpoint().position().token().isBlank()) throw ThreeLayerStorePort.refused();
-                return source.checkpoint();
-            });
+            var checkpoint = checkpoints.computeIfAbsent(chain, id -> stoppedCheckpoint(stores, id));
             for (var entry : consumer.cursor().sinkAckedByTable().entrySet()) {
                 String table = entry.getKey();
                 var end = checkpoint.tables().get(table);
@@ -102,6 +97,46 @@ final class KeyMoveRecovery {
                 }
             }
         }
+        // Retention runs independently of the stopped pipeline. An earlier ring may have lost
+        // its unread prefix while we scanned another table. Do not chase newly arriving rows.
+        var latest = new HashMap<String, SrsCaptureCheckpoint>();
+        for (var consumer : consumers) {
+            active.run();
+            var key = consumer.context().key();
+            var chain = key.miningChainId();
+            var original = checkpoints.get(chain);
+            var current = latest.computeIfAbsent(chain, id -> stoppedCheckpoint(stores, id));
+            var before = original.position().order();
+            var now = current.position().order();
+            if (before.epoch() != now.epoch() || now.seq() < before.seq()
+                    || now.equals(before) && !current.position().equals(original.position())) {
+                throw ThreeLayerStorePort.refused();
+            }
+            for (var entry : consumer.cursor().sinkAckedByTable().entrySet()) {
+                active.run();
+                var table = entry.getKey();
+                var end = original.tables().get(table);
+                var head = current.tables().get(table);
+                var bounds = stores.log().bounds(SrsRingbuffer.ringName(chain, table));
+                if (head == null || !end.model().equals(head.model()) || head.sequence() < end.sequence()
+                        || bounds.largestSequence() < end.sequence()
+                        || bounds.trimmedThrough() > confirmedFloor(entry.getValue().order())) {
+                    throw PipelineKeyMoveWindows.unresolved(key.pipelineId());
+                }
+            }
+        }
+    }
+
+    private static SrsCaptureCheckpoint stoppedCheckpoint(SrsStores stores, String chain) {
+        var source = stores.chains().load(chain).orElseThrow(ThreeLayerStorePort::refused);
+        var checkpoint = source.checkpoint();
+        if (!chain.equals(source.miningChainId()) || source.resumeOverride() != null || checkpoint == null
+                || checkpoint.position().token().isBlank()) throw ThreeLayerStorePort.refused();
+        return checkpoint;
+    }
+
+    private static long confirmedFloor(SourceOrder order) {
+        return order.seq() == SourceOrder.SNAPSHOT_SEQ ? -1L : order.seq();
     }
 
     // Both ends have already been tied to the same capture epoch. A checkpoint only proves the
@@ -111,7 +146,7 @@ final class KeyMoveRecovery {
             Runnable active) {
         var order = confirmed.order();
         // A pinned snapshot precedes ring sequence zero. Its token belongs to the snapshot, not a log entry.
-        long floor = order.seq() == SourceOrder.SNAPSHOT_SEQ ? -1L : order.seq();
+        long floor = confirmedFloor(order);
         long first = Math.max(0L, floor);
         if (through == -1L) return floor == -1L && log.bounds(ring).trimmedThrough() == -1L;
         while (first <= through) {
