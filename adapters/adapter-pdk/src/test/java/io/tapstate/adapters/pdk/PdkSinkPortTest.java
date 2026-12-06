@@ -126,6 +126,34 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void onlyOnePositiveDatabaseReplyCanConfirmAnIsolatedMove(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var target = new TargetTable("live_orders", List.of(new TargetField("number", "int", true)), List.of(), null, List.of("number"));
+        var row = Map.<String, Object>of("number", 7);
+        var change = Envelope.update(1L, "orders", row, Map.of("number", 8), null);
+        var unchanged = Envelope.update(2L, "orders", row, row, null);
+        var batches = new java.util.ArrayList<Integer>();
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            batches.add(events.size());
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>((long) events.size(), 0L, 0L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
+            assertThatThrownBy(() -> await(writer, List.of(unchanged, change))).hasStackTraceContaining("isolated write");
+            for (var replies : List.of(List.<Long>of(), List.of(1L, 1L), List.of(2L), List.of(-1L))) {
+                connector.functions().supportExecuteCommandFunction((context, command, out) -> {
+                    assertThat(command.getParams()).containsEntry("collection", "live_orders")
+                            .containsEntry("filter", "{\"number\":7}").containsEntry("multi", false).containsEntry("upsert", false);
+                    for (Long reply : replies) out.accept(new io.tapdata.pdk.apis.entity.ExecuteResult<Long>().result(reply));
+                });
+                assertThatThrownBy(() -> await(writer, List.of(change))).hasStackTraceContaining("conditional update receipt");
+            }
+            assertThat(batches).isEmpty();
+            await(writer, List.of(unchanged, unchanged));
+            assertThat(batches).containsExactly(2);
+        }
+    }
+
+    @Test
     void creationAndRepeatedWritesUseTheirOwnKeys(@TempDir Path dir) throws Throwable {
         var jar = Synthetic.countingSink(dir);
         var connector = PdkConnector.open("demo", provisioner(jar, "synthetic.CountingSink").resolve("demo"), Map.of());

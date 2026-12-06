@@ -9,6 +9,7 @@ import io.tapstate.adapters.pdk.PdkSinkPort;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.event.Envelope;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.spi.sink.DdlPolicy;
@@ -36,14 +37,60 @@ class ExplicitTargetKeyIT {
     private static final String PIPELINE = "copy_by_order";
     private static final Duration BOUND = Duration.ofMinutes(2);
 
-    @Test
-    void anExistingUniqueIndexCanStillContainTheWrongBsonType() throws Exception {
-        DockerGate.require();
+    private static PdkSinkPort atlasSink() throws Exception {
         RealConnectorGate.require("mongodb-atlas");
         var jars = List.of(ConnectorJars.pathFor("mongodb-atlas"));
         var info = new ConnectorIntrospector().introspect(jars);
         var ref = new ConnectorRef(jars, info.className(), info.pdkApiVersion(), null, info.spec());
-        var sink = new PdkSinkPort(id -> ref);
+        return new PdkSinkPort(id -> ref);
+    }
+
+    @Test
+    void movingAnAbsentOldKeyCannotInsertOrConfirmARow() throws Exception {
+        DockerGate.require();
+        var sink = atlasSink();
+        String database = "move_" + UUID.randomUUID().toString().replace("-", "");
+        String uri = SharedMongo.replicaSetUrl(database);
+        var config = new SinkConfig("mongodb-atlas", Map.of("isUri", true, "uri", uri), WriteMode.UPSERT, DdlPolicy.FAIL);
+        var target = new TargetTable("orders", List.of(
+                new TargetField("tenant", "varchar", true, TapstateType.STRING),
+                new TargetField("number", "bigint", true, TapstateType.INT64)), List.of(), null, List.of("tenant", "number"));
+        long old = 9_007_199_254_740_993L;
+        var change = Envelope.update(1, "input", Map.of("tenant", "A", "number", old),
+                Map.of("tenant", "A", "number", old + 1, "amount", 27L), null);
+        try (var client = MongoClients.create(uri);
+                AutoCloseable cleanup = () -> client.getDatabase(database).drop()) {
+            var rows = client.getDatabase(database).getCollection("orders");
+            rows.createIndex(new Document("tenant", 1).append("number", 1), new IndexOptions().unique(true));
+            var peer = new Document("_id", "peer").append("tenant", "B").append("number", old);
+            rows.insertOne(peer);
+            try (var writer = sink.openPrepared(config, Map.of("input", target))) {
+                var missing = writer.write(List.of(change)).toCompletableFuture().get();
+                assertThat(missing.acknowledgedRows()).isZero();
+                assertThat(rows.find().into(new ArrayList<>())).containsExactly(peer);
+                rows.insertOne(new Document("_id", "original").append("tenant", "A").append("number", old).append("stale", 1));
+                var moved = writer.write(List.of(change.withRemoved(java.util.Set.of("stale")))).toCompletableFuture().get();
+                assertThat(moved.acknowledgedRows()).isOne();
+                var original = new Document("_id", "original").append("tenant", "A").append("number", old + 1).append("amount", 27L);
+                assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(peer, original);
+                rows.createIndex(new Document("amount", 1), new IndexOptions().unique(true));
+                var occupied = new Document("_id", "occupied").append("tenant", "A").append("number", old + 2).append("amount", 99L);
+                rows.insertOne(occupied);
+                for (var conflicting : List.of(Map.<String, Object>of("tenant", "A", "number", old + 2, "amount", 88L),
+                        Map.<String, Object>of("tenant", "A", "number", old + 3, "amount", 99L))) {
+                    var conflict = Envelope.update(2, "input", change.after(), conflicting, null);
+                    assertThatThrownBy(() -> writer.write(List.of(conflict)).toCompletableFuture().get())
+                            .hasCauseInstanceOf(TapstateException.class).hasStackTraceContaining("11000");
+                    assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(peer, original, occupied);
+                }
+            }
+        }
+    }
+
+    @Test
+    void anExistingUniqueIndexCanStillContainTheWrongBsonType() throws Exception {
+        DockerGate.require();
+        var sink = atlasSink();
         String database = "types_" + UUID.randomUUID().toString().replace("-", "");
         String uri = SharedMongo.replicaSetUrl(database);
         var config = new SinkConfig("mongodb-atlas", Map.of("isUri", true, "uri", uri), WriteMode.UPSERT, DdlPolicy.FAIL);

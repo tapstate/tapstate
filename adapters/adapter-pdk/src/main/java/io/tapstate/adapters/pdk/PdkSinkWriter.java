@@ -15,6 +15,7 @@ import io.tapdata.pdk.apis.functions.connector.target.CreateIndexFunction;
 import io.tapstate.spi.sink.WriteMode;
 import io.tapstate.spi.sink.WriteResult;
 import io.tapdata.entity.event.dml.TapRecordEvent;
+import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.pdk.apis.entity.WriteListResult;
 import io.tapdata.pdk.apis.functions.connector.target.WriteRecordFunction;
@@ -324,7 +325,7 @@ final class PdkSinkWriter implements SinkWriter {
                     }
                     batch.keys().forEach((stream, keys) -> PdkMongoIdentityGuard.verify(connector, identities.get(stream), keys));
                 }
-                return writeRows(rowsByTable);
+                return writeRows(rowsByTable, batch.move());
             });
         } catch (TapstateException e) {
             throw e;
@@ -334,11 +335,12 @@ final class PdkSinkWriter implements SinkWriter {
     }
 
     private record EncodedBatch(Map<String, List<TapRecordEvent>> rows,
-            Map<String, List<Map<String, Object>>> keys) { }
+            Map<String, List<Map<String, Object>>> keys, TapUpdateRecordEvent move) { }
 
     private EncodedBatch encodedRows(List<Envelope> records) {
         Map<String, List<Map<String, Object>>> keys = new LinkedHashMap<>();
         Map<String, List<TapRecordEvent>> rowsByTable = new LinkedHashMap<>();
+        TapUpdateRecordEvent move = null;
         for (Envelope env : records) {
             if (env.op() == Op.DDL) {
                 if (ddl == DdlPolicy.FAIL) {
@@ -351,11 +353,17 @@ final class PdkSinkWriter implements SinkWriter {
             TargetIdentityPlan identity = identities.get(env.src());
             Envelope row = identity == null ? env : TargetIdentityProjection.apply(identity, env);
             collectDocumentKeys(identity, row, keys);
-            TapRecordEvent encoded = encode(mode == WriteMode.APPEND ? asInsert(row) : row);
+            TargetTable target = projectedTarget(row.src(), targets.get(row.src()));
+            TapRecordEvent encoded = encode(mode == WriteMode.APPEND ? asInsert(row) : row, target);
             verifyDocumentKeys(identity, row, encoded);
+            if (selectedDocumentKey(target) && encoded instanceof TapUpdateRecordEvent update
+                    && PdkMongoKeyMove.changes(target, update)) {
+                if (records.size() != 1) throw new IllegalStateException("A MongoDB key move requires an isolated write");
+                move = update;
+            }
             rowsByTable.computeIfAbsent(env.src(), ignored -> new ArrayList<>()).add(encoded);
         }
-        return new EncodedBatch(rowsByTable, keys);
+        return new EncodedBatch(rowsByTable, keys, move);
     }
 
     private static boolean documentIdentity(TargetIdentityPlan identity) {
@@ -374,7 +382,7 @@ final class PdkSinkWriter implements SinkWriter {
         if (identity != null && documentIdentity(identity)) MongoIdentityKeys.verifyEncoded(connector.conversions(), identity, row, encoded);
     }
 
-    private WriteResult writeRows(Map<String, List<TapRecordEvent>> rowsByTable) throws Throwable {
+    private WriteResult writeRows(Map<String, List<TapRecordEvent>> rowsByTable, TapUpdateRecordEvent move) throws Throwable {
         long written = 0;
         long acknowledgedRows = 0;
         for (Map.Entry<String, List<TapRecordEvent>> entry : rowsByTable.entrySet()) {
@@ -395,6 +403,11 @@ final class PdkSinkWriter implements SinkWriter {
             int submittedRows = rows.size();
             var outcome = new BatchOutcome();
             try {
+                if (move != null) {
+                    var result = PdkMongoKeyMove.execute(connector, target, move);
+                    operation(table.getId(), null);
+                    return result;
+                }
                 write.writeRecord(connector.context(), rows, table, outcome::accept);
                 if (outcome.failure != null) throw outcome.failure;
             } catch (Throwable failure) {
@@ -431,9 +444,12 @@ final class PdkSinkWriter implements SinkWriter {
         }
     }
 
-    private TapRecordEvent encode(Envelope env) {
-        TargetTable target = projectedTarget(env.src(), targets.get(env.src()));
-        if (target != null && target.matchFields() != null && PdkTargetIdentityPlanner.hasFlexibleColumns(connector.connectorId())) {
+    private boolean selectedDocumentKey(TargetTable target) {
+        return target != null && target.matchFields() != null && PdkTargetIdentityPlanner.hasFlexibleColumns(connector.connectorId());
+    }
+
+    private TapRecordEvent encode(Envelope env, TargetTable target) {
+        if (selectedDocumentKey(target)) {
             requireImmutableDocumentId(target, env);
         }
         var fields = target == null ? Map.<String, io.tapdata.entity.schema.TapField>of()
