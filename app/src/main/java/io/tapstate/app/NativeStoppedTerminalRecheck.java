@@ -61,18 +61,18 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
         Map<OperatorPlacement, Long> read(PipelineStoreViews.NestVisitor visitor);
     }
 
-    interface Inspection {
-        Map<OperatorPlacement, Long> inspect(WorkloadClaimFence claim, Runnable guard, Scan scan);
+    interface Inspection<T> {
+        T inspect(WorkloadClaimFence claim, Runnable guard, Scan scan);
     }
 
     /** The caller may use visited rows only after the same stopped intent and checkpoint pass both checks. */
-    Map<OperatorPlacement, Long> inspectNest(PipelineActuationOwnership ownership, PipelineIntentSnapshot intent,
-            long epoch, Inspection inspection) {
-        return inspectNest(ownership, intent, epoch, inspection, null);
+    <T> T inspectStopped(PipelineActuationOwnership ownership, PipelineIntentSnapshot intent,
+            long epoch, Inspection<T> inspection) {
+        return inspectStopped(ownership, intent, epoch, inspection, null);
     }
 
-    Map<OperatorPlacement, Long> inspectNest(PipelineActuationOwnership ownership, PipelineIntentSnapshot intent,
-            long epoch, Inspection inspection, java.util.function.Consumer<Runnable> afterChecks) {
+    <T> T inspectStopped(PipelineActuationOwnership ownership, PipelineIntentSnapshot intent,
+            long epoch, Inspection<T> inspection, java.util.function.Consumer<Runnable> afterChecks) {
         Objects.requireNonNull(inspection);
         var scope = intent.scope();
         var pipeline = scope.pipelineId();
@@ -113,16 +113,16 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
         }
     }
 
-    private Map<OperatorPlacement, Long> inspectUnderControl(PipelineActuationOwnership.Control command,
+    private <T> T inspectUnderControl(PipelineActuationOwnership.Control command,
             PipelineIntentSnapshot intent, PipelinePreparation preparation, long revision, CheckpointDoc checkpoint,
-            Inspection inspection, java.util.function.Consumer<Runnable> afterChecks) {
+            Inspection<T> inspection, java.util.function.Consumer<Runnable> afterChecks) {
         var scope = intent.scope();
         Runnable guard = () -> {
             active.run();
             command.requireHeld();
             if (Thread.currentThread().isInterrupted()) throw ThreeLayerStorePort.refused();
         };
-        var counts = inspection.inspect(command.claim(), guard, visitor ->
+        var result = inspection.inspect(command.claim(), guard, visitor ->
                 cache.inspectStoppedNest(scope, command.claim(), checkpoint.epoch(), guard, (placement, key, state, pending) -> {
                     if (pending) throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
                     visitor.accept(placement, key, state, false);
@@ -135,7 +135,7 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
             command.requireActive();
             requireCurrent(intent, preparation, revision, checkpoint);
         }
-        return counts;
+        return result;
     }
 
     private void requireCurrent(PipelineIntentSnapshot intent, PipelinePreparation preparation, long revision,

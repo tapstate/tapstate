@@ -290,12 +290,36 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
 
     private Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentSnapshot intent, long epoch,
             StoppedInspection inspection, java.util.function.Consumer<Runnable> afterChecks) {
+        return inspectStoppedSync(intent, epoch, (dag, captured, targets, coverage, scan, guard) -> {
+            var plan = dag.stoppedNestOutputs(intent.scope(), captured.expanded(), captured.models(),
+                    targets, port.operatorStateStores().defaultDatabase(), coverage);
+            return inspection.inspect(dag, plan, captured, scan, guard);
+        }, afterChecks);
+    }
+
+    /** The roster is a planning result. A source snapshot and target pairing are still required. */
+    List<SinkPreparationStore.Input> stoppedSyncPreparations(PipelineIntentSnapshot intent, long epoch,
+            PipelineResource candidate) {
+        var version = io.tapstate.core.model.canonical.CanonicalHash.of(candidate);
+        var result = inspectStoppedSync(intent, epoch, (dag, captured, targets, coverage, scan, guard) ->
+                dag.stoppedSyncPreparations(intent.scope(), captured.models(), targets, candidate), null);
+        if (!version.equals(io.tapstate.core.model.canonical.CanonicalHash.of(candidate))) throw ThreeLayerStorePort.refused();
+        return result;
+    }
+
+    private interface SyncInspection<T> {
+        T inspect(StoreBackedDagSource dag, CapturedPreparation captured, List<SinkPreparationStore.Input> targets,
+                StoppedWriterCoverage coverage, NativeStoppedTerminalRecheck.Scan scan, Runnable guard);
+    }
+
+    private <T> T inspectStoppedSync(PipelineIntentSnapshot intent, long epoch, SyncInspection<T> inspection,
+            java.util.function.Consumer<Runnable> afterChecks) {
         if (!available()) throw StorageRuntime.unavailable();
         var recheck = new NativeStoppedTerminalRecheck(configuration, original.cache(), context.getBean(Engine.class),
                 context.getBean(HazelcastExecutionPlans.class),
                 new HazelcastOperatorReadiness(context.getBean(HazelcastInstance.class), Duration.ofSeconds(30)),
                 memberStorage::requireNode);
-        return recheck.inspectNest(context.getBean(PipelineActuationOwnership.class), intent, epoch, (claim, guard, scan) -> {
+        return recheck.inspectStopped(context.getBean(PipelineActuationOwnership.class), intent, epoch, (claim, guard, scan) -> {
             var scope = intent.scope();
             var captured = capturePreparation(scope);
             var cache = original.cache();
@@ -305,9 +329,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             }
             var coverage = StoppedWriterCoverage.capture(cache, scope, claim, captured.inputs(), serve, guard);
             var dag = new StoreBackedDagSource(port, context.getBean(NestSettings.class), captured.snapshot());
-            var plan = dag.stoppedNestOutputs(scope, captured.expanded(), captured.models(),
-                    targets.stream().map(SinkPreparationStore.Snapshot::input).toList(), port.operatorStateStores().defaultDatabase(), coverage);
-            var counts = inspection.inspect(dag, plan, captured, scan, guard);
+            var result = inspection.inspect(dag, captured, targets.stream().map(SinkPreparationStore.Snapshot::input).toList(),
+                    coverage, scan, guard);
             if (!coverage.shared().isEmpty()) {
                 var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
                 KeyMoveRecovery.requireStoppedLogs(cache.srs(business, guard), coverage.shared().values(), guard);
@@ -316,7 +339,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     || !targets.equals(cache.stoppedNestTargets(scope, claim, captured.inputs(), guard))) {
                 throw ThreeLayerStorePort.refused();
             }
-            return counts;
+            return result;
         }, afterChecks);
     }
 

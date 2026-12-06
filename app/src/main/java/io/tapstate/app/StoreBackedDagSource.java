@@ -2974,10 +2974,7 @@ final class StoreBackedDagSource implements DagSource {
 
     StoppedNestCandidate stoppedNestCandidate(StoppedNestOutputs plan, SourceModelSnapshot models,
             PipelineResource candidate) {
-        var original = StoredArtifacts.requirePipeline(artifacts(), plan.scope().pipelineId());
-        if (!CanonicalHash.of(withoutMatchFields(original)).equals(CanonicalHash.of(withoutMatchFields(candidate)))) {
-            throw ThreeLayerStorePort.refused();
-        }
+        requireSelectionOnly(StoredArtifacts.requirePipeline(artifacts(), plan.scope().pipelineId()), candidate);
         var inputs = DraftModelInputs.forStart(artifacts(), models::modelForBinding);
         var verified = validateMatchFields(candidate, artifacts(), inputs, List.of());
         var source = forModelInputs(artifacts(), inputs);
@@ -2987,10 +2984,7 @@ final class StoreBackedDagSource implements DagSource {
         for (var previous : plan.preparations()) {
             var table = tables.get(previous.key().nodeId());
             if (table == null) throw ThreeLayerStorePort.refused();
-            var next = table.preparation();
-            var rekeyed = new SinkPreparationStore.Input(previous.key(), previous.modelHash(), previous.policy(),
-                    previous.fullLoad(), next.matchFields(), next.matchOriginHash());
-            if (!rekeyed.equals(next)) throw unverifiedSelection(candidate.id(), previous.key().nodeId(), previous.key().target());
+            requireRekey(previous, table.preparation());
         }
         if (tables.size() != plan.preparations().size()) throw ThreeLayerStorePort.refused();
         var compiled = bindNestOutputs(plan.coordinates().compiledNests(), verified, expanded,
@@ -3010,13 +3004,79 @@ final class StoreBackedDagSource implements DagSource {
             if (target == null || target.matchOriginHash() == null || target.unwindIdentity() != null) {
                 throw ThreeLayerStorePort.refused();
             }
-            var input = io.tapstate.adapters.pdk.PdkSinkPreparations.input(scope,
-                    new PipelineNode(pipeline.id(), node), PipelineNode.Purpose.SYNC, onFullLoad(sync.onFullLoad()),
-                    readModeOf(pipeline) != ReadMode.CDC_ONLY, target);
+            var input = stoppedInput(scope, pipeline, sync, target);
             if (tables.put(node, new StoppedNestTable(target, input)) != null) throw ThreeLayerStorePort.refused();
         }
         if (tables.size() != verified.keys().size()) throw ThreeLayerStorePort.refused();
         return Map.copyOf(tables);
+    }
+
+    private static SinkPreparationStore.Input stoppedInput(io.tapstate.spi.store.PipelineIntentScope scope,
+            PipelineResource pipeline, SyncElement sync, TargetTable target) {
+        return io.tapstate.adapters.pdk.PdkSinkPreparations.input(scope,
+                new PipelineNode(pipeline.id(), syncNodeId(sync)), PipelineNode.Purpose.SYNC, onFullLoad(sync.onFullLoad()),
+                readModeOf(pipeline) != ReadMode.CDC_ONLY, target);
+    }
+
+    private static void requireRekey(SinkPreparationStore.Input previous, SinkPreparationStore.Input next) {
+        var key = previous.key();
+        if (next == null || !new SinkPreparationStore.Input(key, previous.modelHash(), previous.policy(),
+                previous.fullLoad(), next.matchFields(), next.matchOriginHash()).equals(next)) {
+            throw unverifiedSelection(key.scope().pipelineId(), key.nodeId(), key.target());
+        }
+    }
+
+    private static void requireSelectionOnly(PipelineResource original, PipelineResource candidate) {
+        if (!CanonicalHash.of(withoutMatchFields(original)).equals(CanonicalHash.of(withoutMatchFields(candidate)))) {
+            throw ThreeLayerStorePort.refused();
+        }
+    }
+
+    /** Reconstruct all ordinary writers, including unselected tables whose key is still inferred. */
+    List<SinkPreparationStore.Input> stoppedSyncPreparations(io.tapstate.spi.store.PipelineIntentScope scope,
+            SourceModelSnapshot models, List<SinkPreparationStore.Input> retained, PipelineResource candidate) {
+        var original = StoredArtifacts.requirePipeline(artifacts(), scope.pipelineId());
+        requireSelectionOnly(original, candidate);
+        var inputs = DraftModelInputs.forStart(artifacts(), models::modelForBinding);
+        var source = forModelInputs(artifacts(), inputs);
+        var expanded = PipelineInlining.inline(original, artifacts());
+        if (startsWithNest(expanded) || !(expanded.serve() instanceof ServeBlock.Inline serve)
+                || !supportsSelectedKeys(expanded, serve) || retained.isEmpty()) throw ThreeLayerStorePort.refused();
+        var vertices = source.sourceVertices(expanded);
+        var tables = source.sourceTargets(vertices);
+        var owners = sourceIdByTable(expanded, vertices);
+        var before = source.ordinaryPreparations(scope, expanded, inputs, vertices, tables, owners);
+        var after = source.ordinaryPreparations(scope, PipelineInlining.inline(candidate, artifacts()), inputs, vertices, tables, owners);
+        var result = new ArrayList<SinkPreparationStore.Input>();
+        for (var previous : retained) {
+            var key = previous.key();
+            if (!previous.equals(before.remove(key))) throw unverifiedSelection(scope.pipelineId(), key.nodeId(), key.target());
+            var next = after.remove(key);
+            requireRekey(previous, next);
+            result.add(next);
+        }
+        if (!before.isEmpty() || !after.isEmpty()) throw ThreeLayerStorePort.refused();
+        return List.copyOf(result);
+    }
+
+    private Map<SinkPreparationStore.Key, SinkPreparationStore.Input> ordinaryPreparations(
+            io.tapstate.spi.store.PipelineIntentScope scope, PipelineResource pipeline, DraftModelInputs inputs,
+            Map<String, SourceVertex> vertices, Map<String, TargetTable> tables, Map<String, String> owners) {
+        var verified = validateMatchFields(pipeline, artifacts(), inputs, List.of());
+        var serve = (ServeBlock.Inline) pipeline.serve();
+        var terminal = terminalTargets(pipeline.id(), pipeline, serve.from(), tables, Map.of(), vertices,
+                this::discoveredColumns, verified.streams());
+        var result = new LinkedHashMap<SinkPreparationStore.Key, SinkPreparationStore.Input>();
+        for (var sync : serve.sync()) {
+            var resolved = TargetModelResolver.syncTargets(terminal.targets(), terminal.landing(), sync, owners);
+            for (var target : verified.bind(syncNodeId(sync), resolved).values()) {
+                var input = stoppedInput(scope, pipeline, sync, target);
+                if (target.writeKey().isEmpty() || result.put(input.key(), input) != null) {
+                    throw unverifiedSelection(pipeline.id(), syncNodeId(sync), target.name());
+                }
+            }
+        }
+        return result;
     }
 
     // Only inline writer selections may differ. Preserve routing, transforms, target connections and policies.

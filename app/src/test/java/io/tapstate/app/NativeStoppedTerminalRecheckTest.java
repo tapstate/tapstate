@@ -85,7 +85,7 @@ class NativeStoppedTerminalRecheckTest {
             when(command.ownsLastExecution()).thenReturn(true);
             when(ownership.controlAfterPass(eq(SCOPE), eq(false), any())).thenReturn(command, next);
             when(next.claim()).thenReturn(new WorkloadClaimFence(FENCE.key(), FENCE.owner(), 5, 10, 3));
-            assertThatThrownBy(() -> f.recheck.inspectNest(ownership, PROCESSED, 7, (claim, guard, scan) -> scan.read(visitor)))
+            assertThatThrownBy(() -> f.recheck.inspectStopped(ownership, PROCESSED, 7, (claim, guard, scan) -> scan.read(visitor)))
                     .isInstanceOf(io.tapstate.core.common.TapstateException.class);
             verify(command).endTenure();
             verify(command).close();
@@ -110,7 +110,7 @@ class NativeStoppedTerminalRecheckTest {
             return java.util.Map.of(location, 1L);
         });
         var delivery = new java.util.concurrent.atomic.AtomicBoolean();
-        assertThatThrownBy(() -> f.recheck.inspectNest(ownership, PROCESSED, 7,
+        assertThatThrownBy(() -> f.recheck.inspectStopped(ownership, PROCESSED, 7,
                 (claim, guard, scan) -> scan.read(visitor), guard -> {
                     delivery.set(true);
                     when(f.config.configurationRevision()).thenReturn(2L);

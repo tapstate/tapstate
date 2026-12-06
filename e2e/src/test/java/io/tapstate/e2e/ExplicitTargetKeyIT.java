@@ -162,23 +162,37 @@ class ExplicitTargetKeyIT {
         verifyOrders(false, true);
     }
 
+    @ParameterizedTest
+    @CsvSource({"true,false", "false,true"})
+    void stoppedOrdinarySelectionRebuildsEveryPreparationBeforeReadingNewRows(boolean project, boolean shared) throws Exception {
+        verifyOrders(project, shared, Tiers.IN_PROCESS);
+    }
+
     private void verifyOrders(boolean project, boolean shared) throws Exception {
+        verifyOrders(project, shared, Tiers.REAL_PROCESS);
+    }
+
+    private void verifyOrders(boolean project, boolean shared, Tiers tier) throws Exception {
         DockerGate.require();
         RealConnectorGate.require("mysql", "mongodb-atlas");
         String database = "orders_" + UUID.randomUUID().toString().replace("-", "");
         try (var target = NetworkedMongo.start()) {
-            verifyOrders(database, target.uriForThisHost(database), project, shared);
+            verifyOrders(database, target.uriForThisHost(database), project, shared, tier);
         }
     }
 
     static void verifyOrders(String database, String targetUri, boolean project, boolean shared) throws Exception {
+        verifyOrders(database, targetUri, project, shared, Tiers.REAL_PROCESS);
+    }
+
+    private static void verifyOrders(String database, String targetUri, boolean project, boolean shared, Tiers tier) throws Exception {
         var mysql = SharedMySql.settings(database);
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
                 AutoCloseable dropSource = () -> sql.execute("DROP DATABASE `" + database + "`");
                 var client = MongoClients.create(targetUri);
                 AutoCloseable dropTarget = () -> client.getDatabase(database).drop();
                 var storage = PreparedNativeStore.create();
-                var server = Tiers.REAL_PROCESS.launch(storage)) {
+                var server = tier.launch(storage)) {
             sql.execute("CREATE TABLE ORDERS (ID INT PRIMARY KEY, TENANT INT NOT NULL, ORDER_NO INT NOT NULL, "
                     + (project ? "ALT_NO INT NOT NULL DEFAULT 900, UNIQUE KEY uq_alt (TENANT, ALT_NO), " : "")
                     + "VAL INT, UNIQUE KEY uq_order (TENANT, ORDER_NO))");
@@ -304,6 +318,10 @@ class ExplicitTargetKeyIT {
                     order(key, "a", 1, 10, 43, 33), order(key, "b", 2, 20, 42, 22));
             stopAfterConfirmedMoves(control, storage);
             sql.executeUpdate("UPDATE ORDERS SET VAL=66 WHERE ID=1");
+            if (server instanceof InProcessServer local) {
+                checkStoppedSyncPreparations(local, storage, workspace.get("orders.tap.yml"), shared);
+                return;
+            }
             if (shared) sql.executeUpdate("UPDATE RETURNS SET REF_NO=43 WHERE ID=7");
             if (project) {
                 // Moving the same mapping to a shared definition preserves both match-key origins.
@@ -669,6 +687,46 @@ class ExplicitTargetKeyIT {
                     && peer.countDocuments(remaining) == 1;
         }, () -> control.pipelineStatus(PIPELINE).toString());
         stopAndSettle(control);
+    }
+
+    private static void checkStoppedSyncPreparations(InProcessServer server, PreparedNativeStore storage,
+            String pipeline, boolean shared) throws Exception {
+        var intent = NativePipelineScopes.intent(storage, PIPELINE);
+        var parser = new DslParser();
+        try (var cache = MongoClients.create(storage.cacheUri())) {
+            var db = cache.getDatabase(storage.cacheDatabase());
+            var receipts = db.getCollection("sink_preparations");
+            var frozen = receipts.find().into(new ArrayList<>());
+            var position = sourceProgress(storage, shared);
+            long epoch = db.getCollection("pipeline_state").find(new Document("_id", PIPELINE)).first().getLong("epoch");
+            var original = server.stoppedSyncPreparations(intent, epoch, (PipelineResource) parser.parse(pipeline));
+            assertThat(original).hasSize(2);
+            var changed = shared ? "live_RETURNS" : "live_ORDERS";
+            var selection = shared ? "[REF_NO]" : "[TENANT, NUMBER]";
+            var edited = pipeline.replace(selection, "[ID]");
+            var proposed = server.stoppedSyncPreparations(intent, epoch, (PipelineResource) parser.parse(edited));
+            assertThat(proposed).hasSize(2);
+            for (var previous : original) {
+                if (!changed.equals(previous.key().target())) {
+                    assertThat(proposed).contains(previous);
+                    continue;
+                }
+                var next = proposed.stream().filter(t -> t.key().equals(previous.key())).findFirst().orElseThrow();
+                assertThat(next.matchFields()).containsExactly("ID");
+                assertThat(next.modelHash()).isEqualTo(previous.modelHash());
+                assertThat(next.matchOriginHash()).isNotNull().isNotEqualTo(previous.matchOriginHash());
+            }
+            if (shared) {
+                var fallback = pipeline.replace("match_fields: [REF_NO]", "");
+                var inferred = server.stoppedSyncPreparations(intent, epoch, (PipelineResource) parser.parse(fallback));
+                assertThat(inferred.stream().filter(t -> changed.equals(t.key().target())).findFirst().orElseThrow()
+                        .matchFields()).isEmpty();
+            }
+            var moved = (PipelineResource) parser.parse(edited.replace("prefix: live_", "prefix: other_"));
+            assertThatThrownBy(() -> server.stoppedSyncPreparations(intent, epoch, moved)).isInstanceOf(TapstateException.class);
+            assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(frozen);
+            assertThat(sourceProgress(storage, shared).equals(position)).isTrue();
+        }
     }
 
     private static void verifyRejectedNestChange(ControlPlane control, PreparedNativeStore storage,
