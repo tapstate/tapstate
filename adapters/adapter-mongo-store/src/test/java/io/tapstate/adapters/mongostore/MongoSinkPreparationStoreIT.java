@@ -140,7 +140,7 @@ class MongoSinkPreparationStoreIT {
             var inputs = authoring(f);
             var orders = f.input("orders");
             var selected = new SinkPreparationStore.Input(orders.key(), orders.modelHash(), orders.policy(),
-                    orders.fullLoad(), List.of("tenant", "number"));
+                    orders.fullLoad(), List.of("tenant", "number"), "c".repeat(64));
             var peer = f.input("returns");
             var store = f.store();
             store.prepareTargets(List.of(selected, peer));
@@ -208,7 +208,7 @@ class MongoSinkPreparationStoreIT {
             var orders = f.input("orders");
             var returns = f.input("returns");
             var selected = new SinkPreparationStore.Input(returns.key(), returns.modelHash(), returns.policy(),
-                    returns.fullLoad(), List.of("tenant", "number"));
+                    returns.fullLoad(), List.of("tenant", "number"), "c".repeat(64));
             var inputs = List.of(orders, selected);
             var before = f.snapshot();
             // Only the second insert carries a composite selection. Reject it inside the transaction.
@@ -237,13 +237,33 @@ class MongoSinkPreparationStoreIT {
         });
     }
 
+    @ParameterizedTest @ValueSource(booleans = {true, false})
+    void missingOrMalformedStoredOriginsCannotBeBackfilledFromTheCurrentProjection(boolean missing) {
+        withFixture(f -> {
+            var input = f.input("orders");
+            var selected = new SinkPreparationStore.Input(input.key(), input.modelHash(), input.policy(),
+                    input.fullLoad(), List.of("number"), "c".repeat(64));
+            var store = f.store();
+            store.prepareTargets(List.of(selected));
+            store.complete(store.begin(selected), new SinkPreparationStore.Result(false));
+            String op = missing ? "$unset" : "$set";
+            f.rows().updateOne(new Document(), new Document(op, new Document("input.matchOriginHash", "bad")));
+            f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document(op,
+                    new Document("sinkPreparations.targets.0.matchOriginHash", "bad")));
+            var before = f.snapshot();
+            assertCode(() -> f.store().prepareTargets(List.of(selected)),
+                    missing ? IoError.SYNC_MATCH_CHANGE_UNVERIFIED : IoError.DOCUMENT_UNREADABLE);
+            assertThat(f.snapshot()).isEqualTo(before);
+        });
+    }
+
     @Test void matchingFieldsAreCheckedAcrossTheWholeRosterBeforeChangingAnyReceipt() {
         withFixture(f -> {
             var store = f.store();
             var orders = f.input("orders");
             var peer = f.input("returns");
             var selected = new SinkPreparationStore.Input(orders.key(), orders.modelHash(), orders.policy(),
-                    orders.fullLoad(), List.of("tenant", "number"));
+                    orders.fullLoad(), List.of("tenant", "number"), "c".repeat(64));
             store.prepareTargets(List.of(selected, peer));
             store.complete(store.begin(selected), new SinkPreparationStore.Result(false));
             store.complete(store.begin(peer), new SinkPreparationStore.Result(true));
@@ -253,10 +273,15 @@ class MongoSinkPreparationStoreIT {
             assertThat(reopened.load(peer).input().matchFields()).isEmpty();
             var before = f.snapshot();
             var reordered = new SinkPreparationStore.Input(orders.key(), orders.modelHash(), orders.policy(),
-                    orders.fullLoad(), List.of("number", "tenant"));
+                    orders.fullLoad(), List.of("number", "tenant"), "c".repeat(64));
             var enabled = new SinkPreparationStore.Input(peer.key(), peer.modelHash(), peer.policy(),
-                    peer.fullLoad(), List.of("number"));
-            for (var change : List.of(List.of(peer, reordered), List.of(peer, orders), List.of(selected, enabled))) {
+                    peer.fullLoad(), List.of("number"), "c".repeat(64));
+            var remapped = new SinkPreparationStore.Input(orders.key(), orders.modelHash(), orders.policy(),
+                    orders.fullLoad(), selected.matchFields(), "d".repeat(64));
+            var missing = new SinkPreparationStore.Input(orders.key(), orders.modelHash(), orders.policy(),
+                    orders.fullLoad(), selected.matchFields(), null);
+            for (var change : List.of(List.of(peer, reordered), List.of(peer, orders), List.of(selected, enabled),
+                    List.of(peer, remapped), List.of(peer, missing))) {
                 assertCode(() -> reopened.prepareTargets(change), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
                 assertThat(f.snapshot()).isEqualTo(before);
             }
@@ -341,7 +366,7 @@ class MongoSinkPreparationStoreIT {
                 assertThat(reopened.resolveModels(List.of(changed),inputs)).containsExactly(original);
                 var prior = original.input();
                 var selected = new SinkPreparationStore.Input(prior.key(), prior.modelHash(), prior.policy(),
-                        prior.fullLoad(), List.of("id"));
+                        prior.fullLoad(), List.of("id"), "c".repeat(64));
                 var newKey = new SinkPreparationStore.Prepared(selected, original.canonical());
                 assertCode(() -> reopened.resolveModels(List.of(newKey), inputs), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
                 assertCode(() -> reopened.prepareModels(List.of(newKey)), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);

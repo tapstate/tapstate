@@ -273,7 +273,9 @@ class StoreBackedDagSourceScopedModelTest {
         var pass = new Fixture(f.store, pipeline, f.source, f.views).pass(() -> {});
         var old = java.util.Arrays.stream(originalTables.split("[+]"))
                 .map(table -> new SinkPreparationStore.Key(SCOPE, io.tapstate.core.model.PipelineNode.Purpose.SYNC, "first", table))
-                .map(key -> new SinkPreparationStore.Input(key, "a".repeat(64), io.tapstate.core.model.OnFullLoad.CLEAR, true, List.of("id")))
+                .map(key -> new SinkPreparationStore.Input(key, "a".repeat(64), io.tapstate.core.model.OnFullLoad.CLEAR, true, List.of("id"),
+                        CanonicalHash.ofText(io.tapstate.core.common.JsonWriter.write(
+                                List.of("match-origin-v1", List.of(List.of("src", "src", "orders", "id")))))))
                 .toList();
         var source = StoreBackedDagSource.scopedRoot(f.store, NestSettings.defaults(), StoreReachability.assumingReachable(),
                 SourcePlacement.anyMember(), false, () -> List.of(ORIGINAL.owner().nodeId()), ParallelismBudget.DEFAULTS,

@@ -674,7 +674,8 @@ class MongoCachePipelineRebuildsIT {
     private static SinkPreparationStore.Input target(PipelineIntentScope scope, String table, OnFullLoad policy,
             boolean fullLoad, List<String> matchFields) {
         var key = new SinkPreparationStore.Key(scope, PipelineNode.Purpose.SYNC, "sink", table);
-        return new SinkPreparationStore.Input(key, "a".repeat(64), policy, fullLoad, matchFields);
+        return new SinkPreparationStore.Input(key, "a".repeat(64), policy, fullLoad, matchFields,
+                matchFields.isEmpty() ? null : "c".repeat(64));
     }
 
     private static PipelineRebuildReceipt resetMatchingTargets(Fixture f) {

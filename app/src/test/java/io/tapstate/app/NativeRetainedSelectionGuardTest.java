@@ -51,7 +51,7 @@ class NativeRetainedSelectionGuardTest {
         var key = new SinkPreparationStore.Key(scope, PipelineNode.Purpose.SYNC, "sync_1", "live_orders");
         var inferred = new SinkPreparationStore.Input(key, "a".repeat(64), OnFullLoad.APPEND, true);
         var selected = new SinkPreparationStore.Input(key, inferred.modelHash(), inferred.policy(), true,
-                List.of("tenant", "number"));
+                List.of("tenant", "number"), "c".repeat(64));
         var parser = new DslParser();
         String template = """
                 version: tapstate/v1
@@ -106,7 +106,7 @@ class NativeRetainedSelectionGuardTest {
                 f.source.connector(), hash, f.source.config()));
         when(f.configuration.recoveryCommands()).thenReturn(mock(StorageRecoveryCommands.class));
         var key = new SinkPreparationStore.Key(f.scope, PipelineNode.Purpose.SYNC, "dest", "orders");
-        var previous = new SinkPreparationStore.Input(key, hash, OnFullLoad.APPEND, true, List.of("number"));
+        var previous = new SinkPreparationStore.Input(key, hash, OnFullLoad.APPEND, true, List.of("number"), "c".repeat(64));
         doThrow(f.denied)
                 .doReturn(new PipelineCachePreparations.RetainedSinks(true, List.of(previous)))
                 .doReturn(new PipelineCachePreparations.RetainedSinks(false, List.of()))

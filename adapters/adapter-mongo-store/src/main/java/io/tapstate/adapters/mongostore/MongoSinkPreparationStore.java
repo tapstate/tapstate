@@ -104,15 +104,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
     @Override
     public void prepareTargets(List<Input> originalTargets) {
         var captured = List.copyOf(originalTargets);
-        var targets = new TreeMap<String, Document>();
-        for (var input : captured) {
-            requireScope(input);
-            var encoded = input(input);
-            if (targets.put(id(input.key()).toJson(), encoded) != null)
-                throw new IllegalArgumentException(
-                        "target preparation cannot repeat a physical target");
-        }
-        var manifest = List.copyOf(targets.values());
+        var manifest = sortedTargets(captured).values().stream().map(MongoSinkPreparationStore::input).toList();
         requireWriter();
         access.metadataTransaction(
                 SystemCollections.CACHE_SINK_PREPARATIONS,
@@ -357,6 +349,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         var sorted = new TreeMap<String, Input>();
         for (var input : targets) {
             requireScope(input);
+            if (!input.matchFields().isEmpty() && input.matchOriginHash() == null) throw unverified(input.key());
             if (sorted.put(id(input.key()).toJson(), input) != null)
                 throw new IllegalArgumentException(
                         "target preparation cannot repeat a physical target");
@@ -672,7 +665,8 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
     }
 
     private static void requireOriginalMatchFields(Input original, Input proposed) {
-        if (original.matchFields().equals(proposed.matchFields())) return;
+        if (original.matchFields().equals(proposed.matchFields())
+                && Objects.equals(original.matchOriginHash(), proposed.matchOriginHash())) return;
         throw unverified(original.key());
     }
 
@@ -823,6 +817,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         if (!value.matchFields().isEmpty()) {
             encoded.append("matchFields", value.matchFields().stream().map(OperatorStateText::encode).toList());
         }
+        if (value.matchOriginHash() != null) encoded.append("matchOriginHash", value.matchOriginHash());
         return encoded;
     }
 
@@ -855,7 +850,8 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                         full,
                         value.containsKey("matchFields")
                                 ? value.getList("matchFields", String.class).stream().map(OperatorStateText::decode).toList()
-                                : List.of());
+                                : List.of(),
+                        value.getString("matchOriginHash"));
         if (!input(result).equals(value)) throw unreadable();
         return result;
     }

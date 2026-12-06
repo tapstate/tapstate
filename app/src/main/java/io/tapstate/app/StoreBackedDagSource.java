@@ -442,9 +442,30 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     /** Refuse an explicit key before capture or model recording can start under an inferred key. */
-    private Map<String, TargetTable> requireVerifiedMatchPlan(PipelineResource pipeline, PipelineConvergencePass pass,
+    private record MatchTarget(String node, String table) {}
+
+    private record VerifiedMatchPlan(Map<String, TargetTable> streams, Map<MatchTarget, String> origins) {
+        static final VerifiedMatchPlan EMPTY = new VerifiedMatchPlan(Map.of(), Map.of());
+
+        Map<String, TargetTable> bind(String node, Map<String, TargetTable> tables) {
+            if (origins.isEmpty()) return tables;
+            var bound = new LinkedHashMap<String, TargetTable>();
+            tables.forEach((stream, table) -> {
+                if (table.matchFields() == null) {
+                    bound.put(stream, table);
+                    return;
+                }
+                String hash = Objects.requireNonNull(origins.get(new MatchTarget(node, table.name())));
+                bound.put(stream, new TargetTable(table.name(), table.fields(), table.indexes(),
+                        table.unwindIdentity(), table.matchFields(), hash));
+            });
+            return java.util.Collections.unmodifiableMap(bound);
+        }
+    }
+
+    private VerifiedMatchPlan requireVerifiedMatchPlan(PipelineResource pipeline, PipelineConvergencePass pass,
             List<SinkPreparationStore.Input> retainedTargets) {
-        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null || serve.sync().isEmpty()) return Map.of();
+        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null || serve.sync().isEmpty()) return VerifiedMatchPlan.EMPTY;
         var selection = serve.sync().stream().filter(SyncElement::hasMatchFields).findFirst();
         if (selection.isEmpty()) {
             // Check before capture records its snapshot seam. The roster transaction rechecks
@@ -456,7 +477,7 @@ final class StoreBackedDagSource implements DagSource {
                 throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
                         Map.of("pipeline", pipeline.id(), "node", syncNodeId(writer)), null);
             }
-            return Map.of();
+            return VerifiedMatchPlan.EMPTY;
         }
 
         var verified = validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs),
@@ -964,14 +985,17 @@ final class StoreBackedDagSource implements DagSource {
                 id -> capture.models().getOrDefault(id, Optional.empty())), List.of());
     }
 
-    private Map<String, TargetTable> validateMatchFields(PipelineResource pipeline, ArtifactStore definitions,
+    private VerifiedMatchPlan validateMatchFields(PipelineResource pipeline, ArtifactStore definitions,
             DraftModelInputs inputs, List<SinkPreparationStore.Input> retainedTargets) {
         var verified = new LinkedHashMap<String, TargetTable>();
         var source = forDraftModels(inputs);
         var inlined = PipelineInlining.inline(pipeline, inputs);
         var serve = (ServeBlock.Inline) inlined.serve();
         var selected = serve.sync().stream().filter(SyncElement::hasMatchFields).toList();
-        if (selected.isEmpty()) return Map.of();
+        if (selected.isEmpty()) return VerifiedMatchPlan.EMPTY;
+        var origins = new LinkedHashMap<MatchTarget, String>();
+        var resources = new HashMap<String, String>();
+        inlined.sources().forEach(ref -> resources.put(ref.binding(), ref.id()));
         String firstNode = syncNodeId(selected.getFirst());
         // Independent sink processors cannot order two deliveries of the same key move. Include
         // implicit writers and views, and compare final namespaces on the captured connections.
@@ -995,10 +1019,11 @@ final class StoreBackedDagSource implements DagSource {
         var streams = source.planStreamModels(firstNode, new ModelBranch(upstream, flow.refs(), null), inputs, null, false);
         // The old roster checks field order, but a default also applies to newly renamed tables.
         // Compare both sets of physical names while the selected streams are already being planned.
-        var retainedSelections = new HashMap<String, Set<String>>();
+        var retainedSelections = new HashMap<String, Map<String, SinkPreparationStore.Input>>();
         for (var target : retainedTargets) {
             if (!target.matchFields().isEmpty()) {
-                retainedSelections.computeIfAbsent(target.key().nodeId(), ignored -> new HashSet<>()).add(target.key().target());
+                retainedSelections.computeIfAbsent(target.key().nodeId(), ignored -> new LinkedHashMap<>())
+                        .put(target.key().target(), target);
             }
         }
         for (var sync : selected) {
@@ -1023,21 +1048,42 @@ final class StoreBackedDagSource implements DagSource {
                     throw MatchFieldsRules.unavailableOutput(node, table, "target-namespace-not-proven-distinct");
                 }
                 if (!seen.add(table)) throw MatchFieldsRules.unavailableOutput(node, table, "cross-stream-uniqueness-unproven");
-                if (!retainedTargets.isEmpty() && (remaining == null || !remaining.remove(table))) {
+                var prior = remaining == null ? null : remaining.remove(table);
+                if (!retainedTargets.isEmpty() && prior == null) {
                     throw unverifiedSelection(pipeline.id(), node, table);
                 }
                 if (plan.diagnostic() != null) throw MatchFieldsRules.unavailableOutput(node, table, plan.diagnostic());
                 var producer = plan.derive().get();
-                MatchFieldsRules.validateOutput(node, table, fields.orElseThrow(), producer.output().evidence());
+                var ordered = fields.orElseThrow();
+                var evidence = producer.output().evidence();
+                MatchFieldsRules.validateOutput(node, table, ordered, evidence);
+                String hash = matchOriginHash(node, table, ordered, evidence, resources);
+                if (prior != null && (!ordered.equals(prior.matchFields()) || !hash.equals(prior.matchOriginHash()))) {
+                    throw unverifiedSelection(pipeline.id(), node, table);
+                }
+                origins.put(new MatchTarget(node, table), hash);
                 verified.putIfAbsent(stream, producer.table());
             }
             if (!unmatched.isEmpty()) throw new TapstateException(ActuationError.SYNC_MATCH_TABLE_UNKNOWN,
                     Map.of("node", node, "table", unmatched.iterator().next()), null);
             if (remaining != null && !remaining.isEmpty()) {
-                throw unverifiedSelection(pipeline.id(), node, remaining.iterator().next());
+                throw unverifiedSelection(pipeline.id(), node, remaining.keySet().iterator().next());
             }
         }
-        return Map.copyOf(verified);
+        return new VerifiedMatchPlan(Map.copyOf(verified), Map.copyOf(origins));
+    }
+
+    private static String matchOriginHash(String node, String table, List<String> ordered,
+            NodeModelEvidence evidence, Map<String, String> resources) {
+        var origins = new ArrayList<List<String>>();
+        for (String field : ordered) {
+            var origin = evidence.fields().get(field).origin();
+            if (origin == null || !resources.containsKey(origin.source())) {
+                throw MatchFieldsRules.unavailableOutput(node, table, "unverified-match-origin");
+            }
+            origins.add(List.of(resources.get(origin.source()), origin.source(), origin.table(), origin.field()));
+        }
+        return CanonicalHash.ofText(JsonWriter.write(List.of("match-origin-v1", origins)));
     }
 
     private static TapstateException unverifiedSelection(String pipeline, String node, String table) {
@@ -1186,7 +1232,7 @@ final class StoreBackedDagSource implements DagSource {
         if (selected.hasMatchFields()) {
             var inputs = artifacts() instanceof DraftModelInputs captured
                     ? captured : DraftModelInputs.forStart(artifacts(), modelInputs);
-            verified = validateMatchFields(pipeline, artifacts(), inputs, List.of());
+            verified = validateMatchFields(pipeline, artifacts(), inputs, List.of()).streams();
         }
         Map<String, TargetTable> sourceTargets = sourceTargets(vertices);
         Map<String, TargetTable> assembled = assembledTargets(pipeline, sourceTargets, vertices, compiledJoins);
@@ -1291,11 +1337,11 @@ final class StoreBackedDagSource implements DagSource {
 
     private Function<ExecutionFence, PlannedDag> plannedTopology(
             String pipelineId,PipelineResource pipeline,boolean freshFullLoad) {
-        return plannedTopology(pipelineId, pipeline, freshFullLoad, null, Map.of());
+        return plannedTopology(pipelineId, pipeline, freshFullLoad, null, VerifiedMatchPlan.EMPTY);
     }
     private Function<ExecutionFence,PlannedDag> plannedTopology(
             String pipelineId, PipelineResource pipeline, boolean freshFullLoad, PreparedOperators operators,
-            Map<String, TargetTable> verifiedStreams) {
+            VerifiedMatchPlan verified) {
         if (operators == null) requireVerifiedMatchPlan(pipeline, null, List.of());
         // Expanded before anything reads the blocks, so every later step - target resolution included -
         // sees one shape rather than having to know a reference from a body.
@@ -1356,7 +1402,7 @@ final class StoreBackedDagSource implements DagSource {
         TerminalTargets serving = terminalTargets(pipelineId, pipeline,
                 pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null && !serve.sync().isEmpty()
                         ? serve.from() : null,
-                bySourceTable, assembled, sourceVertices, sourceColumns, verifiedStreams);
+                bySourceTable, assembled, sourceVertices, sourceColumns, verified.streams());
         TerminalTargets viewing = terminalTargets(pipelineId, pipeline,
                 pipeline.view() instanceof ViewBlock.Inline view ? FromClause.list(view.from()) : null,
                 bySourceTable, assembled, sourceVertices, sourceColumns, Map.of());
@@ -1441,7 +1487,7 @@ final class StoreBackedDagSource implements DagSource {
                                             capturedSources,
                                             scopedSources,
                                             scopedDirect,
-                                            targetPreparations),
+                                            targetPreparations, verified),
                                     FencedSinkAckFactory.heldTo(
                                             initialReceipts.apply(
                                                     fence,
@@ -2892,7 +2938,7 @@ final class StoreBackedDagSource implements DagSource {
             ExecutionFence fence,PreparedOperators operators,PipelineCaptureBindings captureBindings,
             Map<String,ScopedSrsSinkAckFactory.Source> scopedSources,
             Map<String,ScopedDirectSinkAckFactory.Source> scopedDirect,
-            TargetPreparations targetPreparations) {
+            TargetPreparations targetPreparations, VerifiedMatchPlan verified) {
         var originalOperators = originalOperators(operators, fence);
         var manifest = originalOperators == null ? null : originalOperators.manifest();
         Runnable targetGuard=originalOperators==null?() -> {}:operators.pass().guardOriginal(originalOperators.claim());
@@ -2954,7 +3000,8 @@ final class StoreBackedDagSource implements DagSource {
                         progress.get(sourceVertices.get(key).stream()).kind() == ConsumerProgressKind.DIRECT_SOURCE,captureBindings, sourceEpochs.get(sourceVertices.get(key).stream())),
                 step -> transformBinding(step, stepsById, sourceVertices, sourceKeyByTable, sourceKeysById, stepIds),
                 element -> FencedSinkWriterFactory.heldTo(
-                        sinkWriter(pipeline, element, targets, serveStreams, sourceIdByTable, freshFullLoad,fence,targetPreparations,targetGuard), fence),
+                        sinkWriter(pipeline, element, targets, serveStreams, sourceIdByTable, freshFullLoad, fence,
+                                targetPreparations, targetGuard, verified), fence),
                 ref -> upstreams(ref, sourceKeyByTable, sourceKeysById, sourceVertices, stepIds),
                 sourceKeysById::get,
                 view -> FencedSinkWriterFactory.heldTo(
@@ -4686,11 +4733,12 @@ final class StoreBackedDagSource implements DagSource {
     private SupplierEx<? extends SinkWriter> sinkWriter(
             PipelineResource pipeline, SyncElement element, Map<String, TargetTable> targets,
             Set<String> serveStreams, Map<String, String> sourceIdByTable, boolean freshFullLoad,ExecutionFence fence,
-            TargetPreparations targetPreparations,Runnable targetGuard) {
+            TargetPreparations targetPreparations, Runnable targetGuard, VerifiedMatchPlan verified) {
         SourceResource sink = StoredArtifacts.requireSource(artifacts(), element.source());
         var writer=sinkWriterBinder.bind(
                 sink.connector(), sink.config(), writeMode(element.writeMode()), ddl(element.ddl()),
-                TargetModelResolver.syncTargets(targets, serveStreams, element, sourceIdByTable),
+                verified.bind(syncNodeId(element), TargetModelResolver.syncTargets(
+                        targets, serveStreams, element, sourceIdByTable)),
                 new PipelineNode(pipeline.id(), syncNodeId(element)),
                 onFullLoad(element.onFullLoad()), freshFullLoad);
         return sinkWriterBinder.scoped(writer,fence,targetPreparations,targetGuard);
@@ -5961,7 +6009,7 @@ final class StoreBackedDagSource implements DagSource {
             java.util.function.UnaryOperator<String> rename=name -> Objects.equals(name,original)?logical:name;
             return new TargetTable(physical.name(),physical.fields().stream().map(field -> new io.tapstate.spi.sink.TargetField(
                     rename.apply(field.name()),field.type(),field.primaryKey(),field.inferredType(),field.numericType(),field.stringType())).toList(),
-                    physical.indexes().stream().map(index -> new io.tapstate.spi.sink.TargetIndex(index.fields().stream().map(rename).toList(),index.unique(),index.constrainsEveryRow())).toList(),identity,observed.matchFields());
+                    physical.indexes().stream().map(index -> new io.tapstate.spi.sink.TargetIndex(index.fields().stream().map(rename).toList(),index.unique(),index.constrainsEveryRow())).toList(),identity, observed.matchFields(), observed.matchOriginHash());
         }
 
         @Override

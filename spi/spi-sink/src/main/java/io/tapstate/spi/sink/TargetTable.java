@@ -16,8 +16,13 @@ import java.util.List;
  * <p>Serializable so a resolved model travels with the sink factory the engine ships onto the DAG.
  */
 public record TargetTable(String name, List<TargetField> fields, List<TargetIndex> indexes,
-        UnwindIdentity unwindIdentity, List<String> matchFields)
+        UnwindIdentity unwindIdentity, List<String> matchFields, String matchOriginHash)
         implements Serializable {
+
+    public TargetTable(String name, List<TargetField> fields, List<TargetIndex> indexes,
+            UnwindIdentity unwindIdentity, List<String> matchFields) {
+        this(name, fields, indexes, unwindIdentity, matchFields, null);
+    }
 
     public TargetTable {
         if (name == null || name.isBlank()) {
