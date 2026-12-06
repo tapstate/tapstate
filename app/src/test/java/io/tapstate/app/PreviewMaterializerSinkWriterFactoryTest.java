@@ -3,6 +3,10 @@ package io.tapstate.app;
 import io.tapstate.control.core.DraftModelRefresh.PlannedOutput;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.dsl.NodeColumns;
+import io.tapstate.core.dsl.NodeModelDerivation;
+import io.tapstate.core.dsl.NodeModelEvidence;
+import io.tapstate.spi.sink.TargetField;
+import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.runtime.probe.PipelinePreviewRequest.DraftModelSelection;
 import io.tapstate.spi.store.DraftModelStore;
@@ -74,10 +78,15 @@ class PreviewMaterializerSinkWriterFactoryTest {
             var plan = new PlannedOutput(output, "a".repeat(64), null,
                     () -> { throw new AssertionError("the saved model should be reused"); });
             plans.add(plan);
+            var columns = NodeColumns.known(Map.of("id", "INT64 NOT NULL", "tenant", "STRING NOT NULL", "number", "INT64 NOT NULL"));
+            var input = new NodeModelDerivation.SourceNode(stream, "input", "input", stream, stream, columns);
+            var businessKey = stream.equals("orders") ? List.of("tenant", "number") : List.of("number");
+            var evidence = NodeModelEvidence.source(input, List.of(
+                    new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true),
+                    new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, businessKey, true, true)));
+            var target = new TargetTable(table, List.of(new TargetField("id", "BIGINT", true)));
             saved.put(plan.modelId(), new DraftModelStore.Snapshot(plan.modelId(), "target", stream, table,
-                    plan.inputFingerprint(), 1, """
-                    {"fields":[{"name":"id","primaryKey":true},{"name":"tenant"},{"name":"number"}]}
-                    """));
+                    plan.inputFingerprint(), 1, DraftModelInputs.render(target, evidence, "a".repeat(64), List.of(stream))));
         }
         Mockito.when(snapshots.get("flow", saved.keySet())).thenReturn(saved);
         Mockito.when(source.draftModelOutputs(Mockito.eq("target"), Mockito.any(), Mockito.isNull(), Mockito.isNull()))
@@ -120,7 +129,27 @@ class PreviewMaterializerSinkWriterFactoryTest {
         var badTable = (PipelineResource) parser.parse(prefix + overrides.replace("archive_orders", "orders"));
         assertThatThrownBy(() -> DraftPreviewModels.capture(store, source, null, badTable, "target", request, () -> {}))
                 .hasMessageContaining("orders").hasMessageContaining("target");
-        Mockito.verify(snapshots, Mockito.times(5)).get("flow", saved.keySet());
+        for (String invalid : List.of("[number]", "[number, tenant]")) {
+            var incomplete = (PipelineResource) parser.parse(prefix + overrides.replace("[tenant, number]", invalid));
+            assertThatThrownBy(() -> DraftPreviewModels.capture(store, source, null, incomplete, "target", request, () -> {}))
+                    .hasMessageContaining("complete ordered key");
+        }
+        Mockito.verify(snapshots, Mockito.times(7)).get("flow", saved.keySet());
+
+        // Even two individually valid order keys can collide when their streams land together.
+        var second = new PlannedOutput(new DraftModelStore.Output("target", "archive_orders", "other"),
+                "b".repeat(64), null, () -> { throw new AssertionError("unexpected derivation"); });
+        var first = plans.getFirst();
+        var orders = saved.get(first.modelId());
+        var other = new DraftModelStore.Snapshot(second.modelId(), "target", "other", "archive_orders",
+                second.inputFingerprint(), 1, orders.modelJson());
+        var merged = Map.of(first.modelId(), orders, second.modelId(), other);
+        Mockito.when(snapshots.get("flow", merged.keySet())).thenReturn(merged);
+        Mockito.when(source.draftModelOutputs(Mockito.eq("target"), Mockito.any(), Mockito.isNull(), Mockito.isNull()))
+                .thenReturn(List.of(first, second));
+        assertThatThrownBy(() -> DraftPreviewModels.capture(store, source, null, config, "target", request, () -> {}))
+                .hasMessageContaining("cross-stream-uniqueness-unproven");
+        Mockito.verify(snapshots).get("flow", merged.keySet());
         Mockito.verifyNoMoreInteractions(snapshots);
     }
 
