@@ -201,6 +201,6 @@
   },
   "TS0480050": {
     "message": "Pipeline '{pipeline}' stopped before writing to '{node}.{table}'. Tapstate could not verify a common source and target position for the requested match fields.",
-    "solution": "If you retained the original state, restore the previous match fields to resume. After a state reset, replace every sync target with a full snapshot only if you intend to delete its current contents. To preserve those contents, load a separate target in a new pipeline, reconcile the data and catch up on CDC before switching readers."
+    "solution": "If you kept the original state, restore the previous match fields, field mappings and target names. Before resuming, verify that the change log is complete from the saved position. If unsure, use a new pipeline to load a full snapshot into a separate target, reconcile the data and catch up on CDC before switching readers. After a reset, clear and reload all sync targets only if you intend to delete their contents."
   }
 }

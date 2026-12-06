@@ -505,8 +505,14 @@ If startup rejected the edit before capture and you still have the original
 state, stop with `--keep-state`. Restore the previous selection, upstream
 field mappings and destination names. Check both `match_fields` and the
 override in `match_fields_by_table` for the final table. If the table used
-its inferred key, restore that default. Publish and start the pipeline.
-Check that each target applied any deletes that occurred while it was stopped.
+its inferred key, restore that default.
+
+Before resuming, verify that the retained change log covers every source
+from its saved position, including any backlog in shared capture. A pipeline
+can report `RUNNING` before the reader discovers that a required log has
+expired. If coverage is uncertain, use the independent rebuild below.
+Otherwise, publish and start the pipeline. Check that each target applied
+the updates and deletes that occurred while it was stopped.
 
 An upstream edit can change the meaning of a key while keeping its name.
 For example, a Map can start copying `ALT_NO` into `NUMBER` where it used
