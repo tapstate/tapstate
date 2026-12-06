@@ -133,6 +133,46 @@ class TargetModelResolverTest {
     }
 
     @Test
+    void restoringAnEditKeepsInterleavedUnavailableAndCompositeKeysInDiscoveryOrder() {
+        var ordered = List.of("tenant", "external");
+        var table = new SourceTable("orders", List.of(new SourceField("tenant", "int", TapstateType.INT64),
+                new SourceField("external", "varchar", TapstateType.STRING)), List.of(), List.of(
+                new SourceIndex("unknown_tenant", List.of("tenant"), true),
+                new SourceIndex("verified", ordered, true),
+                new SourceIndex("unknown_external", List.of("external"), true)), null, List.of(ordered));
+        var input = new NodeModelDerivation.SourceNode("orders", "sales", "sales", "orders", "orders",
+                NodeColumns.known(SourceSchemaCopy.columnsOf(table)));
+        var output = TargetModelResolver.capturedSourceOutput(input, table);
+        var model = DraftModelInputs.render(TargetModelResolver.toTargetTable(table), output.evidence(), "shape", List.of("sales.orders"));
+        var saved = new io.tapstate.spi.store.DraftModelStore.SavedStage(model, DraftStreamState.encode(output, null));
+        var restored = DraftStreamState.restore(saved);
+        assertThat(restored.evidence()).isEqualTo(output.evidence());
+        assertThat(restored.evidence().identities()).extracting(key -> key.matches(ordered)).containsExactly(false, true, false);
+        assertThat(restored.columns()).isEqualTo(output.columns());
+    }
+
+    @Test
+    void aSecondaryIdentityRequiresAnObservationOnTheCurrentDiscovery() {
+        var ordered = List.of("tenant", "external");
+        var fields = List.of(new SourceField("tenant", "int", TapstateType.INT64),
+                new SourceField("external", "varchar", TapstateType.STRING));
+        var indexes = List.of(new SourceIndex("uq_tenant_external", ordered, true));
+        var old = new SourceTable("orders", fields, List.of(), indexes);
+        var observed = new SourceTable("orders", fields, List.of(), indexes, null, List.of(ordered));
+        var input = new NodeModelDerivation.SourceNode("orders", "sales", "sales", "orders", "orders",
+                NodeColumns.known(SourceSchemaCopy.columnsOf(old)));
+
+        var fresh = TargetModelResolver.capturedSourceOutput(input, observed).evidence();
+        assertThat(fresh.identities()).singleElement().satisfies(key -> {
+            assertThat(key.matches(ordered)).isTrue();
+            assertThat(key.matches(List.of("external", "tenant"))).isFalse();
+        });
+        assertThat(TargetModelResolver.capturedSourceOutput(input, old).evidence().identities())
+                .singleElement().satisfies(key -> assertThat(key.unavailable())
+                        .isEqualTo(NodeModelEvidence.Reason.PARTIAL_OR_UNVERIFIED_INDEX));
+    }
+
+    @Test
     void legacy_qualified_rename_follows_the_source_model_name_for_an_assembled_stream() {
         TargetTable discovered = TargetModelResolver.toTargetTable(oneColumnTable("AA_0716"));
         var identity = new io.tapstate.spi.sink.UnwindIdentity(List.of("id"), "original_id");
