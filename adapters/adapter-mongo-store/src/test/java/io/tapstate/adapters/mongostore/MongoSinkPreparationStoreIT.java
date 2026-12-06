@@ -406,6 +406,29 @@ class MongoSinkPreparationStoreIT {
     }
 
     @Test
+    void resolvingChangedSamplesReadsOneRosterAndOneClaimForAllTables() {
+        withFixture(f -> {
+            var inputs = authoring(f);
+            var store = f.store();
+            var orders = prepared(f, "orders", "STRING(100)");
+            var returns = prepared(f, "returns", "STRING(100)");
+            store.prepareModels(List.of(orders, returns));
+            var candidates = List.of(prepared(f, "returns", "STRING(200)"), prepared(f, "orders", "STRING(200)"));
+            var commands = new ArrayList<String>();
+            MongoCommandObservation.COLLECTIONS.set((command, collection) -> commands.add(command + ":" + collection));
+            try {
+                assertThat(store.resolveModels(candidates, inputs)).containsExactly(returns, orders);
+                assertThat(commands).containsOnlyOnce("find:workload_claims", "find:sink_preparations");
+                commands.clear();
+                store.prepareModels(List.of(returns, orders));
+                assertThat(commands).containsOnlyOnce("find:sink_preparations");
+            } finally {
+                MongoCommandObservation.COLLECTIONS.remove();
+            }
+        });
+    }
+
+    @Test
     void retainedTableSelectionReadsOnlyTheOriginalClaimAndAdmission() {
         withFixture(f -> {
             var inputs = authoring(f);
@@ -547,6 +570,7 @@ class MongoSinkPreparationStoreIT {
                 assertThat(f.rows().find(new Document("_id", modelId)).first()).isNull();
                 Throwable previous = catchThrowable(sinks::hasPreparedModels);
                 assertThat(previous).isNotNull();
+                assertCode(() -> sinks.resolveModels(List.of(model), inputs), IoError.DOCUMENT_UNREADABLE);
                 commands.clear();
                 assertThatThrownBy(() -> preparations.verifySourcesAndCheckSinkModels(f.scope, inputs, f.fence, ACTIVE))
                         .isExactlyInstanceOf(previous.getClass());

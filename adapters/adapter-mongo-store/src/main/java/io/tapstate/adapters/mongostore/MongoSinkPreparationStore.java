@@ -111,34 +111,40 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                 SystemCollections.CACHE_SINK_PREPARATIONS,
                 false,
                 session -> {
-                    var control = marker(claim(session));
+                    var originalClaim = claim(session);
+                    var control = marker(originalClaim);
                     if (control.get(TARGETS) == null) return captured;
                     var manifest = documents(control.get(TARGETS));
-                    verifyClosure(session, manifest, control.getString(PREPARATION_ID));
+                    var rows = verifyClosure(session, manifest, control.getString(PREPARATION_ID));
                     var answer = new ArrayList<Prepared>();
+                    boolean authoringVerified = false;
                     for (var candidate : captured) {
-                        answer.add(resolveModel(session, control, manifest, candidate, authoring));
+                        var key = candidate.input().key();
+                        var resolved = resolveModel(originalRow(session, key, rows.get(key)), candidate);
+                        if (!authoringVerified && !resolved.input().modelHash().equals(candidate.input().modelHash())) {
+                            var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(access.database);
+                            new MongoWorkloadClaimStore(claims).inStrictSession(session).decodeStored(originalClaim);
+                            var retained = MongoPipelineSourcePreparations.retained(originalClaim, access.scope);
+                            if (!retained.equals(authoring)) throw rebuild(access.scope);
+                            authoringVerified = true;
+                        }
+                        answer.add(resolved);
                     }
                     return List.copyOf(answer);
                 });
     }
 
-    private Prepared resolveModel(
-            ClientSession session,
-            Document control,
-            List<Document> manifest,
-            Prepared candidate,
-            PipelinePreparationInputs authoring) {
-        var raw =
-                SystemCollections.CACHE_SINK_PREPARATIONS
-                        .on(access.database)
-                        .find(session, new Document("_id", id(candidate.input().key())))
-                        .first();
-        var held = decode(raw);
-        var original = held.input();
-        if (!held.operationId().equals(control.getString(PREPARATION_ID))
-                || !manifest.contains(input(original))
-                || !original.key().equals(candidate.input().key())
+    private Document originalRow(ClientSession session, Key key, Document row) {
+        var expectedId = id(key);
+        if (row != null && sameBsonId(expectedId, row.get("_id", Document.class))) return row;
+        return SystemCollections.CACHE_SINK_PREPARATIONS.on(access.database)
+                .find(session, new Document("_id", expectedId)).first();
+    }
+
+    private Prepared resolveModel(Document raw, Prepared candidate) {
+        // verifyClosure checked every original input and preparation ID in this transaction.
+        var original = decode(raw).input();
+        if (!original.key().equals(candidate.input().key())
                 || original.policy() != candidate.input().policy()
                 || original.fullLoad() != candidate.input().fullLoad()) throw rebuild(access.scope);
         requireOriginalMatchFields(original, candidate.input());
@@ -146,12 +152,6 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         if (body.isEmpty()) {
             if (!original.equals(candidate.input())) throw rebuild(access.scope);
             return candidate;
-        }
-        if (!original.modelHash().equals(candidate.input().modelHash())) {
-            var retained =
-                    MongoPipelineSourcePreparations.retained(
-                            session, access.database, access.scope);
-            if (authoring == null || !retained.equals(authoring)) throw rebuild(access.scope);
         }
         return new Prepared(original, body.orElseThrow());
     }
@@ -173,12 +173,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         var rows = verifyClosure(session, manifest, control.getString(PREPARATION_ID));
         for (var input : manifest) {
             var key = decodeInput(input).key();
-            var expectedId = id(key);
-            var raw = rows.get(key);
-            if (!reuseRows || !sameBsonId(expectedId, raw.get("_id", Document.class))) {
-                raw = SystemCollections.CACHE_SINK_PREPARATIONS.on(access.database)
-                        .find(session, new Document("_id", expectedId)).first();
-            }
+            var raw = originalRow(session, key, reuseRows ? rows.get(key) : null);
             if (storedModel(raw).isPresent()) return true;
         }
         return false;
@@ -272,8 +267,8 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                     var before = marker(claim(session));
                     String operation = before.getString(PREPARATION_ID);
                     if (before.get(TARGETS) != null) {
-                        verifyOriginalTargets(session, before, manifest, operation);
-                        backfillModels(session, table, operation, sorted, bodies);
+                        var rows = verifyOriginalTargets(session, before, manifest, operation);
+                        backfillModels(session, table, operation, sorted, bodies, rows);
                         return null;
                     }
                     if (table.find(session, scopeFilter(access.scope)).first() != null)
@@ -327,13 +322,14 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
             MongoCollection<Document> table,
             String operation,
             Map<String, Input> sorted,
-            Map<String, byte[]> bodies) {
+            Map<String, byte[]> bodies,
+            Map<Key, Document> rows) {
         var originals = new LinkedHashMap<Document, Document>();
         var replacements = new LinkedHashMap<Document, Document>();
         long retainedTotal = 0;
         for (var entry : sorted.entrySet()) {
             var input = entry.getValue();
-            var raw = table.find(session, new Document("_id", id(input.key()))).first();
+            var raw = originalRow(session, input.key(), rows.get(input.key()));
             var held = decode(raw);
             if (!held.input().equals(input) || !held.operationId().equals(operation))
                 throw rebuild(access.scope);
@@ -598,10 +594,9 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         return held;
     }
 
-    private void verifyOriginalTargets(ClientSession session, Document marker, List<Document> proposed, String operation) {
+    private Map<Key, Document> verifyOriginalTargets(ClientSession session, Document marker, List<Document> proposed, String operation) {
         if (proposed.equals(marker.get(TARGETS))) {
-            verifyClosure(session, proposed, operation);
-            return;
+            return verifyClosure(session, proposed, operation);
         }
         var rows = verifyClosure(session, documents(marker.get(TARGETS)), operation);
         for (var entry : proposed) {
