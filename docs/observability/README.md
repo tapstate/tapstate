@@ -523,6 +523,24 @@ will not replay it. Stop with `--keep-state`, preserve all targets and
 reconcile each one against the source at a common position. If you cannot
 verify that position, use the independent rebuild below.
 
+For a direct table copy, you can check which record owns each proposed key
+using a full **Unique key** validation run. First establish that both tables
+represent the same source position and keep them stable throughout the scan.
+Confirm that each key is independently unique and non-null. Select the stable
+identity followed by the proposed match fields, listing shared columns once.
+For example, with identity `(tenant, id)` and proposed key `(tenant, order_no)`,
+compare `(tenant, id, order_no)` on both sides. If two orders traded numbers,
+each key set alone still matches. The combined check reports two missing pairs
+and two unexpected pairs. Target-only fields stay outside the comparison.
+
+Check the report for table failures and incomplete scans before interpreting
+the differences. A clean result verifies the observed pairs only. You still
+need to verify the rest of the output, settled writes and source log coverage.
+For Map, Filter and Nest, compare the output at the saved position with the
+target, including which rows were visible. A direct source comparison cannot
+establish that correspondence. Validation leaves the retained selection in
+place and does not clear `TS0480050`.
+
 After resetting a pipeline that used explicit match fields, removing the fields
 and choosing **keep** could leave rows matched only by the old key. Tapstate
 reports `TS0360037` before starting capture if any sync target still needs a
