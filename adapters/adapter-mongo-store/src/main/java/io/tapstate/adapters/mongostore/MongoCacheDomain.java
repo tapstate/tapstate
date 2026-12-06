@@ -3,6 +3,7 @@ package io.tapstate.adapters.mongostore;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
@@ -767,8 +768,23 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     public java.util.List<io.tapstate.spi.store.SinkPreparationStore.Snapshot> stoppedNestTargets(
             PipelineIntentScope scope, WorkloadClaimFence original,
             io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive) {
+        return stoppedTargetBatch(scope, original, expected, requireActive, null).receipts();
+    }
+
+    /** A model body is optional for legacy receipts. Losing one during verification invalidates the batch. */
+    public record StoppedTargetBatch(List<SinkPreparationStore.Snapshot> receipts, Set<SinkPreparationStore.Key> modeled) {
+        public StoppedTargetBatch {
+            receipts = List.copyOf(receipts);
+            modeled = Set.copyOf(modeled);
+        }
+    }
+
+    /** Without a candidate, capture the baseline. Otherwise check the complete proposed roster against that read. */
+    public StoppedTargetBatch stoppedTargetBatch(PipelineIntentScope scope, WorkloadClaimFence original,
+            io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive,
+            List<SinkPreparationStore.Input> candidate) {
         var access = pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive);
-        return new MongoSinkPreparationStore(access).stoppedTargets(expected);
+        return new MongoSinkPreparationStore(access).stoppedTargets(expected, candidate);
     }
 
     @Override public Map<io.tapstate.spi.store.OperatorPlacement, Long> inspectStoppedNest(PipelineIntentScope scope,
