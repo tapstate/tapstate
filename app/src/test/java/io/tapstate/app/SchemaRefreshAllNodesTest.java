@@ -162,6 +162,45 @@ class SchemaRefreshAllNodesTest {
     }
 
     @Test
+    void separateWritersCannotReplayTheSameMoveThroughTwoNamesForOneCollection() {
+        var store = new InMemoryStorePort();
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var apply = new ApplyService(TapstateCatalog::load, store.artifacts(), audit, store.schemas(),
+                PlanAdvisories.none(), new StoreBackedDerivedSchemas(store, audit));
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse(DRAFTS.getFirst().content()));
+        var target = DRAFTS.get(1).content();
+        store.artifacts().save(parser.parse(target.replace("uri: u", "uri: 'mongodb://a,b/orders'")));
+        store.artifacts().save(parser.parse(target.replace("id: views", "id: peer")
+                .replace("uri: u", "uri: 'mongodb://B:27017,c/orders'")));
+        discover(store, false);
+        String definition = """
+                version: tapstate/v1
+                kind: pipeline
+                id: replicated_orders
+                source: orders_src
+                serve:
+                  from: orders
+                  sync:
+                    - { id: legacy, source: peer, rename: { map: { orders: live_orders } } }
+                    - { id: selected, source: views, rename: { prefix: live_ }, match_fields: [id] }
+                """;
+        var pipeline = (PipelineResource) parser.parse(definition);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.planDraftPublication("alice", pipeline))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, failure ->
+                        assertThat(failure.path()).isEqualTo("selected.live_orders.match_fields"));
+        store.artifacts().save(pipeline);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new StoreBackedDagSource(store).prepareStart(pipeline.id(), "default"))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, failure ->
+                        assertThat(failure.path()).isEqualTo("selected.live_orders.match_fields"));
+        var independent = parser.parse(definition.replace("orders: live_orders", "orders: archive_orders"));
+        assertThat(apply.planDraftPublication("alice", independent).artifacts()).hasSize(1);
+        store.artifacts().save(parser.parse(target.replace("id: views", "id: peer")
+                .replace("uri: u", "uri: 'mongodb://b/other'")));
+        assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
+    }
+
+    @Test
     void explicitTableMatchesAllowANonPrimaryUniqueKeyAndKeepTheDefaultGateOnEveryOtherTable() {
         var store = new InMemoryStorePort();
         var audit = new AuditGate(record -> {}, Clock.systemUTC());

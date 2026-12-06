@@ -436,7 +436,7 @@ final class StoreBackedDagSource implements DagSource {
         if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null) {
             for (SyncElement element : serve.sync()) {
                 if (element.hasMatchFields()) {
-                    validateMatchFields(pipeline, DraftModelInputs.forStart(artifacts(), modelInputs));
+                    validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs));
                     throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
                             Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
                 }
@@ -683,8 +683,12 @@ final class StoreBackedDagSource implements DagSource {
 
     /** Read models from a single captured edit. No binding or operator prepared here can submit a job. */
     StoreBackedDagSource forDraftModels(DraftModelInputs inputs) {
+        return forModelInputs(inputs, inputs);
+    }
+
+    private StoreBackedDagSource forModelInputs(ArtifactStore definitions, DraftModelInputs inputs) {
         return new StoreBackedDagSource(storePort, sinkWriterBinder, nestSettings, storeReachability, sourcePlacement,
-                inputs, requireMarkedStore, members, parallelismBudget, modelRecords, inputs::model, boundedLoads,
+                definitions, requireMarkedStore, members, parallelismBudget, modelRecords, inputs::model, boundedLoads,
                 CapturedStartGuard.NONE, initialReceipts);
     }
 
@@ -848,14 +852,29 @@ final class StoreBackedDagSource implements DagSource {
 
     /** Checks captured producer evidence before a definition is written; target constraints belong to start. */
     void validateMatchFields(PipelineResource pipeline, io.tapstate.control.core.SchemaDerivation.PublishedInputs capture) {
-        validateMatchFields(pipeline, new DraftModelInputs(capturedDefinitions(capture),
+        var definitions = capturedDefinitions(capture);
+        validateMatchFields(pipeline, definitions, new DraftModelInputs(definitions,
                 id -> capture.models().getOrDefault(id, Optional.empty())));
     }
 
-    private void validateMatchFields(PipelineResource pipeline, DraftModelInputs inputs) {
+    private void validateMatchFields(PipelineResource pipeline, ArtifactStore definitions, DraftModelInputs inputs) {
         var source = forDraftModels(inputs);
         var inlined = PipelineInlining.inline(pipeline, inputs);
         var serve = (ServeBlock.Inline) inlined.serve();
+        // Independent sink processors cannot order two deliveries of the same key move. Include
+        // implicit writers and views, and compare final namespaces on the captured connections.
+        var shared = new HashMap<String, Set<String>>();
+        if (serve.sync().size() > 1 || inlined.view() != null) {
+            var captured = forModelInputs(definitions, inputs);
+            var names = captured.outputNameResult(inlined);
+            if (!names.unresolved().isEmpty()) {
+                var selected = serve.sync().stream().filter(SyncElement::hasMatchFields).findFirst().orElseThrow();
+                throw MatchFieldsRules.unavailableOutput(syncNodeId(selected), null, names.unresolved().getFirst().code());
+            }
+            for (var output : captured.sharedOutputTargets(names.outputs())) {
+                shared.computeIfAbsent(output.element(), ignored -> new HashSet<>()).add(output.table());
+            }
+        }
         var upstream = new PipelineResource(pipeline.id(), null, pipeline.sources(),
                 pipeline.transforms() == null ? List.of() : pipeline.transforms(), inlined.view(), null, null, null);
         for (var sync : serve.sync()) {
@@ -879,6 +898,9 @@ final class StoreBackedDagSource implements DagSource {
                     continue;
                 }
                 // Row identity on one stream cannot prove uniqueness over another stream's rows.
+                if (shared.getOrDefault(node, Set.of()).contains(table)) {
+                    throw MatchFieldsRules.unavailableOutput(node, table, "multiple-writers-for-target");
+                }
                 if (!seen.add(table)) throw MatchFieldsRules.unavailableOutput(node, table, "cross-stream-uniqueness-unproven");
                 if (plan.diagnostic() != null) throw MatchFieldsRules.unavailableOutput(node, table, plan.diagnostic());
                 MatchFieldsRules.validateOutput(node, table, fields.orElseThrow(), plan.derive().get().output().evidence());
