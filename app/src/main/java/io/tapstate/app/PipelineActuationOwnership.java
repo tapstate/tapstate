@@ -158,6 +158,18 @@ final class PipelineActuationOwnership {
         void endTenure() {
             admittedCall(()->{endTenureOwned();return null;},()->{throw ThreeLayerStorePort.refused();});
         }
+        /** Keep local reconciliation out between retiring the writer and acquiring the inspection claim. */
+        Control replaceWriterTenure() {
+            return admittedCall(() -> {
+                synchronized (PipelineActuationOwnership.this) {
+                    if (tenureEnded || !ownsLastExecution()) throw ThreeLayerStorePort.refused();
+                    endTenureOwned();
+                    controls.remove(scope.pipelineId(), this);
+                    return controlOwned(scope);
+                }
+            }, () -> { throw ThreeLayerStorePort.refused(); });
+        }
+
         private void endTenureOwned() {
             synchronized (PipelineActuationOwnership.this) {
                 requireHeld();

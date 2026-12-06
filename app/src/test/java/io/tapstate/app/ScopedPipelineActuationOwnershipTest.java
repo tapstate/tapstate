@@ -716,6 +716,38 @@ class ScopedPipelineActuationOwnershipTest {
         try (var pass = owner.enterPass(FIRST)) { assertThat(pass).isNotNull(); }
     }
 
+    @Test void stoppedInspectionKeepsControlAcrossWriterRetirement() throws Exception {
+        var owner = ownership();
+        var start = owner.permit(FIRST);
+        var run = owner.beginExecution(FIRST, WorkloadClaimFence.from(start.claim()));
+        var released = new java.util.concurrent.CountDownLatch(1);
+        var competing = new java.util.concurrent.CountDownLatch(1);
+        doAnswer(call -> {
+            boolean result = raw.release(call.getArgument(0));
+            released.countDown();
+            if (!competing.await(3, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("no competing pass");
+            return result;
+        }).when(store).release(any());
+        try (var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+                var command = owner.controlAfterPass(FIRST, false, Duration.ZERO)) {
+            var attempt = executor.submit(() -> {
+                if (!released.await(3, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("writer still held");
+                competing.countDown();
+                return owner.permit(FIRST);
+            });
+            try (var next = command.replaceWriterTenure()) {
+                assertThat(attempt.get(3, java.util.concurrent.TimeUnit.SECONDS).granted()).isFalse();
+                assertThat(next.claim().claimGeneration()).isGreaterThan(run.claimFence().claimGeneration());
+                assertThat(next.claim().executionGeneration()).isEqualTo(run.claimFence().executionGeneration());
+                next.requireActive();
+                assertThat(next.ownsLastExecution()).isFalse();
+                assertThatThrownBy(next::replaceWriterTenure).isInstanceOf(TapstateException.class);
+                assertThatThrownBy(() -> owner.enterPass(FIRST)).isInstanceOf(TapstateException.class);
+            }
+        }
+        assertThat(owner.permit(FIRST).granted()).isTrue();
+    }
+
     @Test void endingTheExactActuationTenureKeepsTheLocalControlBarrierUntilClose() {
         var owner=ownership();var permit=owner.permit(FIRST);
         var run=owner.beginExecution(FIRST,WorkloadClaimFence.from(permit.claim()));

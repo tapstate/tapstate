@@ -83,7 +83,6 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
             throw ThreeLayerStorePort.refused();
         }
         requireCurrent(intent, preparation, revision, checkpoint);
-        WorkloadClaimFence retired;
         try (var command = ownership.controlAfterPass(scope, false, Duration.ofSeconds(30))) {
             command.requireActive();
             if (!terminal(scope, command.claim())) throw ThreeLayerStorePort.refused();
@@ -93,18 +92,17 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
             }
             // End the exact writer tenure through the normal release transaction. It revokes
             // local placement fences as well as the claim used by distributed writers.
-            retired = command.claim();
+            var retired = command.claim();
             command.requireActive();
-            command.endTenure();
-        }
-        try (var command = ownership.controlAfterPass(scope, false, Duration.ofSeconds(30))) {
-            var claim = command.claim();
-            if (claim.claimGeneration() <= retired.claimGeneration()
-                    || claim.executionGeneration() != retired.executionGeneration()) throw ThreeLayerStorePort.refused();
-            command.requireActive();
-            if (!terminal(scope, claim)) throw ThreeLayerStorePort.refused();
-            requireCurrent(intent, preparation, revision, checkpoint);
-            return inspectUnderControl(command, intent, preparation, revision, checkpoint, inspection);
+            try (var successor = command.replaceWriterTenure()) {
+                var claim = successor.claim();
+                if (claim.claimGeneration() <= retired.claimGeneration()
+                        || claim.executionGeneration() != retired.executionGeneration()) throw ThreeLayerStorePort.refused();
+                successor.requireActive();
+                if (!terminal(scope, claim)) throw ThreeLayerStorePort.refused();
+                requireCurrent(intent, preparation, revision, checkpoint);
+                return inspectUnderControl(successor, intent, preparation, revision, checkpoint, inspection);
+            }
         }
     }
 

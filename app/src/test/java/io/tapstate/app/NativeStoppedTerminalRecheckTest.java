@@ -83,11 +83,11 @@ class NativeStoppedTerminalRecheckTest {
         if (change.equals("takeover")) {
             var next = mock(PipelineActuationOwnership.Control.class);
             when(command.ownsLastExecution()).thenReturn(true);
-            when(ownership.controlAfterPass(eq(SCOPE), eq(false), any())).thenReturn(command, next);
+            when(command.replaceWriterTenure()).thenReturn(next);
             when(next.claim()).thenReturn(new WorkloadClaimFence(FENCE.key(), FENCE.owner(), 5, 10, 3));
             assertThatThrownBy(() -> f.recheck.inspectStopped(ownership, PROCESSED, 7, (claim, guard, scan, requireStopped) -> scan.read(visitor)))
                     .isInstanceOf(io.tapstate.core.common.TapstateException.class);
-            verify(command).endTenure();
+            verify(command).replaceWriterTenure();
             verify(command).close();
             verify(next).close();
             verify(f.cache, never()).readStoppedNest(any(), any(), anyLong(), any(), any());
