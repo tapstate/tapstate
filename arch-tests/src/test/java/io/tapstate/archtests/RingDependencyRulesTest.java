@@ -177,6 +177,18 @@ class RingDependencyRulesTest {
     }
 
     @Test
+    @DisplayName("R5: hosted MCP is a presentation adapter over control-core")
+    void r5_hostedMcpLayering() {
+        classes().that().resideInAPackage("io.tapstate.hostedmcp..")
+                .should().onlyDependOnClassesThat().resideInAnyPackage(
+                        "java..", "io.tapstate.hostedmcp..", "io.tapstate.control.core..",
+                        "io.tapstate.core..", "io.modelcontextprotocol..", "org.springframework..",
+                        "jakarta.servlet..", "tools.jackson..")
+                .because("hosted MCP verifies its gateway credential and uses the existing control services")
+                .check(tapstateClasses);
+    }
+
+    @Test
     @DisplayName("messages (shared presentation catalog) depends only on the core ring")
     void messagesModuleDependsOnCoreRingOnly() {
         classes().that().resideInAPackage("io.tapstate.messages..")

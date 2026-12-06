@@ -199,6 +199,17 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     Optional<org.springframework.boot.availability.ApplicationAvailability> availability() {
         return active.get() ? Optional.ofNullable(availability) : Optional.empty();
     }
+
+    Object hostedMcpRead(String subject, String clusterId, io.tapstate.control.core.Operation operation,
+            int offset, int limit) {
+        if (!available()) throw StorageRuntime.unavailable();
+        original.requireBusiness();
+        return new io.tapstate.hostedmcp.HostedMcpReads(
+                context.getBean(io.tapstate.control.core.SourceProjectionService.class),
+                context.getBean(io.tapstate.control.core.PipelineViewService.class),
+                context.getBean(io.tapstate.control.core.AuditGate.class))
+                .execute(subject, clusterId, operation, offset, limit);
+    }
     /** CONFIG-backed monitoring remains available while an expired data-member lease fences business IO. */
     private void requireAlertHost() {if(!active.get())throw StorageRuntime.unavailable();original.requireBusiness();}
     Optional<PipelineAlertRuntime.Health> alertHealth() {

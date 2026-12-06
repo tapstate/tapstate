@@ -1,0 +1,203 @@
+package io.tapstate.hostedmcp;
+
+import com.nimbusds.jose.JOSEObjectType;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
+import io.tapstate.control.core.AuditGate;
+import io.tapstate.control.core.PipelineViewService;
+import io.tapstate.control.core.SourceProjectionService;
+import io.tapstate.control.core.SourceView;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.interfaces.RSAPrivateKey;
+import java.security.interfaces.RSAPublicKey;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.Date;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.AfterAll;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext;
+import org.springframework.boot.SpringBootConfiguration;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
+import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+class HostedMcpHttpTest {
+    private static final KeyPair KEYS = keys();
+    private static final String ISSUER = "https://cloud.example.test";
+    private static final String CLUSTER = "cluster-a";
+    private static final byte[] LIST = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    private static final byte[] CALL = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"source_list\",\"arguments\":{}}}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    private static ServletWebServerApplicationContext application;
+    private static int port;
+    private final HttpClient http = HttpClient.newHttpClient();
+
+    @BeforeAll
+    static void start() {
+        application = (ServletWebServerApplicationContext) SpringApplication.run(Application.class,
+                "--server.port=0", "--spring.main.banner-mode=off");
+        port = application.getWebServer().getPort();
+    }
+
+    @AfterAll
+    static void stop() {
+        if (application != null) application.close();
+    }
+
+    @Test
+    void discoversOnlyHostedReadsWithoutBackendHandshake() throws Exception {
+        HttpResponse<String> response = post(LIST, credential(LIST, "tools/list", null, CLUSTER), "2025-11-25");
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).contains("source_list", "pipeline_list")
+                .doesNotContain("artifact_apply", "pipeline_start", "storage_");
+        assertThat(response.headers().firstValue("Mcp-Session-Id")).isEmpty();
+    }
+
+    @Test
+    void callsExistingSourceProjectionWithoutExposingConfiguration() throws Exception {
+        HttpResponse<String> response = post(CALL, credential(CALL, "tools/call", "source_list", CLUSTER), "2025-11-25");
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).contains("orders", "mysql").doesNotContain("private-host", "private-secret", "config");
+    }
+
+    @Test
+    void refusesWrongInstanceChangedBodyWrongVersionAndMissingCredential() throws Exception {
+        assertThat(post(LIST, credential(LIST, "tools/list", null, "cluster-b"), "2025-11-25").statusCode()).isEqualTo(401);
+        assertThat(post(CALL, credential(LIST, "tools/list", null, CLUSTER), "2025-11-25").statusCode()).isEqualTo(401);
+        byte[] changedArguments = new String(CALL, java.nio.charset.StandardCharsets.UTF_8)
+                .replace("\"arguments\":{}", "\"arguments\":{\"offset\":1}")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertThat(post(changedArguments, credential(CALL, "tools/call", "source_list", CLUSTER),
+                "2025-11-25").statusCode()).isEqualTo(401);
+        assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER), "2026-07-28").statusCode()).isEqualTo(400);
+        assertThat(post(LIST, null, "2025-11-25").statusCode()).isEqualTo(401);
+        assertThat(post(new byte[0], credential(new byte[0], "tools/list", null, CLUSTER),
+                "2025-11-25").statusCode()).isEqualTo(400);
+        assertThat(http.send(HttpRequest.newBuilder(base()).GET().build(), HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(405);
+    }
+
+    @Test
+    void refusesExpiredOverlongWrongAudienceAndUnsignedClaims() throws Exception {
+        assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
+                claims -> claims.expirationTime(Date.from(Instant.now().minusSeconds(1)))),
+                "2025-11-25").statusCode()).isEqualTo(401);
+        assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
+                claims -> claims.expirationTime(Date.from(Instant.now().plusSeconds(90)))),
+                "2025-11-25").statusCode()).isEqualTo(401);
+        assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
+                claims -> claims.audience("browser-console")), "2025-11-25").statusCode()).isEqualTo(401);
+        String valid = credential(LIST, "tools/list", null, CLUSTER);
+        int signature = valid.lastIndexOf('.') + 1;
+        String corrupt = valid.substring(0, signature) + (valid.charAt(signature) == 'A' ? "B" : "A")
+                + valid.substring(signature + 1);
+        assertThat(post(LIST, corrupt, "2025-11-25").statusCode()).isEqualTo(401);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {10, 11, 12})
+    void redactsTypedAndUnexpectedReadFailures(int offset) throws Exception {
+        byte[] body = new String(CALL, java.nio.charset.StandardCharsets.UTF_8)
+                .replace("\"arguments\":{}", "\"arguments\":{\"offset\":" + offset + "}")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        HttpResponse<String> response = post(body, credential(body, "tools/call", "source_list", CLUSTER), "2025-11-25");
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).contains("isError", "true", "code")
+                .doesNotContain("private-failure-marker", "IllegalStateException", "reason");
+        if (offset >= 11) assertThat(response.body()).contains("correlationId", "-32603");
+    }
+
+    private HttpResponse<String> post(byte[] body, String token, String version) throws Exception {
+        HttpRequest.Builder request = HttpRequest.newBuilder(base())
+                .header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", version).POST(HttpRequest.BodyPublishers.ofByteArray(body));
+        if (token != null) request.header("Authorization", "Bearer " + token);
+        return http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private URI base() {
+        return URI.create("http://localhost:" + port + "/mcp");
+    }
+
+    static String credential(byte[] body, String method, String tool, String cluster) throws Exception {
+        return credential(body, method, tool, cluster, ignored -> { });
+    }
+
+    static String credential(byte[] body, String method, String tool, String cluster,
+            java.util.function.Consumer<JWTClaimsSet.Builder> changes) throws Exception {
+        Instant now = Instant.now();
+        JWTClaimsSet.Builder claims = new JWTClaimsSet.Builder().issuer(ISSUER).subject("user-a")
+                .audience("urn:tapstate:cloud:mcp:cluster:" + cluster).jwtID("call-a")
+                .issueTime(Date.from(now.minusSeconds(1))).expirationTime(Date.from(now.plusSeconds(20)))
+                .claim("org_id", "org-a").claim("cluster_id", cluster)
+                .claim("profile", HostedMcpCredentialVerifier.PROFILE).claim("scope", List.of("workload:read"))
+                .claim("mcp_method", method).claim("body_sha256", HostedMcpCredentialVerifier.digest(body));
+        if (tool != null) claims.claim("mcp_tool", tool);
+        changes.accept(claims);
+        SignedJWT jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256)
+                .type(new JOSEObjectType("tapstate-mcp+jwt")).keyID("test-key").build(), claims.build());
+        jwt.sign(new RSASSASigner((RSAPrivateKey) KEYS.getPrivate()));
+        return jwt.serialize();
+    }
+
+    private static KeyPair keys() {
+        try {
+            KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+            generator.initialize(2048);
+            return generator.generateKeyPair();
+        } catch (java.security.GeneralSecurityException failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
+
+    @SpringBootConfiguration
+    @EnableAutoConfiguration
+    @Import(HostedMcpConfiguration.class)
+    static class Application {
+        @Bean HostedMcpTrust trust() {
+            return new HostedMcpTrust(CLUSTER, ISSUER, URI.create(ISSUER + "/v1/api/jwks.json"));
+        }
+        @Bean @Primary HostedMcpCredentialVerifier testCredentials(HostedMcpTrust trust) {
+            NimbusJwtDecoder decoder = NimbusJwtDecoder.withPublicKey((RSAPublicKey) KEYS.getPublic())
+                    .validateType(false).build();
+            decoder.setJwtValidator(jwt -> org.springframework.security.oauth2.core.OAuth2TokenValidatorResult.success());
+            return new HostedMcpCredentialVerifier(trust, decoder, Clock.systemUTC());
+        }
+        @Bean SourceProjectionService sources() {
+            SourceProjectionService sources = mock(SourceProjectionService.class);
+            when(sources.list()).thenReturn(List.of(new SourceView("orders", null, "mysql",
+                    Map.of("host", "private-host", "password", "private-secret"), List.of("password"),
+                    "snapshot", null, null, null, null, "abc")));
+            return sources;
+        }
+        @Bean PipelineViewService pipelines() { return mock(PipelineViewService.class); }
+        @Bean AuditGate audit() { return new AuditGate(record -> { }, Clock.systemUTC()); }
+        @Bean HostedMcpReadAccess reads(SourceProjectionService sources, PipelineViewService pipelines, AuditGate audit) {
+            var reads = new HostedMcpReads(sources, pipelines, audit);
+            return (subject, cluster, operation, offset, limit) -> {
+                if (offset == 10) throw new io.tapstate.core.common.TapstateException(
+                        io.tapstate.control.core.ControlError.MALFORMED_REQUEST,
+                        Map.of("reason", "private-failure-marker"), null);
+                if (offset == 11) throw new IllegalStateException("private-failure-marker");
+                if (offset == 12) throw new AssertionError("private-failure-marker");
+                return reads.execute(subject, cluster, operation, offset, limit);
+            };
+        }
+    }
+}
