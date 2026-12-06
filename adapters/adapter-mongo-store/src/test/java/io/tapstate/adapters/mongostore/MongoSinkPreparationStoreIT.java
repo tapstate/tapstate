@@ -172,6 +172,40 @@ class MongoSinkPreparationStoreIT {
             var before=f.snapshot();assertCode(() -> store.prepareTargets(List.of(changed)),IoError.PIPELINE_STATE_REBUILD_REQUIRED);assertThat(f.snapshot()).isEqualTo(before);
         });
     }
+    @Test void aRejectedSecondMatchSelectionRollsBackTheWholeRosterBeforeRetry() {
+        withFixture(f -> {
+            var orders = f.input("orders");
+            var returns = f.input("returns");
+            var selected = new SinkPreparationStore.Input(returns.key(), returns.modelHash(), returns.policy(),
+                    returns.fullLoad(), List.of("tenant", "number"));
+            var inputs = List.of(orders, selected);
+            var before = f.snapshot();
+            // Only the second insert carries a composite selection. Reject it inside the transaction.
+            var collection = f.rows().getNamespace().getCollectionName();
+            f.cache.runCommand(new Document("collMod", collection).append("validator",
+                    new Document("input.matchFields.1", new Document("$exists", false))));
+            assertThatThrownBy(() -> f.store().prepareTargets(inputs))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.STORE_UNAVAILABLE);
+                        assertThat(failure.getMessage()).contains("MongoWriteException code=121");
+                    });
+            f.cache.runCommand(new Document("collMod", collection).append("validator", new Document()));
+            assertThat(f.snapshot()).isEqualTo(before);
+            var reopened = f.store();
+            assertCode(() -> reopened.begin(orders), IoError.PIPELINE_STATE_REBUILD_REQUIRED);
+            assertThat(f.snapshot()).isEqualTo(before);
+
+            reopened.prepareTargets(inputs);
+            var receipts = reopened.loadMany(inputs);
+            assertThat(receipts).extracting(SinkPreparationStore.Snapshot::input).containsExactlyElementsOf(inputs);
+            assertThat(receipts).extracting(SinkPreparationStore.Snapshot::operationId).containsOnly(receipts.getFirst().operationId());
+            assertThat(receipts).allSatisfy(receipt -> {
+                assertThat(receipt.phase()).isEqualTo(SinkPreparationStore.Phase.PREPARING);
+                assertThat(receipt.revision()).isZero();
+            });
+        });
+    }
+
     @Test void matchingFieldsAreCheckedAcrossTheWholeRosterBeforeChangingAnyReceipt() {
         withFixture(f -> {
             var store = f.store();
