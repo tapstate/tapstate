@@ -46,7 +46,8 @@ final class PdkSinkKeyConstraints {
 
     /** Check all selected existing collections before preparation can clear or index any collection. */
     static Set<String> checkExisting(PdkConnector connector, Map<String, TargetTable> targets,
-            Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks) throws Throwable {
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks,
+            PdkSinkPreparations preparations, boolean previouslyVerified) throws Throwable {
         Set<String> missing = new HashSet<>();
         for (String stream : checks.keySet()) {
             var target = targets.get(stream);
@@ -64,6 +65,18 @@ final class PdkSinkKeyConstraints {
         if (names == null) throw new IllegalStateException("target collection metadata is unavailable");
         connector.requireActive();
         names.tableNames(connector.context(), 1000, missing::removeAll);
+        // Creating an index can implicitly recreate a dropped collection without its historical rows.
+        // Check the entire missing set before issuing any preparation writes.
+        Set<String> lost = previouslyVerified ? missing : Set.of();
+        if (!previouslyVerified && !missing.isEmpty() && preparations != null) {
+            lost = preparations.readyTables(checks.keySet().stream().map(targets::get)
+                    .filter(target -> missing.contains(target.name())).toList());
+        }
+        if (!lost.isEmpty()) {
+            throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                    Map.of("connector", connector.connectorId(), "table", lost.iterator().next(),
+                            "detail", "previously prepared target collection is missing"), null);
+        }
         checkCatalogs(connector, targets, checks, table -> !missing.contains(table));
         return Set.copyOf(missing);
     }
