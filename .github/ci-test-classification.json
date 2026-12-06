@@ -2484,7 +2484,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.DefaultKeyMoveRecoveryIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aCrashedMoveCannotReplayOverAnExternalReplacementAtItsOldKey"
+      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aCrashedMoveCannotReplayOverAnExternalReplacementAtItsOldKey, anUnacknowledgedBusinessKeyMoveCannotTargetTheReplacementRow"
     },
     {
       "module": "e2e",

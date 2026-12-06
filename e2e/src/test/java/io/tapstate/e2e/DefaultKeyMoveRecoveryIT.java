@@ -2,6 +2,7 @@ package io.tapstate.e2e;
 
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.IndexOptions;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.lifecycle.LifecycleVerb;
@@ -26,8 +27,18 @@ class DefaultKeyMoveRecoveryIT {
 
     @Test
     void aCrashedMoveCannotReplayOverAnExternalReplacementAtItsOldKey() throws Exception {
+        verifyRecovery(false);
+    }
+
+    @Test
+    void anUnacknowledgedBusinessKeyMoveCannotTargetTheReplacementRow() throws Exception {
+        verifyRecovery(true);
+    }
+
+    private void verifyRecovery(boolean explicit) throws Exception {
         DockerGate.require();
-        RealConnectorGate.require("mysql", "mongodb");
+        String connector = explicit ? "mongodb-atlas" : "mongodb";
+        RealConnectorGate.require("mysql", connector);
         String suffix = UUID.randomUUID().toString().replace("-", "");
         var mysql = SharedMySql.settings("move_recovery_" + suffix);
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
@@ -36,13 +47,17 @@ class DefaultKeyMoveRecoveryIT {
                 var targetClient = MongoClients.create(target.uriForThisHost("move_recovery_" + suffix));
                 var configClient = MongoClients.create(storage.configurationUri());
                 var cacheClient = MongoClients.create(storage.cacheUri())) {
-            sql.execute("CREATE TABLE MOVE_RECOVERY (ID INT PRIMARY KEY, VAL INT)");
-            sql.executeUpdate("INSERT INTO MOVE_RECOVERY VALUES (1, 20)");
+            sql.execute(explicit
+                    ? "CREATE TABLE MOVE_RECOVERY (ID INT NOT NULL UNIQUE, VAL INT, ROW_ID INT PRIMARY KEY)"
+                    : "CREATE TABLE MOVE_RECOVERY (ID INT PRIMARY KEY, VAL INT)");
+            sql.executeUpdate(explicit ? "INSERT INTO MOVE_RECOVERY VALUES (1, 20, 101)"
+                    : "INSERT INTO MOVE_RECOVERY VALUES (1, 20)");
             String database = "move_recovery_" + suffix;
             String application = "move-recovery-" + suffix;
             String targetUri = target.uriForThisHost(database) + "&appName=" + application;
             var targetDatabase = targetClient.getDatabase(database);
             var rows = targetDatabase.getCollection(TABLE);
+            if (explicit) prepareBusinessIndexes(targetDatabase);
             var admin = targetClient.getDatabase("admin");
             var windows = configClient.getDatabase(storage.configurationDatabase())
                     .getCollection("pipeline_key_move_windows");
@@ -53,9 +68,16 @@ class DefaultKeyMoveRecoveryIT {
                 var control = new ControlPlane(first.baseUrl());
                 storage.loginAndAwaitBusiness(control);
                 control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
-                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
-                control.apply(workspace(mysql, targetUri, PIPELINE, "recovery-mongo"));
+                control.registerConnector(connector, ConnectorJars.bytesFor(connector));
+                var definitions = workspace(mysql, targetUri, PIPELINE, "recovery-mongo", connector, explicit);
+                if (explicit) {
+                    control.apply(Map.of("source.tap.yml", definitions.get("source.tap.yml"),
+                            "target.tap.yml", definitions.get("target.tap.yml")));
+                } else {
+                    control.apply(definitions);
+                }
                 control.discoverSchema("recovery-mysql", "mysql", mysql);
+                if (explicit) control.apply(definitions);
                 control.lifecycle(PIPELINE, LifecycleVerb.START);
                 Await.until("the initial row and its load acknowledgement", BOUND,
                         () -> rows.countDocuments(new Document("ID", 1).append("VAL", 20)) == 1
@@ -69,6 +91,7 @@ class DefaultKeyMoveRecoveryIT {
                         () -> rows.countDocuments(new Document("ID", 1).append("VAL", 21)) == 1
                                 && targetWrites(targetDatabase, database, application) > 0,
                         () -> control.pipelineStatus(PIPELINE).toString());
+                var originalId = rows.find(new Document("ID", 1)).first().get("_id");
                 var hold = admin.runCommand(new Document("configureFailPoint", HOLD).append("mode", "alwaysOn")
                         .append("data", new Document("ns", database + "." + TABLE)
                                 .append("commands", List.of("update"))));
@@ -81,6 +104,9 @@ class DefaultKeyMoveRecoveryIT {
                             () -> rows.countDocuments(new Document("ID", 2).append("VAL", 21)) == 1
                                     && rows.countDocuments(new Document("ID", 1)) == 0,
                             () -> rows.find().into(new ArrayList<>()).toString());
+                    var moved = rows.find(new Document("_id", originalId)).first();
+                    assertThat(moved).containsEntry("ID", 2L);
+                    if (explicit) assertThat(moved).containsEntry("ROW_ID", 101L);
                     pending = windows.find(new Document("_id", PIPELINE)).first();
                     assertThat(pending).as("the original CONFIG admission must remain unconfirmed").isNotNull();
                     originalBoot = originalBoot(storage, cacheClient.getDatabase(storage.cacheDatabase()));
@@ -95,8 +121,11 @@ class DefaultKeyMoveRecoveryIT {
             awaitOriginalBootExpired(storage, cacheClient.getDatabase(storage.cacheDatabase()), originalBoot);
 
             // A separate legitimate writer reuses A while Tapstate is down. Its source row agrees with it.
-            assertThat(sql.executeUpdate("INSERT INTO MOVE_RECOVERY VALUES (1, 99)")).isEqualTo(1);
-            rows.insertOne(new Document("ID", 1).append("VAL", 99));
+            assertThat(sql.executeUpdate(explicit ? "INSERT INTO MOVE_RECOVERY VALUES (1, 99, 202)"
+                    : "INSERT INTO MOVE_RECOVERY VALUES (1, 99)")).isEqualTo(1);
+            var replacement = new Document("ID", 1).append("VAL", 99);
+            if (explicit) replacement.append("ROW_ID", 202L);
+            rows.insertOne(replacement);
             List<Document> preserved = rows.find().sort(new Document("ID", 1)).into(new ArrayList<>());
             assertThat(preserved).hasSize(2);
             long writesBeforeRestart = targetWrites(targetDatabase, database, application);
@@ -120,8 +149,9 @@ class DefaultKeyMoveRecoveryIT {
                 String rebuiltDatabase = database + "_rebuilt";
                 String rebuiltApplication = application + "-rebuilt";
                 String rebuiltUri = target.uriForThisHost(rebuiltDatabase) + "&appName=" + rebuiltApplication;
+                if (explicit) prepareBusinessIndexes(targetClient.getDatabase(rebuiltDatabase));
                 var rebuilt = targetClient.getDatabase(rebuiltDatabase).getCollection(TABLE);
-                control.apply(workspace(mysql, rebuiltUri, rebuiltId, "recovery-rebuilt-mongo"));
+                control.apply(workspace(mysql, rebuiltUri, rebuiltId, "recovery-rebuilt-mongo", connector, explicit));
                 control.lifecycle(rebuiltId, LifecycleVerb.START);
                 Await.until("a fresh snapshot contains both current source rows", BOUND,
                         () -> rebuilt.countDocuments() == 2
@@ -141,6 +171,12 @@ class DefaultKeyMoveRecoveryIT {
                 assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
             }
         }
+    }
+
+    private static void prepareBusinessIndexes(MongoDatabase database) {
+        var rows = database.getCollection(TABLE);
+        rows.createIndex(new Document("ROW_ID", 1), new IndexOptions().unique(true));
+        rows.createIndex(new Document("ID", 1), new IndexOptions().unique(true));
     }
 
     private static long targetWrites(MongoDatabase database, String name, String application) {
@@ -173,7 +209,8 @@ class DefaultKeyMoveRecoveryIT {
                 () -> "original boot=" + boot);
     }
 
-    private static Map<String, String> workspace(Map<String, Object> mysql, String target, String pipelineId, String targetId) {
+    private static Map<String, String> workspace(Map<String, Object> mysql, String target, String pipelineId, String targetId,
+            String connector, boolean explicit) {
         return Map.of("source.tap.yml", """
                 version: tapstate/v1
                 kind: source
@@ -186,9 +223,9 @@ class DefaultKeyMoveRecoveryIT {
                 version: tapstate/v1
                 kind: source
                 id: %s
-                connector: mongodb
-                config: { uri: "%s" }
-                """.formatted(targetId, target), "pipeline.tap.yml", """
+                connector: %s
+                config: { %suri: "%s" }
+                """.formatted(targetId, connector, explicit ? "isUri: true, " : "", target), "pipeline.tap.yml", """
                 version: tapstate/v1
                 kind: pipeline
                 id: %s
@@ -197,7 +234,7 @@ class DefaultKeyMoveRecoveryIT {
                 serve:
                   from: MOVE_RECOVERY
                   sync:
-                    - { source: %s, write_mode: upsert }
-                """.formatted(pipelineId, targetId));
+                    - { source: %s, write_mode: upsert%s }
+                """.formatted(pipelineId, targetId, explicit ? ", match_fields: [ID]" : ""));
     }
 }
