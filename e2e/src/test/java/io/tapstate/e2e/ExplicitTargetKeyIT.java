@@ -295,90 +295,109 @@ class ExplicitTargetKeyIT {
                 assertThat(returns.find().into(new ArrayList<>())).containsExactly(
                         new Document("_id", "r").append("ID", 7L).append("REF_NO", 43L));
             }
-            if (!project) {
-                try (var cache = MongoClients.create(storage.cacheUri())) {
-                    var receipts = cache.getDatabase(storage.cacheDatabase()).getCollection("sink_preparations");
-                    var original = receipts.find().into(new ArrayList<>());
-                    assertThat(original).allSatisfy(receipt -> assertThat(receipt.getString("phase")).isEqualTo("READY"));
-                    assertThat(original).extracting(receipt ->
-                            receipt.get("input", Document.class).getList("matchFields", String.class).size())
-                            .containsExactlyInAnyOrderElementsOf(shared ? List.of(2, 1) : List.of(2));
-                    var progress = sourceProgress(storage, shared);
-                    assertThat(progress).isNotNull();
-                    var originalPipeline = workspace.get("orders.tap.yml");
-                    // Only RETURNS uses the default. Its refusal must also hold back ORDERS.
-                    workspace.put("orders.tap.yml", originalPipeline.replace(shared ? "[REF_NO]" : "[TENANT, ORDER_NO]", "[ID]"));
-                    control.apply(workspace);
+            try (var cache = MongoClients.create(storage.cacheUri())) {
+                var receipts = cache.getDatabase(storage.cacheDatabase()).getCollection("sink_preparations");
+                var original = receipts.find().into(new ArrayList<>());
+                assertThat(original).allSatisfy(receipt -> assertThat(receipt.getString("phase")).isEqualTo("READY"));
+                assertThat(original).extracting(receipt ->
+                        receipt.get("input", Document.class).getList("matchFields", String.class).size())
+                        .containsExactlyInAnyOrderElementsOf(shared || project ? List.of(2, 1) : List.of(2));
+                var progress = sourceProgress(storage, shared);
+                assertThat(progress).isNotNull();
+                if (project) assertThat(progress.get("cursor", Document.class).get("sinkAcked") != null)
+                        .as("acknowledged position before the edit").isTrue();
+                var originalPipeline = workspace.get("orders.tap.yml");
+                var selection = shared ? "[REF_NO]" : "[TENANT, " + key + "]";
+                workspace.put("orders.tap.yml", originalPipeline.replace(selection, "[ID]"));
+                control.apply(workspace);
+                var peer = project ? byId.find(new Document("ID", 2)).first() : null;
+                if (project) {
+                    assertThat(peer).isNotNull();
+                    sql.executeUpdate("DELETE FROM ORDERS WHERE ID=1");
+                } else {
                     sql.executeUpdate("UPDATE ORDERS SET VAL=77 WHERE ID=1");
-                    if (shared) sql.executeUpdate("UPDATE RETURNS SET REF_NO=44 WHERE ID=7");
-                    control.lifecycle(PIPELINE, LifecycleVerb.START);
-                    Await.until("a different match key requires a verified cutoff", BOUND,
-                            () -> control.failure(PIPELINE).isPresent(), () -> control.pipelineStatus(PIPELINE).toString());
-                    var failure = control.failure(PIPELINE).orElseThrow();
-                    assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED.code());
-                    assertThat(failure.params()).containsEntry("pipeline", PIPELINE)
-                            .containsEntry("table", shared ? "live_RETURNS" : "live_ORDERS");
-                    // Keep opaque source offsets out of assertion output.
-                    assertThat(progress.equals(sourceProgress(storage, shared)))
-                            .as("original capture and writer progress").isTrue();
-                    assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
-                    if (shared) assertThat(returns.find().into(new ArrayList<>())).containsExactly(
-                            new Document("_id", "r").append("ID", 7L).append("REF_NO", 43L));
-                    assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
-                            order(key, "a", 1, 10, 43, 66), order(key, "b", 2, 20, 42, 22));
+                }
+                if (shared) sql.executeUpdate("UPDATE RETURNS SET REF_NO=44 WHERE ID=7");
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                Await.until("a different match key requires a verified cutoff", BOUND,
+                        () -> control.failure(PIPELINE).isPresent(), () -> control.pipelineStatus(PIPELINE).toString());
+                var failure = control.failure(PIPELINE).orElseThrow();
+                assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED.code());
+                assertThat(failure.params()).containsEntry("pipeline", PIPELINE)
+                        .containsEntry("table", shared ? "live_RETURNS" : "live_ORDERS");
+                // Keep opaque source offsets out of assertion output.
+                assertThat(progress.equals(sourceProgress(storage, shared)))
+                        .as("original capture and writer progress").isTrue();
+                assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
+                if (shared) assertThat(returns.find().into(new ArrayList<>())).containsExactly(
+                        new Document("_id", "r").append("ID", 7L).append("REF_NO", 43L));
+                assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
+                        order(key, "a", 1, 10, 43, 66), order(key, "b", 2, 20, 42, 22));
+                if (project) assertThat(byId.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
+                        order(key, "original", 1, 10, 43, 66), peer);
+                stopAndSettle(control);
+                workspace.put("orders.tap.yml", originalPipeline);
+                control.apply(workspace);
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                if (project) {
+                    Await.until("both targets replay the pending delete after restoring the business key", BOUND, () -> {
+                        assertThat(control.failure(PIPELINE)).isEmpty();
+                        return rows.countDocuments() == 1 && byId.countDocuments() == 1;
+                    }, () -> control.pipelineStatus(PIPELINE).toString());
                     stopAndSettle(control);
-                    workspace.put("orders.tap.yml", originalPipeline);
+                    assertThat(rows.find().into(new ArrayList<>())).containsExactly(order(key, "b", 2, 20, 42, 22));
+                    assertThat(byId.find().into(new ArrayList<>())).containsExactly(peer);
+                    assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
+                    return;
+                }
+                Await.until("restore the original match fields and catch up without a new full load", BOUND,
+                        () -> rows.countDocuments(order(key, "a", 1, 10, 43, 77)) == 1
+                                && (!shared || returns.countDocuments(new Document("_id", "r").append("REF_NO", 44)) == 1),
+                        () -> control.pipelineStatus(PIPELINE).toString());
+                stopAndSettle(control);
+                assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
+                if (shared) assertThat(returns.find().into(new ArrayList<>())).containsExactly(
+                        new Document("_id", "r").append("ID", 7L).append("REF_NO", 44L));
+                assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
+                        order(key, "a", 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
+                if (!shared) {
+                    workspace.put("orders.tap.yml", originalPipeline.replace(
+                            "match_fields_by_table: { live_ORDERS: [TENANT, ORDER_NO] }", ""));
                     control.apply(workspace);
-                    control.lifecycle(PIPELINE, LifecycleVerb.START);
-                    Await.until("restore the original match fields and catch up without a new full load", BOUND,
-                            () -> rows.countDocuments(order(key, "a", 1, 10, 43, 77)) == 1
-                                    && (!shared || returns.countDocuments(new Document("_id", "r").append("REF_NO", 44)) == 1),
+                    var prior = NativePipelineScopes.current(storage, PIPELINE);
+                    control.stop(PIPELINE, true);
+                    NativePipelineScopes.awaitCleared(control, storage, prior, BOUND);
+                    sql.executeUpdate("DELETE FROM ORDERS WHERE ID=2");
+                    sql.executeUpdate("UPDATE ORDERS SET VAL=88 WHERE ID=1");
+                    assertThat(rows.countDocuments()).isEqualTo(2);
+                    control.startAnswering(PIPELINE, "target-not-empty", "keep");
+                    Await.until("dropping the selection after reset cannot bypass the cutoff", BOUND,
+                            () -> control.failure(PIPELINE).isPresent()
+                                    || rows.countDocuments(new Document("ID", 1).append("VAL", 88)) > 0,
                             () -> control.pipelineStatus(PIPELINE).toString());
-                    stopAndSettle(control);
-                    assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
-                    if (shared) assertThat(returns.find().into(new ArrayList<>())).containsExactly(
-                            new Document("_id", "r").append("ID", 7L).append("REF_NO", 44L));
                     assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                             order(key, "a", 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
-                    if (!shared) {
-                        workspace.put("orders.tap.yml", originalPipeline.replace(
-                                "match_fields_by_table: { live_ORDERS: [TENANT, ORDER_NO] }", ""));
-                        control.apply(workspace);
-                        var prior = NativePipelineScopes.current(storage, PIPELINE);
-                        control.stop(PIPELINE, true);
-                        NativePipelineScopes.awaitCleared(control, storage, prior, BOUND);
-                        sql.executeUpdate("DELETE FROM ORDERS WHERE ID=2");
-                        sql.executeUpdate("UPDATE ORDERS SET VAL=88 WHERE ID=1");
-                        assertThat(rows.countDocuments()).isEqualTo(2);
-                        control.startAnswering(PIPELINE, "target-not-empty", "keep");
-                        Await.until("dropping the selection after reset cannot bypass the cutoff", BOUND,
-                                () -> control.failure(PIPELINE).isPresent()
-                                        || rows.countDocuments(new Document("ID", 1).append("VAL", 88)) > 0,
-                                () -> control.pipelineStatus(PIPELINE).toString());
-                        assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
-                                order(key, "a", 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
-                        assertThat(control.failure(PIPELINE).orElseThrow().code())
-                                .isEqualTo("TS0360037");
-                        stopAndSettle(control);
-                        workspace.put("orders.tap.yml", originalPipeline.replace("[TENANT, ORDER_NO]", "[ID]"));
-                        control.apply(workspace);
-                        control.startAnswering(PIPELINE, "target-not-empty", "clear");
-                        Await.until("an explicitly cleared full load replaces the previous matching scheme", BOUND, () -> {
-                            assertThat(control.failure(PIPELINE)).isEmpty();
-                            return rows.countDocuments() == 1
-                                    && rows.countDocuments(new Document("ID", 1).append("VAL", 88)) == 1;
-                        }, () -> control.pipelineStatus(PIPELINE).toString());
-                        var rebuiltId = rows.find().first().get("_id");
-                        stopAndSettle(control);
-                        sql.executeUpdate("UPDATE ORDERS SET VAL=99 WHERE ID=1");
-                        control.lifecycle(PIPELINE, LifecycleVerb.START);
-                        Await.until("the next start resumes without clearing the rebuilt document", BOUND, () -> {
-                            assertThat(control.failure(PIPELINE)).isEmpty();
-                            return rows.countDocuments(new Document("_id", rebuiltId).append("VAL", 99)) == 1;
-                        }, () -> control.pipelineStatus(PIPELINE).toString());
-                        assertThat(rows.countDocuments()).isOne();
-                        stopAndSettle(control);
-                    }
+                    assertThat(control.failure(PIPELINE).orElseThrow().code())
+                            .isEqualTo("TS0360037");
+                    stopAndSettle(control);
+                    workspace.put("orders.tap.yml", originalPipeline.replace("[TENANT, ORDER_NO]", "[ID]"));
+                    control.apply(workspace);
+                    control.startAnswering(PIPELINE, "target-not-empty", "clear");
+                    Await.until("an explicitly cleared full load replaces the previous matching scheme", BOUND, () -> {
+                        assertThat(control.failure(PIPELINE)).isEmpty();
+                        return rows.countDocuments() == 1
+                                && rows.countDocuments(new Document("ID", 1).append("VAL", 88)) == 1;
+                    }, () -> control.pipelineStatus(PIPELINE).toString());
+                    var rebuiltId = rows.find().first().get("_id");
+                    stopAndSettle(control);
+                    sql.executeUpdate("UPDATE ORDERS SET VAL=99 WHERE ID=1");
+                    control.lifecycle(PIPELINE, LifecycleVerb.START);
+                    Await.until("the next start resumes without clearing the rebuilt document", BOUND, () -> {
+                        assertThat(control.failure(PIPELINE)).isEmpty();
+                        return rows.countDocuments(new Document("_id", rebuiltId).append("VAL", 99)) == 1;
+                    }, () -> control.pipelineStatus(PIPELINE).toString());
+                    assertThat(rows.countDocuments()).isOne();
+                    stopAndSettle(control);
                 }
             }
         }
