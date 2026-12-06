@@ -1,0 +1,33 @@
+version: tapstate/v1
+kind: pipeline
+id: nested_orders
+source: [{ id: src_mysql, srs: false }]
+settings: { read_mode: snapshot_and_cdc }
+transforms:
+  - id: assembled
+    type: nest
+    from: { parent: orders, child: order_items }
+    root:
+      from: parent
+      key: [id]
+      trackKeyChanges: true
+      embed:
+        - from: child
+          on: { order_id: id }
+          as: array
+          path: items
+          key: [id]
+          trackKeyChanges: true
+  - { id: numbered, from: assembled, type: map, fields: { order_no: "$id" } }
+serve:
+  from: numbered
+  sync:
+    - id: live
+      source: tgt_mongo
+      rename: { prefix: live_ }
+      match_fields: [order_no]
+    - id: audit
+      source: tgt_mongo
+      rename: { prefix: audit_ }
+      match_fields_by_table:
+        audit_orders: [order_no]
