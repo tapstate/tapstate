@@ -1,8 +1,9 @@
 package io.tapstate.messages;
 
+import io.tapstate.core.common.ConnectorCatalogErrorDefinitions;
+import io.tapstate.core.common.Severity;
 import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
-import io.tapstate.core.common.Severity;
 import io.tapstate.core.dsl.DslError;
 import org.junit.jupiter.api.Test;
 
@@ -161,6 +162,18 @@ class MessageCatalogTest {
         MessageCatalog.Rendered r = EN.render(DslError.UNKNOWN_FIELD,
                 Map.of("field", "srcc", "path", "source"));
         assertThat(r.solution()).isNotNull().isNotEmpty();
+    }
+
+    @Test
+    void unknownConnectorGuidanceUsesThePublicCommandInEachLocale() {
+        var code = ConnectorCatalogErrorDefinitions.NOT_FOUND.code();
+        var args = Map.<String, Object>of("connector", "example-missing-connector");
+
+        assertThat(List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE))
+                .extracting(locale -> EN.render(code, args, locale).solution())
+                .allSatisfy(solution -> assertThat(solution).contains("`tapstate connectors`")
+                        .doesNotContain("connector.list"))
+                .doesNotHaveDuplicates();
     }
 
     @Test
