@@ -280,11 +280,16 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             var captured = capturePreparation(scope);
             var cache = original.cache();
             var targets = cache.stoppedNestTargets(scope, claim, captured.inputs(), guard);
+            if (!(captured.expanded().serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) {
+                throw ThreeLayerStorePort.refused();
+            }
+            var coverage = StoppedWriterCoverage.capture(cache, scope, claim, captured.inputs(), serve, guard);
             var dag = new StoreBackedDagSource(port, context.getBean(NestSettings.class), captured.snapshot());
             var plan = dag.stoppedNestOutputs(scope, captured.expanded(), captured.models(),
-                    targets.stream().map(SinkPreparationStore.Snapshot::input).toList(), port.operatorStateStores().defaultDatabase());
+                    targets.stream().map(SinkPreparationStore.Snapshot::input).toList(), port.operatorStateStores().defaultDatabase(), coverage);
             var counts = inspection.inspect(dag, plan, captured, scan, guard);
-            if (!targets.equals(cache.stoppedNestTargets(scope, claim, captured.inputs(), guard))) {
+            if (!coverage.equals(StoppedWriterCoverage.capture(cache, scope, claim, captured.inputs(), serve, guard))
+                    || !targets.equals(cache.stoppedNestTargets(scope, claim, captured.inputs(), guard))) {
                 throw ThreeLayerStorePort.refused();
             }
             return counts;

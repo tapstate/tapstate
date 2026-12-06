@@ -472,23 +472,24 @@ class ExplicitTargetKeyIT {
     }
 
     static void verifyNestedOrders(String database, String targetUri) throws Exception {
-        verifyNestedOrders(database, targetUri, false, false, false);
+        verifyNestedOrders(database, targetUri, false, false, false, false);
     }
 
     @ParameterizedTest
-    @CsvSource({"false,false", "true,false", "true,true", "false,true"})
-    void nestedProjectionRetractsAndReentersByItsLastVisibleKey(boolean shared, boolean inferredPeer) throws Exception {
+    @CsvSource({"false,false,false", "true,false,false", "true,true,false", "false,true,true", "true,true,true"})
+    void nestedProjectionRetractsAndReentersByItsLastVisibleKey(boolean shared, boolean inferredPeer,
+            boolean liveInspection) throws Exception {
         DockerGate.require();
         RealConnectorGate.require("mysql", "mongodb-atlas");
         String database = "nest_" + UUID.randomUUID().toString().replace("-", "");
         try (var target = NetworkedMongo.start()) {
-            verifyNestedOrders(database, target.uriForThisHost(database), true, shared, inferredPeer);
+            verifyNestedOrders(database, target.uriForThisHost(database), true, shared, inferredPeer, liveInspection);
         }
     }
 
     private static void verifyNestedOrders(String database, String targetUri, boolean projected, boolean shared,
-            boolean inferredPeer) throws Exception {
-        var tier = inferredPeer && !shared ? Tiers.IN_PROCESS : Tiers.REAL_PROCESS;
+            boolean inferredPeer, boolean liveInspection) throws Exception {
+        var tier = liveInspection ? Tiers.IN_PROCESS : Tiers.REAL_PROCESS;
         var mysql = SharedMySql.settings(database);
         String number = projected ? "NUMBER" : "ORDER_NO";
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
@@ -629,7 +630,7 @@ class ExplicitTargetKeyIT {
             if (projected) sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=107 WHERE ID=2");
             sql.executeUpdate("DELETE FROM ORDERS WHERE ID=3");
             if (server instanceof InProcessServer local) {
-                verifyStoppedNestOutput(onlineStoppedRoots(local, storage, peer, pipeline), rows, peer);
+                verifyStoppedNestOutput(onlineStoppedRoots(local, storage, peer, pipeline, shared), rows, peer);
                 resumeNestedOrders(control, storage, workspace, rows, peer, projected, shared, number);
             } else if (inferredPeer) {
                 // Process-backed leases are local to the server JVM. Only acquire a timed
@@ -718,7 +719,7 @@ class ExplicitTargetKeyIT {
     }
 
     private static List<NestOutputReplay> onlineStoppedRoots(InProcessServer server, PreparedNativeStore storage,
-            MongoCollection<Document> peer, String pipeline) throws Exception {
+            MongoCollection<Document> peer, String pipeline, boolean shared) throws Exception {
         var intent = NativePipelineScopes.intent(storage, PIPELINE);
         var root = OperatorMapCoordinates.nest(intent.scope(), storage.cacheDatabase(), "assembled", List.of(),
                 OperatorMapCoordinates.NestMap.STATE, null);
@@ -728,7 +729,7 @@ class ExplicitTargetKeyIT {
             var id = new Document("_id", PIPELINE);
             var checkpoint = state.find(id).first();
             long epoch = checkpoint.getLong("epoch");
-            var position = sourceProgress(storage, false);
+            var position = sourceProgress(storage, shared);
             var scope = new Document("_id.placement.scope.pipelineId", PIPELINE);
             long expected = database.getCollection("nest_state").countDocuments(scope);
             java.util.function.BiConsumer<String, NestOutputReplay> unexpected = (key, replay) -> {
@@ -823,7 +824,7 @@ class ExplicitTargetKeyIT {
             assertThat(after.getLong("runtimeWriteFence")).isGreaterThanOrEqualTo(checkpoint.getLong("runtimeWriteFence"));
             assertThat(after).containsExactlyInAnyOrderEntriesOf(new Document(checkpoint)
                     .append("runtimeWriteFence", after.getLong("runtimeWriteFence")));
-            assertThat(sourceProgress(storage, false)).isEqualTo(position);
+            assertThat(sourceProgress(storage, shared)).isEqualTo(position);
             return List.copyOf(roots.values());
         }
     }

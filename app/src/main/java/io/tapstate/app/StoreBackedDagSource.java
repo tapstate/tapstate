@@ -2944,7 +2944,7 @@ final class StoreBackedDagSource implements DagSource {
      * generation, which every submission moves; a single-member run has no generation and takes a name of
      * its own, so no two starts ever share one and a writer of an earlier start lands nothing in a later one.
      */
-    private static String runIdOf(ExecutionFence fence) {
+    static String runIdOf(ExecutionFence fence) {
         return fence != null ? "g" + fence.executionGeneration() : "local-" + UUID.randomUUID();
     }
 
@@ -3009,7 +3009,8 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     StoppedNestOutputs stoppedNestOutputs(io.tapstate.spi.store.PipelineIntentScope scope, PipelineResource pipeline,
-            SourceModelSnapshot models, List<SinkPreparationStore.Input> targets, String database) {
+            SourceModelSnapshot models, List<SinkPreparationStore.Input> targets, String database,
+            StoppedWriterCoverage coverage) {
         if (!startsWithNest(pipeline) || !(pipeline.serve() instanceof ServeBlock.Inline serve)
                 || serve.sync() == null || serve.sync().stream().noneMatch(SyncElement::hasMatchFields)
                 || !supportsSelectedKeys(pipeline, serve) || targets.size() != serve.sync().size()
@@ -3025,7 +3026,12 @@ final class StoreBackedDagSource implements DagSource {
         var step = pipeline.transforms().getFirst().id();
         var compiled = bindNestOutputs(coordinates.compiledNests(), verified, pipeline,
                 sourceIdByTable(pipeline, vertices), ignored -> List.of(), Map.of(), false).get(step);
-        return new StoppedNestOutputs(scope, coordinates, step, compiled);
+        var confirmations = new LinkedHashMap<String, io.tapstate.core.event.ChainPosition>();
+        for (var vertex : vertices.values()) {
+            var position = coverage.confirmed(vertex.sourceId(), vertex.table());
+            if (position == null || confirmations.put(vertex.stream(), position) != null) throw ThreeLayerStorePort.refused();
+        }
+        return new StoppedNestOutputs(scope, coordinates, step, compiled, Map.copyOf(confirmations));
     }
 
     private static Map<String, NestBinding.CompiledStep> bindNestOutputs(

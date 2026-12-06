@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.core.event.ChainPosition;
 import io.tapstate.runtime.engine.OperatorMapCoordinates;
 import io.tapstate.runtime.engine.nest.NestBinding;
 import io.tapstate.runtime.engine.nest.NestOutputReplay;
@@ -15,7 +16,11 @@ import java.util.function.BiConsumer;
 
 /** Replay one root at a time with the same target identities and projection factories as the original DAG. */
 record StoppedNestOutputs(PipelineIntentScope scope, OperatorCoordinatePlan coordinates, String step,
-        NestBinding.CompiledStep compiled) {
+        NestBinding.CompiledStep compiled, Map<String, ChainPosition> confirmations) {
+    @Override public String toString() {
+        return "StoppedNestOutputs[step=" + step + ", inputs=" + confirmations.size() + "]";
+    }
+
     Map<OperatorPlacement, Long> inspect(NativeStoppedTerminalRecheck.Scan scan,
             BiConsumer<String, NestOutputReplay> visitor) {
         var root = OperatorMapCoordinates.nest(scope, coordinates.nestDatabases().get(step), step,
@@ -32,6 +37,8 @@ record StoppedNestOutputs(PipelineIntentScope scope, OperatorCoordinatePlan coor
                 if (!root.equals(placement)) return;
                 var replay = NestOutputReplay.inspectStored(key, bytes, compiled.topology(), step, stages);
                 if (!expected.equals(replay.targets())) throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
+                replay.positions().forEach((stream, point) ->
+                        StoppedWriterCoverage.requireCovered(confirmations.get(stream), point));
                 visitor.accept(key, replay);
             });
             if (!counts.containsKey(root) || !placements.containsAll(counts.keySet())) throw ThreeLayerStorePort.refused();
