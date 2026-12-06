@@ -192,6 +192,33 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         assertThat(drained()).isEmpty();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aSharedDeleteCannotCombineContradictoryTargetHistories(boolean peerVisible) throws Exception {
+        var byName = new NestBinding.OutputTarget("names", "people", "name-origin",
+                List.of("name"), List.of("customer_id"));
+        var byId = new NestBinding.OutputTarget("ids", "customers", "id-origin", List.of("customer_id"), List.of());
+        var destinations = List.of(byName, byId);
+        feed(throttled(0).withOutputTargets(destinations), ROOT_ROWS, customer(1, "C1", "100"));
+
+        var key = List.of("C1");
+        var root = store.load(key);
+        var original = root.outputHistory().outputs().get(byName);
+        var peer = new NestOutputHistory.Last(peerVisible, peerVisible ? Map.of("customer_id", "C2") : Map.of(),
+                original.positions());
+        var inconsistent = new NestOutputHistory(1, Map.of(byName, original, byId, peer));
+        root.outputHistory(inconsistent);
+        try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(StateWaveSize.encode(root)))) {
+            store.save(key, (RootAssembly) input.readObject());
+        }
+        var restarted = throttled(0).withOutputTargets(destinations);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> feed(restarted, ROOT_ROWS, customerGone(2, "C1")))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
+        assertThat(drained()).isEmpty();
+        assertThat(store.load(key).outputHistory()).isEqualTo(inconsistent);
+    }
+
     @Test
     void aStoredRootWithoutHistoryCannotInventItsLastOutput() throws Exception {
         var legacy = throttled(WINDOW);

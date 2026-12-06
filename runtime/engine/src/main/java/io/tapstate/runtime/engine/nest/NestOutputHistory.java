@@ -19,6 +19,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /** One committed emission per physical destination. A pending render never advances this state. */
 record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implements Serializable {
@@ -163,7 +164,7 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
     record Change(NestOutputHistory next, Envelope row) {}
 
     /** Direct destinations share the assembled row. Preserve the union of their previous key images. */
-    Change emit(Envelope document, boolean visible) {
+    Change emit(NestVertex vertex, Envelope document, boolean visible) {
         Map<String, Object> before;
         Map<OutputTarget, Last> next;
         if (outputs.size() == 1) {
@@ -173,9 +174,20 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
         } else {
             before = new LinkedHashMap<>();
             next = new LinkedHashMap<>();
+            // All writers receive one operation and one before image. A partial cutover or
+            // conflicting identities cannot be resolved by choosing the last map entry.
+            boolean wasVisible = outputs.values().iterator().next().visible();
             for (var entry : outputs.entrySet()) {
-                before.putAll(entry.getValue().values());
-                next.put(entry.getKey(), advance(entry.getKey(), entry.getValue(), document, visible));
+                var last = entry.getValue();
+                if (last.visible() != wasVisible) throw RootMoveAcks.unconfirmed(vertex);
+                for (var field : last.values().entrySet()) {
+                    String name = field.getKey();
+                    if (before.containsKey(name) && !Objects.equals(before.get(name), field.getValue())) {
+                        throw RootMoveAcks.unconfirmed(vertex);
+                    }
+                    before.put(name, field.getValue());
+                }
+                next.put(entry.getKey(), advance(entry.getKey(), last, document, visible));
             }
         }
         var history = new NestOutputHistory(VERSION, next);

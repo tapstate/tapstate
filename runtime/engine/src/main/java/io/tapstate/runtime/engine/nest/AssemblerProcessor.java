@@ -690,7 +690,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 document = rows.getFirst();
             }
         }
-        var change = history(assembly).emit(document, visible);
+        var change = history(assembly).emit(vertex, document, visible);
         assembly.outputHistory(change.next());
         return change.row();
     }
