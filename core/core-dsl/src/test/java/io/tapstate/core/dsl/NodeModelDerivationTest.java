@@ -25,6 +25,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class NodeModelDerivationTest {
     @Test
+    void scriptCasesSerializeInDeclarationOrderAfterRestoringEvidence() {
+        var observations = new java.util.LinkedHashMap<JsNodeModel.Case, NodeModelEvidence.ScriptExit>();
+        var emitted = new NodeModelEvidence.ScriptExit(1, 1, null, null);
+        observations.put(JsNodeModel.Case.DELETE, emitted);
+        observations.put(JsNodeModel.Case.UPDATE, emitted);
+        observations.put(JsNodeModel.Case.INSERT, emitted);
+
+        var evidence = new NodeModelEvidence(Map.of(), List.of(), null, Map.of("script", observations));
+        assertThat(evidence.scripts().get("script").keySet())
+                .containsExactly(JsNodeModel.Case.INSERT, JsNodeModel.Case.UPDATE, JsNodeModel.Case.DELETE);
+    }
+
+    @Test
     void streamFingerprintsPreserveInputOrderGroupingAndQualifiedBindingPrecedence() {
         var columns = NodeColumns.known(Map.of("id", "INT64 NOT NULL"));
         var orders = new NodeModelDerivation.SourceNode("a.orders", "a", "crm", "orders", "orders", columns);
