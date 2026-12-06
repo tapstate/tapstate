@@ -151,15 +151,15 @@ class SchemaGeneratorTest {
     }
 
     @Test
-    void fromClauseIsAListOrAnAliasMapOfReferences() {
+    void transformInputsAcceptTheSameFlowFormsAsServeAndAlsoAliasMaps() {
         Json.Obj defs = (Json.Obj) generator.generateTree().get("$defs");
 
         Json.Obj fromClause = (Json.Obj) defs.get("FromClause");
         Json.Arr oneOf = (Json.Arr) fromClause.get("oneOf");
+        Json.Obj serveProperties = (Json.Obj) ((Json.Obj) defs.get("ServeBlock.Inline")).get("properties");
+        Json.Obj serveFrom = (Json.Obj) serveProperties.get("from");
         assertThat(oneOf.items()).containsExactly(
-                new Json.Obj(List.of(
-                        new Json.Entry("type", new Json.Str("array")),
-                        new Json.Entry("items", Json.ref("FromRef")))),
+                new Json.Obj(List.of(new Json.Entry("oneOf", serveFrom.get("oneOf")))),
                 new Json.Obj(List.of(
                         new Json.Entry("type", new Json.Str("object")),
                         new Json.Entry("additionalProperties", Json.ref("FromRef")))));

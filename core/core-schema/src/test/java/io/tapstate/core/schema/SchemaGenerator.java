@@ -3,7 +3,6 @@ package io.tapstate.core.schema;
 import io.tapstate.core.model.Doc;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.FromClause;
-import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.SyncElement;
@@ -412,11 +411,12 @@ final class SchemaGenerator {
     private Json.Obj componentTypeSchema(RecordComponent component) {
         // A serve block uses flow wiring. CanonicalWriter emits one reference as a
         // scalar and several as a list. Alias maps belong to Nest and Join steps.
-        boolean serveInput = ServeBlock.class.isAssignableFrom(component.getDeclaringRecord())
-                && component.getType() == FromClause.class;
-        if (serveInput || component.isAnnotationPresent(YamlScalarOrList.class)) {
-            Type itemType = serveInput ? FromRef.class
-                    : ((ParameterizedType) component.getGenericType()).getActualTypeArguments()[0];
+        if (ServeBlock.class.isAssignableFrom(component.getDeclaringRecord())
+                && component.getType() == FromClause.class) {
+            return valueSchemaFor(FromClause.Flow.class);
+        }
+        if (component.isAnnotationPresent(YamlScalarOrList.class)) {
+            Type itemType = ((ParameterizedType) component.getGenericType()).getActualTypeArguments()[0];
             Json.Obj item = typeSchema(itemType);
             Json.Obj array = new Json.Obj(List.of(
                     new Json.Entry("type", new Json.Str("array")),
@@ -491,7 +491,7 @@ final class SchemaGenerator {
     private Json.Obj formSchema(Class<?> type, YamlForm.Form form) {
         return switch (form) {
             // The record wraps a single value; the YAML form is that value's own schema.
-            case UNWRAP -> typeSchema(type.getRecordComponents()[0].getGenericType());
+            case UNWRAP -> componentTypeSchema(type.getRecordComponents()[0]);
             case FALSE -> new Json.Obj(List.of(new Json.Entry("const", new Json.Bool(false))));
         };
     }
