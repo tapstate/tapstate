@@ -18,9 +18,9 @@ transforms:
           path: items
           key: [id]
           trackKeyChanges: true
-  - { id: numbered, from: assembled, type: map, fields: { order_no: "$id" } }
+  - { id: numbered, from: [assembled], type: map, fields: { order_no: "$id" } }
 serve:
-  from: numbered
+  from: [numbered]
   sync:
     - id: live
       source: tgt_mongo
