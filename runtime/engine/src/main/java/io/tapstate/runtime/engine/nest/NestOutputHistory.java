@@ -154,9 +154,7 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
         return new NestOutputHistory(VERSION, initial);
     }
 
-    private static Last advance(OutputTarget target, Last last, Envelope document, boolean visible) {
-        var positions = new LinkedHashMap<>(last.positions());
-        SettledPositions.fold(positions, document.positions());
+    private static Last advance(OutputTarget target, Map<String, ChainPosition> positions, Envelope document, boolean visible) {
         var values = visible ? values(target, document.src(), document.after()) : Map.<String, Object>of();
         return new Last(visible, values, positions);
     }
@@ -165,21 +163,28 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
 
     /** Direct destinations share the assembled row. Preserve the union of their previous key images. */
     Change emit(NestVertex vertex, Envelope document, boolean visible) {
+        var first = outputs.entrySet().iterator().next();
+        var previous = first.getValue();
+        var positions = new LinkedHashMap<>(previous.positions());
+        SettledPositions.fold(positions, document.positions());
         Map<String, Object> before;
         Map<OutputTarget, Last> next;
         if (outputs.size() == 1) {
-            var entry = outputs.entrySet().iterator().next();
-            before = entry.getValue().values();
-            next = Map.of(entry.getKey(), advance(entry.getKey(), entry.getValue(), document, visible));
+            before = previous.values();
+            next = Map.of(first.getKey(), advance(first.getKey(), positions, document, visible));
         } else {
             before = new LinkedHashMap<>();
             next = new LinkedHashMap<>();
             // All writers receive one operation and one before image. A partial cutover or
             // conflicting identities cannot be resolved by choosing the last map entry.
-            boolean wasVisible = outputs.values().iterator().next().visible();
+            // Compare the old vectors, since folding in the new event can hide a gap.
+            // Share the new immutable vector across all writers.
+            var shared = Map.copyOf(positions);
             for (var entry : outputs.entrySet()) {
                 var last = entry.getValue();
-                if (last.visible() != wasVisible) throw RootMoveAcks.unconfirmed(vertex);
+                if (last.visible() != previous.visible() || !last.positions().equals(previous.positions())) {
+                    throw RootMoveAcks.unconfirmed(vertex);
+                }
                 for (var field : last.values().entrySet()) {
                     String name = field.getKey();
                     if (before.containsKey(name) && !Objects.equals(before.get(name), field.getValue())) {
@@ -187,7 +192,7 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
                     }
                     before.put(name, field.getValue());
                 }
-                next.put(entry.getKey(), advance(entry.getKey(), last, document, visible));
+                next.put(entry.getKey(), advance(entry.getKey(), shared, document, visible));
             }
         }
         var history = new NestOutputHistory(VERSION, next);

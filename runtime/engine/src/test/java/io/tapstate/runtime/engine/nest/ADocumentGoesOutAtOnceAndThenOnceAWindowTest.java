@@ -193,19 +193,22 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-    void aSharedDeleteCannotCombineContradictoryTargetHistories(boolean peerVisible) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({"C2,1,original", ",1,original", "C1,2,original", "C1,1,different"})
+    void aSharedDeleteCannotCombineContradictoryTargetHistories(String peerId, long sequence, String token)
+            throws Exception {
         var byName = new NestBinding.OutputTarget("names", "people", "name-origin",
                 List.of("name"), List.of("customer_id"));
         var byId = new NestBinding.OutputTarget("ids", "customers", "id-origin", List.of("customer_id"), List.of());
         var destinations = List.of(byName, byId);
-        feed(throttled(0).withOutputTargets(destinations), ROOT_ROWS, customer(1, "C1", "100"));
+        feed(throttled(0).withOutputTargets(destinations), ROOT_ROWS, customer(1, "C1", "100")
+                .withPositions(Map.of("customer", new ChainPosition(at(1), "original"))));
 
         var key = List.of("C1");
         var root = store.load(key);
         var original = root.outputHistory().outputs().get(byName);
-        var peer = new NestOutputHistory.Last(peerVisible, peerVisible ? Map.of("customer_id", "C2") : Map.of(),
-                original.positions());
+        assertThat(original.positions()).containsEntry("customer", new ChainPosition(at(1), "original"));
+        var peer = new NestOutputHistory.Last(peerId != null, peerId == null ? Map.of() : Map.of("customer_id", peerId),
+                Map.of("customer", new ChainPosition(at(sequence), token)));
         var inconsistent = new NestOutputHistory(1, Map.of(byName, original, byId, peer));
         root.outputHistory(inconsistent);
         try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(StateWaveSize.encode(root)))) {
