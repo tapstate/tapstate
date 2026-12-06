@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.control.core.DraftNodeModels;
+import io.tapstate.control.core.PipelineDraftCompiler;
 import io.tapstate.control.core.PipelineDraftCompiler.ModelBranch;
 import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.core.common.TapstateException;
@@ -36,10 +37,18 @@ record DraftPreviewModels(List<DraftNodeModels.Item> outputs, Map<String, List<S
         List<String> viewKey = null;
         if (selected.serve() instanceof ServeBlock.Inline serve && serve.from() instanceof FromClause.Flow flow) {
             // Both Wizard and DAG compile the authored sync identity into the chosen sync element.
-            if (!outputId.equals(selection.nodeId())) throw refused("draft node and preview target differ");
+            if (selection.candidateViewId() != null || !outputId.equals(selection.nodeId())) {
+                throw refused("draft node and preview target differ");
+            }
             refs = flow.refs();
             rename = serve.sync().getFirst().rename();
         } else if (selected.view() instanceof ViewBlock.Inline view) {
+            boolean matches = selection.candidateViewId() == null
+                    ? PipelineDraftCompiler.matchesViewNode(draft, selection.nodeId(), outputId)
+                    : selection.candidateViewId().equals(outputId);
+            if (!matches || !outputId.equals(view.id())) {
+                throw refused("draft node and preview view differ");
+            }
             refs = List.of(view.from());
             viewKey = List.of(view.primaryKey());
         } else {

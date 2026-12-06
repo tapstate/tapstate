@@ -4,6 +4,8 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.core.dsl.EditStreamCache;
+import io.tapstate.core.dsl.NodeModelDerivation.StreamOutput;
 import io.tapstate.core.dsl.NodeModelEvidence;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.SourceResource;
@@ -39,9 +41,12 @@ final class DraftModelInputs implements ArtifactStore {
     private final Map<String, Optional<SourceModel>> models = new HashMap<>();
     private final Map<String, Map<String, SourceTable>> tables = new HashMap<>();
     private final Map<List<String>, String> physical = new HashMap<>();
-    record Materialized(TargetTable table, NodeModelEvidence evidence) {}
+    record Materialized(TargetTable table, StreamOutput output) {}
 
     private final Map<List<String>, Materialized> materialized = new HashMap<>();
+    private final Map<List<String>, Materialized> assemblies = new HashMap<>();
+    final DraftModelCheckpoints<DraftStreamState.Restored> checkpoints = new DraftModelCheckpoints<>(DraftStreamState::restore);
+    final EditStreamCache<StreamOutput> stages = new EditStreamCache<>();
     private final Optional<String> managedSource;
 
     DraftModelInputs(ArtifactStore artifacts, SchemaStore schemas) {
@@ -61,12 +66,17 @@ final class DraftModelInputs implements ArtifactStore {
     }
 
     SourceTable table(String id, String name) {
-        return tables.computeIfAbsent(id, sourceId -> {
-            var index = new LinkedHashMap<String, SourceTable>();
-            get(sourceId).filter(SourceResource.class::isInstance).map(SourceResource.class::cast).map(this::model)
-                    .ifPresent(model -> model.tables().forEach(table -> index.putIfAbsent(table.name(), table)));
-            return index;
-        }).get(name);
+        var source = get(id).filter(SourceResource.class::isInstance).map(SourceResource.class::cast).orElse(null);
+        var model = source == null ? null : model(source);
+        return model == null ? null : tableIndex(source.id(), model).get(name);
+    }
+
+    private Map<String, SourceTable> tableIndex(String sourceId, SourceModel model) {
+        return tables.computeIfAbsent(sourceId, ignored -> TargetModelResolver.tablesByName(model));
+    }
+
+    SourceTableSelection.Names outputNames(SourceResource source, SourceModel model) {
+        return SourceTableSelection.forIndexedOutputNames(source, model == null ? null : tableIndex(source.id(), model).keySet());
     }
 
     String physicalFingerprint(String source, String name) {
@@ -85,6 +95,15 @@ final class DraftModelInputs implements ArtifactStore {
     /** A downstream target rename can reuse the exact producer model already calculated in this edit. */
     Materialized materialize(String fingerprint, String stream, java.util.function.Supplier<Materialized> derive) {
         return materialized.computeIfAbsent(List.of(fingerprint, stream), ignored -> derive.get());
+    }
+
+    Materialized assembly(String fingerprint, String stream, java.util.function.Supplier<Materialized> derive) {
+        return assemblies.computeIfAbsent(List.of(fingerprint, stream), ignored -> derive.get());
+    }
+
+    String stageJson(String fingerprint, String stream, boolean assembly) {
+        var stage = materialized.get(List.of(fingerprint, stream));
+        return DraftStreamState.encode(stage.output(), assembly ? stage.table() : null);
     }
 
     static String render(TargetTable table, NodeModelEvidence evidence, String physicalFingerprint, List<String> sourceTables) {

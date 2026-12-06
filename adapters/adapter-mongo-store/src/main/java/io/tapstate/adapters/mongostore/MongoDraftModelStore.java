@@ -279,7 +279,16 @@ final class MongoDraftModelStore implements DraftModelStore {
             }
             if (!date.isEmpty()) rows.updateMany(session, new Document("_id", new Document("$in", date)),
                     new Document("$currentDate", new Document("completedAt", true)));
-            if (!remove.isEmpty()) rows.deleteMany(session, new Document("_id", new Document("$in", remove)));
+            if (!remove.isEmpty()) {
+                // Native CACHE already serializes metadata writes on its admission fence. In the legacy
+                // store, writing the observed heads makes a concurrent generation change retry the sweep.
+                if (legacy != null) {
+                    var heads = remove.stream().map(key -> scope("editHead", key.getString("pipeline"))).distinct().toList();
+                    rows.updateMany(session, new Document("_id", new Document("$in", heads)),
+                            new Document("$inc", new Document("cleanupPage", 1L)));
+                }
+                rows.deleteMany(session, new Document("_id", new Document("$in", remove)));
+            }
             return null;
         });
         return page.next();
@@ -294,7 +303,7 @@ final class MongoDraftModelStore implements DraftModelStore {
                 .append("leaseUntil", next.leaseUntil() == null ? null : Date.from(next.leaseUntil()));
         return replace(previousVersion == null ? null : new Document("_id", key).append("version", previousVersion.toString()),
                 row, session -> {
-                    if (current(session, pipeline).filter(generation::equals).isEmpty()) return false;
+                    if (!admitProgress(session, pipeline, generation)) return false;
                     if (next.phase() == Phase.READY) {
                         var query = new Document("_id", key(pipeline, next.modelId())).append("editModel.input", next.inputFingerprint())
                                 .append("editModel.node", next.output().node()).append("editModel.stream", next.output().stream())
@@ -307,6 +316,15 @@ final class MongoDraftModelStore implements DraftModelStore {
                     }
                     return true;
                 });
+    }
+
+    private boolean admitProgress(ClientSession session, String pipeline, Refresh generation) {
+        if (cache != null) return current(session, pipeline).filter(generation::equals).isPresent();
+        // Legacy snapshot reads cannot conflict with a concurrent begin or retire. Take the
+        // same head write as cleanup, but only if this exact generation still owns the slot.
+        var head = new Document("_id", scope("editHead", pipeline)).append("revision", generation.revision())
+                .append("generation", generation.generation().toString()).append("plan", generation.planFingerprint());
+        return rows.updateOne(session, head, new Document("$inc", new Document("cleanupPage", 1L))).getMatchedCount() == 1;
     }
 
     private boolean replace(Document compare, Document row, Function<ClientSession, Boolean> admitted) {
@@ -368,7 +386,7 @@ final class MongoDraftModelStore implements DraftModelStore {
             for (var row : result) {
                 if (row.modelId() != null) keys.put(key(pipeline, row.modelId()), row.modelId());
             }
-            var models = lookup(session, pipeline, keys, null, (id, row) -> decode(pipeline, id, row));
+            var models = lookup(session, pipeline, keys, "editModel", new Document("editStageV1", 0), (id, row) -> decode(pipeline, id, row));
             if (keys.size() != models.size()) throw invalid(pipeline);
             return Optional.of(new ReadView(generation, head.sealed(), result, models));
         });
@@ -421,16 +439,17 @@ final class MongoDraftModelStore implements DraftModelStore {
         var work = new Document("attempt", attempt.toString()).append("until",
                 new Document("$add", List.of("$$NOW", lease.toMillis())));
         var set = new Document("calculation", new Document("$cond", List.of(available, work, "$calculation")));
-        set.append("editRevision", new Document("$cond", List.of(available, revision, "$editRevision")));
+        // A newer request can reuse the immutable model before its generation head is installed.
+        set.append("editRevision", new Document("$max", List.of("$editRevision", revision)));
         var projection = new Document("editModel.rule", 1).append("calculation", 1).append("cacheScope", 1);
         try {
             return access(true, session -> {
-                var head = current(session, pipelineId).orElse(null);
-                if (head != null && (head.revision() > revision || head.retired() && head.revision() == revision)) {
-                    return Claim.SUPERSEDED;
-                }
                 Document row;
                 try {
+                    var head = claimHead(session, pipelineId);
+                    if (head != null && (head.revision() > revision || head.retired() && head.revision() == revision)) {
+                        return Claim.SUPERSEDED;
+                    }
                     row = rows.findOneAndUpdate(session, identity, List.of(new Document("$set", set)),
                             new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER).projection(projection));
                 } catch (com.mongodb.MongoWriteException conflict) {
@@ -443,12 +462,23 @@ final class MongoDraftModelStore implements DraftModelStore {
                 return claimState(pipelineId, attempt, row);
             });
         } catch (ConcurrentInsert race) {
-            return access(false, session -> {
-                var row = rows.find(session, new Document("_id", key(pipelineId, id))).projection(projection).first();
-                // A winning attempt may already have failed and released its slot. The caller can retry.
-                return row == null ? Claim.BUSY : claimState(pipelineId, attempt, row);
-            });
+            // The winner may already have completed or released the model. Retry through admission
+            // before reporting READY so retirement cannot remove a model still stamped with an old revision.
+            return Claim.BUSY;
         }
+    }
+
+    private Refresh claimHead(ClientSession session, String pipeline) {
+        if (cache != null) return current(session, pipeline).orElse(null);
+        // Legacy transactions have no CACHE admission fence. Write the same key as retirement
+        // even for a candidate whose saved generation has not arrived yet.
+        var key = new Document("_id", scope("editHead", pipeline));
+        var previous = rows.findOneAndUpdate(session, key, new Document("$inc", new Document("cleanupPage", 1L)),
+                new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.BEFORE));
+        if (previous != null) return readHead(previous, pipeline).refresh();
+        // The temporary lock must never become a visible generation.
+        rows.deleteOne(session, key);
+        return null;
     }
 
     private static Document missing(String field) {
@@ -472,8 +502,28 @@ final class MongoDraftModelStore implements DraftModelStore {
         return filter;
     }
 
+    @Override public boolean renew(String pipeline, String id, UUID attempt, java.time.Duration lease) {
+        if (lease.toMillis() < 1) throw new IllegalArgumentException("positive model lease required");
+        var until = new Document("$add", List.of("$$NOW", lease.toMillis()));
+        var deadline = new Document("$max", List.of("$calculation.until", until));
+        var update = new Document("$set", new Document("calculation.until", deadline));
+        return access(true, session -> rows.updateOne(session, held(pipeline, id, attempt), List.of(update))
+                .getMatchedCount() == 1);
+    }
+
     @Override public boolean complete(String pipeline, Snapshot model, UUID attempt) {
-        var change = new Document("$set", new Document("editModel", body(model))).append("$unset", new Document("calculation", ""))
+        return complete(pipeline, model, attempt, null);
+    }
+
+    @Override public boolean complete(String pipeline, Snapshot model, UUID attempt, String stateJson) {
+        var values = new Document("editModel", body(model));
+        int available = publicationBudget(pipeline, model);
+        // A checkpoint is expendable. Reserve its BSON field overhead before adding the payload.
+        if (stateJson != null && (long) stateJson.length() * 3 + STAGE_OVERHEAD <= available
+                && ((long) model.modelJson().length() + stateJson.length()) * 3 < 15L * 1024 * 1024) {
+            values.append("editStageV1", stateJson);
+        }
+        var change = new Document("$set", values).append("$unset", new Document("calculation", ""))
                 .append("$currentDate", new Document("completedAt", true));
         return access(true, session -> rows.updateOne(session, held(pipeline, model.modelId(), attempt), change).getMatchedCount() == 1);
     }
@@ -482,7 +532,26 @@ final class MongoDraftModelStore implements DraftModelStore {
         return access(true, session -> rows.deleteOne(session, held(pipeline, id, attempt)).getDeletedCount() == 1);
     }
 
+    private static final int STAGE_OVERHEAD = MongoConnectionDiagnostic.bsonSize(new Document("editStageV1", ""))
+            - MongoConnectionDiagnostic.bsonSize(new Document());
+
+    // Include the fields added by READY before accepting a snapshot that later reads will reuse.
+    // Size only the metadata on the common path. BSON strings need at most three bytes per UTF-16 unit.
+    private int publicationBudget(String pipeline, Snapshot model) {
+        var envelope = new Document("_id", key(pipeline, model.modelId()))
+                .append("editModel", body(model).append("model", ""))
+                .append("completedAt", new Date()).append("editRevision", 1L)
+                .append("lastPublication", new UUID(0, 0).toString());
+        int remaining = 16 * 1024 * 1024 - MongoConnectionDiagnostic.bsonSize(cache == null ? envelope : cache.stamp(envelope));
+        long upper = (long) model.modelJson().length() * 3;
+        if (upper <= remaining) return remaining - (int) upper;
+        int bytes = model.modelJson().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        if (bytes > remaining) throw new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", pipeline), null);
+        return remaining - bytes;
+    }
+
     @Override public void put(String pipelineId, Snapshot model) {
+        publicationBudget(pipelineId, model);
         Document key = key(pipelineId, model.modelId());
         var body = body(model);
         var expected = new Document("_id", key).append("editModel", body);
@@ -523,28 +592,34 @@ final class MongoDraftModelStore implements DraftModelStore {
     }
 
     @Override public Set<String> existing(String pipelineId, Set<String> modelIds) {
-        return lookup(pipelineId, modelIds, new Document("_id", 1).append("cacheScope", 1), (id, row) -> id).keySet();
+        return lookup(pipelineId, modelIds, "editModel", new Document("_id", 1).append("cacheScope", 1), (id, row) -> id).keySet();
     }
 
     @Override public Map<String, Snapshot> get(String pipelineId, Set<String> modelIds) {
-        return lookup(pipelineId, modelIds, null, (id, row) -> decode(pipelineId, id, row));
+        return lookup(pipelineId, modelIds, "editModel", new Document("editStageV1", 0), (id, row) -> decode(pipelineId, id, row));
     }
 
-    private <T> Map<String, T> lookup(String pipelineId, Set<String> modelIds, Document projection,
+    @Override public Map<String, SavedStage> stages(String pipelineId, Set<String> modelIds) {
+        var projection = new Document("cacheScope", 1).append("editStageV1", 1).append("editModel.model", 1);
+        return lookup(pipelineId, modelIds, "editStageV1", projection, (id, row) ->
+                new SavedStage(row.get("editModel", Document.class).getString("model"), row.getString("editStageV1")));
+    }
+
+    private <T> Map<String, T> lookup(String pipelineId, Set<String> modelIds, String field, Document projection,
             java.util.function.BiFunction<String, Document, T> decode) {
         if (modelIds.isEmpty()) return Map.of();
         var requested = new LinkedHashMap<Document, String>();
         for (String id : modelIds) requested.put(key(pipelineId, id), id);
-        return access(false, session -> lookup(session, pipelineId, requested, projection, decode));
+        return access(false, session -> lookup(session, pipelineId, requested, field, projection, decode));
     }
 
     private <T> Map<String, T> lookup(ClientSession session, String pipelineId, Map<Document, String> requested,
-            Document projection, java.util.function.BiFunction<String, Document, T> decode) {
+            String field, Document projection, java.util.function.BiFunction<String, Document, T> decode) {
         var result = new LinkedHashMap<String, T>();
         var keys = new ArrayList<>(requested.keySet());
         for (int i = 0; i < keys.size(); i += KEYS_PER_QUERY) {
             List<Document> page = keys.subList(i, Math.min(i + KEYS_PER_QUERY, keys.size()));
-            var filter = new Document("_id", new Document("$in", page)).append("editModel", new Document("$exists", true));
+            var filter = new Document("_id", new Document("$in", page)).append(field, new Document("$exists", true));
             try (var cursor = rows.find(session, filter).projection(projection).batchSize(64).iterator()) {
                 while (cursor.hasNext()) {
                     var row = cursor.next();

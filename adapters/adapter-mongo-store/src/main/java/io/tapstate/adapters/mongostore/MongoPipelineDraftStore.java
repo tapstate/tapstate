@@ -49,8 +49,16 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
     private final MongoCollection<Document> drafts;
     private final MongoCollection<Document> artifacts;
 
+    private final ModelWatchTiming watchTiming;
+
     public MongoPipelineDraftStore(MongoClient client, MongoCollection<Document> drafts,
             MongoCollection<Document> artifacts) {
+        this(client, drafts, artifacts, ModelWatchTiming.DEFAULT);
+    }
+
+    MongoPipelineDraftStore(MongoClient client, MongoCollection<Document> drafts,
+            MongoCollection<Document> artifacts, ModelWatchTiming watchTiming) {
+        this.watchTiming = watchTiming;
         this.client = Objects.requireNonNull(client, "client");
         this.drafts = Objects.requireNonNull(drafts, "drafts");
         this.artifacts = Objects.requireNonNull(artifacts, "artifacts");
@@ -63,8 +71,12 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                 .map(row -> tombstoneRevision(row, id)));
     }
 
+    @Override public io.tapstate.spi.store.SchemaStore.PublicationFeed watchSourceDefinitions() {
+        return MongoSchemaPublicationFeed.definitions(artifacts, watchTiming);
+    }
+
     @Override public RevisionFeed watchRevisions() {
-        return new MongoDraftRevisionFeed(drafts);
+        return new MongoDraftRevisionFeed(drafts, watchTiming);
     }
 
     @Override

@@ -97,7 +97,14 @@ public final class MongoSchemaStore implements SchemaStore {
 
     private final MongoCollection<Document> collection;
 
+    private final ModelWatchTiming watchTiming;
+
     public MongoSchemaStore(MongoCollection<Document> collection) {
+        this(collection, ModelWatchTiming.DEFAULT);
+    }
+
+    MongoSchemaStore(MongoCollection<Document> collection, ModelWatchTiming watchTiming) {
+        this.watchTiming = watchTiming;
         this.collection = Objects.requireNonNull(collection, "collection");
     }
 
@@ -113,7 +120,7 @@ public final class MongoSchemaStore implements SchemaStore {
     private static final char SEPARATOR = '.';
 
     @Override public PublicationFeed watchPublications() {
-        return new MongoSchemaPublicationFeed(collection, null);
+        return new MongoSchemaPublicationFeed(collection, null, watchTiming);
     }
 
     @Override

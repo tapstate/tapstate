@@ -172,7 +172,7 @@ public final class MongoStorePort implements StorePort {
                 SystemCollections.WORKLOAD_CLAIMS.on(database));
         this.desired = new MongoDesiredStore(SystemCollections.PIPELINE_DESIRED.on(database));
         this.catalog = new MongoCatalogStore(SystemCollections.CONNECTIONS.on(database));
-        this.schemas = new MongoSchemaStore(SystemCollections.SOURCE_SCHEMAS.on(database));
+        this.schemas = new MongoSchemaStore(SystemCollections.SOURCE_SCHEMAS.on(database), connection.modelWatchTiming());
         this.connectors = new MongoConnectorRegistry(connection.client(), database);
         this.connectorCatalog = new MongoConnectorCatalogStore(SystemCollections.CONNECTOR_CATALOG.on(database));
         this.connectorSpecs = new MongoConnectorSpecStore(SystemCollections.CONNECTOR_SPECS.on(database));
@@ -201,7 +201,8 @@ public final class MongoStorePort implements StorePort {
         this.keyedState = defaultState.state();
         this.nestDeadLetters = defaultState.deadLetters();
         this.drafts = new MongoPipelineDraftStore(connection.client(),
-                SystemCollections.PIPELINE_DRAFTS.on(database), SystemCollections.ARTIFACTS.on(database));
+                SystemCollections.PIPELINE_DRAFTS.on(database), SystemCollections.ARTIFACTS.on(database),
+                connection.modelWatchTiming());
     }
 
     static String requireOperatorStateDatabase(String name, String controlDatabase) {

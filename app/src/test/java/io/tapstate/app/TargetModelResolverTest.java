@@ -68,6 +68,25 @@ class TargetModelResolverTest {
     }
 
     @Test
+    void restoringAnEditKeepsInterleavedUnavailableAndCompositeKeysInDiscoveryOrder() {
+        var ordered = List.of("tenant", "external");
+        var table = new SourceTable("orders", List.of(new SourceField("tenant", "int", TapstateType.INT64),
+                new SourceField("external", "varchar", TapstateType.STRING)), List.of(), List.of(
+                new SourceIndex("unknown_tenant", List.of("tenant"), true),
+                new SourceIndex("verified", ordered, true),
+                new SourceIndex("unknown_external", List.of("external"), true)), null, List.of(ordered));
+        var input = new NodeModelDerivation.SourceNode("orders", "sales", "sales", "orders", "orders",
+                NodeColumns.known(SourceSchemaCopy.columnsOf(table)));
+        var output = TargetModelResolver.capturedSourceOutput(input, table);
+        var model = DraftModelInputs.render(TargetModelResolver.toTargetTable(table), output.evidence(), "shape", List.of("sales.orders"));
+        var saved = new io.tapstate.spi.store.DraftModelStore.SavedStage(model, DraftStreamState.encode(output, null));
+        var restored = DraftStreamState.restore(saved);
+        assertThat(restored.evidence()).isEqualTo(output.evidence());
+        assertThat(restored.evidence().identities()).extracting(key -> key.matches(ordered)).containsExactly(false, true, false);
+        assertThat(restored.columns()).isEqualTo(output.columns());
+    }
+
+    @Test
     void aSecondaryIdentityRequiresAnObservationOnTheCurrentDiscovery() {
         var ordered = List.of("tenant", "external");
         var fields = List.of(new SourceField("tenant", "int", TapstateType.INT64),

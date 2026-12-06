@@ -12,6 +12,7 @@ import io.tapstate.adapters.transform.UnwindSpec;
 import io.tapstate.control.core.PipelineWriteTargets;
 import io.tapstate.control.core.PipelineOutputNames;
 import io.tapstate.control.core.DraftModelRefresh.PlannedOutput;
+import io.tapstate.control.core.DraftModelRefresh.StageCheckpoint;
 import io.tapstate.control.core.PipelineDraftCompiler.ModelBranch;
 import io.tapstate.spi.store.DraftModelStore.Output;
 import io.tapstate.core.common.JsonWriter;
@@ -19,8 +20,8 @@ import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.dsl.PipelineInputs;
 import io.tapstate.core.dsl.KeyProjection;
 import io.tapstate.core.dsl.NodeColumns;
-import io.tapstate.core.dsl.NodeModelDerivation;
 import io.tapstate.core.dsl.NodeModelEvidence;
+import io.tapstate.core.dsl.NodeModelDerivation;
 import io.tapstate.core.dsl.aggregate.AggregateStepSpec;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
@@ -674,20 +675,35 @@ final class StoreBackedDagSource implements DagSource {
         var streams = new LinkedHashSet<String>();
         for (var ref : branch.outputs()) graph.collect(ref, streams, new HashSet<>());
         var names = outputModelsWithoutColumns(pipeline, graph.vertices, streams);
-        streams = new LinkedHashSet<>(landing(pipeline.id(), streams, names, graph.forwardedStreams));
+        var landedBy = new LinkedHashMap<String, List<String>>();
+        streams = new LinkedHashSet<>(landing(pipeline.id(), streams, names, graph.forwardedStreams, landedBy));
         var renamed = TargetModelResolver.renameAll(names, streams, branch.rename(),
                 sourceIdByTable(pipeline, graph.vertices, graph.assemblies));
         var sources = capturedSources(graph.vertices, ignored -> null);
         var bindings = Set.copyOf(pipeline.sourceBindings());
         var edit = NodeModelDerivation.prepareEdit(pipeline, sources, bindings);
-        var lineage = edit.streamDependencies(branch.outputs());
-        var streamModels = edit.evidenceStreams();
+        var lineage = edit.streamPaths(branch.outputs());
+        // A second disconnected use of a connection can change a compiler-generated
+        // binding. Only qualified streams need the binding to disambiguate inputs.
+        Function<String, String> producerName = id -> {
+            var source = graph.vertices.get(id);
+            return source == null ? id : draftSourceName(source);
+        };
+        var terminals = edit.projectedInputs(branch.outputs(), producerName);
         var fingerprints = new HashMap<String, String>();
         var logical = new HashMap<String, String>();
+        var flowInputs = new HashMap<String, Function<Set<String>, List<List<String>>>>();
         var js = new HashSet<String>();
         for (Step step : pipeline.transforms()) {
+            Step definition = step;
+            if (step instanceof Step.Inline inline && inline.from() instanceof FromClause.Flow flow) {
+                flowInputs.put(step.id(), edit.projectedInputs(flow.refs(), producerName));
+                // Hash the body once, including large scripts; the per-stream wiring is added below.
+                definition = Step.inline(step.id(), FromClause.list(FromRef.literal("input")), inline.body(),
+                        inline.execution(), inline.experimental());
+            }
             var isolated = new PipelineResource(pipeline.id(), null, List.of(io.tapstate.core.model.SourceRef.bare("input")),
-                    List.of(step), null, null, null, null);
+                    List.of(definition), null, null, null, null);
             String stepHash = CanonicalHash.of(isolated);
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest
                     && nest.root().embed() != null) {
@@ -700,68 +716,144 @@ final class StoreBackedDagSource implements DagSource {
             logical.put(step.id(), stepHash);
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Js) js.add(step.id());
         }
-        var result = new ArrayList<PlannedOutput>();
-        for (var entry : renamed.entrySet()) {
-            String stream = entry.getKey();
-            var output = new Output(node, entry.getValue().name(), stream);
-            if (requestedTable != null && !requestedTable.equals(output.table())) continue;
-            var dependencies = lineage.apply(stream);
+        Function<String, DraftRoute> route = stream -> {
+            var path = lineage.apply(stream);
+            var dependencies = path.dependencies();
             var sourceTables = new ArrayList<String>();
             var physical = new java.util.TreeMap<String, String>();
-            var statements = new java.util.TreeMap<String, String>();
+            var statements = new java.util.TreeMap<String, Object>();
             boolean missing = dependencies.isEmpty();
             SourceVertex origin = null;
             for (String id : dependencies) {
-                if (logical.containsKey(id)) statements.put(id, logical.get(id));
+                if (logical.containsKey(id)) {
+                    var flow = flowInputs.get(id);
+                    statements.put(id, flow == null ? logical.get(id) : List.of(logical.get(id), flow.apply(path.inputsTo(id))));
+                }
                 var source = graph.vertices.get(id);
                 if (source == null) continue;
                 if (source.stream().equals(stream)) origin = source;
                 String table = SourceSchemaCopy.nodeId(source.artifactId(), source.table());
                 sourceTables.add(table);
                 String identity = fingerprints.computeIfAbsent(id, key -> inputs.physicalFingerprint(source.artifactId(), source.table()));
-                physical.put(source.sourceId() + "." + source.table(), identity);
+                physical.put(draftSourceName(source), identity);
                 missing |= inputs.table(source.artifactId(), source.table()) == null;
             }
             sourceTables.sort(String::compareTo);
             String physicalId = CanonicalHash.ofText(JsonWriter.write(physical));
             String fingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(physical, statements,
-                    branch.outputs().stream().map(StoreBackedDagSource::referenceOf).toList())));
+                    terminals.apply(path.carriers()))));
             String diagnostic = missing ? "source-model-missing" : !java.util.Collections.disjoint(js, dependencies)
                     ? "js-output-unknown" : null;
             SourceVertex direct = origin;
-            result.add(new PlannedOutput(output, fingerprint, diagnostic, diagnostic != null ? null : () -> {
-                var actual = inputs.materialize(fingerprint, stream, () -> {
+            var restored = new HashMap<String, NodeModelDerivation.StreamOutput>();
+            var assemblyBase = new HashMap<String, DraftModelInputs.Materialized>();
+            String terminalStep = branch.producer() && branch.outputs().size() == 1 && branch.outputs().getFirst() instanceof FromRef.Literal ref
+                    && path.carriers().contains(ref.ref()) && logical.containsKey(ref.ref())
+                    ? ref.ref() : null;
+            var assemblyRows = new DraftAssemblyRows<NodeModelDerivation.StreamOutput>(rows -> {
+                if (path.assembly() != null) {
+                    prepareAssemblyRows(rows, edit, path.assembly(), graph.vertices, inputs, physical, logical, statements);
+                }
+            });
+            var checkpoint = diagnostic == null && !statements.isEmpty()
+                    ? inputs.checkpoints.checkpoint(edit, branch.outputs(), path, stream, physical, statements, (step, saved) -> {
+                        if (saved.assemblyBase() != null && step.equals(path.assembly())) {
+                            var model = new NodeModelDerivation.StreamOutput(assembledColumns(saved.assemblyBase()), saved.evidence());
+                            assemblyBase.put(step, new DraftModelInputs.Materialized(saved.assemblyBase(), model));
+                        } else if (saved.columns() != null) {
+                            restored.put(step, new NodeModelDerivation.StreamOutput(saved.columns(), saved.evidence()));
+                        }
+                    }, terminalStep == null ? null : () -> inputs.stageJson(fingerprint, stream, terminalStep.equals(path.assembly())), assemblyRows::checkpoints) : null;
+            Supplier<DraftModelInputs.Materialized> derive = () -> inputs.materialize(fingerprint, stream, () -> {
                     TargetTable base;
                     NodeModelDerivation.StreamOutput originModel;
+                    String originFingerprint = physicalId;
                     if (direct != null) {
                         var table = inputs.table(direct.artifactId(), direct.table());
                         base = TargetModelResolver.toTargetTable(table);
                         var source = draftEvidenceSource(stream, direct, table);
                         originModel = TargetModelResolver.capturedSourceOutput(source, table);
                     } else {
-                        var assembled = draftAssembly(pipeline, stream, edit.assemblyInputs(stream), graph.vertices, inputs);
+                        var assembly = new java.util.TreeMap<>(statements);
+                        assembly.keySet().removeIf(id -> path.carriers().contains(id) && !id.equals(path.assembly()));
+                        originFingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(physicalId, assembly)));
+                        var assembled = assemblyBase.get(stream);
+                        if (assembled == null) assembled = inputs.assembly(originFingerprint, stream, () ->
+                                draftAssembly(pipeline, stream, edit, graph.vertices, inputs, assemblyRows));
                         base = assembled.table();
-                        originModel = new NodeModelDerivation.StreamOutput(assembledColumns(base), assembled.evidence());
+                        originModel = assembled.output();
                     }
                     var original = declaredOutputColumns(base, originModel.columns());
+                    var streamModels = edit.evidenceStreams(inputs.stages, originFingerprint, logical, restored);
                     var derived = streamModels.inputs(stream,
                             new NodeModelDerivation.StreamOutput(original, originModel.evidence()), terminal);
                     throwResolutionFailures(derived.resolutionFailures());
                     var produced = derived.merged();
                     if (produced == null) throw previewRefused("stream output schema unavailable");
                     var target = targetAfterSteps(base, direct == null, original, produced.columns());
-                    return new DraftModelInputs.Materialized(target == null ? base : target, produced.evidence());
+                    return new DraftModelInputs.Materialized(target == null ? base : target, produced);
                 });
-                var table = actual.table();
-                var target = new TargetTable(output.table(), table.fields(), table.indexes(), table.unwindIdentity());
-                return DraftModelInputs.render(target, actual.evidence(), physicalId, sourceTables);
-            }));
+            return new DraftRoute(stream, fingerprint, physicalId, sourceTables, diagnostic, derive, checkpoint, terminalStep);
+        };
+        var result = new ArrayList<PlannedOutput>();
+        for (var entry : renamed.entrySet()) {
+            var output = new Output(node, entry.getValue().name(), entry.getKey());
+            if (requestedTable != null && !requestedTable.equals(output.table())) continue;
+            var routes = landedBy.getOrDefault(entry.getKey(), List.of(entry.getKey())).stream().map(route).toList();
+            var plan = draftLanding(pipeline.id(), output, routes);
+            if (routes.size() == 1) {
+                var only = routes.getFirst();
+                if (only.checkpoint() != null && only.terminalStep() != null) {
+                    inputs.checkpoints.register(only.terminalStep(), only.stream(), only.fingerprint(), plan.modelId());
+                }
+            }
+            result.add(plan);
         }
         if (renamed.isEmpty() || !unresolved.isEmpty()) {
             String diagnostic = unresolved.isEmpty() ? "unresolved-output" : unresolved.getFirst().code();
             result.add(new PlannedOutput(new Output(node, null, null), CanonicalHash.ofText(diagnostic), diagnostic, null));
         }
         return List.copyOf(result);
+    }
+
+    private record DraftRoute(String stream, String fingerprint, String physicalId, List<String> sources,
+            String diagnostic, Supplier<DraftModelInputs.Materialized> derive, StageCheckpoint checkpoint, String terminalStep) {}
+
+    private static PlannedOutput draftLanding(String pipeline, Output output, List<DraftRoute> routes) {
+        var first = routes.getFirst();
+        boolean single = routes.size() == 1;
+        String fingerprint = single ? first.fingerprint() : CanonicalHash.ofText(JsonWriter.write(
+                routes.stream().map(route -> List.of(route.stream(), route.fingerprint())).toList()));
+        for (var route : routes) {
+            if (route.diagnostic() != null) return new PlannedOutput(output, fingerprint, route.diagnostic(), null);
+        }
+        var checkpoint = single ? first.checkpoint() : DraftModelCheckpoints.combine(
+                routes.stream().map(DraftRoute::checkpoint).filter(Objects::nonNull).toList());
+        return new PlannedOutput(output, fingerprint, null, () -> {
+            var initial = first.derive().get();
+            var table = initial.table();
+            var evidence = new LinkedHashMap<String, NodeModelDerivation.StreamOutput>();
+            evidence.put(first.stream(), initial.output());
+            for (int i = 1; i < routes.size(); i++) {
+                var route = routes.get(i);
+                var model = route.derive().get();
+                var next = model.table();
+                evidence.put(route.stream(), model.output());
+                requireSameLanding(pipeline, output.stream(), route.stream(), first.stream(), table, next);
+                table = mergeLandingTargets(table, next);
+            }
+            String physical = single ? first.physicalId() : CanonicalHash.ofText(JsonWriter.write(
+                    routes.stream().map(DraftRoute::physicalId).toList()));
+            var sources = single ? first.sources() : routes.stream().flatMap(route -> route.sources().stream()).distinct().sorted().toList();
+            var target = new TargetTable(output.table(), table.fields(), table.indexes(), table.unwindIdentity());
+            var merged = single ? initial.output() : new NodeModelDerivation.StreamEvidenceResult(evidence, List.of()).merged();
+            return DraftModelInputs.render(target, merged.evidence(), physical, sources);
+        }, List.of(), checkpoint);
+    }
+
+    private static String draftSourceName(SourceVertex source) {
+        String name = source.stream().equals(source.table()) ? source.artifactId() : source.sourceId();
+        return name + "." + source.table();
     }
 
     private static boolean hasVisibleRollup(List<io.tapstate.core.model.Embed> embeds) {
@@ -775,9 +867,38 @@ final class StoreBackedDagSource implements DagSource {
                 source.stream(), NodeColumns.known(SourceSchemaCopy.columnsOf(table)));
     }
 
+    private void prepareAssemblyRows(DraftAssemblyRows<NodeModelDerivation.StreamOutput> rows, NodeModelDerivation.EditGraph edit,
+            String assembly, Map<String, SourceVertex> vertices, DraftModelInputs inputs, Map<String, String> physical,
+            Map<String, String> logical, Map<String, Object> statements) {
+        var restored = new HashMap<String, NodeModelDerivation.StreamOutput>();
+        edit.assemblyRowInputs(assembly).forEach((step, key) -> {
+            var source = vertices.get(key);
+            String name = draftSourceName(source);
+            var singleton = Map.of(name, physical.get(name));
+            String fingerprint = CanonicalHash.ofText(JsonWriter.write(singleton));
+            var output = List.<FromRef>of(FromRef.literal(step));
+            var boundary = inputs.checkpoints.checkpoint(edit, output, edit.streamPaths(output).apply(source.stream()),
+                    source.stream(), singleton, statements, (id, saved) -> {
+                        if (saved.columns() != null) restored.put(id, new NodeModelDerivation.StreamOutput(saved.columns(), saved.evidence()));
+                    }, null);
+            rows.add(step, boundary, () -> {
+                var table = inputs.table(source.artifactId(), source.table());
+                var base = TargetModelResolver.capturedSourceOutput(draftEvidenceSource(key, source, table), table);
+                var origin = declaredOutputColumns(TargetModelResolver.toTargetTable(table), base.columns());
+                var models = edit.evidenceStreams(inputs.stages, fingerprint, logical, restored);
+                var result = models.inputs(source.stream(), new NodeModelDerivation.StreamOutput(origin, base.evidence()), new FromClause.Flow(output));
+                throwResolutionFailures(result.resolutionFailures());
+                var model = result.merged();
+                return model == null || !model.columns().known() ? null :
+                        new NodeModelDerivation.StreamOutput(model.columns().withoutStorageDeclarations(), model.evidence());
+            });
+        });
+    }
+
     /** An assembly consumes all of its own inputs. Subsequent row-wise steps run in the selected stream walk. */
-    private DraftModelInputs.Materialized draftAssembly(PipelineResource pipeline, String stream, Set<String> ancestors,
-            Map<String, SourceVertex> vertices, DraftModelInputs inputs) {
+    private DraftModelInputs.Materialized draftAssembly(PipelineResource pipeline, String stream, NodeModelDerivation.EditGraph edit,
+            Map<String, SourceVertex> vertices, DraftModelInputs inputs, DraftAssemblyRows<NodeModelDerivation.StreamOutput> rows) {
+        var ancestors = edit.assemblyInputs(stream);
         var selected = new LinkedHashMap<>(vertices);
         selected.keySet().retainAll(ancestors);
         var steps = pipeline.transforms().stream().filter(step -> ancestors.contains(step.id())).toList();
@@ -794,12 +915,14 @@ final class StoreBackedDagSource implements DagSource {
         var joins = compiledJoins(slice, sourceTablesByName(selected));
         var plans = new LinkedHashMap<String, io.tapstate.core.sql.JoinPlan>();
         joins.forEach((node, join) -> plans.put(node, join.plan()));
-        var result = NodeModelDerivation.deriveWithEvidence(slice, sources, Set.copyOf(slice.sourceBindings()), plans, false, constraints);
+        var boundaries = rows.evaluate();
+        var result = NodeModelDerivation.deriveWithEvidence(slice, sources, Set.copyOf(slice.sourceBindings()), plans,
+                false, constraints, boundaries.isEmpty() ? null : edit.neededFor(stream, boundaries.keySet()), boundaries);
         throwResolutionFailures(result.derivation().resolutionFailures());
         var base = assembledTargets(slice, bases, selected, joins, result.derivation()).get(stream);
         var evidence = result.outputs().get(stream);
         if (base == null || base.fields().isEmpty() || evidence == null) throw previewRefused("assembly output schema unavailable");
-        return new DraftModelInputs.Materialized(base, evidence);
+        return new DraftModelInputs.Materialized(base, new NodeModelDerivation.StreamOutput(assembledColumns(base), evidence));
     }
 
     /** Builds the official topology with finite sources and run-scoped, no-external-write sinks. */
@@ -1569,7 +1692,9 @@ final class StoreBackedDagSource implements DagSource {
             try {
                 addSourceVertices(pipeline, ref, skipUndiscovered, vertices, failures, editTerminal);
             } catch (TapstateException unavailable) {
-                if (failures == null) throw unavailable;
+                // A transient read failure must reach the worker retry loop, not become a
+                // durable model diagnostic for a draft whose inputs have not changed.
+                if (failures == null || editTerminal != null && unavailable.code() == IoError.STORE_UNAVAILABLE) throw unavailable;
                 failures.computeIfAbsent(binding, ignored -> new ArrayList<>()).add(unavailable);
             }
         }
@@ -1598,7 +1723,8 @@ final class StoreBackedDagSource implements DagSource {
         if (failures == null) {
             selected = SourceCaptureResolution.forPipeline(pipeline, ref, source, discovered);
         } else {
-            SourceTableSelection.Names names = SourceTableSelection.forOutputNames(source, discovered);
+            SourceTableSelection.Names names = artifactStore instanceof DraftModelInputs edit
+                    ? edit.outputNames(source, discovered) : SourceTableSelection.forOutputNames(source, discovered);
             if (!names.unresolved().isEmpty()) failures.put(ref.binding(), new ArrayList<>(names.unresolved()));
             selected = SourceCaptureResolution.forSelectedTables(pipeline, ref, source,
                     PipelineTableSelection.forOutputNames(pipeline, ref, names.tables(), editTerminal));
@@ -1623,6 +1749,14 @@ final class StoreBackedDagSource implements DagSource {
 
     private SourceModel modelForVertex(SourceVertex vertex) {
         return modelInputs.apply(vertex.sourceId(), StoredArtifacts.requireSource(artifacts(), vertex.artifactId()));
+    }
+
+    private SourceTable tableForVertex(SourceVertex vertex) {
+        if (artifactStore instanceof DraftModelInputs edit) {
+            return edit.table(vertex.artifactId(), vertex.table());
+        }
+        SourceModel model = modelForVertex(vertex);
+        return model == null ? null : discoveredTable(model, vertex.table());
     }
 
     /** Keeps each discovered model attached to the stream that reads that source's table. */
@@ -1699,7 +1833,8 @@ final class StoreBackedDagSource implements DagSource {
         if (pipeline.transforms() == null) {
             return assembled;
         }
-        Map<String, NestTable> byAlias = nestTablesByAlias(pipeline, sourceTablesByName(sourceVertices));
+        Map<String, SourceVertex> tables = sourceTablesByName(sourceVertices);
+        Map<String, NestTable> byAlias = nestTableNamesByAlias(pipeline, tables);
         for (Step step : pipeline.transforms()) {
             if (!(step instanceof Step.Inline inline)) {
                 continue;
@@ -1712,7 +1847,7 @@ final class StoreBackedDagSource implements DagSource {
             if (!(inline.body() instanceof TransformBody.Nest nest)) {
                 continue;
             }
-            RootTable root = assembledRootTable(pipeline, nest, byAlias, sourceVertices);
+            RootTable root = assembledRootTable(pipeline, nest, byAlias, tables);
             if (root == null) {
                 continue;
             }
@@ -1749,8 +1884,7 @@ final class StoreBackedDagSource implements DagSource {
 
     private Map<String, AggregateStepSpec> compiledAggregates(
             PipelineResource pipeline, Map<String, TargetTable> bySourceTable,
-            Map<String, SourceVertex> sourceVertices, Map<String, CompiledJoin> compiledJoins,
-            NodeModelDerivation.Result captured) {
+            Map<String, SourceVertex> sourceVertices, Map<String, CompiledJoin> compiledJoins, NodeModelDerivation.Result captured) {
         Map<String, AggregateStepSpec> byStep = new LinkedHashMap<>();
         if (pipeline.transforms() == null
                 || pipeline.transforms().stream().noneMatch(step -> AggregateSteps.of(step) != null)) {
@@ -1824,13 +1958,8 @@ final class StoreBackedDagSource implements DagSource {
     private TargetTable publishedTarget(NodeModelDerivation.StreamModels models, FromClause from, String stream,
             TargetTable base, boolean assembled, NodeColumns original) {
         var origin = declaredOutputColumns(base, original);
-        var streamModel = models.inputs(stream, origin, from);
-        throwResolutionFailures(streamModel.resolutionFailures());
-        var inputs = streamModel.inputs();
-        if (inputs.isEmpty()) return null;
-        NodeColumns produced = inputs.size() == 1 ? inputs.values().iterator().next()
-                : NodeColumns.of(new TransformBody.Union(), inputs, null);
-        return targetAfterSteps(base, assembled, origin, produced);
+        var produced = streamColumns(models, from, stream, origin);
+        return produced == null ? null : targetAfterSteps(base, assembled, origin, produced);
     }
 
     private static NodeColumns declaredOutputColumns(TargetTable base, NodeColumns original) {
@@ -1846,6 +1975,15 @@ final class StoreBackedDagSource implements DagSource {
         }
         return original.withNumericTypes(numbers).withStringTypes(strings)
                 .withLegacyDecimalDeclarations(legacyDecimals);
+    }
+
+    private static NodeColumns streamColumns(NodeModelDerivation.StreamModels models, FromClause from, String stream, NodeColumns origin) {
+        var streamModel = models.inputs(stream, origin, from);
+        throwResolutionFailures(streamModel.resolutionFailures());
+        var inputs = streamModel.inputs();
+        if (inputs.isEmpty()) return null;
+        return inputs.size() == 1 ? inputs.values().iterator().next()
+                : NodeColumns.of(new TransformBody.Union(), inputs, null);
     }
 
     private static TargetTable targetAfterSteps(TargetTable base, boolean assembled, NodeColumns origin, NodeColumns produced) {
@@ -2060,9 +2198,7 @@ final class StoreBackedDagSource implements DagSource {
      * a source having moved.
      */
     private NodeColumns discoveredColumns(SourceVertex vertex) {
-        SourceResource source = StoredArtifacts.requireSource(artifacts(), vertex.artifactId());
-        SourceModel discovered = modelInputs.apply(vertex.sourceId(), source);
-        SourceTable table = discovered == null ? null : discoveredTable(discovered, vertex.table());
+        SourceTable table = tableForVertex(vertex);
         return table == null ? null : NodeColumns.known(SourceSchemaCopy.columnsOf(table));
     }
 
@@ -3331,8 +3467,12 @@ final class StoreBackedDagSource implements DagSource {
      */
     private static Set<String> landing(String pipelineId, Set<String> streams, Map<String, TargetTable> targets,
             Map<String, Set<String>> passedOn) {
+        return landing(pipelineId, streams, targets, passedOn, new LinkedHashMap<>());
+    }
+
+    private static Set<String> landing(String pipelineId, Set<String> streams, Map<String, TargetTable> targets,
+            Map<String, Set<String>> passedOn, Map<String, List<String>> landedBy) {
         Set<String> landing = new LinkedHashSet<>(streams);
-        Map<String, String> landedBy = new LinkedHashMap<>();
         for (String stream : streams) {
             TargetTable target = targets.get(stream);
             if (target == null || !passedOn.containsKey(stream)) {
@@ -3351,30 +3491,27 @@ final class StoreBackedDagSource implements DagSource {
                     continue;
                 }
                 landing.remove(stream);
-                String other = streams.contains(arriving) ? arriving : landedBy.get(arriving);
-                if (other == null) {
+                var routes = landedBy.computeIfAbsent(arriving, ignored -> new ArrayList<>());
+                if (routes.isEmpty() && streams.contains(arriving)) routes.add(arriving);
+                routes.add(stream);
+                if (routes.size() == 1) {
                     landing.add(arriving);
-                    landedBy.put(arriving, stream);
                     targets.put(arriving, target);
-                } else if (!landsAlike(targets.get(arriving), target)) {
-                    throw new TapstateException(
-                            ActuationError.STREAM_LANDS_TWO_WAYS,
-                            Map.of(
-                                    PIPELINE_PARAMETER,
-                                    pipelineId,
-                                    "stream",
-                                    arriving,
-                                    "nest",
-                                    stream,
-                                    "other",
-                                    other),
-                            null);
                 } else {
+                    requireSameLanding(pipelineId, arriving, stream, routes.getFirst(), targets.get(arriving), target);
                     targets.put(arriving, mergeLandingTargets(targets.get(arriving), target));
                 }
             }
         }
         return landing;
+    }
+
+    private static void requireSameLanding(String pipeline, String arriving, String stream, String other,
+            TargetTable previous, TargetTable next) {
+        if (!landsAlike(previous, next)) {
+            throw new TapstateException(ActuationError.STREAM_LANDS_TWO_WAYS,
+                    Map.of(PIPELINE_PARAMETER, pipeline, "stream", arriving, "nest", stream, "other", other), null);
+        }
     }
 
     /** Whether two targets land a row alike: in the same table, matched on the same key. */
@@ -3700,18 +3837,21 @@ final class StoreBackedDagSource implements DagSource {
                     throw new TapstateException(ActuationError.JOIN_INPUT_NOT_A_TABLE,
                             Map.of("step", step.id(), "alias", alias, "ref", referenceOf(ref)), null);
                 }
-                NestTable resolved = nestTable(ref, sourceTables);
-                List<io.tapstate.core.sql.SourceColumn> columns =
-                        columnsOf(resolved.name(), sourceTables);
-                keyByTable.put(resolved.name(), resolved.primaryKey());
-                keyByTable.put(alias, resolved.primaryKey());
+                String tableName = nestTableName(ref, sourceTables);
+                SourceVertex vertex = sourceTables.get(tableName);
+                SourceTable table = vertex == null ? null : tableForVertex(vertex);
+                List<String> key = ref instanceof FromRef.Literal && table != null ? table.primaryKey() : List.of();
+                List<io.tapstate.core.sql.SourceColumn> columns = table == null ? List.of() : table.fields().stream()
+                        .map(field -> new io.tapstate.core.sql.SourceColumn(field.name(), field.type(), true)).toList();
+                keyByTable.put(tableName, key);
+                keyByTable.put(alias, key);
                 // Both spellings answer with the real table, because the plan calls a source whichever
                 // of the two the SQL wrote and the target has to be named after the table either way.
-                tableByName.put(resolved.name(), resolved.name());
-                tableByName.put(alias, resolved.name());
+                tableByName.put(tableName, tableName);
+                tableByName.put(alias, tableName);
                 tables.add(new io.tapstate.core.sql.SourceTable(alias, columns));
-                if (!alias.equals(resolved.name())) {
-                    tables.add(new io.tapstate.core.sql.SourceTable(resolved.name(), columns));
+                if (!alias.equals(tableName)) {
+                    tables.add(new io.tapstate.core.sql.SourceTable(tableName, columns));
                 }
             });
         }
@@ -3809,22 +3949,6 @@ final class StoreBackedDagSource implements DagSource {
         return true;
     }
 
-    /** The columns of one table, in the shared type vocabulary the plan is derived against. */
-    private List<io.tapstate.core.sql.SourceColumn> columnsOf(String table,
-            Map<String, SourceVertex> sourceTables) {
-        SourceVertex sourceTable = sourceTables.get(table);
-        if (sourceTable == null) {
-            return List.of();
-        }
-        return Optional.ofNullable(modelForVertex(sourceTable))
-                .flatMap(model -> model.tables().stream()
-                        .filter(t -> t.name().equals(sourceTable.table())).findFirst())
-                .map(t -> t.fields().stream()
-                        .map(f -> new io.tapstate.core.sql.SourceColumn(f.name(), f.type(), true))
-                        .toList())
-                .orElse(List.of());
-    }
-
     /**
      * One join step's plan, the keys its source rows are identified by, and the real table behind each
      * name the plan calls a source by - alias and table name both, since the SQL may write either.
@@ -3882,11 +4006,19 @@ final class StoreBackedDagSource implements DagSource {
      */
     private Map<String, NestTable> nestTablesByAlias(
             PipelineResource pipeline, Map<String, SourceVertex> sourceTables) {
-        Map<String, NestTable> byAlias = new LinkedHashMap<>();
-        if (pipeline.transforms() == null) {
-            return byAlias;
-        }
         Map<String, NodeColumns>[] stepColumns = new Map[1];
+        return resolveNestAliases(pipeline, ref -> withStepColumns(
+                keyedThroughSteps(pipeline, ref, nestTable(ref, sourceTables), sourceTables), ref, stepColumns, pipeline));
+    }
+
+    /** Landing-table selection needs alias names alone, including the normal cross-step collision check. */
+    private static Map<String, NestTable> nestTableNamesByAlias(PipelineResource pipeline, Map<String, SourceVertex> tables) {
+        return resolveNestAliases(pipeline, ref -> new NestTable(nestTableName(ref, tables), List.of()));
+    }
+
+    private static Map<String, NestTable> resolveNestAliases(PipelineResource pipeline, Function<FromRef, NestTable> resolve) {
+        Map<String, NestTable> byAlias = new LinkedHashMap<>();
+        if (pipeline.transforms() == null) return byAlias;
         for (Step step : pipeline.transforms()) {
             if (!(step instanceof Step.Inline inline) || !(inline.body() instanceof TransformBody.Nest)) {
                 continue;
@@ -3895,9 +4027,7 @@ final class StoreBackedDagSource implements DagSource {
                 continue;
             }
             aliases.aliases().forEach((alias, ref) -> {
-                NestTable resolved = withStepColumns(
-                        keyedThroughSteps(pipeline, ref, nestTable(ref, sourceTables), sourceTables),
-                        ref, stepColumns, pipeline);
+                NestTable resolved = resolve.apply(ref);
                 NestTable existing = byAlias.putIfAbsent(alias, resolved);
                 if (existing != null && !existing.name().equals(resolved.name())) {
                     throw new IllegalStateException("alias '" + alias + "' names table '" + existing.name()
@@ -4003,33 +4133,25 @@ final class StoreBackedDagSource implements DagSource {
         return rule != null && !(rule instanceof FieldRule.Rename rename && rename.sourceField().equals(column));
     }
 
+    private static String nestTableName(FromRef ref, Map<String, SourceVertex> sourceTables) {
+        if (!(ref instanceof FromRef.Literal literal)) return String.valueOf(ref);
+        String name = literal.ref();
+        if (sourceTables.containsKey(name)) return name;
+        int separator = name.indexOf('.');
+        if (separator > 0 && separator + 1 < name.length()) {
+            String table = name.substring(separator + 1);
+            var candidate = sourceTables.get(table);
+            if (candidate != null && name.substring(0, separator).equals(candidate.sourceId())) return table;
+        }
+        return name;
+    }
+
     /** One alias's table: its discovered key when the reference names a table, no key otherwise. */
     private NestTable nestTable(FromRef ref, Map<String, SourceVertex> sourceTables) {
-        if (!(ref instanceof FromRef.Literal literal)) {
-            // A regex names many upstreams and so no single table key; an embed over one declares its own.
-            return new NestTable(String.valueOf(ref), List.of());
-        }
-        String table = literal.ref();
-        SourceVertex sourceTable = sourceTables.get(table);
-        if (sourceTable == null) {
-            int separator = table.indexOf('.');
-            if (separator > 0 && separator + 1 < table.length()) {
-                String candidate = table.substring(separator + 1);
-                SourceVertex candidateTable = sourceTables.get(candidate);
-                if (candidateTable != null && table.substring(0, separator).equals(candidateTable.sourceId())) {
-                    table = candidate;
-                    sourceTable = candidateTable;
-                }
-            }
-        }
-        if (sourceTable == null) {
-            // A step id: the stream is another step's output, which has no table key to fall back on.
-            return new NestTable(table, List.of());
-        }
-        String resolvedTable = table;
-        String physicalTable = sourceTable.table();
-        return Optional.ofNullable(modelForVertex(sourceTable))
-                .flatMap(model -> model.tables().stream().filter(t -> t.name().equals(physicalTable)).findFirst())
+        String resolvedTable = nestTableName(ref, sourceTables);
+        SourceVertex sourceTable = ref instanceof FromRef.Literal ? sourceTables.get(resolvedTable) : null;
+        if (sourceTable == null) return new NestTable(resolvedTable, List.of());
+        return Optional.ofNullable(tableForVertex(sourceTable))
                 .map(discovered -> new NestTable(
                         resolvedTable,
                         discovered.primaryKey(),
@@ -4881,17 +5003,17 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, TargetTable> names = new LinkedHashMap<>();
         vertices.values().forEach(vertex -> names.put(vertex.stream(), new TargetTable(vertex.table(), List.of())));
         Map<String, SourceVertex> tables = sourceTablesByName(vertices);
-        Map<String, NestTable> roots = nestTablesByAlias(pipeline, tables);
+        Map<String, NestTable> roots = nestTableNamesByAlias(pipeline, tables);
         for (String stream : streams) {
             Step step = stepOf(pipeline, stream);
             String table = null;
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Nest nest) {
-                RootTable root = assembledRootTable(pipeline, nest, roots, vertices);
+                RootTable root = assembledRootTable(pipeline, nest, roots, tables);
                 if (root != null) table = root.name();
             } else if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join) {
                 // A join's compiled fact name retains qualification when physical source names repeat.
                 // Preserve that existing write address instead of silently relocating its collection.
-                table = nestTable(assemblyRoot(step), tables).name();
+                table = nestTableName(assemblyRoot(step), tables);
                 names.put(stream, new TargetTable(table, List.of()));
                 continue;
             } else if (AggregateSteps.of(step) != null) {
@@ -4918,16 +5040,15 @@ final class StoreBackedDagSource implements DagSource {
      * such a step emits is not the table it reads one row for one row.
      */
     private RootTable assembledRootTable(PipelineResource pipeline, TransformBody.Nest nest,
-            Map<String, NestTable> byAlias, Map<String, SourceVertex> sourceVertices) {
+            Map<String, NestTable> byAlias, Map<String, SourceVertex> sourceTables) {
         NestTable alias = byAlias.get(nest.root().from());
         if (alias == null) {
             return null;
         }
-        Map<String, SourceVertex> sourceTables = sourceTablesByName(sourceVertices);
         RowPreservingSource walked = rowPreservingSource(pipeline, aliasRef(pipeline, nest), sourceTables);
         return walked == null
-                ? new RootTable(alias, List.of())
-                : new RootTable(nestTable(FromRef.literal(walked.stream()), sourceTables), walked.projections());
+                ? new RootTable(alias.name(), List.of())
+                : new RootTable(nestTableName(FromRef.literal(walked.stream()), sourceTables), walked.projections());
     }
 
     /**
@@ -4935,11 +5056,7 @@ final class StoreBackedDagSource implements DagSource {
      * the table first. The maps are what turn the table's column names into the ones the root's key is
      * written in.
      */
-    private record RootTable(NestTable table, List<Map<String, FieldRule>> projections) {
-        String name() {
-            return table.name();
-        }
-    }
+    private record RootTable(String name, List<Map<String, FieldRule>> projections) {}
 
     /** The reference a nest step binds its root alias to, or null where the step declares no aliases. */
     private static FromRef aliasRef(PipelineResource pipeline, TransformBody.Nest nest) {
