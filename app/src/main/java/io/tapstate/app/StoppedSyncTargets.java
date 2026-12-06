@@ -13,12 +13,14 @@ import io.tapstate.runtime.engine.SinkTarget;
 import io.tapstate.runtime.engine.validation.ValidationLocalBudget;
 import io.tapstate.spi.sink.DdlPolicy;
 import io.tapstate.spi.sink.SinkConfig;
+import io.tapstate.spi.sink.TargetKeyConstraints;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.spi.sink.WriteMode;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ConnectionConfig;
 import io.tapstate.spi.store.OperatorPlacement;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -31,20 +33,15 @@ final class StoppedSyncTargets implements AutoCloseable {
 
     private StoppedSyncTargets() {}
 
-    private record Table(String node, TargetTable target, List<String> previous,
+    private record Table(Destination destination, TargetKeyConstraints initial,
             ConnectionConfig connection, ConnectorRef connector, String hash,
             PdkValidationReads.Binding binding, StoppedKeyPairs pairs) {
-        @Override public String toString() { return "StoppedSyncTarget[" + node + "]"; }
+        @Override public String toString() { return "StoppedSyncTarget[" + destination.previous().node() + "]"; }
 
-        void requireIndexes(Runnable guard, ValidationMemberResources.Member resources) {
-            guard.run();
-            var budget = new ValidationLocalBudget.Amount(NativeValidationPdkRows.rowReadBytes(connector), 0, 1, 1);
-            try (var reservation = resources.reserve(budget, 0)) {
-                var port = new PdkSinkPort(id -> connector);
-                var config = new SinkConfig(connection.connectorId(), connection.settings(), WriteMode.UPSERT, DdlPolicy.FAIL);
-                var facts = port.inspectTargetConstraints(config, Map.of(node, target)).get(node);
-                new SinkTarget(target.name(), previous, true).requireSelectedKey(node, target.name(), facts);
-                new SinkTarget(target.name(), target.writeKey(), true).requireSelectedKey(node, target.name(), facts);
+        void recheck(String pipeline, Runnable guard, ValidationMemberResources.Member resources) {
+            var current = destination.requireIndexes(connection, connector, guard, resources);
+            if (!initial.equals(current)) {
+                throw StoreBackedDagSource.unverifiedSelection(pipeline, destination.previous().node(), destination.target().name());
             }
         }
 
@@ -52,7 +49,7 @@ final class StoppedSyncTargets implements AutoCloseable {
             guard.run();
             var probe = resources.admitRead(false, NativeValidationPdkRows.rowReadBytes(connector));
             try (probe) {
-                var reader = PdkValidationReads.scan(connection, connector, hash, target.name(), binding, pairs.projection(),
+                var reader = PdkValidationReads.scan(connection, connector, hash, destination.target().name(), binding, pairs.projection(),
                         false, guard, probe.queryExecutor(), probe.decodeExecutor(), 2, StoppedKeyPairs.LIMITS);
                 try (reader) {
                     probe.retain(reader, reader.workersExited(), CompletableFuture.allOf(
@@ -97,7 +94,35 @@ final class StoppedSyncTargets implements AutoCloseable {
                 }));
     }
 
-    record Destination(StoppedKeyPairs.Identity previous, TargetTable target) {}
+    record Destination(StoppedKeyPairs.Identity previous, TargetTable target) {
+        TargetKeyConstraints requireIndexes(ConnectionConfig connection, ConnectorRef connector, Runnable guard,
+                ValidationMemberResources.Member resources) {
+            guard.run();
+            var budget = new ValidationLocalBudget.Amount(NativeValidationPdkRows.rowReadBytes(connector), 0, 1, 1);
+            try (var reservation = resources.reserve(budget, 0)) {
+                var port = new PdkSinkPort(id -> connector);
+                var config = new SinkConfig(connection.connectorId(), connection.settings(), WriteMode.UPSERT, DdlPolicy.FAIL);
+                var node = previous.node();
+                // Inspect all physical unique indexes even when the new writer falls back to its primary key.
+                // The actual writer and its preparation receipt keep their inferred-key configuration.
+                var inspected = target.matchFields() != null ? target : new TargetTable(target.name(), target.fields(),
+                        target.indexes(), target.unwindIdentity(), target.writeKey());
+                var facts = port.inspectTargetConstraints(config, Map.of(node, inspected)).get(node);
+                new SinkTarget(target.name(), previous.key(), true).requireSelectedKey(node, target.name(), facts);
+                new SinkTarget(target.name(), target.writeKey(), true).requireSelectedKey(node, target.name(), facts);
+                return facts;
+            }
+        }
+
+        StoppedKeyPairs.Identity comparisonIdentity(TargetKeyConstraints facts) {
+            var conflicts = new LinkedHashSet<>(previous.conflicts());
+            for (var columns : facts.uniqueKeys()) {
+                if (facts.generatedDocumentIdentity() && columns.equals(List.of("_id"))) continue;
+                conflicts.addAll(columns);
+            }
+            return new StoppedKeyPairs.Identity(previous.node(), previous.table(), previous.key(), List.copyOf(conflicts));
+        }
+    }
 
     static <T> T compare(PipelineResource pipeline, ArtifactStore artifacts, ConnectorProvisioner connectors,
             ValidationMemberResources.Member resources, List<Destination> destinations, Runnable guard,
@@ -118,7 +143,9 @@ final class StoppedSyncTargets implements AutoCloseable {
                 var hash = CanonicalHash.of(resource);
                 var target = destination.target();
                 var proposed = target.writeKey();
-                var fields = StoppedKeyPairs.historyColumns(output, proposed);
+                var facts = destination.requireIndexes(connection, connector, guard, resources);
+                var identity = destination.comparisonIdentity(facts);
+                var fields = StoppedKeyPairs.historyColumns(identity, proposed);
                 PdkValidationReads.Metadata metadata;
                 var probe = resources.admitRead(false, NativeValidationPdkRows.rowReadBytes(connector));
                 try (probe; var read = PdkValidationReads.inspect(connection, connector, hash, output.table(),
@@ -129,17 +156,15 @@ final class StoppedSyncTargets implements AutoCloseable {
                     metadata = read.result();
                 }
                 probe.released().toCompletableFuture().join();
-                var pairs = new StoppedKeyPairs(pipeline.id(), output, proposed, metadata.model(), guard,
+                var pairs = new StoppedKeyPairs(pipeline.id(), identity, proposed, metadata.model(), guard,
                         ValidationSortedRows.CHUNK_BYTES / destinations.size());
-                var table = new Table(output.node(), target, output.key(), connection, connector, hash, metadata.binding(), pairs);
-                batch.tables.add(table);
-                table.requireIndexes(guard, resources);
+                batch.tables.add(new Table(destination, facts, connection, connector, hash, metadata.binding(), pairs));
             }
             var result = readRows.apply(image -> {
                 for (var table : batch.tables) table.pairs().accept(image);
             });
             for (var table : batch.tables) table.verify(guard, resources);
-            for (var table : batch.tables) table.requireIndexes(guard, resources);
+            for (var table : batch.tables) table.recheck(pipeline.id(), guard, resources);
             return result;
         }
     }

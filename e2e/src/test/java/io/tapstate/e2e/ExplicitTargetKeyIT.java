@@ -806,9 +806,27 @@ class ExplicitTargetKeyIT {
                 assertThat(inferred.stream().filter(t -> changed.equals(t.key().target())).findFirst().orElseThrow()
                         .matchFields()).isEmpty();
             }
-            if (!shared) sql.executeUpdate("INSERT INTO ORDERS (ID, TENANT, ORDER_NO, VAL) VALUES (4, 30, 42, -1)");
-            assertThat(server.compareStoppedSyncRows(intent, epoch, candidate)).isEqualTo(
-                    shared ? Map.of("ORDERS", 2L, "RETURNS", 1L) : Map.of("ORDERS", 2L));
+            if (!shared) {
+                // Only live_ORDERS has a destination-only unique index on (TENANT, VAL).
+                // The stopped source has VAL=66, while the last confirmed target still holds 33.
+                assertThatThrownBy(() -> server.compareStoppedSyncRows(intent, epoch, candidate))
+                        .isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                            assertThat(error.args()).containsEntry("table", "live_ORDERS");
+                        });
+                sql.executeUpdate("UPDATE ORDERS SET VAL=33 WHERE ID=1");
+                sql.executeUpdate("INSERT INTO ORDERS (ID, TENANT, ORDER_NO, VAL) VALUES (4, 30, 42, -1)");
+            }
+            var visible = shared ? Map.of("ORDERS", 2L, "RETURNS", 1L) : Map.of("ORDERS", 2L);
+            assertThat(server.compareStoppedSyncRows(intent, epoch, candidate)).isEqualTo(visible);
+            var defaults = pipeline.replaceAll("(?m)^ +match_fields.*\\R", "");
+            assertThat(defaults).doesNotContain("match_fields");
+            var inferred = (PipelineResource) parser.parse(defaults);
+            assertThat(server.stoppedSyncPreparations(intent, epoch, inferred)).hasSize(2).allSatisfy(input -> {
+                assertThat(input.matchFields()).isEmpty();
+                assertThat(input.matchOriginHash()).isNull();
+            });
+            assertThat(server.compareStoppedSyncRows(intent, epoch, inferred)).isEqualTo(visible);
             String change = shared ? "UPDATE RETURNS SET REF_NO=%d WHERE ID=7" : "UPDATE ORDERS SET ORDER_NO=%d WHERE ID=1";
             sql.executeUpdate(change.formatted(55));
             try {
