@@ -47,9 +47,9 @@ final class DraftModelWorker implements AutoCloseable {
     void start() {
         watcher = Thread.ofVirtual().name("draft-model-saves").start(() -> watch("draft revisions", this::followSaves));
         discoveries = Thread.ofVirtual().name("draft-source-discoveries").start(() ->
-                watch("source discoveries", () -> followSources(store.schemas().watchPublications())));
+                watch("source discoveries", retry -> followSources(store.schemas().watchPublications(), retry)));
         definitions = Thread.ofVirtual().name("draft-source-definitions").start(() ->
-                watch("source definitions", () -> followSources(store.drafts().watchSourceDefinitions())));
+                watch("source definitions", retry -> followSources(store.drafts().watchSourceDefinitions(), retry)));
         worker = Thread.ofVirtual().name("draft-model-derive").start(this::work);
         expiry = Thread.ofVirtual().name("draft-model-expiry").start(this::expire);
     }
@@ -78,18 +78,42 @@ final class DraftModelWorker implements AutoCloseable {
     }
 
     @FunctionalInterface
-    private interface Subscription { void follow() throws InterruptedException; }
+    private interface Subscription { void follow(FeedRetry retry) throws InterruptedException; }
 
-    private void followSaves() throws InterruptedException {
+    // Each watcher tracks its own connection. Time spent trying to open a failed feed
+    // must not count as time spent subscribed.
+    static final class FeedRetry {
+        private static final long MAX_DELAY_MILLIS = 30_000;
+        private long delayMillis = 1000;
+        private Long connectedAt;
+
+        void connected(long nowNanos) {
+            connectedAt = nowNanos;
+        }
+
+        long afterFailure(long nowNanos) {
+            if (connectedAt != null && nowNanos - connectedAt >= java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(MAX_DELAY_MILLIS)) {
+                delayMillis = 1000;
+            }
+            connectedAt = null;
+            long delay = delayMillis;
+            delayMillis = Math.min(MAX_DELAY_MILLIS, delay * 2);
+            return delay;
+        }
+    }
+
+    private void followSaves(FeedRetry retry) throws InterruptedException {
         try (var feed = store.drafts().watchRevisions()) {
+            retry.connected(System.nanoTime());
             while (!closed) {
                 for (var notice : feed.poll()) enqueue(notice.pipelineId());
             }
         }
     }
 
-    private void followSources(io.tapstate.spi.store.SchemaStore.PublicationFeed feed) throws InterruptedException {
+    private void followSources(io.tapstate.spi.store.SchemaStore.PublicationFeed feed, FeedRetry retry) throws InterruptedException {
         try (feed) {
+            retry.connected(System.nanoTime());
             // Subscribe first. Existing definitions cover a missed event, new drafts register before reading schemas.
             for (var id : sources.pipelines()) enqueue(id);
             while (!closed) {
@@ -111,10 +135,10 @@ final class DraftModelWorker implements AutoCloseable {
     }
 
     private void watch(String name, Subscription subscription) {
-        long retryMillis = 1000;
+        var retry = new FeedRetry();
         while (!closed) {
             try {
-                subscription.follow();
+                subscription.follow(retry);
             } catch (UnsupportedOperationException unavailable) {
                 LOG.info("Draft model feed unavailable for this store ({})", name);
                 return;
@@ -125,12 +149,11 @@ final class DraftModelWorker implements AutoCloseable {
                 if (closed) return;
                 LOG.warn("Draft model feed {} will reconnect ({})", name, code(failure));
                 try {
-                    Thread.sleep(retryMillis);
+                    Thread.sleep(retry.afterFailure(System.nanoTime()));
                 } catch (InterruptedException stopped) {
                     Thread.currentThread().interrupt();
                     return;
                 }
-                retryMillis = Math.min(30_000, retryMillis * 2);
             }
         }
     }
