@@ -117,6 +117,39 @@ class PipelineDraftCompilerTest {
         assertThat(compiler.compileWizardRelationModel(draft, "claim").outputs()).isNotEmpty();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"db.orders", "hist.orders"})
+    void rejectsDottedStepsThatCanResolveToRawSourceTables(String stepId) {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "db", "orders", Map.of(), Map.of("sourceAlias", "hist")),
+                new PipelineDraft.Node("filtered", "filter", null, null,
+                        Map.of("expr", "id > 0"), Map.of("stepId", stepId)),
+                new PipelineDraft.Node("combined", "union", null, null,
+                        Map.of("from", List.of(stepId)), Map.of())),
+                List.of(new PipelineDraft.Edge("link", "s", "filtered")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = dagDraft(graph);
+        assertThatThrownBy(() -> compiler.compile(draft)).hasMessageContaining("conflicts").hasMessageContaining(stepId);
+        assertThatThrownBy(() -> compiler.compileGraphModelBranch(draft, "combined"))
+                .hasMessageContaining("conflicts").hasMessageContaining(stepId);
+        assertThat(compiler.compileGraphModelBranch(draft, "s").outputs()).containsExactly(FromRef.literal("hist.orders"));
+    }
+
+    @Test
+    void connectedTableWinsOverUnrelatedPhysicalSourceAlias() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("a", "source", "db", "orders", Map.of(), Map.of("sourceAlias", "hist")),
+                new PipelineDraft.Node("b", "source", "crm", "db", Map.of(), Map.of()),
+                new PipelineDraft.Node("combined", "union", null, null,
+                        Map.of("from", List.of("db")), Map.of())),
+                List.of(new PipelineDraft.Edge("link", "b", "combined")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = dagDraft(graph);
+        var selected = compiler.compileGraphModelBranch(draft, "combined").pipeline();
+        for (var pipeline : List.of(compiler.compile(draft), selected)) {
+            assertThat(pipeline.transforms().getFirst().from()).isEqualTo(FromClause.list(FromRef.literal("crm.db")));
+        }
+        assertThat(selected.sourceBindings()).containsExactly("crm");
+    }
+
     @Test
     void modelBranchKeepsExplicitSourcesOutsideTheCanvasWalk() {
         var graph = new PipelineDraft.Graph(List.of(

@@ -387,6 +387,24 @@ class DraftModelSaveRefreshIT {
         }
     }
 
+    @Test void dottedStepReferenceKeepsTheProjectedFieldInTheTargetModel() {
+        var store = new InMemoryStorePort();
+        seed(store, "db", List.of("orders"));
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "db", "orders", Map.of(), Map.of("sourceAlias", "hist")),
+                new PipelineDraft.Node("project", "map", null, null,
+                        Map.of("fields", Map.of("projected_id", Map.of("sourceField", "id"))), Map.of("stepId", "projected.orders")),
+                new PipelineDraft.Node("u", "union", null, null, Map.of("from", List.of("projected.orders")), Map.of()),
+                new PipelineDraft.Node("target", "target", "out", null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("in", "s", "project"), new PipelineDraft.Edge("out", "u", "target")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        var draft = new PipelineDraft("sync", 1, 1, PipelineDraft.Mode.DAG, "sync", null, graph, null, null, null,
+                null, Instant.EPOCH, Instant.EPOCH, "author");
+        var plan = new DraftModelPlanner(store).plan(draft, Set.of("target")).getFirst();
+        assertThat(plan.diagnostic()).isNull();
+        assertThat(plan.deriveJson().get()).contains("projected_id");
+    }
+
     @Test void unionOnlySourceNotificationsReachWizardBranchesAndTargets() {
         var store = new InMemoryStorePort();
         var deps = new DraftSourceDependencies();
