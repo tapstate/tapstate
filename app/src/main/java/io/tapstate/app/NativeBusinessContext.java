@@ -207,6 +207,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         return new io.tapstate.hostedmcp.HostedMcpReads(
                 context.getBean(io.tapstate.control.core.SourceProjectionService.class),
                 context.getBean(io.tapstate.control.core.PipelineViewService.class),
+                context.getBean(io.tapstate.control.core.PipelineDraftService.class),
                 context.getBean(io.tapstate.control.core.AuditGate.class))
                 .execute(subject, clusterId, operation, offset, limit);
     }

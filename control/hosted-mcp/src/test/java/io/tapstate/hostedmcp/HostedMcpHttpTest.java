@@ -7,9 +7,12 @@ import com.nimbusds.jose.crypto.RSASSASigner;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 import io.tapstate.control.core.AuditGate;
+import io.tapstate.control.core.PipelineDraftService;
 import io.tapstate.control.core.PipelineViewService;
 import io.tapstate.control.core.SourceProjectionService;
 import io.tapstate.control.core.SourceView;
+import io.tapstate.spi.store.PipelineDraft;
+import io.tapstate.spi.store.PipelineDraftSummary;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -65,7 +68,7 @@ class HostedMcpHttpTest {
     void discoversOnlyHostedReadsWithoutBackendHandshake() throws Exception {
         HttpResponse<String> response = post(LIST, credential(LIST, "tools/list", null, CLUSTER), "2025-11-25");
         assertThat(response.statusCode()).isEqualTo(200);
-        assertThat(response.body()).contains("source_list", "pipeline_list")
+        assertThat(response.body()).contains("source_list", "pipeline_list", "pipeline_draft_list")
                 .doesNotContain("artifact_apply", "pipeline_start", "storage_");
         assertThat(response.headers().firstValue("Mcp-Session-Id")).isEmpty();
     }
@@ -75,6 +78,23 @@ class HostedMcpHttpTest {
         HttpResponse<String> response = post(CALL, credential(CALL, "tools/call", "source_list", CLUSTER), "2025-11-25");
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.body()).contains("orders", "mysql").doesNotContain("private-host", "private-secret", "config");
+    }
+
+    @Test
+    void readsOnlyTheRequestedPageOfDraftMetadata() throws Exception {
+        String tool = "pipeline_draft_list";
+        byte[] body = """
+                {"jsonrpc":"2.0","id":3,"method":"tools/call",
+                 "params":{"name":"pipeline_draft_list","arguments":{"offset":2,"limit":1}}}
+                """.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        HttpResponse<String> response = post(body, credential(body, "tools/call", tool, CLUSTER), "2025-11-25");
+        var result = new tools.jackson.databind.ObjectMapper().readTree(response.body()).path("result");
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(result.path("structuredContent").path("items"))
+                .isEqualTo(new tools.jackson.databind.ObjectMapper().readTree("""
+                        [{"pipelineId":"orders","mode":"dag","revision":4,"publishedDraftRevision":2}]
+                        """));
+        assertThat(response.body()).doesNotContain("private-description", "private-actor", "private-hash");
     }
 
     @Test
@@ -187,9 +207,17 @@ class HostedMcpHttpTest {
             return sources;
         }
         @Bean PipelineViewService pipelines() { return mock(PipelineViewService.class); }
+        @Bean PipelineDraftService drafts() {
+            PipelineDraftService drafts = mock(PipelineDraftService.class);
+            when(drafts.listSummaries(2, 1)).thenReturn(List.of(new PipelineDraftSummary(
+                    "orders", PipelineDraft.Mode.DAG, "Orders", "private-description", 4,
+                    "private-hash", 2L, "private-hash", Instant.EPOCH, Instant.EPOCH, "private-actor")));
+            return drafts;
+        }
         @Bean AuditGate audit() { return new AuditGate(record -> { }, Clock.systemUTC()); }
-        @Bean HostedMcpReadAccess reads(SourceProjectionService sources, PipelineViewService pipelines, AuditGate audit) {
-            var reads = new HostedMcpReads(sources, pipelines, audit);
+        @Bean HostedMcpReadAccess reads(SourceProjectionService sources, PipelineViewService pipelines,
+                PipelineDraftService drafts, AuditGate audit) {
+            var reads = new HostedMcpReads(sources, pipelines, drafts, audit);
             return (subject, cluster, operation, offset, limit) -> {
                 if (offset == 10) throw new io.tapstate.core.common.TapstateException(
                         io.tapstate.control.core.ControlError.MALFORMED_REQUEST,

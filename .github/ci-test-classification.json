@@ -1144,6 +1144,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.HostedMcpDraftReadBudgetIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L2 Hosted MCP and configuration adapter coordination; a MongoDB-backed HTTP list reads only a bounded metadata page as the draft catalog grows."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.ManagedAtlasCloudStoreIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. cloudMetadataOperatorStateAndViewsStayIsolatedAndRecoverTogether"

@@ -3,6 +3,7 @@ package io.tapstate.app;
 import io.tapstate.control.core.AuditGate;
 import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.ControlOperations;
+import io.tapstate.control.core.PipelineDraftService;
 import io.tapstate.control.core.PipelineViewService;
 import io.tapstate.control.core.SourceProjectionService;
 import io.tapstate.core.common.TapstateException;
@@ -54,6 +55,7 @@ class HostedMcpAdmissionTest {
             child.registerBean(ClusterMembershipGate.class, () -> membership);
             child.registerBean(SourceProjectionService.class, () -> sources);
             child.registerBean(PipelineViewService.class, () -> mock(PipelineViewService.class));
+            child.registerBean(PipelineDraftService.class, () -> mock(PipelineDraftService.class));
             child.registerBean(AuditGate.class, () -> new AuditGate(record -> { }, Clock.systemUTC()));
             child.refresh();
             var business = new NativeBusinessContext(root, bound, child);

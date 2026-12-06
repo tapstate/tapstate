@@ -15,10 +15,8 @@ import java.util.Map;
 /** A read-only hosted projection of existing registered operations. */
 final class HostedMcpTools {
     static final String VERIFIED_REQUEST = HostedMcpTools.class.getName() + ".verified";
-    private static final List<Operation> OPERATIONS = ControlOperations.registry()
-            .exposedOn(io.tapstate.control.core.Frontend.MCP).stream()
-            .filter(operation -> operation == ControlOperations.SOURCE_LIST || operation == ControlOperations.PIPELINE_LIST)
-            .toList();
+    private static final List<Operation> OPERATIONS = List.of(
+            ControlOperations.SOURCE_LIST, ControlOperations.PIPELINE_LIST, ControlOperations.PIPELINE_DRAFT_LIST);
     private static final System.Logger LOG = System.getLogger(HostedMcpTools.class.getName());
     private final HostedMcpReadAccess reads;
 
@@ -35,7 +33,7 @@ final class HostedMcpTools {
             if (operation.scope() != Scope.READ) throw new IllegalStateException("Hosted read profile contains a write");
             McpSchema.Tool tool = McpSchema.Tool.builder(name(operation))
                     .description(operation.description())
-                    .inputSchema(ControlApiSchema.resolve(operation.schema().params()))
+                    .inputSchema(ControlApiSchema.resolve(ControlOperations.PIPELINE_LIST.schema().params()))
                     .build();
             return new SyncToolSpecification(tool, (context, request) -> {
                 var verified = (HostedMcpCredentialVerifier.VerifiedRequest) context.get(VERIFIED_REQUEST);
@@ -65,7 +63,7 @@ final class HostedMcpTools {
     }
 
     private static String name(Operation operation) {
-        return operation.id().replace('.', '_');
+        return operation.id().replace('.', '_').replace('-', '_');
     }
 
     private static int bound(Map<String, Object> arguments, String name, int fallback, int minimum, int maximum) {
