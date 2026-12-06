@@ -20,7 +20,10 @@ class HostedMcpRuntimeConfiguration {
     @Bean
     HostedMcpReadAccess hostedMcpReadAccess(StorageRoot storage) {
         return (subject, clusterId, operation, offset, limit) -> {
-            var business = storage.runtime().business().orElseThrow(StorageRuntime::unavailable);
+            var business = storage.runtime().business().orElseThrow(() ->
+                    storage.phase() == StorageRoot.Phase.SETUP_REQUIRED
+                            ? new TapstateException(ControlError.STORAGE_SETUP_REQUIRED, Map.of(), null)
+                            : StorageRuntime.unavailable());
             if (!(business instanceof NativeBusinessContext current)) throw StorageRuntime.unavailable();
             return current.hostedMcpRead(subject, clusterId, operation, offset, limit);
         };
