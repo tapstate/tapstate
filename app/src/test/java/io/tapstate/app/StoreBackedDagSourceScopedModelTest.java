@@ -222,7 +222,7 @@ class StoreBackedDagSourceScopedModelTest {
                   from: projected
                   sync:
                     - {id: first, source: dest, rename: {prefix: live_}, match_fields: [number], on_full_load: %s}
-                    - {id: second, source: dest, rename: {prefix: copy_}, match_fields: [number], on_full_load: %s}
+                    - {id: second, source: dest, rename: {prefix: copy_}, match_fields_by_table: {copy_orders: [number]}, on_full_load: %s}
                 """.formatted(mode, firstPolicy, secondPolicy));
         f.store.artifacts().save(pipeline);
         var pass = mock(PipelineConvergencePass.class);
@@ -240,6 +240,8 @@ class StoreBackedDagSourceScopedModelTest {
         }
         try (var models = org.mockito.Mockito.mockStatic(NodeModelDerivation.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
             f.source.prepareStart(pass, "default").plan();
+            models.verify(() -> NodeModelDerivation.prepareEdit(org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()), org.mockito.Mockito.times(1));
             models.verify(() -> NodeModelDerivation.prepareStreams(org.mockito.ArgumentMatchers.any(),
                     org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()), org.mockito.Mockito.never());
         }

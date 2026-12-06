@@ -721,7 +721,8 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     List<PlannedOutput> draftModelOutputs(String node, ModelBranch branch, DraftModelInputs inputs, String requestedTable) {
-        return planStreamModels(node, branch, inputs, requestedTable, true).stream().map(plan -> plan.forEditor(inputs)).toList();
+        return planStreamModels(node, branch, inputs, requestedTable, true).plans().stream()
+                .map(plan -> plan.forEditor(inputs)).toList();
     }
 
     private record StreamModelPlan(Output output, String fingerprint, String diagnostic,
@@ -739,7 +740,14 @@ final class StoreBackedDagSource implements DagSource {
         }
     }
 
-    private List<StreamModelPlan> planStreamModels(String node, ModelBranch branch, DraftModelInputs inputs,
+    private record StreamModelPlans(List<StreamModelPlan> plans, Map<String, TargetTable> names,
+            Map<String, String> owners) {
+        String finalTable(String stream, SyncElement sync) {
+            return TargetModelResolver.renameForStream(stream, names.get(stream), sync.rename(), owners).name();
+        }
+    }
+
+    private StreamModelPlans planStreamModels(String node, ModelBranch branch, DraftModelInputs inputs,
             String requestedTable, boolean editor) {
         var pipeline = PipelineInlining.inline(branch.pipeline(), inputs);
         var terminal = new FromClause.Flow(branch.outputs());
@@ -749,8 +757,7 @@ final class StoreBackedDagSource implements DagSource {
         for (var ref : branch.outputs()) graph.collect(ref, streams, new HashSet<>());
         var names = outputModelsWithoutColumns(pipeline, graph.vertices, streams);
         streams = new LinkedHashSet<>(landing(pipeline.id(), streams, names, graph.forwardedStreams));
-        var renamed = TargetModelResolver.renameAll(names, streams, branch.rename(),
-                sourceIdByTable(pipeline, graph.vertices, graph.assemblies));
+        var owners = sourceIdByTable(pipeline, graph.vertices, graph.assemblies);
         var sources = capturedSources(graph.vertices, ignored -> null);
         var bindings = Set.copyOf(pipeline.sourceBindings());
         var edit = NodeModelDerivation.prepareEdit(pipeline, sources, bindings);
@@ -783,9 +790,9 @@ final class StoreBackedDagSource implements DagSource {
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Js) scripts.add(step.id());
         }
         var result = new ArrayList<StreamModelPlan>();
-        for (var entry : renamed.entrySet()) {
-            String stream = entry.getKey();
-            var output = new Output(node, entry.getValue().name(), stream);
+        for (String stream : streams) {
+            var tableName = TargetModelResolver.renameForStream(stream, names.get(stream), branch.rename(), owners).name();
+            var output = new Output(node, tableName, stream);
             if (requestedTable != null && !requestedTable.equals(output.table())) continue;
             var path = lineage.apply(stream);
             var dependencies = path.dependencies();
@@ -870,12 +877,12 @@ final class StoreBackedDagSource implements DagSource {
                     return new DraftModelInputs.Materialized(target == null ? base : target, produced);
                 }), physicalId, List.copyOf(sourceTables), rule, firstKeyless, terminalStep, checkpoint));
         }
-        if (renamed.isEmpty() || !unresolved.isEmpty()) {
+        if (streams.isEmpty() || !unresolved.isEmpty()) {
             String diagnostic = unresolved.isEmpty() ? "unresolved-output" : unresolved.getFirst().code();
             result.add(new StreamModelPlan(new Output(node, null, null), CanonicalHash.ofText(diagnostic), diagnostic,
                     null, null, List.of(), ModelRule.ORDERED_KEYS, null, null, null));
         }
-        return List.copyOf(result);
+        return new StreamModelPlans(List.copyOf(result), names, owners);
     }
 
     /** Checks captured producer evidence before a definition is written; target constraints belong to start. */
@@ -890,6 +897,9 @@ final class StoreBackedDagSource implements DagSource {
         var source = forDraftModels(inputs);
         var inlined = PipelineInlining.inline(pipeline, inputs);
         var serve = (ServeBlock.Inline) inlined.serve();
+        var selected = serve.sync().stream().filter(SyncElement::hasMatchFields).toList();
+        if (selected.isEmpty()) return Map.of();
+        String firstNode = syncNodeId(selected.getFirst());
         // Independent sink processors cannot order two deliveries of the same key move. Include
         // implicit writers and views, and compare final namespaces on the captured connections.
         var shared = new HashMap<String, Set<String>>();
@@ -897,8 +907,7 @@ final class StoreBackedDagSource implements DagSource {
             var captured = forModelInputs(definitions, inputs);
             var names = captured.outputNameResult(inlined);
             if (!names.unresolved().isEmpty()) {
-                var selected = serve.sync().stream().filter(SyncElement::hasMatchFields).findFirst().orElseThrow();
-                throw MatchFieldsRules.unavailableOutput(syncNodeId(selected), null, names.unresolved().getFirst().code());
+                throw MatchFieldsRules.unavailableOutput(firstNode, null, names.unresolved().getFirst().code());
             }
             for (var output : captured.possibleMatchCollisions(names.outputs())) {
                 shared.computeIfAbsent(output.element(), ignored -> new HashSet<>()).add(output.table());
@@ -906,19 +915,20 @@ final class StoreBackedDagSource implements DagSource {
         }
         var upstream = new PipelineResource(pipeline.id(), null, pipeline.sources(),
                 pipeline.transforms() == null ? List.of() : pipeline.transforms(), inlined.view(), null, null, null);
-        for (var sync : serve.sync()) {
-            if (!sync.hasMatchFields()) continue;
+        if (!(serve.from() instanceof FromClause.Flow flow)) {
+            throw MatchFieldsRules.unavailableOutput(firstNode, null, "unresolved target input");
+        }
+        // All writers consume the same upstream graph. Resolve names and key choices per writer.
+        var streams = source.planStreamModels(firstNode, new ModelBranch(upstream, flow.refs(), null), inputs, null, false);
+        for (var sync : selected) {
             String node = syncNodeId(sync);
-            if (!(serve.from() instanceof FromClause.Flow flow)) {
-                throw MatchFieldsRules.unavailableOutput(node, null, "unresolved target input");
-            }
-            var plans = source.planStreamModels(node, new ModelBranch(upstream, flow.refs(), sync.rename()), inputs, null, false);
             var unmatched = new LinkedHashSet<String>();
             if (sync.matchFieldsByTable() != null) unmatched.addAll(sync.matchFieldsByTable().keySet());
             var seen = new HashSet<String>();
-            for (var plan : plans) {
-                String table = plan.output().table();
-                if (table == null) throw MatchFieldsRules.unavailableOutput(node, null, plan.diagnostic());
+            for (var plan : streams.plans()) {
+                String stream = plan.output().stream();
+                if (stream == null) throw MatchFieldsRules.unavailableOutput(node, null, plan.diagnostic());
+                String table = streams.finalTable(stream, sync);
                 unmatched.remove(table);
                 var fields = sync.matchFieldsForTable(table);
                 if (fields.isEmpty()) {
@@ -934,8 +944,7 @@ final class StoreBackedDagSource implements DagSource {
                 if (plan.diagnostic() != null) throw MatchFieldsRules.unavailableOutput(node, table, plan.diagnostic());
                 var producer = plan.derive().get();
                 MatchFieldsRules.validateOutput(node, table, fields.orElseThrow(), producer.output().evidence());
-                // All sync elements consume the same serve.from. Renames and match keys belong to each writer.
-                verified.putIfAbsent(plan.output().stream(), producer.table());
+                verified.putIfAbsent(stream, producer.table());
             }
             if (!unmatched.isEmpty()) throw new TapstateException(ActuationError.SYNC_MATCH_TABLE_UNKNOWN,
                     Map.of("node", node, "table", unmatched.iterator().next()), null);
