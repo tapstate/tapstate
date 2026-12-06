@@ -47,6 +47,7 @@ public final class PipelineConverger {
     private final Consumer<String> beforeCompletion;
     private final BooleanSupplier stillOriginalIntent;
     private final boolean trackedStop;
+    private final DurableStop durableStop;
     private final Function<FailureFact, ObservationFailure> terminalFailure;
 
     /** A converge loop that never rebuilds a failed run, which is every run on a single node. */
@@ -64,13 +65,15 @@ public final class PipelineConverger {
     public PipelineConverger(
             DesiredStore desired, StateStore state, LifecycleActuator actuator, Clock clock,
             RebuildAdmission rebuilds, Consumer<String> beforeCompletion) {
-        this(desired, state, actuator, clock, rebuilds, false, beforeCompletion, () -> false, false, ignored -> null);
+        this(desired, state, actuator, clock, rebuilds, false, beforeCompletion, () -> false, false, ignored -> null, null);
     }
 
     private PipelineConverger(DesiredStore desired, StateStore state, LifecycleActuator actuator, Clock clock,
             RebuildAdmission rebuilds, boolean requirePreparedState, Consumer<String> beforeCompletion,
-            BooleanSupplier stillOriginalIntent, boolean trackedStop, Function<FailureFact, ObservationFailure> terminalFailure) {
+            BooleanSupplier stillOriginalIntent, boolean trackedStop, Function<FailureFact, ObservationFailure> terminalFailure,
+            DurableStop durableStop) {
         this.trackedStop = trackedStop;
+        this.durableStop = durableStop;
         this.terminalFailure = Objects.requireNonNull(terminalFailure, "terminalFailure");
         this.requirePreparedState = requirePreparedState;
         this.desired = Objects.requireNonNull(desired, "desired");
@@ -121,9 +124,19 @@ public final class PipelineConverger {
     public ConvergeResult convergeScoped(PipelineIntentSnapshot intent, StateStore scopedState,
             LifecycleActuator scopedActuator, RebuildAdmission scopedRebuilds, Consumer<String> finalObservation,
             BooleanSupplier currentIntent, boolean trackedStop, Function<FailureFact, ObservationFailure> failureProjection) {
+        return convergeScoped(intent, scopedState, scopedActuator, scopedRebuilds, finalObservation,
+                currentIntent, trackedStop, failureProjection, null);
+    }
+
+    public ConvergeResult convergeScoped(PipelineIntentSnapshot intent, StateStore scopedState,
+            LifecycleActuator scopedActuator, RebuildAdmission scopedRebuilds, Consumer<String> finalObservation,
+            BooleanSupplier currentIntent, boolean trackedStop, Function<FailureFact, ObservationFailure> failureProjection,
+            io.tapstate.spi.store.PipelineIntentStore stopIntents) {
         Objects.requireNonNull(intent, "intent");
+        var stops = stopIntents == null ? null : new DurableStop(intent, (ScopedPipelineStateStore) scopedState,
+                scopedActuator, stopIntents, currentIntent, clock);
         return new PipelineConverger(desired, scopedState, scopedActuator, clock, scopedRebuilds, true, finalObservation,
-                currentIntent, trackedStop, failureProjection)
+                currentIntent, trackedStop, failureProjection, stops)
                 .converge(intent.scope().pipelineId(), Optional.ofNullable(intent.desired()), intent.intentRevision());
     }
 
@@ -153,6 +166,18 @@ public final class PipelineConverger {
         boolean nativeClearingStart = requirePreparedState && target == PipelineState.RUNNING && purgeState;
         boolean rebuildOwed = nativeClearingStart || intent.get().rebuildOwedAt(actualDoc.orElse(null));
         boolean rebuild = nativeClearingStart || reassemble && (stampedAt == null || rebuildOwed);
+
+        if (durableStop != null && actualDoc.isPresent()) {
+            try {
+                var result = durableStop.drive(actualDoc.orElseThrow(), rebuild, rebuildOwed,
+                        (checkpoint, refused) -> failedWith(pipelineId, checkpoint, refused));
+                if (result != null) return result;
+            } catch (TapstateException fenced) {
+                if (fenced.code() == IoError.PIPELINE_INTENT_FENCED || fenced.code() == IoError.WORKLOAD_CLAIM_FENCED)
+                    return ConvergeResult.superseded();
+                throw fenced;
+            }
+        }
 
         // An owed restart must reach the fenced stop/start below before checking the old run.
         // Recording that run's failure would advance the epoch without carrying out the restart,
@@ -194,8 +219,32 @@ public final class PipelineConverger {
         // Native replacement consumes the explicit clearing flag in the successor CONFIG intent.
         // STOPPED alone proves no clearing: a prior keeping stop may already have reached it.
         boolean clearRetainedState = requirePreparedState && target == PipelineState.STOPPED && purgeState;
+        if (!requirePreparedState && target == PipelineState.STOPPED) {
+            if (actualDoc.isEmpty()) {
+                state.create(pipelineId, StateJson.of(PipelineState.NEW), clock.instant());
+                actualDoc = Optional.of(requireCheckpoint(pipelineId));
+            }
+            var original = actualDoc.orElseThrow();
+            if (actual == PipelineState.STOPPED) return ConvergeResult.converged(original);
+            return stopUnscoped(pipelineId, intent.orElseThrow(), original);
+        }
         return driveTo(pipelineId, target, true, actualDoc.orElse(null), purgeState, rebuild,
                 rebuildOwed || clearRetainedState);
+    }
+
+    private ConvergeResult stopUnscoped(String id, DesiredState intent, CheckpointDoc original) {
+        var admitted = state.compareAndSwap(id, original.epoch(), original.stateJson(), clock.instant());
+        if (!(admitted instanceof CasOutcome.Applied applied)) return ConvergeResult.superseded();
+        if (desired.read(id).filter(intent::equals).isEmpty()) return ConvergeResult.superseded();
+        try {
+            if (!actuator.closeForStop(id, intent.purgeState())) return ConvergeResult.stopPending(applied.next());
+        } catch (TapstateException refused) {
+            return failedWith(id, applied.next(), refused);
+        }
+        if (desired.read(id).filter(intent::equals).isEmpty()) return ConvergeResult.superseded();
+        var finished = state.compareAndSwap(id, applied.next().epoch(), StateJson.of(PipelineState.STOPPED), clock.instant());
+        return finished instanceof CasOutcome.Applied stopped
+                ? ConvergeResult.converged(stopped.next()) : ConvergeResult.superseded();
     }
 
     private ConvergeResult convergeRunning(
@@ -369,7 +418,7 @@ public final class PipelineConverger {
         if (stopBeforePublication && (evenIfAlreadyThere || !current.stateJson().equals(targetJson))) {
             if (!stillOriginalIntent.getAsBoolean()) return ConvergeResult.superseded();
             try {
-                actuator.stop(pipelineId, false);
+                if (!actuator.closeForStop(pipelineId, false)) return ConvergeResult.stopPending(current);
             } catch (TapstateException refused) {
                 return failedWith(pipelineId, current, refused);
             }
@@ -406,6 +455,8 @@ public final class PipelineConverger {
                 }
                 return ConvergeResult.converged(applied.next());
             }
+            // The stop worker only closed the execution it read before teardown.
+            if (stopBeforePublication) return ConvergeResult.superseded();
             // Fenced: another writer moved the epoch on. Re-read it and rebase before retrying.
             current = requireCheckpoint(pipelineId);
             if (current.stateJson().equals(targetJson)) {

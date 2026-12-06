@@ -68,6 +68,26 @@ public interface StateStore {
         Optional<ResumeMetrics.Checkpoint> readForMetrics(String pipelineId);
     }
 
+    /** CACHE Stop admission and completion under the original physical scope and current claim. */
+    interface StopReservations {
+        record Reading(CheckpointDoc checkpoint, StopReservation reservation) { }
+
+        Reading readStop(String pipelineId);
+
+        default CasOutcome reserveStop(String pipelineId, Reading expected, StopReservation reservation) {
+            return reserveStop(pipelineId, expected, reservation, null);
+        }
+
+        CasOutcome reserveStop(String pipelineId, Reading expected, StopReservation reservation,
+                ResumeMetrics.Transition continuation);
+
+        CasOutcome completeStop(String pipelineId, StopReservation.StopPermit permit, Instant at);
+
+        boolean retireStop(String pipelineId, StopReservation expected);
+
+        CasOutcome startAfterStop(String pipelineId, StopReservation expected, Instant at);
+    }
+
     default CasOutcome transitionMetrics(String id, long epoch, String next, Instant at,
             ResumeMetrics.Transition transition) {
         throw new UnsupportedOperationException("metric transitions require a scoped checkpoint");

@@ -786,6 +786,15 @@ final class MongoCachePipelineAccess {
         MongoCachePipelineStateStore.advanceFence(database, session, current, values, advanceEpoch);
     }
 
+    void retireStopReservation(ClientSession session, Document current) {
+        retireStopReservation(session, current, new Document(), false);
+    }
+
+    void retireStopReservation(ClientSession session, Document current, Document values, boolean advanceEpoch) {
+        MongoCachePipelineStateStore.advanceFence(database, session, current, values, advanceEpoch,
+                new Document(MongoStopReservation.RESERVATION, ""));
+    }
+
     void verifyStructures() {
         verifyStateStructure(); verifyStructure(SystemCollections.CACHE_PIPELINE_OBSERVATION);
     }

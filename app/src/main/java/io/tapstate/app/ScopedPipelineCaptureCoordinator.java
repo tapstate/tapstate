@@ -315,6 +315,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         for (var session : captured) stop(session);
     }
+
+    void retireExact(ExecutionFence original, WorkloadClaimFence ceiling) {
+        requireRun(original.scope(), ceiling, original);
+        requireNotLater(original, ceiling);
+        Session session;
+        synchronized (this) { session = sessions.get(original); }
+        if (session != null) stop(session);
+        if (startingOrActiveCaptures.contains(original)) throw refused();
+    }
     boolean hasPipelineWork(String pipeline) {
         active();
         return startingOrActiveCaptures.stream().anyMatch(original -> original.pipelineId().equals(pipeline));

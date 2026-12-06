@@ -12,9 +12,11 @@ public enum ConvergeStatus {
     /** An automatic replacement has yet to publish a live execution. */
     RECOVERING,
 
+    /** The original execution is still closing. */
+    STOP_PENDING,
+
     /**
-     * The pass was fenced on every attempt and gave up within its retry bound, having been superseded
-     * by another writer. Not an error — the next pass re-reads and retries.
+     * A newer checkpoint or intent superseded the work in this pass. The next pass reads them again.
      */
     SUPERSEDED,
 

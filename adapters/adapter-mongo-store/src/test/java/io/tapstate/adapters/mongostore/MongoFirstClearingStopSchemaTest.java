@@ -27,6 +27,19 @@ class MongoFirstClearingStopSchemaTest {
     }
 
     @Test
+    void stopCompletionFencePreservesWhetherFirstClearingWasEnabled() {
+        var legacy = new Document("installedVersion", 2);
+        var activated = MongoFirstClearingStopSchema.enablement(CLUSTER, 2);
+        for (var previous : List.of(legacy, activated)) {
+            var updated = new Document(previous);
+            updated.putAll(MongoFirstClearingStopSchema.stopCompletionUpgrade(previous));
+            assertThat(updated).containsEntry("installedVersion", 5).containsEntry("componentVersion", 2);
+            assertThat(MongoFirstClearingStopSchema.enabled(updated, CLUSTER)).isEqualTo(previous.equals(activated));
+            assertThat(MongoFirstClearingStopSchema.validationVersionUpdate(updated)).isEqualTo(new Document("componentVersion", 3));
+        }
+    }
+
+    @Test
     void partialOrUnsupportedActivationCannotBeOpenedAsLegacy() {
         var marker = new Document("formatVersion", 1).append("clusterId", CLUSTER);
         var activated = new Document("installedVersion", 4).append("componentVersion", 2)
@@ -36,6 +49,7 @@ class MongoFirstClearingStopSchemaTest {
                 new Document(),
                 new Document("installedVersion", 0),
                 new Document("installedVersion", 5),
+                new Document("installedVersion", 6).append("componentVersion", 2),
                 new Document("installedVersion", 2).append("componentVersion", 2),
                 new Document("installedVersion", 2).append("firstClearingStop", marker),
                 new Document(activated).append("componentVersion", 0),

@@ -24,6 +24,7 @@ import io.tapstate.spi.store.PipelinePreparation;
 import io.tapstate.spi.store.PipelinePreparationInputs;
 import io.tapstate.spi.store.PipelineStateMapping;
 import org.bson.Document;
+import io.tapstate.spi.store.StopReservation.StopPermit;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -125,7 +126,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                 .append("revision", pipelineHash).append("purgeState", false).append("assemblyRevision", null)
                 .append("reassemble", false).append("rebuiltAtStateEpoch", null);
         if (previous.isEmpty()) intents.insertOne(session, stopped);
-        else if (intents.replaceOne(session, new Document("_id", target.pipelineId()).append("intentRevision", revision), stopped).getMatchedCount() != 1) throw fenced();
+        else if (intents.replaceOne(session, withoutStopPermit(target.pipelineId(), revision), stopped).getMatchedCount() != 1) throw fenced();
     }
     void stopForSharedRecovery(ClientSession session,PipelineIntentScope scope,String pipelineHash) {
         var current=loadInTransaction(session,scope.pipelineId()).orElseThrow(MongoPipelineIntentStore::fenced);
@@ -134,7 +135,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         var stopped=header(scope,current.intentRevision()+1,false).append("targetState",PipelineState.STOPPED.name())
                 .append("revision",pipelineHash).append("purgeState",false).append("assemblyRevision",null)
                 .append("reassemble",false).append("rebuiltAtStateEpoch",null);
-        if(intents.replaceOne(session,new Document("_id",scope.pipelineId()).append("intentRevision",current.intentRevision()),stopped).getMatchedCount()!=1)throw fenced();
+        if (intents.replaceOne(session, withoutStopPermit(scope.pipelineId(), current.intentRevision()), stopped)
+                .getMatchedCount() != 1) throw fenced();
     }
     void requireSharedStopped(ClientSession session,PipelineIntentScope scope) {
         var current=loadInTransaction(session,scope.pipelineId()).orElseThrow(MongoPipelineIntentStore::fenced);
@@ -142,6 +144,61 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
     @Override public Optional<PipelineIntentSnapshot> loadForActuation(String pipelineId) {
         return actuation(pipelineId, false).map(ActuationReading::intent);
+    }
+
+    @Override public Optional<StopPermit> stopCompletionPermit(PipelineIntentSnapshot original) {
+        return transaction(session -> Optional.ofNullable(originalStopRow(session, original))
+                .map(MongoStopReservation::readPermit));
+    }
+
+    @Override public boolean acquireStopCompletion(PipelineIntentSnapshot original, StopPermit permit) {
+        if (original.intentRevision() != permit.intentRevision() || original.deleted()) throw fenced();
+        return transaction(session -> {
+            var row = originalStopRow(session, original);
+            if (row == null) return false;
+            var existing = MongoStopReservation.readPermit(row);
+            if (existing != null) return existing.equals(permit);
+            var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database).find(session, new Document("_id", "config")).first();
+            if (schema == null || !(schema.get("installedVersion") instanceof Integer version)
+                    || version != MongoStopReservation.CONFIG_VERSION) throw fenced();
+            var scope = original.scope();
+            if (intents.updateOne(session, withoutStopPermit(scope.pipelineId(), original.intentRevision()),
+                    new Document("$set", new Document(MongoStopReservation.PERMIT, MongoStopReservation.encodePermit(permit))))
+                    .getMatchedCount() != 1) return false;
+            // Serialize the permit grant with retirement admission on the same active mapping.
+            var mapping = new Document("_id", scope.pipelineId()).append("stateGeneration", scope.stateGeneration())
+                    .append("phase", PipelineStateMapping.Phase.ACTIVE.name())
+                    .append("noteWriteFence", new Document("$lt", Long.MAX_VALUE - 1));
+            if (mappings.updateOne(session, mapping, new Document("$inc", new Document("noteWriteFence", 1L)))
+                    .getMatchedCount() != 1) throw fenced();
+            return true;
+        });
+    }
+
+    @Override public void releaseStopCompletion(PipelineIntentSnapshot original, StopPermit permit) {
+        if (original.intentRevision() != permit.intentRevision()) throw fenced();
+        transaction(session -> {
+            var row = originalStopRow(session, original);
+            if (row != null && permit.equals(MongoStopReservation.readPermit(row))) {
+                intents.updateOne(session, new Document("_id", original.scope().pipelineId())
+                        .append("intentRevision", original.intentRevision())
+                        .append(MongoStopReservation.PERMIT, MongoStopReservation.encodePermit(permit)),
+                        new Document("$unset", new Document(MongoStopReservation.PERMIT, "")));
+            }
+            return null;
+        });
+    }
+
+    private Document originalStopRow(ClientSession session, PipelineIntentSnapshot original) {
+        var row = intents.find(session, new Document("_id", original.scope().pipelineId())).first();
+        if (row == null || !original.equals(decodeCurrent(session, row))) return null;
+        requireScope(session, original.scope(), true);
+        return row;
+    }
+
+    private static Document withoutStopPermit(String id, long revision) {
+        return new Document("_id", id).append("intentRevision", revision)
+                .append(MongoStopReservation.PERMIT, new Document("$exists", false));
     }
 
     @Override public Optional<ActuationReading> readForActuation(String pipelineId) {
@@ -696,7 +753,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             ConfigurationVersion.advance(session, versions, client);
             if (mappings.updateOne(session, mapping, new Document("$set", new Document(FIRST_CLEAR, receipt))
                     .append("$inc", new Document("noteWriteFence", 1L))).getMatchedCount() != 1) throw fenced();
-            if (cleared && intents.replaceOne(session, current, new Document(current)
+            if (cleared && intents.replaceOne(session, withoutStopPermit(scope.pipelineId(), live.intentRevision()), new Document(current)
                     .append("purgeState", false).append("intentRevision", revision)).getMatchedCount() != 1) throw fenced();
             return null;
         });
@@ -880,6 +937,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             PipelineIntentSnapshot held = current == null ? null : pending == null ? decodeCurrent(session, current) : decode(current);
             long revision = held == null ? 0 : held.intentRevision();
             if (revision != expected) return ClearingStopWrite.FENCED;
+            requireNoStopPermit(current);
             if (held != null && !held.scope().equals(scope)) throw fenced();
             // decodeCurrent already proved the exact cache coordinates in this callback.
             Document generation;
@@ -981,6 +1039,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
 
     private void writeIntent(ClientSession session, PipelineIntentScope scope, long revision, DesiredState desired,
             PipelinePreparationInputs pending, Document current, Document generation, boolean explicitStart) {
+        requireNoStopPermit(current);
         Document replacement = header(scope, revision + 1, desired == null);
         if (desired != null) replacement.append("targetState", desired.targetState().name()).append("revision", desired.revision())
                 .append("purgeState", desired.purgeState()).append("assemblyRevision", desired.assemblyRevision())
@@ -1006,7 +1065,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             throw new IllegalStateException("Pipeline state mapping changed within one transaction snapshot");
         }
         if (current == null) intents.insertOne(session, replacement);
-        else if (intents.replaceOne(session, new Document("_id", scope.pipelineId()).append("intentRevision", revision), replacement,
+        else if (intents.replaceOne(session, withoutStopPermit(scope.pipelineId(), revision), replacement,
                 new ReplaceOptions().upsert(false)).getMatchedCount() != 1) {
             throw new IllegalStateException("Pipeline intent changed within one transaction snapshot");
         }
@@ -1018,11 +1077,17 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         if(table.replaceOne(session,new Document("_id",old.pipelineId()).append("intentRevision",revision),header(next,revision+1,true)).getMatchedCount()!=1)throw fenced();
     }
 
+    void requireRetirementAdmission(ClientSession session, String pipelineId, PipelineIntentSnapshot expected) {
+        var row = intents.find(session, new Document("_id", pipelineId)).first();
+        requireNoStopPermit(row);
+        if (expected != null && (row == null || !expected.equals(decodeCurrent(session, row)))) throw fenced();
+    }
+
     void retire(ClientSession session,PipelineIntentScope original) {
         var held=loadInTransaction(session,original.pipelineId());if(held.isEmpty())return;
         var prior=held.orElseThrow();if(!prior.scope().equals(original) || prior.intentRevision()>=Long.MAX_VALUE-1)throw fenced();
         if(prior.deleted())return;
-        if(intents.replaceOne(session,new Document("_id",original.pipelineId()).append("intentRevision",prior.intentRevision()),
+        if(intents.replaceOne(session,withoutStopPermit(original.pipelineId(), prior.intentRevision()),
                 header(original,prior.intentRevision()+1,true)).getMatchedCount()!=1)throw fenced();
     }
 
@@ -1035,9 +1100,9 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         var desired = original.desired(); long next = original.intentRevision() + 1;
         var replacement = header(target, next, false).append("targetState", desired.targetState().name()).append("revision", desired.revision())
                 .append("purgeState", false).append("assemblyRevision", desired.assemblyRevision()).append("reassemble", false).append("rebuiltAtStateEpoch", null);
-        if (intents.replaceOne(session, new Document("_id", target.pipelineId()).append("intentRevision", original.intentRevision())
+        if (intents.replaceOne(session, withoutStopPermit(target.pipelineId(), original.intentRevision())
                         .append("stateGeneration", original.scope().stateGeneration()), replacement).getMatchedCount() != 1)
-            throw new IllegalStateException("original rebuild intent changed within one CONFIG snapshot");
+            throw fenced();
         return next;
     }
 
@@ -1103,6 +1168,11 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     private static void validateFields(Document row, boolean deleted) {
         var fields = new HashSet<>(HEADER);
         if (!deleted) fields.addAll(BODY);
+        if (!deleted && row.containsKey(MongoStopReservation.PERMIT)) {
+            fields.add(MongoStopReservation.PERMIT);
+            if (!Long.valueOf(MongoStopReservation.readPermit(row).intentRevision()).equals(row.get("intentRevision")))
+                throw unreadable();
+        }
         if (!deleted && row.containsKey(PREPARATION)) {
             fields.add(PREPARATION);
             if (!PipelineState.RUNNING.name().equals(row.get("targetState"))) throw unreadable();
@@ -1114,6 +1184,10 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             }
         }
         if (!fields.equals(row.keySet())) throw unreadable();
+    }
+
+    private static void requireNoStopPermit(Document row) {
+        if (row != null && MongoStopReservation.readPermit(row) != null) throw fenced();
     }
 
     private static DesiredState decodeDesired(Document row, PipelineIntentScope scope) {
