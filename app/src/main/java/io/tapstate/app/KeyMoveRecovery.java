@@ -98,49 +98,89 @@ final class KeyMoveRecovery {
                 }
             }
         }
+        var verified = new HashMap<>(checkpoints);
         Runnable requireRetained = () -> {
-            // Keep the end of the verified suffix fixed even when this chain serves other pipelines.
+            var latest = verifyAdvances(stores, consumers, verified, active);
             var checked = new java.util.HashSet<String>();
             for (var consumer : consumers) {
                 var key = consumer.context().key();
                 if (checked.add(key.miningChainId())) {
-                    verifySource.accept(key.sourceId(), checkpoints.get(key.miningChainId()).position().token());
+                    var original = checkpoints.get(key.miningChainId()).position().token();
+                    var next = latest.get(key.miningChainId()).position().token();
+                    verifySource.accept(key.sourceId(), original);
+                    if (!original.equals(next)) verifySource.accept(key.sourceId(), next);
                 }
             }
-            requireRetainedLogs(stores, consumers, checkpoints, active);
+            requireRetainedLogs(stores, consumers, latest, active);
+            verified.putAll(latest);
         };
         requireRetained.run();
         return requireRetained;
     }
 
-    private static void requireRetainedLogs(SrsStores stores, java.util.Collection<SrsConsumerProgress> consumers,
+    // Other pipelines can keep the same reader running. Freeze one new checkpoint per chain
+    // and inspect only rows added since the last fully successful check.
+    private static Map<String, SrsCaptureCheckpoint> verifyAdvances(SrsStores stores,
+            java.util.Collection<SrsConsumerProgress> consumers,
             Map<String, SrsCaptureCheckpoint> checkpoints, Runnable active) {
-        // Retention runs independently of the stopped pipeline. An earlier ring may have lost
-        // its unread prefix while we scanned another table. Do not chase newly arriving rows.
         var latest = new HashMap<String, SrsCaptureCheckpoint>();
+        var scanned = new java.util.HashSet<String>();
         for (var consumer : consumers) {
             active.run();
             var key = consumer.context().key();
             var chain = key.miningChainId();
             var original = checkpoints.get(chain);
             var current = latest.computeIfAbsent(chain, id -> stoppedCheckpoint(stores, id));
-            var before = original.position().order();
-            var now = current.position().order();
-            if (before.epoch() != now.epoch() || now.seq() < before.seq()
-                    || now.equals(before) && !current.position().equals(original.position())) {
-                throw ThreeLayerStorePort.refused();
-            }
+            requireContinuation(original, current, consumer);
             for (var entry : consumer.cursor().sinkAckedByTable().entrySet()) {
                 active.run();
                 var table = entry.getKey();
                 var end = original.tables().get(table);
                 var head = current.tables().get(table);
+                var ring = SrsRingbuffer.ringName(chain, table);
+                if (head.sequence() > end.sequence() && scanned.add(ring)
+                        && !readRange(stores.log(), ring, entry.getValue(), end.sequence() + 1, head.sequence(), active)) {
+                    throw PipelineKeyMoveWindows.unresolved(key.pipelineId());
+                }
+            }
+        }
+        return latest;
+    }
+
+    // Retention may trim an earlier table during another table's scan or the source check.
+    private static void requireRetainedLogs(SrsStores stores, java.util.Collection<SrsConsumerProgress> consumers,
+            Map<String, SrsCaptureCheckpoint> latest, Runnable active) {
+        var observed = new HashMap<String, SrsCaptureCheckpoint>();
+        for (var consumer : consumers) {
+            active.run();
+            var key = consumer.context().key();
+            var chain = key.miningChainId();
+            var current = observed.computeIfAbsent(chain, id -> stoppedCheckpoint(stores, id));
+            requireContinuation(latest.get(chain), current, consumer);
+            for (var entry : consumer.cursor().sinkAckedByTable().entrySet()) {
+                active.run();
+                var table = entry.getKey();
                 var bounds = stores.log().bounds(SrsRingbuffer.ringName(chain, table));
-                if (head == null || !end.model().equals(head.model()) || head.sequence() < end.sequence()
-                        || bounds.largestSequence() < end.sequence()
+                if (bounds.largestSequence() < latest.get(chain).tables().get(table).sequence()
                         || bounds.trimmedThrough() > confirmedFloor(entry.getValue().order())) {
                     throw PipelineKeyMoveWindows.unresolved(key.pipelineId());
                 }
+            }
+        }
+    }
+
+    private static void requireContinuation(SrsCaptureCheckpoint previous, SrsCaptureCheckpoint current,
+            SrsConsumerProgress consumer) {
+        var before = previous.position().order();
+        var now = current.position().order();
+        if (before.epoch() != now.epoch() || now.seq() < before.seq()
+                || now.equals(before) && !current.equals(previous)) throw ThreeLayerStorePort.refused();
+        if (now.equals(before)) return;
+        for (var table : consumer.cursor().sinkAckedByTable().keySet()) {
+            var end = previous.tables().get(table);
+            var head = current.tables().get(table);
+            if (head == null || !end.model().equals(head.model()) || head.sequence() < end.sequence()) {
+                throw ThreeLayerStorePort.refused();
             }
         }
     }
@@ -164,11 +204,16 @@ final class KeyMoveRecovery {
     // up to that fixed checkpoint. New arrivals do not extend this scan.
     private static boolean replayable(SrsLogStore log, String ring, ChainPosition confirmed, long through,
             Runnable active) {
-        var order = confirmed.order();
         // A pinned snapshot precedes ring sequence zero. Its token belongs to the snapshot, not a log entry.
-        long floor = confirmedFloor(order);
-        long first = Math.max(0L, floor);
+        long floor = confirmedFloor(confirmed.order());
         if (through == -1L) return floor == -1L && log.bounds(ring).trimmedThrough() == -1L;
+        return readRange(log, ring, confirmed, Math.max(0L, floor), through, active);
+    }
+
+    private static boolean readRange(SrsLogStore log, String ring, ChainPosition confirmed, long first,
+            long through, Runnable active) {
+        var order = confirmed.order();
+        long floor = confirmedFloor(order);
         while (first <= through) {
             active.run();
             int size = (int) Math.min(256L, through - first + 1);

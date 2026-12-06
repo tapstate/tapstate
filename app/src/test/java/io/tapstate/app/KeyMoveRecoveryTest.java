@@ -210,7 +210,8 @@ class KeyMoveRecoveryTest {
         var recheck = KeyMoveRecovery.requireStoppedLogs(f.stores, List.of(f.consumer), () -> {}, (source, token) -> {});
 
         // openServingEpoch advances the chain before the new reader publishes its first checkpoint.
-        when(f.chain.epoch()).thenReturn(4L);
+        assertThatThrownBy(() -> KeyMoveRecovery.requireStoppedLogs(f.stores, List.of(f.consumer), () -> {},
+                (source, token) -> when(f.chain.epoch()).thenReturn(4L))).isInstanceOf(TapstateException.class);
         assertThatThrownBy(recheck::run).isInstanceOf(TapstateException.class);
         assertThatThrownBy(f::verify).isInstanceOf(TapstateException.class);
     }
@@ -230,9 +231,51 @@ class KeyMoveRecoveryTest {
             when(f.chain.checkpoint()).thenReturn(old, changed);
             assertThatThrownBy(f::verify).isInstanceOf(TapstateException.class);
         }
+        f.log.store(f.ring, 13, record(3, "t13"));
         when(f.chain.checkpoint()).thenReturn(old,
                 new SrsCaptureCheckpoint(advanced, Map.of("orders", new SrsTableCheckpoint(f.model, 13))));
         f.verify();
+    }
+
+    @Test
+    void sharedCaptureMustBridgeEveryNewSequenceBeforeAcceptingTheNextCheckpoint() {
+        var f = new StoppedLog();
+        when(f.cursor.sinkAckedByTable()).thenReturn(Map.of("orders", new ChainPosition(new SourceOrder(3, 12), "t12")));
+        when(f.chain.checkpoint()).thenReturn(new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(3, 19), "end"),
+                Map.of("orders", new SrsTableCheckpoint(f.model, 12))));
+        f.log.store(f.ring, 12, record(3, "t12"));
+        var log = spy(f.log);
+        var stores = new SrsStores(f.chains, f.stores.models(), log, f.stores.consumers());
+        var calls = new java.util.ArrayList<String>();
+        var verify = KeyMoveRecovery.requireStoppedLogs(stores, List.of(f.consumer), () -> {}, (source, token) -> {
+            calls.add(token);
+            if (token.equals("expired")) throw ThreeLayerStorePort.refused();
+        });
+        var next = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(3, 20), "next"),
+                Map.of("orders", new SrsTableCheckpoint(f.model, 15)));
+        when(f.chain.checkpoint()).thenReturn(next);
+        log.store(f.ring, 15, record(3, "t15"));
+        assertThatThrownBy(verify::run).isInstanceOf(TapstateException.class);
+        log.store(f.ring, 13, record(2, "t13"));
+        log.store(f.ring, 14, record(3, "t14"));
+        assertThatThrownBy(verify::run).isInstanceOf(TapstateException.class);
+        log.store(f.ring, 13, record(3, "t13"));
+        verify.run();
+        assertThat(calls).endsWith("end", "next");
+        var later = Map.of("orders", new SrsTableCheckpoint(f.model, 16));
+        log.store(f.ring, 16, record(3, "t16"));
+        when(f.chain.checkpoint()).thenReturn(new SrsCaptureCheckpoint(next.position(), later));
+        assertThatThrownBy(verify::run).isInstanceOf(TapstateException.class);
+        when(f.chain.checkpoint()).thenReturn(new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(3, 21), "expired"), later));
+        assertThatThrownBy(verify::run).isInstanceOf(TapstateException.class);
+        assertThat(calls).endsWith("end", "expired");
+        when(f.chain.checkpoint()).thenReturn(new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(3, 21), "ok"), later));
+        verify.run();
+        verify(log).readBatch(f.ring, 12L, 1);
+        verify(log, times(3)).readBatch(f.ring, 13L, 3);
+        verify(log, times(2)).readBatch(f.ring, 16L, 1);
+        when(f.chain.checkpoint()).thenReturn(next);
+        assertThatThrownBy(verify::run).isInstanceOf(TapstateException.class);
     }
 
     @Test
