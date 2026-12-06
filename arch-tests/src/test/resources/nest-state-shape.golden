@@ -103,7 +103,6 @@ io.tapstate.runtime.engine.nest.RootAssembly :: field :: heldElements :: java.ut
 # never that a root was already emitted complete. The class identity remains readable.
 io.tapstate.runtime.engine.nest.RootAssembly :: field :: missingObjectReferences :: java.util.Set<io.tapstate.runtime.engine.nest.RootAssembly$MissingObjectReference>
 # Null permits inferred-key jobs only. Fresh roots receive an explicit initial history at creation.
-io.tapstate.runtime.engine.nest.RootAssembly :: field :: outputHistory :: io.tapstate.runtime.engine.nest.NestOutputHistory
 io.tapstate.runtime.engine.nest.RootAssembly :: field :: rootFields :: java.util.Map<java.lang.String, java.lang.Object>
 io.tapstate.runtime.engine.nest.RootAssembly :: field :: rootOrder :: io.tapstate.core.event.SourceOrder
 io.tapstate.runtime.engine.nest.RootAssembly :: field :: rootPresent :: boolean
