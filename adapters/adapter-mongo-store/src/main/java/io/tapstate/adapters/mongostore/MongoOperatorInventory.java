@@ -293,7 +293,7 @@ final class MongoOperatorInventory {
                 .append("namespace", OperatorStateText.encode(placement.namespace()));
     }
 
-    private static OperatorPlacement placement(PipelineIntentScope scope, Document location) {
+    static OperatorPlacement placement(PipelineIntentScope scope, Document location) {
         if (!location.keySet().equals(Set.of("database", "resource", "stepId", "pathId", "namespace"))) throw unreadable(scope);
         return new OperatorPlacement(scope, location.getString("database"), OperatorPlacement.Resource.valueOf(location.getString("resource")),
                 OperatorStateText.decode(location.getString("stepId")), OperatorStateText.decode(location.getString("pathId")), OperatorStateText.decode(location.getString("namespace")));

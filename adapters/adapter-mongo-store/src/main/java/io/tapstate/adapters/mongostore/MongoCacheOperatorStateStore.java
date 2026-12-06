@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import io.tapstate.spi.store.LeasedStateStore;
 import io.tapstate.spi.store.NestReleaseStore;
 import io.tapstate.spi.store.OperatorPlacement;
+import io.tapstate.spi.store.PipelineStoreViews;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.OrderedStateStore;
 import org.bson.Document;
@@ -219,6 +220,34 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         var value = row(id, state);
         if (route != null) value.append("pendingRelease", true).append("releaseKey", new Binary(route));
         return value;
+    }
+
+    long inspectStopped(ClientSession session, Document inventory, Runnable check, PipelineStoreViews.NestVisitor visitor) {
+        if (table != SystemCollections.CACHE_NEST_STATE || !MongoOperatorInventory.knowsPlacement(inventory, placement)) {
+            throw MongoCachePipelineAccess.fenced();
+        }
+        if (!target.getName().equals(access.database.getName())) {
+            String owner = MongoCacheOperatorDatabases.requireOwner(session, target, access.operatorDatabases);
+            MongoOperatorInventory.requireDatabase(inventory, target.getName(), owner, access.scope);
+        }
+        new MongoCacheNestShapeStore(access, placement.database()).requirePath(session, placement);
+        long count = 0;
+        try (var cursor = table.on(target).find(session, new Document("_id.placement", address))
+                .hintString("operator_placement").batchSize(BATCH_KEYS).iterator()) {
+            while (cursor.hasNext()) {
+                if (count % BATCH_KEYS == 0) check.run();
+                var row = cursor.next();
+                if (!(row.get("_id") instanceof Document stored)
+                        || !List.copyOf(stored.keySet()).equals(List.of("placement", "key"))
+                        || !(stored.get("key") instanceof String encoded)) throw access.unreadable("operator-identity");
+                String key;
+                try { key = OperatorStateText.decode(encoded); }
+                catch (IllegalArgumentException invalid) { throw access.unreadable("operator-identity"); }
+                visitor.accept(placement, key, decode(row, id(key)), row.containsKey("pendingRelease"));
+                count++;
+            }
+        }
+        return count;
     }
 
     @Override public List<PendingKey> pendingReleases(String namespace, String afterKey) {

@@ -3,6 +3,7 @@ package io.tapstate.e2e;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.IndexOptions;
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.pdk.ConnectorError;
 import io.tapstate.adapters.pdk.ConnectorIntrospector;
 import io.tapstate.adapters.pdk.ConnectorRef;
@@ -20,6 +21,7 @@ import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TransformBody;
+import io.tapstate.runtime.engine.OperatorMapCoordinates;
 import io.tapstate.runtime.engine.nest.NestOutputReplay;
 import io.tapstate.runtime.engine.nest.NestTable;
 import io.tapstate.runtime.engine.nest.NestTopology;
@@ -29,10 +31,15 @@ import io.tapstate.spi.sink.SinkConfig;
 import io.tapstate.spi.sink.TargetField;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.spi.sink.WriteMode;
+import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.StorageBinding;
+import io.tapstate.spi.store.WorkloadClaimFence;
+import io.tapstate.spi.store.WorkloadClaimKey;
+import io.tapstate.spi.store.WorkloadClaimType;
+import io.tapstate.spi.store.WorkloadOwner;
 import io.tapstate.testsupport.DockerGate;
 import org.bson.Document;
-import org.bson.types.Binary;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -490,7 +497,7 @@ class ExplicitTargetKeyIT {
                 AutoCloseable dropSource = () -> sql.execute("DROP DATABASE `" + database + "`");
                 var client = MongoClients.create(targetUri);
                 AutoCloseable dropTarget = () -> client.getDatabase(database).drop();
-                var storage = PreparedNativeStore.create();
+                var storage = PreparedNativeStore.create().retainingConnectorDirectory();
                 var server = Tiers.REAL_PROCESS.launch(storage)) {
             sql.execute("CREATE TABLE ORDERS (ID INT PRIMARY KEY, TENANT INT NOT NULL, ORDER_NO INT NOT NULL, "
                     + "ACTIVE INT NOT NULL DEFAULT 1, UNIQUE KEY uq_order (TENANT, ORDER_NO))");
@@ -623,21 +630,43 @@ class ExplicitTargetKeyIT {
             stopAfterConfirmedMoves(control, storage);
             if (projected) sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=107 WHERE ID=2");
             sql.executeUpdate("DELETE FROM ORDERS WHERE ID=3");
-            if (projected) {
-                verifyRejectedNestChange(control, storage, workspace, rows, peer, shared);
+            if (inferredPeer) {
+                // Process-backed leases are local to the server JVM. Only acquire a timed
+                // inspection claim after that process has given up its ownership.
+                server.close();
+                try (var cache = MongoClients.create(storage.cacheUri())) {
+                    var states = cache.getDatabase(storage.cacheDatabase()).getCollection("nest_state");
+                    long size = states.countDocuments(new Document("_id.placement.scope.pipelineId", PIPELINE));
+                    verifyStoppedNestOutput(workspace.get("orders.tap.yml"), stoppedRoots(storage, size), rows, peer);
+                }
+                try (var restarted = Tiers.REAL_PROCESS.launch(storage)) {
+                    var next = new ControlPlane(restarted.baseUrl());
+                    storage.loginAndAwaitBusiness(next);
+                    resumeNestedOrders(next, storage, workspace, rows, peer, projected, shared, number);
+                }
+            } else {
+                resumeNestedOrders(control, storage, workspace, rows, peer, projected, shared, number);
             }
-            control.lifecycle(PIPELINE, LifecycleVerb.START);
-            int remainingNumber = projected ? 107 : 100;
-            var remaining = new Document("ID", 2).append("TENANT", 20).append(number, remainingNumber)
-                    .append("items.ITEM_ID", 6);
-            Await.until("restart applies the queued changes to both original targets", BOUND, () -> {
-                assertThat(control.failure(PIPELINE)).isEmpty();
-                return rows.countDocuments() == 1 && peer.countDocuments() == 1
-                        && rows.countDocuments(new Document(remaining).append("_id", "b")) == 1
-                        && peer.countDocuments(remaining) == 1;
-            }, () -> control.pipelineStatus(PIPELINE).toString());
-            stopAndSettle(control);
         }
+    }
+
+    private static void resumeNestedOrders(ControlPlane control, PreparedNativeStore storage,
+            Map<String, String> workspace, MongoCollection<Document> rows, MongoCollection<Document> peer,
+            boolean projected, boolean shared, String number) throws Exception {
+        if (projected) {
+            verifyRejectedNestChange(control, storage, workspace, rows, peer, shared);
+        }
+        control.lifecycle(PIPELINE, LifecycleVerb.START);
+        int remainingNumber = projected ? 107 : 100;
+        var remaining = new Document("ID", 2).append("TENANT", 20).append(number, remainingNumber)
+                .append("items.ITEM_ID", 6);
+        Await.until("restart applies the queued changes to both original targets", BOUND, () -> {
+            assertThat(control.failure(PIPELINE)).isEmpty();
+            return rows.countDocuments() == 1 && peer.countDocuments() == 1
+                    && rows.countDocuments(new Document(remaining).append("_id", "b")) == 1
+                    && peer.countDocuments(remaining) == 1;
+        }, () -> control.pipelineStatus(PIPELINE).toString());
+        stopAndSettle(control);
     }
 
     private static void verifyRejectedNestChange(ControlPlane control, PreparedNativeStore storage,
@@ -664,7 +693,6 @@ class ExplicitTargetKeyIT {
             String peerSelection = "      match_fields: [ID]\n";
             String edited;
             if (!pipeline.contains(peerSelection)) {
-                verifyStoppedNestOutput(pipeline, history, rows, peer);
                 edited = pipeline + peerSelection;
             } else if (!shared) edited = pipeline.replace(peerSelection, "");
             else edited = pipeline.replace("match_fields: [ID]", "match_fields: [TENANT, NUMBER]");
@@ -690,7 +718,39 @@ class ExplicitTargetKeyIT {
 
     // The live source has already changed ID 2 and deleted ID 3. Reconstruct the stopped
     // output from the captured roots and the same Map/Filter implementation used by Jet.
-    private static void verifyStoppedNestOutput(String pipeline, List<Document> history,
+    private static List<byte[]> stoppedRoots(PreparedNativeStore storage, long expectedRows) {
+        var scope = NativePipelineScopes.current(storage, PIPELINE);
+        var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
+        var binding = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+                storage.cacheUri(), storage.cacheDatabase(), null);
+        var root = OperatorMapCoordinates.nest(scope, storage.cacheDatabase(), "assembled", List.of(),
+                OperatorMapCoordinates.NestMap.STATE, null);
+        try (var cache = MongoCacheDomain.connect(binding, Duration.ofSeconds(5), "stopped-nest-witness")) {
+            var claims = cache.workloadClaims(business);
+            var key = new WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, PIPELINE);
+            var previous = claims.read(key).orElseThrow().claim();
+            var owner = new WorkloadOwner("stopped-nest-witness", UUID.randomUUID().toString());
+            var attempt = claims.acquirePipeline(scope, owner, previous.topologyRevision(), Duration.ofMinutes(1));
+            assertThat(attempt.acquired()).isTrue();
+            try {
+                var checkpoint = cache.pipelineStates(scope).read(PIPELINE).orElseThrow();
+                var roots = new ArrayList<byte[]>();
+                var counts = cache.inspectStoppedNest(scope, WorkloadClaimFence.from(attempt.claim()),
+                        checkpoint.epoch(), () -> {}, (placement, stateKey, bytes, pending) -> {
+                            assertThat(pending).isFalse();
+                            if (root.equals(placement)) roots.add(bytes);
+                        });
+                assertThat(counts.values().stream().mapToLong(Long::longValue).sum()).isEqualTo(expectedRows);
+                assertThat(counts.get(root)).isEqualTo((long) roots.size());
+                assertThat(roots).isNotEmpty();
+                return roots;
+            } finally {
+                assertThat(claims.release(attempt.claim())).isTrue();
+            }
+        }
+    }
+
+    private static void verifyStoppedNestOutput(String pipeline, List<byte[]> history,
             MongoCollection<Document> business, MongoCollection<Document> peer) throws Exception {
         var steps = ((PipelineResource) new DslParser().parse(pipeline)).transforms();
         var nest = (TransformBody.Nest) ((Step.Inline) steps.getFirst()).body();
@@ -706,9 +766,9 @@ class ExplicitTargetKeyIT {
         try (var map = StatelessTransforms.map(MapSpec.from(projection));
                 var visible = StatelessTransforms.filter(filter.expr())) {
             for (var state : history) {
-                assertThat(state.getBoolean("pendingRelease", false)).isFalse();
-                try (var input = new ObjectInputStream(new ByteArrayInputStream(state.get("state", Binary.class).getData()))) {
-                    if (!(input.readObject() instanceof RootAssembly root) || !root.rootPresent()) continue;
+                try (var input = new ObjectInputStream(new ByteArrayInputStream(state))) {
+                    var root = (RootAssembly) input.readObject();
+                    if (!root.rootPresent()) continue;
                     var replay = NestOutputReplay.inspect(root, topology, "assembled", List.of(map, visible));
                     assertThat(replay.positions()).isNotEmpty();
                     assertThat(replay.targets()).extracting(target -> target.table())

@@ -739,7 +739,7 @@ final class MongoCachePipelineAccess {
         verifyOriginalClaim(session, false);
     }
 
-    void verifyOriginalClaim(ClientSession session, boolean structureChecked) {
+    Document verifyOriginalClaim(ClientSession session, boolean structureChecked) {
         if (original == null) throw fenced();
         if (!structureChecked) MongoCacheWorkloadClaimStore.requireCollection(database);
         var table = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database);
@@ -748,6 +748,7 @@ final class MongoCachePipelineAccess {
         Document row = table.find(session, filter).first();
         if (row == null) throw claimFenced();
         new MongoWorkloadClaimStore(table).inStrictSession(session).decodeStored(row);
+        return row;
     }
 
     void proveClaim(ClientSession session) { proveClaim(session, false); }
