@@ -1029,12 +1029,21 @@ final class StoreBackedDagSource implements DagSource {
 
     private VerifiedMatchPlan validateMatchFields(PipelineResource pipeline, ArtifactStore definitions,
             DraftModelInputs inputs, List<SinkPreparationStore.Input> retainedTargets) {
+        return validateMatchFields(pipeline, definitions, inputs, retainedTargets, false);
+    }
+
+    private VerifiedMatchPlan validateMatchFields(PipelineResource pipeline, ArtifactStore definitions,
+            DraftModelInputs inputs, List<SinkPreparationStore.Input> retainedTargets, boolean inspectInferredNest) {
         var verified = new LinkedHashMap<String, TargetTable>();
         var source = forDraftModels(inputs);
         var inlined = PipelineInlining.inline(pipeline, inputs);
         var serve = (ServeBlock.Inline) inlined.serve();
         var selected = serve.sync().stream().filter(SyncElement::hasMatchFields).toList();
-        if (selected.isEmpty()) return VerifiedMatchPlan.EMPTY;
+        if (selected.isEmpty()) {
+            if (!inspectInferredNest) return VerifiedMatchPlan.EMPTY;
+            if (!startsWithNest(inlined) || serve.sync().isEmpty()) throw ThreeLayerStorePort.refused();
+            selected = serve.sync();
+        }
         var keys = new LinkedHashMap<MatchTarget, VerifiedKey>();
         var sourceColumns = new LinkedHashSet<String>();
         boolean nested = startsWithNest(inlined);
@@ -3140,14 +3149,16 @@ final class StoreBackedDagSource implements DagSource {
             SourceModelSnapshot models, List<SinkPreparationStore.Input> targets, String database,
             StoppedWriterCoverage coverage) {
         if (!startsWithNest(pipeline) || !(pipeline.serve() instanceof ServeBlock.Inline serve)
-                || serve.sync() == null || serve.sync().stream().noneMatch(SyncElement::hasMatchFields)
-                || !supportsSelectedKeys(pipeline, serve) || targets.size() != serve.sync().size()
-                || targets.stream().anyMatch(t -> !scope.equals(t.key().scope()) || t.matchFields().isEmpty())) {
+                || serve.sync() == null || serve.sync().isEmpty() || !supportsSelectedKeys(pipeline, serve)
+                || targets.size() != serve.sync().size()) throw ThreeLayerStorePort.refused();
+        boolean inferred = serve.sync().stream().noneMatch(SyncElement::hasMatchFields);
+        if (targets.stream().anyMatch(t -> !scope.equals(t.key().scope()) || inferred != t.matchFields().isEmpty()
+                || inferred && t.matchOriginHash() != null)) {
             throw ThreeLayerStorePort.refused();
         }
         var inputs = DraftModelInputs.forStart(artifacts(), models::modelForBinding);
         var source = forModelInputs(artifacts(), inputs);
-        var verified = source.validateMatchFields(pipeline, artifacts(), inputs, targets);
+        var verified = source.validateMatchFields(pipeline, artifacts(), inputs, inferred ? List.of() : targets, inferred);
         var vertices = source.sourceVertices(pipeline);
         var tables = source.nestTablesByAlias(pipeline, sourceTablesByName(vertices));
         var coordinates = OperatorCoordinatePlan.compile(scope, pipeline, database, tables::get, Map.of(), nestSettings);
@@ -3156,7 +3167,11 @@ final class StoreBackedDagSource implements DagSource {
         var expected = stoppedNestTables(scope, pipeline, step, verified, owners);
         for (var target : targets) {
             var original = expected.get(target.key().nodeId());
-            if (original == null || !original.preparation().equals(target)) {
+            if (original == null) throw ThreeLayerStorePort.refused();
+            // Inferred-only writers stored the same physical model without a selection or origin.
+            if (inferred) {
+                requireRekey(target, original.preparation());
+            } else if (!original.preparation().equals(target)) {
                 throw unverifiedSelection(pipeline.id(), target.key().nodeId(), target.key().target());
             }
         }
@@ -3167,7 +3182,17 @@ final class StoreBackedDagSource implements DagSource {
             var position = coverage.confirmed(vertex.sourceId(), vertex.table());
             if (position == null || confirmations.put(vertex.stream(), position) != null) throw ThreeLayerStorePort.refused();
         }
-        return new StoppedNestOutputs(scope, coordinates, step, compiled, Map.copyOf(confirmations), List.copyOf(targets));
+        var paths = new LinkedHashMap<List<String>, io.tapstate.core.event.ChainPosition>();
+        if (inferred) {
+            for (var stream : compiled.topology().streams()) {
+                var table = tables.get(stream.alias());
+                var position = table == null ? null : confirmations.get(table.name());
+                if (position == null || paths.put(stream.pathId(), position) != null) throw ThreeLayerStorePort.refused();
+            }
+            if (!paths.containsKey(List.of())) throw ThreeLayerStorePort.refused();
+        }
+        return new StoppedNestOutputs(scope, coordinates, step, compiled, Map.copyOf(confirmations),
+                List.copyOf(targets), Map.copyOf(paths));
     }
 
     private static Map<String, NestBinding.CompiledStep> bindNestOutputs(

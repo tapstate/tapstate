@@ -194,12 +194,49 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
     }
 
     @Test
+    void inferredRootMustBeReleasedAndCoveredByEachInputsWriterBeforeProjection() throws Exception {
+        var processor = throttled(WINDOW);
+        var key = List.of("C1");
+        var address = NestStateKeys.nameOf(key);
+        var confirmed = Map.of(List.<String>of(), new ChainPosition(at(1), "root"),
+                List.of("policies"), new ChainPosition(at(2), "child"));
+        feed(processor, ROOT_ROWS, customer(1, "C1", "100"));
+        feed(processor, FROM_POLICIES, policyElement(2, "C1", "P1"));
+        var pending = StateWaveSize.encode(store.load(key));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inferredImage(
+                address, pending, TOPOLOGY, "doc", List.of(), confirmed))
+                .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        clock.advance(WINDOW + 1);
+        idle(processor);
+        var original = StateWaveSize.encode(store.load(key));
+        for (var path : confirmed.keySet()) {
+            var stale = new java.util.HashMap<>(confirmed);
+            stale.put(path, new ChainPosition(at(0), null));
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inferredImage(
+                    address, original, TOPOLOGY, "doc", List.of(event -> {
+                        throw new AssertionError("ahead of a writer");
+                    }), stale)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        }
+        var image = NestOutputReplay.inferredImage(address, original, TOPOLOGY, "doc", List.of(), confirmed);
+        assertThat(image.orElseThrow()).containsEntry("name", "100").containsKey("policies");
+        assertThat(NestOutputReplay.inferredImage(address, original, TOPOLOGY, "doc",
+                List.of(event -> List.of()), confirmed)).isEmpty();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inspectStored(
+                address, original, TOPOLOGY, "doc", List.of())).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        assertThat(store.load(key).outputHistory()).isNull();
+    }
+
+    @Test
     void stoppedRootMustMatchItsAddressBeforeAnyProjection() throws Exception {
         var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of());
         var processor = throttled(0).withOutputTargets(List.of(target));
         feed(processor, ROOT_ROWS, customer(1, "C1", "100"));
         var bytes = StateWaveSize.encode(store.load(List.of("C1")));
         var other = NestStateKeys.nameOf(List.of("C2"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inferredImage(
+                NestStateKeys.nameOf(List.of("C1")), bytes, TOPOLOGY, "doc", List.of(),
+                Map.of(List.of(), new ChainPosition(at(1), "root"))))
+                .isInstanceOf(io.tapstate.core.common.TapstateException.class);
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> NestOutputReplay.inspectStored(other, bytes,
                 TOPOLOGY, "doc", List.of(event -> { throw new AssertionError("wrong document projected"); })))
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,

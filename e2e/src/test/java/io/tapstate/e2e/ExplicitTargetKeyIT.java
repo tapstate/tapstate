@@ -490,7 +490,7 @@ class ExplicitTargetKeyIT {
     }
 
     static void verifyNestedOrders(String database, String targetUri) throws Exception {
-        verifyNestedOrders(database, targetUri, false, false, false, false);
+        verifyNestedOrders(database, targetUri, false, false, NestSelection.EXPLICIT, false);
     }
 
     @ParameterizedTest
@@ -501,12 +501,27 @@ class ExplicitTargetKeyIT {
         RealConnectorGate.require("mysql", "mongodb-atlas");
         String database = "nest_" + UUID.randomUUID().toString().replace("-", "");
         try (var target = NetworkedMongo.start()) {
-            verifyNestedOrders(database, target.uriForThisHost(database), true, shared, inferredPeer, liveInspection);
+            verifyNestedOrders(database, target.uriForThisHost(database), true, shared,
+                    inferredPeer ? NestSelection.INFERRED_PEER : NestSelection.EXPLICIT, liveInspection);
         }
     }
 
+    @Test
+    void inferredNestCanCompareItsStoppedImageBeforeFirstSelection() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mysql", "mongodb-atlas");
+        String database = "nest_" + UUID.randomUUID().toString().replace("-", "");
+        try (var target = NetworkedMongo.start()) {
+            verifyNestedOrders(database, target.uriForThisHost(database), true, false, NestSelection.INFERRED, true);
+        }
+    }
+
+    private enum NestSelection { EXPLICIT, INFERRED_PEER, INFERRED }
+
     private static void verifyNestedOrders(String database, String targetUri, boolean projected, boolean shared,
-            boolean inferredPeer, boolean liveInspection) throws Exception {
+            NestSelection selection, boolean liveInspection) throws Exception {
+        boolean inferredPeer = selection != NestSelection.EXPLICIT;
+        boolean inferred = selection == NestSelection.INFERRED;
         var tier = liveInspection ? Tiers.IN_PROCESS : Tiers.REAL_PROCESS;
         var mysql = SharedMySql.settings(database);
         String number = projected ? "NUMBER" : "ORDER_NO";
@@ -526,8 +541,9 @@ class ExplicitTargetKeyIT {
             var peer = client.getDatabase(database).getCollection("by_id_ORDERS");
             rows.createIndex(new Document("TENANT", 1).append(number, 1), new IndexOptions().unique(true));
             peer.createIndex(new Document("ID", 1), new IndexOptions().unique(true));
-            rows.insertOne(new Document("_id", "a").append("ID", 101L).append("TENANT", 10L).append(number, 100L));
-            rows.insertOne(new Document("_id", "b").append("ID", 102L).append("TENANT", 20L).append(number, 100L));
+            if (inferred) rows.createIndex(new Document("ID", 1), new IndexOptions().unique(true));
+            rows.insertOne(new Document("_id", "a").append("ID", inferred ? 1L : 101L).append("TENANT", 10L).append(number, 100L));
+            rows.insertOne(new Document("_id", "b").append("ID", inferred ? 2L : 102L).append("TENANT", 20L).append(number, 100L));
             peer.insertOne(new Document("_id", "original").append("ID", 1L));
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
@@ -591,6 +607,8 @@ class ExplicitTargetKeyIT {
                 pipeline = pipeline.replace("      match_fields: [ID]\n", "");
                 assertThat(pipeline).doesNotContain("match_fields: [ID]");
             }
+            String proposed = pipeline;
+            if (inferred) pipeline = pipeline.replace("      match_fields: [TENANT, NUMBER]\n", "");
             workspace.put("orders.tap.yml", pipeline);
             control.apply(workspace);
             control.startAnswering(PIPELINE, "target-not-empty", "keep");
@@ -611,6 +629,12 @@ class ExplicitTargetKeyIT {
             }, () -> control.pipelineStatus(PIPELINE).toString());
             assertThat(rows.countDocuments()).isEqualTo(2);
             assertThat(peer.countDocuments()).isEqualTo(2);
+            if (inferred) {
+                stopAfterConfirmedMoves(control, storage);
+                sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=999 WHERE ID=1");
+                verifyInferredNest((InProcessServer) server, storage, rows, proposed);
+                return;
+            }
             sql.executeUpdate("UPDATE ITEMS SET ORDER_ID=2 WHERE ITEM_ID=6");
             Await.until("a moved child reaches only the second tenant", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
@@ -667,6 +691,33 @@ class ExplicitTargetKeyIT {
             } else {
                 resumeNestedOrders(control, storage, workspace, rows, peer, projected, shared, number);
             }
+        }
+    }
+
+    private static void verifyInferredNest(InProcessServer server, PreparedNativeStore storage,
+            MongoCollection<Document> rows, String proposed) throws Exception {
+        var intent = NativePipelineScopes.intent(storage, PIPELINE);
+        var candidate = (PipelineResource) new DslParser().parse(proposed);
+        try (var cache = MongoClients.create(storage.cacheUri())) {
+            var db = cache.getDatabase(storage.cacheDatabase());
+            long epoch = db.getCollection("pipeline_state").find(new Document("_id", PIPELINE)).first().getLong("epoch");
+            var position = sourceProgress(storage, false);
+            var roots = db.getCollection("nest_state");
+            var original = roots.find().into(new ArrayList<>());
+            assertThat(original).isNotEmpty();
+            assertThat(server.verifyStoppedNestRows(intent, epoch, candidate)).isNotBlank();
+            assertThatThrownBy(() -> server.prepareStoppedNestRows(intent, epoch, candidate, (key, value) -> {
+                throw new AssertionError("inferred comparison cannot supply original emission tokens");
+            })).isInstanceOf(TapstateException.class);
+            var address = new Document("_id", "a");
+            assertThat(rows.updateOne(address, new Document("$set", new Document("NUMBER", 999))).getModifiedCount()).isOne();
+            assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, candidate))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                        assertThat(error.args()).containsEntry("table", "live_ORDERS");
+                    });
+            assertThat(roots.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
+            assertThat(sourceProgress(storage, false)).isEqualTo(position);
         }
     }
 

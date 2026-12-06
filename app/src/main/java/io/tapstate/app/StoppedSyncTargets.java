@@ -89,6 +89,12 @@ final class StoppedSyncTargets implements AutoCloseable {
         var destinations = outputs.stream().map(output -> new Destination(
                 new StoppedKeyPairs.Identity(output.node(), output.table(), output.key(), output.conflicts()),
                 candidates.get(output.node()).target())).toList();
+        if (!plan.inferredPaths().isEmpty()) {
+            // Comparing an inferred image cannot reconstruct the original per-root emission tokens.
+            if (staging != null) throw ThreeLayerStorePort.refused();
+            return compare(pipeline, artifacts, connectors, resources, destinations, guard,
+                    accept -> plan.compareInferred(scan, accept));
+        }
         return compare(pipeline, artifacts, connectors, resources, destinations, guard, accept ->
                 plan.inspect(scan, (key, stored) -> {
                     stored.replay().image().ifPresent(accept);

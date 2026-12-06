@@ -31,9 +31,31 @@ public record NestOutputReplay(Optional<Map<String, Object>> image, Map<String, 
     public static Stored readStored(String stateKey, byte[] state, NestTopology topology, String stream,
             List<TransformPort> stages) {
         var vertex = topology.assembler();
+        var root = decode(stateKey, state, vertex);
+        return new Stored(root, vertex, stream, inspect(root, topology, stream, stages));
+    }
+
+    private static RootAssembly decode(String stateKey, byte[] state, NestVertex vertex) {
         if (!(NestStateMapStore.decodeState(vertex.mapName(), state) instanceof RootAssembly root)
                 || !root.matchesStoredKey(vertex, stateKey)) throw RootMoveAcks.unconfirmed(vertex);
-        return new Stored(root, vertex, stream, inspect(root, topology, stream, stages));
+        return root;
+    }
+
+    /**
+     * Only for an independently verified inferred-key roster. The retained orders can disprove
+     * coverage, but cannot supply a resume token or prove that the writer applied this image.
+     */
+    public static Optional<Map<String, Object>> inferredImage(String stateKey, byte[] state, NestTopology topology,
+            String stream, List<TransformPort> stages, Map<List<String>, ChainPosition> confirmedByPath) {
+        var vertex = topology.assembler();
+        var root = decode(stateKey, state, vertex);
+        if (root.outputHistory() != null) throw RootMoveAcks.unconfirmed(vertex);
+        root.visitStoredOrders((path, order) -> {
+            var confirmed = confirmedByPath.get(path);
+            if (order == null || order.epoch() < 1 || confirmed == null || confirmed.order() == null
+                    || order.compareTo(confirmed.order()) > 0) throw RootMoveAcks.unconfirmed(vertex);
+        });
+        return render(root, topology, stream, stages).map(Envelope::after);
     }
 
     /** A private decode of one original root. Candidate bytes have no authority to replace active state. */
@@ -73,14 +95,8 @@ public record NestOutputReplay(Optional<Map<String, Object>> image, Map<String, 
             List<TransformPort> stages) {
         var vertex = topology.assembler();
         var history = root.outputHistory();
-        // External references need their own snapshot at this same boundary.
-        if (history == null || history.outputs().isEmpty() || !topology.foldingAllowed()
-                || !topology.lookups().isEmpty() || root.hasUnreleasedOutput()) {
-            throw RootMoveAcks.unconfirmed(vertex);
-        }
-        var rendered = root.render(topology.slots());
-        var row = rendered.map(fields -> AssemblerProcessor.outputDocument(0, stream, root, topology.slots(), fields))
-                .map(document -> project(document, stages, vertex));
+        if (history == null || history.outputs().isEmpty()) throw RootMoveAcks.unconfirmed(vertex);
+        var row = render(root, topology, stream, stages);
         var positions = history.outputs().values().iterator().next().positions();
         if (positions.isEmpty()) throw RootMoveAcks.unconfirmed(vertex);
         for (var entry : history.outputs().entrySet()) {
@@ -94,6 +110,18 @@ public record NestOutputReplay(Optional<Map<String, Object>> image, Map<String, 
             }
         }
         return new NestOutputReplay(row.map(Envelope::after), positions, history.outputs().keySet(), root.rootPresent());
+    }
+
+    private static Optional<Envelope> render(RootAssembly root, NestTopology topology, String stream,
+            List<TransformPort> stages) {
+        var vertex = topology.assembler();
+        // External references need their own snapshot at this same boundary.
+        if (!topology.foldingAllowed() || !topology.lookups().isEmpty() || root.hasUnreleasedOutput()) {
+            throw RootMoveAcks.unconfirmed(vertex);
+        }
+        return root.render(topology.slots())
+                .map(fields -> AssemblerProcessor.outputDocument(0, stream, root, topology.slots(), fields))
+                .map(document -> project(document, stages, vertex));
     }
 
     // A root deletion and a filtered image both retract the last visible output.

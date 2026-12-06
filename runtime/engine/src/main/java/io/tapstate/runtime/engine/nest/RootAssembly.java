@@ -234,6 +234,23 @@ public final class RootAssembly implements Serializable {
         return holdsAnything() || (rootPresent && missingObjectReferences == null);
     }
 
+    /** Orders retained in a legacy assembly, including tombstones. Released connector tokens are gone. */
+    void visitStoredOrders(java.util.function.BiConsumer<List<String>, SourceOrder> visitor) {
+        visitor.accept(List.of(), rootOrder);
+        visitStoredOrders(children, List.of(), visitor);
+    }
+
+    private static void visitStoredOrders(Map<String, Map<List<Object>, ElementNode>> children, List<String> parent,
+            java.util.function.BiConsumer<List<String>, SourceOrder> visitor) {
+        children.forEach((field, elements) -> {
+            var path = deeper(parent, field);
+            for (var element : elements.values()) {
+                visitor.accept(path, element.order());
+                visitStoredOrders(element.children(), path, visitor);
+            }
+        });
+    }
+
     /** The existing state may have been sent before a restart lost the target acknowledgement. */
     void coverRootReplay(Map<String, ChainPosition> positions) {
         fromRoot.add(positions);
