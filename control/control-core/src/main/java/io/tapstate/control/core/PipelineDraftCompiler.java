@@ -24,6 +24,7 @@ import io.tapstate.core.sql.SqlFrontEnd;
 import io.tapstate.spi.store.PipelineDraft;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -573,7 +574,7 @@ public final class PipelineDraftCompiler {
     }
 
     private record GraphInputs(Map<String, PipelineDraft.Node> nodes, Map<String, List<String>> inputs,
-            Map<String, SourceRef> bindings) {}
+            Map<String, SourceRef> bindings, Map<String, String> aliasesBySource, Map<String, String> stepNodes) {}
 
     public static String graphModelDiagnostic(PipelineDraft draft) {
         return draft.graph() != null && graphSizeError(draft.graph()) != null ? "draft-graph-too-large" : null;
@@ -603,6 +604,11 @@ public final class PipelineDraftCompiler {
             }
         }
         var bindings = sourceBindings(inputSources, Set.of(), graph.sourceNodeConfigs(), existingAliases);
+        return indexGraphInputs(graph, requireCompleteEdges, nodes, bindings);
+    }
+
+    private static GraphInputs indexGraphInputs(PipelineDraft.Graph graph, boolean requireCompleteEdges,
+            Map<String, PipelineDraft.Node> nodes, Map<String, SourceRef> bindings) {
         Map<String, List<String>> inputs = new LinkedHashMap<>();
         for (PipelineDraft.Edge edge : graph.edges()) {
             if (requireCompleteEdges && (!nodes.containsKey(edge.source()) || !nodes.containsKey(edge.target()))) {
@@ -610,7 +616,22 @@ public final class PipelineDraftCompiler {
             }
             inputs.computeIfAbsent(edge.target(), ignored -> new ArrayList<>()).add(edge.source());
         }
-        return new GraphInputs(nodes, inputs, bindings);
+        // Canvas edges disambiguate repeated inputs. An explicit physical Source ID can also
+        // stand alone when it has exactly one binding and does not name another graph input.
+        var aliases = new HashMap<String, String>();
+        var reserved = new HashSet<String>();
+        for (var ref : bindings.values()) {
+            reserved.add(ref.binding());
+            String prior = aliases.putIfAbsent(ref.id(), ref.binding());
+            if (prior != null && !prior.equals(ref.binding())) reserved.add(ref.id());
+        }
+        var stepNodes = new HashMap<String, String>();
+        for (var node : nodes.values()) {
+            if (isGraphTransform(node)) stepNodes.put(graphStepId(node), node.id());
+        }
+        aliases.keySet().removeAll(reserved);
+        aliases.keySet().removeAll(stepNodes.keySet());
+        return new GraphInputs(nodes, inputs, bindings, aliases, stepNodes);
     }
 
     /** Node IDs accepted by the authoring model query. A Wizard target has a field selector once it names a table. */
@@ -660,31 +681,38 @@ public final class PipelineDraftCompiler {
         if (selected == null) throw new IllegalArgumentException("unknown graph node: " + nodeId);
         var steps = new LinkedHashMap<String, Step.Inline>();
         var outputs = new LinkedHashMap<String, List<String>>();
-        var refs = graphOutputs(nodeId, graph.nodes(), graph.inputs(), outputs, new HashSet<>(), steps, graph.bindings());
+        var refs = graphOutputs(nodeId, graph, outputs, new HashSet<>(), steps);
         if (refs.isEmpty()) throw new IllegalArgumentException("node requires an input: " + nodeId);
-        // An explicit from can name a source binding with no incoming canvas edge.
-        var referenced = new HashSet<String>();
-        for (var step : steps.values()) {
-            var inputs = switch (step.from()) {
-                case FromClause.Flow flow -> flow.refs();
-                case FromClause.Aliases aliases -> aliases.aliases().values();
-            };
-            for (var input : inputs) {
-                if (input instanceof FromRef.Literal literal && !steps.containsKey(literal.ref())) {
-                    int dot = literal.ref().indexOf('.');
-                    if (dot > 0) referenced.add(literal.ref().substring(0, dot));
-                }
-            }
-        }
-        var active = new LinkedHashMap<>(graph.bindings());
-        active.entrySet().removeIf(entry -> !outputs.containsKey(entry.getKey())
-                && !referenced.contains(entry.getValue().binding()));
+        var active = modelBindings(graph, outputs.keySet(), steps);
         var rename = "target".equals(selected.type())
                 ? graphTargetRename(selected, graph.nodes(), graph.inputs(), graph.bindings(), steps) : null;
         var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft), sourceRefs(active, Set.of()),
                 List.copyOf(steps.values()), null, null, null, Map.of());
         return new ModelBranch(pipeline, refs.stream().map(PipelineDraftCompiler::graphFromRef).toList(), rename,
                 !"source".equals(selected.type()) && !"target".equals(selected.type()));
+    }
+
+    private static Map<String, SourceRef> modelBindings(GraphInputs graph, Set<String> walked,
+            Map<String, Step.Inline> steps) {
+        var stepIds = new HashSet<String>();
+        steps.values().forEach(step -> stepIds.add(step.id()));
+        var referenced = new HashSet<String>();
+        for (var entry : steps.entrySet()) {
+            // Implicit edges were already walked. Only explicit inputs can reach other sources.
+            if (!graph.nodes().get(entry.getKey()).config().containsKey("from")) continue;
+            for (var input : graphReferences(entry.getValue().from())) {
+                // Only discovery knows which bindings own a bare table or match a pattern.
+                if (!(input instanceof FromRef.Literal literal)) return graph.bindings();
+                if (stepIds.contains(literal.ref())) continue;
+                int dot = literal.ref().indexOf('.');
+                if (dot <= 0) return graph.bindings();
+                referenced.add(literal.ref().substring(0, dot));
+            }
+        }
+        var active = new LinkedHashMap<>(graph.bindings());
+        active.entrySet().removeIf(entry -> !walked.contains(entry.getKey())
+                && !referenced.contains(entry.getValue().binding()));
+        return active;
     }
 
     private PipelineResource compileGraph(PipelineDraft draft) {
@@ -703,7 +731,7 @@ public final class PipelineDraftCompiler {
                 if (view != null) {
                     throw new IllegalArgumentException("graph has more than one view node");
                 }
-                List<String> refs = graphOutputs(node.id(), nodes, inputs, outputs, visiting, steps, bindings);
+                List<String> refs = graphOutputs(node.id(), prepared, outputs, visiting, steps);
                 if (refs.size() != 1) {
                     throw new IllegalArgumentException("view node requires exactly one input: " + node.id());
                 }
@@ -718,7 +746,7 @@ public final class PipelineDraftCompiler {
                 if (serve != null) {
                     throw new IllegalArgumentException("graph has more than one target node");
                 }
-                List<String> refs = graphOutputs(node.id(), nodes, inputs, outputs, visiting, steps, bindings);
+                List<String> refs = graphOutputs(node.id(), prepared, outputs, visiting, steps);
                 if (refs.isEmpty()) {
                     throw new IllegalArgumentException("target node requires an input: " + node.id());
                 }
@@ -742,7 +770,7 @@ public final class PipelineDraftCompiler {
                         List.of(new SyncElement(node.id(), targetSource, writeMode(node.config(), node.id()), rename,
                                 null, onFullLoad(node.config(), node.id()))), null, null);
             } else {
-                graphOutputs(node.id(), nodes, inputs, outputs, visiting, steps, bindings);
+                graphOutputs(node.id(), prepared, outputs, visiting, steps);
             }
         }
         return new PipelineResource(draft.pipelineId(), metadata(draft),
@@ -894,9 +922,10 @@ public final class PipelineDraftCompiler {
         }
     }
 
-    private static List<String> graphOutputs(String nodeId, Map<String, PipelineDraft.Node> nodes,
-            Map<String, List<String>> inputs, Map<String, List<String>> outputs, Set<String> visiting, Map<String, Step.Inline> steps,
-            Map<String, SourceRef> bindings) {
+    private static List<String> graphOutputs(String nodeId, GraphInputs graph, Map<String, List<String>> outputs,
+            Set<String> visiting, Map<String, Step.Inline> steps) {
+        var nodes = graph.nodes();
+        var bindings = graph.bindings();
         List<String> existing = outputs.get(nodeId);
         if (existing != null) {
             return existing;
@@ -922,33 +951,67 @@ public final class PipelineDraftCompiler {
                     .map(selection -> selection.reference(sourceId))
                     .toList();
         } else {
-            List<String> refs = new ArrayList<>();
-            for (String input : inputs.getOrDefault(nodeId, List.of())) {
-                var upstream = graphOutputs(input, nodes, inputs, outputs, visiting, steps, bindings);
-                // Model queries can select an unfinished graph. Enforce the publication constraints
-                // inside the walk so malformed terminal chains cannot multiply cached references.
-                if ("view".equals(node.type()) && (!refs.isEmpty() || upstream.size() != 1)) {
-                    throw new IllegalArgumentException("view node requires exactly one input: " + node.id());
-                }
-                refs.addAll(upstream);
-            }
-            if ("view".equals(node.type()) || "target".equals(node.type())) {
-                result = List.copyOf(refs);
-            } else {
-                if (!isGraphTransform(node)) {
-                    throw new IllegalArgumentException("unsupported graph node: " + node.type());
-                }
-                FromClause from = graphTransformFrom(node, refs, graphInputRenames(
-                        inputs.getOrDefault(node.id(), List.of()), nodes, bindings));
-                TransformBody body = graphTransformBody(node);
-                String stepId = graphStepId(node);
-                steps.put(nodeId, Step.inline(stepId, from, body, graphTransformExperimental(node)));
-                result = List.of(stepId);
-            }
+            result = graphDownstreamOutputs(node, graph, outputs, visiting, steps);
         }
         visiting.remove(nodeId);
         outputs.put(nodeId, result);
         return result;
+    }
+
+    private static List<String> graphDownstreamOutputs(PipelineDraft.Node node, GraphInputs graph,
+            Map<String, List<String>> outputs, Set<String> visiting, Map<String, Step.Inline> steps) {
+        List<String> refs = new ArrayList<>();
+        for (String input : graph.inputs().getOrDefault(node.id(), List.of())) {
+            var upstream = graphOutputs(input, graph, outputs, visiting, steps);
+            // Model queries can select an unfinished graph. Enforce the publication constraints
+            // inside the walk so malformed terminal chains cannot multiply cached references.
+            if ("view".equals(node.type()) && (!refs.isEmpty() || upstream.size() != 1)) {
+                throw new IllegalArgumentException("view node requires exactly one input: " + node.id());
+            }
+            refs.addAll(upstream);
+        }
+        if ("view".equals(node.type()) || "target".equals(node.type())) return List.copyOf(refs);
+        if (!isGraphTransform(node)) throw new IllegalArgumentException("unsupported graph node: " + node.type());
+        FromClause from = graphTransformFrom(node, refs, graph);
+        // An explicit step reference can be the only link to its producer.
+        for (String producer : explicitProducers(node, from, graph)) {
+            graphOutputs(producer, graph, outputs, visiting, steps);
+        }
+        String stepId = checkedGraphStepId(node, graph);
+        steps.put(node.id(), Step.inline(stepId, from, graphTransformBody(node), graphTransformExperimental(node)));
+        return List.of(stepId);
+    }
+
+    private static Set<String> explicitProducers(PipelineDraft.Node node, FromClause from, GraphInputs graph) {
+        if (!node.config().containsKey("from")) return Set.of();
+        var producers = new LinkedHashSet<String>();
+        for (var input : graphReferences(from)) {
+            if (!(input instanceof FromRef.Literal literal)) continue;
+            String producer = graph.stepNodes().get(literal.ref());
+            if (producer != null) producers.add(producer);
+        }
+        return producers;
+    }
+
+    private static String checkedGraphStepId(PipelineDraft.Node node, GraphInputs graph) {
+        String stepId = requiredNodeText(graphStepId(node), "step id", node.id());
+        // Both the execution graph and the schema resolver accept source-qualified literals.
+        // A step sharing that namespace could bypass its transformation in one of them.
+        int dot = stepId.indexOf('.');
+        if (dot > 0) {
+            String prefix = stepId.substring(0, dot);
+            if (graph.bindings().values().stream().anyMatch(ref -> prefix.equals(ref.id()) || prefix.equals(ref.binding()))) {
+                throw new IllegalArgumentException("graph step id conflicts with a source-qualified reference: " + stepId);
+            }
+        }
+        return stepId;
+    }
+
+    private static Collection<FromRef> graphReferences(FromClause from) {
+        return switch (from) {
+            case FromClause.Flow flow -> flow.refs();
+            case FromClause.Aliases aliases -> aliases.aliases().values();
+        };
     }
 
     private static boolean isGraphTransform(PipelineDraft.Node node) {
@@ -959,40 +1022,45 @@ public final class PipelineDraftCompiler {
     }
 
     private static String graphStepId(PipelineDraft.Node node) {
-        return optionalText(node.metadata(), "stepId") == null
-                ? node.id() : optionalText(node.metadata(), "stepId");
+        String stepId = optionalText(node.metadata(), "stepId");
+        return stepId == null ? node.id() : stepId;
     }
 
-    private static Map<String, List<String>> graphInputRenames(List<String> inputIds,
-            Map<String, PipelineDraft.Node> nodes, Map<String, SourceRef> bindings) {
-        if (inputIds.stream().map(bindings::get).noneMatch(ref -> ref != null && ref.alias() != null)) {
-            return Map.of();
-        }
+    private static Map<String, List<String>> graphInputRenames(List<String> inputIds, GraphInputs graph) {
+        var nodes = graph.nodes();
+        var bindings = graph.bindings();
+        boolean hasLocalAlias = inputIds.stream().map(bindings::get).anyMatch(ref -> ref != null && ref.alias() != null);
+        if (!hasLocalAlias && graph.aliasesBySource().isEmpty()) return Map.of();
         Map<String, List<String>> renamed = new LinkedHashMap<>();
+        var explicit = new LinkedHashSet<String>();
         for (String inputId : inputIds) {
             SourceRef ref = bindings.get(inputId);
             if (ref == null) continue;
             for (var selection : sourceTableSelections(nodes.get(inputId))) {
+                if (!hasLocalAlias && !graph.aliasesBySource().containsKey(selection.unqualifiedReference())) continue;
                 String reference = selection.reference(ref.binding());
                 renamed.computeIfAbsent(selection.reference(ref.id()), ignored -> new ArrayList<>()).add(reference);
                 renamed.computeIfAbsent(selection.unqualifiedReference(), ignored -> new ArrayList<>()).add(reference);
+                if (ref.alias() != null) explicit.add(reference);
             }
         }
-        for (String inputId : inputIds) {
-            SourceRef ref = bindings.get(inputId);
-            if (ref == null || ref.alias() == null) continue;
-            for (var selection : sourceTableSelections(nodes.get(inputId))) {
-                String explicit = selection.reference(ref.binding());
-                renamed.put(explicit, List.of(explicit));
-            }
-        }
+        explicit.forEach(reference -> renamed.put(reference, List.of(reference)));
         return renamed;
     }
 
     private static FromRef graphInputRef(String value, Map<String, List<String>> inputRenames,
-            Map<String, Integer> occurrences, Map<String, Integer> used) {
+            GraphInputs graph, Map<String, Integer> occurrences, Map<String, Integer> used) {
+        Objects.requireNonNull(value, "graph input reference");
+        if (graph.stepNodes().containsKey(value)) return FromRef.literal(value);
+        var aliasesBySource = graph.aliasesBySource();
         var candidates = inputRenames.get(value);
-        if (candidates == null || candidates.isEmpty()) return graphFromRef(value);
+        if (candidates == null || candidates.isEmpty()) {
+            if (aliasesBySource.isEmpty() || isRegexReference(value)) return graphFromRef(value);
+            int dot = value.indexOf('.');
+            String source = dot < 0 ? value : value.substring(0, dot);
+            String binding = aliasesBySource.get(source);
+            return FromRef.literal(binding == null ? value : binding + value.substring(source.length()));
+        }
         if (candidates.size() == 1) return graphFromRef(candidates.getFirst());
         var remaining = candidates.stream().filter(candidate -> candidate.equals(value)
                 || !occurrences.containsKey(candidate)).toList();
@@ -1003,10 +1071,11 @@ public final class PipelineDraftCompiler {
     }
 
     private static FromClause graphTransformFrom(PipelineDraft.Node node, List<String> graphRefs,
-            Map<String, List<String>> inputRenames) {
+            GraphInputs graph) {
         Object configured = node.config().get("from");
         boolean aliasMap = "join".equals(node.type()) || "nest".equals(node.type());
         if (configured != null) {
+            var inputRenames = graphInputRenames(graph.inputs().getOrDefault(node.id(), List.of()), graph);
             Map<String, Integer> occurrences = new HashMap<>();
             Map<String, Integer> used = new HashMap<>();
             if (configured instanceof Map<?, ?> map) {
@@ -1026,12 +1095,12 @@ public final class PipelineDraftCompiler {
                         throw new IllegalArgumentException("graph transform from aliases must map names to refs: "
                                 + node.id());
                     }
-                    refs.put(alias, graphInputRef(ref, inputRenames, occurrences, used));
+                    refs.put(alias, graphInputRef(ref, inputRenames, graph, occurrences, used));
                 }
                 return FromClause.aliases(refs);
             }
             if (configured instanceof String ref && !ref.isBlank()) {
-                return FromClause.list(graphInputRef(ref, inputRenames, occurrences, used));
+                return FromClause.list(graphInputRef(ref, inputRenames, graph, occurrences, used));
             }
             if (configured instanceof List<?> values) {
                 List<FromRef> refs = new ArrayList<>();
@@ -1040,7 +1109,7 @@ public final class PipelineDraftCompiler {
                         throw new IllegalArgumentException("graph transform from must contain non-blank refs: "
                                 + node.id());
                     }
-                    refs.add(graphInputRef(ref, inputRenames, occurrences, used));
+                    refs.add(graphInputRef(ref, inputRenames, graph, occurrences, used));
                 }
                 if (!refs.isEmpty()) {
                     return new FromClause.Flow(refs);
