@@ -1,7 +1,9 @@
 package io.tapstate.control.core;
 
 import io.tapstate.control.core.DraftModelRefresh.PlannedOutput;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.DraftModelStore;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.DraftModelStore.Phase;
 import io.tapstate.spi.store.DraftModelStore.Snapshot;
 
@@ -36,12 +38,20 @@ final class DraftModelComputation {
             model = plan.snapshot(id, json);
             state = plan.checkpoint() == null ? null : plan.checkpoint().encode();
         } catch (RuntimeException failure) {
-            if (store.release(pipeline, id, attempt)) {
-                return new Result(Phase.FAILED, null, DraftModelRefresh.failureCode(failure));
-            }
-            return new Result(Phase.DERIVING, null, null);
+            return failed(store, pipeline, id, attempt, failure);
         }
-        boolean completed = state == null ? store.complete(pipeline, model, attempt) : store.complete(pipeline, model, attempt, state);
-        return completed ? new Result(Phase.READY, model, null) : new Result(Phase.DERIVING, null, null);
+        try {
+            boolean completed = state == null ? store.complete(pipeline, model, attempt) : store.complete(pipeline, model, attempt, state);
+            return completed ? new Result(Phase.READY, model, null) : new Result(Phase.DERIVING, null, null);
+        } catch (TapstateException refusal) {
+            if (refusal.code() != IoError.DOCUMENT_TOO_LARGE) throw refusal;
+            return failed(store, pipeline, id, attempt, refusal);
+        }
+    }
+
+    private static Result failed(DraftModelStore store, String pipeline, String id, UUID attempt, RuntimeException failure) {
+        return store.release(pipeline, id, attempt)
+                ? new Result(Phase.FAILED, null, DraftModelRefresh.failureCode(failure))
+                : new Result(Phase.DERIVING, null, null);
     }
 }

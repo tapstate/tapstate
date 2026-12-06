@@ -21,6 +21,22 @@ import java.util.function.Supplier;
 
 /** Finds exact producer snapshots across the separately compiled node selections of one edit. */
 final class DraftModelCheckpoints<T> {
+    // A merged target consumes each upstream stage, but is not itself a restorable single-route stage.
+    static StageCheckpoint combine(List<StageCheckpoint> routes) {
+        if (routes.isEmpty()) return null;
+        return new StageCheckpoint() {
+            @Override public Map<String, Consumer<SavedStage>> upstream(Set<String> available) {
+                var readers = new LinkedHashMap<String, Consumer<SavedStage>>();
+                for (var route : routes) {
+                    route.upstream(available).forEach((id, reader) -> readers.merge(id, reader, Consumer::andThen));
+                }
+                return readers;
+            }
+
+            @Override public String encode() { return null; }
+        };
+    }
+
     private record Producer(String step, String stream) {}
     private final Map<Producer, Map<String, List<String>>> producers = new HashMap<>();
     private final Map<String, T> decoded = new HashMap<>();

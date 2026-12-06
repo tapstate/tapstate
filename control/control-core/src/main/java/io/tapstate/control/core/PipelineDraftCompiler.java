@@ -647,8 +647,23 @@ public final class PipelineDraftCompiler {
         var outputs = new LinkedHashMap<String, List<String>>();
         var refs = graphOutputs(nodeId, graph.nodes(), graph.inputs(), outputs, new HashSet<>(), steps, graph.bindings());
         if (refs.isEmpty()) throw new IllegalArgumentException("node requires an input: " + nodeId);
+        // An explicit from can name a source binding with no incoming canvas edge.
+        var referenced = new HashSet<String>();
+        for (var step : steps.values()) {
+            var inputs = switch (step.from()) {
+                case FromClause.Flow flow -> flow.refs();
+                case FromClause.Aliases aliases -> aliases.aliases().values();
+            };
+            for (var input : inputs) {
+                if (input instanceof FromRef.Literal literal && !steps.containsKey(literal.ref())) {
+                    int dot = literal.ref().indexOf('.');
+                    if (dot > 0) referenced.add(literal.ref().substring(0, dot));
+                }
+            }
+        }
         var active = new LinkedHashMap<>(graph.bindings());
-        active.keySet().retainAll(outputs.keySet());
+        active.entrySet().removeIf(entry -> !outputs.containsKey(entry.getKey())
+                && !referenced.contains(entry.getValue().binding()));
         var rename = "target".equals(selected.type())
                 ? graphTargetRename(selected, graph.nodes(), graph.inputs(), graph.bindings(), steps) : null;
         var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft), sourceRefs(active, Set.of()),

@@ -118,6 +118,20 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void modelBranchKeepsExplicitSourcesOutsideTheCanvasWalk() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("h", "source", "archive_db", "archive", Map.of(), Map.of("sourceAlias", "history")),
+                new PipelineDraft.Node("unused", "source", "other", "people", Map.of(), Map.of()),
+                new PipelineDraft.Node("combined", "union", null, null,
+                        Map.of("from", List.of("crm.orders", "history.archive")), Map.of())),
+                List.of(new PipelineDraft.Edge("link", "s", "combined")), new PipelineDraft.Viewport(0, 0, 1));
+        var branch = compiler.compileGraphModelBranch(dagDraft(graph), "combined");
+        assertThat(branch.pipeline().sourceBindings()).containsExactly("crm", "history");
+        assertThat(branch.pipeline().sourceIds()).containsExactly("crm", "archive_db");
+    }
+
+    @Test
     void modelBranchKeepsTheTargetTableMappingWithoutCompilingAnUnfinishedSibling() {
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("orders", "source", "mysql", "orders", Map.of(), Map.of()),
