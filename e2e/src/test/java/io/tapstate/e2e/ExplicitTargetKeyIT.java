@@ -74,7 +74,7 @@ class ExplicitTargetKeyIT {
     }
 
     @Test
-    void aProjectedBusinessKeyFollowsFilterVisibilityAndSourceDeletes() throws Exception {
+    void projectedBusinessAndPrimaryKeysFollowFilterVisibilityAndSourceDeletes() throws Exception {
         verifyOrders(true, false);
     }
 
@@ -110,6 +110,11 @@ class ExplicitTargetKeyIT {
             rows.insertOne(order(key, "a", 101, 10, 42, 0));
             rows.insertOne(order(key, "b", 102, 20, 42, 0));
 
+            var byId = client.getDatabase(database).getCollection("by_id_ORDERS");
+            if (project) {
+                byId.createIndex(new Document("ID", 1), new IndexOptions().unique(true));
+                byId.insertOne(order(key, "original", 1, 10, 9, 0));
+            }
             var returns = client.getDatabase(database).getCollection("live_RETURNS");
             if (shared) {
                 sql.execute("CREATE TABLE RETURNS (ID INT PRIMARY KEY, REF_NO INT NOT NULL UNIQUE)");
@@ -160,12 +165,21 @@ class ExplicitTargetKeyIT {
                           %smatch_fields_by_table: { live_ORDERS: [TENANT, %s] }
                     """.formatted(shared, transforms, shared ? "[ORDERS, RETURNS]" : project ? "renamed" : "ORDERS",
                             shared ? "match_fields: [REF_NO]\n      " : "", key));
+            if (project) {
+                workspace.merge("orders.tap.yml", """
+                            - id: primary_copy
+                              source: order_destination
+                              rename: { prefix: by_id_ }
+                              match_fields: [ID]
+                        """, String::concat);
+            }
             control.apply(workspace);
             control.startAnswering(PIPELINE, "target-not-empty", "keep");
             Await.until("snapshot matches the existing tenant documents despite different source IDs", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
                 return rows.countDocuments(order(key, "a", 1, 10, 42, 11)) == 1
-                        && rows.countDocuments(order(key, "b", 2, 20, 42, 22)) == 1;
+                        && rows.countDocuments(order(key, "b", 2, 20, 42, 22)) == 1
+                        && (!project || byId.countDocuments(order(key, "original", 1, 10, 42, 11)) == 1);
             }, () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
             assertThat(rows.countDocuments()).isEqualTo(2);
             if (shared) {
@@ -178,26 +192,30 @@ class ExplicitTargetKeyIT {
             Await.until("in-place key change and reuse of the old key", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
                 return rows.countDocuments(order(key, "a", 1, 10, 43, 33)) == 1
-                        && rows.countDocuments(new Document("ID", 3).append("TENANT", 10).append(key, 42).append("VAL", 44)) == 1;
+                        && rows.countDocuments(new Document("ID", 3).append("TENANT", 10).append(key, 42).append("VAL", 44)) == 1
+                        && (!project || byId.countDocuments(order(key, "original", 1, 10, 43, 33)) == 1
+                                && byId.countDocuments(new Document("ID", 3).append(key, 42)) == 1);
             }, () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
             assertThat(rows.countDocuments()).isEqualTo(3);
             if (project) {
                 sql.executeUpdate("UPDATE ORDERS SET VAL=-1 WHERE ID=3");
                 Await.until("the row leaving the filter is deleted", BOUND, () -> {
                     assertThat(control.failure(PIPELINE)).isEmpty();
-                    return rows.countDocuments(new Document("ID", 3)) == 0;
+                    return rows.countDocuments(new Document("ID", 3)) == 0
+                            && byId.countDocuments(new Document("ID", 3)) == 0;
                 }, () -> control.pipelineStatus(PIPELINE).toString());
                 sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=44, VAL=-2 WHERE ID=3");
                 sql.executeUpdate("UPDATE ORDERS SET VAL=55 WHERE ID=3");
                 Await.until("the row re-enters under its renamed key", BOUND, () -> {
                     assertThat(control.failure(PIPELINE)).isEmpty();
-                    return rows.countDocuments(new Document("ID", 3).append(key, 44).append("VAL", 55)) == 1;
+                    var visible = new Document("ID", 3).append(key, 44).append("VAL", 55);
+                    return rows.countDocuments(visible) == 1 && byId.countDocuments(visible) == 1;
                 }, () -> control.pipelineStatus(PIPELINE).toString());
             }
             sql.executeUpdate("DELETE FROM ORDERS WHERE ID=3");
             Await.until("delete by the complete business key", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
-                return rows.countDocuments() == 2;
+                return rows.countDocuments() == 2 && (!project || byId.countDocuments() == 2);
             }, () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
             assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                     order(key, "a", 1, 10, 43, 33), order(key, "b", 2, 20, 42, 22));
@@ -208,6 +226,7 @@ class ExplicitTargetKeyIT {
             Await.until("resume with the same ordered business key", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
                 return rows.countDocuments(order(key, "a", 1, 10, 43, 66)) == 1
+                        && (!project || byId.countDocuments(order(key, "original", 1, 10, 43, 66)) == 1)
                         && (!shared || returns.countDocuments(new Document("_id", "r").append("REF_NO", 43)) == 1);
             }, () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
             assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(

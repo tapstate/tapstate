@@ -2544,7 +2544,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.ExplicitTargetKeyIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Real connector matching, CDC moves, old-key reuse and restart with retained state. anOrderedBusinessKeyMatchesExistingDocumentsThenMovesOnlyItsOwnTenant, aProjectedBusinessKeyFollowsFilterVisibilityAndSourceDeletes, sharedCaptureCombinesAnOverrideAndADifferentDefaultAcrossRestart"
+      "reason": "R-FEATURE: Real connector matching, CDC moves, old-key reuse and restart with retained state. anOrderedBusinessKeyMatchesExistingDocumentsThenMovesOnlyItsOwnTenant, projectedBusinessAndPrimaryKeysFollowFilterVisibilityAndSourceDeletes, sharedCaptureCombinesAnOverrideAndADifferentDefaultAcrossRestart"
     },
     {
       "module": "e2e",

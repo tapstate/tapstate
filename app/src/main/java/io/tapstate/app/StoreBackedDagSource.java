@@ -441,18 +441,24 @@ final class StoreBackedDagSource implements DagSource {
         var element = selection.orElseThrow();
         // An intent changes on every stop/start. The original preparation roster binds the
         // ordered keys across intents. A cleared generation cannot prove that earlier cutoff.
-        if (pass == null || pass.scope().stateGeneration() != 1 || !supportsSelectedKeys(pipeline, serve, element)) {
+        if (pass == null || pass.scope().stateGeneration() != 1 || !supportsSelectedKeys(pipeline, serve)) {
             throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
                     Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
         }
     }
 
-    private boolean supportsSelectedKeys(PipelineResource pipeline, ServeBlock.Inline serve, SyncElement element) {
-        if (pipeline.sources().size() != 1 || pipeline.view() != null || serve.sync().size() != 1) return false;
+    private boolean supportsSelectedKeys(PipelineResource pipeline, ServeBlock.Inline serve) {
+        if (pipeline.sources().size() != 1 || pipeline.view() != null) return false;
         if (!(pipeline.sources().getFirst() instanceof io.tapstate.core.model.SourceRef.Spec)) return false;
-        if (ddl(element.ddl()) != DdlPolicy.FAIL || writeMode(element.writeMode()) != WriteMode.UPSERT) return false;
-        String connector = StoredArtifacts.requireSource(artifacts(), element.source()).connector();
-        if (!Set.of("mongodb", "mongodb-atlas").contains(connector)) return false;
+        // validateMatchFields has already checked final physical destinations for collisions.
+        // Each participating writer must also have its own preparation and recovery identity.
+        var nodes = new HashSet<String>();
+        for (var element : serve.sync()) {
+            if (!nodes.add(syncNodeId(element))) return false;
+            if (ddl(element.ddl()) != DdlPolicy.FAIL || writeMode(element.writeMode()) != WriteMode.UPSERT) return false;
+            String connector = StoredArtifacts.requireSource(artifacts(), element.source()).connector();
+            if (!Set.of("mongodb", "mongodb-atlas").contains(connector)) return false;
+        }
         return pipeline.transforms() == null || pipeline.transforms().stream().allMatch(step ->
                 step instanceof Step.Inline inline && (inline.body() instanceof TransformBody.MapProjection
                         || inline.body() instanceof TransformBody.Filter));
