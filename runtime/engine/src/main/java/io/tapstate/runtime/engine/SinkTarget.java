@@ -35,6 +35,11 @@ public record SinkTarget(String table, List<String> keyColumns, boolean explicit
         keyColumns = List.copyOf(Objects.requireNonNull(keyColumns, "keyColumns"));
     }
 
+    /** Apply the same physical uniqueness and equality rules during a stopped key change as at startup. */
+    public void requireSelectedKey(String node, String stream, io.tapstate.spi.sink.TargetKeyConstraints constraints) {
+        SinkLaneClaims.requireSelectedKey(node, stream, this, constraints);
+    }
+
     /** Whether rows of this table can be told apart by a key, and so spread over the sink's writers. */
     public boolean keyed() {
         return !keyColumns.isEmpty();

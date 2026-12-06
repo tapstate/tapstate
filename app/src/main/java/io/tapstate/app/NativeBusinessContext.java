@@ -254,10 +254,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     String verifyStoppedNestRows(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate) {
         var version = io.tapstate.core.model.canonical.CanonicalHash.of(candidate);
         inspectStoppedNest(intent, epoch, (dag, plan, captured, scan, guard) -> {
-            var fields = dag.stoppedNestCandidate(plan, captured.models(), candidate);
+            var tables = dag.stoppedNestCandidate(plan, captured.models(), candidate);
             return StoppedNestTargets.verify(plan, captured.expanded(), captured.snapshot(),
                     context.getBean(ConnectorProvisioner.class), context.getBean(ValidationMemberResources.Member.class),
-                    fields, scan, guard);
+                    tables, scan, guard);
         });
         if (!version.equals(io.tapstate.core.model.canonical.CanonicalHash.of(candidate))) throw ThreeLayerStorePort.refused();
         return version;

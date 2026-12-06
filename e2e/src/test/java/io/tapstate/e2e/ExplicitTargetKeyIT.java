@@ -791,6 +791,10 @@ class ExplicitTargetKeyIT {
             var invalid = (PipelineResource) parser.parse(edited.replace("by_id_ORDERS: [TENANT, NUMBER]", "by_id_ORDERS: [NUMBER]"));
             assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, invalid))
                     .isInstanceOf(io.tapstate.core.dsl.DslException.class);
+            assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, candidate))
+                    .isInstanceOfSatisfying(TapstateException.class, error ->
+                            assertThat(error.code()).isEqualTo(io.tapstate.runtime.engine.EngineError.TARGET_KEY_ORDER_UNKNOWN));
+            peer.createIndex(new Document("TENANT", 1).append("NUMBER", 1), new IndexOptions().unique(true));
             assertThat(server.verifyStoppedNestRows(intent, epoch, candidate))
                     .isEqualTo(io.tapstate.core.model.canonical.CanonicalHash.of(candidate));
             var first = peer.find(new Document("ID", 2)).first();

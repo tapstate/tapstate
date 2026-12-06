@@ -2968,7 +2968,7 @@ final class StoreBackedDagSource implements DagSource {
         return progress;
     }
 
-    Map<String, List<String>> stoppedNestCandidate(StoppedNestOutputs plan, SourceModelSnapshot models,
+    Map<String, TargetTable> stoppedNestCandidate(StoppedNestOutputs plan, SourceModelSnapshot models,
             PipelineResource candidate) {
         var original = StoredArtifacts.requirePipeline(artifacts(), plan.scope().pipelineId());
         if (!CanonicalHash.of(withoutMatchFields(original)).equals(CanonicalHash.of(withoutMatchFields(candidate)))) {
@@ -2976,14 +2976,20 @@ final class StoreBackedDagSource implements DagSource {
         }
         var inputs = DraftModelInputs.forStart(artifacts(), models::modelForBinding);
         var verified = validateMatchFields(candidate, artifacts(), inputs, List.of());
-        var fields = new LinkedHashMap<String, List<String>>();
-        for (var target : plan.compiled().outputs()) {
-            var key = verified.keys().get(new MatchTarget(target.node(), target.table()));
-            if (key == null) throw unverifiedSelection(original.id(), target.node(), target.table());
-            fields.put(target.node(), key.fields());
+        var source = forModelInputs(artifacts(), inputs);
+        var expanded = PipelineInlining.inline(candidate, artifacts());
+        var owners = sourceIdByTable(expanded, source.sourceVertices(expanded));
+        var tables = new LinkedHashMap<String, TargetTable>();
+        for (var sync : ((ServeBlock.Inline) expanded.serve()).sync()) {
+            var node = syncNodeId(sync);
+            var resolved = TargetModelResolver.syncTargets(verified.streams(), verified.streams().keySet(), sync, owners);
+            var target = verified.bind(node, resolved).get(plan.step());
+            if (target == null || target.matchOriginHash() == null || tables.put(node, target) != null) {
+                throw ThreeLayerStorePort.refused();
+            }
         }
-        if (fields.size() != verified.keys().size()) throw ThreeLayerStorePort.refused();
-        return Map.copyOf(fields);
+        if (tables.size() != verified.keys().size()) throw ThreeLayerStorePort.refused();
+        return Map.copyOf(tables);
     }
 
     // Only inline writer selections may differ. Preserve routing, transforms, target connections and policies.
