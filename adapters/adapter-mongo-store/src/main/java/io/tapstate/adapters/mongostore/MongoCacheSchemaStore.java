@@ -23,6 +23,7 @@ import java.util.UUID;
 
 /** The existing discovery writer/generation protocol, bound to one original CACHE domain. */
 final class MongoCacheSchemaStore implements SchemaStore {
+    private static final String REQUIRED_KEYS = "requiredUniqueKeys";
     private static final String WRITERS = "_writers";
     private static final String REVISION = "_revision";
     private static final String GENERATION = MongoSchemaStore.GENERATION;
@@ -55,8 +56,17 @@ final class MongoCacheSchemaStore implements SchemaStore {
         String generation = UUID.randomUUID().toString();
         var tables = new ArrayList<Document>();
         for (int order = 0; order < discovered.model().tables().size(); order++) {
-            tables.add(access.stamp(MongoSchemaStore.tableDocument(discovered.model().tables().get(order))
-                    .append("_id", tableKey(id, generation, order)).append(GENERATION, generation).append("order", order)));
+            var table = MongoSchemaStore.tableDocument(discovered.model().tables().get(order));
+            String key = tableKey(id, generation, order);
+            // Old Native readers round-trip the exact table body. Keep the optional evidence
+            // outside their source-id range, published by the very same generation switch.
+            Object evidence = table.remove(REQUIRED_KEYS);
+            if (evidence != null) {
+                tables.add(access.stamp(new Document("_id", "." + key).append(GENERATION, generation)
+                        .append("order", order).append("evidenceVersion", 1)
+                        .append("name", table.getString("name")).append(REQUIRED_KEYS, evidence)));
+            }
+            tables.add(access.stamp(table.append("_id", key).append(GENERATION, generation).append("order", order)));
         }
         reserve(id, generation);
         try {
@@ -132,15 +142,15 @@ final class MongoCacheSchemaStore implements SchemaStore {
             if (envelope == null || !envelope.containsKey(GENERATION)) return Optional.empty();
             String generation = envelope.getString(GENERATION);
             if (captured != null) return decodeDiscovered(id, envelope, captured.getList("tables", Document.class).iterator());
-            try (var cursor = rows.find(session, scoped(new Document("_id", ownedKeys(id)).append(GENERATION, generation)))
-                    .sort(new Document("order", 1)).iterator()) {
+            try (var cursor = rows.find(session, scoped(generationRows(id).append(GENERATION, generation)))
+                    .sort(generationOrder()).iterator()) {
                 return decodeDiscovered(id, envelope, cursor);
             }
         });
     }
 
     private Document startRows(ClientSession session, String id) {
-        var filter = scoped(new Document("_id", ownedKeys(id)))
+        var filter = scoped(generationRows(id))
                 .append("$expr", new Document("$eq", List.of("$" + GENERATION, "$$generation")));
         var envelopeProjection = capturedRow();
         envelopeProjection.remove("_id");
@@ -149,7 +159,7 @@ final class MongoCacheSchemaStore implements SchemaStore {
                 new Document("$project", new Document("envelope", envelopeProjection)),
                 new Document("$lookup", new Document("from", rows.getNamespace().getCollectionName())
                         .append("let", new Document("generation", "$envelope.value." + GENERATION))
-                        .append("pipeline", List.of(new Document("$match", filter), new Document("$sort", new Document("order", 1)),
+                        .append("pipeline", List.of(new Document("$match", filter), new Document("$sort", generationOrder()),
                                 new Document("$limit", 129), new Document("$project", capturedRow())))
                         .append("as", "tables")))).first();
         if (captured == null) return new Document("envelope", null).append("tables", List.of());
@@ -177,8 +187,21 @@ final class MongoCacheSchemaStore implements SchemaStore {
         while (rows.hasNext()) {
             Document row = rows.next();
             int order = tables.size();
+            String key = tableKey(id, generation, order);
+            if (("." + key).equals(row.get("_id"))) {
+                Document evidence = row;
+                if (!access.inScope(evidence, id) || !generation.equals(evidence.get(GENERATION))
+                        || !Integer.valueOf(order).equals(evidence.get("order"))
+                        || !Integer.valueOf(1).equals(evidence.get("evidenceVersion"))
+                        || !evidence.keySet().equals(Set.of("_id", GENERATION, "order", "evidenceVersion",
+                                "name", REQUIRED_KEYS, "cacheScope")) || !rows.hasNext()) throw unreadable(id);
+                row = rows.next();
+                if (!Objects.equals(evidence.get("name"), row.get("name"))) throw unreadable(id);
+                if (row.containsKey(REQUIRED_KEYS)) throw unreadable(id);
+                row = new Document(row).append(REQUIRED_KEYS, evidence.get(REQUIRED_KEYS));
+            } else if (row.containsKey(REQUIRED_KEYS)) throw unreadable(id);
             if (!access.inScope(row, id) || !Integer.valueOf(order).equals(row.get("order"))
-                    || !tableKey(id, generation, order).equals(row.get("_id"))) throw unreadable(id);
+                    || !generation.equals(row.get(GENERATION)) || !key.equals(row.get("_id"))) throw unreadable(id);
             Document payload = access.payload(row);
             payload.remove("_id"); payload.remove(GENERATION); payload.remove("order");
             try {
@@ -208,7 +231,7 @@ final class MongoCacheSchemaStore implements SchemaStore {
             if (observed.containsKey(GENERATION)) protectedGenerations.add(observed.getString(GENERATION));
             Set<String> garbage = access.read(session -> {
                 var found = new HashSet<String>();
-                try (var cursor = rows.find(session, scoped(new Document("_id", ownedKeys(id))))
+                try (var cursor = rows.find(session, scoped(generationRows(id)))
                         .projection(new Document(GENERATION, 1).append("cacheScope", 1)).iterator()) {
                     while (cursor.hasNext()) {
                         Document row = cursor.next();
@@ -229,7 +252,7 @@ final class MongoCacheSchemaStore implements SchemaStore {
             });
             if (revoked) {
                 if (!garbage.isEmpty()) {
-                    Document exact = scoped(new Document("_id", ownedKeys(id)).append(GENERATION, new Document("$in", List.copyOf(garbage))));
+                    Document exact = scoped(generationRows(id).append(GENERATION, new Document("$in", List.copyOf(garbage))));
                     // Revocation won before deletion; a late writer cannot publish these exact UUIDs.
                     access.writeBatch(id, () -> rows.deleteMany(exact));
                 }
@@ -265,8 +288,21 @@ final class MongoCacheSchemaStore implements SchemaStore {
     }
     private static boolean canonicalUuid(String value) { try { return UUID.fromString(value).toString().equals(value); }
         catch (IllegalArgumentException invalid) { return false; } }
+    private static Document generationRows(String id) {
+        return new Document("$or", List.of(new Document("_id", ownedKeys(id)),
+                new Document("_id", keyRange("." + id))));
+    }
+
+    private static Document generationOrder() {
+        return new Document("order", 1).append("evidenceVersion", -1);
+    }
+
     static Document ownedKeys(String id) {
-        if (id.indexOf('.') >= 0) throw new IllegalArgumentException("connectionId must not contain '.'");
+        if (id.isEmpty() || id.indexOf('.') >= 0) throw new IllegalArgumentException("connectionId must be nonempty and must not contain '.'");
+        return keyRange(id);
+    }
+
+    private static Document keyRange(String id) {
         return new Document("$gte", id + '.').append("$lt", id + '/');
     }
     private static String tableKey(String id, String generation, int order) { return id + '.' + generation + '.' + order; }

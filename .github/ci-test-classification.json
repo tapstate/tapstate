@@ -2616,7 +2616,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.KeylessTableIsRefusedAtApplyIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aKeylessTableIsRefusedForUpsertAndAcceptedForAppend, aTableKeyedOnlyByAUniqueIndexIsRefusedForNow"
+      "reason": "R-FEATURE: Covers implicit upsert keys, explicit selections after real index removal, and the discovery-to-publication contract. droppingOnlyTheSelectedUniqueIndexWithdrawsTheSavedCandidateAndRefusesPublication, aKeylessTableIsRefusedForUpsertAndAcceptedForAppend, aTableKeyedOnlyByAUniqueIndexIsRefusedForNow"
     },
     {
       "module": "e2e",

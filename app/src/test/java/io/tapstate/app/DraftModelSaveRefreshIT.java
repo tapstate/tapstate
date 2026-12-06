@@ -477,7 +477,7 @@ class DraftModelSaveRefreshIT {
             var fields = List.of(new SourceField("id", "bigint", TapstateType.INT64),
                     new SourceField("order_no", "bigint", TapstateType.INT64));
             var indexed = new SourceTable("orders", fields, List.of("id"),
-                    List.of(new SourceIndex("unique_order", List.of("order_no"), true)));
+                    List.of(new SourceIndex("unique_order", List.of("order_no"), true)), null, List.of(List.of("order_no")));
             var unindexed = new SourceTable("orders", fields, List.of("id"), List.of());
             store.schemas().save(new DiscoveredSourceModel("salesdb", "mysql", 2, new SourceModel(List.of(indexed))));
             var planner = new DraftModelPlanner(store);
@@ -504,6 +504,8 @@ class DraftModelSaveRefreshIT {
                 var before = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(versions.get(initial.get(sales)).modelJson());
                 var after = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(versions.get(next.get(sales)).modelJson());
                 assertThat(after.get("fields")).isEqualTo(before.get("fields"));
+                assertThat(before.get("candidateKeys").toString()).contains("order_no");
+                assertThat(after.get("candidateKeys").toString()).contains("id").doesNotContain("order_no");
                 assertThat(before.get("indexes").toString()).contains("order_no");
                 assertThat(after.get("indexes").toString()).doesNotContain("order_no");
                 assertThat(after.get("physicalModelFingerprint")).isNotEqualTo(before.get("physicalModelFingerprint"));

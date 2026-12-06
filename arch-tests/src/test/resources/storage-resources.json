@@ -1963,14 +1963,14 @@
     {
       "id": "mongo.store.source_schemas",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "source_schemas"
       ],
-      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source.",
+      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source. Fresh discovery may record requiredUniqueKeys for complete unique indexes on named non-null columns whose connector establishes whole-table coverage. Missing evidence in older models requires rediscovery to qualify these indexes. Primary keys retain their existing meaning.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSchemaStore"
       ],
@@ -1982,6 +1982,7 @@
       "consistency": "legacy",
       "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
       "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSchemaStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java"
       ]
     },
@@ -3643,14 +3644,14 @@
     {
       "id": "mongo.cache.source_schemas",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "source_schemas"
       ],
-      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source.",
+      "responsibility": "Discovered source schemas for authoring. Draft model workers observe newly published discovery envelopes and refresh the saved Pipelines that depend on that Source. Fresh discovery may record requiredUniqueKeys for complete unique indexes on named non-null columns whose connector establishes whole-table coverage. Missing evidence in older models requires rediscovery to qualify these indexes. The envelope publishes the table and its optional evidence together. A leading dot puts evidence outside the old Native table range. Readers require the same scope, generation, order and name.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheSchemaStore"
       ],
@@ -3660,8 +3661,9 @@
       ],
       "recovery": "derived-cache",
       "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. At most one extra row per indexed table per generation. The next discovery reclaims obsolete generations, including evidence left by an older writer.",
       "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSchemaStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSchemaStoreIT.java"
       ]
     },
