@@ -1195,6 +1195,7 @@ class DraftModelSaveRefreshIT {
             verifyBatchedSourceReads(http, base, token, store, path);
             verifyBoundPreview(http, base, token, store, (String) firstOutput(right).get("modelId"));
             verifySharedServePublication(http, base, token, store);
+            verifySharedTransformPublication(http, base, token, store);
             verifyLegacyRediscovery(http, base, token, store, path, contacts, saved);
             assertThat(store.drafts().get("sync").orElseThrow().revision()).isOne();
             assertThat(store.draftModels().current("sync").orElseThrow().revision()).isOne();
@@ -1285,6 +1286,45 @@ class DraftModelSaveRefreshIT {
         assertThat(commands(applied, "find", "source_schemas")).isEqualTo(2);
         var stored = (io.tapstate.core.model.ServeResource) store.artifacts().get("shared_delivery").orElseThrow();
         assertThat(stored.sync().getFirst().matchFields()).containsExactly("_id");
+    }
+
+    private static void verifySharedTransformPublication(java.net.http.HttpClient http, String base, String token,
+            StorePort store) throws Exception {
+        var parser = new io.tapstate.core.dsl.DslParser();
+        String definition = """
+                version: tapstate/v1
+                kind: transform
+                id: public_fields
+                type: map
+                fields: {id: false}
+                """;
+        var original = parser.parse(definition);
+        store.artifacts().save(original);
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: projected_orders
+                source: [{id: salesdb, srs: true}]
+                transforms: [{id: project, use: public_fields, from: salesdb.orders}]
+                serve: {use: shared_delivery, from: project}
+                """));
+        var invalid = Map.<String, Object>of("drafts", List.of(Map.of("content", definition.replace("{id: false}", "{_id: false}"))));
+        var check = OpAuthenticationRequestCostIT.request(http, base, "POST", "/api/artifacts:validate", token, invalid);
+        assertThat(check.status()).as("%s", check.body()).isEqualTo(200);
+        assertThat(check.body().get("valid")).as("%s", check.body()).isEqualTo(false);
+        var refused = OpAuthenticationRequestCostIT.request(http, base, "POST", "/api/artifacts:apply", token, invalid);
+        assertThat(refused.status()).as("%s", refused.body()).isEqualTo(400);
+        assertThat(writeCommands(refused)).isZero();
+        assertThat(refused.body().get("code")).isEqualTo("TS0010009");
+        assertThat(refused.body().get("params")).isEqualTo(Map.of("path", "documents.orders.match_fields",
+                "value", "_id", "expected", "a required non-null scalar output field with a known type"));
+        assertThat(store.artifacts().get("public_fields")).contains(original);
+        assertThat(commands(refused, "find", "source_schemas")).isEqualTo(2);
+        var valid = definition.replace("type: map", "type: filter").replace("fields: {id: false}", "expr: 'true'");
+        var applied = OpAuthenticationRequestCostIT.request(http, base, "POST", "/api/artifacts:apply", token,
+                Map.of("drafts", List.of(Map.of("content", valid))));
+        assertThat(applied.status()).as("%s", applied.body()).isEqualTo(200);
+        assertThat(store.artifacts().get("public_fields")).contains(parser.parse(valid));
     }
 
     private static void verifyCompoundIdentity(java.net.http.HttpClient http, String base, String token,
