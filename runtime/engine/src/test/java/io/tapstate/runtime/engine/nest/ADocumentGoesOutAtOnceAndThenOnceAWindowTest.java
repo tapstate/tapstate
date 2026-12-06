@@ -194,6 +194,38 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
     }
 
     @Test
+    void deletingARootAfterItsChildWasRemovedUsesTheLastEmittedChildKey() throws Exception {
+        var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("policy_number"), List.of());
+        var project = new NestBinding.OutputStage("firstPolicy", () -> event -> {
+            var policies = policiesOf(event);
+            if (policies.isEmpty()) return List.of();
+            return List.of(Envelope.insert(event.ts(), event.src(),
+                    Map.of("policy_number", policies.getFirst().get("policy_no")), null));
+        });
+        var processor = throttled(WINDOW).withOutputTargets(List.of(target)).withOutputStages(List.of(project));
+        assertThat(feed(processor, FROM_POLICIES, policyElement(1, "C1", "P1"))).isEmpty();
+        var first = feed(processor, ROOT_ROWS, customer(2, "C1", "Alice")).getFirst();
+        assertThat(first.after()).containsEntry("policy_number", "PN-P1");
+
+        var ref = new ElementRef(List.of("policies"), null, List.of("PN-P1"), List.of("P1"));
+        var removal = new ChainPosition(at(3), "removed");
+        var child = new NestElement(ref, null, at(3), Map.of("policy", removal));
+        assertThat(feed(processor, FROM_POLICIES, new KeyedElement(List.of("C1"), child, 3))).isEmpty();
+        var deleted = feed(processor, ROOT_ROWS, customerGone(4, "C1")).getFirst();
+        assertThat(deleted.op()).isEqualTo(Op.DELETE);
+        assertThat(deleted.before()).containsEntry("policy_number", "PN-P1");
+        // A root tombstone carries the old key but does not acknowledge a child that never went out.
+        assertThat(deleted.positions()).containsOnlyKeys("customer");
+        var stored = store.load(List.of("C1"));
+        assertThat(stored.lowestHeldByChain()).containsEntry("policy", removal);
+        var last = stored.outputHistory().outputs().get(target);
+        assertThat(last.visible()).isFalse();
+        assertThat(last.positions().get("policy").order()).isEqualTo(at(1));
+        clock.advance(WINDOW + 1);
+        assertThat(idle(processor)).isEmpty();
+    }
+
+    @Test
     void inferredRootMustBeReleasedAndCoveredByEachInputsWriterBeforeProjection() throws Exception {
         var processor = throttled(WINDOW);
         var key = List.of("C1");
