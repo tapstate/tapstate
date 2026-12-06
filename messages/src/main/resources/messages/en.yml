@@ -753,7 +753,7 @@ connector.no-connector-class:
   solution: "Check the jar is a PDK connector: it must contain a class annotated with @TapConnectorClass."
 connector.not-found:
   message: "Connector '{connector}' is not present in the online catalog."
-  solution: "Choose a connector returned by `connector.list`, or register it before requesting its form metadata."
+  solution: "To choose a connector or request its form metadata, run `tapstate connectors` to list registered connectors. Register the connector first if needed. For Connector Center downloads or installation status, check the connector ID or installation operation ID in the request."
 connector.ambiguous-connector-class:
   message: "Artifact '{artifact}' declares more than one connector class: {classes}."
   solution: "Register one connector per artifact; split unrelated connectors into separate jars."
