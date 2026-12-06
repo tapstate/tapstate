@@ -34,7 +34,7 @@ final class SourceMoveColumns {
         return Set.copyOf(columns);
     }
 
-    static List<String> nestConflicts(TargetTable table) {
+    static List<String> writeConflictColumns(TargetTable table) {
         var fields = new LinkedHashSet<>(table.writeKey());
         table.indexes().stream().filter(io.tapstate.spi.sink.TargetIndex::unique)
                 .forEach(index -> fields.addAll(index.fields()));
@@ -43,7 +43,7 @@ final class SourceMoveColumns {
 
     /** The capture guard sees the original root row, before any post-assembly renames. */
     static Set<String> nestRootColumns(TargetTable table, List<String> selected, NodeModelEvidence evidence) {
-        var fields = new LinkedHashSet<>(nestConflicts(table));
+        var fields = new LinkedHashSet<>(writeConflictColumns(table));
         fields.addAll(selected);
         var columns = new LinkedHashSet<String>();
         for (var field : fields) {

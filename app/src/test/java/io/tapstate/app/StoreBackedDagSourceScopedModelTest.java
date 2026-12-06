@@ -72,12 +72,17 @@ class StoreBackedDagSourceScopedModelTest {
                     io.tapstate.core.model.OnFullLoad.APPEND, true));
         }
         var proposal = (PipelineResource) parser.parse(text.replace("id: first,", "id: first, match_fields: [id],"));
-        var result = f.source.stoppedSyncPreparations(scope, snapshot, old.reversed(), proposal);
+        var plan = f.source.stoppedSyncPlan(scope, snapshot, old.reversed(), proposal);
+        assertThat(plan.streams()).singleElement().satisfies(stream -> {
+            assertThat(stream.destinations()).hasSize(2);
+            assertThat(stream.destinations()).allSatisfy(d -> assertThat(d.previous().key()).containsExactly("id"));
+        });
+        var result = plan.preparations();
         assertThat(result.getFirst()).isEqualTo(old.getLast());
         assertThat(result.getLast().matchFields()).containsExactly("id");
         assertThat(result.getLast().matchOriginHash()).isNotBlank();
         for (var partial : List.of(List.of(old.getFirst()), List.of(old.getFirst(), old.getFirst()))) {
-            assertThatThrownBy(() -> f.source.stoppedSyncPreparations(scope, snapshot, partial, proposal))
+            assertThatThrownBy(() -> f.source.stoppedSyncPlan(scope, snapshot, partial, proposal))
                     .isInstanceOf(TapstateException.class);
         }
         assertThat(f.views.models.latest("p", "orders")).isEmpty();

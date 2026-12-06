@@ -319,7 +319,7 @@ class ExplicitTargetKeyIT {
             stopAfterConfirmedMoves(control, storage);
             sql.executeUpdate("UPDATE ORDERS SET VAL=66 WHERE ID=1");
             if (server instanceof InProcessServer local) {
-                checkStoppedSyncPreparations(local, storage, workspace.get("orders.tap.yml"), shared);
+                checkStoppedSyncPreparations(local, storage, workspace.get("orders.tap.yml"), shared, sql, shared ? rows : byId);
                 return;
             }
             if (shared) sql.executeUpdate("UPDATE RETURNS SET REF_NO=43 WHERE ID=7");
@@ -690,7 +690,7 @@ class ExplicitTargetKeyIT {
     }
 
     private static void checkStoppedSyncPreparations(InProcessServer server, PreparedNativeStore storage,
-            String pipeline, boolean shared) throws Exception {
+            String pipeline, boolean shared, Statement sql, MongoCollection<Document> peer) throws Exception {
         var intent = NativePipelineScopes.intent(storage, PIPELINE);
         var parser = new DslParser();
         try (var cache = MongoClients.create(storage.cacheUri())) {
@@ -704,7 +704,8 @@ class ExplicitTargetKeyIT {
             var changed = shared ? "live_RETURNS" : "live_ORDERS";
             var selection = shared ? "[REF_NO]" : "[TENANT, NUMBER]";
             var edited = pipeline.replace(selection, "[ID]");
-            var proposed = server.stoppedSyncPreparations(intent, epoch, (PipelineResource) parser.parse(edited));
+            var candidate = (PipelineResource) parser.parse(edited);
+            var proposed = server.stoppedSyncPreparations(intent, epoch, candidate);
             assertThat(proposed).hasSize(2);
             for (var previous : original) {
                 if (!changed.equals(previous.key().target())) {
@@ -721,6 +722,33 @@ class ExplicitTargetKeyIT {
                 var inferred = server.stoppedSyncPreparations(intent, epoch, (PipelineResource) parser.parse(fallback));
                 assertThat(inferred.stream().filter(t -> changed.equals(t.key().target())).findFirst().orElseThrow()
                         .matchFields()).isEmpty();
+            }
+            if (!shared) sql.executeUpdate("INSERT INTO ORDERS (ID, TENANT, ORDER_NO, VAL) VALUES (4, 30, 42, -1)");
+            assertThat(server.compareStoppedSyncRows(intent, epoch, candidate)).isEqualTo(
+                    shared ? Map.of("ORDERS", 2L, "RETURNS", 1L) : Map.of("ORDERS", 2L));
+            String change = shared ? "UPDATE RETURNS SET REF_NO=%d WHERE ID=7" : "UPDATE ORDERS SET ORDER_NO=%d WHERE ID=1";
+            sql.executeUpdate(change.formatted(55));
+            try {
+                assertThatThrownBy(() -> server.compareStoppedSyncRows(intent, epoch, candidate))
+                        .isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                            if (shared) assertThat(error.args()).containsEntry("table", changed);
+                            else assertThat(error.args().get("table")).isIn(changed, "by_id_ORDERS");
+                        });
+            } finally {
+                sql.executeUpdate(change.formatted(shared ? 42 : 43));
+            }
+            var row = peer.find(new Document("ID", 1)).first();
+            var filter = new Document("_id", row.get("_id"));
+            peer.updateOne(filter, new Document("$set", new Document("ID", 99)));
+            try {
+                assertThatThrownBy(() -> server.compareStoppedSyncRows(intent, epoch, candidate))
+                        .isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                            assertThat(error.args()).containsEntry("table", shared ? "live_ORDERS" : "by_id_ORDERS");
+                        });
+            } finally {
+                peer.replaceOne(filter, row);
             }
             var moved = (PipelineResource) parser.parse(edited.replace("prefix: live_", "prefix: other_"));
             assertThatThrownBy(() -> server.stoppedSyncPreparations(intent, epoch, moved)).isInstanceOf(TapstateException.class);

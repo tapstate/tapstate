@@ -505,7 +505,7 @@ final class StoreBackedDagSource implements DagSource {
         return serve.sync().stream().allMatch(element -> onFullLoad(element.onFullLoad()) == OnFullLoad.CLEAR);
     }
 
-    private static boolean replayableNestOutput(TransformBody body) {
+    private static boolean replayableRowOutput(TransformBody body) {
         return switch (body) {
             case TransformBody.Filter filter -> RowExpressions.supportsImageReplay(filter.expr());
             case TransformBody.MapProjection map -> map.softDelete() == null && map.fields().values().stream()
@@ -535,7 +535,7 @@ final class StoreBackedDagSource implements DagSource {
                 var next = pipeline.transforms().get(i);
                 if (!(next instanceof Step.Inline inline) || !(inline.from() instanceof FromClause.Flow input)
                         || !input.refs().equals(List.of(FromRef.literal(previous)))
-                        || !replayableNestOutput(inline.body())) {
+                        || !replayableRowOutput(inline.body())) {
                     return false;
                 }
                 previous = next.id();
@@ -3033,7 +3033,10 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     /** Reconstruct all ordinary writers, including unselected tables whose key is still inferred. */
-    List<SinkPreparationStore.Input> stoppedSyncPreparations(io.tapstate.spi.store.PipelineIntentScope scope,
+    record StoppedSyncPlan(List<SinkPreparationStore.Input> preparations, List<StoppedSyncRows> streams) {}
+    private record OrdinaryTarget(String stream, TargetTable target, SinkPreparationStore.Input input) {}
+
+    StoppedSyncPlan stoppedSyncPlan(io.tapstate.spi.store.PipelineIntentScope scope,
             SourceModelSnapshot models, List<SinkPreparationStore.Input> retained, PipelineResource candidate) {
         var original = StoredArtifacts.requirePipeline(artifacts(), scope.pipelineId());
         requireSelectionOnly(original, candidate);
@@ -3048,30 +3051,68 @@ final class StoreBackedDagSource implements DagSource {
         var before = source.ordinaryPreparations(scope, expanded, inputs, vertices, tables, owners);
         var after = source.ordinaryPreparations(scope, PipelineInlining.inline(candidate, artifacts()), inputs, vertices, tables, owners);
         var result = new ArrayList<SinkPreparationStore.Input>();
+        var destinations = new LinkedHashMap<String, List<StoppedSyncTargets.Destination>>();
         for (var previous : retained) {
             var key = previous.key();
-            if (!previous.equals(before.remove(key))) throw unverifiedSelection(scope.pipelineId(), key.nodeId(), key.target());
+            var old = before.remove(key);
             var next = after.remove(key);
-            requireRekey(previous, next);
-            result.add(next);
+            if (old == null || !previous.equals(old.input()) || next == null || !old.stream().equals(next.stream())) {
+                throw unverifiedSelection(scope.pipelineId(), key.nodeId(), key.target());
+            }
+            requireRekey(previous, next.input());
+            result.add(next.input());
+            var conflicts = new LinkedHashSet<>(keyColumnsOf(old.target()));
+            conflicts.addAll(SourceMoveColumns.writeConflictColumns(old.target()));
+            var identity = new StoppedKeyPairs.Identity(key.nodeId(), key.target(), old.target().writeKey(), List.copyOf(conflicts));
+            destinations.computeIfAbsent(old.stream(), ignored -> new ArrayList<>())
+                    .add(new StoppedSyncTargets.Destination(identity, next.target()));
         }
         if (!before.isEmpty() || !after.isEmpty()) throw ThreeLayerStorePort.refused();
-        return List.copyOf(result);
+        var graph = new StreamGraph(expanded, vertices, source.sourceKeyByTable(vertices),
+                sourceKeysById(vertices), stepIds(expanded));
+        var streams = new ArrayList<StoppedSyncRows>();
+        collectStoppedRoutes(graph, serve.from(), new ArrayList<>(), destinations, streams);
+        if (!destinations.isEmpty()) throw ThreeLayerStorePort.refused();
+        return new StoppedSyncPlan(List.copyOf(result), List.copyOf(streams));
     }
 
-    private Map<SinkPreparationStore.Key, SinkPreparationStore.Input> ordinaryPreparations(
+    private static void collectStoppedRoutes(StreamGraph graph, FromClause from, List<Step> downstream,
+            Map<String, List<StoppedSyncTargets.Destination>> destinations, List<StoppedSyncRows> streams) {
+        for (var ref : refsOf(from)) {
+            var producers = graph.upstreamsOf(ref);
+            if (producers.isEmpty()) throw ThreeLayerStorePort.refused();
+            for (var key : producers) {
+                var vertex = graph.vertices().get(key);
+                if (vertex != null) {
+                    var outputs = destinations.remove(vertex.stream());
+                    if (outputs == null) throw ThreeLayerStorePort.refused();
+                    var config = vertex.resolution().config().forStreams(List.of(vertex.table()));
+                    streams.add(new StoppedSyncRows(vertex.stream(), config, List.copyOf(downstream.reversed()), List.copyOf(outputs)));
+                    continue;
+                }
+                if (!(stepOf(graph.pipeline(), key) instanceof Step.Inline step)
+                        || !replayableRowOutput(step.body()) || downstream.contains(step)) throw ThreeLayerStorePort.refused();
+                downstream.add(step);
+                collectStoppedRoutes(graph, step.from(), downstream, destinations, streams);
+                downstream.removeLast();
+            }
+        }
+    }
+
+    private Map<SinkPreparationStore.Key, OrdinaryTarget> ordinaryPreparations(
             io.tapstate.spi.store.PipelineIntentScope scope, PipelineResource pipeline, DraftModelInputs inputs,
             Map<String, SourceVertex> vertices, Map<String, TargetTable> tables, Map<String, String> owners) {
         var verified = validateMatchFields(pipeline, artifacts(), inputs, List.of());
         var serve = (ServeBlock.Inline) pipeline.serve();
         var terminal = terminalTargets(pipeline.id(), pipeline, serve.from(), tables, Map.of(), vertices,
                 this::discoveredColumns, verified.streams());
-        var result = new LinkedHashMap<SinkPreparationStore.Key, SinkPreparationStore.Input>();
+        var result = new LinkedHashMap<SinkPreparationStore.Key, OrdinaryTarget>();
         for (var sync : serve.sync()) {
             var resolved = TargetModelResolver.syncTargets(terminal.targets(), terminal.landing(), sync, owners);
-            for (var target : verified.bind(syncNodeId(sync), resolved).values()) {
+            for (var binding : verified.bind(syncNodeId(sync), resolved).entrySet()) {
+                var target = binding.getValue();
                 var input = stoppedInput(scope, pipeline, sync, target);
-                if (target.writeKey().isEmpty() || result.put(input.key(), input) != null) {
+                if (target.writeKey().isEmpty() || result.put(input.key(), new OrdinaryTarget(binding.getKey(), target, input)) != null) {
                     throw unverifiedSelection(pipeline.id(), syncNodeId(sync), target.name());
                 }
             }
@@ -3138,7 +3179,7 @@ final class StoreBackedDagSource implements DagSource {
         var nest = (TransformBody.Nest) step.body();
         var compiled = steps.get(step.id());
         var model = verified.streams().get(step.id());
-        var conflicts = SourceMoveColumns.nestConflicts(model);
+        var conflicts = SourceMoveColumns.writeConflictColumns(model);
         var outputs = new ArrayList<NestBinding.OutputTarget>();
         var serve = (ServeBlock.Inline) pipeline.serve();
         for (var sync : serve.sync()) {

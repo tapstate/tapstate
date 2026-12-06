@@ -95,6 +95,17 @@ final class InProcessServer implements ServerHandle {
                 .invokeMethod(method, business, intent, epoch, candidate);
     }
 
+    @SuppressWarnings("unchecked")
+    Map<String, Long> compareStoppedSyncRows(PipelineIntentSnapshot intent,
+            long epoch, io.tapstate.core.model.PipelineResource candidate) throws ReflectiveOperationException {
+        var business = nativeBusiness();
+        var method = business.getClass().getDeclaredMethod("compareStoppedSyncRows",
+                PipelineIntentSnapshot.class, long.class, io.tapstate.core.model.PipelineResource.class);
+        method.setAccessible(true);
+        return (Map<String, Long>) org.springframework.util.ReflectionUtils
+                .invokeMethod(method, business, intent, epoch, candidate);
+    }
+
     String prepareStoppedNestRows(PipelineIntentSnapshot intent, long epoch,
             io.tapstate.core.model.PipelineResource candidate, java.util.function.BiConsumer<String, byte[]> staging)
             throws ReflectiveOperationException {

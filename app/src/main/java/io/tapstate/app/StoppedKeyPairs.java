@@ -5,7 +5,6 @@ import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.validation.ValidationKey;
 import io.tapstate.core.validation.ValidationKeyBinding;
 import io.tapstate.core.validation.ValidationValues;
-import io.tapstate.runtime.engine.nest.NestBinding;
 import io.tapstate.spi.store.SourceTable;
 import io.tapstate.spi.store.ValidationRowCursor;
 import java.util.LinkedHashMap;
@@ -16,16 +15,18 @@ import java.util.stream.Stream;
 
 /** Compare complete old-to-new key pairs. Either set of keys alone can hide a swap. */
 final class StoppedKeyPairs implements AutoCloseable {
+    record Identity(String node, String table, List<String> key, List<String> conflicts) {}
+
     static final ValidationValues.Limits LIMITS = new ValidationValues.Limits(64 * 1024, 8192, 32);
     private final String pipeline;
-    private final NestBinding.OutputTarget target;
+    private final Identity target;
     private final ValidationKeyBinding original;
     private final ValidationKeyBinding proposed;
     private final ValidationKeyBinding history;
     private final ValidationSortedRows expected;
     private final Runnable guard;
 
-    StoppedKeyPairs(String pipeline, NestBinding.OutputTarget target, List<String> candidate,
+    StoppedKeyPairs(String pipeline, Identity target, List<String> candidate,
             SourceTable model, Runnable guard, long chunkBytes) {
         this.pipeline = pipeline;
         this.target = target;
@@ -52,7 +53,7 @@ final class StoppedKeyPairs implements AutoCloseable {
         return new ValidationKeyBinding(target.node(), components, Set.of(), LIMITS);
     }
 
-    static List<String> historyColumns(NestBinding.OutputTarget target, List<String> candidate) {
+    static List<String> historyColumns(Identity target, List<String> candidate) {
         return Stream.of(target.key(), candidate, target.conflicts()).flatMap(List::stream).distinct().toList();
     }
 

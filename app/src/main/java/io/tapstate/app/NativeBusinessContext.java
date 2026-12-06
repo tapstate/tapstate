@@ -271,7 +271,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         try (var stage = receiver == null ? null : StoppedNestStaging.open()) {
             inspectStoppedNest(intent, epoch, (dag, plan, captured, scan, guard) -> {
                 var tables = dag.stoppedNestCandidate(plan, captured.models(), candidate);
-                return StoppedNestTargets.verify(plan, captured.expanded(), captured.snapshot(),
+                return StoppedSyncTargets.verify(plan, captured.expanded(), captured.snapshot(),
                         context.getBean(ConnectorProvisioner.class), context.getBean(ValidationMemberResources.Member.class),
                         tables, scan, guard, stage == null ? null : stage::append);
             }, stage == null ? null : guard -> {
@@ -300,9 +300,32 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     /** The roster is a planning result. A source snapshot and target pairing are still required. */
     List<SinkPreparationStore.Input> stoppedSyncPreparations(PipelineIntentSnapshot intent, long epoch,
             PipelineResource candidate) {
+        return inspectOrdinary(intent, epoch, candidate, (plan, captured, guard) -> plan.preparations());
+    }
+
+    Map<String, Long> compareStoppedSyncRows(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate) {
+        return inspectOrdinary(intent, epoch, candidate, (plan, captured, guard) -> {
+            var counts = new java.util.LinkedHashMap<String, Long>();
+            var connectors = context.getBean(ConnectorProvisioner.class);
+            var resources = context.getBean(ValidationMemberResources.Member.class);
+            for (var stream : plan.streams()) {
+                long count = StoppedSyncTargets.compare(captured.expanded(), captured.snapshot(), connectors,
+                        resources, stream.destinations(), guard, accept -> stream.read(connectors, resources, guard, accept));
+                counts.put(stream.stream(), count);
+            }
+            return Map.copyOf(counts);
+        });
+    }
+
+    private interface OrdinaryInspection<T> {
+        T inspect(StoreBackedDagSource.StoppedSyncPlan plan, CapturedPreparation captured, Runnable guard);
+    }
+
+    private <T> T inspectOrdinary(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate,
+            OrdinaryInspection<T> inspection) {
         var version = io.tapstate.core.model.canonical.CanonicalHash.of(candidate);
         var result = inspectStoppedSync(intent, epoch, (dag, captured, targets, coverage, scan, guard) ->
-                dag.stoppedSyncPreparations(intent.scope(), captured.models(), targets, candidate), null);
+                inspection.inspect(dag.stoppedSyncPlan(intent.scope(), captured.models(), targets, candidate), captured, guard), null);
         if (!version.equals(io.tapstate.core.model.canonical.CanonicalHash.of(candidate))) throw ThreeLayerStorePort.refused();
         return result;
     }

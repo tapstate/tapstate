@@ -22,17 +22,19 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
-/** One Nest stream has exactly one physical table per writer. Read each with its own model and codec. */
-final class StoppedNestTargets implements AutoCloseable {
+/** Check every destination of one output stream against the same projected rows. */
+final class StoppedSyncTargets implements AutoCloseable {
     private final List<Table> tables = new ArrayList<>();
 
-    private StoppedNestTargets() {}
+    private StoppedSyncTargets() {}
 
     private record Table(String node, TargetTable target, List<String> previous,
             ConnectionConfig connection, ConnectorRef connector, String hash,
             PdkValidationReads.Binding binding, StoppedKeyPairs pairs) {
-        @Override public String toString() { return "StoppedNestTarget[" + node + "]"; }
+        @Override public String toString() { return "StoppedSyncTarget[" + node + "]"; }
 
         void requireIndexes(Runnable guard, ValidationMemberResources.Member resources) {
             guard.run();
@@ -84,11 +86,28 @@ final class StoppedNestTargets implements AutoCloseable {
                         || !output.table().equals(candidates.get(output.node()).target().name()))) {
             throw ThreeLayerStorePort.refused();
         }
-        // Expected pairs share a single root traversal. Only the current writer needs two additional sorts.
-        var budget = new ValidationLocalBudget.Amount((outputs.size() + 2L) * ValidationSortedRows.WORK_BYTES, 1, 0, 0);
+        var destinations = outputs.stream().map(output -> new Destination(
+                new StoppedKeyPairs.Identity(output.node(), output.table(), output.key(), output.conflicts()),
+                candidates.get(output.node()).target())).toList();
+        return compare(pipeline, artifacts, connectors, resources, destinations, guard, accept ->
+                plan.inspect(scan, (key, stored) -> {
+                    stored.replay().image().ifPresent(accept);
+                    if (staging != null) staging.accept(key, stored.prepare(candidate.outputs()));
+                }));
+    }
+
+    record Destination(StoppedKeyPairs.Identity previous, TargetTable target) {}
+
+    static <T> T compare(PipelineResource pipeline, ArtifactStore artifacts, ConnectorProvisioner connectors,
+            ValidationMemberResources.Member resources, List<Destination> destinations, Runnable guard,
+            Function<Consumer<Map<String, Object>>, T> readRows) {
+        if (destinations.isEmpty()) throw ThreeLayerStorePort.refused();
+        // Expected pairs share a single traversal. Only the current writer needs two additional sorts.
+        var budget = new ValidationLocalBudget.Amount((destinations.size() + 2L) * ValidationSortedRows.WORK_BYTES, 1, 0, 0);
         var sync = ((ServeBlock.Inline) pipeline.serve()).sync();
-        try (var reservation = resources.reserve(budget, 0); var batch = new StoppedNestTargets()) {
-            for (var output : outputs) {
+        try (var reservation = resources.reserve(budget, 0); var batch = new StoppedSyncTargets()) {
+            for (var destination : destinations) {
+                var output = destination.previous();
                 guard.run();
                 var writer = sync.stream().filter(s -> PipelineConnectorNodes.syncNodeId(s).equals(output.node()))
                         .findFirst().orElseThrow(ThreeLayerStorePort::refused);
@@ -96,9 +115,8 @@ final class StoppedNestTargets implements AutoCloseable {
                 var connector = connectors.resolve(resource.connector());
                 var connection = NativeValidationPdkRows.rowConnection(resource, connector);
                 var hash = CanonicalHash.of(resource);
-                var tablePlan = candidates.get(output.node());
-                var target = tablePlan.target();
-                var proposed = tablePlan.preparation().matchFields();
+                var target = destination.target();
+                var proposed = target.writeKey();
                 var fields = StoppedKeyPairs.historyColumns(output, proposed);
                 PdkValidationReads.Metadata metadata;
                 var probe = resources.admitRead(false, NativeValidationPdkRows.rowReadBytes(connector));
@@ -111,20 +129,17 @@ final class StoppedNestTargets implements AutoCloseable {
                 }
                 probe.released().toCompletableFuture().join();
                 var pairs = new StoppedKeyPairs(pipeline.id(), output, proposed, metadata.model(), guard,
-                        ValidationSortedRows.CHUNK_BYTES / outputs.size());
+                        ValidationSortedRows.CHUNK_BYTES / destinations.size());
                 var table = new Table(output.node(), target, output.key(), connection, connector, hash, metadata.binding(), pairs);
                 batch.tables.add(table);
                 table.requireIndexes(guard, resources);
             }
-            var counts = plan.inspect(scan, (key, stored) -> {
-                stored.replay().image().ifPresent(image -> {
-                    for (var table : batch.tables) table.pairs().accept(image);
-                });
-                if (staging != null) staging.accept(key, stored.prepare(candidate.outputs()));
+            var result = readRows.apply(image -> {
+                for (var table : batch.tables) table.pairs().accept(image);
             });
             for (var table : batch.tables) table.verify(guard, resources);
             for (var table : batch.tables) table.requireIndexes(guard, resources);
-            return counts;
+            return result;
         }
     }
 }

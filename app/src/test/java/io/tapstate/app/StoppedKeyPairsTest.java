@@ -3,7 +3,6 @@ package io.tapstate.app;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.validation.ValidationValues;
-import io.tapstate.runtime.engine.nest.NestBinding;
 import io.tapstate.spi.store.SourceField;
 import io.tapstate.spi.store.SourceTable;
 import io.tapstate.spi.store.ValidationRowCursor;
@@ -16,8 +15,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class StoppedKeyPairsTest {
-    private static final NestBinding.OutputTarget TARGET =
-            new NestBinding.OutputTarget("copy", "orders", "origin", List.of("id"), List.of());
+    private static final StoppedKeyPairs.Identity TARGET =
+            new StoppedKeyPairs.Identity("copy", "orders", List.of("id"), List.of());
     private static final SourceTable MODEL = new SourceTable("orders",
             List.of(new SourceField("id", "int", TapstateType.INT64),
                     new SourceField("number", "int", TapstateType.INT64)), List.of("id"), List.of());
@@ -46,7 +45,7 @@ class StoppedKeyPairsTest {
     }
 
     @Test void matchingBothKeysCannotHideChangedSecondaryUniqueValues() {
-        var target = new NestBinding.OutputTarget("copy", "orders", "origin", List.of("id"), List.of("id", "ref"));
+        var target = new StoppedKeyPairs.Identity("copy", "orders", List.of("id"), List.of("id", "ref"));
         var model = new SourceTable("orders", List.of(MODEL.fields().get(0), MODEL.fields().get(1),
                 new SourceField("ref", "int", TapstateType.INT64)), List.of("id"), List.of());
         var row = Map.<String, Object>of("id", 1, "number", 100, "ref", 9);
@@ -67,7 +66,7 @@ class StoppedKeyPairsTest {
         verify(TARGET, MODEL, expected, actual);
     }
 
-    private static void verify(NestBinding.OutputTarget target, SourceTable model,
+    private static void verify(StoppedKeyPairs.Identity target, SourceTable model,
             List<Map<String, Object>> expected, List<Map<String, Object>> actual) {
         try (var pairs = new StoppedKeyPairs("pipeline", target, List.of("number"), model, () -> {}, 1)) {
             expected.forEach(pairs::accept);
