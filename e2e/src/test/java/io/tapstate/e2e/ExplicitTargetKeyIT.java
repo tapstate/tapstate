@@ -754,9 +754,13 @@ class ExplicitTargetKeyIT {
             var input = receipt.get("input", Document.class);
             var claimId = new Document("pipelineScope.pipelineId", PIPELINE)
                     .append("sinkPreparations.targets.key", input.get("key"));
-            for (var field : List.of("matchFields", "matchOriginHash")) {
-                Object changed = field.equals("matchFields")
-                        ? List.copyOf(input.getList(field, String.class).reversed()) : "0".repeat(64);
+            for (var field : List.of("matchFields", "matchOriginHash", "policy", "fullLoad", "modelHash")) {
+                Object changed = switch (field) {
+                    case "matchFields" -> List.copyOf(input.getList(field, String.class).reversed());
+                    case "policy" -> "fail";
+                    case "fullLoad" -> !input.getBoolean(field);
+                    default -> "0".repeat(64);
+                };
                 String path = "sinkPreparations.targets.$." + field;
                 try {
                     assertThat(claims.updateOne(claimId, new Document("$set", new Document(path, changed)))

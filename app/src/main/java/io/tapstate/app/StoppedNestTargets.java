@@ -81,7 +81,7 @@ final class StoppedNestTargets implements AutoCloseable {
         var outputs = plan.compiled().outputs();
         if (outputs.isEmpty() || candidates.size() != outputs.size()
                 || outputs.stream().anyMatch(output -> !candidates.containsKey(output.node())
-                        || !output.table().equals(candidates.get(output.node()).name()))) {
+                        || !output.table().equals(candidates.get(output.node()).target().name()))) {
             throw ThreeLayerStorePort.refused();
         }
         // Expected pairs share a single root traversal. Only the current writer needs two additional sorts.
@@ -96,8 +96,9 @@ final class StoppedNestTargets implements AutoCloseable {
                 var connector = connectors.resolve(resource.connector());
                 var connection = NativeValidationPdkRows.rowConnection(resource, connector);
                 var hash = CanonicalHash.of(resource);
-                var target = candidates.get(output.node());
-                var proposed = target.writeKey();
+                var tablePlan = candidates.get(output.node());
+                var target = tablePlan.target();
+                var proposed = tablePlan.preparation().matchFields();
                 var fields = StoppedKeyPairs.historyColumns(output, proposed);
                 PdkValidationReads.Metadata metadata;
                 var probe = resources.admitRead(false, NativeValidationPdkRows.rowReadBytes(connector));

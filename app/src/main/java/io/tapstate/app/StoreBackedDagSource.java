@@ -2968,7 +2968,9 @@ final class StoreBackedDagSource implements DagSource {
         return progress;
     }
 
-    record StoppedNestCandidate(Map<String, TargetTable> tables, List<NestBinding.OutputTarget> outputs) {}
+    record StoppedNestTable(TargetTable target, SinkPreparationStore.Input preparation) {}
+
+    record StoppedNestCandidate(Map<String, StoppedNestTable> tables, List<NestBinding.OutputTarget> outputs) {}
 
     StoppedNestCandidate stoppedNestCandidate(StoppedNestOutputs plan, SourceModelSnapshot models,
             PipelineResource candidate) {
@@ -2981,19 +2983,40 @@ final class StoreBackedDagSource implements DagSource {
         var source = forModelInputs(artifacts(), inputs);
         var expanded = PipelineInlining.inline(candidate, artifacts());
         var owners = sourceIdByTable(expanded, source.sourceVertices(expanded));
-        var tables = new LinkedHashMap<String, TargetTable>();
-        for (var sync : ((ServeBlock.Inline) expanded.serve()).sync()) {
-            var node = syncNodeId(sync);
-            var resolved = TargetModelResolver.syncTargets(verified.streams(), verified.streams().keySet(), sync, owners);
-            var target = verified.bind(node, resolved).get(plan.step());
-            if (target == null || target.matchOriginHash() == null || tables.put(node, target) != null) {
-                throw ThreeLayerStorePort.refused();
-            }
+        var tables = stoppedNestTables(plan.scope(), expanded, plan.step(), verified, owners);
+        for (var previous : plan.preparations()) {
+            var table = tables.get(previous.key().nodeId());
+            if (table == null) throw ThreeLayerStorePort.refused();
+            var next = table.preparation();
+            var rekeyed = new SinkPreparationStore.Input(previous.key(), previous.modelHash(), previous.policy(),
+                    previous.fullLoad(), next.matchFields(), next.matchOriginHash());
+            if (!rekeyed.equals(next)) throw unverifiedSelection(candidate.id(), previous.key().nodeId(), previous.key().target());
         }
-        if (tables.size() != verified.keys().size()) throw ThreeLayerStorePort.refused();
+        if (tables.size() != plan.preparations().size()) throw ThreeLayerStorePort.refused();
         var compiled = bindNestOutputs(plan.coordinates().compiledNests(), verified, expanded,
                 owners, ignored -> List.of(), Map.of(), false).get(plan.step());
-        return new StoppedNestCandidate(Map.copyOf(tables), compiled.outputs());
+        return new StoppedNestCandidate(tables, compiled.outputs());
+    }
+
+    // Rebuild the same physical preparation that the writer would open. Snapshot mode belongs
+    // to the generation even on resume, when the original READY receipt suppresses another clear.
+    private static Map<String, StoppedNestTable> stoppedNestTables(io.tapstate.spi.store.PipelineIntentScope scope,
+            PipelineResource pipeline, String step, VerifiedMatchPlan verified, Map<String, String> owners) {
+        var tables = new LinkedHashMap<String, StoppedNestTable>();
+        for (var sync : ((ServeBlock.Inline) pipeline.serve()).sync()) {
+            var node = syncNodeId(sync);
+            var resolved = TargetModelResolver.syncTargets(verified.streams(), verified.streams().keySet(), sync, owners);
+            var target = verified.bind(node, resolved).get(step);
+            if (target == null || target.matchOriginHash() == null || target.unwindIdentity() != null) {
+                throw ThreeLayerStorePort.refused();
+            }
+            var input = io.tapstate.adapters.pdk.PdkSinkPreparations.input(scope,
+                    new PipelineNode(pipeline.id(), node), PipelineNode.Purpose.SYNC, onFullLoad(sync.onFullLoad()),
+                    readModeOf(pipeline) != ReadMode.CDC_ONLY, target);
+            if (tables.put(node, new StoppedNestTable(target, input)) != null) throw ThreeLayerStorePort.refused();
+        }
+        if (tables.size() != verified.keys().size()) throw ThreeLayerStorePort.refused();
+        return Map.copyOf(tables);
     }
 
     // Only inline writer selections may differ. Preserve routing, transforms, target connections and policies.
@@ -3028,14 +3051,22 @@ final class StoreBackedDagSource implements DagSource {
         var tables = source.nestTablesByAlias(pipeline, sourceTablesByName(vertices));
         var coordinates = OperatorCoordinatePlan.compile(scope, pipeline, database, tables::get, Map.of(), nestSettings);
         var step = pipeline.transforms().getFirst().id();
+        var owners = sourceIdByTable(pipeline, vertices);
+        var expected = stoppedNestTables(scope, pipeline, step, verified, owners);
+        for (var target : targets) {
+            var original = expected.get(target.key().nodeId());
+            if (original == null || !original.preparation().equals(target)) {
+                throw unverifiedSelection(pipeline.id(), target.key().nodeId(), target.key().target());
+            }
+        }
         var compiled = bindNestOutputs(coordinates.compiledNests(), verified, pipeline,
-                sourceIdByTable(pipeline, vertices), ignored -> List.of(), Map.of(), false).get(step);
+                owners, ignored -> List.of(), Map.of(), false).get(step);
         var confirmations = new LinkedHashMap<String, io.tapstate.core.event.ChainPosition>();
         for (var vertex : vertices.values()) {
             var position = coverage.confirmed(vertex.sourceId(), vertex.table());
             if (position == null || confirmations.put(vertex.stream(), position) != null) throw ThreeLayerStorePort.refused();
         }
-        return new StoppedNestOutputs(scope, coordinates, step, compiled, Map.copyOf(confirmations));
+        return new StoppedNestOutputs(scope, coordinates, step, compiled, Map.copyOf(confirmations), List.copyOf(targets));
     }
 
     private static Map<String, NestBinding.CompiledStep> bindNestOutputs(

@@ -7,6 +7,7 @@ import io.tapstate.runtime.engine.nest.NestOutputReplay;
 import io.tapstate.spi.store.OperatorPlacement;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineKeyMoveWindows;
+import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.transform.TransformPort;
 import java.util.ArrayList;
 import java.util.List;
@@ -16,7 +17,8 @@ import java.util.function.BiConsumer;
 
 /** Replay one root at a time with the same target identities and projection factories as the original DAG. */
 record StoppedNestOutputs(PipelineIntentScope scope, OperatorCoordinatePlan coordinates, String step,
-        NestBinding.CompiledStep compiled, Map<String, ChainPosition> confirmations) {
+        NestBinding.CompiledStep compiled, Map<String, ChainPosition> confirmations,
+        List<SinkPreparationStore.Input> preparations) {
     @Override public String toString() {
         return "StoppedNestOutputs[step=" + step + ", inputs=" + confirmations.size() + "]";
     }
