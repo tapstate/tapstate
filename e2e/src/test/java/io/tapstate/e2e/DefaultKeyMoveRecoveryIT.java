@@ -1,6 +1,7 @@
 package io.tapstate.e2e;
 
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.IndexOptions;
 import io.tapstate.adapters.mongostore.SystemCollections;
@@ -17,26 +18,38 @@ import java.util.Map;
 import java.util.UUID;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** A committed target move with a lost acknowledgement must stop before replay can touch a reused key. */
+/** A restart may pass a committed move only when the original writer and source both confirmed it. */
 class DefaultKeyMoveRecoveryIT {
     private static final String PIPELINE = "default_key_move_recovery";
     private static final String TABLE = "MOVE_RECOVERY";
     private static final Duration BOUND = Duration.ofMinutes(2);
     private static final String HOLD = "waitAfterCommandFinishesExecution";
 
+    private enum Crash { INFERRED_UNACKED, EXPLICIT_UNACKED, DIRECT_CONFIRMED, SHARED_CONFIRMED }
+
     @Test
     void aCrashedMoveCannotReplayOverAnExternalReplacementAtItsOldKey() throws Exception {
-        verifyRecovery(false);
+        verifyRecovery(Crash.INFERRED_UNACKED);
     }
 
     @Test
     void anUnacknowledgedBusinessKeyMoveCannotTargetTheReplacementRow() throws Exception {
-        verifyRecovery(true);
+        verifyRecovery(Crash.EXPLICIT_UNACKED);
     }
 
-    private void verifyRecovery(boolean explicit) throws Exception {
+    @ParameterizedTest
+    @EnumSource(value = Crash.class, names = {"DIRECT_CONFIRMED", "SHARED_CONFIRMED"})
+    void aConfirmedMoveResumesAfterACrashDuringWindowRetirement(Crash crash) throws Exception {
+        verifyRecovery(crash);
+    }
+
+    private void verifyRecovery(Crash crash) throws Exception {
+        boolean explicit = crash != Crash.INFERRED_UNACKED;
+        boolean confirmed = crash == Crash.DIRECT_CONFIRMED || crash == Crash.SHARED_CONFIRMED;
         DockerGate.require();
         String connector = explicit ? "mongodb-atlas" : "mongodb";
         RealConnectorGate.require("mysql", connector);
@@ -44,7 +57,8 @@ class DefaultKeyMoveRecoveryIT {
         var mysql = SharedMySql.settings("move_recovery_" + suffix);
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
                 var target = NetworkedMongo.startWithTestCommands();
-                var storage = PreparedNativeStore.create().retainingConnectorDirectory();
+                var storage = (confirmed ? PreparedNativeStore.createOn(target) : PreparedNativeStore.create())
+                        .retainingConnectorDirectory();
                 var targetClient = MongoClients.create(target.uriForThisHost("move_recovery_" + suffix));
                 var configClient = MongoClients.create(storage.configurationUri());
                 var cacheClient = MongoClients.create(storage.cacheUri())) {
@@ -70,7 +84,7 @@ class DefaultKeyMoveRecoveryIT {
                 storage.loginAndAwaitBusiness(control);
                 control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
                 control.registerConnector(connector, ConnectorJars.bytesFor(connector));
-                var definitions = workspace(mysql, targetUri, PIPELINE, "recovery-mongo", connector, explicit);
+                var definitions = workspace(mysql, targetUri, PIPELINE, "recovery-mongo", connector, crash);
                 if (explicit) {
                     control.apply(Map.of("source.tap.yml", definitions.get("source.tap.yml"),
                             "target.tap.yml", definitions.get("target.tap.yml")));
@@ -93,15 +107,21 @@ class DefaultKeyMoveRecoveryIT {
                                 && targetWrites(targetDatabase, database, application) > 0,
                         () -> control.pipelineStatus(PIPELINE).toString());
                 var originalId = rows.find(new Document("ID", 1)).first().get("_id");
-                var hold = admin.runCommand(new Document("configureFailPoint", HOLD).append("mode", "alwaysOn")
-                        .append("data", new Document("ns", database + "." + TABLE)
-                                .append("commands", List.of("update"))));
+                // A delete is attempted only after both durable floors cover this move. Hold it
+                // before execution and fail it even if the server outlives the client process.
+                String fault = confirmed ? "failCommand" : HOLD;
+                var rule = confirmed
+                        ? new Document("failCommands", List.of("delete")).append("namespace", windows.getNamespace().getFullName())
+                                .append("blockConnection", true).append("blockTimeMS", 10000).append("errorCode", 13)
+                        : new Document("ns", database + "." + TABLE).append("commands", List.of("update"));
+                var hold = admin.runCommand(new Document("configureFailPoint", fault).append("mode", "alwaysOn")
+                        .append("data", rule));
                 long entered = hold.get("count", Number.class).longValue();
                 try {
                     assertThat(sql.executeUpdate("UPDATE MOVE_RECOVERY SET ID=2 WHERE ID=1")).isEqualTo(1);
-                    admin.runCommand(new Document("waitForFailPoint", HOLD)
+                    admin.runCommand(new Document("waitForFailPoint", fault)
                             .append("timesEntered", entered + 1).append("maxTimeMS", BOUND.toMillis()));
-                    Await.until("the move to be committed while its connector command remains held", BOUND,
+                    Await.until("the move to be committed before the crash", BOUND,
                             () -> rows.countDocuments(new Document("ID", 2).append("VAL", 21)) == 1
                                     && rows.countDocuments(new Document("ID", 1)) == 0,
                             () -> rows.find().into(new ArrayList<>()).toString());
@@ -109,17 +129,26 @@ class DefaultKeyMoveRecoveryIT {
                     assertThat(moved).containsEntry("ID", 2L);
                     if (explicit) assertThat(moved).containsEntry("ROW_ID", 101L);
                     pending = windows.find(new Document("_id", PIPELINE)).first();
-                    assertThat(pending).as("the original CONFIG admission must remain unconfirmed").isNotNull();
+                    assertThat(pending).as("the original CONFIG interval must still exist").isNotNull();
                     originalBoot = originalBoot(storage, cacheClient.getDatabase(storage.cacheDatabase()));
                     first.kill();
                 } finally {
-                    admin.runCommand(new Document("configureFailPoint", HOLD).append("mode", "off"));
+                    admin.runCommand(new Document("configureFailPoint", fault).append("mode", "off"));
                 }
             } finally {
                 first.close();
             }
             assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
             awaitOriginalBootExpired(storage, cacheClient.getDatabase(storage.cacheDatabase()), originalBoot);
+
+            if (confirmed) {
+                assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
+                assertThat(pending.getList("ranges", Document.class)).singleElement().satisfies(range -> {
+                    assertThat(range).containsEntry("table", TABLE).containsKey("privateCapture");
+                    if (crash == Crash.SHARED_CONFIRMED) assertThat(range.get("privateCapture")).isNull();
+                    else assertThat(range.getString("privateCapture")).isNotBlank();
+                });
+            }
 
             // A separate legitimate writer reuses A while Tapstate is down. Its source row agrees with it.
             assertThat(sql.executeUpdate(explicit ? "INSERT INTO MOVE_RECOVERY VALUES (1, 99, 202)"
@@ -133,6 +162,10 @@ class DefaultKeyMoveRecoveryIT {
             try (var restarted = Tiers.REAL_PROCESS.launch(storage)) {
                 var control = new ControlPlane(restarted.baseUrl());
                 storage.loginAndAwaitBusiness(control);
+                if (confirmed) {
+                    verifyConfirmedResume(control, sql, rows, windows, preserved);
+                    return;
+                }
                 Await.until("the replacement execution to refuse the ambiguous move before writing", BOUND,
                         () -> control.failure(PIPELINE).filter(failure -> failure.code().equals("TS0480043")).isPresent(),
                         () -> control.pipelineStatus(PIPELINE).toString());
@@ -158,7 +191,7 @@ class DefaultKeyMoveRecoveryIT {
                 String rebuiltUri = target.uriForThisHost(rebuiltDatabase) + "&appName=" + rebuiltApplication;
                 if (explicit) prepareBusinessIndexes(targetClient.getDatabase(rebuiltDatabase));
                 var rebuilt = targetClient.getDatabase(rebuiltDatabase).getCollection(TABLE);
-                control.apply(workspace(mysql, rebuiltUri, rebuiltId, "recovery-rebuilt-mongo", connector, explicit));
+                control.apply(workspace(mysql, rebuiltUri, rebuiltId, "recovery-rebuilt-mongo", connector, crash));
                 control.lifecycle(rebuiltId, LifecycleVerb.START);
                 Await.until("a fresh snapshot contains both current source rows", BOUND,
                         () -> rebuilt.countDocuments() == 2
@@ -178,6 +211,28 @@ class DefaultKeyMoveRecoveryIT {
                 assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
             }
         }
+    }
+
+    private static void verifyConfirmedResume(ControlPlane control, Statement sql, MongoCollection<Document> rows,
+            MongoCollection<Document> windows, List<Document> preserved) throws Exception {
+        var replacement = preserved.getFirst();
+        var moved = preserved.getLast();
+        assertThat(sql.executeUpdate("UPDATE MOVE_RECOVERY SET VAL=73 WHERE ROW_ID=202")).isOne();
+        Await.until("the original pipeline to retire its covered interval and catch up on the reused key", BOUND, () -> {
+            assertThat(control.failure(PIPELINE)).isEmpty();
+            return windows.countDocuments(new Document("_id", PIPELINE)) == 0
+                    && rows.countDocuments(new Document("_id", replacement.get("_id"))
+                            .append("ID", 1).append("ROW_ID", 202).append("VAL", 73)) == 1;
+        }, () -> control.pipelineStatus(PIPELINE).toString());
+        assertThat(rows.countDocuments()).isEqualTo(2);
+        assertThat(rows.find(new Document("_id", moved.get("_id"))).first()).isEqualTo(moved);
+        assertThat(sql.executeUpdate("DELETE FROM MOVE_RECOVERY WHERE ROW_ID=101")).isOne();
+        Await.until("a fresh delete to remove only the moved document", BOUND,
+                () -> rows.countDocuments(new Document("_id", moved.get("_id"))) == 0,
+                () -> control.pipelineStatus(PIPELINE).toString());
+        assertThat(rows.find().into(new ArrayList<>())).containsExactly(new Document(replacement)
+                .append("ID", 1L).append("ROW_ID", 202L).append("VAL", 73L));
+        assertThat(control.failure(PIPELINE)).isEmpty();
     }
 
     private static void verifyBlockedReset(PreparedNativeStore storage, ControlPlane control, String state) {
@@ -248,7 +303,8 @@ class DefaultKeyMoveRecoveryIT {
     }
 
     private static Map<String, String> workspace(Map<String, Object> mysql, String target, String pipelineId, String targetId,
-            String connector, boolean explicit) {
+            String connector, Crash crash) {
+        boolean explicit = crash != Crash.INFERRED_UNACKED;
         return Map.of("source.tap.yml", """
                 version: tapstate/v1
                 kind: source
@@ -268,11 +324,11 @@ class DefaultKeyMoveRecoveryIT {
                 kind: pipeline
                 id: %s
                 source:
-                  - { id: recovery-mysql, srs: false }
+                  - { id: recovery-mysql, srs: %s }
                 serve:
                   from: MOVE_RECOVERY
                   sync:
                     - { source: %s, write_mode: upsert%s }
-                """.formatted(pipelineId, targetId, explicit ? ", match_fields: [ID]" : ""));
+                """.formatted(pipelineId, crash == Crash.SHARED_CONFIRMED, targetId, explicit ? ", match_fields: [ID]" : ""));
     }
 }
