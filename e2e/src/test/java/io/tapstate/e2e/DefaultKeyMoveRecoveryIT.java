@@ -31,10 +31,10 @@ class DefaultKeyMoveRecoveryIT {
 
     private enum Crash {
         INFERRED_UNACKED, EXPLICIT_UNACKED, DIRECT_CONFIRMED, SHARED_CONFIRMED,
-        NEST_UNACKED, NEST_CONFIRMED, SHARED_NEST_UNACKED, SHARED_NEST_CONFIRMED;
+        NEST_UNACKED, NEST_HANDOVER_UNACKED, NEST_CONFIRMED, SHARED_NEST_UNACKED, SHARED_NEST_CONFIRMED;
 
         boolean nested() {
-            return this == NEST_UNACKED || this == NEST_CONFIRMED
+            return this == NEST_UNACKED || this == NEST_HANDOVER_UNACKED || this == NEST_CONFIRMED
                     || this == SHARED_NEST_UNACKED || this == SHARED_NEST_CONFIRMED;
         }
 
@@ -61,6 +61,11 @@ class DefaultKeyMoveRecoveryIT {
     @Test
     void aNestedMoveWithALostAcknowledgementLeavesTheOldKeyAlone() throws Exception {
         verifyRecovery(Crash.NEST_UNACKED);
+    }
+
+    @Test
+    void aLostAcknowledgementDuringRootHandoverCannotReplayIntoTheReusedRootAndBusinessKey() throws Exception {
+        verifyRecovery(Crash.NEST_HANDOVER_UNACKED);
     }
 
     @ParameterizedTest
@@ -92,6 +97,7 @@ class DefaultKeyMoveRecoveryIT {
     private void verifyRecovery(Crash crash, boolean replaceToken) throws Exception {
         boolean explicit = crash != Crash.INFERRED_UNACKED;
         boolean confirmed = crash.confirmed();
+        boolean handover = crash == Crash.NEST_HANDOVER_UNACKED;
         DockerGate.require();
         String connector = explicit ? "mongodb-atlas" : "mongodb";
         RealConnectorGate.require("mysql", connector);
@@ -183,7 +189,9 @@ class DefaultKeyMoveRecoveryIT {
                         .append("data", rule));
                 long entered = hold.get("count", Number.class).longValue();
                 try {
-                    assertThat(sql.executeUpdate("UPDATE MOVE_RECOVERY SET ID=2 WHERE ID=1")).isEqualTo(1);
+                    assertThat(sql.executeUpdate(handover
+                            ? "UPDATE MOVE_RECOVERY SET ID=2, ROW_ID=303 WHERE ID=1"
+                            : "UPDATE MOVE_RECOVERY SET ID=2 WHERE ID=1")).isEqualTo(1);
                     admin.runCommand(new Document("waitForFailPoint", fault)
                             .append("timesEntered", entered + 1).append("maxTimeMS", BOUND.toMillis()));
                     Await.until("the move to be committed before the crash", BOUND,
@@ -192,7 +200,7 @@ class DefaultKeyMoveRecoveryIT {
                             () -> rows.find().into(new ArrayList<>()).toString());
                     var moved = rows.find(new Document("_id", originalId)).first();
                     assertThat(moved).containsEntry("ID", 2L);
-                    if (explicit) assertThat(moved).containsEntry("ROW_ID", 101L);
+                    if (explicit) assertThat(moved).containsEntry("ROW_ID", handover ? 303L : 101L);
                     if (crash.nested()) assertThat(moved.getList("items", Document.class)).singleElement()
                             .satisfies(item -> assertThat(item).containsEntry("ITEM_ID", 7L));
                     pending = windows.find(new Document("_id", PIPELINE)).first();
@@ -227,10 +235,15 @@ class DefaultKeyMoveRecoveryIT {
             }
 
             // A separate legitimate writer reuses A while Tapstate is down. Its source row agrees with it.
-            assertThat(sql.executeUpdate(explicit ? "INSERT INTO MOVE_RECOVERY VALUES (1, 99, 202)"
+            if (handover) {
+                // The old root address is free again. The original child belongs to the moved order.
+                assertThat(sql.executeUpdate("UPDATE MOVE_ITEMS SET PARENT_ID=303 WHERE ITEM_ID=7")).isOne();
+            }
+            long replacementRoot = handover ? 101L : 202L;
+            assertThat(sql.executeUpdate(explicit ? "INSERT INTO MOVE_RECOVERY VALUES (1, 99, " + replacementRoot + ")"
                     : "INSERT INTO MOVE_RECOVERY VALUES (1, 99)")).isEqualTo(1);
             var replacement = new Document("ID", 1).append("VAL", 99);
-            if (explicit) replacement.append("ROW_ID", 202L);
+            if (explicit) replacement.append("ROW_ID", replacementRoot);
             rows.insertOne(replacement);
             List<Document> preserved = rows.find().sort(new Document("ID", 1)).into(new ArrayList<>());
             assertThat(preserved).hasSize(2);
@@ -437,9 +450,10 @@ class DefaultKeyMoveRecoveryIT {
                     from: { orders: MOVE_RECOVERY, items: MOVE_ITEMS }
                     root:
                       from: orders
-                      key: [ROW_ID]
+                      key: [ROW_ID]%s
                       embed:
                         - { from: items, on: { PARENT_ID: ROW_ID }, as: array, path: items, key: [ITEM_ID] }
-                """ : "", crash.nested() ? "assembled" : TABLE, targetId, explicit ? ", match_fields: [ID]" : ""));
+                """.formatted(crash == Crash.NEST_HANDOVER_UNACKED ? "\n      trackKeyChanges: true" : "") : "",
+                crash.nested() ? "assembled" : TABLE, targetId, explicit ? ", match_fields: [ID]" : ""));
     }
 }
