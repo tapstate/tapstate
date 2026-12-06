@@ -433,9 +433,20 @@ final class StoreBackedDagSource implements DagSource {
 
     /** Refuse an explicit key before capture or model recording can start under an inferred key. */
     private Map<String, TargetTable> requireVerifiedMatchPlan(PipelineResource pipeline, PipelineConvergencePass pass) {
-        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return Map.of();
+        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null || serve.sync().isEmpty()) return Map.of();
         var selection = serve.sync().stream().filter(SyncElement::hasMatchFields).findFirst();
-        if (selection.isEmpty()) return Map.of();
+        if (selection.isEmpty()) {
+            // Check before capture records its snapshot seam. The roster transaction rechecks
+            // every physical table, including sampled models, before opening any writer.
+            if (pass != null && pass.scope().stateGeneration() > 1 && !replacesPreviousTargets(pipeline, serve)
+                    && pass.sinkPreparations(pass.claim()).requiresFullReplacement()) {
+                var writer = serve.sync().stream().filter(sync -> onFullLoad(sync.onFullLoad()) != OnFullLoad.CLEAR)
+                        .findFirst().orElseGet(() -> serve.sync().getFirst());
+                throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
+                        Map.of("pipeline", pipeline.id(), "node", syncNodeId(writer)), null);
+            }
+            return Map.of();
+        }
 
         var verified = validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs));
         var element = selection.orElseThrow();

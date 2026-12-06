@@ -492,14 +492,20 @@ connection strings can reach the same replica set through different hosts.
 Use distinct collection names or specify distinct databases for collections
 with the same name. This check also covers a peer using its inferred key.
 
-`TS0480050` identifies the sync node and final table whose ordered match fields
-changed. Startup checks the whole target list before opening writers. Adding,
+`TS0480050` identifies the sync node and final table whose match fields could
+not be verified. Startup checks the whole target list before opening writers. Adding,
 removing or reordering fields can change which document an update will find.
 
-To resume the previous run, stop the pipeline with `--keep-state`, restore
+If the original state is still available, stop the pipeline with `--keep-state`, restore
 the previous selection and publish it, then start the pipeline. Check both
 `match_fields` and the override in `match_fields_by_table` for the renamed
 table. If the table previously relied on its inferred key, restore that default.
+
+After resetting a pipeline that used explicit match fields, removing the fields
+and choosing **keep** could leave rows matched only by the old key. Tapstate
+reports `TS0360037` before starting capture if any sync target still needs a
+clearing snapshot. This requirement survives another reset during preparation.
+Restoring the old DSL alone cannot recover a discarded CDC position.
 
 If you need to preserve the original data and cannot reconcile source and
 target positions, use the independent rebuild below. Appending a snapshot to

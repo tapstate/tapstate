@@ -9,6 +9,8 @@ public interface SinkPreparationStore {
     long MAX_MODEL_ROW_BYTES=1048576;
     long MAX_SCOPE_MODEL_BYTES=8388608;
     default boolean hasPreparedModels(){return false;}
+    /** A reset following an explicit selection still needs a clearing snapshot before capture starts. */
+    default boolean requiresFullReplacement() { return false; }
     /** Original v2 body, before any assessment of a new observation; changed authoring cannot use this shortcut. */
     default Optional<Prepared> retainedModel(Key key,OnFullLoad policy,boolean fullLoad,PipelinePreparationInputs authoring){return Optional.empty();}
     default Map<Key,Prepared> retainedModels(Collection<Key> keys,OnFullLoad policy,boolean fullLoad,PipelinePreparationInputs authoring) {

@@ -17,6 +17,7 @@ import io.tapstate.core.common.PreparedTargetModel;
 /** The original CACHE client owns both target preparation facts and their Pipeline claim competition. */
 final class MongoSinkPreparationStore implements SinkPreparationStore {
     private static final String TARGETS = "targets";
+    private static final String REPLACE = "requiresFullReplacement";
     private static final String FORMAT_VERSION = "formatVersion";
     private static final String PREPARATION_ID = "preparationId";
     private static final String SINK_PREPARATIONS = "sinkPreparations";
@@ -39,6 +40,61 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
 
     static void requireInitial(Document claim, String preparationId, PipelineIntentScope scope) {
         if (!initial(preparationId).equals(claim.get(SINK_PREPARATIONS))) throw rebuild(scope);
+    }
+
+    // Reset discards the previous receipts. Keep the obligation to replace the target even
+    // if the next definition drops every explicit key, or reset is requested again before start.
+    Document resetInitial(ClientSession session, Document claim, String preparationId) {
+        var next = initial(preparationId);
+        var previous = marker(claim);
+        if (needsReplacement(session, previous)) next.append(REPLACE, true);
+        return next;
+    }
+
+    private boolean needsReplacement(ClientSession session, Document previous) {
+        boolean pending = previous.containsKey(REPLACE);
+        if (previous.get(TARGETS) == null) return pending;
+        var manifest = documents(previous.get(TARGETS));
+        if (manifest.stream().anyMatch(entry -> entry.containsKey("matchFields"))) return true;
+        if (!pending) return false;
+
+        // An interrupted clear can have a frozen roster but only a subset of READY receipts.
+        var rows = verifyClosure(session, manifest, previous.getString(PREPARATION_ID));
+        boolean replaced = false;
+        for (var raw : rows.values()) {
+            var receipt = decode(raw);
+            if (receipt.input().key().purpose() != PipelineNode.Purpose.SYNC) continue;
+            if (receipt.phase() != Phase.READY || !clearsTarget(receipt.input())) return true;
+            replaced = true;
+        }
+        return !replaced;
+    }
+
+    static void requireResetInitial(Document claim, String preparationId, PipelineIntentScope scope) {
+        var expected = initial(preparationId);
+        Object actual = claim.get(SINK_PREPARATIONS);
+        if (expected.equals(actual)) return;
+        if (!expected.append(REPLACE, true).equals(actual)) throw rebuild(scope);
+    }
+
+    @Override
+    public boolean requiresFullReplacement() {
+        return access.metadataTransaction(SystemCollections.CACHE_SINK_PREPARATIONS, false, session -> {
+            var control = marker(claim(session));
+            return control.get(TARGETS) == null && control.containsKey(REPLACE);
+        });
+    }
+
+    private static boolean clearsTarget(Input input) {
+        return input.fullLoad() && input.policy() == OnFullLoad.CLEAR;
+    }
+
+    private static void requireReplacement(Document marker, List<Input> inputs) {
+        if (!marker.containsKey(REPLACE)) return;
+        for (var input : inputs) {
+            var key = input.key();
+            if (key.purpose() == PipelineNode.Purpose.SYNC && !clearsTarget(input)) throw unverified(key);
+        }
     }
 
     @Override
@@ -65,6 +121,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                         verifyOriginalTargets(session, before, manifest, operation);
                         return null;
                     }
+                    requireReplacement(before, captured);
                     if (SystemCollections.CACHE_SINK_PREPARATIONS
                                     .on(access.database)
                                     .find(session, scopeFilter(access.scope))
@@ -271,6 +328,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                         backfillModels(session, table, operation, sorted, bodies, rows);
                         return null;
                     }
+                    requireReplacement(before, captured);
                     if (table.find(session, scopeFilter(access.scope)).first() != null)
                         throw rebuild(access.scope);
                     var replacements = new LinkedHashMap<Document, Document>();
@@ -609,8 +667,11 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
 
     private static void requireOriginalMatchFields(Input original, Input proposed) {
         if (original.matchFields().equals(proposed.matchFields())) return;
-        var key = original.key();
-        throw new TapstateException(IoError.SYNC_MATCH_CHANGE_UNVERIFIED,
+        throw unverified(original.key());
+    }
+
+    private static TapstateException unverified(Key key) {
+        return new TapstateException(IoError.SYNC_MATCH_CHANGE_UNVERIFIED,
                 Map.of("pipeline", key.scope().pipelineId(), "node", key.nodeId(), "table", key.target()), null);
     }
 
@@ -663,11 +724,17 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         return claim;
     }
 
+    private boolean validMarkerFields(Document marker) {
+        if (!marker.containsKey(REPLACE)) return marker.keySet().equals(Set.of(FORMAT_VERSION, PREPARATION_ID, TARGETS));
+        return access.scope.stateGeneration() > 1 && Boolean.TRUE.equals(marker.get(REPLACE))
+                && marker.keySet().equals(Set.of(FORMAT_VERSION, PREPARATION_ID, TARGETS, REPLACE));
+    }
+
     private Document marker(Document claim) {
         try {
             if (!(claim.get("pipelinePreparation") instanceof Document prepared)
                     || !(claim.get(SINK_PREPARATIONS) instanceof Document marker)
-                    || !marker.keySet().equals(Set.of(FORMAT_VERSION, PREPARATION_ID, TARGETS))
+                    || !validMarkerFields(marker)
                     || !Integer.valueOf(1).equals(marker.get(FORMAT_VERSION))
                     || !prepared.getString(PREPARATION_ID).equals(marker.getString(PREPARATION_ID))
                     || !UUID.fromString(marker.getString(PREPARATION_ID))

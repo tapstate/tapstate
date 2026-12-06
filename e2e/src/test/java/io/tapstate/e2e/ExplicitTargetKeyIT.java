@@ -324,7 +324,8 @@ class ExplicitTargetKeyIT {
                     assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                             order(key, "a", 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
                     if (!shared) {
-                        workspace.put("orders.tap.yml", originalPipeline.replace("[TENANT, ORDER_NO]", "[ID]"));
+                        workspace.put("orders.tap.yml", originalPipeline.replace(
+                                "match_fields_by_table: { live_ORDERS: [TENANT, ORDER_NO] }", ""));
                         control.apply(workspace);
                         var prior = NativePipelineScopes.current(storage, PIPELINE);
                         control.stop(PIPELINE, true);
@@ -332,6 +333,18 @@ class ExplicitTargetKeyIT {
                         sql.executeUpdate("DELETE FROM ORDERS WHERE ID=2");
                         sql.executeUpdate("UPDATE ORDERS SET VAL=88 WHERE ID=1");
                         assertThat(rows.countDocuments()).isEqualTo(2);
+                        control.startAnswering(PIPELINE, "target-not-empty", "keep");
+                        Await.until("dropping the selection after reset cannot bypass the cutoff", BOUND,
+                                () -> control.failure(PIPELINE).isPresent()
+                                        || rows.countDocuments(new Document("ID", 1).append("VAL", 88)) > 0,
+                                () -> control.pipelineStatus(PIPELINE).toString());
+                        assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
+                                order(key, "a", 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
+                        assertThat(control.failure(PIPELINE).orElseThrow().code())
+                                .isEqualTo("TS0360037");
+                        stopAndSettle(control);
+                        workspace.put("orders.tap.yml", originalPipeline.replace("[TENANT, ORDER_NO]", "[ID]"));
+                        control.apply(workspace);
                         control.startAnswering(PIPELINE, "target-not-empty", "clear");
                         Await.until("an explicitly cleared full load replaces the previous matching scheme", BOUND, () -> {
                             assertThat(control.failure(PIPELINE)).isEmpty();

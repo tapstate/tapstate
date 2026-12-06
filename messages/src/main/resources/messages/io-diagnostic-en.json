@@ -200,7 +200,7 @@
     "solution": "Keep the shared chain and its consumers' progress. Review the earliest pipeline startup logs for this source and ask your deployment administrator to verify the chain checkpoint and retained changes before resuming."
   },
   "TS0480050": {
-    "message": "Pipeline '{pipeline}' stopped before writing to '{node}.{table}'. The match fields changed and the source and target positions have not been reconciled.",
-    "solution": "Keep the original state. Restore the previous match fields to resume under the original key. To switch keys without a verified common position, run a new full load into a separate target, reconcile the data and catch up on CDC before switching readers."
+    "message": "Pipeline '{pipeline}' stopped before writing to '{node}.{table}'. Tapstate could not verify a common source and target position for the requested match fields.",
+    "solution": "If you retained the original state, restore the previous match fields to resume. After a state reset, replace every sync target with a full snapshot only if you intend to delete its current contents. To preserve those contents, load a separate target in a new pipeline, reconcile the data and catch up on CDC before switching readers."
   }
 }

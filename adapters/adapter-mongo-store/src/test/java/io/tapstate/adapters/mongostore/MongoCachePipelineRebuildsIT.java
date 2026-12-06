@@ -10,6 +10,8 @@ import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.OnFullLoad;
+import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.*;
@@ -604,6 +606,62 @@ class MongoCachePipelineRebuildsIT {
             assertThat(f.configuration.intents().loadForActuation("flow")).isEmpty();
             assertThat(f.mapping().get("sharedRecovery")).isEqualTo(marker);assertThat(f.mapping().getLong("stateGeneration")).isEqualTo(1);
         });
+    }
+
+    @Test void droppingMatchFieldsRequiresACompletedReplacementEvenAcrossRepeatedResets() {
+        withFixture(f -> {
+            var original = f.domain.sinkPreparations(f.scope, f.advance("flow"), ACTIVE);
+            var selected = target(f.scope, "orders", OnFullLoad.APPEND, true, List.of("number"));
+            original.prepareTargets(List.of(selected));
+            original.complete(original.begin(selected), new SinkPreparationStore.Result(false));
+            resetMatchingTargets(f);
+            var interrupted = resetMatchingTargets(f);
+            var scope = interrupted.preparation().request().targetScope();
+            var store = f.domain.sinkPreparations(scope, interrupted.claim(), ACTIVE);
+            var orders = target(scope, "orders", OnFullLoad.CLEAR, true, List.of());
+            var returns = target(scope, "returns", OnFullLoad.CLEAR, true, List.of());
+            var before = f.snapshot();
+            for (var unsafe : List.of(target(scope, "returns", OnFullLoad.APPEND, true, List.of()),
+                    target(scope, "returns", OnFullLoad.CLEAR, false, List.of()))) {
+                assertCode(() -> store.prepareTargets(List.of(orders, unsafe)), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                assertThat(f.snapshot()).isEqualTo(before);
+            }
+            store.prepareTargets(List.of(orders, returns));
+            store.complete(store.begin(orders), new SinkPreparationStore.Result(false));
+            store.begin(returns);
+
+            var retry = resetMatchingTargets(f);
+            var next = retry.preparation().request().targetScope();
+            var replacement = f.domain.sinkPreparations(next, retry.claim(), ACTIVE);
+            var keep = target(next, "orders", OnFullLoad.APPEND, true, List.of());
+            assertCode(() -> replacement.prepareTargets(List.of(keep)), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+            var clear = target(next, "orders", OnFullLoad.CLEAR, true, List.of());
+            replacement.prepareTargets(List.of(clear));
+            replacement.complete(replacement.begin(clear), new SinkPreparationStore.Result(false));
+
+            var settled = resetMatchingTargets(f);
+            var last = settled.preparation().request().targetScope();
+            f.domain.sinkPreparations(last, settled.claim(), ACTIVE)
+                    .prepareTargets(List.of(target(last, "orders", OnFullLoad.APPEND, true, List.of())));
+        });
+    }
+
+    private static SinkPreparationStore.Input target(PipelineIntentScope scope, String table, OnFullLoad policy,
+            boolean fullLoad, List<String> matchFields) {
+        var key = new SinkPreparationStore.Key(scope, PipelineNode.Purpose.SYNC, "sink", table);
+        return new SinkPreparationStore.Input(key, "a".repeat(64), policy, fullLoad, matchFields);
+    }
+
+    private static PipelineRebuildReceipt resetMatchingTargets(Fixture f) {
+        var current = f.configuration.intents().load("flow").orElseThrow();
+        assertThat(f.configuration.intents().compareAndSet(current.scope(), current.intentRevision(),
+                new DesiredState("flow", PipelineState.STOPPED, current.desired().revision(), true))).isTrue();
+        var pending = f.pending(f.state().getLong("epoch"));
+        var receipt = f.rebuilds().prepare(pending, f.node, TTL, AT);
+        var recovered = f.rebuilds().prepare(pending, f.node, TTL, AT);
+        assertThat(recovered.claim()).isEqualTo(receipt.claim());
+        f.configuration.rebuilds().complete(recovered);
+        return recovered;
     }
 
     @Test void onlyTheWinningClearFullConsumesItsOldGateAndAReplyReplayCannotClearANewerGate() {

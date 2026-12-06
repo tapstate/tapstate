@@ -164,7 +164,9 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                                 .append("pipelineScope", MongoPipelinePreparationFacts.scope(target))
                                 .append("pipelinePreparation", MongoCachePipelinePreparations.marker(original.preparationId(), PipelineCachePreparations.Phase.PREPARED))
                                 .append("pipelineSources", MongoPipelineSourcePreparations.encode(request.inputs()))
-                                .append("sinkPreparations",MongoSinkPreparationStore.initial(original.preparationId())).append("pipelineRebuild", marker(receipt));
+                                .append("sinkPreparations", new MongoSinkPreparationStore(access)
+                                        .resetInitial(session, row, original.preparationId()))
+                                .append("pipelineRebuild", marker(receipt));
                         if (!claimWriter.issuePipelineLease(expected, values, now, ttl)) throw fenced();
                         var checkpoint = new Document("scope", MongoPipelinePreparationFacts.scope(target))
                                 .append("stateJson", StateJson.of(PipelineState.STOPPED)).append("epoch", epoch)
@@ -199,7 +201,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
             if (MongoCachePipelinePreparations.phase(row, target) != PipelineCachePreparations.Phase.PREPARED
                     || !original.preparationId().equals(row.get("pipelinePreparation", Document.class).getString("preparationId"))
                     || !original.request().inputs().equals(MongoPipelineSourcePreparations.retained(session, database, target))) throw rebuild(target);
-            MongoSinkPreparationStore.requireInitial(row,original.preparationId(),target);
+            MongoSinkPreparationStore.requireResetInitial(row, original.preparationId(), target);
             var state = new MongoCachePipelineAccess(client, database, target, null, () -> active(original), retention).state(session);
             if (state.getLong("epoch").longValue() != epoch.longValue() || state.getLong("runtimeWriteFence").longValue() != writeFence.longValue()
                     || !StateJson.of(PipelineState.STOPPED).equals(state.get("stateJson"))) throw rebuild(target);
