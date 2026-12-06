@@ -430,7 +430,7 @@ public final class PipelineDraftCompiler {
         List<Embed> result = new ArrayList<>();
         for (PipelineDraft.Related related : children.getOrDefault(parentId, List.of())) {
             PipelineDraft.Relation relation = related.relation();
-            if (relation.shape().holdsRows() && relation.arrayKey().isEmpty()) {
+            if (relation.shape().holdsRows() && relation.arrayKey().isEmpty() && relation.key().isEmpty()) {
                 throw new IllegalArgumentException(shapeName(relation) + " relation requires an array key");
             }
             if (!relation.shape().hasPath() && relation.path() != null
@@ -457,8 +457,19 @@ public final class PipelineDraftCompiler {
                             "related association contains duplicate child field: " + pair.childField());
                 }
             });
+            if (relation.orOn() != null) {
+                for (Map<String, String> alternative : relation.orOn()) {
+                    if (alternative.isEmpty()) {
+                        throw new IllegalArgumentException("relation alternative requires at least one association condition");
+                    }
+                    alternative.forEach((child, parent) -> {
+                        requiredText(child, "alternative child field");
+                        requiredText(parent, "alternative parent field");
+                    });
+                }
+            }
             List<String> key = relation.key().isEmpty() ? null : relation.key();
-            List<String> arrayKey = relation.shape().holdsRows() ? relation.arrayKey() : null;
+            List<String> arrayKey = relation.arrayKey().isEmpty() ? null : relation.arrayKey();
             EmbedAs shape = switch (relation.shape()) {
                 case FLAT -> EmbedAs.FLAT;
                 case OBJECT -> EmbedAs.OBJECT;
@@ -472,7 +483,7 @@ public final class PipelineDraftCompiler {
                     shape,
                     relation.shape().hasPath() ? relation.path() : null,
                     key, arrayKey, null, relation.tracksKeyChanges() ? Boolean.TRUE : null,
-                    embedsFor(related.id(), children), rollup));
+                    embedsFor(related.id(), children), rollup, relation.orOn()));
         }
         return result;
     }
