@@ -1097,6 +1097,10 @@ class DraftModelSaveRefreshIT {
             NativeAppStorage.business(app).getBean(io.tapstate.control.core.SchemaDiscoveryService.class)
                     .discover("salesdb", "mongodb", config, NativeAppStorage.USERNAME);
             seed(store, "people", List.of("contacts"));
+            var contacts = new SourceTable("contacts", List.of(new SourceField("id", "bigint", TapstateType.INT64),
+                    new SourceField("customer_no", "bigint", TapstateType.INT64)), List.of("id"),
+                    List.of(new SourceIndex("uq_customer", List.of("customer_no"), true)), null, List.of(List.of("customer_no")));
+            store.schemas().save(new DiscoveredSourceModel("people", "mysql", 2, new SourceModel(List.of(contacts))));
             String base = "http://127.0.0.1:" + ((org.springframework.boot.web.server.context.WebServerApplicationContext) app).getWebServer().getPort();
             var login = OpAuthenticationRequestCostIT.request(http, base, "POST", "/auth/login", null,
                     Map.of("username", NativeAppStorage.USERNAME, "password", NativeAppStorage.PASSWORD, "createSession", false));
@@ -1154,11 +1158,46 @@ class DraftModelSaveRefreshIT {
             verifyBatchedSourceReads(http, base, token, store, path);
             verifyBoundPreview(http, base, token, store, (String) firstOutput(right).get("modelId"));
             verifySharedServePublication(http, base, token, store);
+            verifyLegacyRediscovery(http, base, token, store, path, contacts, saved);
             assertThat(store.drafts().get("sync").orElseThrow().revision()).isOne();
             assertThat(store.draftModels().current("sync").orElseThrow().revision()).isOne();
             assertThat(OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
                     Map.of("revision", 2, "nodeIds", List.of("salesTarget"))).status()).isEqualTo(412);
         }
+    }
+
+    private static void verifyLegacyRediscovery(java.net.http.HttpClient http, String base, String token, StorePort store,
+            String path, SourceTable contacts, Map<DraftModelStore.Output, String> saved) throws Exception {
+        var models = store.draftModels();
+        var people = new DraftModelStore.Output("contactsTarget", "archive_people", "contacts");
+        var sales = new DraftModelStore.Output("salesTarget", "archive_sales", "orders");
+        var previous = saved.get(people);
+        var original = models.get("sync", Set.of(previous)).get(previous);
+        var before = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(original.modelJson());
+        assertThat(before.get("candidateKeys").toString()).contains("customer_no");
+
+        // A legacy writer publishes the same columns and unique index without a NOT NULL observation.
+        var legacy = new SourceTable(contacts.name(), contacts.fields(), contacts.primaryKey(), contacts.indexes());
+        store.schemas().save(new DiscoveredSourceModel("people", "mysql", 3, new SourceModel(List.of(legacy))));
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> {
+            var generation = models.current("sync").orElseThrow();
+            return models.progress("sync", generation, Set.of(people)).stream().anyMatch(row ->
+                    row.output().equals(people) && row.phase() == DraftModelStore.Phase.READY && !previous.equals(row.modelId()));
+        });
+        var refreshed = awaitReady(models, 1);
+        assertThat(refreshed.get(sales)).isEqualTo(saved.get(sales));
+        var response = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
+                Map.of("revision", 1, "nodeIds", List.of("contactsTarget")));
+        assertThat(response.status()).as("%s", response.body()).isEqualTo(200);
+        assertThat(writeCommands(response)).isZero();
+        assertThat(commands(response, "find", "source_schemas")).isZero();
+        var row = firstOutput(response);
+        assertThat(row.get("modelId")).isEqualTo(refreshed.get(people));
+        var after = (Map<?, ?>) row.get("model");
+        assertThat(after.get("fields")).isEqualTo(before.get("fields"));
+        assertThat(after.get("indexes")).isEqualTo(before.get("indexes"));
+        assertThat(after.get("candidateKeys").toString()).contains("id").doesNotContain("customer_no");
+        assertThat(after.get("unavailableKeys").toString()).contains("customer_no", "PARTIAL_OR_UNVERIFIED_INDEX");
     }
 
     private static void verifySharedServePublication(java.net.http.HttpClient http, String base, String token,
