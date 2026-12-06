@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -71,7 +72,8 @@ class PdkValidationSessionTest {
                 import io.tapdata.entity.schema.type.TapNumber;
                 import java.util.List;
                 import java.util.Map;
-                import java.util.concurrent.CountDownLatch;
+                import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
                 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
                 import java.util.concurrent.atomic.AtomicInteger;
@@ -752,15 +754,24 @@ import java.util.concurrent.TimeoutException;
         var probe = new Probe("metadata-retry", "stop-retry-twice");
         var connection = new io.tapstate.spi.store.ConnectionConfig("input", "fixture", probe.settings());
         try (var io = metadataQueryExecutor(workerExitsFirst)) {
-            var metadata = PdkValidationReads.inspect(connection, hashedArtifact(), "c".repeat(64), "records", List.of("id"),
-                    () -> {}, io, decodeIo, LIMITS);
+            var callerHasActivityLock = new CompletableFuture<Void>();
+            PdkValidationReads.MetadataRead metadata;
             Throwable readFailure;
-            if (workerExitsFirst) {
-                readFailure = catchThrowable(metadata::result);
-            } else {
-                synchronized (metadataActivityLock(metadata)) {
+            try {
+                // Queue the barrier ahead of any cursor work in the caller-first executor.
+                if (!workerExitsFirst) io.execute(callerHasActivityLock::join);
+                metadata = PdkValidationReads.inspect(connection, hashedArtifact(), "c".repeat(64), "records", List.of("id"),
+                        () -> {}, io, decodeIo, LIMITS);
+                if (workerExitsFirst) {
                     readFailure = catchThrowable(metadata::result);
+                } else {
+                    synchronized (metadataActivityLock(metadata)) {
+                        callerHasActivityLock.complete(null);
+                        readFailure = catchThrowable(metadata::result);
+                    }
                 }
+            } finally {
+                callerHasActivityLock.complete(null);
             }
             assertThat(readFailure).isInstanceOfSatisfying(TapstateException.class, failure -> {
                 assertThat(failure.code()).isEqualTo(ValidationError.READ_FAILED);
