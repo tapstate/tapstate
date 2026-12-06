@@ -99,6 +99,17 @@ public final class RootAssembly implements Serializable {
      */
     private static final long serialVersionUID = 2L;
 
+    // Null on legacy bytes. Only creation of a new root may initialize a never-emitted history.
+    private NestOutputHistory outputHistory;
+
+    NestOutputHistory outputHistory() {
+        return outputHistory;
+    }
+
+    void outputHistory(NestOutputHistory history) {
+        outputHistory = Objects.requireNonNull(history);
+    }
+
     private Map<String, Object> rootFields;
 
     private SourceOrder rootOrder;

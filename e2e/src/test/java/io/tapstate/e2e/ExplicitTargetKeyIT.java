@@ -440,6 +440,136 @@ class ExplicitTargetKeyIT {
         }
     }
 
+    @Test
+    void nestedOutputMovesByBusinessKeyAndDeletesByItsLastVisibleValue() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mysql", "mongodb-atlas");
+        String database = "nest_" + UUID.randomUUID().toString().replace("-", "");
+        try (var target = NetworkedMongo.start()) {
+            verifyNestedOrders(database, target.uriForThisHost(database));
+        }
+    }
+
+    static void verifyNestedOrders(String database, String targetUri) throws Exception {
+        var mysql = SharedMySql.settings(database);
+        try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
+                AutoCloseable dropSource = () -> sql.execute("DROP DATABASE `" + database + "`");
+                var client = MongoClients.create(targetUri);
+                AutoCloseable dropTarget = () -> client.getDatabase(database).drop();
+                var storage = PreparedNativeStore.create();
+                var server = Tiers.REAL_PROCESS.launch(storage)) {
+            sql.execute("CREATE TABLE ORDERS (ID INT PRIMARY KEY, TENANT INT NOT NULL, ORDER_NO INT NOT NULL, "
+                    + "UNIQUE KEY uq_order (TENANT, ORDER_NO))");
+            sql.execute("CREATE TABLE ITEMS (ITEM_ID INT PRIMARY KEY, ORDER_ID INT NOT NULL)");
+            sql.executeUpdate("INSERT INTO ORDERS VALUES (1, 10, 100), (2, 20, 100)");
+            sql.executeUpdate("INSERT INTO ITEMS VALUES (5, 1), (6, 1)");
+            var rows = client.getDatabase(database).getCollection("live_ORDERS");
+            var peer = client.getDatabase(database).getCollection("by_id_ORDERS");
+            rows.createIndex(new Document("TENANT", 1).append("ORDER_NO", 1), new IndexOptions().unique(true));
+            peer.createIndex(new Document("ID", 1), new IndexOptions().unique(true));
+            rows.insertOne(new Document("_id", "a").append("ID", 101L).append("TENANT", 10L).append("ORDER_NO", 100L));
+            rows.insertOne(new Document("_id", "b").append("ID", 102L).append("TENANT", 20L).append("ORDER_NO", 100L));
+            peer.insertOne(new Document("_id", "original").append("ID", 1L));
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
+            control.registerConnector("mongodb-atlas", ConnectorJars.bytesFor("mongodb-atlas"));
+            var workspace = new LinkedHashMap<String, String>();
+            workspace.put("source.tap.yml", """
+                    version: tapstate/v1
+                    kind: source
+                    id: mysql_orders
+                    connector: mysql
+                    config: %s
+                    mode: cdc
+                    tables: [ORDERS, ITEMS]
+                    """.formatted(JsonWriter.write(mysql)));
+            workspace.put("target.tap.yml", """
+                    version: tapstate/v1
+                    kind: source
+                    id: order_destination
+                    connector: mongodb-atlas
+                    config: %s
+                    """.formatted(JsonWriter.write(Map.of("isUri", true, "uri", targetUri))));
+            control.apply(workspace);
+            control.discoverSchema("mysql_orders", "mysql", mysql);
+            workspace.put("orders.tap.yml", """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: copy_by_order
+                    source: [{id: mysql_orders, srs: false}]
+                    transforms:
+                      - id: assembled
+                        type: nest
+                        from: { parent: ORDERS, child: ITEMS }
+                        root:
+                          from: parent
+                          key: [ID]
+                          trackKeyChanges: true
+                          embed:
+                            - { from: child, on: { ORDER_ID: ID }, as: array, path: items, key: [ITEM_ID], trackKeyChanges: true }
+                    serve:
+                      from: assembled
+                      sync:
+                        - id: business
+                          source: order_destination
+                          rename: { prefix: live_ }
+                          match_fields: [TENANT, ORDER_NO]
+                          execution: { parallelism: 4 }
+                        - id: primary_copy
+                          source: order_destination
+                          rename: { prefix: by_id_ }
+                          match_fields: [ID]
+                    """);
+            control.apply(workspace);
+            control.startAnswering(PIPELINE, "target-not-empty", "keep");
+            var both = new Document("$size", 2);
+            Await.until("both target keys match the same assembled order", BOUND, () -> {
+                assertThat(control.failure(PIPELINE)).isEmpty();
+                return rows.countDocuments(new Document("_id", "a").append("ID", 1).append("items", both)) == 1
+                        && peer.countDocuments(new Document("_id", "original").append("items", both)) == 1;
+            }, () -> control.pipelineStatus(PIPELINE).toString());
+            sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=101 WHERE ID=1");
+            sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=102 WHERE ID=1");
+            sql.executeUpdate("DELETE FROM ITEMS WHERE ITEM_ID=5");
+            var changed = new Document("ORDER_NO", 102).append("items", new Document("$size", 1)).append("items.ITEM_ID", 6);
+            Await.until("both original documents keep their identity and the surviving child", BOUND, () -> {
+                assertThat(control.failure(PIPELINE)).isEmpty();
+                return rows.countDocuments(new Document(changed).append("_id", "a")) == 1
+                        && peer.countDocuments(new Document(changed).append("_id", "original")) == 1;
+            }, () -> control.pipelineStatus(PIPELINE).toString());
+            assertThat(rows.countDocuments()).isEqualTo(2);
+            assertThat(peer.countDocuments()).isEqualTo(2);
+            sql.executeUpdate("UPDATE ITEMS SET ORDER_ID=2 WHERE ITEM_ID=6");
+            Await.until("a moved child reaches only the second tenant", BOUND, () -> {
+                assertThat(control.failure(PIPELINE)).isEmpty();
+                return rows.countDocuments(new Document("_id", "b").append("items.ITEM_ID", 6)) == 1
+                        && rows.countDocuments(new Document("items.ITEM_ID", 6)) == 1
+                        && peer.countDocuments(new Document("ID", 2).append("items.ITEM_ID", 6)) == 1
+                        && peer.countDocuments(new Document("items.ITEM_ID", 6)) == 1;
+            }, () -> control.pipelineStatus(PIPELINE).toString());
+            sql.executeUpdate("UPDATE ORDERS SET ID=3, ORDER_NO=103 WHERE ID=1");
+            Await.until("both target rows move through the root handover without replacement", BOUND, () -> {
+                assertThat(control.failure(PIPELINE)).isEmpty();
+                return rows.countDocuments(new Document("_id", "a").append("ID", 3).append("ORDER_NO", 103)) == 1
+                        && peer.countDocuments(new Document("_id", "original").append("ID", 3).append("ORDER_NO", 103)) == 1;
+            }, () -> control.pipelineStatus(PIPELINE).toString());
+            assertThat(rows.countDocuments()).isEqualTo(2);
+            assertThat(peer.countDocuments()).isEqualTo(2);
+            stopAndSettle(control);
+            sql.executeUpdate("DELETE FROM ORDERS WHERE ID=3");
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            Await.until("restart deletes the original row with the last emitted tuple", BOUND, () -> {
+                assertThat(control.failure(PIPELINE)).isEmpty();
+                return rows.countDocuments() == 1 && peer.countDocuments() == 1;
+            }, () -> control.pipelineStatus(PIPELINE).toString());
+            assertThat(rows.countDocuments(new Document("_id", "b").append("TENANT", 20).append("ORDER_NO", 100)
+                    .append("items.ITEM_ID", 6))).isOne();
+            assertThat(peer.countDocuments(new Document("ID", 2).append("ORDER_NO", 100))).isOne();
+            stopAndSettle(control);
+        }
+    }
+
     private static Document sourceProgress(PreparedNativeStore storage, boolean shared) {
         try (var documents = new NativeSrsDocuments(storage)) {
             if (!shared) return documents.directChannel(PIPELINE, "mysql_orders");

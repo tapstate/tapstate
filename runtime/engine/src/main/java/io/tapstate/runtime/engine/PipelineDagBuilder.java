@@ -705,8 +705,16 @@ public final class PipelineDagBuilder {
 
     private static SourcePreflightStart.Target directMoveTarget(SinkNode sink, Set<String> rawSources,
             PipelineChains chains, ExecutionShape shape, Map<String, SinkTarget> targets) {
-        if (!shape.isNative(sink.name()) || !rawSources.containsAll(sink.upstream())
-                || !(sink.writers() instanceof PreparesTargets preparation) || !preparation.supportsParallelKeyMoves()) return null;
+        if (!shape.isNative(sink.name()) || !(sink.writers() instanceof PreparesTargets preparation)
+                || !preparation.supportsParallelKeyMoves()) return null;
+        if (!rawSources.containsAll(sink.upstream())) {
+            // An assembled document carries its own old image. Coordinate it at the physical
+            // table dispatcher after assembly, never by applying the sink key to a child row.
+            if (chains == null || sink.upstream().size() != 1 || targets.size() != 1
+                    || !targets.containsKey(sink.upstream().getFirst())
+                    || !targets.get(sink.upstream().getFirst()).explicitMatchFields()
+                    || chains.assembledOutputs(sink.upstream()).isEmpty()) return null;
+        }
         if (targets.values().stream().map(SinkTarget::table).distinct().count() == targets.size()) {
             return new SourcePreflightStart.Target(sink.name(), targets, preparation, sink.group());
         }

@@ -136,6 +136,54 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
     }
 
     @Test
+    void onlyReleasedDocumentsAdvanceEachTargetKeyAcrossWindowsAndRestarts() throws Exception {
+        var byName = new NestBinding.OutputTarget("names", "people", "name-origin",
+                List.of("name"), List.of("customer_id"));
+        var byId = new NestBinding.OutputTarget("ids", "customers", "id-origin",
+                List.of("customer_id"), List.of());
+        var destinations = List.of(byName, byId);
+        var processor = throttled(WINDOW).withOutputTargets(destinations);
+        assertThat(feed(processor, ROOT_ROWS, customer(1, "C1", "100")).getFirst().op()).isEqualTo(Op.INSERT);
+        assertThat(feed(processor, ROOT_ROWS, customer(2, "C1", "101"))).isEmpty();
+        assertThat(feed(processor, ROOT_ROWS, customer(3, "C1", "102"))).isEmpty();
+        var key = List.of("C1");
+        var held = store.load(key);
+        var previous = held.outputHistory().outputs();
+        assertThat(previous.get(byName).values()).containsEntry("name", "100");
+        assertThat(previous.get(byId).values()).containsExactlyEntriesOf(Map.of("customer_id", "C1"));
+        assertThat(previous.get(byName).positions().get("customer").order()).isEqualTo(at(1));
+        clock.advance(WINDOW + 1);
+        var changed = idle(processor).getFirst();
+        assertThat(changed.op()).isEqualTo(Op.UPDATE);
+        assertThat(changed.before()).containsEntry("name", "100").containsEntry("customer_id", "C1");
+        assertThat(changed.after()).containsEntry("name", "102");
+        var bytes = StateWaveSize.encode(store.load(key));
+        try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes))) {
+            store.save(key, (RootAssembly) input.readObject());
+        }
+        var restarted = throttled(WINDOW).withOutputTargets(destinations);
+        var deleted = feed(restarted, ROOT_ROWS, customerGone(4, "C1")).getFirst();
+        assertThat(deleted.op()).isEqualTo(Op.DELETE);
+        assertThat(deleted.before()).containsEntry("name", "102").containsEntry("customer_id", "C1");
+        assertThat(store.load(key).outputHistory().outputs().values()).allSatisfy(last -> {
+            assertThat(last.visible()).isFalse();
+            assertThat(last.positions().get("customer").order()).isEqualTo(at(4));
+        });
+        assertThat(feed(restarted, ROOT_ROWS, customer(5, "C1", "103")).getFirst().op()).isEqualTo(Op.INSERT);
+    }
+
+    @Test
+    void aStoredRootWithoutHistoryCannotInventItsLastOutput() throws Exception {
+        var legacy = throttled(WINDOW);
+        feed(legacy, ROOT_ROWS, customer(1, "C1", "100"));
+        var selected = throttled(WINDOW).withOutputTargets(List.of(
+                new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of())));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> feed(selected, ROOT_ROWS, customer(2, "C1", "101")))
+                .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        assertThat(drained()).isEmpty();
+    }
+
+    @Test
     void theFirstChangeToADocumentGoesOutAtOnce() throws Exception {
         AssemblerProcessor processor = throttled(WINDOW);
 

@@ -500,8 +500,8 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private boolean supportsSelectedKeys(PipelineResource pipeline, ServeBlock.Inline serve) {
-        if (pipeline.sources().size() != 1 || pipeline.view() != null) return false;
-        if (!(pipeline.sources().getFirst() instanceof io.tapstate.core.model.SourceRef.Spec)) return false;
+        if (pipeline.view() != null || pipeline.sources().stream()
+                .anyMatch(ref -> !(ref instanceof io.tapstate.core.model.SourceRef.Spec))) return false;
         // validateMatchFields has already checked final physical destinations for collisions.
         // Each participating writer must also have its own preparation and recovery identity.
         var nodes = new HashSet<String>();
@@ -511,6 +511,17 @@ final class StoreBackedDagSource implements DagSource {
             String connector = StoredArtifacts.requireSource(artifacts(), element.source()).connector();
             if (!Set.of("mongodb", "mongodb-atlas").contains(connector)) return false;
         }
+        if (pipeline.transforms() != null && pipeline.transforms().size() == 1
+                && pipeline.transforms().getFirst() instanceof Step.Inline step
+                && step.body() instanceof TransformBody.Nest nest) {
+            // A shared assembly can publish a single before image when every destination
+            // consumes the same visible document. CDC-only starts have no initial output proof.
+            return nest.root().embed() != null && !nest.root().embed().isEmpty()
+                    && (pipeline.settings() == null || pipeline.settings().readMode() != ReadMode.CDC_ONLY)
+                    && serve.from() instanceof FromClause.Flow flow && flow.refs().equals(List.of(FromRef.literal(step.id())))
+                    && serve.sync().stream().allMatch(SyncElement::hasMatchFields);
+        }
+        if (pipeline.sources().size() != 1) return false;
         return pipeline.transforms() == null || pipeline.transforms().stream().allMatch(step ->
                 step instanceof Step.Inline inline && (inline.body() instanceof TransformBody.MapProjection
                         || inline.body() instanceof TransformBody.Filter));
@@ -2917,6 +2928,39 @@ final class StoreBackedDagSource implements DagSource {
         return progress;
     }
 
+    private static Map<String, NestBinding.CompiledStep> bindNestOutputs(
+            Map<String, NestBinding.CompiledStep> steps, VerifiedMatchPlan verified, PipelineResource pipeline,
+            Map<String, String> owners, Function<FromRef, List<String>> producers,
+            Map<String, Set<String>> moveColumns, boolean streaming) {
+        if (steps.isEmpty() || verified.origins().isEmpty()) return steps;
+        var step = (Step.Inline) pipeline.transforms().getFirst();
+        var nest = (TransformBody.Nest) step.body();
+        var compiled = steps.get(step.id());
+        var model = verified.streams().get(step.id());
+        var conflicts = new LinkedHashSet<>(model.writeKey());
+        model.indexes().stream().filter(io.tapstate.spi.sink.TargetIndex::unique)
+                .forEach(index -> conflicts.addAll(index.fields()));
+        var outputs = new ArrayList<NestBinding.OutputTarget>();
+        var serve = (ServeBlock.Inline) pipeline.serve();
+        for (var sync : serve.sync()) {
+            String node = syncNodeId(sync);
+            String table = TargetModelResolver.renameForStream(step.id(), model, sync.rename(), owners).name();
+            var key = sync.matchFieldsForTable(table).orElseThrow();
+            String origin = Objects.requireNonNull(verified.origins().get(new MatchTarget(node, table)));
+            var plan = CanonicalHash.ofText(JsonWriter.write(List.of("nest-output-v1", sync.source(), origin, key)));
+            outputs.add(new NestBinding.OutputTarget(node, table, plan, key, List.copyOf(conflicts)));
+        }
+        if (streaming) {
+            var root = ((FromClause.Aliases) step.from()).aliases().get(nest.root().from());
+            for (var source : producers.apply(root)) {
+                var columns = moveColumns.computeIfAbsent(source, ignored -> new LinkedHashSet<>());
+                outputs.forEach(target -> columns.addAll(target.key()));
+                columns.addAll(conflicts);
+            }
+        }
+        return Map.of(step.id(), new NestBinding.CompiledStep(compiled.topology(), compiled.settings(), outputs));
+    }
+
     /**
      * The leaf and reference bindings for the builder. The binding functions run on the assembly side as the
      * builder walks the topology; only the vertex suppliers they return travel onto the DAG, so they may
@@ -2994,6 +3038,10 @@ final class StoreBackedDagSource implements DagSource {
                     .forEach((source, columns) -> operatorKeys.computeIfAbsent(source, key -> new LinkedHashSet<>())
                             .addAll(columns));
         }
+        var nests = operators == null ? Map.<String, NestBinding.CompiledStep>of()
+                : bindNestOutputs(operators.coordinates().compiledNests(), verified, pipeline, sourceIdByTable,
+                        ref -> upstreams(ref, sourceKeyByTable, sourceKeysById, sourceVertices, stepIds),
+                        operatorKeys, captureBindings != null && !snapshotOnly);
         return new DagBindings(
                 key -> sourceVertex(sourceVertices.get(key), operatorKeys.getOrDefault(key, Set.of()),
                         axes, snapshotOnly, snapshotEpoch, freshStart,
@@ -3012,7 +3060,7 @@ final class StoreBackedDagSource implements DagSource {
                                 new ScopedSrsReplayFloorFactory(scopedSources,scopedDirect),
                                 new ScopedNestStateLedger(operators.pass(),operators.defaultDatabase(),operators.coordinates().nestDatabases(),originalOperators.claim()),
                                 nestSettings,NestClock.SYSTEM)
-                                .withCompiledSteps(pipeline.id(),operators.coordinates().compiledNests())).withSnapshotEpochs(snapshotEpochs),
+                                .withCompiledSteps(pipeline.id(), nests)).withSnapshotEpochs(snapshotEpochs),
                 joinBinding(compiledJoins, manifest == null ? JoinStoresBinding.onTheCluster() : JoinStoresBinding.onTheCluster(manifest),
                         manifest != null && manifest.executionIdentity() instanceof ExecutionFence scoped && scoped.scope() != null
                                 ? scoped.scope().stateGeneration() : 0))

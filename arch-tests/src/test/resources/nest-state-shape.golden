@@ -28,6 +28,12 @@ io.tapstate.runtime.engine.nest.KeyedElement :: record :: uid=0
 # departed reads back absent as false, which is what "nothing was sent to the key this came from" is
 # written as - and nothing stored before the field existed had anything sent, because no path sent one.
 # So the absent value is the right answer here too, and the identity stays where it is.
+io.tapstate.runtime.engine.nest.NestBinding$OutputTarget :: field :: conflicts :: java.util.List<java.lang.String>
+io.tapstate.runtime.engine.nest.NestBinding$OutputTarget :: field :: key :: java.util.List<java.lang.String>
+io.tapstate.runtime.engine.nest.NestBinding$OutputTarget :: field :: node :: java.lang.String
+io.tapstate.runtime.engine.nest.NestBinding$OutputTarget :: field :: origin :: java.lang.String
+io.tapstate.runtime.engine.nest.NestBinding$OutputTarget :: field :: table :: java.lang.String
+io.tapstate.runtime.engine.nest.NestBinding$OutputTarget :: record :: uid=0
 io.tapstate.runtime.engine.nest.NestElement :: field :: departed :: boolean
 io.tapstate.runtime.engine.nest.NestElement :: field :: fields :: java.util.Map<java.lang.String, java.lang.Object>
 # movedFrom reads back absent as null, which is what "this change is not a move" is written as. Nothing
@@ -45,14 +51,31 @@ io.tapstate.runtime.engine.nest.NestElement :: record :: uid=0
 # right answer for both, which is why the identity is not bumped. An entry written before there were
 # pieces holds all of its rows in `changes` and has no further ones - which is what `batches` reading 0
 # says - and it was written at the address of the hand-over itself, which is what `piece` reading 0 is.
+io.tapstate.runtime.engine.nest.NestOutputHistory :: field :: outputs :: java.util.Map<io.tapstate.runtime.engine.nest.NestBinding$OutputTarget, io.tapstate.runtime.engine.nest.NestOutputHistory$Last>
+io.tapstate.runtime.engine.nest.NestOutputHistory :: field :: version :: int
+io.tapstate.runtime.engine.nest.NestOutputHistory :: record :: uid=0
+io.tapstate.runtime.engine.nest.NestOutputHistory$Last :: field :: positions :: java.util.Map<java.lang.String, io.tapstate.core.event.ChainPosition>
+io.tapstate.runtime.engine.nest.NestOutputHistory$Last :: field :: values :: java.util.Map<java.lang.String, java.lang.Object>
+io.tapstate.runtime.engine.nest.NestOutputHistory$Last :: field :: visible :: boolean
+io.tapstate.runtime.engine.nest.NestOutputHistory$Last :: record :: uid=0
 io.tapstate.runtime.engine.nest.ParkedSubtree :: field :: batches :: int
 io.tapstate.runtime.engine.nest.ParkedSubtree :: field :: changes :: java.util.List<io.tapstate.runtime.engine.nest.NestElement>
+# Legacy transfers have no explicit target history. A new matched root cannot accept one.
+io.tapstate.runtime.engine.nest.ParkedSubtree :: field :: transfer :: io.tapstate.runtime.engine.nest.ParkedSubtree$Transfer
 io.tapstate.runtime.engine.nest.ParkedSubtree :: record :: uid=0
 io.tapstate.runtime.engine.nest.ParkedSubtree$At :: field :: elementKey :: java.util.List<java.lang.Object>
 io.tapstate.runtime.engine.nest.ParkedSubtree$At :: field :: pathId :: java.util.List<java.lang.String>
 io.tapstate.runtime.engine.nest.ParkedSubtree$At :: field :: piece :: int
 io.tapstate.runtime.engine.nest.ParkedSubtree$At :: record :: uid=0
 # The new handoff/context fields cannot default safely. Earlier resolver bytes are refused explicitly.
+io.tapstate.runtime.engine.nest.ParkedSubtree$Move :: field :: from :: java.util.List<java.lang.Object>
+io.tapstate.runtime.engine.nest.ParkedSubtree$Move :: field :: order :: io.tapstate.core.event.SourceOrder
+io.tapstate.runtime.engine.nest.ParkedSubtree$Move :: field :: ticket :: io.tapstate.runtime.engine.nest.RootMoveAcks$Ticket
+io.tapstate.runtime.engine.nest.ParkedSubtree$Move :: field :: to :: java.util.List<java.lang.Object>
+io.tapstate.runtime.engine.nest.ParkedSubtree$Move :: record :: uid=0
+io.tapstate.runtime.engine.nest.ParkedSubtree$Transfer :: field :: history :: io.tapstate.runtime.engine.nest.NestOutputHistory
+io.tapstate.runtime.engine.nest.ParkedSubtree$Transfer :: field :: move :: io.tapstate.runtime.engine.nest.ParkedSubtree$Move
+io.tapstate.runtime.engine.nest.ParkedSubtree$Transfer :: record :: uid=0
 io.tapstate.runtime.engine.nest.ResolverState :: class :: uid=2
 io.tapstate.runtime.engine.nest.ResolverState :: field :: declaredAt :: java.util.Map<java.lang.String, io.tapstate.core.event.ChainPosition>
 io.tapstate.runtime.engine.nest.ResolverState :: field :: deleted :: boolean
@@ -79,6 +102,8 @@ io.tapstate.runtime.engine.nest.RootAssembly :: field :: heldElements :: java.ut
 # Older bytes have no missing-object set. Null means pending re-determination on the next read,
 # never that a root was already emitted complete. The class identity remains readable.
 io.tapstate.runtime.engine.nest.RootAssembly :: field :: missingObjectReferences :: java.util.Set<io.tapstate.runtime.engine.nest.RootAssembly$MissingObjectReference>
+# Null permits inferred-key jobs only. Fresh roots receive an explicit initial history at creation.
+io.tapstate.runtime.engine.nest.RootAssembly :: field :: outputHistory :: io.tapstate.runtime.engine.nest.NestOutputHistory
 io.tapstate.runtime.engine.nest.RootAssembly :: field :: rootFields :: java.util.Map<java.lang.String, java.lang.Object>
 io.tapstate.runtime.engine.nest.RootAssembly :: field :: rootOrder :: io.tapstate.core.event.SourceOrder
 io.tapstate.runtime.engine.nest.RootAssembly :: field :: rootPresent :: boolean
@@ -101,3 +126,7 @@ io.tapstate.runtime.engine.nest.RootAssembly$Pending :: record :: uid=0
 io.tapstate.runtime.engine.nest.RootAssembly$WaitingOn :: field :: identity :: java.lang.Object
 io.tapstate.runtime.engine.nest.RootAssembly$WaitingOn :: field :: pathId :: java.util.List<java.lang.String>
 io.tapstate.runtime.engine.nest.RootAssembly$WaitingOn :: record :: uid=0
+io.tapstate.runtime.engine.nest.RootMoveAcks$Ticket :: field :: mailbox :: java.util.UUID
+io.tapstate.runtime.engine.nest.RootMoveAcks$Ticket :: field :: member :: java.util.UUID
+io.tapstate.runtime.engine.nest.RootMoveAcks$Ticket :: field :: sequence :: long
+io.tapstate.runtime.engine.nest.RootMoveAcks$Ticket :: record :: uid=0

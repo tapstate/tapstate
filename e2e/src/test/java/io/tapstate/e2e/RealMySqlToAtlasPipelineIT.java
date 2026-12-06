@@ -53,6 +53,12 @@ class RealMySqlToAtlasPipelineIT {
         ExplicitTargetKeyIT.verifyOrders(database, targetUri, true, false);
     }
 
+    @Test
+    void nestedOrdersRetainAtlasIdentityAcrossBusinessAndRootKeyChanges() throws Exception {
+        String database = "ts_nest_" + UUID.randomUUID().toString().replace("-", "");
+        ExplicitTargetKeyIT.verifyNestedOrders(database, inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database));
+    }
+
     @ParameterizedTest(name = "{0}/REAL_PROCESS")
     @EnumSource(AtlasRuntime.Mode.class)
     void mysqlSnapshotAndChangesReachAtlasAcrossAWholeJvmRestart(AtlasRuntime.Mode mode) throws Exception {
