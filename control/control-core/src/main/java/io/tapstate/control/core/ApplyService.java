@@ -21,7 +21,9 @@ import io.tapstate.core.model.ServeResource;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.Step;
 import io.tapstate.core.model.SyncElement;
+import io.tapstate.core.model.TransformResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.runtime.probe.ConnectionProbe;
@@ -425,8 +427,10 @@ public final class ApplyService {
                 batchSources.put(source.id(), source);
             }
         }
+        Map<String, Resource> candidateById = new LinkedHashMap<>();
+        candidate.forEach(resource -> candidateById.put(resource.id(), resource));
         if (verifyMatchFields) {
-            var consumers = changedServeConsumers(submitted, storedResources, submittedIds);
+            var consumers = changedMatchFieldConsumers(submitted, storedResources, submittedIds, candidateById);
             var proofInputs = new ArrayList<PipelineResource>();
             for (Resource value : validated) {
                 if (value instanceof PipelineResource pipeline && submittedIds.contains(pipeline.id())
@@ -435,8 +439,8 @@ public final class ApplyService {
                 }
             }
             if (!consumers.isEmpty()) {
-                // A standalone Serve has no upstream of its own. Bind each existing consumer
-                // to the proposed definition and fence its dependencies with the same write.
+                // Resolve each changed shared definition in its consuming pipeline. Fence the
+                // consumer and its dependencies with the same write as the proposed change.
                 for (Resource dependency : validationResources(candidate, consumers, ValidationScope.ONLINE_SOURCE)) {
                     validatedById.putIfAbsent(dependency.id(), dependency);
                     if (!submittedIds.contains(dependency.id())) {
@@ -480,32 +484,43 @@ public final class ApplyService {
             String canonicalForm = writer.write(recorded);
             prepared.add(new PreparedArtifact(recorded, canonicalForm, CanonicalHash.of(recorded)));
         }
-        Map<String, Resource> candidateById = new LinkedHashMap<>();
-        candidate.forEach(resource -> candidateById.put(resource.id(), resource));
         prepared.forEach(artifact -> candidateById.put(artifact.id(), artifact.resource()));
         ApplyPlan plan = new ApplyPlan(
                 prepared, advisories.review(validated, discovered), preconditions, workspacePreconditions);
         return new CandidateWorkspacePlan(plan, List.copyOf(candidateById.values()));
     }
 
-    private static List<PipelineResource> changedServeConsumers(List<Resource> submitted, List<Resource> stored,
-            Set<String> submittedIds) {
-        var selected = new LinkedHashMap<String, ServeResource>();
+    private static List<PipelineResource> changedMatchFieldConsumers(List<Resource> submitted, List<Resource> stored,
+            Set<String> submittedIds, Map<String, Resource> candidate) {
+        var serves = new LinkedHashSet<String>();
+        var transforms = new LinkedHashSet<String>();
         for (var resource : submitted) {
             if (resource instanceof ServeResource serve && serve.sync() != null
-                    && serve.sync().stream().anyMatch(SyncElement::hasMatchFields)) {
-                selected.put(serve.id(), serve);
+                    && serve.sync().stream().anyMatch(SyncElement::hasMatchFields)) serves.add(serve.id());
+            if (resource instanceof TransformResource transform) transforms.add(transform.id());
+        }
+        if (serves.isEmpty() && transforms.isEmpty()) return List.of();
+        for (var previous : stored) {
+            if (!submittedIds.contains(previous.id())) continue;
+            var next = candidate.get(previous.id());
+            if (previous instanceof ServeResource prior && next instanceof ServeResource serve
+                    && Objects.equals(prior.sync(), serve.sync())) serves.remove(prior.id());
+            if (previous instanceof TransformResource prior && next instanceof TransformResource transform
+                    && prior.body().equals(transform.body())) transforms.remove(prior.id());
+        }
+        if (serves.isEmpty() && transforms.isEmpty()) return List.of();
+        var consumers = new ArrayList<PipelineResource>();
+        for (var resource : stored) {
+            if (!(resource instanceof PipelineResource pipeline) || submittedIds.contains(pipeline.id())) continue;
+            if (pipeline.serve() instanceof ServeBlock.Use use && serves.contains(use.use())) {
+                consumers.add(pipeline);
+            } else if (!transforms.isEmpty() && pipeline.transforms() != null
+                    && pipeline.transforms().stream().anyMatch(step -> step instanceof Step.Use use && transforms.contains(use.use()))
+                    && SchemaDerivation.needsMatchFieldProof(pipeline, candidate)) {
+                consumers.add(pipeline);
             }
         }
-        if (selected.isEmpty()) return List.of();
-        for (var resource : stored) {
-            if (resource instanceof ServeResource prior && selected.containsKey(prior.id())
-                    && Objects.equals(prior.sync(), selected.get(prior.id()).sync())) selected.remove(prior.id());
-        }
-        if (selected.isEmpty()) return List.of();
-        return stored.stream().filter(PipelineResource.class::isInstance).map(PipelineResource.class::cast)
-                .filter(pipeline -> !submittedIds.contains(pipeline.id()) && pipeline.serve() instanceof ServeBlock.Use use
-                        && selected.containsKey(use.use())).toList();
+        return consumers;
     }
 
     private static boolean connectorChanged(List<Resource> stored, SourceResource replacement) {

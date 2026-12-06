@@ -987,7 +987,7 @@ final class StoreBackedDagSource implements DagSource {
             }
         }
         var upstream = new PipelineResource(pipeline.id(), null, pipeline.sources(),
-                pipeline.transforms() == null ? List.of() : pipeline.transforms(), inlined.view(), null, null, null);
+                inlined.transforms() == null ? List.of() : inlined.transforms(), inlined.view(), null, null, null);
         if (!(serve.from() instanceof FromClause.Flow flow)) {
             throw MatchFieldsRules.unavailableOutput(firstNode, null, "unresolved target input");
         }

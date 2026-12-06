@@ -295,6 +295,54 @@ class SchemaRefreshAllNodesTest {
     }
 
     @Test
+    void sharedMapUsesTheCapturedDefinitionForPublicationAndRechecksItOnStart() {
+        var store = new InMemoryStorePort();
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var schemas = new StoreBackedDerivedSchemas(store, audit);
+        var apply = new ApplyService(TapstateCatalog::load, store.artifacts(), audit, store.schemas(),
+                PlanAdvisories.none(), schemas);
+        var parser = new DslParser();
+        DRAFTS.subList(0, 2).forEach(draft -> store.artifacts().save(parser.parse(draft.content())));
+        discover(store, false);
+        String mapping = """
+                version: tapstate/v1
+                kind: transform
+                id: expose_number
+                type: map
+                fields: {number: "$id"}
+                """;
+        var original = parser.parse(mapping);
+        store.artifacts().save(original);
+        var pipeline = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: keyed
+                source: orders_src
+                transforms: [{id: projected, use: expose_number, from: orders_src.orders}]
+                serve:
+                  from: projected
+                  sync: [{id: out, source: views, match_fields: [number]}]
+                """);
+        assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
+        store.artifacts().save(pipeline);
+        schemas.derive("keyed");
+        var recorded = store.derivedSchemas().latest("keyed", "projected").orElseThrow();
+        assertThat(recorded.schema()).containsKey("number");
+        var changed = parser.parse(mapping.replace("$id", "$secret"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> apply.replace("alice", changed,
+                io.tapstate.core.model.canonical.CanonicalHash.of(original)))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class,
+                        failure -> assertThat(failure.path()).isEqualTo("out.orders.match_fields"));
+        assertThat(store.artifacts().get("expose_number")).contains(original);
+        // An older server could already have published an invalid shared definition.
+        store.artifacts().save(changed);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> new StoreBackedDagSource(store).prepareStart("keyed", "default"))
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class,
+                        failure -> assertThat(failure.path()).isEqualTo("out.orders.match_fields"));
+        assertThat(store.derivedSchemas().latest("keyed", "projected")).contains(recorded);
+    }
+
+    @Test
     void publicationChecksTheRenamedKeyAgainstCurrentSourceEvidenceBeforeWriting() {
         var store = new InMemoryStorePort();
         var audit = new AuditGate(record -> {}, Clock.systemUTC());
