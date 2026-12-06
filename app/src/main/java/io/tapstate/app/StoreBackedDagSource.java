@@ -444,21 +444,26 @@ final class StoreBackedDagSource implements DagSource {
     /** Refuse an explicit key before capture or model recording can start under an inferred key. */
     private record MatchTarget(String node, String table) {}
 
-    private record VerifiedMatchPlan(Map<String, TargetTable> streams, Map<MatchTarget, String> origins,
+    private record VerifiedKey(List<String> fields, String origin) {}
+
+    private record VerifiedMatchPlan(Map<String, TargetTable> streams, Map<MatchTarget, VerifiedKey> keys,
             Set<String> sourceColumns) {
         static final VerifiedMatchPlan EMPTY = new VerifiedMatchPlan(Map.of(), Map.of(), Set.of());
 
         Map<String, TargetTable> bind(String node, Map<String, TargetTable> tables) {
-            if (origins.isEmpty()) return tables;
+            if (keys.isEmpty()) return tables;
             var bound = new LinkedHashMap<String, TargetTable>();
             tables.forEach((stream, table) -> {
-                if (table.matchFields() == null) {
+                var key = keys.get(new MatchTarget(node, table.name()));
+                if (key == null && table.matchFields() == null) {
                     bound.put(stream, table);
                     return;
                 }
-                String hash = Objects.requireNonNull(origins.get(new MatchTarget(node, table.name())));
+                if (key == null || !key.fields().equals(table.writeKey())) {
+                    throw MatchFieldsRules.unavailableOutput(node, table.name(), "write-key-changed-after-validation");
+                }
                 bound.put(stream, new TargetTable(table.name(), table.fields(), table.indexes(),
-                        table.unwindIdentity(), table.matchFields(), hash));
+                        table.unwindIdentity(), key.fields(), key.origin()));
             });
             return java.util.Collections.unmodifiableMap(bound);
         }
@@ -540,8 +545,7 @@ final class StoreBackedDagSource implements DagSource {
             return !"append".equalsIgnoreCase(nest.root().mode())
                     && nest.root().embed() != null && !nest.root().embed().isEmpty()
                     && (pipeline.settings() == null || pipeline.settings().readMode() != ReadMode.CDC_ONLY)
-                    && serve.from() instanceof FromClause.Flow flow && flow.refs().equals(List.of(FromRef.literal(previous)))
-                    && serve.sync().stream().allMatch(SyncElement::hasMatchFields);
+                    && serve.from() instanceof FromClause.Flow flow && flow.refs().equals(List.of(FromRef.literal(previous)));
         }
         if (pipeline.sources().size() != 1) return false;
         return pipeline.transforms() == null || pipeline.transforms().stream().allMatch(step ->
@@ -1018,6 +1022,11 @@ final class StoreBackedDagSource implements DagSource {
                 id -> capture.models().getOrDefault(id, Optional.empty())), List.of());
     }
 
+    static boolean startsWithNest(PipelineResource pipeline) {
+        return pipeline.transforms() != null && !pipeline.transforms().isEmpty()
+                && pipeline.transforms().getFirst() instanceof Step.Inline step && step.body() instanceof TransformBody.Nest;
+    }
+
     private VerifiedMatchPlan validateMatchFields(PipelineResource pipeline, ArtifactStore definitions,
             DraftModelInputs inputs, List<SinkPreparationStore.Input> retainedTargets) {
         var verified = new LinkedHashMap<String, TargetTable>();
@@ -1026,10 +1035,9 @@ final class StoreBackedDagSource implements DagSource {
         var serve = (ServeBlock.Inline) inlined.serve();
         var selected = serve.sync().stream().filter(SyncElement::hasMatchFields).toList();
         if (selected.isEmpty()) return VerifiedMatchPlan.EMPTY;
-        var origins = new LinkedHashMap<MatchTarget, String>();
+        var keys = new LinkedHashMap<MatchTarget, VerifiedKey>();
         var sourceColumns = new LinkedHashSet<String>();
-        boolean nested = inlined.transforms() != null && !inlined.transforms().isEmpty()
-                && inlined.transforms().getFirst() instanceof Step.Inline step && step.body() instanceof TransformBody.Nest;
+        boolean nested = startsWithNest(inlined);
         var resources = new HashMap<String, String>();
         inlined.sources().forEach(ref -> resources.put(ref.binding(), ref.id()));
         String firstNode = syncNodeId(selected.getFirst());
@@ -1062,7 +1070,9 @@ final class StoreBackedDagSource implements DagSource {
                         .put(target.key().target(), target);
             }
         }
-        for (var sync : selected) {
+        // One Nest emission carries the old image for all writers, including peers using the
+        // inferred root identity. Bind them to the same conditional move and recovery protocol.
+        for (var sync : nested ? serve.sync() : selected) {
             String node = syncNodeId(sync);
             var unmatched = new LinkedHashSet<String>();
             if (sync.matchFieldsByTable() != null) unmatched.addAll(sync.matchFieldsByTable().keySet());
@@ -1074,7 +1084,7 @@ final class StoreBackedDagSource implements DagSource {
                 String table = streams.finalTable(stream, sync);
                 unmatched.remove(table);
                 var fields = sync.matchFieldsForTable(table);
-                if (fields.isEmpty()) {
+                if (fields.isEmpty() && !nested) {
                     var keyless = plan.firstKeylessSource();
                     if (keyless != null) throw io.tapstate.core.dsl.WriteKeyRules.noKey(keyless.table(), keyless.artifactId());
                     continue;
@@ -1090,14 +1100,16 @@ final class StoreBackedDagSource implements DagSource {
                 }
                 if (plan.diagnostic() != null) throw MatchFieldsRules.unavailableOutput(node, table, plan.diagnostic());
                 var producer = plan.derive().get();
-                var ordered = fields.orElseThrow();
+                var ordered = fields.orElseGet(producer.table()::writeKey);
                 var evidence = producer.output().evidence();
                 MatchFieldsRules.validateOutput(node, table, ordered, evidence);
                 String hash = matchOriginHash(node, table, ordered, evidence, resources);
+                // A later explicit selection of the same columns still needs a verified cutoff.
+                if (fields.isEmpty()) hash = CanonicalHash.ofText("nest-inferred-v1/" + hash);
                 if (prior != null && (!ordered.equals(prior.matchFields()) || !hash.equals(prior.matchOriginHash()))) {
                     throw unverifiedSelection(pipeline.id(), node, table);
                 }
-                origins.put(new MatchTarget(node, table), hash);
+                keys.put(new MatchTarget(node, table), new VerifiedKey(ordered, hash));
                 if (nested) sourceColumns.addAll(SourceMoveColumns.nestRootColumns(producer.table(), ordered, evidence));
                 verified.putIfAbsent(stream, producer.table());
             }
@@ -1107,7 +1119,7 @@ final class StoreBackedDagSource implements DagSource {
                 throw unverifiedSelection(pipeline.id(), node, remaining.keySet().iterator().next());
             }
         }
-        return new VerifiedMatchPlan(Map.copyOf(verified), Map.copyOf(origins), Set.copyOf(sourceColumns));
+        return new VerifiedMatchPlan(Map.copyOf(verified), Map.copyOf(keys), Set.copyOf(sourceColumns));
     }
 
     private static String matchOriginHash(String node, String table, List<String> ordered,
@@ -1480,7 +1492,7 @@ final class StoreBackedDagSource implements DagSource {
                                 targets,
                                 serveLanding,
                                 viewLanding,
-                                sourceIdByTable(pipeline, sourceVertices)));
+                                sourceIdByTable(pipeline, sourceVertices), verified));
         return new PlannedTopology(
                 planned,
                 fence -> {
@@ -1629,7 +1641,8 @@ final class StoreBackedDagSource implements DagSource {
      * table's model is.
      */
     private static List<ExecutionShapes.Sink> sinksOf(PipelineResource pipeline, Map<String, TargetTable> targets,
-            Set<String> serveStreams, Set<String> viewStreams, Map<String, String> sourceIdByTable) {
+            Set<String> serveStreams, Set<String> viewStreams, Map<String, String> sourceIdByTable,
+            VerifiedMatchPlan verified) {
         List<ExecutionShapes.Sink> sinks = new ArrayList<>();
         if (pipeline.view() instanceof ViewBlock.Inline view) {
             ViewTargetResolver.ViewTarget target = ViewTargetResolver.resolve(view);
@@ -1642,9 +1655,10 @@ final class StoreBackedDagSource implements DagSource {
             for (int index = 0; index < serve.sync().size(); index++) {
                 SyncElement element = serve.sync().get(index);
                 Map<String, SinkTarget> lands = new LinkedHashMap<>();
+                String node = syncNodeId(element);
                 TargetModelResolver.syncTargets(targets, serveStreams, element, sourceIdByTable)
-                        .forEach((stream, table) ->
-                                lands.put(stream, new SinkTarget(table.name(), table.writeKey(), table.matchFields() != null)));
+                        .forEach((stream, table) -> lands.put(stream, new SinkTarget(table.name(), table.writeKey(),
+                                verified.keys().containsKey(new MatchTarget(node, table.name())))));
                 sinks.add(new ExecutionShapes.Sink(
                         PipelineDagBuilder.serveVertex(element, index), element.execution(), lands));
             }
@@ -2958,7 +2972,7 @@ final class StoreBackedDagSource implements DagSource {
             Map<String, NestBinding.CompiledStep> steps, VerifiedMatchPlan verified, PipelineResource pipeline,
             Map<String, String> owners, Function<FromRef, List<String>> producers,
             Map<String, Set<String>> moveColumns, boolean streaming) {
-        if (steps.isEmpty() || verified.origins().isEmpty()) return steps;
+        if (steps.isEmpty() || verified.keys().isEmpty()) return steps;
         var step = (Step.Inline) pipeline.transforms().getFirst();
         var nest = (TransformBody.Nest) step.body();
         var compiled = steps.get(step.id());
@@ -2969,10 +2983,9 @@ final class StoreBackedDagSource implements DagSource {
         for (var sync : serve.sync()) {
             String node = syncNodeId(sync);
             String table = TargetModelResolver.renameForStream(step.id(), model, sync.rename(), owners).name();
-            var key = sync.matchFieldsForTable(table).orElseThrow();
-            String origin = Objects.requireNonNull(verified.origins().get(new MatchTarget(node, table)));
-            var plan = CanonicalHash.ofText(JsonWriter.write(List.of("nest-output-v1", sync.source(), origin, key)));
-            outputs.add(new NestBinding.OutputTarget(node, table, plan, key, conflicts));
+            var key = Objects.requireNonNull(verified.keys().get(new MatchTarget(node, table)));
+            var plan = CanonicalHash.ofText(JsonWriter.write(List.of("nest-output-v1", sync.source(), key.origin(), key.fields())));
+            outputs.add(new NestBinding.OutputTarget(node, table, plan, key.fields(), conflicts));
         }
         if (streaming) {
             var root = ((FromClause.Aliases) step.from()).aliases().get(nest.root().from());

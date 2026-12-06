@@ -23,7 +23,7 @@ import io.tapstate.testsupport.DockerGate;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.sql.Statement;
 import java.time.Duration;
@@ -284,7 +284,7 @@ class ExplicitTargetKeyIT {
             }, () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
             assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                     order(key, "a", 1, 10, 43, 33), order(key, "b", 2, 20, 42, 22));
-            stopAndSettle(control);
+            stopAfterConfirmedMoves(control, storage);
             sql.executeUpdate("UPDATE ORDERS SET VAL=66 WHERE ID=1");
             if (shared) sql.executeUpdate("UPDATE RETURNS SET REF_NO=43 WHERE ID=7");
             if (project) {
@@ -311,7 +311,7 @@ class ExplicitTargetKeyIT {
             }, () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
             assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                     order(key, "a", 1, 10, 43, 66), order(key, "b", 2, 20, 42, 22));
-            stopAndSettle(control);
+            stopAfterConfirmedMoves(control, storage);
             if (shared) {
                 assertThat(returns.find().into(new ArrayList<>())).containsExactly(
                         new Document("_id", "r").append("ID", 7L).append("REF_NO", 43L));
@@ -454,21 +454,22 @@ class ExplicitTargetKeyIT {
     }
 
     static void verifyNestedOrders(String database, String targetUri) throws Exception {
-        verifyNestedOrders(database, targetUri, false, false);
+        verifyNestedOrders(database, targetUri, false, false, false);
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void nestedProjectionRetractsAndReentersByItsLastVisibleKey(boolean shared) throws Exception {
+    @CsvSource({"false,false", "true,false", "true,true"})
+    void nestedProjectionRetractsAndReentersByItsLastVisibleKey(boolean shared, boolean inferredPeer) throws Exception {
         DockerGate.require();
         RealConnectorGate.require("mysql", "mongodb-atlas");
         String database = "nest_" + UUID.randomUUID().toString().replace("-", "");
         try (var target = NetworkedMongo.start()) {
-            verifyNestedOrders(database, target.uriForThisHost(database), true, shared);
+            verifyNestedOrders(database, target.uriForThisHost(database), true, shared, inferredPeer);
         }
     }
 
-    private static void verifyNestedOrders(String database, String targetUri, boolean projected, boolean shared) throws Exception {
+    private static void verifyNestedOrders(String database, String targetUri, boolean projected, boolean shared,
+            boolean inferredPeer) throws Exception {
         var mysql = SharedMySql.settings(database);
         String number = projected ? "NUMBER" : "ORDER_NO";
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
@@ -547,6 +548,10 @@ class ExplicitTargetKeyIT {
                         serve:
                           from: visible""").replace("[TENANT, ORDER_NO]", "[TENANT, NUMBER]");
             }
+            if (inferredPeer) {
+                pipeline = pipeline.replace("      match_fields: [ID]\n", "");
+                assertThat(pipeline).doesNotContain("match_fields: [ID]");
+            }
             workspace.put("orders.tap.yml", pipeline);
             control.apply(workspace);
             control.startAnswering(PIPELINE, "target-not-empty", "keep");
@@ -600,7 +605,7 @@ class ExplicitTargetKeyIT {
                             && rows.countDocuments() == 2 && peer.countDocuments() == 2;
                 }, () -> control.pipelineStatus(PIPELINE).toString());
             }
-            stopAndSettle(control);
+            stopAfterConfirmedMoves(control, storage);
             if (projected) sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=107 WHERE ID=2");
             sql.executeUpdate("DELETE FROM ORDERS WHERE ID=3");
             if (projected) {
@@ -640,8 +645,13 @@ class ExplicitTargetKeyIT {
             assertThat(prepared).hasSize(2);
             var progress = sourceProgress(storage, shared);
             assertThat(progress).isNotNull();
-            workspace.put("orders.tap.yml", pipeline.replace("match_fields: [ID]",
-                    "match_fields: [TENANT, NUMBER]"));
+            // Exercise both transitions between inferred and explicit ID, plus a different key.
+            String peerSelection = "      match_fields: [ID]\n";
+            String edited;
+            if (!pipeline.contains(peerSelection)) edited = pipeline + peerSelection;
+            else if (!shared) edited = pipeline.replace(peerSelection, "");
+            else edited = pipeline.replace("match_fields: [ID]", "match_fields: [TENANT, NUMBER]");
+            workspace.put("orders.tap.yml", edited);
             control.apply(workspace);
             control.lifecycle(PIPELINE, LifecycleVerb.START);
             Await.until("changing one Nest target requires verified output history", BOUND,
@@ -669,6 +679,20 @@ class ExplicitTargetKeyIT {
             var key = member.get("_id", Document.class);
             return documents.consumerOffset(key.getString("chain"), key.getString("consumer"));
         }
+    }
+
+    // Target visibility precedes durable source and writer confirmations. A planned
+    // restart must not race the separate recovery guard for interrupted key moves.
+    private static void stopAfterConfirmedMoves(ControlPlane control, PreparedNativeStore storage) {
+        try (var config = MongoClients.create(storage.configurationUri())) {
+            var windows = config.getDatabase(storage.configurationDatabase()).getCollection("pipeline_key_move_windows");
+            var filter = new Document("_id", PIPELINE);
+            Await.until("all key moves are durably confirmed before planned stop", BOUND, () -> {
+                assertThat(control.failure(PIPELINE)).isEmpty();
+                return windows.countDocuments(filter) == 0;
+            }, () -> control.pipelineStatus(PIPELINE).toString());
+        }
+        stopAndSettle(control);
     }
 
     private static void stopAndSettle(ControlPlane control) {

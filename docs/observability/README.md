@@ -507,6 +507,13 @@ field mappings and destination names. Check both `match_fields` and the
 override in `match_fields_by_table` for the final table. If the table used
 its inferred key, restore that default.
 
+For example, one Nest output can feed a collection matched on
+`[TENANT, NUMBER]` and another that infers `[ID]`. Adding an explicit
+`match_fields: [ID]` to the second destination changes its saved selection
+even when the columns happen to agree today. Removing that explicit setting
+also requires verification. Restore the original choice on that destination
+before resuming both writers.
+
 Before resuming, verify that the retained change log covers every source
 from its saved position, including any backlog in shared capture. A pipeline
 can report `RUNNING` before the reader discovers that a required log has
@@ -569,6 +576,12 @@ inspection. To stop it explicitly in the CLI, use `stop <pipeline-id> --keep-sta
 If a reset of that stopped pipeline returns HTTP 409 with `TS0480043`, the
 original stop remains in effect. Tapstate retains the source cursor and pending
 batches so it can check the original write on restart.
+
+A planned stop can also leave this interval open. The new document may be
+visible in every target while the source position or a writer confirmation
+is still pending. On restart, Tapstate checks that interval before checking
+an edited match configuration. Resolve `TS0480043` first. If the next start
+reports `TS0480050`, restore the previous match settings as described above.
 
 Manual position changes also return HTTP 409 with `TS0480043` when a pending
 key move needs the selected capture's progress. For a shared capture, this

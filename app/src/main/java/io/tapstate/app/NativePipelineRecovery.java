@@ -170,10 +170,15 @@ final class NativePipelineRecovery {
         if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null) {
             for (var sync : serve.sync()) writers.put(PipelineConnectorNodes.syncNodeId(sync), sync);
         }
+        boolean sharedNestHistory = StoreBackedDagSource.startsWithNest(pipeline)
+                && writers.values().stream().anyMatch(SyncElement::hasMatchFields);
         for (var original : targets) {
             var key = original.key();
             if (key.purpose() != PipelineNode.Purpose.SYNC) continue;
             var sync = writers.get(key.nodeId());
+            // An inferred Nest peer's effective key comes from the captured output model. The
+            // pre-capture match planner checks its exact fields and inferred-origin digest.
+            if (sharedNestHistory && sync != null && !sync.hasMatchFields()) continue;
             var fields = sync == null ? List.<String>of() : sync.matchFieldsForTable(key.target()).orElse(List.of());
             if (!original.matchFields().equals(fields)) {
                 throw new TapstateException(IoError.SYNC_MATCH_CHANGE_UNVERIFIED,
