@@ -137,6 +137,20 @@ class SchemaGeneratorTest {
     }
 
     @Test
+    void inlineAndReusableServeAcceptTheCanonicalSingleReferenceAndMultipleInputs() {
+        Json.Obj defs = (Json.Obj) generator.generateTree().get("$defs");
+        for (String name : List.of("ServeBlock.Inline", "ServeBlock.Use")) {
+            Json.Obj properties = (Json.Obj) ((Json.Obj) defs.get(name)).get("properties");
+            Json.Obj from = (Json.Obj) properties.get("from");
+            assertThat(((Json.Arr) from.get("oneOf")).items()).as(name).containsExactly(
+                    Json.ref("FromRef"),
+                    new Json.Obj(List.of(
+                            new Json.Entry("type", new Json.Str("array")),
+                            new Json.Entry("items", Json.ref("FromRef")))));
+        }
+    }
+
+    @Test
     void fromClauseIsAListOrAnAliasMapOfReferences() {
         Json.Obj defs = (Json.Obj) generator.generateTree().get("$defs");
 
