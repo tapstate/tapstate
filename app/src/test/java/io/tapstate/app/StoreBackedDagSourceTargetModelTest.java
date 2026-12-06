@@ -86,6 +86,25 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void standalonePreviewChecksTheCurrentKeyWithoutADraft() {
+        var store = seededPipeline(new SyncElement("sync_1", "orders_dest", null, null, null,
+                null, null, List.of("number"), null));
+        var pipeline = (PipelineResource) store.artifacts().get("p").orElseThrow();
+        var fields = List.of(new SourceField("number", "bigint", TapstateType.INT64),
+                new SourceField("tenant", "bigint", TapstateType.INT64));
+        var source = new StoreBackedDagSource(store);
+        store.schemas().save(discovered("orders_src", "mysql",
+                new SourceTable("orders", fields, List.of("number"), List.of())));
+        assertThat(source.previewDag(pipeline, "samples", "rows", null, "preview")).isNotNull();
+        store.schemas().save(discovered("orders_src", "mysql",
+                new SourceTable("orders", fields, List.of("tenant", "number"), List.of())));
+        assertThatThrownBy(() -> source.previewDag(pipeline, "samples", "rows", null, "preview"))
+                .isInstanceOfSatisfying(DslException.class, failure ->
+                        assertThat(failure.path()).isEqualTo("sync_1.orders.match_fields"));
+        assertThat(store.derivedSchemas().latest("p", "orders_src.orders")).isEmpty();
+    }
+
+    @Test
     void recoveredBindingsOfOnePhysicalTableValidateTheirOwnOutputKeys() {
         var store = new InMemoryStorePort();
         var src = new SourceResource("src", null, "mongodb", Map.of("uri", "u"),

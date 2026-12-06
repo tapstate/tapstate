@@ -1181,11 +1181,17 @@ final class StoreBackedDagSource implements DagSource {
                 || serve.sync() == null || serve.sync().isEmpty()) {
             throw previewRefused("the selected output has no materialized rows");
         }
+        SyncElement selected = serve.sync().getFirst();
+        Map<String, TargetTable> verified = Map.of();
+        if (selected.hasMatchFields()) {
+            var inputs = artifacts() instanceof DraftModelInputs captured
+                    ? captured : DraftModelInputs.forStart(artifacts(), modelInputs);
+            verified = validateMatchFields(pipeline, artifacts(), inputs, List.of());
+        }
         Map<String, TargetTable> sourceTargets = sourceTargets(vertices);
         Map<String, TargetTable> assembled = assembledTargets(pipeline, sourceTargets, vertices, compiledJoins);
         TerminalTargets terminal = terminalTargets(pipeline.id(), pipeline, serve.from(), sourceTargets,
-                assembled, vertices, this::discoveredColumns, Map.of());
-        SyncElement selected = serve.sync().getFirst();
+                assembled, vertices, this::discoveredColumns, verified);
         Map<String, TargetTable> renamed = TargetModelResolver.syncTargets(
                 terminal.targets(), terminal.landing(), selected, sourceIdByTable(pipeline, vertices));
         Map<String, List<String>> keys = new LinkedHashMap<>();
