@@ -36,7 +36,7 @@ final class PdkMongoKeyMove {
         if (execute == null) throw new IllegalStateException("Conditional MongoDB updates are unavailable");
         var filter = new LinkedHashMap<String, Object>();
         for (String field : target.matchFields()) {
-            if (field.startsWith("$") || field.contains(".")) throw new IllegalArgumentException("Invalid match field: " + field);
+            if (!MongoIdentityKeys.validFieldName(field)) throw new IllegalArgumentException("Invalid match field: " + field);
             filter.put(field, component(event.getBefore(), field));
         }
         var values = new LinkedHashMap<>(event.getAfter());
