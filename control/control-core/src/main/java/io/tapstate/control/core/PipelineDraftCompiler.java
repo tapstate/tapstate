@@ -1020,21 +1020,28 @@ public final class PipelineDraftCompiler {
         if ("view".equals(node.type()) || "target".equals(node.type())) return List.copyOf(refs);
         if (!isGraphTransform(node)) throw new IllegalArgumentException("unsupported graph node: " + node.type());
         FromClause from = graphTransformFrom(node, refs, graph);
-        if (node.config().containsKey("from")) {
-            // An explicit step reference can be the only link to its producer.
-            for (var input : graphReferences(from)) {
-                if (!(input instanceof FromRef.Literal literal)) continue;
-                String producer = graph.stepNodes().get(literal.ref());
-                if (producer != null) graphOutputs(producer, graph, outputs, visiting, steps);
-            }
+        // An explicit step reference can be the only link to its producer.
+        for (String producer : explicitProducers(node, from, graph)) {
+            graphOutputs(producer, graph, outputs, visiting, steps);
         }
         String stepId = checkedGraphStepId(node, graph);
         steps.put(node.id(), Step.inline(stepId, from, graphTransformBody(node), graphTransformExperimental(node)));
         return List.of(stepId);
     }
 
+    private static Set<String> explicitProducers(PipelineDraft.Node node, FromClause from, GraphInputs graph) {
+        if (!node.config().containsKey("from")) return Set.of();
+        var producers = new LinkedHashSet<String>();
+        for (var input : graphReferences(from)) {
+            if (!(input instanceof FromRef.Literal literal)) continue;
+            String producer = graph.stepNodes().get(literal.ref());
+            if (producer != null) producers.add(producer);
+        }
+        return producers;
+    }
+
     private static String checkedGraphStepId(PipelineDraft.Node node, GraphInputs graph) {
-        String stepId = graphStepId(node);
+        String stepId = requiredNodeText(graphStepId(node), "step id", node.id());
         // Both the execution graph and the schema resolver accept source-qualified literals.
         // A step sharing that namespace could bypass its transformation in one of them.
         int dot = stepId.indexOf('.');
@@ -1062,8 +1069,8 @@ public final class PipelineDraftCompiler {
     }
 
     private static String graphStepId(PipelineDraft.Node node) {
-        return optionalText(node.metadata(), "stepId") == null
-                ? node.id() : optionalText(node.metadata(), "stepId");
+        String stepId = optionalText(node.metadata(), "stepId");
+        return stepId == null ? node.id() : stepId;
     }
 
     private static Map<String, List<String>> graphInputRenames(List<String> inputIds, GraphInputs graph) {
@@ -1072,6 +1079,7 @@ public final class PipelineDraftCompiler {
         boolean hasLocalAlias = inputIds.stream().map(bindings::get).anyMatch(ref -> ref != null && ref.alias() != null);
         if (!hasLocalAlias && graph.aliasesBySource().isEmpty()) return Map.of();
         Map<String, List<String>> renamed = new LinkedHashMap<>();
+        var explicit = new LinkedHashSet<String>();
         for (String inputId : inputIds) {
             SourceRef ref = bindings.get(inputId);
             if (ref == null) continue;
@@ -1080,16 +1088,10 @@ public final class PipelineDraftCompiler {
                 String reference = selection.reference(ref.binding());
                 renamed.computeIfAbsent(selection.reference(ref.id()), ignored -> new ArrayList<>()).add(reference);
                 renamed.computeIfAbsent(selection.unqualifiedReference(), ignored -> new ArrayList<>()).add(reference);
+                if (ref.alias() != null) explicit.add(reference);
             }
         }
-        for (String inputId : inputIds) {
-            SourceRef ref = bindings.get(inputId);
-            if (ref == null || ref.alias() == null) continue;
-            for (var selection : sourceTableSelections(nodes.get(inputId))) {
-                String explicit = selection.reference(ref.binding());
-                renamed.put(explicit, List.of(explicit));
-            }
-        }
+        explicit.forEach(reference -> renamed.put(reference, List.of(reference)));
         return renamed;
     }
 
