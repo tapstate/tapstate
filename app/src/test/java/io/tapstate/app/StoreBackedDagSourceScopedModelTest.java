@@ -3,6 +3,7 @@ package io.tapstate.app;
 import com.hazelcast.function.SupplierEx;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.NodeModelDerivation;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.ParallelismBudget;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -192,6 +193,39 @@ class StoreBackedDagSourceScopedModelTest {
             assertThat(hashes).isEqualTo(prepared.connectorHashes());
         })).isSameAs(prepared);
         assertThat(calls).hasValue(1);
+    }
+
+    @Test void twoRenamedTargetsUseTheValidatedStreamWithoutASecondTerminalWalk() {
+        var f = fixture(false);
+        var id = new SourceField("id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        f.store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1,
+                new SourceModel(List.of(new SourceTable("orders", List.of(id), List.of("id"), List.of())))));
+        var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [{id: src, srs: true}]
+                transforms:
+                  - {id: projected, from: orders, type: map, fields: {number: "$id"}}
+                serve:
+                  from: projected
+                  sync:
+                    - {id: first, source: dest, rename: {prefix: live_}, match_fields: [number]}
+                    - {id: second, source: dest, rename: {prefix: copy_}, match_fields: [number]}
+                """);
+        f.store.artifacts().save(pipeline);
+        var pass = mock(PipelineConvergencePass.class);
+        var scope = new PipelineIntentScope("cluster-a", 1, "cache-a", "p", 1);
+        when(pass.scope()).thenReturn(scope);
+        when(pass.intent()).thenReturn(new PipelineIntentSnapshot(scope, 1,
+                new DesiredState("p", PipelineState.RUNNING, CanonicalHash.of(pipeline))));
+        when(pass.derivedSchemas()).thenReturn(f.views.models);
+        try (var models = org.mockito.Mockito.mockStatic(NodeModelDerivation.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+            f.source.prepareStart(pass, "default").plan();
+            models.verify(() -> NodeModelDerivation.prepareStreams(org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()), org.mockito.Mockito.never());
+        }
+        assertThat(f.views.models.pinned("p", "projected")).isPresent();
     }
 
     @Test void startRetainsTheDefinitionCapturedBeforeAnotherApply() {

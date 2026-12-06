@@ -316,7 +316,7 @@ final class StoreBackedDagSource implements DagSource {
         StoreBackedDagSource captured = new StoreBackedDagSource(
                 storePort, sinkWriterBinder, nestSettings, storeReachability, sourcePlacement, snapshot,
                 requireMarkedStore, members, parallelismBudget, records, models::modelForBinding, boundedLoads, CapturedStartGuard.NONE, initialReceipts);
-        captured.requireVerifiedMatchPlan(pipeline, pass);
+        var verifiedStreams = captured.requireVerifiedMatchPlan(pipeline, pass);
         captured.requireDiscovered(pipeline);
         Map<String, String> sinkConnectors = captured.sinkConnectors(pipelineId);
         connectorInputs.accept(Set.copyOf(sinkConnectors.values()), inspection.connectorHashes());
@@ -328,7 +328,7 @@ final class StoreBackedDagSource implements DagSource {
         boolean freshFullLoad = pass == null && captured.freshFullLoad(pipeline);
         return new StartPreparation(
                 capacity, locations, Optional.of(snapshot),
-                () -> captured.plannedTopology(pipelineId,pipeline,freshFullLoad,operators), sinkConnectors,
+                () -> captured.plannedTopology(pipelineId, pipeline, freshFullLoad, operators, verifiedStreams), sinkConnectors,
                 Optional.of(models),Optional.ofNullable(operators).map(PreparedOperators::coordinates),inspection.connectorHashes(),
                 pass == null ? List.of() : captured.connectorNodes(pipeline, models));
     }
@@ -432,12 +432,12 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     /** Refuse an explicit key before capture or model recording can start under an inferred key. */
-    private void requireVerifiedMatchPlan(PipelineResource pipeline, PipelineConvergencePass pass) {
-        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return;
+    private Map<String, TargetTable> requireVerifiedMatchPlan(PipelineResource pipeline, PipelineConvergencePass pass) {
+        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return Map.of();
         var selection = serve.sync().stream().filter(SyncElement::hasMatchFields).findFirst();
-        if (selection.isEmpty()) return;
+        if (selection.isEmpty()) return Map.of();
 
-        validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs));
+        var verified = validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs));
         var element = selection.orElseThrow();
         // An intent changes on every stop/start. The original preparation roster binds the
         // ordered keys across intents. A cleared generation cannot prove that earlier cutoff.
@@ -445,6 +445,7 @@ final class StoreBackedDagSource implements DagSource {
             throw new TapstateException(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED,
                     Map.of("pipeline", pipeline.id(), "node", syncNodeId(element)), null);
         }
+        return verified;
     }
 
     private boolean supportsSelectedKeys(PipelineResource pipeline, ServeBlock.Inline serve) {
@@ -877,7 +878,8 @@ final class StoreBackedDagSource implements DagSource {
                 id -> capture.models().getOrDefault(id, Optional.empty())));
     }
 
-    private void validateMatchFields(PipelineResource pipeline, ArtifactStore definitions, DraftModelInputs inputs) {
+    private Map<String, TargetTable> validateMatchFields(PipelineResource pipeline, ArtifactStore definitions, DraftModelInputs inputs) {
+        var verified = new LinkedHashMap<String, TargetTable>();
         var source = forDraftModels(inputs);
         var inlined = PipelineInlining.inline(pipeline, inputs);
         var serve = (ServeBlock.Inline) inlined.serve();
@@ -923,11 +925,15 @@ final class StoreBackedDagSource implements DagSource {
                 }
                 if (!seen.add(table)) throw MatchFieldsRules.unavailableOutput(node, table, "cross-stream-uniqueness-unproven");
                 if (plan.diagnostic() != null) throw MatchFieldsRules.unavailableOutput(node, table, plan.diagnostic());
-                MatchFieldsRules.validateOutput(node, table, fields.orElseThrow(), plan.derive().get().output().evidence());
+                var producer = plan.derive().get();
+                MatchFieldsRules.validateOutput(node, table, fields.orElseThrow(), producer.output().evidence());
+                // All sync elements consume the same serve.from. Renames and match keys belong to each writer.
+                verified.putIfAbsent(plan.output().stream(), producer.table());
             }
             if (!unmatched.isEmpty()) throw new TapstateException(ActuationError.SYNC_MATCH_TABLE_UNKNOWN,
                     Map.of("node", node, "table", unmatched.iterator().next()), null);
         }
+        return Map.copyOf(verified);
     }
 
     private static boolean hasVisibleRollup(List<io.tapstate.core.model.Embed> embeds) {
@@ -1069,7 +1075,7 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, TargetTable> sourceTargets = sourceTargets(vertices);
         Map<String, TargetTable> assembled = assembledTargets(pipeline, sourceTargets, vertices, compiledJoins);
         TerminalTargets terminal = terminalTargets(pipeline.id(), pipeline, serve.from(), sourceTargets,
-                assembled, vertices, this::discoveredColumns);
+                assembled, vertices, this::discoveredColumns, Map.of());
         SyncElement selected = serve.sync().getFirst();
         Map<String, TargetTable> renamed = TargetModelResolver.syncTargets(
                 terminal.targets(), terminal.landing(), selected, sourceIdByTable(pipeline, vertices));
@@ -1170,10 +1176,11 @@ final class StoreBackedDagSource implements DagSource {
 
     private Function<ExecutionFence, PlannedDag> plannedTopology(
             String pipelineId,PipelineResource pipeline,boolean freshFullLoad) {
-        return plannedTopology(pipelineId,pipeline,freshFullLoad,null);
+        return plannedTopology(pipelineId, pipeline, freshFullLoad, null, Map.of());
     }
     private Function<ExecutionFence,PlannedDag> plannedTopology(
-            String pipelineId,PipelineResource pipeline,boolean freshFullLoad,PreparedOperators operators) {
+            String pipelineId, PipelineResource pipeline, boolean freshFullLoad, PreparedOperators operators,
+            Map<String, TargetTable> verifiedStreams) {
         if (operators == null) requireVerifiedMatchPlan(pipeline, null);
         // Expanded before anything reads the blocks, so every later step - target resolution included -
         // sees one shape rather than having to know a reference from a body.
@@ -1234,10 +1241,10 @@ final class StoreBackedDagSource implements DagSource {
         TerminalTargets serving = terminalTargets(pipelineId, pipeline,
                 pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null && !serve.sync().isEmpty()
                         ? serve.from() : null,
-                bySourceTable, assembled, sourceVertices, sourceColumns);
+                bySourceTable, assembled, sourceVertices, sourceColumns, verifiedStreams);
         TerminalTargets viewing = terminalTargets(pipelineId, pipeline,
                 pipeline.view() instanceof ViewBlock.Inline view ? FromClause.list(view.from()) : null,
-                bySourceTable, assembled, sourceVertices, sourceColumns);
+                bySourceTable, assembled, sourceVertices, sourceColumns, Map.of());
         requireFactKeyPublishedWhereAWriteMatchesOnIt(pipeline, compiledJoins, serving.streams());
         requirePublishedIdentityWhereAWriteMatchesOnIt(
                 pipeline, bySourceTable, assembled, serving.targets(), serving.streams());
@@ -4596,7 +4603,8 @@ final class StoreBackedDagSource implements DagSource {
     /** The same published models and arriving streams for a run and its read-only start inspection. */
     private TerminalTargets terminalTargets(String pipelineId, PipelineResource pipeline, FromClause from,
             Map<String, TargetTable> bySourceTable, Map<String, TargetTable> assembled,
-            Map<String, SourceVertex> vertices, Function<SourceVertex, NodeColumns> sourceColumns) {
+            Map<String, SourceVertex> vertices, Function<SourceVertex, NodeColumns> sourceColumns,
+            Map<String, TargetTable> verifiedStreams) {
         Map<String, String> sourceKeyByTable = sourceKeyByTable(vertices);
         Map<String, List<String>> sourceKeysById = sourceKeysById(vertices);
         Set<String> steps = stepIds(pipeline);
@@ -4604,8 +4612,14 @@ final class StoreBackedDagSource implements DagSource {
         targets.putAll(assembled);
         Set<String> streams = from == null ? Set.of() : streamsReaching(pipeline, from, sourceKeyByTable,
                 sourceKeysById, vertices, steps);
-        if (!streams.isEmpty()) {
-            targets.putAll(publishedTargets(pipeline, from, streams, targets, assembled.keySet(),
+        Set<String> remaining = streams;
+        if (!verifiedStreams.isEmpty()) {
+            remaining = new LinkedHashSet<>(streams);
+            remaining.removeAll(verifiedStreams.keySet());
+            targets.putAll(verifiedStreams);
+        }
+        if (!remaining.isEmpty()) {
+            targets.putAll(publishedTargets(pipeline, from, remaining, targets, assembled.keySet(),
                     vertices, sourceColumns));
         }
         Set<String> landed = landing(pipelineId, streams, targets,
@@ -5420,7 +5434,7 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, TargetTable> assembled = assembledTargets(
                 pipeline, bySourceTable, vertices, compiledJoins(pipeline, sourceTablesByName(vertices)));
         TerminalTargets terminal = terminalTargets(pipeline.id(), pipeline, serve.from(), bySourceTable,
-                assembled, vertices, this::discoveredColumns);
+                assembled, vertices, this::discoveredColumns, Map.of());
         String definedIn = definition.serve() instanceof ServeBlock.Use use ? use.use() : null;
         for (SyncElement element : serve.sync()) {
             io.tapstate.core.model.OnFullLoad policy = element.onFullLoad() == null
