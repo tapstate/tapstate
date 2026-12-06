@@ -140,6 +140,7 @@ class DefaultKeyMoveRecoveryIT {
                 assertThat(rows.find().sort(new Document("ID", 1)).into(new ArrayList<>())).isEqualTo(preserved);
                 assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
 
+                if (explicit) verifyBlockedReset(storage, control, "FAILED");
                 control.stop(PIPELINE, false);
                 Await.until("the original pipeline to stop with its recovery evidence retained", BOUND,
                         () -> "STOPPED".equals(control.pipelineStatus(PIPELINE).get("displayState")),
@@ -147,7 +148,7 @@ class DefaultKeyMoveRecoveryIT {
                 assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
 
                 if (explicit) {
-                    verifyBlockedReset(storage, control);
+                    verifyBlockedReset(storage, control, "STOPPED");
                     assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
                 }
 
@@ -179,7 +180,7 @@ class DefaultKeyMoveRecoveryIT {
         }
     }
 
-    private static void verifyBlockedReset(PreparedNativeStore storage, ControlPlane control) {
+    private static void verifyBlockedReset(PreparedNativeStore storage, ControlPlane control, String state) {
         var retained = NativePipelineScopes.intent(storage, PIPELINE);
         assertThat(retained.desired().purgeState()).isFalse();
         var original = retained.scope();
@@ -195,7 +196,7 @@ class DefaultKeyMoveRecoveryIT {
             assertThat(NativePipelineScopes.intent(storage, PIPELINE)).isEqualTo(retained);
             assertThat(documents.directChannel(PIPELINE, "recovery-mysql", original.stateGeneration())).isEqualTo(channel);
             assertThat(documents.directBatches(key)).isEqualTo(batches);
-            assertThat(control.pipelineStatus(PIPELINE)).containsEntry("displayState", "STOPPED");
+            assertThat(control.pipelineStatus(PIPELINE)).containsEntry("displayState", state);
         }
     }
 
