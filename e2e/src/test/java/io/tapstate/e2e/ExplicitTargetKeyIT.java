@@ -451,7 +451,22 @@ class ExplicitTargetKeyIT {
     }
 
     static void verifyNestedOrders(String database, String targetUri) throws Exception {
+        verifyNestedOrders(database, targetUri, false);
+    }
+
+    @Test
+    void nestedProjectionRetractsAndReentersByItsLastVisibleKey() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mysql", "mongodb-atlas");
+        String database = "nest_" + UUID.randomUUID().toString().replace("-", "");
+        try (var target = NetworkedMongo.start()) {
+            verifyNestedOrders(database, target.uriForThisHost(database), true);
+        }
+    }
+
+    private static void verifyNestedOrders(String database, String targetUri, boolean projected) throws Exception {
         var mysql = SharedMySql.settings(database);
+        String number = projected ? "NUMBER" : "ORDER_NO";
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
                 AutoCloseable dropSource = () -> sql.execute("DROP DATABASE `" + database + "`");
                 var client = MongoClients.create(targetUri);
@@ -459,16 +474,16 @@ class ExplicitTargetKeyIT {
                 var storage = PreparedNativeStore.create();
                 var server = Tiers.REAL_PROCESS.launch(storage)) {
             sql.execute("CREATE TABLE ORDERS (ID INT PRIMARY KEY, TENANT INT NOT NULL, ORDER_NO INT NOT NULL, "
-                    + "UNIQUE KEY uq_order (TENANT, ORDER_NO))");
+                    + "ACTIVE INT NOT NULL DEFAULT 1, UNIQUE KEY uq_order (TENANT, ORDER_NO))");
             sql.execute("CREATE TABLE ITEMS (ITEM_ID INT PRIMARY KEY, ORDER_ID INT NOT NULL)");
-            sql.executeUpdate("INSERT INTO ORDERS VALUES (1, 10, 100), (2, 20, 100)");
+            sql.executeUpdate("INSERT INTO ORDERS (ID, TENANT, ORDER_NO) VALUES (1, 10, 100), (2, 20, 100)");
             sql.executeUpdate("INSERT INTO ITEMS VALUES (5, 1), (6, 1)");
             var rows = client.getDatabase(database).getCollection("live_ORDERS");
             var peer = client.getDatabase(database).getCollection("by_id_ORDERS");
-            rows.createIndex(new Document("TENANT", 1).append("ORDER_NO", 1), new IndexOptions().unique(true));
+            rows.createIndex(new Document("TENANT", 1).append(number, 1), new IndexOptions().unique(true));
             peer.createIndex(new Document("ID", 1), new IndexOptions().unique(true));
-            rows.insertOne(new Document("_id", "a").append("ID", 101L).append("TENANT", 10L).append("ORDER_NO", 100L));
-            rows.insertOne(new Document("_id", "b").append("ID", 102L).append("TENANT", 20L).append("ORDER_NO", 100L));
+            rows.insertOne(new Document("_id", "a").append("ID", 101L).append("TENANT", 10L).append(number, 100L));
+            rows.insertOne(new Document("_id", "b").append("ID", 102L).append("TENANT", 20L).append(number, 100L));
             peer.insertOne(new Document("_id", "original").append("ID", 1L));
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
@@ -493,7 +508,7 @@ class ExplicitTargetKeyIT {
                     """.formatted(JsonWriter.write(Map.of("isUri", true, "uri", targetUri))));
             control.apply(workspace);
             control.discoverSchema("mysql_orders", "mysql", mysql);
-            workspace.put("orders.tap.yml", """
+            String pipeline = """
                     version: tapstate/v1
                     kind: pipeline
                     id: copy_by_order
@@ -520,7 +535,15 @@ class ExplicitTargetKeyIT {
                           source: order_destination
                           rename: { prefix: by_id_ }
                           match_fields: [ID]
-                    """);
+                    """;
+            if (projected) {
+                pipeline = pipeline.replace("serve:\n  from: assembled", """
+                          - { id: renamed, from: assembled, type: map, fields: { NUMBER: $ORDER_NO } }
+                          - { id: visible, from: renamed, type: filter, expr: "after.ACTIVE == 1" }
+                        serve:
+                          from: visible""").replace("[TENANT, ORDER_NO]", "[TENANT, NUMBER]");
+            }
+            workspace.put("orders.tap.yml", pipeline);
             control.apply(workspace);
             control.startAnswering(PIPELINE, "target-not-empty", "keep");
             var both = new Document("$size", 2);
@@ -532,7 +555,7 @@ class ExplicitTargetKeyIT {
             sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=101 WHERE ID=1");
             sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=102 WHERE ID=1");
             sql.executeUpdate("DELETE FROM ITEMS WHERE ITEM_ID=5");
-            var changed = new Document("ORDER_NO", 102).append("items", new Document("$size", 1)).append("items.ITEM_ID", 6);
+            var changed = new Document(number, 102).append("items", new Document("$size", 1)).append("items.ITEM_ID", 6);
             Await.until("both original documents keep their identity and the surviving child", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
                 return rows.countDocuments(new Document(changed).append("_id", "a")) == 1
@@ -551,11 +574,28 @@ class ExplicitTargetKeyIT {
             sql.executeUpdate("UPDATE ORDERS SET ID=3, ORDER_NO=103 WHERE ID=1");
             Await.until("both target rows move through the root handover without replacement", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
-                return rows.countDocuments(new Document("_id", "a").append("ID", 3).append("ORDER_NO", 103)) == 1
-                        && peer.countDocuments(new Document("_id", "original").append("ID", 3).append("ORDER_NO", 103)) == 1;
+                return rows.countDocuments(new Document("_id", "a").append("ID", 3).append(number, 103)) == 1
+                        && peer.countDocuments(new Document("_id", "original").append("ID", 3).append(number, 103)) == 1;
             }, () -> control.pipelineStatus(PIPELINE).toString());
             assertThat(rows.countDocuments()).isEqualTo(2);
             assertThat(peer.countDocuments()).isEqualTo(2);
+            if (projected) {
+                sql.executeUpdate("UPDATE ORDERS SET ACTIVE=0, ORDER_NO=104 WHERE ID=3");
+                Await.until("filter exit retracts the last visible number from both targets", BOUND, () -> {
+                    assertThat(control.failure(PIPELINE)).isEmpty();
+                    return rows.countDocuments() == 1 && peer.countDocuments() == 1
+                            && rows.countDocuments(new Document("_id", "b")) == 1
+                            && peer.countDocuments(new Document("ID", 2)) == 1;
+                }, () -> control.pipelineStatus(PIPELINE).toString());
+                sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=105 WHERE ID=3");
+                sql.executeUpdate("UPDATE ORDERS SET ACTIVE=1, ORDER_NO=106 WHERE ID=3");
+                var visible = new Document("ID", 3).append(number, 106);
+                Await.until("re-entry inserts only the newly visible order", BOUND, () -> {
+                    assertThat(control.failure(PIPELINE)).isEmpty();
+                    return rows.countDocuments(visible) == 1 && peer.countDocuments(visible) == 1
+                            && rows.countDocuments() == 2 && peer.countDocuments() == 2;
+                }, () -> control.pipelineStatus(PIPELINE).toString());
+            }
             stopAndSettle(control);
             sql.executeUpdate("DELETE FROM ORDERS WHERE ID=3");
             control.lifecycle(PIPELINE, LifecycleVerb.START);
@@ -563,9 +603,9 @@ class ExplicitTargetKeyIT {
                 assertThat(control.failure(PIPELINE)).isEmpty();
                 return rows.countDocuments() == 1 && peer.countDocuments() == 1;
             }, () -> control.pipelineStatus(PIPELINE).toString());
-            assertThat(rows.countDocuments(new Document("_id", "b").append("TENANT", 20).append("ORDER_NO", 100)
+            assertThat(rows.countDocuments(new Document("_id", "b").append("TENANT", 20).append(number, 100)
                     .append("items.ITEM_ID", 6))).isOne();
-            assertThat(peer.countDocuments(new Document("ID", 2).append("ORDER_NO", 100))).isOne();
+            assertThat(peer.countDocuments(new Document("ID", 2).append(number, 100))).isOne();
             stopAndSettle(control);
         }
     }

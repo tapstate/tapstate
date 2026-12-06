@@ -410,11 +410,24 @@ public final class PipelineDagBuilder {
         ChainAxes axes = frontier == null ? null : frontier.axes();
         List<SinkNode> logicalSinks = guardPeerClears(sinkNodes(pipeline, bindings), shape);
         var selected = selectedPaths(pipeline, bindings, logicalSinks, rawSources, shape, trace);
+        var assembledStages = new HashMap<String, String>();
+        if (bindings.nest() != null) {
+            bindings.nest().compiledPlan().ifPresent(plan -> plan.steps().forEach((id, nest) ->
+                    nest.stages().forEach(stage -> assembledStages.put(stage.node(), id))));
+        }
 
 
         if (pipeline.transforms() != null) {
             for (Step step : pipeline.transforms()) {
                 if (selected.replaced().contains(step.id())) continue;
+                String assembly = assembledStages.get(step.id());
+                if (assembly != null) {
+                    var producer = byKey.get(assembly);
+                    byKey.put(step.id(), producer);
+                    drawn.add(step.id(), producer.getName());
+                    if (chains != null) chains.derived(step.id(), List.of(assembly));
+                    continue;
+                }
                 TransformBody.Nest nest = nestOf(step);
                 if (nest != null) {
                     Step.Inline inline = (Step.Inline) step;
@@ -711,9 +724,8 @@ public final class PipelineDagBuilder {
             // An assembled document carries its own old image. Coordinate it at the physical
             // table dispatcher after assembly, never by applying the sink key to a child row.
             if (chains == null || sink.upstream().size() != 1 || targets.size() != 1
-                    || !targets.containsKey(sink.upstream().getFirst())
-                    || !targets.get(sink.upstream().getFirst()).explicitMatchFields()
-                    || chains.assembledOutputs(sink.upstream()).isEmpty()) return null;
+                    || !targets.values().iterator().next().explicitMatchFields()
+                    || !chains.assembledOutputs(sink.upstream()).keySet().equals(targets.keySet())) return null;
         }
         if (targets.values().stream().map(SinkTarget::table).distinct().count() == targets.size()) {
             return new SourcePreflightStart.Target(sink.name(), targets, preparation, sink.group());

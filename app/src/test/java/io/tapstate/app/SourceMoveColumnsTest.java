@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.tapstate.core.dsl.NodeModelEvidence;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
@@ -28,6 +29,27 @@ import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class SourceMoveColumnsTest {
+    @Test
+    void nestChecksRenamedKeysAndUniqueIndexesOnTheirSourceColumns() {
+        var table = new TargetTable("orders", List.of(new TargetField("id", "bigint", true)),
+                List.of(new TargetIndex(List.of("number"), true)));
+        var evidence = new NodeModelEvidence(Map.of(
+                "id", rootField("row_id"), "number", rootField("order_no"), "customer", rootField("owner")),
+                List.of(), null);
+        var guarded = List.copyOf(SourceMoveColumns.nestRootColumns(table, List.of("customer"), evidence));
+        assertThat(guarded).containsExactlyInAnyOrder("row_id", "order_no", "owner");
+        var before = Map.<String, Object>of("row_id", 1, "order_no", 42, "owner", 8, "label", "old");
+        assertThat(ScopedKeyMoveGuard.mayMove(Envelope.update(1, "orders", before,
+                Map.of("row_id", 1, "order_no", 42, "owner", 8, "label", "new"), null), guarded)).isFalse();
+        assertThat(ScopedKeyMoveGuard.mayMove(Envelope.update(2, "orders", before,
+                Map.of("row_id", 1, "order_no", 43, "owner", 8, "label", "old"), null), guarded)).isTrue();
+    }
+
+    private static NodeModelEvidence.Field rootField(String name) {
+        return new NodeModelEvidence.Field(null, NodeModelEvidence.Nullability.NON_NULL,
+                NodeModelEvidence.Presence.REQUIRED, new NodeModelEvidence.Origin("db", "orders", name));
+    }
+
     @Test
     void aDirectCopyGuardsIsolatedUniqueValueChangesAndLeavesOrdinaryUpdatesUnarmed() {
         var model = new TargetTable("orders", List.of(new TargetField("id", "bigint", true),

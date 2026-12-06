@@ -62,10 +62,9 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
     record Change(NestOutputHistory next, Envelope row) {}
 
     /** Direct destinations share the assembled row. Preserve the union of their previous key images. */
-    Change emit(Envelope document) {
+    Change emit(Envelope document, boolean visible) {
         var before = new LinkedHashMap<String, Object>();
         var next = new LinkedHashMap<OutputTarget, Last>();
-        boolean visible = document.after() != null;
         for (var entry : outputs.entrySet()) {
             var target = entry.getKey();
             var last = entry.getValue();
@@ -78,6 +77,7 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
         var history = new NestOutputHistory(VERSION, next);
         if (before.isEmpty()) return new Change(history, visible ? document : null);
         return new Change(history, new Envelope(visible ? Op.UPDATE : Op.DELETE, document.ts(), document.src(),
-                before, document.after(), document.schema(), document.positions(), document.removed()));
+                before, visible ? document.after() : null, document.schema(), document.positions(),
+                visible ? document.removed() : null));
     }
 }

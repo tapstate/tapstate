@@ -18,6 +18,7 @@ import io.tapstate.runtime.engine.ChainAxes;
 import io.tapstate.runtime.engine.LevelBounds;
 import io.tapstate.runtime.engine.ReplayFloor;
 import io.tapstate.runtime.engine.SettledPositions;
+import io.tapstate.spi.transform.TransformPort;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -644,6 +645,16 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     private NestOutputHistory initialOutputs;
+    private final List<TransformPort> outputStages = new ArrayList<>();
+
+    AssemblerProcessor withOutputStages(List<NestBinding.OutputStage> stages) {
+        for (var stage : stages) outputStages.add(stage.factory().get());
+        return this;
+    }
+
+    @Override public void close() {
+        outputStages.forEach(TransformPort::close);
+    }
 
     AssemblerProcessor withOutputTargets(List<NestBinding.OutputTarget> targets) {
         if (!targets.isEmpty()) initialOutputs = NestOutputHistory.fresh(targets);
@@ -666,7 +677,20 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private Envelope recordOutput(RootAssembly assembly, Envelope document) {
         if (initialOutputs == null) return document;
-        var change = history(assembly).emit(document);
+        // Evaluate the same Map/Filter ports once, on the complete new document. Visibility
+        // of the previous output comes from the history, including for a root-only delete.
+        boolean visible = document.after() != null;
+        if (visible) {
+            for (var port : outputStages) {
+                var rows = port.transform(document);
+                if (rows.isEmpty()) {
+                    visible = false;
+                    break;
+                }
+                document = rows.getFirst();
+            }
+        }
+        var change = history(assembly).emit(document, visible);
         assembly.outputHistory(change.next());
         return change.row();
     }
@@ -754,6 +778,11 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                     return;
                 }
             }
+        } catch (RuntimeException failure) {
+            // A refused transfer may already have applied the incoming root to its working copy.
+            // Leave the uncommitted drain for replay instead of settling that partial document.
+            if (initialOutputs != null) touched.clear();
+            throw failure;
         } finally {
             // Never carry unused state across another edge, an idle callback, or a failed drain.
             prefetchedRoots.clear();
@@ -1526,6 +1555,12 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     private void handleRoot(NestInbound edge, boolean departure, Envelope event, Map<String, Object> row, SourceOrder order,
             Map<Object, Touched> touched) {
         List<Object> key = NestKeys.stateKeyOf(row, vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
+        if (initialOutputs != null && !edge.tracksKeyChanges() && event.op() == Op.UPDATE) {
+            // A business-key edit can use local history. A structural move needs the old owner's ticket.
+            NestKeys.requireEarlierColumns(edge, event, vertex.partitionKey());
+            if (!key.equals(NestKeys.stateKeyOf(event.before(), vertex.partitionKey(), vertex.mapName(),
+                    event.src(), "root identity"))) throw RootMoveAcks.unconfirmed(vertex);
+        }
         Map<String, Object> was = NestKeys.replacedRow(edge, event);
         List<Object> leaving = was == null ? null : NestKeys.stateKeyOf(was, vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
         boolean movedKey = leaving != null && !leaving.equals(key);
@@ -1963,7 +1998,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         stopWaitingForReference(key);
         Map<String, ChainPosition> unsent = document.assembly.lowestUnsentByChain();
         if (mayGoOutNow(key, unsent)) {
-            writes.emit(recordOutput(document.assembly, emission));
+            var output = recordOutput(document.assembly, emission);
+            if (output == null) SettledPositions.fold(settledAhead, emission.positions());
+            else writes.emit(output);
             rememberOutputReferences(document.assembly, resolved);
             documentSent(key, document.assembly);
         } else {
@@ -2325,7 +2362,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         stopWaitingForReference(entry.getKey());
         Envelope emission = outputDocument(window.ts, outputStream, assembly, slots, rendered.get());
-        outgoing.add(recordOutput(assembly, emission));
+        var output = recordOutput(assembly, emission);
+        if (output == null) SettledPositions.fold(settledAhead, emission.positions());
+        else outgoing.add(output);
         rememberOutputReferences(assembly, references);
         documentSent(entry.getKey(), assembly);
         Touched document = new Touched(assembly, false);

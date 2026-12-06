@@ -444,8 +444,9 @@ final class StoreBackedDagSource implements DagSource {
     /** Refuse an explicit key before capture or model recording can start under an inferred key. */
     private record MatchTarget(String node, String table) {}
 
-    private record VerifiedMatchPlan(Map<String, TargetTable> streams, Map<MatchTarget, String> origins) {
-        static final VerifiedMatchPlan EMPTY = new VerifiedMatchPlan(Map.of(), Map.of());
+    private record VerifiedMatchPlan(Map<String, TargetTable> streams, Map<MatchTarget, String> origins,
+            Set<String> sourceColumns) {
+        static final VerifiedMatchPlan EMPTY = new VerifiedMatchPlan(Map.of(), Map.of(), Set.of());
 
         Map<String, TargetTable> bind(String node, Map<String, TargetTable> tables) {
             if (origins.isEmpty()) return tables;
@@ -499,6 +500,16 @@ final class StoreBackedDagSource implements DagSource {
         return serve.sync().stream().allMatch(element -> onFullLoad(element.onFullLoad()) == OnFullLoad.CLEAR);
     }
 
+    private static boolean replayableNestOutput(TransformBody body) {
+        return switch (body) {
+            case TransformBody.Filter filter -> RowExpressions.supportsImageReplay(filter.expr());
+            case TransformBody.MapProjection map -> map.softDelete() == null && map.fields().values().stream()
+                    .noneMatch(rule -> rule instanceof FieldRule.Computed computed
+                            && !RowExpressions.supportsImageReplay(computed.celExpr()));
+            default -> false;
+        };
+    }
+
     private boolean supportsSelectedKeys(PipelineResource pipeline, ServeBlock.Inline serve) {
         if (pipeline.view() != null || pipeline.sources().stream()
                 .anyMatch(ref -> !(ref instanceof io.tapstate.core.model.SourceRef.Spec))) return false;
@@ -511,14 +522,25 @@ final class StoreBackedDagSource implements DagSource {
             String connector = StoredArtifacts.requireSource(artifacts(), element.source()).connector();
             if (!Set.of("mongodb", "mongodb-atlas").contains(connector)) return false;
         }
-        if (pipeline.transforms() != null && pipeline.transforms().size() == 1
+        if (pipeline.transforms() != null && !pipeline.transforms().isEmpty()
                 && pipeline.transforms().getFirst() instanceof Step.Inline step
                 && step.body() instanceof TransformBody.Nest nest) {
+            String previous = step.id();
+            for (int i = 1; i < pipeline.transforms().size(); i++) {
+                var next = pipeline.transforms().get(i);
+                if (!(next instanceof Step.Inline inline) || !(inline.from() instanceof FromClause.Flow input)
+                        || !input.refs().equals(List.of(FromRef.literal(previous)))
+                        || !replayableNestOutput(inline.body())) {
+                    return false;
+                }
+                previous = next.id();
+            }
             // A shared assembly can publish a single before image when every destination
             // consumes the same visible document. CDC-only starts have no initial output proof.
-            return nest.root().embed() != null && !nest.root().embed().isEmpty()
+            return !"append".equalsIgnoreCase(nest.root().mode())
+                    && nest.root().embed() != null && !nest.root().embed().isEmpty()
                     && (pipeline.settings() == null || pipeline.settings().readMode() != ReadMode.CDC_ONLY)
-                    && serve.from() instanceof FromClause.Flow flow && flow.refs().equals(List.of(FromRef.literal(step.id())))
+                    && serve.from() instanceof FromClause.Flow flow && flow.refs().equals(List.of(FromRef.literal(previous)))
                     && serve.sync().stream().allMatch(SyncElement::hasMatchFields);
         }
         if (pipeline.sources().size() != 1) return false;
@@ -1005,6 +1027,9 @@ final class StoreBackedDagSource implements DagSource {
         var selected = serve.sync().stream().filter(SyncElement::hasMatchFields).toList();
         if (selected.isEmpty()) return VerifiedMatchPlan.EMPTY;
         var origins = new LinkedHashMap<MatchTarget, String>();
+        var sourceColumns = new LinkedHashSet<String>();
+        boolean nested = inlined.transforms() != null && !inlined.transforms().isEmpty()
+                && inlined.transforms().getFirst() instanceof Step.Inline step && step.body() instanceof TransformBody.Nest;
         var resources = new HashMap<String, String>();
         inlined.sources().forEach(ref -> resources.put(ref.binding(), ref.id()));
         String firstNode = syncNodeId(selected.getFirst());
@@ -1073,6 +1098,7 @@ final class StoreBackedDagSource implements DagSource {
                     throw unverifiedSelection(pipeline.id(), node, table);
                 }
                 origins.put(new MatchTarget(node, table), hash);
+                if (nested) sourceColumns.addAll(SourceMoveColumns.nestRootColumns(producer.table(), ordered, evidence));
                 verified.putIfAbsent(stream, producer.table());
             }
             if (!unmatched.isEmpty()) throw new TapstateException(ActuationError.SYNC_MATCH_TABLE_UNKNOWN,
@@ -1081,7 +1107,7 @@ final class StoreBackedDagSource implements DagSource {
                 throw unverifiedSelection(pipeline.id(), node, remaining.keySet().iterator().next());
             }
         }
-        return new VerifiedMatchPlan(Map.copyOf(verified), Map.copyOf(origins));
+        return new VerifiedMatchPlan(Map.copyOf(verified), Map.copyOf(origins), Set.copyOf(sourceColumns));
     }
 
     private static String matchOriginHash(String node, String table, List<String> ordered,
@@ -2937,9 +2963,7 @@ final class StoreBackedDagSource implements DagSource {
         var nest = (TransformBody.Nest) step.body();
         var compiled = steps.get(step.id());
         var model = verified.streams().get(step.id());
-        var conflicts = new LinkedHashSet<>(model.writeKey());
-        model.indexes().stream().filter(io.tapstate.spi.sink.TargetIndex::unique)
-                .forEach(index -> conflicts.addAll(index.fields()));
+        var conflicts = SourceMoveColumns.nestConflicts(model);
         var outputs = new ArrayList<NestBinding.OutputTarget>();
         var serve = (ServeBlock.Inline) pipeline.serve();
         for (var sync : serve.sync()) {
@@ -2948,17 +2972,18 @@ final class StoreBackedDagSource implements DagSource {
             var key = sync.matchFieldsForTable(table).orElseThrow();
             String origin = Objects.requireNonNull(verified.origins().get(new MatchTarget(node, table)));
             var plan = CanonicalHash.ofText(JsonWriter.write(List.of("nest-output-v1", sync.source(), origin, key)));
-            outputs.add(new NestBinding.OutputTarget(node, table, plan, key, List.copyOf(conflicts)));
+            outputs.add(new NestBinding.OutputTarget(node, table, plan, key, conflicts));
         }
         if (streaming) {
             var root = ((FromClause.Aliases) step.from()).aliases().get(nest.root().from());
             for (var source : producers.apply(root)) {
                 var columns = moveColumns.computeIfAbsent(source, ignored -> new LinkedHashSet<>());
-                outputs.forEach(target -> columns.addAll(target.key()));
-                columns.addAll(conflicts);
+                columns.addAll(verified.sourceColumns());
             }
         }
-        return Map.of(step.id(), new NestBinding.CompiledStep(compiled.topology(), compiled.settings(), outputs));
+        var stages = pipeline.transforms().stream().skip(1)
+                .map(stage -> new NestBinding.OutputStage(stage.id(), transformPort(stage, List.of()))).toList();
+        return Map.of(step.id(), new NestBinding.CompiledStep(compiled.topology(), compiled.settings(), outputs, stages));
     }
 
     /**
