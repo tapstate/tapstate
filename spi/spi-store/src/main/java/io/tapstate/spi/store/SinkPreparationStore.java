@@ -65,8 +65,19 @@ public interface SinkPreparationStore {
                 throw new IllegalArgumentException("target preparation requires one original view or sync node and table");
         }
     }
-    record Input(Key key,String modelHash,OnFullLoad policy,boolean fullLoad) {
+    /** An empty selection is the original inferred-key contract. The physical model hash stays independent. */
+    record Input(Key key, String modelHash, OnFullLoad policy, boolean fullLoad, List<String> matchFields) {
+        public Input(Key key, String modelHash, OnFullLoad policy, boolean fullLoad) {
+            this(key, modelHash, policy, fullLoad, List.of());
+        }
+
         public Input {
+            matchFields = List.copyOf(matchFields);
+            if (!matchFields.isEmpty() && (key.purpose() != PipelineNode.Purpose.SYNC
+                    || matchFields.stream().anyMatch(String::isBlank)
+                    || new HashSet<>(matchFields).size() != matchFields.size())) {
+                throw new IllegalArgumentException("invalid ordered sync match fields");
+            }
             Objects.requireNonNull(key,"key"); Objects.requireNonNull(policy,"policy");
             if (modelHash == null || !modelHash.matches("[0-9a-f]{64}")) throw new IllegalArgumentException("target preparation requires a complete model hash");
         }

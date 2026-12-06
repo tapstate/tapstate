@@ -140,6 +140,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         if (!held.operationId().equals(control.getString(PREPARATION_ID))
                 || !manifest.contains(input(original))
                 || !original.key().equals(candidate.input().key())
+                || !original.matchFields().equals(candidate.input().matchFields())
                 || original.policy() != candidate.input().policy()
                 || original.fullLoad() != candidate.input().fullLoad()) throw rebuild(access.scope);
         var body = storedModel(raw);
@@ -713,10 +714,14 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
     }
 
     private static Document input(Input value) {
-        return new Document("key", id(value.key()))
+        var encoded = new Document("key", id(value.key()))
                 .append("modelHash", value.modelHash())
                 .append("policy", value.policy().yaml())
                 .append("fullLoad", value.fullLoad());
+        if (!value.matchFields().isEmpty()) {
+            encoded.append("matchFields", value.matchFields().stream().map(OperatorStateText::encode).toList());
+        }
+        return encoded;
     }
 
     private static Input decodeInput(Document value) {
@@ -745,7 +750,10 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                                 OperatorStateText.decode(key.getString(TARGET))),
                         value.getString("modelHash"),
                         policy,
-                        full);
+                        full,
+                        value.containsKey("matchFields")
+                                ? value.getList("matchFields", String.class).stream().map(OperatorStateText::decode).toList()
+                                : List.of());
         if (!input(result).equals(value)) throw unreadable();
         return result;
     }

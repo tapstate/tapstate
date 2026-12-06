@@ -172,6 +172,32 @@ class MongoSinkPreparationStoreIT {
             var before=f.snapshot();assertCode(() -> store.prepareTargets(List.of(changed)),IoError.PIPELINE_STATE_REBUILD_REQUIRED);assertThat(f.snapshot()).isEqualTo(before);
         });
     }
+    @Test void matchingFieldsAreCheckedAcrossTheWholeRosterBeforeChangingAnyReceipt() {
+        withFixture(f -> {
+            var store = f.store();
+            var orders = f.input("orders");
+            var peer = f.input("returns");
+            var selected = new SinkPreparationStore.Input(orders.key(), orders.modelHash(), orders.policy(),
+                    orders.fullLoad(), List.of("tenant", "number"));
+            store.prepareTargets(List.of(selected, peer));
+            store.complete(store.begin(selected), new SinkPreparationStore.Result(false));
+            store.complete(store.begin(peer), new SinkPreparationStore.Result(true));
+            var reopened = f.store();
+            reopened.prepareTargets(List.of(peer, selected));
+            assertThat(reopened.load(selected).input().matchFields()).containsExactly("tenant", "number");
+            assertThat(reopened.load(peer).input().matchFields()).isEmpty();
+            var before = f.snapshot();
+            var reordered = new SinkPreparationStore.Input(orders.key(), orders.modelHash(), orders.policy(),
+                    orders.fullLoad(), List.of("number", "tenant"));
+            var enabled = new SinkPreparationStore.Input(peer.key(), peer.modelHash(), peer.policy(),
+                    peer.fullLoad(), List.of("number"));
+            for (var change : List.of(List.of(peer, reordered), List.of(peer, orders), List.of(selected, enabled))) {
+                assertCode(() -> reopened.prepareTargets(change), IoError.PIPELINE_STATE_REBUILD_REQUIRED);
+                assertThat(f.snapshot()).isEqualTo(before);
+            }
+        });
+    }
+
     @Test void unlistedAndDifferentlyOrderedDuplicateScopeRowsRefuseManifestReplay() {
         withFixture(f -> {
             var input=f.input("orders");var store=f.store();store.prepareTargets(List.of(input));var extra=f.rows().find().first();

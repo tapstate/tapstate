@@ -89,7 +89,8 @@ public final class PdkSinkPreparations {
             OnFullLoad policy,boolean fullLoad,TargetTable target) {
         if(!scope.pipelineId().equals(node.pipelineId()))throw new IllegalArgumentException("sink node belongs to another Pipeline");
         return new SinkPreparationStore.Input(new SinkPreparationStore.Key(scope,purpose,node.nodeId(),target.name()),modelHash(target),
-                io.tapstate.core.model.OnFullLoad.valueOf(policy.name()),fullLoad);
+                io.tapstate.core.model.OnFullLoad.valueOf(policy.name()), fullLoad,
+                target.matchFields() == null ? java.util.List.of() : target.matchFields());
     }
     /** The original encoding and hash are shared with storage without an adapter dependency. */
     public static io.tapstate.core.common.PreparedTargetModel model(TargetTable target) {
