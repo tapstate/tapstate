@@ -336,6 +336,43 @@ class MongoCacheDerivedSchemaStoreIT {
         });
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void legacyProgressCannotArriveAfterReplacementOrRetirement(boolean retire) {
+        withFixture(f -> {
+            var store = new MongoDraftModelStore(f.client, f.rows());
+            var first = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            var next = new Refresh(2, UUID.randomUUID(), "b".repeat(64));
+            var queued = new Progress(new Output("target", "archive", "orders"), "e".repeat(64),
+                    UUID.randomUUID(), Phase.QUEUED, null, null, null);
+            assertThat(store.begin("orders", null, first)).isTrue();
+            var changed = new java.util.concurrent.atomic.AtomicBoolean();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    // Interleave the edit immediately before the worker's first write.
+                    if ((event.getCommandName().equals("update") || event.getCommandName().equalsIgnoreCase("findAndModify"))
+                            && changed.compareAndSet(false, true)) {
+                        if (retire) store.retire("orders", 1);
+                        else store.begin("orders", first, next);
+                        store.pruneProgress("orders");
+                    }
+                }
+            };
+            try (var observed = client(listener)) {
+                var rows = observed.getDatabase(f.database.getName()).getCollection(f.rows().getNamespace().getCollectionName());
+                var worker = new MongoDraftModelStore(observed, rows);
+                boolean written = worker.recordProgress("orders", first, null, queued);
+                assertThat(changed).isTrue();
+                assertThat(store.current("orders")).contains(retire ? Refresh.retired(1) : next);
+                assertThat(written).isFalse();
+                assertThat(f.rows().countDocuments(new Document("_id.kind", "editProgress"))).isZero();
+                if (retire) assertThat(store.begin("orders", Refresh.retired(1), next)).isTrue();
+                assertThat(worker.recordProgress("orders", next, null, queued)).isTrue();
+                assertThat(store.progress("orders", next, Set.of())).containsExactly(queued);
+            }
+        });
+    }
+
     @Test void reusedReadyClaimSurvivesCleanupOfItsOriginalRevision() {
         withFixture(f -> {
             var store = f.domain.draftModels(BUSINESS, ACTIVE);
