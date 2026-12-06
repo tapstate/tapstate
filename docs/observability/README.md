@@ -493,8 +493,11 @@ Use distinct collection names or specify distinct databases for collections
 with the same name. This check also covers a peer using its inferred key.
 
 `TS0480050` identifies the sync node and final table whose match fields could
-not be verified. Startup checks the whole target list before opening writers. Adding,
-removing or reordering fields can change which document an update will find.
+not be verified. Adding, removing or reordering fields can change which
+document an update will find. On restart, Tapstate checks each retained
+table's effective selection before opening source capture. If one table
+fails this check, the pipeline keeps its previous capture position and
+writer progress for all tables.
 
 If the original state is still available, stop the pipeline with `--keep-state`, restore
 the previous selection and publish it, then start the pipeline. Check both

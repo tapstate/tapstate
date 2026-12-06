@@ -111,15 +111,23 @@ final class NativePipelineRecovery {
             requireAvailable();
             pass.requirePipeline(id);
             var original = pass.claim();
-            var retained = captures.retainedPlanningModels(pass, snapshot, models,
-                    guard -> preparer.verifyRetainedSourcesAndCheckSinkModels(scope, inputs, original, guard));
+            var targets = new ArrayList<SinkPreparationStore.Input>();
+            var retained = captures.retainedPlanningModels(pass, snapshot, models, guard -> {
+                var sinks = preparer.verifyRetainedSourcesAndInspectSinks(scope, inputs, original, guard);
+                targets.addAll(sinks.targets());
+                return sinks.hasPreparedModels();
+            });
             requireAvailable();
             if (!retireCovered(pass)) throw PipelineKeyMoveWindows.unresolved(id);
+            requireOriginalMatchFields(pipeline, targets);
             return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained);
         }
-        preparer.verifyRetainedSources(scope, inputs);
+        // A completed cache recovery keeps its pinned connectors across later ordinary restarts.
+        var recovered = preparer.verifyRetainedSourcesAndInspectSinks(scope, inputs, pass.claim(),
+                () -> pass.requirePipeline(id));
         if (!retireCovered(pass)) throw PipelineKeyMoveWindows.unresolved(id);
         if(!summary.orElseThrow().targetScope().equals(scope))throw fenced();
+        requireOriginalMatchFields(pipeline, recovered.targets());
         var contexts=new LinkedHashMap<String,SourceResource>();
         var nodeConfigs=new LinkedHashMap<String,Map<String,Object>>();
         for(var ref:pipeline.sources()) {
@@ -153,6 +161,27 @@ final class NativePipelineRecovery {
         pass.requirePipeline(id);
         return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.copyOf(hashes), models);
     }
+
+    // Opening a capture replaces its writer evidence. Check the frozen roster before that happens,
+    // then let the normal preparation transaction verify the complete physical plan again.
+    static void requireOriginalMatchFields(PipelineResource pipeline, List<SinkPreparationStore.Input> targets) {
+        if (targets.isEmpty()) return;
+        var writers = new HashMap<String, SyncElement>();
+        if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null) {
+            for (var sync : serve.sync()) writers.put(PipelineConnectorNodes.syncNodeId(sync), sync);
+        }
+        for (var original : targets) {
+            var key = original.key();
+            if (key.purpose() != PipelineNode.Purpose.SYNC) continue;
+            var sync = writers.get(key.nodeId());
+            var fields = sync == null ? List.<String>of() : sync.matchFieldsForTable(key.target()).orElse(List.of());
+            if (!original.matchFields().equals(fields)) {
+                throw new TapstateException(IoError.SYNC_MATCH_CHANGE_UNVERIFIED,
+                        Map.of("pipeline", pipeline.id(), "node", key.nodeId(), "table", key.target()), null);
+            }
+        }
+    }
+
     private ConnectorProvisioner fixed(Map<String,String> hashes) {
         var captured=Map.copyOf(hashes);
         return new ConnectorProvisioner() {

@@ -596,7 +596,9 @@ class MongoSinkPreparationStoreIT {
                 var sinks = new MongoSinkPreparationStore(new MongoCachePipelineAccess(client, database, f.scope, f.fence, ACTIVE));
                 assertThat(sinks.hasPreparedModels()).isTrue();
                 commands.clear();
-                assertThat(preparations.verifySourcesAndCheckSinkModels(f.scope, inputs, f.fence, ACTIVE)).isTrue();
+                var retained = preparations.verifySourcesAndInspectSinks(f.scope, inputs, f.fence, ACTIVE);
+                assertThat(retained.hasPreparedModels()).isTrue();
+                assertThat(retained.targets()).containsExactlyInAnyOrder(plain, model.input());
                 assertThat(commands.stream().filter(e -> finds(e, "sink_preparations"))).hasSize(1);
 
                 f.rows().deleteOne(new Document("_id", modelId));

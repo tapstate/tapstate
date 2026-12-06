@@ -303,6 +303,8 @@ class ExplicitTargetKeyIT {
                     assertThat(original).extracting(receipt ->
                             receipt.get("input", Document.class).getList("matchFields", String.class).size())
                             .containsExactlyInAnyOrderElementsOf(shared ? List.of(2, 1) : List.of(2));
+                    var progress = sourceProgress(storage, shared);
+                    assertThat(progress).isNotNull();
                     var originalPipeline = workspace.get("orders.tap.yml");
                     // Only RETURNS uses the default. Its refusal must also hold back ORDERS.
                     workspace.put("orders.tap.yml", originalPipeline.replace(shared ? "[REF_NO]" : "[TENANT, ORDER_NO]", "[ID]"));
@@ -316,6 +318,9 @@ class ExplicitTargetKeyIT {
                     assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED.code());
                     assertThat(failure.params()).containsEntry("pipeline", PIPELINE)
                             .containsEntry("table", shared ? "live_RETURNS" : "live_ORDERS");
+                    // Keep opaque source offsets out of assertion output.
+                    assertThat(progress.equals(sourceProgress(storage, shared)))
+                            .as("original capture and writer progress").isTrue();
                     assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
                     if (shared) assertThat(returns.find().into(new ArrayList<>())).containsExactly(
                             new Document("_id", "r").append("ID", 7L).append("REF_NO", 43L));
@@ -376,6 +381,16 @@ class ExplicitTargetKeyIT {
                     }
                 }
             }
+        }
+    }
+
+    private static Document sourceProgress(PreparedNativeStore storage, boolean shared) {
+        try (var documents = new NativeSrsDocuments(storage)) {
+            if (!shared) return documents.directChannel(PIPELINE, "mysql_orders");
+            var member = documents.pipelineMembership(PIPELINE, "mysql_orders");
+            assertThat(member).isNotNull();
+            var key = member.get("_id", Document.class);
+            return documents.consumerOffset(key.getString("chain"), key.getString("consumer"));
         }
     }
 

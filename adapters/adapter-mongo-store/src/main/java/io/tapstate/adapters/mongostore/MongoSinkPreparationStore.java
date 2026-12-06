@@ -216,24 +216,24 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
     @Override
     public boolean hasPreparedModels() {
         return access.metadataTransaction(SystemCollections.CACHE_SINK_PREPARATIONS, false,
-                session -> hasPreparedModels(session, claim(session), false));
+                session -> inspectSinks(session, claim(session), false).hasPreparedModels());
     }
 
-    boolean hasPreparedModels(ClientSession session, Document preparedClaim) {
-        return hasPreparedModels(session, requireClaimScope(preparedClaim), true);
+    PipelineCachePreparations.RetainedSinks retainedSinks(ClientSession session, Document preparedClaim) {
+        return inspectSinks(session, requireClaimScope(preparedClaim), true);
     }
 
-    private boolean hasPreparedModels(ClientSession session, Document claim, boolean reuseRows) {
-        var control = marker(claim);
-        if (control.get(TARGETS) == null) return false;
-        var manifest = documents(control.get(TARGETS));
-        var rows = verifyClosure(session, manifest, control.getString(PREPARATION_ID));
-        for (var input : manifest) {
-            var key = decodeInput(input).key();
+    private PipelineCachePreparations.RetainedSinks inspectSinks(ClientSession session, Document claim, boolean reuseRows) {
+        var targets = new ArrayList<Input>();
+        var control = marker(claim, targets);
+        if (control.get(TARGETS) == null) return new PipelineCachePreparations.RetainedSinks(false, targets);
+        var rows = verifyClosure(session, documents(control.get(TARGETS)), control.getString(PREPARATION_ID));
+        for (var input : targets) {
+            var key = input.key();
             var raw = originalRow(session, key, reuseRows ? rows.get(key) : null);
-            if (storedModel(raw).isPresent()) return true;
+            if (storedModel(raw).isPresent()) return new PipelineCachePreparations.RetainedSinks(true, targets);
         }
-        return false;
+        return new PipelineCachePreparations.RetainedSinks(false, targets);
     }
 
     private static boolean sameBsonId(Document expected, Document actual) {
@@ -731,6 +731,10 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
     }
 
     private Document marker(Document claim) {
+        return marker(claim, null);
+    }
+
+    private Document marker(Document claim, List<Input> targets) {
         try {
             if (!(claim.get("pipelinePreparation") instanceof Document prepared)
                     || !(claim.get(SINK_PREPARATIONS) instanceof Document marker)
@@ -748,6 +752,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                     if (!(value instanceof Document encoded)) throw rebuild(access.scope);
                     var input = decodeInput(encoded);
                     requireScope(input);
+                    if (targets != null) targets.add(input);
                     String key = id(input.key()).toJson();
                     if (previous != null && previous.compareTo(key) >= 0)
                         throw rebuild(access.scope);

@@ -4,6 +4,8 @@ import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.model.OnFullLoad;
+import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.runtime.engine.Engine;
@@ -28,7 +30,7 @@ class NativeRetainedSelectionGuardTest {
                     call.<PipelineCaptureCoordinator.RetainedStartCheck>getArgument(3).hasPreparedModels(() -> {});
                     return f.models;
                 });
-        doThrow(f.denied).when(f.preparer).verifyRetainedSourcesAndCheckSinkModels(eq(f.scope), eq(f.inputs),
+        doThrow(f.denied).when(f.preparer).verifyRetainedSourcesAndInspectSinks(eq(f.scope), eq(f.inputs),
                 eq(f.fence), any());
         assertThatThrownBy(f::inspect).isSameAs(f.denied);
         verify(f.summaries).readForCaptureStartup("flow");
@@ -36,11 +38,45 @@ class NativeRetainedSelectionGuardTest {
         verify(f.configuration, never()).requiredNotes();
         verify(f.configuration, never()).keyMoveWindows();
 
-        doReturn(true).when(f.preparer).verifyRetainedSourcesAndCheckSinkModels(eq(f.scope), eq(f.inputs),
+        doReturn(new PipelineCachePreparations.RetainedSinks(true, List.of())).when(f.preparer).verifyRetainedSourcesAndInspectSinks(eq(f.scope), eq(f.inputs),
                 eq(f.fence), any());
         var inspection = f.inspect();
         assertThat(inspection.models()).isSameAs(f.models);
         assertThat(inspection.connectorHashes()).isEmpty();
+    }
+
+    @Test
+    void onlyTheEffectiveOrderedSelectionForEachFinalTableCanReuseTheOldCapture() {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 1);
+        var key = new SinkPreparationStore.Key(scope, PipelineNode.Purpose.SYNC, "sync_1", "live_orders");
+        var inferred = new SinkPreparationStore.Input(key, "a".repeat(64), OnFullLoad.APPEND, true);
+        var selected = new SinkPreparationStore.Input(key, inferred.modelHash(), inferred.policy(), true,
+                List.of("tenant", "number"));
+        var parser = new DslParser();
+        String template = """
+                version: tapstate/v1
+                kind: pipeline
+                id: flow
+                source: [{id: input, srs: false}]
+                serve:
+                  from: [orders]
+                  sync:
+                    - source: dest
+                      rename: { prefix: live_ }
+                      %s
+                """;
+        var legacy = (PipelineResource) parser.parse(template.formatted(""));
+        var override = (PipelineResource) parser.parse(template.formatted(
+                "match_fields: [id]\n      match_fields_by_table: { live_orders: [tenant, number] }"));
+        var reordered = (PipelineResource) parser.parse(template.formatted("match_fields: [number, tenant]"));
+        NativePipelineRecovery.requireOriginalMatchFields(legacy, List.of(inferred));
+        NativePipelineRecovery.requireOriginalMatchFields(override, List.of(selected));
+        for (var changed : List.of(legacy, reordered, override)) {
+            var old = changed == override ? inferred : selected;
+            assertThatThrownBy(() -> NativePipelineRecovery.requireOriginalMatchFields(changed, List.of(old)))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
+        }
     }
 
     @Test
@@ -69,13 +105,18 @@ class NativeRetainedSelectionGuardTest {
         when(notes.origin(any())).thenReturn(io.tapstate.adapters.pdk.ConnectorNoteOrigin.capture(
                 f.source.connector(), hash, f.source.config()));
         when(f.configuration.recoveryCommands()).thenReturn(mock(StorageRecoveryCommands.class));
-        doThrow(f.denied).when(f.preparer).verifyRetainedSources(f.scope, f.inputs);
+        var key = new SinkPreparationStore.Key(f.scope, PipelineNode.Purpose.SYNC, "dest", "orders");
+        var previous = new SinkPreparationStore.Input(key, hash, OnFullLoad.APPEND, true, List.of("number"));
+        doThrow(f.denied)
+                .doReturn(new PipelineCachePreparations.RetainedSinks(true, List.of(previous)))
+                .doReturn(new PipelineCachePreparations.RetainedSinks(false, List.of()))
+                .when(f.preparer).verifyRetainedSourcesAndInspectSinks(eq(f.scope), eq(f.inputs), eq(f.fence), any());
         assertThatThrownBy(f::inspect).isSameAs(f.denied);
+        assertThatThrownBy(f::inspect).isInstanceOfSatisfying(TapstateException.class, failure ->
+                assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
         verify(f.configuration, never()).requiredNotes();
-        doNothing().when(f.preparer).verifyRetainedSources(f.scope, f.inputs);
         assertThat(f.inspect().connectorHashes()).containsExactlyEntriesOf(Map.of(f.source.connector(), hash));
         verifyNoInteractions(f.captures);
-        verify(f.preparer, never()).verifyRetainedSourcesAndCheckSinkModels(any(), any(), any(), any());
     }
 
     private static final class Fixture {
