@@ -479,6 +479,61 @@ class DraftModelSaveRefreshIT {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"nodes", "edges", "duplicate"})
+    void invalidGraphFinishesWithoutRetryAndTheNextSaveCanRecover(String fault) throws Exception {
+        String database = "draft_invalid_" + fault;
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl(database),
+                null, Duration.ofSeconds(5), "draft-invalid-it"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, database + "_state");
+            var baseline = draft(1, "orders");
+            var nodes = new java.util.ArrayList<>(baseline.graph().nodes());
+            var edges = new java.util.ArrayList<>(baseline.graph().edges());
+            switch (fault) {
+                case "nodes" -> {
+                    while (nodes.size() < 513) nodes.add(new PipelineDraft.Node("n" + nodes.size(), "filter", null,
+                            null, Map.of("expr", "true"), Map.of()));
+                }
+                case "edges" -> {
+                    while (edges.size() < 2049) edges.add(new PipelineDraft.Edge("e" + edges.size(), "salesSource", "salesFilter"));
+                }
+                default -> nodes.add(nodes.getFirst());
+            }
+            var graph = new PipelineDraft.Graph(nodes, edges, baseline.graph().viewport());
+            var invalid = new PipelineDraft("sync", 1, 1, PipelineDraft.Mode.DAG, "sync", null, graph, null, null, null,
+                    null, baseline.createdAt(), baseline.updatedAt(), "author");
+            assertThat(store.drafts().create(invalid)).isEqualTo(PipelineDraftMutation.CREATED);
+            var planner = new DraftModelPlanner(store);
+            var refresh = new io.tapstate.control.core.DraftModelRefresh(store.draftModels(),
+                    draft -> planner.plan(draft, null), Clock.systemUTC());
+            var models = new io.tapstate.control.core.DraftNodeModels(store::draftModels, planner::plan);
+            var saved = store.drafts().get("sync").orElseThrow();
+            assertThat(refresh.refresh(saved)).isNull();
+            var generation = store.draftModels().current("sync").orElseThrow();
+            var selected = Set.of("salesTarget", "missing");
+            var view = store.draftModels().readNodes("sync", 1, selected, null).orElseThrow();
+            assertThat(view.manifestComplete()).isTrue();
+            if (!fault.equals("duplicate")) assertThat(view.progress()).isEmpty();
+            for (var answer : List.of(models.saved(saved, selected, "saved", "archive_sales"),
+                    models.candidate(saved, selected, "candidate", "archive_sales"))) {
+                assertThat(answer.outputs()).hasSize(2).allSatisfy(item -> {
+                    assertThat(item.phase()).isEqualTo(DraftModelStore.Phase.BLOCKED);
+                    assertThat(item.diagnostic()).isEqualTo(item.nodeId().equals("missing") ? "unknown-draft-node"
+                            : fault.equals("duplicate") ? "invalid-draft-graph" : "draft-graph-too-large");
+                });
+            }
+            assertThat(refresh.refresh(saved)).isNull();
+            assertThat(store.draftModels().current("sync")).contains(generation);
+            seed(store, "salesdb", List.of("orders"));
+            seed(store, "people", List.of("contacts"));
+            var repaired = draft(2, "orders");
+            assertThat(store.drafts().replace("sync", 1, repaired)).isEqualTo(PipelineDraftMutation.REPLACED);
+            assertThat(refresh.refresh(repaired)).isNull();
+            assertThat(awaitReady(store.draftModels(), 2)).hasSize(6);
+        }
+    }
+
     @Test void addingAnIndependentConfiguredInputOnTheSameConnectionReusesTheExistingBranch() throws Exception {
         try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("additional_input"),
                 null, Duration.ofSeconds(5), "additional-input"))) {
