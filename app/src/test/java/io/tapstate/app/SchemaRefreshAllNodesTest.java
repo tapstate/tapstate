@@ -247,6 +247,53 @@ class SchemaRefreshAllNodesTest {
                         assertThat(error.args()).containsEntry("table", "customers"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void changingAReusableServeChecksTheKeyAgainstEveryStoredConsumerBeforeWriting(boolean typed) {
+        var store = new InMemoryStorePort();
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var discovery = org.mockito.Mockito.spy(store.schemas());
+        var apply = new ApplyService(TapstateCatalog::load, store.artifacts(), audit, discovery,
+                PlanAdvisories.none(), new StoreBackedDerivedSchemas(store, audit));
+        var parser = new DslParser();
+        DRAFTS.subList(0, 2).forEach(draft -> store.artifacts().save(parser.parse(draft.content())));
+        discover(store, false);
+        String serve = """
+                version: tapstate/v1
+                kind: serve
+                id: shared_output
+                sync: [{id: out, source: views, rename: {prefix: live_}}]
+                """;
+        var original = parser.parse(serve);
+        store.artifacts().save(original);
+        String consumer = """
+                version: tapstate/v1
+                kind: pipeline
+                id: %s
+                source: orders_src
+                transforms:
+                  - {id: projected, from: orders_src.orders, type: map, fields: {number: "$%s"}}
+                serve: {use: shared_output, from: projected}
+                """;
+        store.artifacts().save(parser.parse(consumer.formatted("first", "id")));
+        store.artifacts().save(parser.parse(consumer.formatted("second", "secret")));
+        String changed = serve.replace("{prefix: live_}", "{prefix: live_}, match_fields: [number]");
+        Runnable publish = () -> {
+            if (typed) apply.replace("alice", parser.parse(changed), io.tapstate.core.model.canonical.CanonicalHash.of(original));
+            else apply.apply("alice", List.of(DRAFTS.get(1), new ArtifactDraft("serve", changed)));
+        };
+        org.assertj.core.api.Assertions.assertThatThrownBy(publish::run)
+                .isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class,
+                        error -> assertThat(error.path()).isEqualTo("out.live_orders.match_fields"));
+        assertThat(store.artifacts().get("shared_output")).contains(original);
+        assertThat(store.derivedSchemas().latest("first", "projected")).isEmpty();
+        store.artifacts().save(parser.parse(consumer.formatted("second", "id")));
+        org.mockito.Mockito.clearInvocations(discovery);
+        publish.run();
+        org.mockito.Mockito.verify(discovery).get("orders_src");
+        assertThat(store.artifacts().get("shared_output")).contains(parser.parse(changed));
+    }
+
     @Test
     void publicationChecksTheRenamedKeyAgainstCurrentSourceEvidenceBeforeWriting() {
         var store = new InMemoryStorePort();

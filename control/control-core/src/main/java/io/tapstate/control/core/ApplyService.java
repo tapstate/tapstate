@@ -16,9 +16,12 @@ import io.tapstate.core.dsl.Workspace;
 import io.tapstate.core.dsl.WriteKeyRules;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
+import io.tapstate.core.model.ServeBlock;
+import io.tapstate.core.model.ServeResource;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.runtime.probe.ConnectionProbe;
@@ -423,13 +426,31 @@ public final class ApplyService {
             }
         }
         if (verifyMatchFields) {
-            SchemaDerivation.PublishedInputs captured = null;
+            var consumers = changedServeConsumers(submitted, storedResources, submittedIds);
+            var proofInputs = new ArrayList<PipelineResource>();
             for (Resource value : validated) {
                 if (value instanceof PipelineResource pipeline && submittedIds.contains(pipeline.id())
                         && SchemaDerivation.needsMatchFieldProof(pipeline, validatedById)) {
-                    if (captured == null) captured = new SchemaDerivation.PublishedInputs(validatedById, observedModels, managedSource);
-                    derivation.validateMatchFields(pipeline, captured);
+                    proofInputs.add(pipeline);
                 }
+            }
+            if (!consumers.isEmpty()) {
+                // A standalone Serve has no upstream of its own. Bind each existing consumer
+                // to the proposed definition and fence its dependencies with the same write.
+                for (Resource dependency : validationResources(candidate, consumers, ValidationScope.ONLINE_SOURCE)) {
+                    validatedById.putIfAbsent(dependency.id(), dependency);
+                    if (!submittedIds.contains(dependency.id())) {
+                        workspacePreconditions.computeIfAbsent(dependency.id(), ignored -> storedHash(dependency));
+                    }
+                }
+                for (var pipeline : consumers) {
+                    pipeline.sourceIds().forEach(id -> observedModels.computeIfAbsent(id, schemas::get));
+                    proofInputs.add(pipeline);
+                }
+            }
+            if (!proofInputs.isEmpty()) {
+                var captured = new SchemaDerivation.PublishedInputs(validatedById, observedModels, managedSource);
+                for (var pipeline : proofInputs) derivation.validateMatchFields(pipeline, captured);
             }
         }
         Set<String> replacedConnectors = submitted.stream()
@@ -465,6 +486,26 @@ public final class ApplyService {
         ApplyPlan plan = new ApplyPlan(
                 prepared, advisories.review(validated, discovered), preconditions, workspacePreconditions);
         return new CandidateWorkspacePlan(plan, List.copyOf(candidateById.values()));
+    }
+
+    private static List<PipelineResource> changedServeConsumers(List<Resource> submitted, List<Resource> stored,
+            Set<String> submittedIds) {
+        var selected = new LinkedHashMap<String, ServeResource>();
+        for (var resource : submitted) {
+            if (resource instanceof ServeResource serve && serve.sync() != null
+                    && serve.sync().stream().anyMatch(SyncElement::hasMatchFields)) {
+                selected.put(serve.id(), serve);
+            }
+        }
+        if (selected.isEmpty()) return List.of();
+        for (var resource : stored) {
+            if (resource instanceof ServeResource prior && selected.containsKey(prior.id())
+                    && Objects.equals(prior.sync(), selected.get(prior.id()).sync())) selected.remove(prior.id());
+        }
+        if (selected.isEmpty()) return List.of();
+        return stored.stream().filter(PipelineResource.class::isInstance).map(PipelineResource.class::cast)
+                .filter(pipeline -> !submittedIds.contains(pipeline.id()) && pipeline.serve() instanceof ServeBlock.Use use
+                        && selected.containsKey(use.use())).toList();
     }
 
     private static boolean connectorChanged(List<Resource> stored, SourceResource replacement) {
@@ -549,7 +590,7 @@ public final class ApplyService {
      * the rest of the store is neither revalidated nor used as a global optimistic lock.
      */
     private static List<Resource> validationResources(
-            List<Resource> candidate, List<Resource> submitted, ValidationScope scope) {
+            List<Resource> candidate, List<? extends Resource> submitted, ValidationScope scope) {
         if (scope == ValidationScope.OFFLINE) {
             return List.copyOf(submitted);
         }
