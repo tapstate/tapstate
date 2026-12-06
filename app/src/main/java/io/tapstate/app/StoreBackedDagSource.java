@@ -5677,6 +5677,22 @@ final class StoreBackedDagSource implements DagSource {
         void observeOrigins(String stream,Set<String> origins) {
             if(!origins.isEmpty() && sampledSources.containsAll(origins))sampledStreams.add(stream);
         }
+
+        Set<String> eligibleStreams(Map<String, TargetTable> targets) {
+            if (sampledStreams.isEmpty()) return Set.of();
+            // Restoring a sampled model requires every input to the physical table to be sampled.
+            var eligible = new HashSet<String>();
+            var declaredTables = new HashSet<String>();
+            targets.forEach((stream, target) -> {
+                if (sampledStreams.contains(stream)) eligible.add(stream);
+                else declaredTables.add(target.name());
+            });
+            if (!declaredTables.isEmpty()) {
+                eligible.removeIf(stream -> declaredTables.contains(targets.get(stream).name()));
+            }
+            return eligible;
+        }
+
         void publish(PipelineConvergencePass pass,io.tapstate.spi.store.WorkloadClaimFence claim) {
             if(!models.isEmpty())pass.prepareSinkModels(claim,List.copyOf(inputs),List.copyOf(models));else pass.prepareSinkTargets(claim,List.copyOf(inputs));
         }
@@ -5776,7 +5792,7 @@ final class StoreBackedDagSource implements DagSource {
                 TargetPreparations plan,
                 Runnable requireActive) {
             if(!(factory instanceof PdkSinkWriterFactory sink))return scoped(factory,original,plan.inputs,requireActive);
-            var eligible = eligibleStreams(sink, plan);
+            var eligible = plan.eligibleStreams(sink.targets());
             if(eligible.isEmpty())return scoped(factory,original,plan.inputs,requireActive);
             if(notes==null || provisioner==null)throw new IllegalStateException("configured sampled targets require their original binder");
             var run=ConfiguredSinkRun.prepare(original,sink.config(),sink.purpose(),notes,provisioner,requireActive,recoveryPinned.test(original.scope()),
@@ -5816,29 +5832,6 @@ final class StoreBackedDagSource implements DagSource {
                         Map.of(PIPELINE_PARAMETER, original.pipelineId()),
                         null);
             var bound=frozenSink.forRun(run,identities);requireActive.run();plan.models.addAll(resolved);plan.inputs.addAll(bound.preparationInputs(original.scope()));return bound;
-        }
-
-        private static Set<String> eligibleStreams(
-                PdkSinkWriterFactory sink, TargetPreparations plan) {
-            var eligible = new HashSet<>(plan.sampledStreams);
-            eligible.retainAll(sink.targets().keySet());
-            // A shared physical target cannot inherit an exemption from only one of its input
-            // streams.
-            for (var target : sink.targets().values()) {
-                if (sink.targets().entrySet().stream()
-                        .anyMatch(
-                                entry ->
-                                        entry.getValue().name().equals(target.name())
-                                                && !eligible.contains(entry.getKey()))) {
-                    sink.targets()
-                            .forEach(
-                                    (stream, model) -> {
-                                        if (model.name().equals(target.name()))
-                                            eligible.remove(stream);
-                                    });
-                }
-            }
-            return eligible;
         }
 
         static TargetTable restoreLogical(TargetTable observed,byte[] canonical) {
