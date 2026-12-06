@@ -137,6 +137,7 @@ class MongoSinkPreparationStoreIT {
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void aNewExecutionCannotStartPeerPreparationAfterAnUnconfirmedClear(boolean selectedFirst) {
         withFixture(f -> {
+            var inputs = authoring(f);
             var orders = f.input("orders");
             var selected = new SinkPreparationStore.Input(orders.key(), orders.modelHash(), orders.policy(),
                     orders.fullLoad(), List.of("tenant", "number"));
@@ -153,6 +154,9 @@ class MongoSinkPreparationStoreIT {
             var reopened = new MongoSinkPreparationStore(new MongoCachePipelineAccess(
                     f.client, f.cache, f.scope, WorkloadClaimFence.from(next), ACTIVE));
             var before = f.snapshot();
+            var startup = new MongoCachePipelinePreparations(f.client, f.cache, f.business, ACTIVE);
+            assertCode(() -> startup.verifySourcesAndInspectSinks(f.scope, inputs, WorkloadClaimFence.from(next), ACTIVE),
+                    IoError.PIPELINE_STATE_REBUILD_REQUIRED);
             assertCode(() -> reopened.prepareTargets(List.of(untouched, interrupted)),
                     IoError.PIPELINE_STATE_REBUILD_REQUIRED);
             assertThat(f.snapshot()).isEqualTo(before);
