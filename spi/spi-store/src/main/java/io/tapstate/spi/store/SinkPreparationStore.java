@@ -60,19 +60,57 @@ public interface SinkPreparationStore {
     Attempt begin(Input originalTarget);
     Snapshot complete(Attempt originalAttempt,Result originalResult);
 
+    /** Keep the authored default even if every table overrides it. The receipts already hold override values. */
+    record MatchLayout(String node, List<String> defaults, List<String> overrides) {
+        public MatchLayout {
+            defaults = List.copyOf(defaults);
+            overrides = List.copyOf(overrides);
+            if (node.isBlank() || defaults.isEmpty() && overrides.isEmpty()
+                    || defaults.stream().anyMatch(String::isBlank) || new HashSet<>(defaults).size() != defaults.size()
+                    || overrides.stream().anyMatch(String::isBlank) || !overrides.equals(overrides.stream().distinct().sorted().toList())) {
+                throw new IllegalArgumentException("invalid sync match layout");
+            }
+        }
+
+        public static List<MatchLayout> of(io.tapstate.core.model.ServeBlock serve) {
+            if (!(serve instanceof io.tapstate.core.model.ServeBlock.Inline inline) || inline.sync() == null) return List.of();
+            var result = new ArrayList<MatchLayout>();
+            for (var sync : inline.sync()) {
+                if (!sync.hasMatchFields()) continue;
+                result.add(new MatchLayout(io.tapstate.core.model.PipelineConnectorNodes.syncNodeId(sync),
+                        sync.matchFields() == null ? List.of() : sync.matchFields(),
+                        sync.matchFieldsByTable() == null ? List.of() : sync.matchFieldsByTable().keySet().stream().sorted().toList()));
+            }
+            return List.copyOf(result);
+        }
+    }
+
+    default void prepareTargets(List<Input> targets, List<Prepared> models, List<MatchLayout> layout) {
+        if (!layout.isEmpty()) throw new io.tapstate.core.common.TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED,
+                Map.of("pipeline", targets.getFirst().key().scope().pipelineId()), null);
+        prepareTargets(targets, models);
+    }
+
     /** A model body is optional for legacy receipts. Losing one invalidates the stopped comparison. */
-    record StoppedBatch(List<Snapshot> receipts, Set<Key> modeled) {
+    record StoppedBatch(PipelinePreparationInputs authoring, List<Snapshot> receipts, Set<Key> modeled,
+            List<MatchLayout> layout) {
         public StoppedBatch {
             receipts = List.copyOf(receipts);
             modeled = Set.copyOf(modeled);
+            layout = List.copyOf(layout);
+            Objects.requireNonNull(authoring);
         }
     }
 
     /** Inputs to a selection-only switch, rechecked against the original receipts at the capture boundary. */
-    record MatchFieldChange(PipelinePreparationInputs original, StoppedBatch baseline,
-            PipelinePreparationInputs candidate, List<Input> targets) {
+    record MatchFieldChange(StoppedBatch baseline, PipelinePreparationInputs candidate, List<Input> targets,
+            List<MatchLayout> layout) {
+        public PipelinePreparationInputs original() { return baseline.authoring(); }
+
         public MatchFieldChange {
             targets = List.copyOf(targets);
+            layout = List.copyOf(layout);
+            var original = baseline.authoring();
             if (baseline.receipts().isEmpty() || targets.size() != baseline.receipts().size()
                     || original.pipelineHash().equals(candidate.pipelineHash())
                     || !original.sourceHashes().equals(candidate.sourceHashes())

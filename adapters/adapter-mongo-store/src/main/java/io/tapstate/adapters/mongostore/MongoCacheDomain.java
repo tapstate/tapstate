@@ -775,8 +775,14 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     public SinkPreparationStore.StoppedBatch stoppedTargetBatch(PipelineIntentScope scope, WorkloadClaimFence original,
             io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive,
             List<SinkPreparationStore.Input> candidate) {
+        return stoppedTargetBatch(scope, original, Objects.requireNonNull(expected), requireActive, candidate, List.of());
+    }
+
+    public SinkPreparationStore.StoppedBatch stoppedTargetBatch(PipelineIntentScope scope, WorkloadClaimFence original,
+            io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive,
+            List<SinkPreparationStore.Input> candidate, List<SinkPreparationStore.MatchLayout> layout) {
         var access = pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive);
-        return new MongoSinkPreparationStore(access).stoppedTargets(expected, candidate);
+        return new MongoSinkPreparationStore(access).stoppedTargets(expected, candidate, List.copyOf(layout));
     }
 
     @Override public Map<io.tapstate.spi.store.OperatorPlacement, Long> inspectStoppedNest(PipelineIntentScope scope,

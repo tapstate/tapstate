@@ -3340,14 +3340,14 @@
     {
       "id": "mongo.cache.workload_claims",
       "resourceVersion": 5,
-      "proposalVersion": 9,
+      "proposalVersion": 10,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "workload_claims"
       ],
-      "responsibility": "Runtime NODE/Pipeline/CAPTURE leases, epochs and write fences. Independent VALIDATION ownership per Cluster/Pipeline uses the existing complete lease/generation fence. Its original claim and validation control are born together under an independent CONFIG validation capability and a valid NODE_SESSION. Cancellation and closed-predecessor replacement preserve known counters; ordinary validation admission does not depend on production claims/state and refuses missing original state. A first manual COUNT validation claim may retain a server-timed initial owner and execution lease in the original CACHE birth transaction. Authority requires the same CONFIG preparation to be COMPLETE. For a newly prepared business scope, a reserved singleton record binds this collection to the original scope and preparation operation. Controlled new-scope preparation writes the record with the claim proof version and READY in the original CACHE transaction. Admission that can create claims uses the original session to verify the record before upsert on a protected scope. A legacy scope keeps its prior admission behavior without creating a preparation record. The original sink preparation roster binds optional ordered matchFields per target and checks all entries before admission. The same manifest includes a 64-hex origin digest per explicit selection. A reset after explicit matching carries a full replacement requirement in the same roster. It survives repeated resets and incomplete target preparation until all sync targets have confirmed a clearing snapshot preparation.",
+      "responsibility": "Runtime NODE/Pipeline/CAPTURE leases, epochs and write fences. Independent VALIDATION ownership per Cluster/Pipeline uses the existing complete lease/generation fence. Its original claim and validation control are born together under an independent CONFIG validation capability and a valid NODE_SESSION. Cancellation and closed-predecessor replacement preserve known counters; ordinary validation admission does not depend on production claims/state and refuses missing original state. A first manual COUNT validation claim may retain a server-timed initial owner and execution lease in the original CACHE birth transaction. Authority requires the same CONFIG preparation to be COMPLETE. For a newly prepared business scope, a reserved singleton record binds this collection to the original scope and preparation operation. Controlled new-scope preparation writes the record with the claim proof version and READY in the original CACHE transaction. Admission that can create claims uses the original session to verify the record before upsert on a protected scope. A legacy scope keeps its prior admission behavior without creating a preparation record. The original sink preparation roster binds optional ordered matchFields per target and checks all entries before admission. The same manifest includes a 64-hex origin digest per explicit selection. A reset after explicit matching carries a full replacement requirement in the same roster. It survives repeated resets and incomplete target preparation until all sync targets have confirmed a clearing snapshot preparation. A prepared explicit sync roster also records its node defaults and override table names. Rebuild the prior inline selections from that layout and ordered receipt fields, then require the original Pipeline hash before a stopped comparison. Missing layout permits legacy inferred keys only when the original hash agrees. A verified change replaces this layout, manifest, authoring hash, READY selections and private capture anchors together under the live Pipeline claim in CACHE.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCachePipelineRebuilds",
         "io.tapstate.adapters.mongostore.MongoSinkPreparationStore",
@@ -3368,8 +3368,9 @@
       ],
       "recovery": "shared-srs-replacement-workload_claims",
       "consistency": "shared-srs-cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Manual COUNT uses the existing single claim and its existing fields, with no extra rows or lease history. Claim namespace proof uses at most one bounded record per prepared CACHE database. One optional replacement flag per Pipeline roster.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Manual COUNT uses the existing single claim and its existing fields, with no extra rows or lease history. Claim namespace proof uses at most one bounded record per prepared CACHE database. One optional replacement flag per Pipeline roster. One optional layout per active roster, bounded by the BSON claim limit. No Pipeline body or event history. Reset removes the layout.",
       "evidence": [
+        "app/src/test/java/io/tapstate/app/PipelineDirectPreparationIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCachePipelineRebuildsIT.java",
         "e2e/src/test/java/io/tapstate/e2e/ExplicitTargetKeyIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkPreparationStoreIT.java",
@@ -4078,14 +4079,14 @@
     {
       "id": "mongo.cache.sink_preparations",
       "resourceVersion": 2,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "sink_preparations"
       ],
-      "responsibility": "Original target preparation operation and READY/unknown outcome. The original input binds ordered matchFields when configured. Missing fields select the legacy inferred key. A different selection cannot reuse a READY receipt. Explicit fields bind a v1 SHA-256 digest of ordered source resource, binding, table and column tuples. Missing or changed origin proof cannot reuse a READY receipt.",
+      "responsibility": "Original target preparation operation and READY/unknown outcome. The original input binds ordered matchFields when configured. Missing fields select the legacy inferred key. A different selection cannot reuse a READY receipt. Explicit fields bind a v1 SHA-256 digest of ordered source resource, binding, table and column tuples. Missing or changed origin proof cannot reuse a READY receipt. A stopped selection change requires the complete verified original roster, matching model bodies and source preparation, and an atomic change of the READY inputs with the claim roster and private successor windows. Verify an exact committed batch on retry.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSinkPreparationStore"
       ],
@@ -4094,8 +4095,9 @@
       ],
       "recovery": "original-target-model-v2",
       "consistency": "cache",
-      "growth": "One original canonical target preparation body per scope/purpose/node/target; include a 64-hex digest per explicit selection in the original input and claim roster; complete BSON row at most 1 MiB, canonical bodies at most 8 MiB per PipelineIntentScope. No restart/sample history; over-limit publication/backfill refuses atomically. Original scope retirement and receipt lifecycle remain.",
+      "growth": "One original canonical target preparation body per scope/purpose/node/target; include a 64-hex digest per explicit selection in the original input and claim roster; complete BSON row at most 1 MiB, canonical bodies at most 8 MiB per PipelineIntentScope. No restart/sample history; over-limit publication/backfill refuses atomically. Original scope retirement and receipt lifecycle remain. The layout is held once in the claim. Switching updates only existing receipt inputs.",
       "evidence": [
+        "app/src/test/java/io/tapstate/app/PipelineDirectPreparationIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkPreparationStoreIT.java"
       ]
     },

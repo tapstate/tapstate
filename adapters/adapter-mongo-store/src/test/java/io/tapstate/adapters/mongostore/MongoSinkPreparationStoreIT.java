@@ -443,6 +443,33 @@ class MongoSinkPreparationStoreIT {
         });
     }
 
+    @Test void stoppedBatchPreservesUnusedDefaultsAndExplicitOverridesAcrossReopen() {
+        withFixture(f -> {
+            var inputs = authoring(f);
+            var targets = List.of("orders", "returns").stream().map(name -> new SinkPreparationStore.Input(
+                    f.input(name).key(), "a".repeat(64), OnFullLoad.CLEAR, true, List.of("id"), "b".repeat(64))).toList();
+            var layout = List.of(new SinkPreparationStore.MatchLayout("sink", List.of("tenant", "number"),
+                    List.of("orders", "returns")));
+            var store = f.store();
+            var invalid = List.of(new SinkPreparationStore.MatchLayout("sink", List.of("tenant"), List.of("orders")));
+            assertCode(() -> store.prepareTargets(targets, List.of(), invalid), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+            assertThat(f.rows().countDocuments()).isZero();
+            store.prepareTargets(targets.reversed(), List.of(), layout);
+            for (var target : targets) store.complete(store.begin(target), new SinkPreparationStore.Result(false));
+            var saved = f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, null);
+            assertThat(saved.layout()).isEqualTo(layout);
+            assertThat(saved.authoring()).isEqualTo(inputs);
+            assertThat(saved.receipts()).extracting(SinkPreparationStore.Snapshot::input)
+                    .containsExactlyInAnyOrderElementsOf(targets);
+            // Equivalent syntax on a later start must not relabel the original authoring hash.
+            f.store().prepareTargets(targets, List.of(), List.of(new SinkPreparationStore.MatchLayout("sink", List.of("id"), List.of())));
+            assertThat(f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, null)).isEqualTo(saved);
+            f.claims().updateOne(new Document("_id", MongoWorkloadClaimStore.id(f.fence.key())),
+                    new Document("$set", new Document("sinkPreparations.matchLayout.0.overrides", List.of("!"))));
+            assertCode(() -> f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, null), IoError.DOCUMENT_UNREADABLE);
+        });
+    }
+
     @Test void stoppedBatchChecksBothPhysicalReceiptsAndNoticesALostModelBody() {
         withFixture(f -> {
             var inputs = authoring(f);

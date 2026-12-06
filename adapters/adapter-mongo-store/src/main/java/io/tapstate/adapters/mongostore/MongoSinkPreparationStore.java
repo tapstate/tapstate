@@ -16,6 +16,7 @@ import io.tapstate.core.common.PreparedTargetModel;
 
 /** The original CACHE client owns both target preparation facts and their Pipeline claim competition. */
 final class MongoSinkPreparationStore implements SinkPreparationStore {
+    private static final String MATCH_LAYOUT = "matchLayout";
     private static final String TARGETS = "targets";
     private static final String REPLACE = "requiresFullReplacement";
     private static final String FORMAT_VERSION = "formatVersion";
@@ -216,13 +217,13 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
     }
 
     // A stopped proof cannot finish an interrupted preparation or admit newly selected tables.
-    StoppedBatch stoppedTargets(PipelinePreparationInputs expected, List<Input> candidate) {
+    StoppedBatch stoppedTargets(PipelinePreparationInputs expected, List<Input> candidate, List<MatchLayout> layout) {
         requireWriter();
         var proposed = candidate == null ? null : sortedTargets(List.copyOf(candidate));
         return access.metadataTransaction(SystemCollections.CACHE_SINK_PREPARATIONS, false, session -> {
             var claim = requireClaimScope(access.verifyOriginalClaim(session, true));
             var held = readyTargets(session, claim, expected);
-            if (proposed != null) requireReplacementFits(claim, held.control(), held.rows(), proposed);
+            if (proposed != null) requireReplacementFits(claim, held.control(), held.rows(), proposed, layout);
             return held.batch();
         });
     }
@@ -230,7 +231,8 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
     private record ReadyTargets(Document control, Map<Key, Document> rows, StoppedBatch batch) {}
 
     private ReadyTargets readyTargets(ClientSession session, Document claim, PipelinePreparationInputs expected) {
-        if (!MongoPipelineSourcePreparations.retained(claim, access.scope).equals(expected)) throw rebuild(access.scope);
+        var authoring = MongoPipelineSourcePreparations.retained(claim, access.scope);
+        if (expected != null && !authoring.equals(expected)) throw rebuild(access.scope);
         var targets = new ArrayList<Input>();
         var control = marker(claim, targets);
         if (targets.isEmpty()) throw rebuild(access.scope);
@@ -246,7 +248,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
             if (raw.containsKey("targetModel")) modeled.add(target.key());
             result.add(held);
         }
-        return new ReadyTargets(control, rows, new StoppedBatch(result, modeled));
+        return new ReadyTargets(control, rows, new StoppedBatch(authoring, result, modeled, readLayout(control)));
     }
 
     /** Called inside the successor capture transaction. A retry must observe the entire successor batch. */
@@ -254,7 +256,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         var claim = access.verifyOriginalClaim(session, true);
         var held = readyTargets(session, claim, retry ? change.candidate() : change.original());
         var proposed = sortedTargets(change.targets());
-        requireReplacementFits(claim, held.control(), held.rows(), proposed);
+        requireReplacementFits(claim, held.control(), held.rows(), proposed, change.layout());
         var before = change.baseline();
         var expected = new ArrayList<Snapshot>();
         var manifest = new ArrayList<Document>();
@@ -266,7 +268,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
             manifest.add(input(next));
         }
         if (before.receipts().equals(expected)
-                || !held.batch().equals(retry ? new StoppedBatch(expected, before.modeled()) : before)) {
+                || !held.batch().equals(retry ? new StoppedBatch(change.candidate(), expected, before.modeled(), change.layout()) : before)) {
             throw rebuild(access.scope);
         }
         if (retry) return;
@@ -277,7 +279,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
             if (table.updateOne(session, new Document("_id", key),
                     new Document("$set", new Document(INPUT, encoded))).getMatchedCount() != 1) throw fenced();
         }
-        var replacement = new Document(held.control()).append(TARGETS, manifest);
+        var replacement = withLayout(held.control(), manifest, change.layout());
         var update = new Document(SINK_PREPARATIONS, replacement)
                 .append("pipelineSources", MongoPipelineSourcePreparations.encode(change.candidate()));
         if (SystemCollections.CACHE_WORKLOAD_CLAIMS.on(access.database)
@@ -287,8 +289,9 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
 
     /** Size the exact READY receipts and their common manifest without modifying either. */
     private void requireReplacementFits(Document claim, Document control, Map<Key, Document> rows,
-            Map<String, Input> proposed) {
+            Map<String, Input> proposed, List<MatchLayout> layout) {
         if (proposed.size() != rows.size()) throw rebuild(access.scope);
+        if (!layout.isEmpty()) requireLayout(layout, proposed.values());
         var manifest = new ArrayList<Document>();
         for (var next : proposed.values()) {
             var raw = rows.get(next.key());
@@ -300,7 +303,10 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
             requireRowBudget(new Document(raw).append(INPUT, encoded), next.key().target());
             manifest.add(encoded);
         }
-        var replacement = new Document(control).append(TARGETS, manifest);
+        requireClaimBudget(claim, withLayout(control, manifest, layout));
+    }
+
+    private void requireClaimBudget(Document claim, Document replacement) {
         int bytes = MongoConnectionDiagnostic.bsonSize(new Document(claim).append(SINK_PREPARATIONS, replacement));
         int limit = 16 * 1024 * 1024;
         if (bytes > limit) throw capacity("all-targets", bytes, limit);
@@ -400,8 +406,15 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
 
     @Override
     public void prepareTargets(List<Input> originalTargets, List<Prepared> originalModels) {
+        prepareTargets(originalTargets, originalModels, List.of());
+    }
+
+    @Override
+    public void prepareTargets(List<Input> originalTargets, List<Prepared> originalModels, List<MatchLayout> layout) {
+        var authored = List.copyOf(layout);
         var captured = List.copyOf(originalTargets);
         var sorted = sortedTargets(captured);
+        if (!authored.isEmpty()) requireLayout(authored, sorted.values());
         var bodies = modelBodies(originalModels, sorted);
         requireWriter();
         var manifest = sorted.values().stream().map(MongoSinkPreparationStore::input).toList();
@@ -410,7 +423,8 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                 true,
                 session -> {
                     var table = SystemCollections.CACHE_SINK_PREPARATIONS.on(access.database);
-                    var before = marker(claim(session));
+                    var claim = claim(session);
+                    var before = marker(claim);
                     String operation = before.getString(PREPARATION_ID);
                     if (before.get(TARGETS) != null) {
                         var rows = verifyOriginalTargets(session, before, manifest, operation);
@@ -431,7 +445,9 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                     for (var encoded : replacements.values()) {
                         table.insertOne(session, encoded);
                     }
-                    publishManifest(session, before, manifest);
+                    var next = withLayout(before, manifest, authored);
+                    if (!authored.isEmpty()) requireClaimBudget(claim, next);
+                    publishManifest(session, before, next);
                     return null;
                 });
     }
@@ -505,8 +521,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         return existing.isPresent() ? existing : Optional.ofNullable(proposed);
     }
 
-    private void publishManifest(ClientSession session, Document before, List<Document> manifest) {
-        var next = new Document(before).append(TARGETS, manifest);
+    private void publishManifest(ClientSession session, Document before, Document next) {
         if (SystemCollections.CACHE_WORKLOAD_CLAIMS
                         .on(access.database)
                         .updateOne(
@@ -825,10 +840,62 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         return claim;
     }
 
+    private void requireLayout(List<MatchLayout> layout, Collection<Input> targets) {
+        var byNode = new HashMap<String, Map<String, Input>>();
+        for (var target : targets) {
+            if (target.key().purpose() == PipelineNode.Purpose.SYNC) {
+                byNode.computeIfAbsent(target.key().nodeId(), ignored -> new HashMap<>()).put(target.key().target(), target);
+            }
+        }
+        for (var entry : layout) {
+            var tables = byNode.remove(entry.node());
+            if (tables == null || !tables.keySet().containsAll(entry.overrides())) throw rebuild(access.scope);
+            var overrides = Set.copyOf(entry.overrides());
+            for (var target : tables.values()) {
+                if (overrides.contains(target.key().target()) ? target.matchFields().isEmpty()
+                        : !target.matchFields().equals(entry.defaults())) throw unverified(target.key());
+            }
+        }
+    }
+
+    private static Document withLayout(Document control, List<Document> manifest, List<MatchLayout> layout) {
+        var replacement = new Document(control).append(TARGETS, manifest);
+        replacement.remove(MATCH_LAYOUT);
+        if (!layout.isEmpty()) replacement.append(MATCH_LAYOUT, layout.stream().map(MongoSinkPreparationStore::encodeLayout).toList());
+        return replacement;
+    }
+
+    private static Document encodeLayout(MatchLayout layout) {
+        return new Document("node", OperatorStateText.encode(layout.node()))
+                .append("defaults", layout.defaults().stream().map(OperatorStateText::encode).toList())
+                .append("overrides", layout.overrides().stream().map(OperatorStateText::encode).toList());
+    }
+
+    private static List<MatchLayout> readLayout(Document control) {
+        if (!control.containsKey(MATCH_LAYOUT)) return List.of();
+        var result = new ArrayList<MatchLayout>();
+        var nodes = new HashSet<String>();
+        for (var row : documents(control.get(MATCH_LAYOUT))) {
+            var layout = new MatchLayout(OperatorStateText.decode(row.getString("node")),
+                    row.getList("defaults", String.class).stream().map(OperatorStateText::decode).toList(),
+                    row.getList("overrides", String.class).stream().map(OperatorStateText::decode).toList());
+            if (!nodes.add(layout.node()) || !encodeLayout(layout).equals(row)) throw unreadable();
+            result.add(layout);
+        }
+        return List.copyOf(result);
+    }
+
     private boolean validMarkerFields(Document marker) {
-        if (!marker.containsKey(REPLACE)) return marker.keySet().equals(Set.of(FORMAT_VERSION, PREPARATION_ID, TARGETS));
-        return access.scope.stateGeneration() > 1 && Boolean.TRUE.equals(marker.get(REPLACE))
-                && marker.keySet().equals(Set.of(FORMAT_VERSION, PREPARATION_ID, TARGETS, REPLACE));
+        var expected = new HashSet<>(Set.of(FORMAT_VERSION, PREPARATION_ID, TARGETS));
+        if (marker.containsKey(REPLACE)) {
+            if (access.scope.stateGeneration() <= 1 || !Boolean.TRUE.equals(marker.get(REPLACE))) return false;
+            expected.add(REPLACE);
+        }
+        if (marker.containsKey(MATCH_LAYOUT)) {
+            if (marker.get(TARGETS) == null || readLayout(marker).isEmpty()) return false;
+            expected.add(MATCH_LAYOUT);
+        }
+        return marker.keySet().equals(expected);
     }
 
     private Document marker(Document claim) {

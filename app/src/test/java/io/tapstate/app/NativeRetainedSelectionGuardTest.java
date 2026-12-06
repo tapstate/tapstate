@@ -23,6 +23,55 @@ import static org.mockito.Mockito.*;
 /** A later edit must be checked from the captured start even when ordinary admission already succeeded. */
 class NativeRetainedSelectionGuardTest {
     @Test
+    void restoringASavedEditUsesTheOldLayoutAndProvesTheWholePipelineHash() {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 1);
+        var parser = new DslParser();
+        String definition = """
+                version: tapstate/v1
+                kind: pipeline
+                id: flow
+                source: [{id: input, srs: false}]
+                serve:
+                  from: [orders, returns]
+                  sync:
+                    - id: copy
+                      source: dest
+                      rename: { prefix: live_ }
+                      %s
+                    - {id: archive, source: other}
+                """;
+        var legacy = (PipelineResource) parser.parse(definition.formatted(""));
+        var previous = (PipelineResource) parser.parse(definition.formatted(
+                "match_fields: [id]\n      match_fields_by_table: { live_returns: [ref], live_orders: [tenant, number] }"));
+        var edited = (PipelineResource) parser.parse(definition.formatted("match_fields: [number, tenant]"));
+        var changedRoute = (PipelineResource) parser.parse(definition.replace("live_", "new_").formatted(""));
+        var owner = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "flow"),
+                new WorkloadOwner("node", "boot"), 1, 1, 1);
+        var operation = java.util.UUID.randomUUID().toString();
+        var receipts = List.of("live_orders", "live_returns").stream().map(table -> {
+            var key = new SinkPreparationStore.Key(scope, PipelineNode.Purpose.SYNC, "copy", table);
+            var fields = table.equals("live_orders") ? List.of("tenant", "number") : List.of("ref");
+            var input = new SinkPreparationStore.Input(key, "a".repeat(64), OnFullLoad.APPEND, true, fields, "b".repeat(64));
+            return new SinkPreparationStore.Snapshot(input, operation, 2, SinkPreparationStore.Phase.READY, owner,
+                    new SinkPreparationStore.Result(false));
+        }).toList();
+        var authoring = new PipelinePreparationInputs(io.tapstate.core.model.canonical.CanonicalHash.of(previous),
+                Map.of(), Map.of(), List.of());
+        var layout = SinkPreparationStore.MatchLayout.of(previous.serve());
+        var batch = new SinkPreparationStore.StoppedBatch(authoring, receipts, java.util.Set.of(), layout);
+        assertThat(StoreBackedDagSource.retainedMatchDefinition(edited, batch)).isEqualTo(previous);
+        assertThat(StoreBackedDagSource.retainedMatchDefinition(legacy, batch)).isEqualTo(previous);
+        assertThatThrownBy(() -> StoreBackedDagSource.retainedMatchDefinition(changedRoute, batch))
+                .isInstanceOf(TapstateException.class);
+        var missing = new SinkPreparationStore.StoppedBatch(authoring, List.of(receipts.getFirst()), java.util.Set.of(), layout);
+        assertThatThrownBy(() -> StoreBackedDagSource.retainedMatchDefinition(edited, missing))
+                .isInstanceOf(TapstateException.class);
+        var lostLayout = new SinkPreparationStore.StoppedBatch(authoring, receipts, java.util.Set.of(), List.of());
+        assertThatThrownBy(() -> StoreBackedDagSource.retainedMatchDefinition(edited, lostLayout))
+                .isInstanceOf(TapstateException.class);
+    }
+
+    @Test
     void normalStartUsesTheCombinedCheckBeforePlanningItsModels() {
         var f = new Fixture();
         when(f.captures.retainedPlanningModels(eq(f.pass), eq(f.snapshot), eq(f.models), any()))

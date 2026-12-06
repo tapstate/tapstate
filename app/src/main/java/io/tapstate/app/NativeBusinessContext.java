@@ -237,13 +237,20 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             SourceModelSnapshot models, PipelinePreparationInputs inputs) {}
 
     private CapturedPreparation capturePreparation(PipelineIntentScope scope) {
+        return capturePreparation(scope, null);
+    }
+
+    private CapturedPreparation capturePreparation(PipelineIntentScope scope, SinkPreparationStore.StoppedBatch stopped) {
         var snapshot = ReadOnlyArtifactSnapshot.capture(context.getBean(ArtifactStore.class));
-        var authored = StoredArtifacts.requirePipeline(snapshot, scope.pipelineId());
+        var saved = StoredArtifacts.requirePipeline(snapshot, scope.pipelineId());
+        var authored = stopped == null ? saved : StoreBackedDagSource.retainedMatchDefinition(saved, stopped);
+        if (authored != saved) snapshot = ReadOnlyArtifactSnapshot.overlay(snapshot, List.of(authored));
         var expanded = PipelineInlining.inline(authored, snapshot);
         var sources = new LinkedHashMap<String,SourceResource>();
-        expanded.sourceIds().forEach(id -> sources.put(id, StoredArtifacts.requireSource(snapshot, id)));
+        for (var id : expanded.sourceIds()) sources.put(id, StoredArtifacts.requireSource(snapshot, id));
         var models = SourceModelSnapshot.capture(scope.pipelineId(), sources.values(), port.schemas());
         var inputs = models.preparationInputs(scope, authored, expanded, sources);
+        if (stopped != null && !inputs.equals(stopped.authoring())) throw ThreeLayerStorePort.refused();
         return new CapturedPreparation(snapshot, expanded, models, inputs);
     }
 
@@ -271,7 +278,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             }
         };
         try (var stage = receiver == null ? null : StoppedNestStaging.open()) {
-            var checks = new StoppedChecks();
+            var checks = new StoppedChecks(candidate);
             inspectStoppedNest(intent, epoch, checks, (dag, plan, captured, scan, guard) -> {
                 var tables = dag.stoppedNestCandidate(plan, captured.models(), candidate);
                 for (var table : tables.tables().values()) checks.candidate.add(table.preparation());
@@ -308,7 +315,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     }
 
     Map<String, Long> compareStoppedSyncRows(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate) {
-        var checks = new StoppedChecks();
+        var checks = new StoppedChecks(candidate);
         return inspectOrdinary(intent, epoch, candidate, checks, (plan, captured, guard) -> {
             checks.candidate.addAll(plan.preparations());
             var counts = new java.util.LinkedHashMap<String, Long>();
@@ -337,6 +344,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     }
 
     private static final class StoppedChecks {
+        final List<SinkPreparationStore.MatchLayout> layout;
+        StoppedChecks(PipelineResource candidate) {
+            layout = SinkPreparationStore.MatchLayout.of(candidate.serve());
+        }
         PipelineConnectorExecutions.StoppedArtifacts connectors;
         final List<SinkPreparationStore.Input> candidate = new java.util.ArrayList<>();
         final List<Runnable> targets = new java.util.ArrayList<>();
@@ -356,9 +367,9 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 memberStorage::requireNode);
         return recheck.inspectStopped(context.getBean(PipelineActuationOwnership.class), intent, epoch, (claim, guard, scan, requireStopped) -> {
             var scope = intent.scope();
-            var captured = capturePreparation(scope);
             var cache = original.cache();
-            var baseline = cache.stoppedTargetBatch(scope, claim, captured.inputs(), guard, null);
+            var baseline = cache.stoppedTargetBatch(scope, claim, null, guard, null, List.of());
+            var captured = capturePreparation(scope, baseline);
             var targets = baseline.receipts();
             if (!(captured.expanded().serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) {
                 throw ThreeLayerStorePort.refused();
@@ -401,7 +412,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 if (checks != null) checks.connectors.requireCurrent().run();
                 if (!coverage.equals(StoppedWriterCoverage.capture(cache, scope, claim, captured.inputs(), serve, guard))
                         || !baseline.equals(cache.stoppedTargetBatch(scope, claim, captured.inputs(), guard,
-                                checks == null ? null : checks.candidate))) {
+                                checks == null ? null : checks.candidate, checks == null ? List.of() : checks.layout))) {
                     throw ThreeLayerStorePort.refused();
                 }
             };

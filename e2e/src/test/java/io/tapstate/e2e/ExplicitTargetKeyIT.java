@@ -321,7 +321,7 @@ class ExplicitTargetKeyIT {
             stopAfterConfirmedMoves(control, storage);
             sql.executeUpdate("UPDATE ORDERS SET VAL=66 WHERE ID=1");
             if (server instanceof InProcessServer local) {
-                checkStoppedSyncPreparations(local, storage, workspace.get("orders.tap.yml"), shared, sql, shared ? rows : byId);
+                checkStoppedSyncPreparations(local, storage, control, workspace, shared, sql, shared ? rows : byId);
                 return;
             }
             if (shared) sql.executeUpdate("UPDATE RETURNS SET REF_NO=43 WHERE ID=7");
@@ -773,7 +773,8 @@ class ExplicitTargetKeyIT {
     }
 
     private static void checkStoppedSyncPreparations(InProcessServer server, PreparedNativeStore storage,
-            String pipeline, boolean shared, Statement sql, MongoCollection<Document> peer) throws Exception {
+            ControlPlane control, Map<String, String> workspace, boolean shared, Statement sql, MongoCollection<Document> peer) throws Exception {
+        var pipeline = workspace.get("orders.tap.yml");
         var intent = NativePipelineScopes.intent(storage, PIPELINE);
         var parser = new DslParser();
         try (var cache = MongoClients.create(storage.cacheUri())) {
@@ -853,6 +854,22 @@ class ExplicitTargetKeyIT {
             }
             var moved = (PipelineResource) parser.parse(edited.replace("prefix: live_", "prefix: other_"));
             assertThatThrownBy(() -> server.stoppedSyncPreparations(intent, epoch, moved)).isInstanceOf(TapstateException.class);
+            // Publication replaces the CONFIG definition. The original writer selection must still be provable.
+            workspace.put("orders.tap.yml", edited);
+            control.apply(workspace);
+            var saved = NativePipelineScopes.intent(storage, PIPELINE);
+            assertThat(server.stoppedSyncPreparations(saved, epoch, candidate)).isEqualTo(proposed);
+            assertThat(server.compareStoppedSyncRows(saved, epoch, candidate)).isEqualTo(visible);
+            if (!shared) {
+                var changedFilter = edited.replace("after.VAL >= 0", "after.VAL >= 1");
+                assertThat(changedFilter).isNotEqualTo(edited);
+                workspace.put("orders.tap.yml", changedFilter);
+                control.apply(workspace);
+                var modified = NativePipelineScopes.intent(storage, PIPELINE);
+                var modifiedPipeline = (PipelineResource) parser.parse(changedFilter);
+                assertThatThrownBy(() -> server.stoppedSyncPreparations(modified, epoch, modifiedPipeline))
+                        .isInstanceOf(TapstateException.class);
+            }
             assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(frozen);
             assertThat(sourceProgress(storage, shared).equals(position)).isTrue();
         }

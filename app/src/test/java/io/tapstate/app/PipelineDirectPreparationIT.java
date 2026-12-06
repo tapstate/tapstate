@@ -1117,8 +1117,12 @@ class PipelineDirectPreparationIT {
                 var baseline = f.cache.stoppedTargetBatch(f.scope, original, inputs, ACTIVE, selected);
                 f.configuration.artifacts().save(candidate);
                 var updated = ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts());
+                assertThat(StoreBackedDagSource.retainedMatchDefinition(
+                        StoredArtifacts.requirePipeline(updated, "flow"), baseline))
+                        .isEqualTo(StoredArtifacts.requirePipeline(artifacts, "flow"));
                 var proposed = models.preparationInputs(f.scope, candidate, candidate, sources);
-                var change = new SinkPreparationStore.MatchFieldChange(inputs, baseline, proposed, selected.reversed());
+                var change = new SinkPreparationStore.MatchFieldChange(baseline, proposed, selected.reversed(),
+                        SinkPreparationStore.MatchLayout.of(candidate.serve()));
                 var receipts = f.cacheDatabase.getCollection("sink_preparations");
                 var last = new Document("_id", receipts.find().sort(new Document("_id", -1)).first().get("_id"));
                 var next = WorkloadClaimFence.from(claims.advanceExecution(running, 1, Set.of(OWNER.nodeId())).orElseThrow());
@@ -1182,6 +1186,7 @@ class PipelineDirectPreparationIT {
                     assertThat(checks).hasValue(2);
                     assertThat(retried).isTrue();
                     var switched = f.cache.stoppedTargetBatch(f.scope, next, proposed, ACTIVE, null);
+                    assertThat(StoreBackedDagSource.retainedMatchDefinition(pipeline, switched)).isEqualTo(candidate);
                     assertThat(switched.modeled()).containsExactly(targets.getFirst().key());
                     var reopened = f.cache.sinkPreparations(f.scope, next, ACTIVE);
                     assertThat(reopened.retainedModel(targets.getFirst().key(), OnFullLoad.CLEAR, snapshot, proposed)

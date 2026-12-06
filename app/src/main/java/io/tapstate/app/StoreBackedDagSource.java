@@ -1562,7 +1562,7 @@ final class StoreBackedDagSource implements DagSource {
                                     shape,
                                     drawn);
                     if (original != null)
-                        targetPreparations.publish(operators.pass(), original.claim());
+                        targetPreparations.publish(operators.pass(), original.claim(), pipeline.serve());
                     return new PlannedDag(
                             dag,
                             shape,
@@ -3133,16 +3133,58 @@ final class StoreBackedDagSource implements DagSource {
         return result;
     }
 
+    /** CONFIG can already contain the edit. Recover only the old selection, then prove the entire definition. */
+    static PipelineResource retainedMatchDefinition(PipelineResource saved, SinkPreparationStore.StoppedBatch batch) {
+        String originalHash = batch.authoring().pipelineHash();
+        if (originalHash.equals(CanonicalHash.of(saved))) return saved;
+        var layouts = new HashMap<String, SinkPreparationStore.MatchLayout>();
+        for (var entry : batch.layout()) {
+            if (layouts.put(entry.node(), entry) != null) throw ThreeLayerStorePort.refused();
+        }
+        var byNode = new HashMap<String, Map<String, List<String>>>();
+        for (var receipt : batch.receipts()) {
+            var key = receipt.input().key();
+            if (key.purpose() != PipelineNode.Purpose.SYNC || !key.scope().pipelineId().equals(saved.id())) {
+                throw ThreeLayerStorePort.refused();
+            }
+            var tables = byNode.computeIfAbsent(key.nodeId(), ignored -> new HashMap<>());
+            if (tables.put(key.target(), receipt.input().matchFields()) != null) throw ThreeLayerStorePort.refused();
+        }
+        var restored = replaceMatchFields(saved, writer -> {
+            var node = syncNodeId(writer);
+            var layout = layouts.remove(node);
+            if (layout == null) return writer;
+            var tables = byNode.get(node);
+            if (tables == null) throw ThreeLayerStorePort.refused();
+            var overrides = new LinkedHashMap<String, List<String>>();
+            for (var table : layout.overrides()) {
+                var fields = tables.get(table);
+                if (fields == null || fields.isEmpty()) throw ThreeLayerStorePort.refused();
+                overrides.put(table, fields);
+            }
+            return new SyncElement(writer.id(), writer.source(), writer.writeMode(), writer.rename(), writer.ddl(),
+                    writer.onFullLoad(), writer.execution(), layout.defaults().isEmpty() ? null : layout.defaults(),
+                    overrides.isEmpty() ? null : overrides);
+        });
+        if (!layouts.isEmpty() || !originalHash.equals(CanonicalHash.of(restored))) throw ThreeLayerStorePort.refused();
+        return restored;
+    }
+
     // Only inline writer selections may differ. Preserve routing, transforms, target connections and policies.
     private static PipelineResource withoutMatchFields(PipelineResource pipeline) {
+        return replaceMatchFields(pipeline, java.util.function.UnaryOperator.identity());
+    }
+
+    private static PipelineResource replaceMatchFields(PipelineResource pipeline,
+            java.util.function.UnaryOperator<SyncElement> restore) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) {
             throw ThreeLayerStorePort.refused();
         }
         var writers = new ArrayList<SyncElement>();
         for (var writer : serve.sync()) {
             MatchFieldsRules.validateElement(writer, syncNodeId(writer));
-            writers.add(new SyncElement(writer.id(), writer.source(), writer.writeMode(), writer.rename(),
-                    writer.ddl(), writer.onFullLoad(), writer.execution()));
+            writers.add(restore.apply(new SyncElement(writer.id(), writer.source(), writer.writeMode(), writer.rename(),
+                    writer.ddl(), writer.onFullLoad(), writer.execution())));
         }
         var stripped = new ServeBlock.Inline(serve.id(), serve.from(), writers, serve.query(), serve.push());
         return new PipelineResource(pipeline.id(), pipeline.metadata(), pipeline.sources(), pipeline.transforms(),
@@ -6160,7 +6202,15 @@ final class StoreBackedDagSource implements DagSource {
             return eligible;
         }
 
-        void publish(PipelineConvergencePass pass,io.tapstate.spi.store.WorkloadClaimFence claim) {
+        void publish(PipelineConvergencePass pass, io.tapstate.spi.store.WorkloadClaimFence claim, ServeBlock serve) {
+            var layout = SinkPreparationStore.MatchLayout.of(serve);
+            if (!layout.isEmpty()) {
+                var guard = pass.guardOriginal(claim);
+                guard.run();
+                store.prepareTargets(List.copyOf(inputs), List.copyOf(models), layout);
+                guard.run();
+                return;
+            }
             if(!models.isEmpty())pass.prepareSinkModels(claim,List.copyOf(inputs),List.copyOf(models));else pass.prepareSinkTargets(claim,List.copyOf(inputs));
         }
     }
