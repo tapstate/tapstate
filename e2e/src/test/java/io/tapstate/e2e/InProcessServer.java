@@ -84,6 +84,15 @@ final class InProcessServer implements ServerHandle {
                 org.springframework.util.ReflectionUtils.invokeMethod(method, business, intent, epoch, visitor);
     }
 
+    void verifyStoppedNestRows(PipelineIntentSnapshot intent, long epoch,
+            Map<String, java.util.List<String>> candidates) throws ReflectiveOperationException {
+        var business = nativeBusiness();
+        var method = business.getClass().getDeclaredMethod("verifyStoppedNestRows",
+                PipelineIntentSnapshot.class, long.class, Map.class);
+        method.setAccessible(true);
+        org.springframework.util.ReflectionUtils.invokeMethod(method, business, intent, epoch, candidates);
+    }
+
     void inspectStorageNow() throws ReflectiveOperationException {
         var business = nativeBusiness();
         var field = business.getClass().getDeclaredField("storageInspection");

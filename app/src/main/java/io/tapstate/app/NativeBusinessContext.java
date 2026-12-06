@@ -247,6 +247,26 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
 
     Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentSnapshot intent, long epoch,
             java.util.function.BiConsumer<String, io.tapstate.runtime.engine.nest.NestOutputReplay> visitor) {
+        return inspectStoppedNest(intent, epoch, (plan, captured, scan, guard) -> plan.inspect(scan, visitor));
+    }
+
+    /** Read-only pairing check. A successful comparison cannot authorize a source handoff. */
+    void verifyStoppedNestRows(PipelineIntentSnapshot intent, long epoch, Map<String, List<String>> proposedByNode) {
+        var candidates = new LinkedHashMap<String, List<String>>();
+        proposedByNode.forEach((node, fields) -> candidates.put(node, List.copyOf(fields)));
+        inspectStoppedNest(intent, epoch, (plan, captured, scan, guard) ->
+                StoppedNestTargets.verify(plan, captured.expanded(), captured.snapshot(),
+                        context.getBean(ConnectorProvisioner.class), context.getBean(ValidationMemberResources.Member.class),
+                        candidates, scan, guard));
+    }
+
+    private interface StoppedInspection {
+        Map<OperatorPlacement, Long> inspect(StoppedNestOutputs plan, CapturedPreparation captured,
+                NativeStoppedTerminalRecheck.Scan scan, Runnable guard);
+    }
+
+    private Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentSnapshot intent, long epoch,
+            StoppedInspection inspection) {
         if (!available()) throw StorageRuntime.unavailable();
         var recheck = new NativeStoppedTerminalRecheck(configuration, original.cache(), context.getBean(Engine.class),
                 context.getBean(HazelcastExecutionPlans.class),
@@ -260,7 +280,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             var dag = new StoreBackedDagSource(port, context.getBean(NestSettings.class), captured.snapshot());
             var plan = dag.stoppedNestOutputs(scope, captured.expanded(), captured.models(),
                     targets.stream().map(SinkPreparationStore.Snapshot::input).toList(), port.operatorStateStores().defaultDatabase());
-            var counts = plan.inspect(scan, visitor);
+            var counts = inspection.inspect(plan, captured, scan, guard);
             if (!targets.equals(cache.stoppedNestTargets(scope, claim, captured.inputs(), guard))) {
                 throw ThreeLayerStorePort.refused();
             }

@@ -1135,7 +1135,7 @@ final class StoreBackedDagSource implements DagSource {
         return CanonicalHash.ofText(JsonWriter.write(List.of("match-origin-v1", origins)));
     }
 
-    private static TapstateException unverifiedSelection(String pipeline, String node, String table) {
+    static TapstateException unverifiedSelection(String pipeline, String node, String table) {
         return new TapstateException(IoError.SYNC_MATCH_CHANGE_UNVERIFIED,
                 Map.of("pipeline", pipeline, "node", node, "table", table), null);
     }
