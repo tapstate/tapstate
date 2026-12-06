@@ -281,6 +281,21 @@ class ExplicitTargetKeyIT {
             stopAndSettle(control);
             sql.executeUpdate("UPDATE ORDERS SET VAL=66 WHERE ID=1");
             if (shared) sql.executeUpdate("UPDATE RETURNS SET REF_NO=43 WHERE ID=7");
+            if (project) {
+                // Moving the same mapping to a shared definition preserves both match-key origins.
+                workspace.put("mapping.tap.yml", """
+                        version: tapstate/v1
+                        kind: transform
+                        id: order_number
+                        type: map
+                        fields: { NUMBER: $ORDER_NO }
+                        """);
+                var pipeline = workspace.get("orders.tap.yml");
+                var reused = pipeline.replace("type: map, fields: { NUMBER: $ORDER_NO }", "use: order_number");
+                assertThat(reused).contains("use: order_number");
+                workspace.put("orders.tap.yml", reused);
+                control.apply(workspace);
+            }
             control.lifecycle(PIPELINE, LifecycleVerb.START);
             Await.until("resume with the same ordered business key", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
