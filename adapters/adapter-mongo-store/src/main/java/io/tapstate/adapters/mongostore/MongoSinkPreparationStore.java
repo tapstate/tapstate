@@ -62,8 +62,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                     var before = marker(claim);
                     String operation = before.getString(PREPARATION_ID);
                     if (before.get(TARGETS) != null) {
-                        if (!manifest.equals(before.get(TARGETS))) throw rebuild(access.scope);
-                        verifyClosure(session, manifest, operation);
+                        verifyOriginalTargets(session, before, manifest, operation);
                         return null;
                     }
                     if (SystemCollections.CACHE_SINK_PREPARATIONS
@@ -140,9 +139,9 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         if (!held.operationId().equals(control.getString(PREPARATION_ID))
                 || !manifest.contains(input(original))
                 || !original.key().equals(candidate.input().key())
-                || !original.matchFields().equals(candidate.input().matchFields())
                 || original.policy() != candidate.input().policy()
                 || original.fullLoad() != candidate.input().fullLoad()) throw rebuild(access.scope);
+        requireOriginalMatchFields(original, candidate.input());
         var body = storedModel(raw);
         if (body.isEmpty()) {
             if (!original.equals(candidate.input())) throw rebuild(access.scope);
@@ -273,8 +272,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                     var before = marker(claim(session));
                     String operation = before.getString(PREPARATION_ID);
                     if (before.get(TARGETS) != null) {
-                        if (!manifest.equals(before.get(TARGETS))) throw rebuild(access.scope);
-                        verifyClosure(session, manifest, operation);
+                        verifyOriginalTargets(session, before, manifest, operation);
                         backfillModels(session, table, operation, sorted, bodies);
                         return null;
                     }
@@ -598,6 +596,27 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
             throw rebuild(access.scope);
         if (storedModel(raw).isPresent()) requireRowBudget(raw, held.input().key().target());
         return held;
+    }
+
+    private void verifyOriginalTargets(ClientSession session, Document marker, List<Document> proposed, String operation) {
+        if (proposed.equals(marker.get(TARGETS))) {
+            verifyClosure(session, proposed, operation);
+            return;
+        }
+        var rows = verifyClosure(session, documents(marker.get(TARGETS)), operation);
+        for (var entry : proposed) {
+            var candidate = decodeInput(entry);
+            var row = rows.get(candidate.key());
+            if (row != null) requireOriginalMatchFields(decodeInput(row.get(INPUT, Document.class)), candidate);
+        }
+        throw rebuild(access.scope);
+    }
+
+    private static void requireOriginalMatchFields(Input original, Input proposed) {
+        if (original.matchFields().equals(proposed.matchFields())) return;
+        var key = original.key();
+        throw new TapstateException(IoError.SYNC_MATCH_CHANGE_UNVERIFIED,
+                Map.of("pipeline", key.scope().pipelineId(), "node", key.nodeId(), "table", key.target()), null);
     }
 
     private Map<Key, Document> verifyClosure(

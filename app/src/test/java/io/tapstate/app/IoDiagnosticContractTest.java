@@ -30,11 +30,14 @@ class IoDiagnosticContractTest {
         var sharedCdcStartCheckpointUnproven = IoError.SHARED_CDC_START_CHECKPOINT_UNPROVEN;
         assertThat(sharedCdcStartCheckpointUnproven.code()).isEqualTo("TS0480049");
         assertThat(sharedCdcStartCheckpointUnproven.placeholders()).containsExactly("chain");
+        var matchChange = IoError.SYNC_MATCH_CHANGE_UNVERIFIED;
+        assertThat(matchChange.code()).isEqualTo("TS0480050");
+        assertThat(matchChange.placeholders()).containsExactlyInAnyOrder("pipeline", "node", "table");
         var codesWithoutHistoricalAliases = Set.of(commitOutcomeUnknown, keyMoveUncertain,
                 IoError.KEY_MOVE_NOT_INSTALLED, clearUnproven, captureConflict, clearedStartVersionConflict,
-                clearingInputConflict, sharedCdcStartCheckpointUnproven);
+                clearingInputConflict, sharedCdcStartCheckpointUnproven, matchChange);
         var codes = List.of(IoError.values());
-        assertThat(codes).hasSize(49);
+        assertThat(codes).hasSize(50);
         var catalog = MessageCatalog.bundled();
         String legacySharedCdcStart = "io.shared-cdc-start-checkpoint-unproven";
         assertThat(catalog.render(legacySharedCdcStart, Map.of("chain", "value-chain")))

@@ -449,7 +449,7 @@ final class StoreBackedDagSource implements DagSource {
 
     private boolean supportsSelectedKeys(PipelineResource pipeline, ServeBlock.Inline serve, SyncElement element) {
         if (pipeline.sources().size() != 1 || pipeline.view() != null || serve.sync().size() != 1) return false;
-        if (!(pipeline.sources().getFirst() instanceof io.tapstate.core.model.SourceRef.Spec ref) || ref.srs()) return false;
+        if (!(pipeline.sources().getFirst() instanceof io.tapstate.core.model.SourceRef.Spec)) return false;
         if (ddl(element.ddl()) != DdlPolicy.FAIL || writeMode(element.writeMode()) != WriteMode.UPSERT) return false;
         String connector = StoredArtifacts.requireSource(artifacts(), element.source()).connector();
         if (!Set.of("mongodb", "mongodb-atlas").contains(connector)) return false;

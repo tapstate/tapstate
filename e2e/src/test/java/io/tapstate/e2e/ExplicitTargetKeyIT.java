@@ -24,15 +24,20 @@ class ExplicitTargetKeyIT {
 
     @Test
     void anOrderedBusinessKeyMatchesExistingDocumentsThenMovesOnlyItsOwnTenant() throws Exception {
-        verifyOrders(false);
+        verifyOrders(false, false);
     }
 
     @Test
     void aProjectedBusinessKeyFollowsFilterVisibilityAndSourceDeletes() throws Exception {
-        verifyOrders(true);
+        verifyOrders(true, false);
     }
 
-    private void verifyOrders(boolean project) throws Exception {
+    @Test
+    void sharedCaptureCombinesAnOverrideAndADifferentDefaultAcrossRestart() throws Exception {
+        verifyOrders(false, true);
+    }
+
+    private void verifyOrders(boolean project, boolean shared) throws Exception {
         DockerGate.require();
         RealConnectorGate.require("mysql", "mongodb-atlas");
         String database = "orders_" + UUID.randomUUID().toString().replace("-", "");
@@ -52,6 +57,14 @@ class ExplicitTargetKeyIT {
             rows.insertOne(order(key, "a", 101, 10, 42, 0));
             rows.insertOne(order(key, "b", 102, 20, 42, 0));
 
+            var returns = client.getDatabase(database).getCollection("live_RETURNS");
+            if (shared) {
+                sql.execute("CREATE TABLE RETURNS (ID INT PRIMARY KEY, REF_NO INT NOT NULL UNIQUE)");
+                sql.executeUpdate("INSERT INTO RETURNS VALUES (7, 42)");
+                returns.createIndex(new Document("REF_NO", 1), new IndexOptions().unique(true));
+                returns.createIndex(new Document("ID", 1), new IndexOptions().unique(true));
+                returns.insertOne(new Document("_id", "r").append("ID", 107L).append("REF_NO", 42L));
+            }
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
             control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
@@ -64,8 +77,8 @@ class ExplicitTargetKeyIT {
                     connector: mysql
                     config: %s
                     mode: cdc
-                    tables: [ORDERS]
-                    """.formatted(JsonWriter.write(mysql)));
+                    tables: %s
+                    """.formatted(JsonWriter.write(mysql), shared ? "[ORDERS, RETURNS]" : "[ORDERS]"));
             workspace.put("target.tap.yml", """
                     version: tapstate/v1
                     kind: source
@@ -84,15 +97,16 @@ class ExplicitTargetKeyIT {
                     version: tapstate/v1
                     kind: pipeline
                     id: copy_by_order
-                    source: [{id: mysql_orders, srs: false}]
+                    source: [{id: mysql_orders, srs: %s}]
                     %sserve:
                       from: %s
                       sync:
                         - source: order_destination
                           write_mode: upsert
                           rename: { prefix: live_ }
-                          match_fields_by_table: { live_ORDERS: [TENANT, %s] }
-                    """.formatted(transforms, project ? "renamed" : "ORDERS", key));
+                          %smatch_fields_by_table: { live_ORDERS: [TENANT, %s] }
+                    """.formatted(shared, transforms, shared ? "[ORDERS, RETURNS]" : project ? "renamed" : "ORDERS",
+                            shared ? "match_fields: [REF_NO]\n      " : "", key));
             control.apply(workspace);
             control.startAnswering(PIPELINE, "target-not-empty", "keep");
             Await.until("snapshot matches the existing tenant documents despite different source IDs", BOUND, () -> {
@@ -101,6 +115,11 @@ class ExplicitTargetKeyIT {
                         && rows.countDocuments(order(key, "b", 2, 20, 42, 22)) == 1;
             }, () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
             assertThat(rows.countDocuments()).isEqualTo(2);
+            if (shared) {
+                Await.until("default matches a pre-existing return despite a different primary key", BOUND,
+                        () -> returns.countDocuments(new Document("_id", "r").append("ID", 7).append("REF_NO", 42)) == 1,
+                        () -> control.pipelineStatus(PIPELINE) + " " + returns.find().into(new ArrayList<>()));
+            }
             sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=43, VAL=33 WHERE ID=1");
             sql.executeUpdate("INSERT INTO ORDERS VALUES (3, 10, 42, 44)");
             Await.until("in-place key change and reuse of the old key", BOUND, () -> {
@@ -131,15 +150,20 @@ class ExplicitTargetKeyIT {
                     order(key, "a", 1, 10, 43, 33), order(key, "b", 2, 20, 42, 22));
             stopAndSettle(control);
             sql.executeUpdate("UPDATE ORDERS SET VAL=66 WHERE ID=1");
+            if (shared) sql.executeUpdate("UPDATE RETURNS SET REF_NO=43 WHERE ID=7");
             control.lifecycle(PIPELINE, LifecycleVerb.START);
             Await.until("resume with the same ordered business key", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
-                return rows.countDocuments(order(key, "a", 1, 10, 43, 66)) == 1;
+                return rows.countDocuments(order(key, "a", 1, 10, 43, 66)) == 1
+                        && (!shared || returns.countDocuments(new Document("_id", "r").append("REF_NO", 43)) == 1);
             }, () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
             assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                     order(key, "a", 1, 10, 43, 66), order(key, "b", 2, 20, 42, 22));
             stopAndSettle(control);
-            if (!project) {
+            if (shared) {
+                assertThat(returns.find().into(new ArrayList<>())).containsExactly(
+                        new Document("_id", "r").append("ID", 7L).append("REF_NO", 43L));
+            } else if (!project) {
                 try (var cache = MongoClients.create(storage.cacheUri())) {
                     var receipts = cache.getDatabase(storage.cacheDatabase()).getCollection("sink_preparations");
                     var original = receipts.find().into(new ArrayList<>());
@@ -147,17 +171,30 @@ class ExplicitTargetKeyIT {
                         assertThat(receipt.getString("phase")).isEqualTo("READY");
                         assertThat(receipt.get("input", Document.class).getList("matchFields", String.class)).hasSize(2);
                     });
-                    workspace.computeIfPresent("orders.tap.yml", (name, yaml) -> yaml.replace("[TENANT, ORDER_NO]", "[ID]"));
+                    var originalPipeline = workspace.get("orders.tap.yml");
+                    workspace.put("orders.tap.yml", originalPipeline.replace("[TENANT, ORDER_NO]", "[ID]"));
                     control.apply(workspace);
                     sql.executeUpdate("UPDATE ORDERS SET VAL=77 WHERE ID=1");
                     control.lifecycle(PIPELINE, LifecycleVerb.START);
                     Await.until("a different match key requires a verified cutoff", BOUND,
                             () -> control.failure(PIPELINE).isPresent(), () -> control.pipelineStatus(PIPELINE).toString());
-                    assertThat(control.failure(PIPELINE).orElseThrow().code())
-                            .isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED.code());
+                    var failure = control.failure(PIPELINE).orElseThrow();
+                    assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED.code());
+                    assertThat(failure.params()).containsEntry("pipeline", PIPELINE).containsEntry("table", "live_ORDERS");
                     assertThat(receipts.find().into(new ArrayList<>())).isEqualTo(original);
                     assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                             order(key, "a", 1, 10, 43, 66), order(key, "b", 2, 20, 42, 22));
+                    stopAndSettle(control);
+                    workspace.put("orders.tap.yml", originalPipeline);
+                    control.apply(workspace);
+                    control.lifecycle(PIPELINE, LifecycleVerb.START);
+                    Await.until("restore the original match fields and catch up without a new full load", BOUND,
+                            () -> rows.countDocuments(order(key, "a", 1, 10, 43, 77)) == 1,
+                            () -> control.pipelineStatus(PIPELINE).toString());
+                    stopAndSettle(control);
+                    assertThat(receipts.find().into(new ArrayList<>())).isEqualTo(original);
+                    assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
+                            order(key, "a", 1, 10, 43, 77), order(key, "b", 2, 20, 42, 22));
                 }
             }
         }

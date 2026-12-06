@@ -195,7 +195,10 @@ public enum IoError implements TapstateErrorCode {
     CLEARED_PIPELINE_START_VERSION_CONFLICT(IoErrorDefinitions.CLEARED_PIPELINE_START_VERSION_CONFLICT),
 
     /** An earlier shared capture opening left no checkpoint that proves a safe restart. */
-    SHARED_CDC_START_CHECKPOINT_UNPROVEN(IoErrorDefinitions.SHARED_CDC_START_CHECKPOINT_UNPROVEN);
+    SHARED_CDC_START_CHECKPOINT_UNPROVEN(IoErrorDefinitions.SHARED_CDC_START_CHECKPOINT_UNPROVEN),
+
+    /** An existing prepared target cannot continue under a different ordered match key. */
+    SYNC_MATCH_CHANGE_UNVERIFIED(IoErrorDefinitions.SYNC_MATCH_CHANGE_UNVERIFIED);
 
     private final ProductErrorDefinition definition;
 

@@ -192,7 +192,7 @@ class MongoSinkPreparationStoreIT {
             var enabled = new SinkPreparationStore.Input(peer.key(), peer.modelHash(), peer.policy(),
                     peer.fullLoad(), List.of("number"));
             for (var change : List.of(List.of(peer, reordered), List.of(peer, orders), List.of(selected, enabled))) {
-                assertCode(() -> reopened.prepareTargets(change), IoError.PIPELINE_STATE_REBUILD_REQUIRED);
+                assertCode(() -> reopened.prepareTargets(change), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
                 assertThat(f.snapshot()).isEqualTo(before);
             }
         });
@@ -274,6 +274,13 @@ class MongoSinkPreparationStoreIT {
                 var reopened=new MongoSinkPreparationStore(new MongoCachePipelineAccess(client,client.getDatabase(f.cache.getName()),f.scope,f.fence,ACTIVE));
                 var changed=prepared(f,"orders","STRING(20480)");
                 assertThat(reopened.resolveModels(List.of(changed),inputs)).containsExactly(original);
+                var prior = original.input();
+                var selected = new SinkPreparationStore.Input(prior.key(), prior.modelHash(), prior.policy(),
+                        prior.fullLoad(), List.of("id"));
+                var newKey = new SinkPreparationStore.Prepared(selected, original.canonical());
+                assertCode(() -> reopened.resolveModels(List.of(newKey), inputs), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                assertCode(() -> reopened.prepareModels(List.of(newKey)), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                assertThat(f.rows().find().first()).isEqualTo(row);
                 reopened.prepareModels(List.of(original));assertThat(f.rows().find().first()).isEqualTo(row);
                 assertCode(() -> reopened.begin(original.input()),IoError.PIPELINE_STATE_REBUILD_REQUIRED);
                 var altered=new PipelinePreparationInputs("c".repeat(64),inputs.sourceHashes(),inputs.selectedTables(),inputs.directChannels());

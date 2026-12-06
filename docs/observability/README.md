@@ -484,6 +484,21 @@ history by fetching a new first page instead of caching or extending a completed
 `no-store`, keep gaps as gaps, and leave an absent value unknown. These rules prevent a stopped
 publisher, reset counter, expired sample, and measured zero from collapsing into the same graph.
 
+### Resume after editing the match fields
+
+`TS0480050` identifies the sync node and final table whose ordered match fields
+changed. Startup checks the whole target list before opening writers. Adding,
+removing or reordering fields can change which document an update will find.
+
+To resume the previous run, stop the pipeline with `--keep-state`, restore
+the previous selection and publish it, then start the pipeline. Check both
+`match_fields` and the override in `match_fields_by_table` for the renamed
+table. If the table previously relied on its inferred key, restore that default.
+
+To use the new fields when the source and target positions cannot be reconciled,
+follow the independent rebuild procedure below. Appending a snapshot to the
+original target can leave rows that only matched the previous key.
+
 ### Recover after a target key change loses its acknowledgement
 
 `TS0480043` means a target row may already have moved to its new key. A later

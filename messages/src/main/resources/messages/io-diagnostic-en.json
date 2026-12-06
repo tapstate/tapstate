@@ -198,5 +198,9 @@
   "TS0480049": {
     "message": "Tapstate cannot verify that the earlier shared CDC start for chain {chain} established a source checkpoint.",
     "solution": "Keep the shared chain and its consumers' progress. Review the earliest pipeline startup logs for this source and ask your deployment administrator to verify the chain checkpoint and retained changes before resuming."
+  },
+  "TS0480050": {
+    "message": "Pipeline '{pipeline}' stopped before writing to '{node}.{table}'. The match fields changed and the source and target positions have not been reconciled.",
+    "solution": "Keep the original state. Restore the previous match fields to resume under the original key. To switch keys without a verified common position, run a new full load into a separate target, reconcile the data and catch up on CDC before switching readers."
   }
 }

@@ -114,6 +114,9 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition SHARED_CDC_START_CHECKPOINT_UNPROVEN =
             DEFINITIONS.define(49, Severity.ERROR, Set.of("chain"));
 
+    public static final ProductErrorDefinition SYNC_MATCH_CHANGE_UNVERIFIED =
+            DEFINITIONS.define(50, Severity.ERROR, Set.of(PIPELINE, "node", "table"));
+
     private IoErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {
