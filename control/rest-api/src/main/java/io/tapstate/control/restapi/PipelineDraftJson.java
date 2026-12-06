@@ -19,14 +19,14 @@ final class PipelineDraftJson {
     private PipelineDraftJson() {
     }
 
-    static PipelineDraft read(ObjectMapper json, Map<String, Object> body, String pathId, long defaultRevision,
+    static PipelineDraft read(ObjectMapper json, Map<?, ?> body, String pathId, long defaultRevision,
             String updatedBy) {
         String id = text(body.get("pipelineId"), "pipelineId");
         if (pathId != null && !pathId.equals(id)) {
             throw new IllegalArgumentException("pipelineId does not match the path");
         }
         int schemaVersion = schemaVersion(
-                body.getOrDefault("schemaVersion", PipelineDraft.CURRENT_SCHEMA_VERSION));
+                body.containsKey("schemaVersion") ? body.get("schemaVersion") : PipelineDraft.CURRENT_SCHEMA_VERSION);
         long revision = defaultRevision;
         String mode = text(body.get("mode"), "mode").toUpperCase(java.util.Locale.ROOT);
         Map<String, Object> graph = object(body.get("graph"));

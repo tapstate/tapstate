@@ -199,8 +199,7 @@ class PipelinePreviewController {
         }
         String viewId;
         try {
-            var draft = PipelineDraftJson.read(json, json.convertValue(candidate,
-                    new tools.jackson.core.type.TypeReference<Map<String, Object>>() {}), pipelineId, version, "preview");
+            var draft = PipelineDraftJson.read(json, candidate, pipelineId, version, "preview");
             viewId = io.tapstate.control.core.PipelineDraftCompiler.viewOutputId(draft, node);
         } catch (IllegalArgumentException invalid) {
             throw MalformedRequest.rejecting("invalid draftModel.candidate", null);
@@ -208,8 +207,7 @@ class PipelinePreviewController {
         if (viewId == null || outputId != null && !viewId.equals(outputId)) {
             throw MalformedRequest.rejecting("draft node and candidate view differ", null);
         }
-        return new PipelinePreviewCommand(pipelineId, outputId, rootLimit, sampleId, drafts,
-                new io.tapstate.runtime.probe.PipelinePreviewRequest.DraftModelSelection(node, version, viewId));
+        return new PipelinePreviewCommand(pipelineId, outputId, rootLimit, sampleId, drafts, node, version, viewId);
     }
 
     private static void rejectUnknown(Map<?, ?> body, Set<String> allowed, String label) {
