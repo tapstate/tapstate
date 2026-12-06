@@ -4323,6 +4323,31 @@
       ]
     },
     {
+      "id": "temporary.nest-key-candidates",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "TEMPORARY_FILES",
+      "layer": "TEMPORARY",
+      "database": "LOCAL",
+      "physicalNames": [
+        "${java.io.tmpdir}/tapstate-nest-*.candidates"
+      ],
+      "responsibility": "Hold private candidate root bytes for one explicit stopped key comparison. Use an exclusive owner-only delete-on-close handle. Verify the complete content digest and stopped boundary before delivery. Never reopen a path or treat staged bytes as execution rights. A retry reconstructs all candidates from the original stopped task.",
+      "writers": [
+        "io.tapstate.app.StoppedNestStaging"
+      ],
+      "readers": [
+        "io.tapstate.app.StoppedNestStaging"
+      ],
+      "recovery": "temporary-files",
+      "consistency": "file-cache",
+      "growth": "One sequential file per explicit attempt, proportional to the encoded root states plus their length-prefixed UTF-16 addresses. Memory holds one root and fixed stream buffers. I/O failure, cancellation or a stale claim aborts the attempt.",
+      "evidence": [
+        "app/src/test/java/io/tapstate/app/StoppedNestStagingTest.java",
+        "e2e/src/test/java/io/tapstate/e2e/ExplicitTargetKeyIT.java"
+      ]
+    },
+    {
       "id": "temporary.validation-sort",
       "resourceVersion": 1,
       "proposalVersion": 1,

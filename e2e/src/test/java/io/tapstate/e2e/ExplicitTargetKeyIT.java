@@ -836,7 +836,9 @@ class ExplicitTargetKeyIT {
             var second = peer.find(new Document("ID", 3)).first();
             swapBusinessKeys(peer, first, second);
             try {
-                assertThatThrownBy(() -> server.prepareStoppedNestRows(intent, epoch, candidate, (key, bytes) -> {}))
+                assertThatThrownBy(() -> server.prepareStoppedNestRows(intent, epoch, candidate, (key, bytes) -> {
+                    throw new AssertionError("wrong target pairing exposed a candidate root");
+                }))
                         .isInstanceOfSatisfying(TapstateException.class, error -> {
                             assertThat(error.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
                             assertThat(error.args()).containsEntry("table", "by_id_ORDERS");

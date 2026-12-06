@@ -248,7 +248,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentSnapshot intent, long epoch,
             java.util.function.BiConsumer<String, io.tapstate.runtime.engine.nest.NestOutputReplay> visitor) {
         return inspectStoppedNest(intent, epoch, (dag, plan, captured, scan, guard) ->
-                plan.inspect(scan, (key, stored) -> visitor.accept(key, stored.replay())));
+                plan.inspect(scan, (key, stored) -> visitor.accept(key, stored.replay())), null);
     }
 
     /** Read-only pairing check. A successful comparison cannot authorize a source handoff. */
@@ -257,20 +257,30 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     }
 
     /**
-     * Stream provisional bytes from the same snapshot used for pairing. The caller must use private staging,
-     * discard the entire attempt on failure and keep it inactive pending source handoff and target exclusion.
+     * Deliver only after pairing, source coverage and the stopped boundary have all passed. The receiver
+     * must discard its private copy on failure. Delivery grants no authority to activate a writer.
      */
     String prepareStoppedNestRows(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate,
-            java.util.function.BiConsumer<String, byte[]> staging) {
+            java.util.function.BiConsumer<String, byte[]> receiver) {
         var version = io.tapstate.core.model.canonical.CanonicalHash.of(candidate);
-        inspectStoppedNest(intent, epoch, (dag, plan, captured, scan, guard) -> {
-            var tables = dag.stoppedNestCandidate(plan, captured.models(), candidate);
-            return StoppedNestTargets.verify(plan, captured.expanded(), captured.snapshot(),
-                    context.getBean(ConnectorProvisioner.class), context.getBean(ValidationMemberResources.Member.class),
-                    tables, scan, guard, staging);
-        });
-        if (!version.equals(io.tapstate.core.model.canonical.CanonicalHash.of(candidate))) throw ThreeLayerStorePort.refused();
-        return version;
+        Runnable requireVersion = () -> {
+            if (!version.equals(io.tapstate.core.model.canonical.CanonicalHash.of(candidate))) {
+                throw ThreeLayerStorePort.refused();
+            }
+        };
+        try (var stage = receiver == null ? null : StoppedNestStaging.open()) {
+            inspectStoppedNest(intent, epoch, (dag, plan, captured, scan, guard) -> {
+                var tables = dag.stoppedNestCandidate(plan, captured.models(), candidate);
+                return StoppedNestTargets.verify(plan, captured.expanded(), captured.snapshot(),
+                        context.getBean(ConnectorProvisioner.class), context.getBean(ValidationMemberResources.Member.class),
+                        tables, scan, guard, stage == null ? null : stage::append);
+            }, stage == null ? null : guard -> {
+                requireVersion.run();
+                stage.deliver(guard, receiver);
+            });
+            requireVersion.run();
+            return version;
+        }
     }
 
     private interface StoppedInspection {
@@ -279,7 +289,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     }
 
     private Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentSnapshot intent, long epoch,
-            StoppedInspection inspection) {
+            StoppedInspection inspection, java.util.function.Consumer<Runnable> afterChecks) {
         if (!available()) throw StorageRuntime.unavailable();
         var recheck = new NativeStoppedTerminalRecheck(configuration, original.cache(), context.getBean(Engine.class),
                 context.getBean(HazelcastExecutionPlans.class),
@@ -307,7 +317,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 throw ThreeLayerStorePort.refused();
             }
             return counts;
-        });
+        }, afterChecks);
     }
 
     private StoreBackedDerivedSchemas.Command modelCommand(String pipeline, PipelineActuationOwnership ownership) {

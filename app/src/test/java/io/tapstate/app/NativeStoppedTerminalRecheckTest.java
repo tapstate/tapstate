@@ -62,7 +62,7 @@ class NativeStoppedTerminalRecheckTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"edit", "restart", "pending", "new-plan", "checkpoint", "takeover"})
+    @ValueSource(strings = {"edit", "restart", "pending", "new-plan", "checkpoint", "takeover", "late-edit"})
     void onlineInspectionDiscardsRowsIfTheStopOrOutputIsNoLongerSettled(String change) {
         var f = new Fixture();
         var ownership = mock(PipelineActuationOwnership.class);
@@ -109,10 +109,16 @@ class NativeStoppedTerminalRecheckTest {
             }
             return java.util.Map.of(location, 1L);
         });
-        assertThatThrownBy(() -> f.recheck.inspectNest(ownership, PROCESSED, 7, (claim, guard, scan) -> scan.read(visitor)))
+        var delivery = new java.util.concurrent.atomic.AtomicBoolean();
+        assertThatThrownBy(() -> f.recheck.inspectNest(ownership, PROCESSED, 7,
+                (claim, guard, scan) -> scan.read(visitor), guard -> {
+                    delivery.set(true);
+                    when(f.config.configurationRevision()).thenReturn(2L);
+                }))
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
                         assertThat(failure.code()).isEqualTo(change.equals("pending")
                                 ? IoError.KEY_MOVE_RECOVERY_UNCERTAIN : IoError.WORKLOAD_CLAIM_FENCED));
+        assertThat(delivery.get()).isEqualTo(change.equals("late-edit"));
         if (change.equals("pending")) verifyNoInteractions(visitor);
         else verify(visitor).accept(eq(location), eq("key"), any(), eq(false));
         verify(command).close();
