@@ -30,6 +30,31 @@ class PdkSinkKeyConstraintsTest {
             List.of(new TargetIndex(List.of("owner"), true)));
 
     @Test
+    void invalidMatchNamesCannotTriggerPreparationOfAMissingCollection(@TempDir Path directory) {
+        var ref = IdentityConnectorFixture.ref(directory);
+        var config = new SinkConfig("mongodb-atlas", Map.of("exists", false), WriteMode.UPSERT, DdlPolicy.FAIL);
+        var writes = new ArrayList<String>();
+        var port = new PdkSinkPort(id -> ref).withOperationObserver(new SourceOperationObserver() {
+            public void completed(Capability capability, Throwable failure) { }
+            public void completed(String table, Capability capability, Throwable failure) {
+                if (capability == Capability.TARGET_WRITE) writes.add(table);
+            }
+        });
+        for (String field : List.of("owner.number", "$number", "order\0number")) {
+            var target = new TargetTable("orders", List.of(TARGET.fields().getFirst(),
+                    new TargetField(field, "bigint", false, TapstateType.INT64)),
+                    List.of(new TargetIndex(List.of(field), true)), null, List.of(field));
+            var failure = org.assertj.core.api.Assertions.catchThrowable(() ->
+                    port.verifySelectedTables(config, Map.of("orders", target), Map.of("orders", evidence -> {})));
+            assertThat(writes).as("target writes for %s", field).isEmpty();
+            assertThat(failure).isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error -> {
+                assertThat(error.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                assertThat(error.args()).containsEntry("table", "orders");
+            });
+        }
+    }
+
+    @Test
     void refusesAnIncompatibleExistingKeyOrAnIncompleteTypeCheck(@TempDir Path directory) {
         var target = new TargetTable("orders", TARGET.fields(), TARGET.indexes(), null, List.of("id"));
         try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(directory), Map.of())) {

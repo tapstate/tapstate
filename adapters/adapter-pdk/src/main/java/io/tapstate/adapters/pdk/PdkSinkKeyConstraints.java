@@ -49,7 +49,14 @@ final class PdkSinkKeyConstraints {
             Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks) throws Throwable {
         Set<String> missing = new HashSet<>();
         for (String stream : checks.keySet()) {
-            String table = targets.get(stream).name();
+            var target = targets.get(stream);
+            String table = target.name();
+            if (target.matchFields() != null && PdkTargetIdentityPlanner.hasFlexibleColumns(connector.connectorId())
+                    && !target.matchFields().stream().allMatch(MongoIdentityKeys::validFieldName)) {
+                throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                        Map.of("connector", connector.connectorId(), "table", table,
+                                "detail", "match_fields must name top-level MongoDB fields without dots, leading $ or NUL"), null);
+            }
             if (table.startsWith("system.")) throw new IllegalArgumentException("reserved target collection " + table);
             missing.add(table);
         }
