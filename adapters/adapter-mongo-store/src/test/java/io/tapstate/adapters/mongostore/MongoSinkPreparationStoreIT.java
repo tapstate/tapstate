@@ -134,6 +134,33 @@ class MongoSinkPreparationStoreIT {
             assertCode(() -> reopened.begin(input),IoError.PIPELINE_STATE_REBUILD_REQUIRED);assertThat(f.snapshot()).isEqualTo(held);
         });
     }
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void aNewExecutionCannotStartPeerPreparationAfterAnUnconfirmedClear(boolean selectedFirst) {
+        withFixture(f -> {
+            var orders = f.input("orders");
+            var selected = new SinkPreparationStore.Input(orders.key(), orders.modelHash(), orders.policy(),
+                    orders.fullLoad(), List.of("tenant", "number"));
+            var peer = f.input("returns");
+            var store = f.store();
+            store.prepareTargets(List.of(selected, peer));
+            var interrupted = selectedFirst ? selected : peer;
+            var untouched = selectedFirst ? peer : selected;
+            store.begin(interrupted);
+
+            var claims = f.domain.workloadClaims(f.business);
+            var current = claims.readPipeline(f.scope).orElseThrow().claim();
+            var next = claims.advanceExecution(current, 1, Set.of(OWNER.nodeId())).orElseThrow();
+            var reopened = new MongoSinkPreparationStore(new MongoCachePipelineAccess(
+                    f.client, f.cache, f.scope, WorkloadClaimFence.from(next), ACTIVE));
+            var before = f.snapshot();
+            assertCode(() -> reopened.prepareTargets(List.of(untouched, interrupted)),
+                    IoError.PIPELINE_STATE_REBUILD_REQUIRED);
+            assertThat(f.snapshot()).isEqualTo(before);
+            assertThat(reopened.load(untouched).revision()).isZero();
+            assertThat(reopened.load(interrupted).revision()).isOne();
+        });
+    }
+
     @Test void lateResultCannotCompleteAfterOriginalClaimAdvances() {
         withFixture(f -> {
             var input=f.input("orders");var store=f.store();store.prepareTargets(List.of(input));var attempt=store.begin(input);

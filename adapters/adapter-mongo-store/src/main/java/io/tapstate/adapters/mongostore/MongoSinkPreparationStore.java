@@ -658,7 +658,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
 
     private Map<Key, Document> verifyOriginalTargets(ClientSession session, Document marker, List<Document> proposed, String operation) {
         if (proposed.equals(marker.get(TARGETS))) {
-            return verifyClosure(session, proposed, operation);
+            return verifyClosure(session, proposed, operation, access.originalClaim());
         }
         var rows = verifyClosure(session, documents(marker.get(TARGETS)), operation);
         for (var entry : proposed) {
@@ -681,6 +681,11 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
 
     private Map<Key, Document> verifyClosure(
             ClientSession session, List<Document> targets, String operation) {
+        return verifyClosure(session, targets, operation, null);
+    }
+
+    private Map<Key, Document> verifyClosure(
+            ClientSession session, List<Document> targets, String operation, WorkloadClaimFence startingClaim) {
         var expected = new HashSet<>(targets);
         long total = 0;
         var result = new LinkedHashMap<Key, Document>();
@@ -698,6 +703,11 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                     total += bytes.length;
                 }
                 if (!held.operationId().equals(operation) || !expected.remove(input(held.input())))
+                    throw rebuild(access.scope);
+                // Reject the entire startup before a peer can clear. Only the issuing execution
+                // can still confirm an in-flight operation (including deferred preparation).
+                if (startingClaim != null && held.phase() == Phase.PREPARING
+                        && held.originalClaim() != null && !startingClaim.equals(held.originalClaim()))
                     throw rebuild(access.scope);
                 result.put(held.input().key(), raw);
             }
