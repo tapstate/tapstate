@@ -2968,6 +2968,26 @@ final class StoreBackedDagSource implements DagSource {
         return progress;
     }
 
+    StoppedNestOutputs stoppedNestOutputs(io.tapstate.spi.store.PipelineIntentScope scope, PipelineResource pipeline,
+            SourceModelSnapshot models, List<SinkPreparationStore.Input> targets, String database) {
+        if (!startsWithNest(pipeline) || !(pipeline.serve() instanceof ServeBlock.Inline serve)
+                || serve.sync() == null || serve.sync().stream().noneMatch(SyncElement::hasMatchFields)
+                || !supportsSelectedKeys(pipeline, serve) || targets.size() != serve.sync().size()
+                || targets.stream().anyMatch(t -> !scope.equals(t.key().scope()) || t.matchFields().isEmpty())) {
+            throw ThreeLayerStorePort.refused();
+        }
+        var inputs = DraftModelInputs.forStart(artifacts(), models::modelForBinding);
+        var source = forModelInputs(artifacts(), inputs);
+        var verified = source.validateMatchFields(pipeline, artifacts(), inputs, targets);
+        var vertices = source.sourceVertices(pipeline);
+        var tables = source.nestTablesByAlias(pipeline, sourceTablesByName(vertices));
+        var coordinates = OperatorCoordinatePlan.compile(scope, pipeline, database, tables::get, Map.of(), nestSettings);
+        var step = pipeline.transforms().getFirst().id();
+        var compiled = bindNestOutputs(coordinates.compiledNests(), verified, pipeline,
+                sourceIdByTable(pipeline, vertices), ignored -> List.of(), Map.of(), false).get(step);
+        return new StoppedNestOutputs(scope, coordinates, step, compiled);
+    }
+
     private static Map<String, NestBinding.CompiledStep> bindNestOutputs(
             Map<String, NestBinding.CompiledStep> steps, VerifiedMatchPlan verified, PipelineResource pipeline,
             Map<String, String> owners, Function<FromRef, List<String>> producers,

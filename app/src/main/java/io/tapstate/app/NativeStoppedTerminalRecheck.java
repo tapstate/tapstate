@@ -57,10 +57,18 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
                 && configuration.intents().loadForActuation(processed.scope().pipelineId()).filter(processed::equals).isPresent();
     }
 
+    interface Scan {
+        Map<OperatorPlacement, Long> read(PipelineStoreViews.NestVisitor visitor);
+    }
+
+    interface Inspection {
+        Map<OperatorPlacement, Long> inspect(WorkloadClaimFence claim, Runnable guard, Scan scan);
+    }
+
     /** The caller may use visited rows only after the same stopped intent and checkpoint pass both checks. */
     Map<OperatorPlacement, Long> inspectNest(PipelineActuationOwnership ownership, PipelineIntentSnapshot intent,
-            long epoch, PipelineStoreViews.NestVisitor visitor) {
-        Objects.requireNonNull(visitor);
+            long epoch, Inspection inspection) {
+        Objects.requireNonNull(inspection);
         var scope = intent.scope();
         var pipeline = scope.pipelineId();
         active.run();
@@ -81,7 +89,7 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
             if (!terminal(scope, command.claim())) throw ThreeLayerStorePort.refused();
             requireCurrent(intent, preparation, revision, checkpoint);
             if (!command.ownsLastExecution()) {
-                return inspectUnderControl(command, intent, preparation, revision, checkpoint, visitor);
+                return inspectUnderControl(command, intent, preparation, revision, checkpoint, inspection);
             }
             // End the exact writer tenure through the normal release transaction. It revokes
             // local placement fences as well as the claim used by distributed writers.
@@ -96,23 +104,24 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
             command.requireActive();
             if (!terminal(scope, claim)) throw ThreeLayerStorePort.refused();
             requireCurrent(intent, preparation, revision, checkpoint);
-            return inspectUnderControl(command, intent, preparation, revision, checkpoint, visitor);
+            return inspectUnderControl(command, intent, preparation, revision, checkpoint, inspection);
         }
     }
 
     private Map<OperatorPlacement, Long> inspectUnderControl(PipelineActuationOwnership.Control command,
             PipelineIntentSnapshot intent, PipelinePreparation preparation, long revision, CheckpointDoc checkpoint,
-            PipelineStoreViews.NestVisitor visitor) {
+            Inspection inspection) {
         var scope = intent.scope();
         Runnable guard = () -> {
             active.run();
             command.requireHeld();
             if (Thread.currentThread().isInterrupted()) throw ThreeLayerStorePort.refused();
         };
-        var counts = cache.inspectStoppedNest(scope, command.claim(), checkpoint.epoch(), guard, (placement, key, state, pending) -> {
-            if (pending) throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
-            visitor.accept(placement, key, state, false);
-        });
+        var counts = inspection.inspect(command.claim(), guard, visitor ->
+                cache.inspectStoppedNest(scope, command.claim(), checkpoint.epoch(), guard, (placement, key, state, pending) -> {
+                    if (pending) throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
+                    visitor.accept(placement, key, state, false);
+                }));
         if (!terminal(scope, command.claim())) throw ThreeLayerStorePort.refused();
         command.requireActive();
         requireCurrent(intent, preparation, revision, checkpoint);

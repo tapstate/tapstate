@@ -629,7 +629,7 @@ class ExplicitTargetKeyIT {
             if (projected) sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=107 WHERE ID=2");
             sql.executeUpdate("DELETE FROM ORDERS WHERE ID=3");
             if (server instanceof InProcessServer local) {
-                verifyStoppedNestOutput(workspace.get("orders.tap.yml"), onlineStoppedRoots(local, storage), rows, peer);
+                verifyStoppedNestOutput(onlineStoppedRoots(local, storage), rows, peer);
                 resumeNestedOrders(control, storage, workspace, rows, peer, projected, shared, number);
             } else if (inferredPeer) {
                 // Process-backed leases are local to the server JVM. Only acquire a timed
@@ -717,7 +717,7 @@ class ExplicitTargetKeyIT {
         control.apply(workspace);
     }
 
-    private static Map<String, byte[]> onlineStoppedRoots(InProcessServer server, PreparedNativeStore storage) throws Exception {
+    private static List<NestOutputReplay> onlineStoppedRoots(InProcessServer server, PreparedNativeStore storage) throws Exception {
         var intent = NativePipelineScopes.intent(storage, PIPELINE);
         var root = OperatorMapCoordinates.nest(intent.scope(), storage.cacheDatabase(), "assembled", List.of(),
                 OperatorMapCoordinates.NestMap.STATE, null);
@@ -730,17 +730,50 @@ class ExplicitTargetKeyIT {
             var position = sourceProgress(storage, false);
             var scope = new Document("_id.placement.scope.pipelineId", PIPELINE);
             long expected = database.getCollection("nest_state").countDocuments(scope);
-            assertThatThrownBy(() -> server.inspectStoppedNest(intent, epoch - 1,
-                    (p, key, bytes, pending) -> { throw new AssertionError("obsolete checkpoint"); }))
+            java.util.function.BiConsumer<String, NestOutputReplay> unexpected = (key, replay) -> {
+                throw new AssertionError("invalid preparation reached a root");
+            };
+            assertThatThrownBy(() -> server.inspectStoppedNest(intent, epoch - 1, unexpected))
                     .isInstanceOf(TapstateException.class);
+            var receipts = database.getCollection("sink_preparations");
+            var receipt = receipts.find(new Document("_id.scope.pipelineId", PIPELINE)
+                    .append("input.matchFields", new Document("$size", 2))).first();
+            assertThat(receipt).isNotNull();
+            var receiptId = new Document("_id", receipt.get("_id"));
+            assertThat(receipts.deleteOne(receiptId).getDeletedCount()).isOne();
+            try {
+                assertThatThrownBy(() -> server.inspectStoppedNest(intent, epoch, unexpected))
+                        .isInstanceOf(TapstateException.class);
+            } finally {
+                receipts.insertOne(receipt);
+            }
+            // Change both copies together. Internal agreement alone cannot prove the original key.
+            var claims = database.getCollection("workload_claims");
+            var input = receipt.get("input", Document.class);
+            var claimId = new Document("pipelineScope.pipelineId", PIPELINE)
+                    .append("sinkPreparations.targets.key", input.get("key"));
+            for (var field : List.of("matchFields", "matchOriginHash")) {
+                Object changed = field.equals("matchFields")
+                        ? List.copyOf(input.getList(field, String.class).reversed()) : "0".repeat(64);
+                String path = "sinkPreparations.targets.$." + field;
+                try {
+                    assertThat(claims.updateOne(claimId, new Document("$set", new Document(path, changed)))
+                            .getModifiedCount()).isOne();
+                    receipts.updateOne(receiptId, new Document("$set", new Document("input." + field, changed)));
+                    assertThatThrownBy(() -> server.inspectStoppedNest(intent, epoch, unexpected))
+                            .isInstanceOfSatisfying(TapstateException.class, failure ->
+                                    assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
+                } finally {
+                    claims.updateOne(claimId, new Document("$set", new Document(path, input.get(field))));
+                    receipts.replaceOne(receiptId, receipt);
+                }
+            }
             var failure = new IllegalStateException("interrupt verification");
             assertThatThrownBy(() -> server.inspectStoppedNest(intent, epoch,
-                    (p, key, bytes, pending) -> { throw failure; })).isSameAs(failure);
-            var roots = new LinkedHashMap<String, byte[]>();
-            var counts = server.inspectStoppedNest(intent, epoch, (p, key, bytes, pending) -> {
-                assertThat(pending).isFalse();
-                if (p.equals(root)) assertThat(roots.put(key, bytes)).isNull();
-            });
+                    (key, replay) -> { throw failure; })).isSameAs(failure);
+            var roots = new LinkedHashMap<String, NestOutputReplay>();
+            var counts = server.inspectStoppedNest(intent, epoch, (key, replay) ->
+                    assertThat(roots.put(key, replay)).isNull());
             assertThat(counts.values().stream().mapToLong(Long::longValue).sum()).isEqualTo(expected);
             assertThat(counts.get(root)).isEqualTo((long) roots.size());
             var after = state.find(id).first();
@@ -748,7 +781,7 @@ class ExplicitTargetKeyIT {
             assertThat(after).containsExactlyInAnyOrderEntriesOf(new Document(checkpoint)
                     .append("runtimeWriteFence", after.getLong("runtimeWriteFence")));
             assertThat(sourceProgress(storage, false)).isEqualTo(position);
-            return roots;
+            return List.copyOf(roots.values());
         }
     }
 
@@ -797,19 +830,28 @@ class ExplicitTargetKeyIT {
         });
         var projection = (TransformBody.MapProjection) ((Step.Inline) steps.get(1)).body();
         var filter = (TransformBody.Filter) ((Step.Inline) steps.get(2)).body();
-        var images = new ArrayList<Document>();
-        int hidden = 0;
+        var replays = new ArrayList<NestOutputReplay>();
         try (var map = StatelessTransforms.map(MapSpec.from(projection));
                 var visible = StatelessTransforms.filter(filter.expr())) {
             for (var state : history.entrySet()) {
                 var replay = NestOutputReplay.inspectStored(state.getKey(), state.getValue(), topology,
                         "assembled", List.of(map, visible));
-                assertThat(replay.positions()).isNotEmpty();
-                assertThat(replay.targets()).extracting(target -> target.table())
-                        .containsExactlyInAnyOrder("live_ORDERS", "by_id_ORDERS");
-                if (replay.image().isPresent()) images.add(new Document(ConvertedValue.unwrapRow(replay.image().get())));
-                else if (replay.rootPresent()) hidden++;
+                replays.add(replay);
             }
+        }
+        verifyStoppedNestOutput(replays, business, peer);
+    }
+
+    private static void verifyStoppedNestOutput(List<NestOutputReplay> replays,
+            MongoCollection<Document> business, MongoCollection<Document> peer) throws Exception {
+        var images = new ArrayList<Document>();
+        int hidden = 0;
+        for (var replay : replays) {
+            assertThat(replay.positions()).isNotEmpty();
+            assertThat(replay.targets()).extracting(target -> target.table())
+                    .containsExactlyInAnyOrder("live_ORDERS", "by_id_ORDERS");
+            if (replay.image().isPresent()) images.add(new Document(ConvertedValue.unwrapRow(replay.image().get())));
+            else if (replay.rootPresent()) hidden++;
         }
         assertThat(hidden).isOne();
         assertThat(images).hasSize(2);

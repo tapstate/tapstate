@@ -226,6 +226,15 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             preparer.prepareForStartIntent(scope, captured, intentRevision);
             return;
         }
+        var inputs = capturePreparation(scope).inputs();
+        preparer.prepareForStartIntent(scope, inputs, intentRevision);
+        preparer.verifyRetainedSources(scope, inputs);
+    }
+
+    private record CapturedPreparation(ArtifactStore snapshot, PipelineResource expanded,
+            SourceModelSnapshot models, PipelinePreparationInputs inputs) {}
+
+    private CapturedPreparation capturePreparation(PipelineIntentScope scope) {
         var snapshot = ReadOnlyArtifactSnapshot.capture(context.getBean(ArtifactStore.class));
         var authored = StoredArtifacts.requirePipeline(snapshot, scope.pipelineId());
         var expanded = PipelineInlining.inline(authored, snapshot);
@@ -233,17 +242,30 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         expanded.sourceIds().forEach(id -> sources.put(id, StoredArtifacts.requireSource(snapshot, id)));
         var models = SourceModelSnapshot.capture(scope.pipelineId(), sources.values(), port.schemas());
         var inputs = models.preparationInputs(scope, authored, expanded, sources);
-        preparer.prepareForStartIntent(scope, inputs, intentRevision);
-        preparer.verifyRetainedSources(scope, inputs);
+        return new CapturedPreparation(snapshot, expanded, models, inputs);
     }
+
     Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentSnapshot intent, long epoch,
-            PipelineStoreViews.NestVisitor visitor) {
+            java.util.function.BiConsumer<String, io.tapstate.runtime.engine.nest.NestOutputReplay> visitor) {
         if (!available()) throw StorageRuntime.unavailable();
         var recheck = new NativeStoppedTerminalRecheck(configuration, original.cache(), context.getBean(Engine.class),
                 context.getBean(HazelcastExecutionPlans.class),
                 new HazelcastOperatorReadiness(context.getBean(HazelcastInstance.class), Duration.ofSeconds(30)),
                 memberStorage::requireNode);
-        return recheck.inspectNest(context.getBean(PipelineActuationOwnership.class), intent, epoch, visitor);
+        return recheck.inspectNest(context.getBean(PipelineActuationOwnership.class), intent, epoch, (claim, guard, scan) -> {
+            var scope = intent.scope();
+            var captured = capturePreparation(scope);
+            var cache = original.cache();
+            var targets = cache.stoppedNestTargets(scope, claim, captured.inputs(), guard);
+            var dag = new StoreBackedDagSource(port, context.getBean(NestSettings.class), captured.snapshot());
+            var plan = dag.stoppedNestOutputs(scope, captured.expanded(), captured.models(),
+                    targets.stream().map(SinkPreparationStore.Snapshot::input).toList(), port.operatorStateStores().defaultDatabase());
+            var counts = plan.inspect(scan, visitor);
+            if (!targets.equals(cache.stoppedNestTargets(scope, claim, captured.inputs(), guard))) {
+                throw ThreeLayerStorePort.refused();
+            }
+            return counts;
+        });
     }
 
     private StoreBackedDerivedSchemas.Command modelCommand(String pipeline, PipelineActuationOwnership ownership) {

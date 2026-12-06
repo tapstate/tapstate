@@ -215,6 +215,26 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
                 session -> inspectSinks(session, claim(session), false).hasPreparedModels());
     }
 
+    // A stopped proof cannot finish an interrupted preparation or admit newly selected tables.
+    List<Snapshot> stoppedTargets(PipelinePreparationInputs expected) {
+        requireWriter();
+        return access.metadataTransaction(SystemCollections.CACHE_SINK_PREPARATIONS, false, session -> {
+            var claim = requireClaimScope(access.verifyOriginalClaim(session, true));
+            if (!MongoPipelineSourcePreparations.retained(claim, access.scope).equals(expected)) throw rebuild(access.scope);
+            var targets = new ArrayList<Input>();
+            var control = marker(claim, targets);
+            if (targets.isEmpty()) throw rebuild(access.scope);
+            var rows = verifyClosure(session, documents(control.get(TARGETS)), control.getString(PREPARATION_ID));
+            var result = new ArrayList<Snapshot>();
+            for (var target : targets) {
+                var held = decode(rows.get(target.key()));
+                if (held.phase() != Phase.READY) throw rebuild(access.scope);
+                result.add(held);
+            }
+            return List.copyOf(result);
+        });
+    }
+
     PipelineCachePreparations.RetainedSinks retainedSinks(ClientSession session, Document preparedClaim) {
         return inspectSinks(session, requireClaimScope(preparedClaim), true);
     }

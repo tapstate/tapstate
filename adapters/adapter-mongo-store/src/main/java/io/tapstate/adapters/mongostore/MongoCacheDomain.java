@@ -764,6 +764,13 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return new MongoCacheNestShapeStore(pipelineAccess(scope, original, requireActive), database);
     }
 
+    public java.util.List<io.tapstate.spi.store.SinkPreparationStore.Snapshot> stoppedNestTargets(
+            PipelineIntentScope scope, WorkloadClaimFence original,
+            io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive) {
+        var access = pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive);
+        return new MongoSinkPreparationStore(access).stoppedTargets(expected);
+    }
+
     @Override public Map<io.tapstate.spi.store.OperatorPlacement, Long> inspectStoppedNest(PipelineIntentScope scope,
             WorkloadClaimFence original, long stoppedEpoch, Runnable requireActive, NestVisitor visitor) {
         var access = pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive);
