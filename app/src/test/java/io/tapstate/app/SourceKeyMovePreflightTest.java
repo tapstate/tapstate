@@ -997,8 +997,10 @@ class SourceKeyMovePreflightTest {
                 NodeParallelism.Scope.NATIVE, 2, 2, 4, List.of());
         var shape = new ExecutionShape(2, Map.of(sink, width), Map.of(), Map.of(sink, Map.of(
                 "orders", new SinkTarget("orders", List.of("tenant", "external_id"), true))));
-        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, ignored -> new NativeFilterAck(""),
-                frontier, shape));
+        var dag = PipelineDagBuilder.build(pipeline, bindings, ignored -> new NativeFilterAck(""), frontier, shape);
+        assertThat(dag.getOutboundEdges("input")).extracting(edge -> edge.getDestName())
+                .containsExactly("selected-filter.serve.s.0");
+        var job = first.getJet().newJob(dag);
         try {
             if (missingSecondary) {
                 assertThatThrownBy(() -> job.getFuture().get(20, TimeUnit.SECONDS)).hasStackTraceContaining("TS0440017");

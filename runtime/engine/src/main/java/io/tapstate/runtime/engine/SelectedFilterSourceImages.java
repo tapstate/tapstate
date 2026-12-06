@@ -1,6 +1,5 @@
 package io.tapstate.runtime.engine;
 
-import com.hazelcast.jet.core.DAG;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.RowExpressions;
 import io.tapstate.core.event.Envelope;
@@ -26,7 +25,7 @@ final class SelectedFilterSourceImages {
     private SelectedFilterSourceImages() {
     }
 
-    static Map<String, SourceKeyMovePreflight.Check> plan(DAG dag, PipelineResource pipeline,
+    static Map<String, SourceKeyMovePreflight.Check> plan(Map<String, List<String>> upstreams, PipelineResource pipeline,
             Set<String> rawSources, Map<String, List<String>> sinkInputs, Set<String> coveredSinks, ExecutionShape shape) {
         if (pipeline.transforms() == null) return Map.of();
         Map<String, Map<Demand, EarlierInputs>> byNode = new LinkedHashMap<>();
@@ -69,8 +68,8 @@ final class SelectedFilterSourceImages {
                 // A stateful or opaque step needs its own old-image evidence.
                 default -> { continue; }
             }
-            for (var edge : dag.getInboundEdges(step.id())) {
-                input.forEach((demand, columns) -> merge(byNode, edge.getSourceName(), demand, columns));
+            for (String upstream : upstreams.get(step.id())) {
+                input.forEach((demand, columns) -> merge(byNode, upstream, demand, columns));
             }
         }
 

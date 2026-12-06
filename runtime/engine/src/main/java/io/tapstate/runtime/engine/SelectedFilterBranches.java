@@ -2,7 +2,6 @@ package io.tapstate.runtime.engine;
 
 import com.hazelcast.function.FunctionEx;
 import com.hazelcast.function.SupplierEx;
-import com.hazelcast.jet.core.DAG;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.RowExpressions;
 import io.tapstate.core.event.Envelope;
@@ -28,7 +27,7 @@ final class SelectedFilterBranches {
 
     private SelectedFilterBranches() {}
 
-    record Path(String source, List<Step.Inline> steps, SelectedMapAdmission admission) {
+    record Path(String source, List<String> nodes, List<Step.Inline> steps, SelectedMapAdmission admission) {
         boolean filtersRows() {
             return steps.stream().anyMatch(step -> step.body() instanceof TransformBody.Filter);
         }
@@ -101,42 +100,41 @@ final class SelectedFilterBranches {
         }
     }
 
-    static List<Path> plan(DAG dag, List<String> upstream, Set<String> rawSources,
+    static List<Path> plan(Map<String, List<String>> inputs, List<String> upstream, Set<String> rawSources,
             Map<String, Step.Inline> steps, ExecutionShape shape) {
         var paths = new ArrayList<Path>();
         var sources = new LinkedHashSet<String>();
         var expressions = new java.util.HashMap<String, RowExpressions.RowInputs>();
         Function<String, RowExpressions.RowInputs> analyze = expr -> expressions.computeIfAbsent(expr, RowExpressions::rowInputs);
         for (String input : upstream) {
-            if (!collect(dag, input, rawSources, steps, shape, List.of(), sources, paths, analyze)) return List.of();
+            if (!collect(inputs, input, rawSources, steps, shape, List.of(), sources, paths, analyze)) return List.of();
         }
         return paths.stream().anyMatch(path -> !path.steps().isEmpty()) ? List.copyOf(paths) : List.of();
     }
 
-    private static boolean collect(DAG dag, String vertex, Set<String> rawSources, Map<String, Step.Inline> steps,
+    private static boolean collect(Map<String, List<String>> inputs, String vertex, Set<String> rawSources, Map<String, Step.Inline> steps,
             ExecutionShape shape, List<Step.Inline> downstream, Set<String> sources, List<Path> paths,
             Function<String, RowExpressions.RowInputs> analyze) {
         if (rawSources.contains(vertex)) {
             if (!sources.add(vertex)) return false;
+            var program = downstream.stream().filter(step -> !(step.body() instanceof TransformBody.Union)).toList();
             SelectedMapAdmission admission = null;
-            if (downstream.stream().anyMatch(step -> !replayable(step.body(), analyze))) {
-                if (downstream.stream().noneMatch(step -> step.body() instanceof TransformBody.Filter)) return false;
-                admission = SelectedMapAdmission.forFilteredPath(downstream, analyze);
+            if (program.stream().anyMatch(step -> !replayable(step.body(), analyze))) {
+                if (program.stream().noneMatch(step -> step.body() instanceof TransformBody.Filter)) return false;
+                admission = SelectedMapAdmission.forFilteredPath(program, analyze);
                 if (admission == null) return false;
             }
-            paths.add(new Path(vertex, List.copyOf(downstream), admission));
+            paths.add(new Path(vertex, downstream.stream().map(Step::id).toList(), program, admission));
             return true;
         }
         var step = steps.get(vertex);
         if (step == null || shape.isNative(vertex)) return false;
-        List<Step.Inline> path = downstream;
-        if (!(step.body() instanceof TransformBody.Union)) {
-            if (!(step.body() instanceof TransformBody.MapProjection || step.body() instanceof TransformBody.Filter)) return false;
-            path = new ArrayList<>(downstream);
-            path.addFirst(step);
-        }
-        for (var edge : dag.getInboundEdges(vertex)) {
-            if (!collect(dag, edge.getSourceName(), rawSources, steps, shape, path, sources, paths, analyze)) return false;
+        if (!(step.body() instanceof TransformBody.Union || step.body() instanceof TransformBody.MapProjection
+                || step.body() instanceof TransformBody.Filter)) return false;
+        var path = new ArrayList<>(downstream);
+        path.addFirst(step);
+        for (String input : inputs.get(vertex)) {
+            if (!collect(inputs, input, rawSources, steps, shape, path, sources, paths, analyze)) return false;
         }
         return true;
     }
