@@ -227,14 +227,16 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         return inspectSinks(session, requireClaimScope(preparedClaim), true);
     }
 
-    private PipelineCachePreparations.RetainedSinks inspectSinks(ClientSession session, Document claim, boolean reuseRows) {
+    private PipelineCachePreparations.RetainedSinks inspectSinks(ClientSession session, Document claim, boolean retainedStartup) {
         var targets = new ArrayList<Input>();
         var control = marker(claim, targets);
         if (control.get(TARGETS) == null) return new PipelineCachePreparations.RetainedSinks(false, targets);
-        var rows = verifyClosure(session, documents(control.get(TARGETS)), control.getString(PREPARATION_ID));
+        // Opening capture can replace writer evidence before the final roster transaction.
+        var rows = verifyClosure(session, documents(control.get(TARGETS)), control.getString(PREPARATION_ID),
+                retainedStartup ? access.originalClaim() : null);
         for (var input : targets) {
             var key = input.key();
-            var raw = originalRow(session, key, reuseRows ? rows.get(key) : null);
+            var raw = originalRow(session, key, retainedStartup ? rows.get(key) : null);
             if (storedModel(raw).isPresent()) return new PipelineCachePreparations.RetainedSinks(true, targets);
         }
         return new PipelineCachePreparations.RetainedSinks(false, targets);
