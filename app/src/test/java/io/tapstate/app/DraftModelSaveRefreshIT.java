@@ -622,14 +622,26 @@ class DraftModelSaveRefreshIT {
                     (com.hazelcast.function.SupplierEx<io.tapstate.spi.sink.SinkWriter>) () -> null;
             var runtime = new StoreBackedDagSource(startStore, binder);
             for (boolean hit : List.of(false, true)) {
-                if (hit) io.tapstate.control.core.DraftNodeModels.materialize(store.draftModels(), "sync", 1, plans);
+                if (hit) {
+                    io.tapstate.control.core.DraftNodeModels.materialize(store.draftModels(), "sync", 1, plans);
+                    var changed = new SourceTable("orders", List.of(new SourceField("id", "bigint", TapstateType.INT64),
+                            new SourceField("new_column", "bigint", TapstateType.INT64)), List.of("id"), List.of());
+                    store.schemas().save(new DiscoveredSourceModel("salesdb", "mysql", 2, new SourceModel(List.of(changed))));
+                }
                 assertThat(store.draftModels().existing("sync", ids)).hasSize(hit ? ids.size() : 0);
                 var calls = new ConcurrentHashMap<String, AtomicInteger>();
                 try (var recording = countRules(calls)) {
                     assertThat(runtime.prepareStart("sync", "default").plan().build(null).dag()).isNotNull();
                 }
                 assertThat(calls.get("salesFilter").get()).isPositive();
-                assertThat(store.derivedSchemas().pinned("sync", "salesFilter").orElseThrow().schema()).containsKey("id");
+                var pin = store.derivedSchemas().pinned("sync", "salesFilter").orElseThrow();
+                if (hit) {
+                    assertThat(pin.schema()).containsOnlyKeys("id", "new_column");
+                    assertThat(store.draftModels().get("sync", ids).values())
+                            .allSatisfy(value -> assertThat(value.modelJson()).doesNotContain("new_column"));
+                } else {
+                    assertThat(pin.schema()).containsOnlyKeys("id");
+                }
             }
             Mockito.verify(startStore, Mockito.never()).draftModels();
         }
@@ -730,10 +742,17 @@ class DraftModelSaveRefreshIT {
             var models = new MongoStorePort(connection, "draft_renewal_state_" + fault).draftModels();
             var delegate = org.mockito.AdditionalAnswers.delegatesTo(models);
             var unreliable = Mockito.mock(DraftModelStore.class, delegate);
-            if (fault.equals("model")) {
-                Mockito.doThrow(new IllegalStateException("temporary model failure")).doAnswer(delegate)
-                        .when(unreliable).renew(Mockito.anyString(), Mockito.anyString(), Mockito.any(), Mockito.any());
-            } else if (fault.equals("progress")) {
+            var renewed = new java.util.concurrent.CountDownLatch(1);
+            var renewals = new AtomicInteger();
+            Mockito.doAnswer(call -> {
+                if (fault.equals("model") && renewals.getAndIncrement() == 0) {
+                    throw new IllegalStateException("temporary model failure");
+                }
+                boolean accepted = (boolean) delegate.answer(call);
+                if (accepted) renewed.countDown();
+                return accepted;
+            }).when(unreliable).renew(Mockito.anyString(), Mockito.anyString(), Mockito.any(), Mockito.any());
+            if (fault.equals("progress")) {
                 // The first DERIVING write starts the slot. Fail its first renewal only.
                 Mockito.doAnswer(delegate).doThrow(new IllegalStateException("temporary progress failure")).doAnswer(delegate)
                         .when(unreliable).recordProgress(Mockito.anyString(), Mockito.any(), Mockito.notNull(),
@@ -742,8 +761,11 @@ class DraftModelSaveRefreshIT {
             var started = new java.util.concurrent.CountDownLatch(1);
             var finish = new java.util.concurrent.CountDownLatch(1);
             var calls = new AtomicInteger();
+            var lease = Duration.ofSeconds(2);
+            var originalDeadline = new java.util.concurrent.atomic.AtomicLong();
             var plan = new PlannedOutput(new DraftModelStore.Output("target", "archive", "orders"), "a".repeat(64), null, () -> {
                 if (calls.incrementAndGet() == 1) {
+                    originalDeadline.set(System.nanoTime() + lease.toNanos());
                     started.countDown();
                     try {
                         if (!finish.await(15, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("no release");
@@ -751,7 +773,6 @@ class DraftModelSaveRefreshIT {
                 }
                 return "{}";
             });
-            var lease = Duration.ofSeconds(2);
             var refresh = new io.tapstate.control.core.DraftModelRefresh(unreliable, ignored -> List.of(plan), Clock.systemUTC(), lease);
             var draft = draft(1, "orders");
             var first = executor.submit(() -> refresh.refresh(draft));
@@ -759,7 +780,8 @@ class DraftModelSaveRefreshIT {
                 assertThat(started.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
                 var head = models.current("sync").orElseThrow();
                 var initial = models.progress("sync", head, Set.of()).getFirst();
-                Thread.sleep(lease.plusMillis(300));
+                assertThat(renewed.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                java.util.concurrent.TimeUnit.NANOSECONDS.sleep(originalDeadline.get() - System.nanoTime());
                 assertThat(models.claim("sync", 1, plan.modelId(), java.util.UUID.randomUUID(), lease))
                         .isEqualTo(DraftModelStore.Claim.BUSY);
                 assertThat(models.progress("sync", head, Set.of()).getFirst().version()).isNotEqualTo(initial.version());
@@ -768,6 +790,29 @@ class DraftModelSaveRefreshIT {
             assertThat(first.get(10, java.util.concurrent.TimeUnit.SECONDS)).isNull();
             assertThat(models.readNodes("sync", 1, Set.of("target")).orElseThrow().models()).containsOnlyKeys(plan.modelId());
             assertThat(calls).hasValue(1);
+        }
+    }
+
+    @Test void checkpointFailureKeepsTheRenderedModelAndRenderFailureStillFails() {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_checkpoint"),
+                null, Duration.ofSeconds(5), "draft-checkpoint-it"))) {
+            connection.verify();
+            var models = new MongoStorePort(connection, "draft_checkpoint_state").draftModels();
+            var checkpoint = Mockito.mock(io.tapstate.control.core.DraftModelRefresh.StageCheckpoint.class);
+            Mockito.when(checkpoint.encode()).thenThrow(new IllegalStateException("optional encoding failed"));
+            var valid = new PlannedOutput(new DraftModelStore.Output("target", "archive", "orders"), "a".repeat(64),
+                    null, () -> "{}", List.of(), checkpoint);
+            var invalid = new PlannedOutput(new DraftModelStore.Output("target", "archive", "returns"), "b".repeat(64),
+                    null, () -> { throw new IllegalArgumentException("cannot render"); }, List.of(), checkpoint);
+            var refresh = new io.tapstate.control.core.DraftModelRefresh(models, ignored -> List.of(valid, invalid), Clock.systemUTC());
+            assertThat(refresh.refresh(draft(1, "orders"))).isNull();
+            var result = models.readNodes("sync", 1, Set.of("target")).orElseThrow();
+            assertThat(result.models()).containsOnlyKeys(valid.modelId());
+            assertThat(result.models().get(valid.modelId()).modelJson()).isEqualTo("{}");
+            assertThat(result.progress()).extracting(DraftModelStore.Progress::phase)
+                    .containsExactlyInAnyOrder(DraftModelStore.Phase.READY, DraftModelStore.Phase.FAILED);
+            assertThat(models.stages("sync", Set.of(valid.modelId()))).isEmpty();
+            Mockito.verify(checkpoint).encode();
         }
     }
 

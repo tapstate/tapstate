@@ -76,20 +76,31 @@ final class DraftModelComputation {
         // A store failure propagates so a recovered worker can retry after expiry.
         var members = plan.members().isEmpty() ? Map.<String, Snapshot>of() : inputs.get();
         Snapshot model;
-        String state;
         try {
             String json = plan.members().isEmpty() ? plan.deriveJson().get() : DraftTableModels.render(plan, members);
             model = plan.snapshot(id, json);
-            state = plan.checkpoint() == null ? null : plan.checkpoint().encode();
         } catch (RuntimeException failure) {
             return failed(store, pipeline, id, attempt, failure);
         }
+        String state = checkpoint(plan);
         try {
             boolean completed = state == null ? store.complete(pipeline, model, attempt) : store.complete(pipeline, model, attempt, state);
             return completed ? new Result(Phase.READY, model, null) : new Result(Phase.DERIVING, null, null);
         } catch (TapstateException refusal) {
             if (refusal.code() != IoError.DOCUMENT_TOO_LARGE) throw refusal;
             return failed(store, pipeline, id, attempt, refusal);
+        }
+    }
+
+    private static String checkpoint(PlannedOutput plan) {
+        if (plan.checkpoint() == null) return null;
+        try {
+            return plan.checkpoint().encode();
+        } catch (RuntimeException unavailable) {
+            // The public output is valid. A later downstream derivation can recompute this stage.
+            System.getLogger(DraftModelComputation.class.getName()).log(System.Logger.Level.WARNING,
+                    "Draft model checkpoint omitted: " + DraftModelRefresh.failureCode(unavailable));
+            return null;
         }
     }
 
