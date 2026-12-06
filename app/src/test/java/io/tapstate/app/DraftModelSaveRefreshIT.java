@@ -379,6 +379,21 @@ class DraftModelSaveRefreshIT {
         assertThat(deps.consumers(List.of("history", "legacy", "archive"))).isEmpty();
     }
 
+    @Test void stableFeedResetsOnlyItsOwnReconnectDelay() {
+        var saves = new DraftModelWorker.FeedRetry();
+        var sources = new DraftModelWorker.FeedRetry();
+        for (long delay : List.of(1000L, 2000L, 4000L, 8000L, 16000L, 30000L, 30000L)) {
+            assertThat(saves.afterFailure(0)).isEqualTo(delay);
+            assertThat(sources.afterFailure(0)).isEqualTo(delay);
+        }
+        saves.connected(0);
+        assertThat(saves.afterFailure(Duration.ofSeconds(29).toNanos())).isEqualTo(30000);
+        saves.connected(Duration.ofSeconds(60).toNanos());
+        assertThat(saves.afterFailure(Duration.ofSeconds(90).toNanos())).isEqualTo(1000);
+        assertThat(saves.afterFailure(Duration.ofSeconds(150).toNanos())).isEqualTo(2000);
+        assertThat(sources.afterFailure(Duration.ofSeconds(150).toNanos())).isEqualTo(30000);
+    }
+
     @Test void delayedRetriesDoNotFillTheSaveInbox() throws Exception {
         var store = Mockito.mock(StorePort.class);
         var drafts = Mockito.mock(PipelineDraftStore.class);
@@ -705,12 +720,25 @@ class DraftModelSaveRefreshIT {
         }
     }
 
-    @Test void aLiveDerivationKeepsBothItsSlotAndItsModelPastTheOriginalLease() throws Exception {
-        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_renewal"),
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"normal", "model", "progress"})
+    void aLiveDerivationKeepsBothItsSlotAndItsModelPastTheOriginalLease(String fault) throws Exception {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_renewal_" + fault),
                 null, Duration.ofSeconds(5), "draft-renewal-it"));
                 var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
             connection.verify();
-            var models = new MongoStorePort(connection, "draft_renewal_state").draftModels();
+            var models = new MongoStorePort(connection, "draft_renewal_state_" + fault).draftModels();
+            var delegate = org.mockito.AdditionalAnswers.delegatesTo(models);
+            var unreliable = Mockito.mock(DraftModelStore.class, delegate);
+            if (fault.equals("model")) {
+                Mockito.doThrow(new IllegalStateException("temporary model failure")).doAnswer(delegate)
+                        .when(unreliable).renew(Mockito.anyString(), Mockito.anyString(), Mockito.any(), Mockito.any());
+            } else if (fault.equals("progress")) {
+                // The first DERIVING write starts the slot. Fail its first renewal only.
+                Mockito.doAnswer(delegate).doThrow(new IllegalStateException("temporary progress failure")).doAnswer(delegate)
+                        .when(unreliable).recordProgress(Mockito.anyString(), Mockito.any(), Mockito.notNull(),
+                                Mockito.argThat(row -> row.phase() == DraftModelStore.Phase.DERIVING));
+            }
             var started = new java.util.concurrent.CountDownLatch(1);
             var finish = new java.util.concurrent.CountDownLatch(1);
             var calls = new AtomicInteger();
@@ -724,7 +752,7 @@ class DraftModelSaveRefreshIT {
                 return "{}";
             });
             var lease = Duration.ofSeconds(2);
-            var refresh = new io.tapstate.control.core.DraftModelRefresh(models, ignored -> List.of(plan), Clock.systemUTC(), lease);
+            var refresh = new io.tapstate.control.core.DraftModelRefresh(unreliable, ignored -> List.of(plan), Clock.systemUTC(), lease);
             var draft = draft(1, "orders");
             var first = executor.submit(() -> refresh.refresh(draft));
             try {
