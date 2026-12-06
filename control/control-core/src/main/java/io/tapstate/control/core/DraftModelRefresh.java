@@ -35,12 +35,18 @@ public final class DraftModelRefresh {
         private final int version;
         ModelRule(int version) { this.version = version; }
     }
-    private static final Duration LEASE = Duration.ofMinutes(2);
+    private final Duration lease;
     private final DraftModelStore store;
     private final Function<PipelineDraft, List<PlannedOutput>> planner;
     private final Clock clock;
 
     public DraftModelRefresh(DraftModelStore store, Function<PipelineDraft, List<PlannedOutput>> planner, Clock clock) {
+        this(store, planner, clock, DraftModelComputation.LEASE);
+    }
+
+    public DraftModelRefresh(DraftModelStore store, Function<PipelineDraft, List<PlannedOutput>> planner, Clock clock, Duration lease) {
+        if (lease.toMillis() < 3) throw new IllegalArgumentException("lease too short for renewal");
+        this.lease = lease;
         this.store = Objects.requireNonNull(store);
         this.planner = Objects.requireNonNull(planner);
         this.clock = Objects.requireNonNull(clock);
@@ -144,11 +150,18 @@ public final class DraftModelRefresh {
                 if (phases.stream().anyMatch(phase -> phase != Phase.READY)) continue;
             }
             if (!existing.contains(entry.getKey())) {
-                var working = progress(plan, Phase.DERIVING, null, null, clock.instant().plus(LEASE));
+                var working = progress(plan, Phase.DERIVING, null, null, clock.instant().plus(lease));
                 if (!store.recordProgress(pipeline, generation, predecessor, working)) return clock.instant();
-                predecessor = working.version();
+                var version = new java.util.concurrent.atomic.AtomicReference<>(working.version());
+                var owner = generation;
                 var result = DraftModelComputation.run(store, pipeline, draft.revision(), plan,
-                        () -> store.get(pipeline, Set.copyOf(plan.members())));
+                        () -> store.get(pipeline, Set.copyOf(plan.members())), lease, () -> {
+                            var renewed = progress(plan, Phase.DERIVING, null, null, clock.instant().plus(lease));
+                            if (!store.recordProgress(pipeline, owner, version.get(), renewed)) return false;
+                            version.set(renewed.version());
+                            return true;
+                        });
+                predecessor = version.get();
                 if (result.phase() != Phase.READY) {
                     Instant retry = result.phase() == Phase.DERIVING ? clock.instant().plusSeconds(1) : null;
                     var state = progress(plan, result.phase(), null, result.diagnostic(), retry);

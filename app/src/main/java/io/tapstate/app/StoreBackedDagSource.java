@@ -767,7 +767,7 @@ final class StoreBackedDagSource implements DagSource {
         var streams = new LinkedHashSet<String>();
         for (var ref : branch.outputs()) graph.collect(ref, streams, new HashSet<>());
         var names = outputModelsWithoutColumns(pipeline, graph.vertices, streams);
-        var landedBy = new LinkedHashMap<String, String>();
+        var landedBy = new LinkedHashMap<String, List<String>>();
         streams = new LinkedHashSet<>(landing(pipeline.id(), streams, names, graph.forwardedStreams, landedBy));
         var owners = sourceIdByTable(pipeline, graph.vertices, graph.assemblies);
         var sources = capturedSources(graph.vertices, ignored -> null);
@@ -807,13 +807,7 @@ final class StoreBackedDagSource implements DagSource {
             logical.put(step.id(), stepHash);
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Js) scripts.add(step.id());
         }
-        var result = new ArrayList<StreamModelPlan>();
-        for (String arriving : streams) {
-            // Use the logical Nest stream for model derivation, and the arriving stream for sink routing.
-            String stream = landedBy.getOrDefault(arriving, arriving);
-            var tableName = TargetModelResolver.renameForStream(arriving, names.get(arriving), branch.rename(), owners).name();
-            var output = new Output(node, tableName, arriving);
-            if (requestedTable != null && !requestedTable.equals(output.table())) continue;
+        java.util.function.BiFunction<Output, String, StreamModelPlan> route = (output, stream) -> {
             var path = lineage.apply(stream);
             var dependencies = path.dependencies();
             var sourceTables = new ArrayList<String>();
@@ -866,7 +860,7 @@ final class StoreBackedDagSource implements DagSource {
                             restored.put(step, new NodeModelDerivation.StreamOutput(saved.columns(), saved.evidence()));
                         }
                     }, terminalStep == null ? null : () -> inputs.stageJson(fingerprint, stream, terminalStep.equals(path.assembly())), assemblyRows::checkpoints) : null;
-            result.add(new StreamModelPlan(output, fingerprint, diagnostic, diagnostic != null ? null
+            return new StreamModelPlan(output, fingerprint, diagnostic, diagnostic != null ? null
                     : () -> inputs.materialize(fingerprint, stream, () -> {
                     TargetTable base;
                     NodeModelDerivation.StreamOutput originModel;
@@ -895,7 +889,19 @@ final class StoreBackedDagSource implements DagSource {
                     if (produced == null) throw previewRefused("stream output schema unavailable");
                     var target = targetAfterSteps(base, direct == null, original, produced.columns());
                     return new DraftModelInputs.Materialized(target == null ? base : target, produced);
-                }), physicalId, List.copyOf(sourceTables), rule, firstKeyless, terminalStep, stream, checkpoint));
+                }), physicalId, List.copyOf(sourceTables), rule, firstKeyless, terminalStep, stream, checkpoint);
+        };
+        var result = new ArrayList<StreamModelPlan>();
+        for (String arriving : streams) {
+            var table = TargetModelResolver.renameForStream(arriving, names.get(arriving), branch.rename(), owners).name();
+            if (requestedTable != null && !requestedTable.equals(table)) continue;
+            var output = new Output(node, table, arriving);
+            var routes = landedBy.get(arriving);
+            if (routes == null || routes.size() == 1) {
+                result.add(route.apply(output, routes == null ? arriving : routes.getFirst()));
+            } else {
+                result.add(mergedLandingPlan(pipeline.id(), output, routes.stream().map(id -> route.apply(output, id)).toList()));
+            }
         }
         if (streams.isEmpty() || !unresolved.isEmpty()) {
             String diagnostic = unresolved.isEmpty() ? "unresolved-output" : unresolved.getFirst().code();
@@ -903,6 +909,35 @@ final class StoreBackedDagSource implements DagSource {
                     null, null, List.of(), ModelRule.ORDERED_KEYS, null, null, null, null));
         }
         return new StreamModelPlans(List.copyOf(result), names, owners);
+    }
+
+    private static StreamModelPlan mergedLandingPlan(String pipeline, Output output, List<StreamModelPlan> routes) {
+        String fingerprint = CanonicalHash.ofText(JsonWriter.write(routes.stream()
+                .map(route -> List.of(route.logicalStream(), route.fingerprint())).toList()));
+        String physical = CanonicalHash.ofText(JsonWriter.write(routes.stream().map(StreamModelPlan::physicalId).toList()));
+        var sources = routes.stream().flatMap(route -> route.sourceTables().stream()).distinct().sorted().toList();
+        var rule = routes.stream().anyMatch(route -> route.rule() == ModelRule.JAVASCRIPT)
+                ? ModelRule.JAVASCRIPT : ModelRule.ORDERED_KEYS;
+        var keyless = routes.stream().map(StreamModelPlan::firstKeylessSource).filter(Objects::nonNull).findFirst().orElse(null);
+        var diagnostic = routes.stream().map(StreamModelPlan::diagnostic).filter(Objects::nonNull).findFirst().orElse(null);
+        var checkpoint = DraftModelCheckpoints.combine(routes.stream().map(StreamModelPlan::checkpoint)
+                .filter(Objects::nonNull).toList());
+        return new StreamModelPlan(output, fingerprint, diagnostic, diagnostic != null ? null : () -> {
+            var evidence = new LinkedHashMap<String, NodeModelDerivation.StreamOutput>();
+            TargetTable table = null;
+            for (var route : routes) {
+                var model = route.derive().get();
+                if (table == null) table = model.table();
+                else {
+                    requireSameLanding(pipeline, output.stream(), route.logicalStream(), routes.getFirst().logicalStream(),
+                            table, model.table());
+                    table = mergeLandingTargets(table, model.table());
+                }
+                evidence.put(route.logicalStream(), model.output());
+            }
+            var merged = new NodeModelDerivation.StreamEvidenceResult(evidence, List.of()).merged();
+            return new DraftModelInputs.Materialized(table, merged);
+        }, physical, sources, rule, keyless, null, output.stream(), checkpoint);
     }
 
     private static String draftSourceName(SourceVertex source) {
@@ -3647,7 +3682,7 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private static Set<String> landing(String pipelineId, Set<String> streams, Map<String, TargetTable> targets,
-            Map<String, Set<String>> passedOn, Map<String, String> landedBy) {
+            Map<String, Set<String>> passedOn, Map<String, List<String>> landedBy) {
         Set<String> landing = new LinkedHashSet<>(streams);
         for (String stream : streams) {
             TargetTable target = targets.get(stream);
@@ -3667,30 +3702,27 @@ final class StoreBackedDagSource implements DagSource {
                     continue;
                 }
                 landing.remove(stream);
-                String other = streams.contains(arriving) ? arriving : landedBy.get(arriving);
-                if (other == null) {
+                var routes = landedBy.computeIfAbsent(arriving, ignored -> new ArrayList<>());
+                if (routes.isEmpty() && streams.contains(arriving)) routes.add(arriving);
+                routes.add(stream);
+                if (routes.size() == 1) {
                     landing.add(arriving);
-                    landedBy.put(arriving, stream);
                     targets.put(arriving, target);
-                } else if (!landsAlike(targets.get(arriving), target)) {
-                    throw new TapstateException(
-                            ActuationError.STREAM_LANDS_TWO_WAYS,
-                            Map.of(
-                                    PIPELINE_PARAMETER,
-                                    pipelineId,
-                                    "stream",
-                                    arriving,
-                                    "nest",
-                                    stream,
-                                    "other",
-                                    other),
-                            null);
                 } else {
+                    requireSameLanding(pipelineId, arriving, stream, routes.getFirst(), targets.get(arriving), target);
                     targets.put(arriving, mergeLandingTargets(targets.get(arriving), target));
                 }
             }
         }
         return landing;
+    }
+
+    private static void requireSameLanding(String pipeline, String arriving, String stream, String other,
+            TargetTable previous, TargetTable next) {
+        if (!landsAlike(previous, next)) {
+            throw new TapstateException(ActuationError.STREAM_LANDS_TWO_WAYS,
+                    Map.of(PIPELINE_PARAMETER, pipeline, "stream", arriving, "nest", stream, "other", other), null);
+        }
     }
 
     /** Whether two targets land a row alike: in the same table, matched on the same key. */

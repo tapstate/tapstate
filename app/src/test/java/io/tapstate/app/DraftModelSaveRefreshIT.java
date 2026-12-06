@@ -9,6 +9,7 @@ import io.tapstate.core.dsl.NodeColumns;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.TableRef;
+import io.tapstate.runtime.probe.PipelinePreviewRequest.DraftModelSelection;
 import io.tapstate.spi.store.*;
 import io.tapstate.testsupport.RequiresCloudReleaseInputs;
 import io.tapstate.testsupport.RequiresDocker;
@@ -314,6 +315,44 @@ class DraftModelSaveRefreshIT {
                 null, Instant.EPOCH, Instant.EPOCH.plusSeconds(revision), "author");
     }
 
+    @Test void aSecondForwardedNestContributesFieldsAndIdentityToTheSameArrivingStream() {
+        var store = new InMemoryStorePort();
+        seed(store, "salesdb", List.of("orders"));
+        var fields = List.of(new SourceField("id", "bigint", TapstateType.INT64),
+                new SourceField("tag", "bigint", TapstateType.INT64));
+        store.schemas().save(new DiscoveredSourceModel("salesdb", "mysql", 1,
+                new SourceModel(List.of(new SourceTable("orders", fields, List.of("id"), List.of())))));
+        var planner = new DraftModelPlanner(store);
+        var ids = new java.util.HashSet<String>();
+        for (boolean addTag : List.of(false, true)) {
+            var nodes = new java.util.ArrayList<PipelineDraft.Node>();
+            var edges = new java.util.ArrayList<PipelineDraft.Edge>();
+            nodes.add(new PipelineDraft.Node("source", "source", "salesdb", "orders", Map.of(), Map.of()));
+            nodes.add(new PipelineDraft.Node("target", "target", null, null, Map.of(), Map.of()));
+            for (String route : List.of("left", "right")) {
+                nodes.add(new PipelineDraft.Node(route, "nest", null, null, Map.of("from", Map.of("o", "salesdb.orders"),
+                        "root", Map.of("from", "o", "key", List.of("id"))), Map.of("editorKind", "transform")));
+                var projection = new java.util.LinkedHashMap<String, Object>();
+                projection.put("id", Map.of("sourceField", "id"));
+                if (addTag && route.equals("right")) projection.put("extra_tag", Map.of("sourceField", "tag"));
+                nodes.add(new PipelineDraft.Node(route + "Map", "map", null, null, Map.of("fields", projection), Map.of()));
+                edges.add(new PipelineDraft.Edge(route + "In", "source", route));
+                edges.add(new PipelineDraft.Edge(route + "Project", route, route + "Map"));
+                edges.add(new PipelineDraft.Edge(route + "Out", route + "Map", "target"));
+            }
+            var graph = new PipelineDraft.Graph(nodes, edges, new PipelineDraft.Viewport(0, 0, 1));
+            var draft = new PipelineDraft("sync", 1, 1, PipelineDraft.Mode.DAG, "sync", null, graph, null, null, null,
+                    null, Instant.EPOCH, Instant.EPOCH, "author");
+            var plans = planner.plan(draft, Set.of("target"));
+            assertThat(plans).hasSize(1);
+            var plan = plans.getFirst();
+            assertThat(plan.diagnostic()).isNull();
+            assertThat(plan.output().stream()).isEqualTo("orders");
+            assertThat(plan.deriveJson().get().contains("\"extra_tag\"")).isEqualTo(addTag);
+            assertThat(ids.add(plan.modelId())).isTrue();
+        }
+    }
+
     @Test void forwardedNestKeepsItsArrivingStreamAndDownstreamProjection() {
         var store = new InMemoryStorePort();
         seed(store, "salesdb", List.of("orders"));
@@ -362,7 +401,7 @@ class DraftModelSaveRefreshIT {
                 assertThat(deps.consumers(List.of(source))).containsExactly("sync");
             }
             var plans = new DraftModelPlanner(store).plan(draft, Set.of("root"));
-            if (named) assertThat(plans.getFirst().diagnostic()).isEqualTo("incomplete-draft-node");
+            if (named) assertThat(plans.getFirst().diagnostic()).isEqualTo("duplicate-wizard-output-identity");
             else assertThat(plans).extracting(plan -> plan.output().stream()).containsExactlyInAnyOrder("orders", "previous");
         }
         deps.update("sync", null);
@@ -655,6 +694,119 @@ class DraftModelSaveRefreshIT {
                 assertThat(calls).doesNotContainKey("peopleFilter");
                 assertThat(calls.get("salesFilter").get()).isOne();
             }
+        }
+    }
+
+    @Test void previewUsesTheCandidateViewAliasButStillFencesTheSavedRevision() throws Exception {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_view_alias"),
+                null, Duration.ofSeconds(5), "draft-view-alias-it"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, "draft_view_alias_state");
+            seed(store, "salesdb", List.of("orders"));
+            var compiler = new io.tapstate.control.core.PipelineDraftCompiler();
+            var source = new PipelineDraft.Node("s", "source", "salesdb", "orders", Map.of(), Map.of());
+            java.util.function.Function<String, PipelineDraft> withView = name -> {
+                var view = new PipelineDraft.Node(name, "view", null, null, Map.of("primaryKey", "id"), Map.of("viewId", name + "_view"));
+                var graph = new PipelineDraft.Graph(List.of(source, view), List.of(new PipelineDraft.Edge("read", "s", name)),
+                        new PipelineDraft.Viewport(0, 0, 1));
+                return new PipelineDraft("sync", 1, 1, PipelineDraft.Mode.DAG, "sync", null, graph, null, null, null,
+                        null, Instant.EPOCH, Instant.EPOCH, "author");
+            };
+            assertThat(store.drafts().create(withView.apply("old"))).isEqualTo(PipelineDraftMutation.CREATED);
+            var candidate = withView.apply("new");
+            var pipeline = compiler.compile(candidate);
+            var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+            var dag = new StoreBackedDagSource(store).forDraftModels(inputs);
+            var chosen = new DraftModelSelection("new", 1, "new_view");
+            var preview = DraftPreviewModels.capture(store, dag, inputs, pipeline, "new_view", chosen, () -> {});
+            assertThat(preview.outputs()).singleElement().satisfies(item -> {
+                assertThat(item.nodeId()).isEqualTo("new");
+                assertThat(item.phase()).isEqualTo(DraftModelStore.Phase.READY);
+            });
+            for (var mismatch : List.of(new DraftModelSelection("new", 1), new DraftModelSelection("new", 1, "other"))) {
+                org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        DraftPreviewModels.capture(store, dag, inputs, pipeline, "new_view", mismatch, () -> {}))
+                        .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(ActuationError.PREVIEW_REFUSED));
+            }
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> DraftPreviewModels.capture(store, dag, inputs, pipeline,
+                    "new_view", new DraftModelSelection("new", 2, "new_view"), () -> {}))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(io.tapstate.control.core.PipelineDraftError.REVISION_CONFLICT));
+        }
+    }
+
+    @Test void aLiveDerivationKeepsBothItsSlotAndItsModelPastTheOriginalLease() throws Exception {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_renewal"),
+                null, Duration.ofSeconds(5), "draft-renewal-it"));
+                var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            connection.verify();
+            var models = new MongoStorePort(connection, "draft_renewal_state").draftModels();
+            var started = new java.util.concurrent.CountDownLatch(1);
+            var finish = new java.util.concurrent.CountDownLatch(1);
+            var calls = new AtomicInteger();
+            var plan = new PlannedOutput(new DraftModelStore.Output("target", "archive", "orders"), "a".repeat(64), null, () -> {
+                if (calls.incrementAndGet() == 1) {
+                    started.countDown();
+                    try {
+                        if (!finish.await(15, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("no release");
+                    } catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
+                }
+                return "{}";
+            });
+            var lease = Duration.ofSeconds(2);
+            var refresh = new io.tapstate.control.core.DraftModelRefresh(models, ignored -> List.of(plan), Clock.systemUTC(), lease);
+            var draft = draft(1, "orders");
+            var first = executor.submit(() -> refresh.refresh(draft));
+            try {
+                assertThat(started.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                var head = models.current("sync").orElseThrow();
+                var initial = models.progress("sync", head, Set.of()).getFirst();
+                Thread.sleep(lease.plusMillis(300));
+                assertThat(models.claim("sync", 1, plan.modelId(), java.util.UUID.randomUUID(), lease))
+                        .isEqualTo(DraftModelStore.Claim.BUSY);
+                assertThat(models.progress("sync", head, Set.of()).getFirst().version()).isNotEqualTo(initial.version());
+                assertThat(refresh.refresh(draft)).isNotNull();
+            } finally { finish.countDown(); }
+            assertThat(first.get(10, java.util.concurrent.TimeUnit.SECONDS)).isNull();
+            assertThat(models.readNodes("sync", 1, Set.of("target")).orElseThrow().models()).containsOnlyKeys(plan.modelId());
+            assertThat(calls).hasValue(1);
+        }
+    }
+
+    @Test void oversizedTableSummaryFailsOnceAndKeepsItsMembers() throws Exception {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_summary_limit"),
+                null, Duration.ofSeconds(5), "draft-summary-limit-it"))) {
+            connection.verify();
+            var models = Mockito.spy(new MongoStorePort(connection, "draft_summary_limit_state").draftModels());
+            var plans = io.tapstate.control.core.DraftTableModels.withSummaries(List.of(
+                    new PlannedOutput(new DraftModelStore.Output("target", "all", "one"), "a".repeat(64), null,
+                            () -> "{\"fields\":[],\"physicalModelFingerprint\":\"a\"}"),
+                    new PlannedOutput(new DraftModelStore.Output("target", "all", "two"), "b".repeat(64), null,
+                            () -> "{\"fields\":[],\"physicalModelFingerprint\":\"b\"}")));
+            var summary = plans.getLast();
+            var attempts = new AtomicInteger();
+            Mockito.doAnswer(call -> {
+                DraftModelStore.Snapshot snapshot = call.getArgument(1);
+                if (snapshot.modelId().equals(summary.modelId())) {
+                    attempts.incrementAndGet();
+                    throw new io.tapstate.core.common.TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", "all"), null);
+                }
+                return call.callRealMethod();
+            }).when(models).complete(Mockito.eq("sync"), Mockito.any(), Mockito.any());
+            var refresh = new io.tapstate.control.core.DraftModelRefresh(models, ignored -> plans, Clock.systemUTC());
+            var draft = draft(1, "orders");
+            assertThat(refresh.refresh(draft)).isNull();
+            assertThat(refresh.refresh(draft)).isNull();
+            assertThat(attempts).hasValue(1);
+            assertThat(models.get("sync", Set.copyOf(summary.members()))).hasSize(2);
+            var rows = models.progress("sync", models.current("sync").orElseThrow(), Set.of());
+            assertThat(rows).filteredOn(row -> row.output().equals(summary.output())).singleElement().satisfies(row -> {
+                assertThat(row.phase()).isEqualTo(DraftModelStore.Phase.FAILED);
+                assertThat(row.diagnostic()).isEqualTo(IoError.DOCUMENT_TOO_LARGE.code());
+            });
+            assertThat(models.claim("sync", 1, summary.modelId(), java.util.UUID.randomUUID(), Duration.ofMinutes(1)))
+                    .isEqualTo(DraftModelStore.Claim.ACQUIRED);
         }
     }
 

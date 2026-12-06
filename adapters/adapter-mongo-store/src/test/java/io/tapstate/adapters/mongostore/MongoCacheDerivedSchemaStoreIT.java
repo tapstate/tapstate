@@ -252,6 +252,48 @@ class MongoCacheDerivedSchemaStoreIT {
         });
     }
 
+    @Test void expiryRechecksAHeadReplacedWhileReadingItsOldSlots() {
+        withFixture(f -> {
+            var store = new MongoDraftModelStore(f.client, f.rows());
+            var head = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            var next = new Refresh(2, UUID.randomUUID(), "b".repeat(64));
+            var old = new DraftModelStore.Snapshot("2".repeat(64), "target", "orders", "archive", "b".repeat(64), 1, "{}");
+            assertThat(store.begin("orders", null, head)).isTrue();
+            store.put("orders", old);
+            assertThat(store.sealManifest("orders", head)).isTrue();
+            f.rows().updateOne(new Document("_id.id", old.modelId()),
+                    new Document("$set", new Document("completedAt", Date.from(Instant.EPOCH))));
+            var reads = new java.util.concurrent.atomic.AtomicInteger();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    if (event.getCommandName().equals("find") && event.getCommand().toString().contains("editProgress")
+                            && reads.incrementAndGet() == 2) store.begin("orders", head, next);
+                }
+            };
+            try (var observed = client(listener)) {
+                var rows = observed.getDatabase(f.database.getName()).getCollection(f.rows().getNamespace().getCollectionName());
+                new MongoDraftModelStore(observed, rows).sweepExpired(null);
+            }
+            assertThat(store.current("orders")).contains(next);
+            assertThat(store.get("orders", Set.of(old.modelId()))).containsEntry(old.modelId(), old);
+        });
+    }
+
+    @Test void reusedReadyClaimSurvivesCleanupOfItsOriginalRevision() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var reuse = new DraftModelStore.Snapshot("8".repeat(64), "target", "orders", "archive", "b".repeat(64), 1, "{}");
+            var attempt = UUID.randomUUID();
+            var lease = Duration.ofMinutes(1);
+            assertThat(store.claim("orders", 1, reuse.modelId(), attempt, lease)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(store.complete("orders", reuse, attempt)).isTrue();
+            assertThat(store.retire("orders", 1)).isTrue();
+            assertThat(store.claim("orders", 2, reuse.modelId(), UUID.randomUUID(), lease)).isEqualTo(DraftModelStore.Claim.READY);
+            store.pruneProgress("orders");
+            assertThat(store.get("orders", Set.of(reuse.modelId()))).containsEntry(reuse.modelId(), reuse);
+        });
+    }
+
     @Test void retiredPayloadCleanupRejectsAnOldClaimAndPreservesAnAlreadyArrivedNewCandidate() {
         withFixture(f -> {
             var store = f.domain.draftModels(BUSINESS, ACTIVE);
@@ -290,10 +332,13 @@ class MongoCacheDerivedSchemaStoreIT {
             assertThat(f.rows().updateOne(new Document("calculation.attempt", first.toString()),
                     new Document("$set", new Document("calculation.until", Date.from(Instant.EPOCH)))).getMatchedCount()).isOne();
             assertThat(two.claim("p", 1, id, second, lease)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(one.renew("p", id, first, lease)).isFalse();
+            assertThat(two.renew("p", id, second, lease)).isTrue();
             assertThat(one.complete("p", snapshot, first)).isFalse();
             assertThat(one.release("p", id, first)).isFalse();
             assertThat(two.complete("p", snapshot, second)).isTrue();
             assertThat(one.claim("p", 1, id, first, lease)).isEqualTo(DraftModelStore.Claim.READY);
+            assertThat(two.renew("p", id, second, lease)).isFalse();
             assertThat(two.release("p", id, second)).isFalse();
             assertThat(one.get("p", Set.of(id))).containsEntry(id, snapshot);
         });

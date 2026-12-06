@@ -35,19 +35,18 @@ final class DraftModelPlanner {
     List<PlannedOutput> plan(PipelineDraft draft, Set<String> requested, String table) {
         var ids = PipelineDraftCompiler.modelNodeIds(draft);
         Function<String, ModelBranch> compile;
+        String duplicateOutput = null;
         if (draft.mode() == PipelineDraft.Mode.DAG) {
             compile = compiler.prepareGraphModelBranches(draft);
         } else {
             var wizard = draft.wizard();
             String target = PipelineDraftCompiler.wizardModelTarget(wizard);
-            compile = id -> {
-                if (!id.equals(target)) return compiler.compileWizardRelationModel(draft, id);
-                if (wizard.root() != null && id.equals(wizard.root().id())
-                        || wizard.related().stream().anyMatch(child -> id.equals(child.id()))) {
-                    throw new IllegalArgumentException("duplicate wizard output identity");
-                }
-                return compiler.compileWizardTargetModel(draft);
-            };
+            if (target != null && (wizard.root() != null && target.equals(wizard.root().id())
+                    || wizard.related().stream().anyMatch(child -> target.equals(child.id())))) {
+                duplicateOutput = target;
+            }
+            compile = id -> id.equals(target) ? compiler.compileWizardTargetModel(draft)
+                    : compiler.compileWizardRelationModel(draft, id);
         }
 
         var result = new ArrayList<PlannedOutput>();
@@ -55,6 +54,10 @@ final class DraftModelPlanner {
         var branches = new java.util.LinkedHashMap<String, ModelBranch>();
         var sourceIds = new java.util.LinkedHashSet<String>();
         for (String id : requested == null ? ids : requested) {
+            if (id.equals(duplicateOutput)) {
+                result.add(unresolved(id, "duplicate-wizard-output-identity"));
+                continue;
+            }
             if (!ids.contains(id)) {
                 result.add(unresolved(id, "unknown-draft-node"));
                 continue;

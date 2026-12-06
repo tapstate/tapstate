@@ -279,7 +279,16 @@ final class MongoDraftModelStore implements DraftModelStore {
             }
             if (!date.isEmpty()) rows.updateMany(session, new Document("_id", new Document("$in", date)),
                     new Document("$currentDate", new Document("completedAt", true)));
-            if (!remove.isEmpty()) rows.deleteMany(session, new Document("_id", new Document("$in", remove)));
+            if (!remove.isEmpty()) {
+                // Native CACHE already serializes metadata writes on its admission fence. In the legacy
+                // store, writing the observed heads makes a concurrent generation change retry the sweep.
+                if (legacy != null) {
+                    var heads = remove.stream().map(key -> scope("editHead", key.getString("pipeline"))).distinct().toList();
+                    rows.updateMany(session, new Document("_id", new Document("$in", heads)),
+                            new Document("$inc", new Document("cleanupPage", 1L)));
+                }
+                rows.deleteMany(session, new Document("_id", new Document("$in", remove)));
+            }
             return null;
         });
         return page.next();
@@ -421,7 +430,8 @@ final class MongoDraftModelStore implements DraftModelStore {
         var work = new Document("attempt", attempt.toString()).append("until",
                 new Document("$add", List.of("$$NOW", lease.toMillis())));
         var set = new Document("calculation", new Document("$cond", List.of(available, work, "$calculation")));
-        set.append("editRevision", new Document("$cond", List.of(available, revision, "$editRevision")));
+        // A newer request can reuse the immutable model before its generation head is installed.
+        set.append("editRevision", new Document("$max", List.of("$editRevision", revision)));
         var projection = new Document("editModel.rule", 1).append("calculation", 1).append("cacheScope", 1);
         try {
             return access(true, session -> {
@@ -443,11 +453,9 @@ final class MongoDraftModelStore implements DraftModelStore {
                 return claimState(pipelineId, attempt, row);
             });
         } catch (ConcurrentInsert race) {
-            return access(false, session -> {
-                var row = rows.find(session, new Document("_id", key(pipelineId, id))).projection(projection).first();
-                // A winning attempt may already have failed and released its slot. The caller can retry.
-                return row == null ? Claim.BUSY : claimState(pipelineId, attempt, row);
-            });
+            // The winner may already have completed or released the model. Retry through admission
+            // before reporting READY so retirement cannot remove a model still stamped with an old revision.
+            return Claim.BUSY;
         }
     }
 
@@ -470,6 +478,14 @@ final class MongoDraftModelStore implements DraftModelStore {
                 .append("editModel", new Document("$exists", false));
         if (cache != null) filter.append("cacheScope", cache.scopeDocument());
         return filter;
+    }
+
+    @Override public boolean renew(String pipeline, String id, UUID attempt, java.time.Duration lease) {
+        if (lease.toMillis() < 1) throw new IllegalArgumentException("positive model lease required");
+        var until = new Document("$add", List.of("$$NOW", lease.toMillis()));
+        var update = new Document("$set", new Document("calculation.until", until));
+        return access(true, session -> rows.updateOne(session, held(pipeline, id, attempt), List.of(update))
+                .getMatchedCount() == 1);
     }
 
     @Override public boolean complete(String pipeline, Snapshot model, UUID attempt) {
