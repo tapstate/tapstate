@@ -105,6 +105,7 @@ class KeyMoveRecoveryTest {
 
         StoppedLog() {
             when(chain.miningChainId()).thenReturn("channel");
+            when(chain.epoch()).thenReturn(3L);
             when(chains.load("channel")).thenReturn(java.util.Optional.of(chain));
             when(consumer.context()).thenReturn(new SrsConsumerContext(new SrsConsumerKey("channel", "flow", "input"), 1));
             when(consumer.cursor()).thenReturn(cursor);
@@ -177,6 +178,23 @@ class KeyMoveRecoveryTest {
         log.trim(f.ring, 13);
         assertThatThrownBy(check::run).isInstanceOf(TapstateException.class);
         verify(log, times(1)).readBatch(anyString(), anyLong(), anyInt());
+    }
+
+    @Test
+    void aNewCaptureOwnerCannotUseThePreviousEpochCheckpointDuringHandoff() {
+        var f = new StoppedLog();
+        var confirmed = new ChainPosition(new SourceOrder(3, 12), "t12");
+        var checkpoint = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(3, 19), "end"),
+                Map.of("orders", new SrsTableCheckpoint(f.model, 12)));
+        when(f.chain.checkpoint()).thenReturn(checkpoint);
+        when(f.cursor.sinkAckedByTable()).thenReturn(Map.of("orders", confirmed));
+        f.log.store(f.ring, 12, record(3, "t12"));
+        var recheck = KeyMoveRecovery.requireStoppedLogs(f.stores, List.of(f.consumer), () -> {});
+
+        // openServingEpoch advances the chain before the new reader publishes its first checkpoint.
+        when(f.chain.epoch()).thenReturn(4L);
+        assertThatThrownBy(recheck::run).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(f::verify).isInstanceOf(TapstateException.class);
     }
 
     @Test

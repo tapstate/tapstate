@@ -137,7 +137,9 @@ final class KeyMoveRecovery {
     private static SrsCaptureCheckpoint stoppedCheckpoint(SrsStores stores, String chain) {
         var source = stores.chains().load(chain).orElseThrow(ThreeLayerStorePort::refused);
         var checkpoint = source.checkpoint();
+        // Opening a serving epoch retains the prior checkpoint until the new reader publishes its own.
         if (!chain.equals(source.miningChainId()) || source.resumeOverride() != null || checkpoint == null
+                || source.epoch() != checkpoint.position().order().epoch()
                 || checkpoint.position().token().isBlank()) throw ThreeLayerStorePort.refused();
         return checkpoint;
     }
