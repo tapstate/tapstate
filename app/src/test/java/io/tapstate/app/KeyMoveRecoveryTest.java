@@ -112,7 +112,7 @@ class KeyMoveRecoveryTest {
         }
 
         void verify() {
-            KeyMoveRecovery.requireStoppedLogs(stores, List.of(consumer), () -> {});
+            KeyMoveRecovery.requireStoppedLogs(stores, List.of(consumer), () -> {}, (source, token) -> {});
         }
     }
 
@@ -157,7 +157,7 @@ class KeyMoveRecoveryTest {
             return call.callRealMethod();
         }).when(log).readBatch(eq(SrsRingbuffer.ringName("channel", "items")), anyLong(), anyInt());
         var stores = new SrsStores(f.chains, f.stores.models(), log, f.stores.consumers());
-        assertThatThrownBy(() -> KeyMoveRecovery.requireStoppedLogs(stores, List.of(f.consumer), () -> {}))
+        assertThatThrownBy(() -> KeyMoveRecovery.requireStoppedLogs(stores, List.of(f.consumer), () -> {}, (source, token) -> {}))
                 .isInstanceOf(TapstateException.class);
         verify(log, times(2)).readBatch(anyString(), anyLong(), anyInt());
     }
@@ -172,12 +172,30 @@ class KeyMoveRecoveryTest {
         f.log.store(f.ring, 13, record(3, "t13"));
         var log = spy(f.log);
         var stores = new SrsStores(f.chains, f.stores.models(), log, f.stores.consumers());
-        var check = KeyMoveRecovery.requireStoppedLogs(stores, List.of(f.consumer), () -> {});
+        var check = KeyMoveRecovery.requireStoppedLogs(stores, List.of(f.consumer), () -> {}, (source, token) -> {});
         log.trim(f.ring, 12);
         check.run();
         log.trim(f.ring, 13);
         assertThatThrownBy(check::run).isInstanceOf(TapstateException.class);
         verify(log, times(1)).readBatch(anyString(), anyLong(), anyInt());
+    }
+
+    @Test
+    void recheckRequiresTheSourceLogAtTheVerifiedEndEvenWhenTheChainHasAdvanced() {
+        var f = new StoppedLog();
+        var tables = Map.of("orders", new SrsTableCheckpoint(f.model, 12));
+        when(f.chain.checkpoint()).thenReturn(new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(3, 19), "end"), tables));
+        when(f.cursor.sinkAckedByTable()).thenReturn(Map.of("orders", new ChainPosition(new SourceOrder(3, 12), "t12")));
+        f.log.store(f.ring, 12, record(3, "t12"));
+        var calls = new java.util.ArrayList<String>();
+        var recheck = KeyMoveRecovery.requireStoppedLogs(f.stores, List.of(f.consumer), () -> {}, (source, token) -> {
+            calls.add(source + "/" + token);
+            if (calls.size() == 2) throw ThreeLayerStorePort.refused();
+        });
+        assertThat(calls).containsExactly("input/end");
+        when(f.chain.checkpoint()).thenReturn(new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(3, 20), "later"), tables));
+        assertThatThrownBy(recheck::run).isInstanceOf(TapstateException.class);
+        assertThat(calls).containsExactly("input/end", "input/end");
     }
 
     @Test
@@ -189,7 +207,7 @@ class KeyMoveRecoveryTest {
         when(f.chain.checkpoint()).thenReturn(checkpoint);
         when(f.cursor.sinkAckedByTable()).thenReturn(Map.of("orders", confirmed));
         f.log.store(f.ring, 12, record(3, "t12"));
-        var recheck = KeyMoveRecovery.requireStoppedLogs(f.stores, List.of(f.consumer), () -> {});
+        var recheck = KeyMoveRecovery.requireStoppedLogs(f.stores, List.of(f.consumer), () -> {}, (source, token) -> {});
 
         // openServingEpoch advances the chain before the new reader publishes its first checkpoint.
         when(f.chain.epoch()).thenReturn(4L);

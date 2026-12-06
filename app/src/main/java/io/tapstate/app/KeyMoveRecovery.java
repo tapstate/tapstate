@@ -73,7 +73,8 @@ final class KeyMoveRecovery {
     }
 
     /** Scan each retained suffix only once, against one fixed checkpoint per shared chain. */
-    static Runnable requireStoppedLogs(SrsStores stores, java.util.Collection<SrsConsumerProgress> consumers, Runnable active) {
+    static Runnable requireStoppedLogs(SrsStores stores, java.util.Collection<SrsConsumerProgress> consumers,
+            Runnable active, java.util.function.BiConsumer<String, String> verifySource) {
         var checkpoints = new HashMap<String, SrsCaptureCheckpoint>();
         for (var consumer : consumers) {
             active.run();
@@ -97,7 +98,17 @@ final class KeyMoveRecovery {
                 }
             }
         }
-        Runnable requireRetained = () -> requireRetainedLogs(stores, consumers, checkpoints, active);
+        Runnable requireRetained = () -> {
+            // Keep the end of the verified suffix fixed even when this chain serves other pipelines.
+            var checked = new java.util.HashSet<String>();
+            for (var consumer : consumers) {
+                var key = consumer.context().key();
+                if (checked.add(key.miningChainId())) {
+                    verifySource.accept(key.sourceId(), checkpoints.get(key.miningChainId()).position().token());
+                }
+            }
+            requireRetainedLogs(stores, consumers, checkpoints, active);
+        };
         requireRetained.run();
         return requireRetained;
     }
