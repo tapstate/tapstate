@@ -575,14 +575,20 @@ public final class PipelineDraftCompiler {
     private record GraphInputs(Map<String, PipelineDraft.Node> nodes, Map<String, List<String>> inputs,
             Map<String, SourceRef> bindings) {}
 
+    public static String graphModelDiagnostic(PipelineDraft draft) {
+        return draft.graph() != null && graphSizeError(draft.graph()) != null ? "draft-graph-too-large" : null;
+    }
+
+    private static String graphSizeError(PipelineDraft.Graph graph) {
+        if (graph.nodes().size() > MAX_GRAPH_NODES) return "graph exceeds the maximum node count of " + MAX_GRAPH_NODES;
+        if (graph.edges().size() > MAX_GRAPH_EDGES) return "graph exceeds the maximum edge count of " + MAX_GRAPH_EDGES;
+        return null;
+    }
+
     private static GraphInputs graphInputs(PipelineDraft draft, boolean requireCompleteEdges) {
         PipelineDraft.Graph graph = Objects.requireNonNull(draft.graph(), "graph payload");
-        if (graph.nodes().size() > MAX_GRAPH_NODES) {
-            throw new IllegalArgumentException("graph exceeds the maximum node count of " + MAX_GRAPH_NODES);
-        }
-        if (graph.edges().size() > MAX_GRAPH_EDGES) {
-            throw new IllegalArgumentException("graph exceeds the maximum edge count of " + MAX_GRAPH_EDGES);
-        }
+        String error = graphSizeError(graph);
+        if (error != null) throw new IllegalArgumentException(error);
         Map<String, String> inputSources = new LinkedHashMap<>();
         Map<String, String> existingAliases = new LinkedHashMap<>();
         Map<String, PipelineDraft.Node> nodes = new LinkedHashMap<>();
