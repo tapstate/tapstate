@@ -13,3 +13,8 @@ serve:
       match_fields: [id]
       match_fields_by_table:
         live_orders: [order_no]
+    - id: inferred_copy
+      source: tgt_mongo
+      rename: { prefix: copy_ }
+      match_fields_by_table:
+        copy_customers: [id]
