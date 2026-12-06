@@ -209,6 +209,62 @@ class SchemaRefreshAllNodesTest {
         assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void movingOnlyThePeerConnectionCannotMakeTwoWritersShareTheSameCollection(boolean typed) {
+        var store = new InMemoryStorePort();
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var schemas = org.mockito.Mockito.spy(new StoreBackedDerivedSchemas(store, audit));
+        var apply = new ApplyService(TapstateCatalog::load, store.artifacts(), audit, store.schemas(),
+                PlanAdvisories.none(), schemas);
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse(DRAFTS.getFirst().content()));
+        var target = DRAFTS.get(1).content().replace("uri: u", "uri: 'mongodb://a/orders'");
+        store.artifacts().save(parser.parse(target));
+        var peer = target.replace("id: views", "id: peer").replace("a/orders", "b/archive");
+        var original = parser.parse(peer);
+        store.artifacts().save(original);
+        discover(store, false);
+        String delivery = """
+                sync:
+                  - {id: legacy, source: peer, rename: {map: {orders: live_orders}}}
+                  - {id: selected, source: views, rename: {prefix: live_}, match_fields: [id]}
+                """;
+        if (!typed) store.artifacts().save(parser.parse("version: tapstate/v1\nkind: serve\nid: delivery\n" + delivery));
+        String definition = """
+                version: tapstate/v1
+                kind: pipeline
+                id: replicated_orders
+                source: orders_src
+                serve:
+                  from: orders
+                """ + (typed ? delivery.indent(2) : "  use: delivery\n");
+        var pipeline = parser.parse(definition);
+        assertThat(apply.planDraftPublication("alice", pipeline).artifacts()).hasSize(1);
+        store.artifacts().save(pipeline);
+        var upstream = DRAFTS.getFirst().content().replace("host: h", "host: another");
+        apply.plan(List.of(new ArtifactDraft("orders_src", upstream)));
+        org.mockito.Mockito.verify(schemas, org.mockito.Mockito.never()).sameTargetDatabase(any(), any());
+        var changed = peer.replace("b/archive", "b/orders");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> {
+            if (typed) apply.replace("alice", parser.parse(changed), io.tapstate.core.model.canonical.CanonicalHash.of(original));
+            else apply.apply("alice", List.of(new ArtifactDraft("peer", changed)));
+        }).isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class, error ->
+                assertThat(error.path()).isEqualTo("selected.live_orders.match_fields"));
+        assertThat(store.artifacts().get("peer")).contains(original);
+
+        var distinct = peer.replace("b/archive", "b/history");
+        var plan = apply.plan(List.of(new ArtifactDraft("peer", distinct)));
+        assertThat(plan.workspacePreconditions()).containsKeys("replicated_orders", "orders_src", "views");
+        if (!typed) assertThat(plan.workspacePreconditions()).containsKey("delivery");
+        var rotated = peer.replace("b/archive", "writer:rotated@b/archive");
+        assertThat(apply.plan(List.of(new ArtifactDraft("peer", rotated))).workspacePreconditions()).isEmpty();
+        if (typed) apply.replace("alice", parser.parse(rotated), io.tapstate.core.model.canonical.CanonicalHash.of(original));
+        else apply.apply("alice", List.of(new ArtifactDraft("peer", rotated)));
+        assertThat(((SourceResource) store.artifacts().get("peer").orElseThrow()).config())
+                .isEqualTo(((SourceResource) parser.parse(rotated)).config());
+    }
+
     @Test
     void explicitTableMatchesAllowANonPrimaryUniqueKeyAndKeepTheDefaultGateOnEveryOtherTable() {
         var store = new InMemoryStorePort();
