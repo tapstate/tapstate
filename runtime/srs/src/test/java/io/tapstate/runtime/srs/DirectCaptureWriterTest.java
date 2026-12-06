@@ -5,6 +5,7 @@ import io.tapstate.core.event.*;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.spi.capture.*;
 import io.tapstate.spi.store.*;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
@@ -161,6 +162,141 @@ class DirectCaptureWriterTest {
             assertThat(f.progress.get().resumeOverride()).isNull();
         }
     }
+    private static DirectChannelProgress stopped(DirectChannelContext context) {
+        var cursor = new ConsumerOffset(context.consumerId(), Map.of(),
+                new ChainPosition(SourceOrder.snapshotRow(1), "cut"), List.of(), null, 0, Map.of(),
+                ConsumerProgressKind.DIRECT_SOURCE);
+        var window = new DirectCaptureWindow(1, CAPTURE, PIPELINE, "cut", 0, 0, null, null);
+        return new DirectChannelProgress(context, Set.of("a", "b"), 7, window, null, cursor, null);
+    }
+
+    @Test void retainedReaderHandsItsFirstBatchToTheNativeWriterOnlyAfterRelease() throws Exception {
+        var f = new Fixture(8);
+        var old = stopped(CONTEXT);
+        f.progress.set(old);
+        var observer = new RecordingCaptureObservation();
+        var sources = new SrsStores(unused(SrsChainStore.class), unused(SrsModelStore.class),
+                unused(SrsLogStore.class), unused(SrsConsumerStore.class));
+        var scope = new CacheBusinessScope(SCOPE.clusterId(), SCOPE.bindingVersion(), SCOPE.cacheIncarnation());
+        try (var unit = new NativeSrsCaptureRunUnit(scope, sources, unused(com.hazelcast.core.HazelcastInstance.class), observer);
+                var executor = Executors.newSingleThreadExecutor();
+                var readers = new RetainedDirectCaptures(Map.of("input", old))) {
+            readers.open(CONFIG, f.port);
+            var rows = List.of(row("a", 0), row("b", 1));
+            var first = executor.submit(() -> f.listener.onBatch(rows, Optional.of(new SourcePosition("first"))));
+            readers.awaitReady(Duration.ofSeconds(5));
+            assertThat(f.progress.get()).isSameAs(old);
+            var next = new DirectChannelProgress(CONTEXT, old.tables(), old.revision() + 1,
+                    new DirectCaptureWindow(2, CAPTURE, PIPELINE, null, 0, 0, null, null), null, old.cursor(), null);
+            f.progress.set(next);
+            var run = unit.startDirect(CONFIG, next, f.store, CaptureStart.resume(new SourcePosition("cut")),
+                    f.port, CaptureHandoff.of(f.delivered::add), 8, () -> {}, readers);
+            assertThat(first.isDone()).isFalse();
+            assertThat(f.progress.get()).isSameAs(next);
+            assertThat(f.batches).isEmpty();
+            assertThat(observer.events).isEmpty();
+            assertThat(f.source.acknowledged).isEmpty();
+            f.source.allowDurableAcknowledgements = true;
+            readers.release();
+            first.get(5, TimeUnit.SECONDS);
+            f.listener.onBatch(List.of(row("a", 2)), Optional.of(new SourcePosition("second")));
+            assertThat(f.port.opens).hasValue(1);
+            assertThat(f.progress.get().current().anchor()).isEqualTo("cut");
+            assertThat(f.batches).extracting(batch -> batch.boundary().token()).containsExactly("first", "second");
+            assertThat(f.delivered).extracting(Envelope::src).containsExactly("a", "b", "a");
+            assertThat(observer.events).startsWith(rows.getFirst(), rows.getLast());
+            var failed = new IllegalStateException("reader ended");
+            f.listener.onError(failed);
+            assertThat(run.failure()).containsSame(failed);
+            unit.stopSnapshot(run);
+            assertThat(f.source.closed).hasValue(1);
+        }
+    }
+
+    @Test void firstDeliveryCannotEscapeIfAnotherReaderFailsAndCleanupCanRetry() throws Exception {
+        var f = new Fixture(8);
+        var peer = new Fixture(8);
+        var other = new DirectChannelContext(SCOPE, "other", "peer", "capture");
+        var config = CONFIG.at(new PipelineNode("flow", "peer"));
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor();
+                var readers = new RetainedDirectCaptures(Map.of("input", stopped(CONTEXT), "peer", stopped(other)))) {
+            readers.open(CONFIG, f.port);
+            readers.open(config, peer.port);
+            var first = executor.submit(() -> f.listener.onBatch(List.of(row("a", 1)), Optional.of(new SourcePosition("first"))));
+            var second = executor.submit(() -> peer.listener.onBatch(List.of(), Optional.of(new SourcePosition("heartbeat"))));
+            readers.awaitReady(Duration.ofSeconds(5));
+            peer.listener.onError(new IllegalStateException("log expired"));
+            assertThatThrownBy(readers::release).isInstanceOf(TapstateException.class);
+            for (var callback : List.of(first, second)) {
+                assertThatThrownBy(() -> callback.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
+            }
+            f.source.closeFailure = new IllegalStateException("still ending");
+            assertThatThrownBy(readers::close).isSameAs(f.source.closeFailure);
+            f.source.closeFailure = null;
+            assertThat(peer.source.closed).hasValue(1);
+            assertThat(f.batches).isEmpty();
+            assertThat(f.delivered).isEmpty();
+        }
+        assertThat(f.source.closed).hasValue(2);
+        assertThat(peer.source.closed).hasValue(1);
+    }
+
+    @Test void anEchoedAnchorOrUnpositionedRowsCannotProveAResume() {
+        for (boolean quiet : List.of(true, false)) {
+            var f = new Fixture(8);
+            try (var readers = new RetainedDirectCaptures(Map.of("input", stopped(CONTEXT)))) {
+                readers.open(CONFIG, f.port);
+                if (!quiet) assertThatThrownBy(() -> f.listener.onBatch(List.of(row("a", 1)), Optional.empty()))
+                        .isInstanceOf(TapstateException.class);
+                assertThatThrownBy(() -> readers.awaitReady(Duration.ZERO)).isInstanceOf(TapstateException.class);
+                assertThatThrownBy(readers::release).isInstanceOf(TapstateException.class);
+            }
+            assertThat(f.source.closed).hasValue(1);
+        }
+    }
+
+    @Test void aRejectedFinalAnchorKeepsAllPrivateBatchesBehindTheSameBarrier() throws Exception {
+        var other = new DirectChannelContext(SCOPE, "other", "peer", "capture");
+        var states = new LinkedHashMap<String, DirectChannelProgress>();
+        states.put("input", stopped(CONTEXT));
+        states.put("peer", stopped(other));
+        var ports = List.of(new Fixture(8), new Fixture(8));
+        var callbacks = new ArrayList<Future<?>>();
+        var anchors = new ArrayList<String>();
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor();
+                var readers = new RetainedDirectCaptures(states)) {
+            for (var f : ports) {
+                var id = f == ports.getFirst() ? "input" : "peer";
+                readers.open(CONFIG.at(new PipelineNode("flow", id)), f.port);
+                callbacks.add(executor.submit(() -> f.listener.onBatch(List.of(row("a", 0)),
+                        Optional.of(new SourcePosition("next")))));
+            }
+            readers.awaitReady(Duration.ofSeconds(5));
+            for (var f : ports) {
+                var id = f == ports.getFirst() ? "input" : "peer";
+                var old = states.get(id);
+                var next = new DirectChannelProgress(old.context(), old.tables(), old.revision() + 1,
+                        new DirectCaptureWindow(2, CAPTURE, PIPELINE, null, 0, 0, null, null), null, old.cursor(), null);
+                readers.attach(next, f.port, CONFIG.at(new PipelineNode("flow", id)),
+                        CaptureStart.resume(new SourcePosition("cut")), new CaptureStartedListener() {
+                            @Override public void onStart(SourcePosition anchor) {
+                                anchors.add(id);
+                                if (id.equals("peer")) throw new IllegalStateException("owner retired");
+                            }
+                            @Override public void onBatch(List<Envelope> rows, Optional<SourcePosition> token) {
+                                throw new AssertionError("unverified delivery");
+                            }
+                        });
+            }
+            assertThatThrownBy(readers::release).hasMessage("owner retired");
+            assertThat(anchors).containsExactly("input", "peer");
+            for (var callback : callbacks) {
+                assertThatThrownBy(() -> callback.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
+            }
+        }
+        for (var f : ports) assertThat(f.source.closed).hasValue(1);
+    }
+
     private static final class Fixture {
         final Store store=new Store(); final Port port=new Port(); final Source source=new Source();
         final AtomicBoolean active=new AtomicBoolean(true),refuseBatch=new AtomicBoolean();
@@ -206,7 +342,7 @@ class DirectCaptureWriterTest {
             public boolean recordBatch(DirectBatch batch,long expected,WorkloadClaimFence capture,WorkloadClaimFence pipeline) {
                 assertThat(capture).isEqualTo(CAPTURE);assertThat(pipeline).isEqualTo(PIPELINE);if(refuseBatch.get())return false;
                 var old=progress.get();assertThat(expected).isEqualTo(old.current().recordedThrough());assertThat(batch.ordinal()).isEqualTo(expected+1);
-                batches.add(batch);var next=new DirectCaptureWindow(1,CAPTURE,PIPELINE,old.current().anchor(),batch.ordinal(),0,batch.boundary(),"b".repeat(64));
+                batches.add(batch);var next=new DirectCaptureWindow(old.epoch(),CAPTURE,PIPELINE,old.current().anchor(),batch.ordinal(),0,batch.boundary(),"b".repeat(64));
                 progress.set(new DirectChannelProgress(CONTEXT,old.tables(),old.revision()+1,next,null,old.cursor(),null));afterReceipt.run();return true;
             }
             public List<DirectBatch> pending(DirectChannelContext context,long epoch) { throw new AssertionError("producer does not adopt old batches"); }
