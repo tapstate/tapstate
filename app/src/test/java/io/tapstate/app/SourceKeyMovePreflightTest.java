@@ -818,8 +818,9 @@ class SourceKeyMovePreflightTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"false,false", "true,false", "false,true"})
-    void selectedAndLegacyTargetsReceiveTheirOwnFilterVisibilityTransitions(boolean missingEarlierImage, boolean clockPayload) throws Exception {
+    @CsvSource({"false,false,false", "true,false,false", "false,true,false", "false,false,true"})
+    void selectedAndLegacyTargetsReceiveTheirOwnFilterVisibilityTransitions(
+            boolean missingEarlierImage, boolean clockPayload, boolean parallelFilter) throws Exception {
         var fixture = new Fixture();
         FILTERED_WRITES.clear();
         filteredWritesDone = new CompletableFuture<>();
@@ -859,7 +860,10 @@ class SourceKeyMovePreflightTest {
                                 new SyncElement("selected", "other_target", null, null, null)), null, null), null, null);
         var bindings = new DagBindings(key -> source, step -> StoreBackedDagSource.transformPort(step, List.of()),
                 element -> new FilterTargetFactory(element.id()), ref -> List.of(((FromRef.Literal) ref).ref()));
-        var shape = new ExecutionShape(2, Map.of(), Map.of(), Map.of("serve.selected", Map.of(
+        var width = new NodeParallelism("first-filter", 4, NodeParallelism.Origin.EXPLICIT,
+                NodeParallelism.Scope.NATIVE, 2, 2, 4, List.of());
+        var shape = new ExecutionShape(2, parallelFilter ? Map.of("first-filter", width) : Map.of(),
+                parallelFilter ? Map.of("first-filter", Map.of("orders", List.of("id"))) : Map.of(), Map.of("serve.selected", Map.of(
                 "orders", new SinkTarget("orders", List.of("tenant", "external_id"), true))));
         var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, null, null, shape));
         try {

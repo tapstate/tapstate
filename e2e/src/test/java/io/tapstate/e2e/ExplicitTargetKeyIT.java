@@ -14,6 +14,7 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -41,12 +42,19 @@ class ExplicitTargetKeyIT {
         DockerGate.require();
         RealConnectorGate.require("mysql", "mongodb-atlas");
         String database = "orders_" + UUID.randomUUID().toString().replace("-", "");
+        try (var target = NetworkedMongo.start()) {
+            verifyOrders(database, target.uriForThisHost(database), project, shared);
+        }
+    }
+
+    static void verifyOrders(String database, String targetUri, boolean project, boolean shared) throws Exception {
         var mysql = SharedMySql.settings(database);
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
-                var target = NetworkedMongo.start();
+                AutoCloseable dropSource = () -> sql.execute("DROP DATABASE `" + database + "`");
+                var client = MongoClients.create(targetUri);
+                AutoCloseable dropTarget = () -> client.getDatabase(database).drop();
                 var storage = PreparedNativeStore.create();
-                var server = Tiers.REAL_PROCESS.launch(storage);
-                var client = MongoClients.create(target.uriForThisHost(database))) {
+                var server = Tiers.REAL_PROCESS.launch(storage)) {
             sql.execute("CREATE TABLE ORDERS (ID INT PRIMARY KEY, TENANT INT NOT NULL, ORDER_NO INT NOT NULL, "
                     + "VAL INT, UNIQUE KEY uq_order (TENANT, ORDER_NO))");
             sql.executeUpdate("INSERT INTO ORDERS VALUES (1, 10, 42, 11), (2, 20, 42, 22)");
@@ -84,13 +92,13 @@ class ExplicitTargetKeyIT {
                     kind: source
                     id: order_destination
                     connector: mongodb-atlas
-                    config: { isUri: true, uri: "%s" }
-                    """.formatted(target.uriForThisHost(database)));
+                    config: %s
+                    """.formatted(JsonWriter.write(Map.of("isUri", true, "uri", targetUri))));
             control.apply(workspace);
             control.discoverSchema("mysql_orders", "mysql", mysql);
             String transforms = project ? """
                     transforms:
-                      - { id: visible, from: ORDERS, type: filter, expr: "after.VAL >= 0" }
+                      - { id: visible, from: ORDERS, type: filter, expr: "after.VAL >= 0", execution: { parallelism: 4 } }
                       - { id: renamed, from: visible, type: map, fields: { NUMBER: $ORDER_NO } }
                     """ : "";
             workspace.put("orders.tap.yml", """

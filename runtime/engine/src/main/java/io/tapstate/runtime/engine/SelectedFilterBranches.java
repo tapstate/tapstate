@@ -107,13 +107,17 @@ final class SelectedFilterBranches {
         var expressions = new java.util.HashMap<String, RowExpressions.RowInputs>();
         Function<String, RowExpressions.RowInputs> analyze = expr -> expressions.computeIfAbsent(expr, RowExpressions::rowInputs);
         for (String input : upstream) {
-            if (!collect(inputs, input, rawSources, steps, shape, List.of(), sources, paths, analyze)) return List.of();
+            if (!collect(inputs, input, rawSources, steps, List.of(), sources, paths, analyze)) return List.of();
         }
+        // Filter branches replay directly from the source, independently of a shared parallel
+        // vertex. A plain Map branch uses the original edges and needs their serial ordering.
+        if (paths.stream().noneMatch(Path::filtersRows)
+                && paths.stream().flatMap(path -> path.nodes().stream()).anyMatch(shape::isNative)) return List.of();
         return paths.stream().anyMatch(path -> !path.steps().isEmpty()) ? List.copyOf(paths) : List.of();
     }
 
     private static boolean collect(Map<String, List<String>> inputs, String vertex, Set<String> rawSources, Map<String, Step.Inline> steps,
-            ExecutionShape shape, List<Step.Inline> downstream, Set<String> sources, List<Path> paths,
+            List<Step.Inline> downstream, Set<String> sources, List<Path> paths,
             Function<String, RowExpressions.RowInputs> analyze) {
         if (rawSources.contains(vertex)) {
             if (!sources.add(vertex)) return false;
@@ -128,13 +132,13 @@ final class SelectedFilterBranches {
             return true;
         }
         var step = steps.get(vertex);
-        if (step == null || shape.isNative(vertex)) return false;
+        if (step == null) return false;
         if (!(step.body() instanceof TransformBody.Union || step.body() instanceof TransformBody.MapProjection
                 || step.body() instanceof TransformBody.Filter)) return false;
         var path = new ArrayList<>(downstream);
         path.addFirst(step);
         for (String input : inputs.get(vertex)) {
-            if (!collect(inputs, input, rawSources, steps, shape, path, sources, paths, analyze)) return false;
+            if (!collect(inputs, input, rawSources, steps, path, sources, paths, analyze)) return false;
         }
         return true;
     }

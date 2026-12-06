@@ -8,6 +8,7 @@ import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -37,6 +38,13 @@ class RealMySqlToAtlasPipelineIT {
         assumeTrue(System.getenv("TAPSTATE_ATLAS_TEST_URI") != null,
                 "a controlled Atlas URI is required for this live witness");
         RealConnectorGate.require("mysql", "mongodb-atlas");
+    }
+
+    @Test
+    void orderedMatchFieldsKeepAtlasDocumentIdentityThroughFilterAndKeyChanges() throws Exception {
+        String database = "ts_match_" + UUID.randomUUID().toString().replace("-", "");
+        String targetUri = inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database);
+        ExplicitTargetKeyIT.verifyOrders(database, targetUri, true, false);
     }
 
     @ParameterizedTest(name = "{0}/REAL_PROCESS")
