@@ -362,7 +362,7 @@ public final class ApplyService {
             }
         });
         Set<String> submittedIds = submitted.stream().map(Resource::id).collect(java.util.stream.Collectors.toSet());
-        List<Resource> storedResources = publication == null ? ReadableArtifactInventory.list(store)
+        List<Resource> storedResources = publication == null ? store.listReadable()
                 : publication.inventory().resources();
         List<Resource> candidate = new ArrayList<>();
         for (Resource stored : storedResources) {

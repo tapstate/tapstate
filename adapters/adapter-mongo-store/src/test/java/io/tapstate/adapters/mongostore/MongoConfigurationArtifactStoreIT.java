@@ -390,14 +390,16 @@ class MongoConfigurationArtifactStoreIT {
 
     @Test
     void staleDefinitionDependenciesRejectTheWholeMixedConfigurationBatch() {
-        withStore((store, database) -> {
+        withConfigurationStore((store, database) -> {
             Resource original = definition("view", "reusable");
-            store.save(original);
+            Resource input = source("input", "secret");
+            store.saveAll(List.of(original, input));
             Resource changed = PARSER.parse("version: tapstate/v1\nkind: view\nid: reusable\nprimary_key: changed\n");
             store.replace(original.id(), CanonicalHash.of(original), changed);
             var outcome = store.writeAll(List.of(ArtifactWrite.createOnly(source("fresh", "secret"))
-                    .guardedBy(Map.of(original.id(), CanonicalHash.of(original))),
+                    .guardedBy(Map.of(input.id(), CanonicalHash.of(input), original.id(), CanonicalHash.of(original))),
                     ArtifactWrite.createOnly(definition("serve", "new_serve"))));
+            assertThat(outcome.refusedId()).isEqualTo(original.id());
             assertThat(outcome.refusal()).isEqualTo(ArtifactMutation.VERSION_CONFLICT);
             assertThat(store.get("fresh")).isEmpty();
             assertThat(store.get("new_serve")).isEmpty();

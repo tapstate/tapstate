@@ -186,19 +186,35 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     void writeAllInTransaction(ClientSession session, List<ArtifactWrite> requested) {
         requested.forEach(write -> collection(write.resource().kind()));
         // Evaluate all dependencies against one snapshot before applying any sibling write.
-        for (ArtifactWrite write : requested) {
-            for (Map.Entry<String, String> expected : write.readPreconditions().entrySet()) {
-                Document observed = find(session, expected.getKey());
-                if (observed == null || !expected.getValue().equals(observed.getString("contentHash"))) {
-                    throw new Refused(expected.getKey(), ArtifactMutation.VERSION_CONFLICT);
-                }
-            }
-        }
+        for (ArtifactWrite write : requested) requireReadVersions(session, write.readPreconditions());
         requireClearingInputsUnchanged(session, requested, Set.of());
         requireRebuildDependenciesUnchanged(session, requested.stream().map(write -> write.resource().id()).collect(java.util.stream.Collectors.toSet()));
         Map<String, Set<PipelineConnectorNodes.Identity>> before = privateNodes(session);
         for (ArtifactWrite write : requested) write(session, write);
         reservePrivateScopes(session, before, requested);
+    }
+
+    private void requireReadVersions(ClientSession session, Map<String, String> expected) {
+        if (expected.isEmpty()) return;
+        // A shared Serve can fence many Pipelines. Read only the version headers, once per
+        // collection and page. Ambiguous collation or cross-kind matches need the point checks.
+        var ids = List.copyOf(expected.keySet());
+        for (int at = 0; at < ids.size(); at += INVENTORY_ID_BATCH_SIZE) {
+            var page = ids.subList(at, Math.min(at + INVENTORY_ID_BATCH_SIZE, ids.size()));
+            var rows = page.size() > 1 && page.stream().mapToLong(id -> 3L * id.length()).sum() <= INVENTORY_ID_BATCH_BYTES
+                    ? exactNamedRows(session, Set.copyOf(page), false, kind -> versionHeader())
+                    : Optional.<Map<String, Document>>empty();
+            for (String id : page) {
+                Document observed = rows.isPresent() ? rows.get().get(id) : find(session, id);
+                if (observed == null || !expected.get(id).equals(observed.getString("contentHash"))) {
+                    throw new Refused(id, ArtifactMutation.VERSION_CONFLICT);
+                }
+            }
+        }
+    }
+
+    private static Document versionHeader() {
+        return new Document("_id", "$_id").append("kind", "$kind").append("contentHash", "$contentHash");
     }
 
     /** Draft publication changes one Pipeline and therefore only that Pipeline's private identities. */
@@ -1047,7 +1063,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             if (materializeId == null || "serve".equals(kind)) return "$$ROOT";
             return new Document(CONDITIONAL, List.of(
                     new Document("$eq", List.of("$_id", new Document("$literal", materializeId))),
-                    "$$ROOT", new Document("_id", "$_id").append("kind", "$kind").append("contentHash", "$contentHash")));
+                    "$$ROOT", versionHeader()));
         });
     }
 
