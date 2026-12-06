@@ -251,13 +251,20 @@
       "description": "One field projection rule: rename a source field, drop a field, set a literal value, or compute a value from a CEL expression."
     },
     "FromClause": {
-      "description": "The upstream wiring of a transform step: either a list of references for streaming steps, or a map of named upstreams for nest and join. A join's map names one source table per alias - never another step, and never a /…/ pattern.",
+      "description": "The upstream wiring of a transform step: a reference or list of references for streaming steps, or a map of named upstreams for nest and join. A join's map names one source table per alias - never another step, and never a /…/ pattern.",
       "oneOf": [
         {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/FromRef"
-          }
+          "oneOf": [
+            {
+              "$ref": "#/$defs/FromRef"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FromRef"
+              }
+            }
+          ]
         },
         {
           "type": "object",
