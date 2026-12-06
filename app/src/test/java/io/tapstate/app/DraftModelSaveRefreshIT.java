@@ -379,6 +379,43 @@ class DraftModelSaveRefreshIT {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"hist.orders", "db.orders", "orders", "/ord.*/", "hist", "db"})
+    void explicitInputsWithoutCanvasEdgesReachTheSavedProducerAndTarget(String from) throws Exception {
+        String database = "draft_explicit_" + java.util.UUID.randomUUID().toString().replace("-", "");
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl(database),
+                null, Duration.ofSeconds(5), "draft-explicit-input-it"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, database + "_state");
+            seed(store, "db", List.of("orders"));
+            seed(store, "other", List.of("contacts"));
+            var graph = new PipelineDraft.Graph(List.of(
+                    new PipelineDraft.Node("s", "source", "db", "orders", Map.of(), Map.of("sourceAlias", "hist")),
+                    new PipelineDraft.Node("unused", "source", "other", "contacts", Map.of(), Map.of()),
+                    new PipelineDraft.Node("u", "union", null, null, Map.of("from", List.of(from)), Map.of()),
+                    new PipelineDraft.Node("target", "target", "out", null, Map.of(), Map.of())),
+                    List.of(new PipelineDraft.Edge("deliver", "u", "target")), new PipelineDraft.Viewport(0, 0, 1));
+            var draft = new PipelineDraft("sync", 1, 1, PipelineDraft.Mode.DAG, "sync", null, graph, null, null, null,
+                    null, Instant.EPOCH, Instant.EPOCH, "author");
+            new io.tapstate.control.core.PipelineDraftCompiler().compile(draft);
+            var planner = new DraftModelPlanner(store);
+            assertThat(store.drafts().create(draft)).isEqualTo(PipelineDraftMutation.CREATED);
+            var refresh = new io.tapstate.control.core.DraftModelRefresh(store.draftModels(),
+                    candidate -> planner.plan(candidate, null), Clock.systemUTC());
+            refresh.refresh(draft);
+            var saved = awaitReady(store.draftModels(), 1, 4);
+            var plans = planner.plan(draft, Set.of("u", "target"));
+            assertThat(plans).extracting(plan -> plan.output().node()).containsExactlyInAnyOrder("u", "target");
+            for (var plan : plans) {
+                assertThat(plan.diagnostic()).as("%s through %s", from, plan.output()).isNull();
+                assertThat(plan.output().stream()).isEqualTo("orders");
+                assertThat(saved).containsEntry(plan.output(), plan.modelId());
+                var snapshot = store.draftModels().get("sync", Set.of(plan.modelId())).get(plan.modelId());
+                assertThat(snapshot.modelJson()).contains("db.orders").doesNotContain("other.contacts");
+            }
+        }
+    }
+
     @Test void unionOnlySourceNotificationsReachWizardBranchesAndTargets() {
         var store = new InMemoryStorePort();
         var deps = new DraftSourceDependencies();
