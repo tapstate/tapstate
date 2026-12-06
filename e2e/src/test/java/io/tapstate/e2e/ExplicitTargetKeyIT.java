@@ -629,7 +629,7 @@ class ExplicitTargetKeyIT {
             if (projected) sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=107 WHERE ID=2");
             sql.executeUpdate("DELETE FROM ORDERS WHERE ID=3");
             if (server instanceof InProcessServer local) {
-                verifyStoppedNestOutput(onlineStoppedRoots(local, storage, peer), rows, peer);
+                verifyStoppedNestOutput(onlineStoppedRoots(local, storage, peer, pipeline), rows, peer);
                 resumeNestedOrders(control, storage, workspace, rows, peer, projected, shared, number);
             } else if (inferredPeer) {
                 // Process-backed leases are local to the server JVM. Only acquire a timed
@@ -718,7 +718,7 @@ class ExplicitTargetKeyIT {
     }
 
     private static List<NestOutputReplay> onlineStoppedRoots(InProcessServer server, PreparedNativeStore storage,
-            MongoCollection<Document> peer) throws Exception {
+            MongoCollection<Document> peer, String pipeline) throws Exception {
         var intent = NativePipelineScopes.intent(storage, PIPELINE);
         var root = OperatorMapCoordinates.nest(intent.scope(), storage.cacheDatabase(), "assembled", List.of(),
                 OperatorMapCoordinates.NestMap.STATE, null);
@@ -777,15 +777,27 @@ class ExplicitTargetKeyIT {
                     assertThat(roots.put(key, replay)).isNull());
             assertThat(counts.values().stream().mapToLong(Long::longValue).sum()).isEqualTo(expected);
             assertThat(counts.get(root)).isEqualTo((long) roots.size());
-            var candidates = Map.of("business", List.of("TENANT", "NUMBER"), "primary_copy", List.of("TENANT", "NUMBER"));
-            assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch,
-                    Map.of("business", candidates.get("business")))).isInstanceOf(TapstateException.class);
-            server.verifyStoppedNestRows(intent, epoch, candidates);
+            var parser = new DslParser();
+            var edited = pipeline + "      match_fields: [ID]\n"
+                    + "      match_fields_by_table: {by_id_ORDERS: [TENANT, NUMBER]}\n";
+            var candidate = (PipelineResource) parser.parse(edited);
+            for (var changed : List.of(edited.replace("after.ACTIVE == 1", "after.ACTIVE == 0"),
+                    edited.replace("prefix: by_id_", "prefix: moved_"),
+                    edited.substring(0, edited.indexOf("    - id: primary_copy")))) {
+                var unrelated = (PipelineResource) parser.parse(changed);
+                assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, unrelated))
+                        .isInstanceOf(TapstateException.class);
+            }
+            var invalid = (PipelineResource) parser.parse(edited.replace("by_id_ORDERS: [TENANT, NUMBER]", "by_id_ORDERS: [NUMBER]"));
+            assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, invalid))
+                    .isInstanceOf(io.tapstate.core.dsl.DslException.class);
+            assertThat(server.verifyStoppedNestRows(intent, epoch, candidate))
+                    .isEqualTo(io.tapstate.core.model.canonical.CanonicalHash.of(candidate));
             var first = peer.find(new Document("ID", 2)).first();
             var second = peer.find(new Document("ID", 3)).first();
             swapBusinessKeys(peer, first, second);
             try {
-                assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, candidates))
+                assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, candidate))
                         .isInstanceOfSatisfying(TapstateException.class, error -> {
                             assertThat(error.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
                             assertThat(error.args()).containsEntry("table", "by_id_ORDERS");
@@ -796,13 +808,13 @@ class ExplicitTargetKeyIT {
             var extra = new Document("ID", 9).append("TENANT", 90).append("NUMBER", 199);
             peer.insertOne(extra);
             try {
-                assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, candidates))
+                assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, candidate))
                         .isInstanceOfSatisfying(TapstateException.class, error ->
                                 assertThat(error.args()).containsEntry("table", "by_id_ORDERS"));
             } finally {
                 assertThat(peer.deleteOne(new Document("_id", extra.get("_id"))).getDeletedCount()).isOne();
             }
-            server.verifyStoppedNestRows(intent, epoch, candidates);
+            server.verifyStoppedNestRows(intent, epoch, candidate);
             var after = state.find(id).first();
             assertThat(after.getLong("runtimeWriteFence")).isGreaterThanOrEqualTo(checkpoint.getLong("runtimeWriteFence"));
             assertThat(after).containsExactlyInAnyOrderEntriesOf(new Document(checkpoint)

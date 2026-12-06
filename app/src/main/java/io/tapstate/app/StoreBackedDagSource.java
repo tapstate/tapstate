@@ -2968,6 +2968,40 @@ final class StoreBackedDagSource implements DagSource {
         return progress;
     }
 
+    Map<String, List<String>> stoppedNestCandidate(StoppedNestOutputs plan, SourceModelSnapshot models,
+            PipelineResource candidate) {
+        var original = StoredArtifacts.requirePipeline(artifacts(), plan.scope().pipelineId());
+        if (!CanonicalHash.of(withoutMatchFields(original)).equals(CanonicalHash.of(withoutMatchFields(candidate)))) {
+            throw ThreeLayerStorePort.refused();
+        }
+        var inputs = DraftModelInputs.forStart(artifacts(), models::modelForBinding);
+        var verified = validateMatchFields(candidate, artifacts(), inputs, List.of());
+        var fields = new LinkedHashMap<String, List<String>>();
+        for (var target : plan.compiled().outputs()) {
+            var key = verified.keys().get(new MatchTarget(target.node(), target.table()));
+            if (key == null) throw unverifiedSelection(original.id(), target.node(), target.table());
+            fields.put(target.node(), key.fields());
+        }
+        if (fields.size() != verified.keys().size()) throw ThreeLayerStorePort.refused();
+        return Map.copyOf(fields);
+    }
+
+    // Only inline writer selections may differ. Preserve routing, transforms, target connections and policies.
+    private static PipelineResource withoutMatchFields(PipelineResource pipeline) {
+        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) {
+            throw ThreeLayerStorePort.refused();
+        }
+        var writers = new ArrayList<SyncElement>();
+        for (var writer : serve.sync()) {
+            MatchFieldsRules.validateElement(writer, syncNodeId(writer));
+            writers.add(new SyncElement(writer.id(), writer.source(), writer.writeMode(), writer.rename(),
+                    writer.ddl(), writer.onFullLoad(), writer.execution()));
+        }
+        var stripped = new ServeBlock.Inline(serve.id(), serve.from(), writers, serve.query(), serve.push());
+        return new PipelineResource(pipeline.id(), pipeline.metadata(), pipeline.sources(), pipeline.transforms(),
+                pipeline.view(), stripped, pipeline.settings(), pipeline.experimental());
+    }
+
     StoppedNestOutputs stoppedNestOutputs(io.tapstate.spi.store.PipelineIntentScope scope, PipelineResource pipeline,
             SourceModelSnapshot models, List<SinkPreparationStore.Input> targets, String database) {
         if (!startsWithNest(pipeline) || !(pipeline.serve() instanceof ServeBlock.Inline serve)
