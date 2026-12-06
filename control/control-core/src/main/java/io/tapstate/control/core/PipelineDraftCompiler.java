@@ -296,8 +296,8 @@ public final class PipelineDraftCompiler {
 
     private static SyncElement syncTarget(String id, String destination, WriteMode mode, RenameSpec rename,
             Map<String, Object> config) {
-        Object fields = targetOption(config, "matchFields", "match_fields");
-        Object overrides = targetOption(config, "matchFieldsByTable", "match_fields_by_table");
+        Object fields = PipelineRepresentation.targetOption(config, "matchFields", "match_fields");
+        Object overrides = PipelineRepresentation.targetOption(config, "matchFieldsByTable", "match_fields_by_table");
         Map<String, List<String>> byTable = null;
         if (overrides != null) {
             if (!(overrides instanceof Map<?, ?> tables)) {
@@ -315,18 +315,6 @@ public final class PipelineDraftCompiler {
                 fields == null ? null : fieldNames(fields, id + ".matchFields"), byTable);
         MatchFieldsRules.validateElement(element, id);
         return element;
-    }
-
-    private static Object targetOption(Map<String, Object> config, String name, String alias) {
-        if (config.containsKey(name) && config.containsKey(alias)
-                && !Objects.equals(config.get(name), config.get(alias))) {
-            throw new IllegalArgumentException("conflicting target options: " + name + " and " + alias);
-        }
-        Object value = config.getOrDefault(name, config.get(alias));
-        if (value == null && (config.containsKey(name) || config.containsKey(alias))) {
-            throw new IllegalArgumentException("target " + name + " cannot be null");
-        }
-        return value;
     }
 
     private static List<String> fieldNames(Object value, String path) {
