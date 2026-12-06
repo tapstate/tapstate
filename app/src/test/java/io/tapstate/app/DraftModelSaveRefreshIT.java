@@ -1119,6 +1119,7 @@ class DraftModelSaveRefreshIT {
                 """;
         var original = parser.parse(serve.replace(", match_fields: [id]", ""));
         store.artifacts().save(original);
+        int firstReads = -1;
         for (var table : List.of("orders", "returns")) {
             store.artifacts().save(parser.parse("""
                     version: tapstate/v1
@@ -1133,11 +1134,16 @@ class DraftModelSaveRefreshIT {
             assertThat(check.body().get("valid")).isEqualTo(false);
             assertThat(commands(check, "find", "source_schemas")).isEqualTo(2);
             assertThat(writeCommands(check)).isZero();
+            int reads = commands(check, "find", "pipelines") + commands(check, "find", "serve_definitions")
+                    + commands(check, "aggregate", "sources");
+            if (firstReads < 0) firstReads = reads;
+            else assertThat(reads).isEqualTo(firstReads);
         }
         String path = "/api/artifacts:apply";
         var refused = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
                 Map.of("drafts", List.of(target, Map.of("content", serve))));
-        assertThat(refused.status()).as("%s", refused.body()).isBetween(400, 499);
+        assertThat(refused.status()).as("%s", refused.body()).isEqualTo(400);
+        assertThat(refused.body().get("code")).isEqualTo("TS0010009");
         assertThat(commands(refused, "find", "source_schemas")).isEqualTo(2);
         assertThat(writeCommands(refused)).isZero();
         assertThat(store.artifacts().get("shared_delivery")).contains(original);
