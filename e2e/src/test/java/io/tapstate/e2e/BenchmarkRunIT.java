@@ -67,7 +67,7 @@ class BenchmarkRunIT {
             var entry = value.asDocument();
             var definition = entry.getDocument("case");
             var required = new java.util.LinkedHashSet<>(List.of(text(definition, "source")));
-            if (RelationalNestBenchmark.applies(definition)) {
+            if (RelationalNestBenchmark.applies(definition) || Player360Benchmark.applies(definition)) {
                 required.add("mongodb");
                 var scenario = definition.getDocument("workload_spec").getDocument("scenario");
                 scenario.getArray("additional_source_connectors").forEach(
@@ -113,10 +113,13 @@ class BenchmarkRunIT {
             String scenario = definition.getString("spec").getValue();
             boolean slowTarget = scenario.equals("specs/copy-slow-target.json");
             boolean relational = RelationalNestBenchmark.applies(definition);
-            BenchmarkOperators operators = relational || text(definition, "group").equals("copy")
+            boolean player360 = Player360Benchmark.applies(definition);
+            BenchmarkOperators operators = relational || player360 || text(definition, "group").equals("copy")
                     ? null : new BenchmarkOperators(definition, number(entry, "rows"), false);
             if (relational) {
                 RelationalNestBenchmark.run(entry, artifacts, folder, evidence);
+            } else if (player360) {
+                Player360Benchmark.run(entry, artifacts, folder, evidence);
             } else if (connector.equals("dummy")) {
                 evidence.stage = "snapshot";
                 runDummy(entry, artifact, folder, evidence, false);

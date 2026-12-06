@@ -510,6 +510,16 @@
       "seconds": 3877,
       "workload_sha256": "6bad5968f0a44ad9f88e4e4a43e389c7c0f714dc28d3aa08b34530798d82b116"
     },
+    "nest.live.player360.step@1": {
+      "evidence": "https://github.com/tapstate/tapstate/actions/runs/47484141457",
+      "projection": {
+        "note": "Three repeats observed on the hosted runner (477, 453 and 456 seconds) with the same formal workload, plus the 25% hosted planning margin and 60 seconds.",
+        "qualification_case": "nest.live.player360.step@1"
+      },
+      "seconds": 1800,
+      "workload_sha256": "0a751dfad2c0d734b1cb8bc09fb9356c1ad2a27421f744af1668601615643682",
+      "observed_whole_case_seconds": 1386
+    },
     "nest.snapshot.banking.deep@2": {
       "evidence": "https://github.com/tapstate/tapstate/actions/runs/47295000304/attempts/1",
       "projection": {
