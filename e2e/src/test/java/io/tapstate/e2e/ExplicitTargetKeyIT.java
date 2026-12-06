@@ -22,6 +22,8 @@ import io.tapstate.spi.store.IoError;
 import io.tapstate.testsupport.DockerGate;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.sql.Statement;
 import java.time.Duration;
@@ -452,20 +454,21 @@ class ExplicitTargetKeyIT {
     }
 
     static void verifyNestedOrders(String database, String targetUri) throws Exception {
-        verifyNestedOrders(database, targetUri, false);
+        verifyNestedOrders(database, targetUri, false, false);
     }
 
-    @Test
-    void nestedProjectionRetractsAndReentersByItsLastVisibleKey() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void nestedProjectionRetractsAndReentersByItsLastVisibleKey(boolean shared) throws Exception {
         DockerGate.require();
         RealConnectorGate.require("mysql", "mongodb-atlas");
         String database = "nest_" + UUID.randomUUID().toString().replace("-", "");
         try (var target = NetworkedMongo.start()) {
-            verifyNestedOrders(database, target.uriForThisHost(database), true);
+            verifyNestedOrders(database, target.uriForThisHost(database), true, shared);
         }
     }
 
-    private static void verifyNestedOrders(String database, String targetUri, boolean projected) throws Exception {
+    private static void verifyNestedOrders(String database, String targetUri, boolean projected, boolean shared) throws Exception {
         var mysql = SharedMySql.settings(database);
         String number = projected ? "NUMBER" : "ORDER_NO";
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
@@ -513,7 +516,7 @@ class ExplicitTargetKeyIT {
                     version: tapstate/v1
                     kind: pipeline
                     id: copy_by_order
-                    source: [{id: mysql_orders, srs: false}]
+                    source: [{id: mysql_orders, srs: %s}]
                     transforms:
                       - id: assembled
                         type: nest
@@ -536,7 +539,7 @@ class ExplicitTargetKeyIT {
                           source: order_destination
                           rename: { prefix: by_id_ }
                           match_fields: [ID]
-                    """;
+                    """.formatted(shared);
             if (projected) {
                 pipeline = pipeline.replace("serve:\n  from: assembled", """
                           - { id: renamed, from: assembled, type: map, fields: { NUMBER: $ORDER_NO } }
@@ -598,26 +601,30 @@ class ExplicitTargetKeyIT {
                 }, () -> control.pipelineStatus(PIPELINE).toString());
             }
             stopAndSettle(control);
+            if (projected) sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=107 WHERE ID=2");
             sql.executeUpdate("DELETE FROM ORDERS WHERE ID=3");
             if (projected) {
-                verifyRejectedNestChange(control, storage, workspace, rows, peer);
+                verifyRejectedNestChange(control, storage, workspace, rows, peer, shared);
             }
             control.lifecycle(PIPELINE, LifecycleVerb.START);
-            Await.until("restart deletes the original row with the last emitted tuple", BOUND, () -> {
+            int remainingNumber = projected ? 107 : 100;
+            var remaining = new Document("ID", 2).append("TENANT", 20).append(number, remainingNumber)
+                    .append("items.ITEM_ID", 6);
+            Await.until("restart applies the queued changes to both original targets", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
-                return rows.countDocuments() == 1 && peer.countDocuments() == 1;
+                return rows.countDocuments() == 1 && peer.countDocuments() == 1
+                        && rows.countDocuments(new Document(remaining).append("_id", "b")) == 1
+                        && peer.countDocuments(remaining) == 1;
             }, () -> control.pipelineStatus(PIPELINE).toString());
-            assertThat(rows.countDocuments(new Document("_id", "b").append("TENANT", 20).append(number, 100)
-                    .append("items.ITEM_ID", 6))).isOne();
-            assertThat(peer.countDocuments(new Document("ID", 2).append(number, 100))).isOne();
             stopAndSettle(control);
         }
     }
 
     private static void verifyRejectedNestChange(ControlPlane control, PreparedNativeStore storage,
-            Map<String, String> workspace, MongoCollection<Document> rows, MongoCollection<Document> peer) {
+            Map<String, String> workspace, MongoCollection<Document> rows, MongoCollection<Document> peer,
+            boolean shared) {
         var pipeline = workspace.get("orders.tap.yml");
-        // Only the second target changes. Neither writer may consume the queued deletion.
+        // Only the second target changes. Neither writer may consume the queued move or deletion.
         peer.createIndex(new Document("TENANT", 1).append("NUMBER", 1), new IndexOptions().unique(true));
         var businessBefore = rows.find().into(new ArrayList<>());
         var peerBefore = peer.find().into(new ArrayList<>());
@@ -631,7 +638,7 @@ class ExplicitTargetKeyIT {
             var receipts = db.getCollection("sink_preparations");
             var prepared = receipts.find().sort(order).into(new ArrayList<>());
             assertThat(prepared).hasSize(2);
-            var progress = sourceProgress(storage, false);
+            var progress = sourceProgress(storage, shared);
             assertThat(progress).isNotNull();
             workspace.put("orders.tap.yml", pipeline.replace("match_fields: [ID]",
                     "match_fields: [TENANT, NUMBER]"));
@@ -643,7 +650,7 @@ class ExplicitTargetKeyIT {
             assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED.code());
             assertThat(failure.params()).containsEntry("table", "by_id_ORDERS");
             stopAndSettle(control);
-            assertThat(progress.equals(sourceProgress(storage, false))).as("capture progress").isTrue();
+            assertThat(progress.equals(sourceProgress(storage, shared))).as("capture progress").isTrue();
             assertThat(history.equals(roots.find(scope).sort(order).into(new ArrayList<>())))
                     .as("retained Nest roots and output history").isTrue();
             assertThat(receipts.find().sort(order).into(new ArrayList<>())).isEqualTo(prepared);
