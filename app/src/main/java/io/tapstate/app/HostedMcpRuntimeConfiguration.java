@@ -1,13 +1,16 @@
 package io.tapstate.app;
 
-import io.tapstate.hostedmcp.HostedMcpConfiguration;
-import io.tapstate.hostedmcp.HostedMcpTrust;
-import io.tapstate.hostedmcp.HostedMcpReadAccess;
-import io.tapstate.core.common.TapstateException;
 import io.tapstate.control.core.ControlError;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.hostedmcp.HostedMcpAccess;
+import io.tapstate.hostedmcp.HostedMcpConfiguration;
+import io.tapstate.hostedmcp.HostedMcpSourceProfiles;
+import io.tapstate.hostedmcp.HostedMcpTrust;
 import java.net.URI;
+import java.time.Clock;
 import java.util.Map;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
@@ -15,17 +18,29 @@ import org.springframework.context.annotation.Import;
 /** Enables the separate MCP trust chain only for an explicitly opted-in Cloud runtime. */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(name = "tapstate.cloud.mcp.enabled", havingValue = "true")
+@EnableConfigurationProperties(HostedMcpProperties.class)
 @Import(HostedMcpConfiguration.class)
 class HostedMcpRuntimeConfiguration {
     @Bean
-    HostedMcpReadAccess hostedMcpReadAccess(StorageRoot storage) {
-        return (subject, clusterId, operation, offset, limit) -> {
+    HostedMcpSourceProfiles hostedMcpSourceProfiles(HostedMcpProperties properties) {
+        return properties.toSourceProfiles();
+    }
+
+    @Bean
+    HostedMcpAccess hostedMcpAccess(StorageRoot storage, HostedMcpSourceProfiles profiles) {
+        return hostedMcpAccess(storage, profiles, Clock.systemUTC());
+    }
+
+    HostedMcpAccess hostedMcpAccess(StorageRoot storage, HostedMcpSourceProfiles profiles, Clock clock) {
+        return (request, operation, arguments) -> {
             var business = storage.runtime().business().orElseThrow(() ->
                     storage.phase() == StorageRoot.Phase.SETUP_REQUIRED
                             ? new TapstateException(ControlError.STORAGE_SETUP_REQUIRED, Map.of(), null)
                             : StorageRuntime.unavailable());
-            if (!(business instanceof NativeBusinessContext current)) throw StorageRuntime.unavailable();
-            return current.hostedMcpRead(subject, clusterId, operation, offset, limit);
+            if (!(business instanceof NativeBusinessContext current)) {
+                throw StorageRuntime.unavailable();
+            }
+            return current.hostedMcpCall(request, operation, arguments, profiles, clock);
         };
     }
 

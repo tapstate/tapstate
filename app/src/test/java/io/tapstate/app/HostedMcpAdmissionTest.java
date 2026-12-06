@@ -7,30 +7,46 @@ import io.tapstate.control.core.PipelineDraftService;
 import io.tapstate.control.core.PipelineViewService;
 import io.tapstate.control.core.SourceProjectionService;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.hostedmcp.HostedMcpCredentialVerifier;
+import io.tapstate.hostedmcp.HostedMcpSourceProfiles;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
-import static org.mockito.Mockito.*;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 class HostedMcpAdmissionTest {
+    private static final HostedMcpCredentialVerifier.VerifiedRequest READ_REQUEST =
+            new HostedMcpCredentialVerifier.VerifiedRequest(
+                    "user", "org", "cluster", "call-1", Set.of("workload:read"),
+                    Instant.now().plusSeconds(20));
+
     @ParameterizedTest
     @EnumSource(value = StorageRoot.Phase.class, names = {"SETUP_REQUIRED", "CACHE_UNAVAILABLE", "AUTH_READY"})
     void distinguishesSetupFromUnavailableStorage(StorageRoot.Phase phase) {
         var root = mock(StorageRoot.class, RETURNS_DEEP_STUBS);
         when(root.phase()).thenReturn(phase);
         when(root.runtime().business()).thenReturn(Optional.empty());
-        var reads = new HostedMcpRuntimeConfiguration().hostedMcpReadAccess(root);
+        var access = new HostedMcpRuntimeConfiguration().hostedMcpAccess(root, HostedMcpSourceProfiles.empty());
 
-        var failure = catchThrowable(() -> reads.execute("user", "cluster", ControlOperations.SOURCE_LIST, 0, 50));
+        var failure = catchThrowable(() -> access.execute(READ_REQUEST, ControlOperations.SOURCE_LIST, Map.of()));
 
         assertThat(failure).isInstanceOfSatisfying(TapstateException.class, exception -> {
             var expected = phase == StorageRoot.Phase.SETUP_REQUIRED
@@ -42,7 +58,7 @@ class HostedMcpAdmissionTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void activeChildRefusesReadsAfterLeaseOrMembershipLoss(boolean loseMembership) {
+    void activeChildRefusesCallsAfterLeaseOrMembershipLoss(boolean loseMembership) {
         var root = mock(StorageRoot.class, RETURNS_DEEP_STUBS);
         var bound = mock(StorageRuntime.Bound.class);
         var storage = mock(NativeMemberStorage.class);
@@ -63,19 +79,45 @@ class HostedMcpAdmissionTest {
             ReflectionTestUtils.setField(business, "memberStorage", storage);
             var active = (AtomicBoolean) ReflectionTestUtils.getField(business, "active");
             active.set(true);
-            business.hostedMcpRead("user", "cluster", ControlOperations.SOURCE_LIST, 0, 50);
+            business.hostedMcpCall(READ_REQUEST, ControlOperations.SOURCE_LIST, Map.of(),
+                    HostedMcpSourceProfiles.empty(), Clock.systemUTC());
             verify(sources).list();
             clearInvocations(sources, bound);
 
-            if (loseMembership) when(membership.businessEligible()).thenReturn(false);
-            else when(storage.nodeActive()).thenReturn(false);
-            var failure = catchThrowable(() -> business.hostedMcpRead(
-                    "user", "cluster", ControlOperations.SOURCE_LIST, 0, 50));
+            if (loseMembership) {
+                when(membership.businessEligible()).thenReturn(false);
+            } else {
+                when(storage.nodeActive()).thenReturn(false);
+            }
+            var failure = catchThrowable(() -> business.hostedMcpCall(
+                    READ_REQUEST, ControlOperations.SOURCE_LIST, Map.of(),
+                    HostedMcpSourceProfiles.empty(), Clock.systemUTC()));
             assertThat(active).isTrue();
             assertThat(child.isActive()).isTrue();
             assertThat(failure).isInstanceOf(TapstateException.class);
             assertThat(((TapstateException) failure).code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE);
             verifyNoInteractions(sources, bound);
         }
+    }
+
+    @Test
+    void hostedMcpPropertiesBindsProfilesWithoutExposingSecretsInStrings() {
+        var profile = new HostedMcpProperties.SourceProfile();
+        profile.setConnector("mysql");
+        profile.setDescription("Pilot orders");
+        profile.setConfig(Map.of("host", "internal-secret-host", "password", "super-secret-password"));
+        var properties = new HostedMcpProperties();
+        properties.setEnabled(true);
+        properties.setSourceProfiles(Map.of("pilot-mysql", profile));
+
+        HostedMcpSourceProfiles resolved = properties.toSourceProfiles();
+        assertThat(resolved.find("pilot-mysql")).isPresent().get().satisfies(entry -> {
+            assertThat(entry.connector()).isEqualTo("mysql");
+            assertThat(entry.toString()).doesNotContain("internal-secret-host", "super-secret-password");
+        });
+        assertThat(properties.toString()).doesNotContain("internal-secret-host", "super-secret-password");
+        assertThat(profile.toString()).doesNotContain("internal-secret-host", "super-secret-password");
+        assertThat(resolved.toString()).doesNotContain("internal-secret-host", "super-secret-password");
+        assertThat(resolved.summaries().toString()).doesNotContain("internal-secret-host", "super-secret-password");
     }
 }

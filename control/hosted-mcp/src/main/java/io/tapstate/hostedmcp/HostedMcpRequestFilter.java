@@ -20,7 +20,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 /** Authenticates the bounded raw request before the SDK sees or dispatches it. */
 final class HostedMcpRequestFilter extends OncePerRequestFilter {
-    private static final int MAX_BODY_BYTES = 64 * 1024;
+    private static final int MAX_BODY_BYTES = 262_144;
     private final HostedMcpCredentialVerifier credentials;
     private final JsonMapper json;
 
@@ -76,13 +76,21 @@ final class HostedMcpRequestFilter extends OncePerRequestFilter {
             response.sendError(400);
             return;
         }
+        HostedMcpCredentialVerifier.VerifiedRequest verified;
         try {
-            request.setAttribute(HostedMcpTools.VERIFIED_REQUEST,
-                    credentials.verify(authorization.getFirst().substring(7), body, method, tool));
+            verified = credentials.verify(authorization.getFirst().substring(7), body, method, tool);
         } catch (JwtException | IllegalArgumentException refused) {
             refuse(response);
             return;
         }
+        if ("tools/call".equals(method) && HostedMcpTools.requiresWrite(tool)
+                && !verified.hasScope(HostedMcpCredentialVerifier.WRITE_SCOPE)) {
+            response.setStatus(403);
+            response.setHeader("WWW-Authenticate",
+                    "Bearer error=\"insufficient_scope\", scope=\"workload:read workload:write\"");
+            return;
+        }
+        request.setAttribute(HostedMcpTools.VERIFIED_REQUEST, verified);
         chain.doFilter(new BodyRequest(request, body), response);
     }
 

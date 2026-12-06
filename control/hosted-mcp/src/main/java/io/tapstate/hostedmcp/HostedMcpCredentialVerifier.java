@@ -6,8 +6,10 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtException;
@@ -15,6 +17,9 @@ import org.springframework.security.oauth2.jwt.JwtException;
 /** Verifies the distinct, short-lived credential for one exact gateway request. */
 public final class HostedMcpCredentialVerifier {
     public static final String PROFILE = "tapstate-hosted-v1";
+    public static final String READ_SCOPE = "workload:read";
+    public static final String WRITE_SCOPE = "workload:write";
+    private static final Set<String> SUPPORTED_SCOPES = Set.of(READ_SCOPE, WRITE_SCOPE);
     private final HostedMcpTrust trust;
     private final JwtDecoder decoder;
     private final Clock clock;
@@ -44,12 +49,21 @@ public final class HostedMcpCredentialVerifier {
                 || !expiry.isAfter(now) || Duration.between(issued, expiry).compareTo(Duration.ofSeconds(30)) > 0
                 || !expiry.isAfter(issued) || blank(jwt.getSubject()) || blank(jwt.getId())
                 || blank(jwt.getClaimAsString("org_id"))
-                || !(jwt.getClaims().get("scope") instanceof List<?> scopes)
-                || !scopes.contains("workload:read")
-                || scopes.stream().anyMatch(scope -> !List.of("workload:read", "workload:write").contains(scope))) {
+                || !(jwt.getClaims().get("scope") instanceof List<?> rawScopes)) {
             throw new JwtException("Invalid hosted MCP credential");
         }
-        return new VerifiedRequest(jwt.getSubject(), jwt.getClaimAsString("org_id"), trust.clusterId(), expiry);
+        Set<String> verifiedScopes = new LinkedHashSet<>();
+        for (Object item : rawScopes) {
+            if (!(item instanceof String scope) || !SUPPORTED_SCOPES.contains(scope)) {
+                throw new JwtException("Invalid hosted MCP credential");
+            }
+            verifiedScopes.add(scope);
+        }
+        if (!verifiedScopes.contains(READ_SCOPE)) {
+            throw new JwtException("Invalid hosted MCP credential");
+        }
+        return new VerifiedRequest(jwt.getSubject(), jwt.getClaimAsString("org_id"), trust.clusterId(),
+                jwt.getId(), verifiedScopes, expiry);
     }
 
     private static boolean blank(String text) {
@@ -64,5 +78,25 @@ public final class HostedMcpCredentialVerifier {
         }
     }
 
-    public record VerifiedRequest(String subject, String organizationId, String clusterId, Instant expiresAt) { }
+    public record VerifiedRequest(
+            String subject,
+            String organizationId,
+            String clusterId,
+            String callId,
+            Set<String> scopes,
+            Instant expiresAt) {
+
+        public VerifiedRequest {
+            Objects.requireNonNull(subject, "subject");
+            Objects.requireNonNull(organizationId, "organizationId");
+            Objects.requireNonNull(clusterId, "clusterId");
+            Objects.requireNonNull(callId, "callId");
+            scopes = Set.copyOf(Objects.requireNonNull(scopes, "scopes"));
+            Objects.requireNonNull(expiresAt, "expiresAt");
+        }
+
+        public boolean hasScope(String scope) {
+            return scopes.contains(scope);
+        }
+    }
 }

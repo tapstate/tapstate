@@ -179,11 +179,24 @@ class RingDependencyRulesTest {
     @Test
     @DisplayName("R5: hosted MCP is a presentation adapter over control-core")
     void r5_hostedMcpLayering() {
+        DescribedPredicate<JavaClass> allowedHostedMcpDependencies =
+                resideInAPackage("java..")
+                        .or(resideInAPackage("io.tapstate.hostedmcp.."))
+                        .or(resideInAPackage("io.tapstate.control.core.."))
+                        .or(resideInAPackage("io.tapstate.core.."))
+                        .or(resideInAPackage("io.modelcontextprotocol.."))
+                        .or(resideInAPackage("org.springframework.."))
+                        .or(resideInAPackage("jakarta.servlet.."))
+                        .or(resideInAPackage("tools.jackson.."))
+                        // Same framework-free SPI value types admitted for the HTTP draft adapter;
+                        // hosted MCP never calls a storage interface directly.
+                        .or(equivalentTo(PipelineDraft.class))
+                        .or(equivalentTo(PipelineDraftSummary.class))
+                        .or(DescribedPredicate.describe("PipelineDraft wire-model members",
+                                type -> type.getName().startsWith(PipelineDraft.class.getName() + "$")))
+                        .or(equivalentTo(PipelineDraftMutation.class));
         classes().that().resideInAPackage("io.tapstate.hostedmcp..")
-                .should().onlyDependOnClassesThat().resideInAnyPackage(
-                        "java..", "io.tapstate.hostedmcp..", "io.tapstate.control.core..",
-                        "io.tapstate.core..", "io.modelcontextprotocol..", "org.springframework..",
-                        "jakarta.servlet..", "tools.jackson..")
+                .should().onlyDependOnClassesThat(allowedHostedMcpDependencies)
                 .because("hosted MCP verifies its gateway credential and uses the existing control services")
                 .check(tapstateClasses);
     }

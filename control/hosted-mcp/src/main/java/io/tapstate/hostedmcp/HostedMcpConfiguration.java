@@ -5,13 +5,17 @@ import io.modelcontextprotocol.json.jackson3.JacksonMcpJsonMapper;
 import io.modelcontextprotocol.server.McpServer;
 import io.modelcontextprotocol.server.McpStatelessSyncServer;
 import io.modelcontextprotocol.server.transport.HttpServletStatelessServerTransport;
+import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.ListBounds;
+import io.tapstate.core.common.TapstateException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Map;
-import org.springframework.boot.web.servlet.ServletRegistrationBean;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
+import org.springframework.boot.web.servlet.ServletRegistrationBean;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
@@ -23,7 +27,7 @@ import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.context.SecurityContextHolderFilter;
 import tools.jackson.databind.json.JsonMapper;
 
-/** Explicit assembly entry point for the managed, read-only MCP transport. */
+/** Explicit assembly entry point for the managed hosted MCP transport. */
 @Configuration(proxyBeanMethods = false)
 public class HostedMcpConfiguration {
     @Bean
@@ -62,11 +66,13 @@ public class HostedMcpConfiguration {
 
     @Bean(destroyMethod = "close")
     McpStatelessSyncServer hostedMcpServer(HttpServletStatelessServerTransport transport,
-            HostedMcpReadAccess reads) {
+            ObjectProvider<HostedMcpAccess> accessProvider,
+            ObjectProvider<HostedMcpReadAccess> readsProvider) {
+        HostedMcpAccess access = accessProvider.getIfAvailable(() -> adaptReadAccess(readsProvider.getObject()));
         return McpServer.sync(transport).serverInfo("tapstate-hosted", "1")
                 .requestTimeout(Duration.ofSeconds(20))
                 .immediateExecution(true)
-                .tools(new HostedMcpTools(reads).specifications()).build();
+                .tools(new HostedMcpTools(access).specifications()).build();
     }
 
     @Bean
@@ -76,5 +82,26 @@ public class HostedMcpConfiguration {
                 new ServletRegistrationBean<>(transport, "/mcp");
         registration.setName("hostedMcp");
         return registration;
+    }
+
+    private static HostedMcpAccess adaptReadAccess(HostedMcpReadAccess reads) {
+        return (verified, operation, arguments) -> {
+            int limit = bound(arguments, "limit", ListBounds.DEFAULT_LIMIT, 1, ListBounds.MAX_LIMIT);
+            int offset = bound(arguments, "offset", 0, 0, Integer.MAX_VALUE);
+            return reads.execute(verified.subject(), verified.clusterId(), operation, offset, limit);
+        };
+    }
+
+    private static int bound(Map<String, Object> arguments, String name, int fallback, int minimum, int maximum) {
+        Object value = arguments == null ? null : arguments.get(name);
+        if (value == null) {
+            return fallback;
+        }
+        if (!(value instanceof Number number) || number.doubleValue() != number.longValue()
+                || number.longValue() < minimum || number.longValue() > maximum) {
+            throw new TapstateException(ControlError.MALFORMED_REQUEST,
+                    Map.of("reason", name + " is outside its supported range"), null);
+        }
+        return number.intValue();
     }
 }

@@ -1,0 +1,697 @@
+package io.tapstate.hostedmcp;
+
+import com.nimbusds.jose.JOSEObjectType;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
+import io.tapstate.control.core.ApplyService;
+import io.tapstate.control.core.ArtifactMutationService;
+import io.tapstate.control.core.ArtifactQueryService;
+import io.tapstate.control.core.AuditGate;
+import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.DataBrowserFollows;
+import io.tapstate.control.core.PipelineDraftError;
+import io.tapstate.control.core.PipelineDraftService;
+import io.tapstate.control.core.PipelineRepresentation;
+import io.tapstate.control.core.PipelineViewService;
+import io.tapstate.control.core.PlanAdvisories;
+import io.tapstate.control.core.SchemaDerivation;
+import io.tapstate.control.core.SourceError;
+import io.tapstate.control.core.SourceProjectionService;
+import io.tapstate.control.core.SourceRepresentation;
+import io.tapstate.core.catalog.TapstateCatalog;
+import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.lifecycle.CasOutcome;
+import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.Observation;
+import io.tapstate.core.model.Metadata;
+import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.Resource;
+import io.tapstate.core.model.SourceMode;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.spi.store.ArtifactMutation;
+import io.tapstate.spi.store.ArtifactStore;
+import io.tapstate.spi.store.AuditRecord;
+import io.tapstate.spi.store.ConsumerOffset;
+import io.tapstate.spi.store.DesiredStore;
+import io.tapstate.spi.store.DiscoveredSourceModel;
+import io.tapstate.spi.store.ObservationStore;
+import io.tapstate.spi.store.PipelineDraft;
+import io.tapstate.spi.store.PipelineDraftMutation;
+import io.tapstate.spi.store.PipelineDraftStore;
+import io.tapstate.spi.store.SchemaStore;
+import io.tapstate.spi.store.SchemaVersion;
+import io.tapstate.spi.store.SrsMeta;
+import io.tapstate.spi.store.SrsMetaStore;
+import io.tapstate.spi.store.StateStore;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.interfaces.RSAPrivateKey;
+import java.security.interfaces.RSAPublicKey;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.SpringBootConfiguration;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
+import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class HostedMcpAuthoringTest {
+    private static final KeyPair KEYS = keys();
+    private static final String ISSUER = "https://cloud.example.test";
+    private static final String CLUSTER_A = "cluster-a";
+    private static final String CLUSTER_B = "cluster-b";
+    private static final String SECRET_HOST = "pilot-db-secret.internal";
+    private static final String SECRET_PASSWORD = "top-secret-password-marker";
+    private static final Instant BASE_TIME = Instant.parse("2026-12-06T12:00:00Z");
+
+    private static ServletWebServerApplicationContext application;
+    private static int port;
+    private static MutableClock clock;
+    private static InMemoryArtifactStore artifacts;
+    private static InMemoryDraftStore drafts;
+    private static RecordingDesiredStore desired;
+    private static List<AuditRecord> audits;
+    private static AtomicReference<Runnable> beforeWriteHook;
+
+    private final HttpClient http = HttpClient.newHttpClient();
+    private final JsonMapper json = JsonMapper.builder().build();
+
+    @BeforeAll
+    static void start() {
+        clock = new MutableClock(BASE_TIME);
+        artifacts = new InMemoryArtifactStore();
+        drafts = new InMemoryDraftStore(artifacts);
+        desired = new RecordingDesiredStore();
+        audits = new ArrayList<>();
+        beforeWriteHook = new AtomicReference<>(() -> { });
+        application = (ServletWebServerApplicationContext) SpringApplication.run(Application.class,
+                "--server.port=0", "--spring.main.banner-mode=off");
+        port = application.getWebServer().getPort();
+    }
+
+    @AfterAll
+    static void stop() {
+        if (application != null) {
+            application.close();
+        }
+    }
+
+    @BeforeEach
+    void resetState() {
+        clock.set(BASE_TIME);
+        beforeWriteHook.set(() -> { });
+        artifacts.clear();
+        drafts.clear();
+        desired.clear();
+        audits.clear();
+        artifacts.seed(new SourceResource(
+                "existing_orders",
+                new Metadata(Map.of(), "Pre-seeded source"),
+                "mysql",
+                Map.of("host", SECRET_HOST, "port", "3306", "database", "orders",
+                        "username", "pilot", "password", SECRET_PASSWORD),
+                SourceMode.SNAPSHOT,
+                null,
+                null,
+                null));
+    }
+
+    @Test
+    void listsProfilesAndCreatesSnapshotSourceWithoutSecretsOrOverwritingDuplicates() throws Exception {
+        HttpResponse<String> listed = callTool("source_profile_list", Map.of(), List.of("workload:read"), CLUSTER_A);
+        assertThat(listed.statusCode()).isEqualTo(200);
+        JsonNode profiles = structured(listed).path("items");
+        assertThat(profiles).hasSize(1);
+        assertThat(profiles.get(0).path("profileId").asText()).isEqualTo("pilot-mysql");
+        assertThat(profiles.get(0).path("connector").asText()).isEqualTo("mysql");
+        assertThat(profiles.get(0).path("mode").asText()).isEqualTo("snapshot");
+        assertThat(listed.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD);
+
+        // CDC mode is refused before dispatch.
+        HttpResponse<String> cdcRefused = callTool("source_create",
+                Map.of("id", "cdc_orders", "profileId", "pilot-mysql", "mode", "cdc"),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(cdcRefused.statusCode()).isEqualTo(200);
+        assertThat(isToolError(cdcRefused)).isTrue();
+        assertThat(cdcRefused.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD);
+        assertThat(artifacts.get("cdc_orders")).isEmpty();
+        assertThat(audits).isEmpty();
+
+        // Arbitrary settings overrides are refused before dispatch.
+        HttpResponse<String> overrideRefused = callTool("source_create",
+                Map.of("id", "override_orders", "profileId", "pilot-mysql",
+                        "config", Map.of("host", "attacker.example.test")),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(overrideRefused.statusCode()).isEqualTo(200);
+        assertThat(isToolError(overrideRefused)).isTrue();
+        assertThat(overrideRefused.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD);
+        assertThat(artifacts.get("override_orders")).isEmpty();
+
+        // Defense in depth: even bypassing SDK schema validation, HostedMcpOperations refuses CDC and overrides.
+        var directAccess = application.getBean(HostedMcpAccess.class);
+        var writeRequest = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user-a", "org-a", CLUSTER_A, "direct-call",
+                java.util.Set.of("workload:read", "workload:write"), clock.instant().plusSeconds(20));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> directAccess.execute(
+                writeRequest, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "cdc_direct", "profileId", "pilot-mysql", "mode", "cdc")))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        err -> assertThat(err.code()).isEqualTo(ControlError.MALFORMED_REQUEST));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> directAccess.execute(
+                writeRequest, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "override_direct", "profileId", "pilot-mysql",
+                        "config", Map.of("host", "attacker.example.test"))))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        err -> assertThat(err.code()).isEqualTo(ControlError.MALFORMED_REQUEST));
+        assertThat(artifacts.get("cdc_direct")).isEmpty();
+        assertThat(artifacts.get("override_direct")).isEmpty();
+
+        // Valid profile-backed snapshot Source creation succeeds with credential-free response.
+        HttpResponse<String> created = callTool("source_create",
+                Map.of("id", "pilot_orders", "profileId", "pilot-mysql", "description", "Orders snapshot"),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(created.statusCode()).isEqualTo(200);
+        assertThat(isToolError(created)).isFalse();
+        JsonNode createdResult = structured(created);
+        assertThat(createdResult.path("id").asText()).isEqualTo("pilot_orders");
+        assertThat(createdResult.path("connector").asText()).isEqualTo("mysql");
+        assertThat(createdResult.path("mode").asText()).isEqualTo("snapshot");
+        assertThat(createdResult.path("profileId").asText()).isEqualTo("pilot-mysql");
+        assertThat(createdResult.path("contentHash").asText()).isNotBlank();
+        assertThat(createdResult.path("callId").asText()).isEqualTo("call-a");
+        assertThat(created.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
+
+        SourceResource stored = (SourceResource) artifacts.get("pilot_orders").orElseThrow();
+        String originalHash = CanonicalHash.of(stored);
+        assertThat(stored.mode()).isEqualTo(SourceMode.SNAPSHOT);
+        assertThat(stored.connector()).isEqualTo("mysql");
+        assertThat(stored.metadata().description()).isEqualTo("Orders snapshot");
+        assertThat(audits).singleElement().satisfies(record -> {
+            assertThat(record.principal()).isEqualTo("user-a");
+            assertThat(record.operationId()).isEqualTo("source.create");
+            assertThat(record.resourceId()).isEqualTo("pilot_orders");
+        });
+
+        // Duplicate ID preserves the existing artifact and its content hash.
+        HttpResponse<String> duplicate = callTool("source_create",
+                Map.of("id", "pilot_orders", "profileId", "pilot-mysql", "description", "Overwrite attempt"),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(duplicate.statusCode()).isEqualTo(200);
+        assertThat(isToolError(duplicate)).isTrue();
+        assertThat(structured(duplicate).path("code").asText()).isEqualTo(SourceError.ALREADY_EXISTS.code());
+        assertThat(CanonicalHash.of(artifacts.get("pilot_orders").orElseThrow())).isEqualTo(originalHash);
+        assertThat(duplicate.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD);
+
+        // Pre-seeded Source is likewise preserved on duplicate ID.
+        String seededHash = CanonicalHash.of(artifacts.get("existing_orders").orElseThrow());
+        HttpResponse<String> duplicateSeeded = callTool("source_create",
+                Map.of("id", "existing_orders", "profileId", "pilot-mysql"),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(isToolError(duplicateSeeded)).isTrue();
+        assertThat(structured(duplicateSeeded).path("code").asText()).isEqualTo(SourceError.ALREADY_EXISTS.code());
+        assertThat(CanonicalHash.of(artifacts.get("existing_orders").orElseThrow())).isEqualTo(seededHash);
+    }
+
+    @Test
+    void createsReadsEditsPreviewsAndPublishesDraftAsStoppedPipeline() throws Exception {
+        // 1. Create snapshot Source first so the Pipeline references a real Source.
+        HttpResponse<String> createdSource = callTool("source_create",
+                Map.of("id", "crm_orders", "profileId", "pilot-mysql"),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(isToolError(createdSource)).isFalse();
+
+        Map<String, Object> initialGraph = Map.of(
+                "nodes", List.of(
+                        Map.of("id", "source-orders", "type", "source", "sourceId", "crm_orders",
+                                "table", "orders", "config", Map.of(), "metadata", Map.of()),
+                        Map.of("id", "orders-view", "type", "view",
+                                "config", Map.of("primaryKey", "id", "writeMode", "upsert"),
+                                "metadata", Map.of("viewId", "orders_view"))),
+                "edges", List.of(
+                        Map.of("id", "e1", "source", "source-orders", "target", "orders-view")));
+
+        // 2. Create editable DAG draft (revision 1).
+        HttpResponse<String> createdDraft = callTool("pipeline_draft_create",
+                Map.of("pipelineId", "orders_sync", "mode", "dag", "name", "Orders Sync",
+                        "description", "Initial draft", "graph", initialGraph),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(createdDraft.statusCode()).isEqualTo(200);
+        assertThat(isToolError(createdDraft)).isFalse();
+        JsonNode draftBody = structured(createdDraft);
+        assertThat(draftBody.path("pipelineId").asText()).isEqualTo("orders_sync");
+        assertThat(draftBody.path("revision").asLong()).isEqualTo(1L);
+        assertThat(draftBody.path("mode").asText()).isEqualTo("dag");
+        assertThat(draftBody.path("updatedBy").asText()).isEqualTo("user-a");
+        assertThat(draftBody.path("consolePath").asText()).isEqualTo("/pipelines/orders_sync/build");
+        assertThat(artifacts.get("orders_sync")).isEmpty();
+
+        // Duplicate create preserves revision 1 intact.
+        HttpResponse<String> duplicateDraft = callTool("pipeline_draft_create",
+                Map.of("pipelineId", "orders_sync", "mode", "dag", "name", "Overwrite",
+                        "graph", initialGraph),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(isToolError(duplicateDraft)).isTrue();
+        assertThat(structured(duplicateDraft).path("code").asText())
+                .isEqualTo(PipelineDraftError.ALREADY_EXISTS.code());
+
+        // 3. Read back full editable draft with read-only grant.
+        HttpResponse<String> fetched = callTool("pipeline_draft_get",
+                Map.of("pipelineId", "orders_sync"), List.of("workload:read"), CLUSTER_A);
+        assertThat(fetched.statusCode()).isEqualTo(200);
+        assertThat(isToolError(fetched)).isFalse();
+        assertThat(structured(fetched).path("revision").asLong()).isEqualTo(1L);
+        assertThat(structured(fetched).path("name").asText()).isEqualTo("Orders Sync");
+        assertThat(structured(fetched).path("graph").path("nodes")).hasSize(2);
+        assertThat(structured(fetched).path("consolePath").asText()).isEqualTo("/pipelines/orders_sync/build");
+
+        // 4. Edit draft using expectedRevision=1 -> advances to revision 2.
+        Map<String, Object> editedGraph = Map.of(
+                "nodes", List.of(
+                        Map.of("id", "source-orders", "type", "source", "sourceId", "crm_orders",
+                                "table", "orders", "config", Map.of(), "metadata", Map.of()),
+                        Map.of("id", "orders-view", "type", "view",
+                                "config", Map.of("primaryKey", "id", "writeMode", "append"),
+                                "metadata", Map.of("viewId", "orders_view"))),
+                "edges", List.of(
+                        Map.of("id", "e1", "source", "source-orders", "target", "orders-view")));
+        HttpResponse<String> edited = callTool("pipeline_draft_replace",
+                Map.of("pipelineId", "orders_sync", "expectedRevision", 1, "mode", "dag",
+                        "name", "Orders Sync v2", "description", "Append mode", "graph", editedGraph),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(edited.statusCode()).isEqualTo(200);
+        assertThat(isToolError(edited)).isFalse();
+        assertThat(structured(edited).path("revision").asLong()).isEqualTo(2L);
+        assertThat(structured(edited).path("updatedBy").asText()).isEqualTo("user-a");
+
+        // 5. Stale expectedRevision=1 returns REVISION_CONFLICT and preserves revision 2.
+        HttpResponse<String> conflict = callTool("pipeline_draft_replace",
+                Map.of("pipelineId", "orders_sync", "expectedRevision", 1, "mode", "dag",
+                        "name", "Stale Edit", "graph", initialGraph),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(conflict.statusCode()).isEqualTo(200);
+        assertThat(isToolError(conflict)).isTrue();
+        assertThat(structured(conflict).path("code").asText())
+                .isEqualTo(PipelineDraftError.REVISION_CONFLICT.code());
+        assertThat(drafts.get("orders_sync").orElseThrow().revision()).isEqualTo(2L);
+        assertThat(drafts.get("orders_sync").orElseThrow().name()).isEqualTo("Orders Sync v2");
+
+        // 6. Preview revision 2 compiles valid DSL without mutating applied artifacts.
+        HttpResponse<String> preview = callTool("pipeline_draft_preview",
+                Map.of("pipelineId", "orders_sync", "revision", 2),
+                List.of("workload:read"), CLUSTER_A);
+        assertThat(preview.statusCode()).isEqualTo(200);
+        assertThat(isToolError(preview)).isFalse();
+        assertThat(structured(preview).path("dsl").asText())
+                .contains("kind: pipeline", "id: orders_sync", "- id: crm_orders", "write_mode: append");
+        assertThat(artifacts.get("orders_sync")).isEmpty();
+
+        // 7. Explicitly publish reviewed revision 2 -> produces a stopped Pipeline, never starts it.
+        HttpResponse<String> published = callTool("pipeline_draft_publish",
+                Map.of("pipelineId", "orders_sync", "revision", 2),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(published.statusCode()).isEqualTo(200);
+        assertThat(isToolError(published)).isFalse();
+        JsonNode pubResult = structured(published);
+        assertThat(pubResult.path("published").asBoolean()).isTrue();
+        assertThat(pubResult.path("state").asText()).isEqualTo("stopped");
+        assertThat(pubResult.path("artifactHash").asText()).isNotBlank();
+        assertThat(pubResult.path("consolePath").asText()).isEqualTo("/pipelines/orders_sync/build");
+        assertThat(artifacts.get("orders_sync")).isPresent().get().isInstanceOf(PipelineResource.class);
+        assertThat(desired.saves).isEmpty();
+
+        // 8. pipeline_get reads the published Pipeline cleanly without Source credentials.
+        HttpResponse<String> applied = callTool("pipeline_get",
+                Map.of("id", "orders_sync"), List.of("workload:read"), CLUSTER_A);
+        assertThat(applied.statusCode()).isEqualTo(200);
+        assertThat(isToolError(applied)).isFalse();
+        assertThat(structured(applied).path("id").asText()).isEqualTo("orders_sync");
+        assertThat(structured(applied).path("contentHash").asText()).isEqualTo(pubResult.path("artifactHash").asText());
+        assertThat(structured(applied).path("state").asText()).isEqualTo("stopped");
+        assertThat(structured(applied).path("sources").get(0).path("id").asText()).isEqualTo("crm_orders");
+        assertThat(structured(applied).path("sources").get(0).path("connector").asText()).isEqualTo("mysql");
+        assertThat(applied.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD);
+    }
+
+    @Test
+    void enforcesWriteScopeDeadlineAndInstanceBindingBeforeDurableDispatch() throws Exception {
+        // Read-only grant gets 403 insufficient_scope and never touches storage or audit.
+        HttpResponse<String> scopeDenied = callTool("source_create",
+                Map.of("id", "blocked_source", "profileId", "pilot-mysql"),
+                List.of("workload:read"), CLUSTER_A);
+        assertThat(scopeDenied.statusCode()).isEqualTo(403);
+        assertThat(scopeDenied.headers().firstValue("WWW-Authenticate"))
+                .contains("Bearer error=\"insufficient_scope\", scope=\"workload:read workload:write\"");
+        assertThat(artifacts.get("blocked_source")).isEmpty();
+        assertThat(audits).isEmpty();
+
+        // Wrong Cluster identity gets 401 and never touches storage.
+        HttpResponse<String> wrongCluster = callTool("source_create",
+                Map.of("id", "wrong_cluster_source", "profileId", "pilot-mysql"),
+                List.of("workload:read", "workload:write"), CLUSTER_B);
+        assertThat(wrongCluster.statusCode()).isEqualTo(401);
+        assertThat(artifacts.get("wrong_cluster_source")).isEmpty();
+
+        // Tampered request body bytes with signature from original body get 401.
+        byte[] signedBody = requestBody("source_create", Map.of("id", "orig", "profileId", "pilot-mysql"));
+        byte[] tamperedBody = requestBody("source_create", Map.of("id", "tampered", "profileId", "pilot-mysql"));
+        String tokenForOrig = credential(signedBody, "tools/call", "source_create",
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        HttpResponse<String> tampered = post(tamperedBody, tokenForOrig);
+        assertThat(tampered.statusCode()).isEqualTo(401);
+        assertThat(artifacts.get("tampered")).isEmpty();
+
+        // Pause a valid write right before durable dispatch until its signed deadline passes -> cannot start.
+        beforeWriteHook.set(() -> clock.set(BASE_TIME.plusSeconds(25)));
+        HttpResponse<String> expiredAtDispatch = callTool("source_create",
+                Map.of("id", "late_source", "profileId", "pilot-mysql"),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(expiredAtDispatch.statusCode()).isEqualTo(200);
+        assertThat(isToolError(expiredAtDispatch)).isTrue();
+        assertThat(structured(expiredAtDispatch).path("code").asText())
+                .isEqualTo(ControlError.UNAUTHENTICATED.code());
+        assertThat(artifacts.get("late_source")).isEmpty();
+        assertThat(audits).isEmpty();
+    }
+
+    private HttpResponse<String> callTool(String tool, Map<String, Object> arguments,
+            List<String> scopes, String cluster) throws Exception {
+        byte[] body = requestBody(tool, arguments);
+        return post(body, credential(body, "tools/call", tool, scopes, cluster));
+    }
+
+    private byte[] requestBody(String tool, Map<String, Object> arguments) {
+        Map<String, Object> payload = Map.of(
+                "jsonrpc", "2.0",
+                "id", 1,
+                "method", "tools/call",
+                "params", Map.of("name", tool, "arguments", arguments));
+        return json.writeValueAsBytes(payload);
+    }
+
+    private HttpResponse<String> post(byte[] body, String token) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/mcp"))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2025-11-25")
+                .header("Authorization", "Bearer " + token)
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body))
+                .build();
+        return http.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private JsonNode structured(HttpResponse<String> response) {
+        return json.readTree(response.body()).path("result").path("structuredContent");
+    }
+
+    private boolean isToolError(HttpResponse<String> response) {
+        return json.readTree(response.body()).path("result").path("isError").asBoolean(false);
+    }
+
+    private static String credential(byte[] body, String method, String tool, List<String> scopes, String cluster)
+            throws Exception {
+        Instant now = clock.instant();
+        JWTClaimsSet claims = new JWTClaimsSet.Builder()
+                .issuer(ISSUER)
+                .subject("user-a")
+                .audience("urn:tapstate:cloud:mcp:cluster:" + cluster)
+                .jwtID("call-a")
+                .issueTime(Date.from(now.minusSeconds(1)))
+                .expirationTime(Date.from(now.plusSeconds(20)))
+                .claim("org_id", "org-a")
+                .claim("cluster_id", cluster)
+                .claim("profile", HostedMcpCredentialVerifier.PROFILE)
+                .claim("scope", scopes)
+                .claim("mcp_method", method)
+                .claim("mcp_tool", tool)
+                .claim("body_sha256", HostedMcpCredentialVerifier.digest(body))
+                .build();
+        SignedJWT jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256)
+                .type(new JOSEObjectType("tapstate-mcp+jwt")).keyID("test-key").build(), claims);
+        jwt.sign(new RSASSASigner((RSAPrivateKey) KEYS.getPrivate()));
+        return jwt.serialize();
+    }
+
+    private static KeyPair keys() {
+        try {
+            KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+            generator.initialize(2048);
+            return generator.generateKeyPair();
+        } catch (java.security.GeneralSecurityException failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
+
+    @SpringBootConfiguration
+    @EnableAutoConfiguration
+    @Import(HostedMcpConfiguration.class)
+    static class Application {
+        @Bean HostedMcpTrust trust() {
+            return new HostedMcpTrust(CLUSTER_A, ISSUER, URI.create(ISSUER + "/v1/api/jwks.json"));
+        }
+
+        @Bean @Primary HostedMcpCredentialVerifier testCredentials(HostedMcpTrust trust) {
+            NimbusJwtDecoder decoder = NimbusJwtDecoder.withPublicKey((RSAPublicKey) KEYS.getPublic())
+                    .validateType(false).build();
+            decoder.setJwtValidator(jwt -> org.springframework.security.oauth2.core.OAuth2TokenValidatorResult.success());
+            return new HostedMcpCredentialVerifier(trust, decoder, clock);
+        }
+
+        @Bean HostedMcpAccess access() {
+            TapstateCatalog catalog = TapstateCatalog.load();
+            AuditGate auditGate = new AuditGate(record -> audits.add(record), clock);
+            SchemaStore schemas = new EmptySchemaStore();
+            ApplyService apply = new ApplyService(() -> catalog, artifacts, auditGate,
+                    schemas, PlanAdvisories.none(), SchemaDerivation.none());
+            ArtifactQueryService queries = new ArtifactQueryService(artifacts);
+            ArtifactMutationService mutations = new ArtifactMutationService(
+                    artifacts, desired, new EmptyStateStore(), new EmptyObservationStore(),
+                    new EmptySrsMetaStore(), auditGate, DataBrowserFollows.NONE);
+            SourceProjectionService sources = new SourceProjectionService(
+                    apply, queries, mutations, new SourceRepresentation(() -> catalog));
+            PipelineViewService pipelines = new PipelineViewService(queries, new PipelineRepresentation());
+            PipelineDraftService draftService = new PipelineDraftService(drafts, queries, auditGate, apply);
+            HostedMcpSourceProfiles profiles = HostedMcpSourceProfiles.of(List.of(
+                    new HostedMcpSourceProfile(
+                            "pilot-mysql",
+                            "mysql",
+                            Map.of("host", SECRET_HOST, "port", "3306", "database", "orders",
+                                    "username", "pilot", "password", SECRET_PASSWORD),
+                            "Pilot MySQL database")));
+            return new HostedMcpOperations(sources, pipelines, draftService, auditGate, profiles,
+                    clock, JsonMapper.builder().build(), () -> beforeWriteHook.get().run());
+        }
+    }
+
+    private static final class MutableClock extends Clock {
+        private volatile Instant current;
+
+        private MutableClock(Instant initial) {
+            this.current = initial;
+        }
+
+        void set(Instant next) {
+            this.current = next;
+        }
+
+        @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+        @Override public Clock withZone(ZoneId zone) { return this; }
+        @Override public Instant instant() { return current; }
+    }
+
+    private static final class InMemoryArtifactStore implements ArtifactStore {
+        private final Map<String, Resource> resources = new LinkedHashMap<>();
+
+        void clear() { resources.clear(); }
+        void seed(Resource resource) { resources.put(resource.id(), resource); }
+
+        @Override
+        public ArtifactMutation create(Resource artifact) {
+            if (resources.containsKey(artifact.id())) {
+                return ArtifactMutation.ALREADY_EXISTS;
+            }
+            resources.put(artifact.id(), artifact);
+            return ArtifactMutation.CREATED;
+        }
+
+        @Override
+        public ArtifactMutation replace(String id, String expectedContentHash, Resource replacement) {
+            Resource current = resources.get(id);
+            if (current == null) return ArtifactMutation.NOT_FOUND;
+            if (!CanonicalHash.of(current).equals(expectedContentHash)) return ArtifactMutation.VERSION_CONFLICT;
+            resources.put(id, replacement);
+            return ArtifactMutation.REPLACED;
+        }
+
+        @Override
+        public ArtifactMutation delete(String id, String expectedContentHash) {
+            Resource current = resources.get(id);
+            if (current == null) return ArtifactMutation.NOT_FOUND;
+            if (!CanonicalHash.of(current).equals(expectedContentHash)) return ArtifactMutation.VERSION_CONFLICT;
+            resources.remove(id);
+            return ArtifactMutation.DELETED;
+        }
+
+        @Override
+        public void saveAll(List<Resource> items) {
+            items.forEach(item -> resources.put(item.id(), item));
+        }
+
+        @Override
+        public Optional<Resource> get(String id) {
+            return Optional.ofNullable(resources.get(id));
+        }
+
+        @Override
+        public List<Resource> list() {
+            return List.copyOf(resources.values());
+        }
+    }
+
+    private static final class InMemoryDraftStore implements PipelineDraftStore {
+        private final InMemoryArtifactStore artifacts;
+        private final Map<String, PipelineDraft> entries = new LinkedHashMap<>();
+
+        private InMemoryDraftStore(InMemoryArtifactStore artifacts) {
+            this.artifacts = artifacts;
+        }
+
+        void clear() { entries.clear(); }
+
+        @Override
+        public Optional<PipelineDraft> get(String pipelineId) {
+            return Optional.ofNullable(entries.get(pipelineId));
+        }
+
+        @Override
+        public List<PipelineDraft> list() {
+            return entries.values().stream()
+                    .sorted(Comparator.comparing(PipelineDraft::pipelineId))
+                    .toList();
+        }
+
+        @Override
+        public PipelineDraftMutation create(PipelineDraft draft) {
+            if (entries.containsKey(draft.pipelineId())) {
+                return PipelineDraftMutation.ALREADY_EXISTS;
+            }
+            entries.put(draft.pipelineId(), draft);
+            return PipelineDraftMutation.CREATED;
+        }
+
+        @Override
+        public PipelineDraftMutation replace(String pipelineId, long expectedRevision, PipelineDraft replacement) {
+            PipelineDraft current = entries.get(pipelineId);
+            if (current == null) return PipelineDraftMutation.NOT_FOUND;
+            if (current.revision() != expectedRevision) return PipelineDraftMutation.REVISION_CONFLICT;
+            entries.put(pipelineId, replacement);
+            return PipelineDraftMutation.REPLACED;
+        }
+
+        @Override
+        public PipelineDraftMutation delete(String pipelineId, long expectedRevision) {
+            PipelineDraft current = entries.get(pipelineId);
+            if (current == null) return PipelineDraftMutation.NOT_FOUND;
+            if (current.revision() != expectedRevision) return PipelineDraftMutation.REVISION_CONFLICT;
+            entries.remove(pipelineId);
+            return PipelineDraftMutation.DELETED;
+        }
+
+        @Override
+        public PipelineDraftMutation publish(PipelineDraft.Publication publication) {
+            PipelineDraft current = entries.get(publication.pipelineId());
+            if (current == null) return PipelineDraftMutation.NOT_FOUND;
+            if (current.revision() != publication.expectedDraftRevision()) {
+                return PipelineDraftMutation.REVISION_CONFLICT;
+            }
+            Resource existing = artifacts.get(publication.pipelineId()).orElse(null);
+            String actualHash = existing == null ? null : CanonicalHash.of(existing);
+            if (!java.util.Objects.equals(publication.expectedArtifactHash(), actualHash)) {
+                return PipelineDraftMutation.ARTIFACT_CONFLICT;
+            }
+            artifacts.save(publication.artifact());
+            entries.put(publication.pipelineId(), new PipelineDraft(
+                    current.pipelineId(), current.schemaVersion(), current.revision(), current.mode(),
+                    current.name(), current.description(), current.graph(), current.wizard(),
+                    publication.publishedArtifactHash(), current.revision(), publication.publishedArtifactHash(),
+                    current.createdAt(), publication.publishedAt(), publication.updatedBy()));
+            return PipelineDraftMutation.PUBLISHED;
+        }
+    }
+
+    private static final class EmptySchemaStore implements SchemaStore {
+        @Override public void save(DiscoveredSourceModel discovered) { }
+        @Override public Optional<DiscoveredSourceModel> get(String connectionId) { return Optional.empty(); }
+    }
+
+    private static final class RecordingDesiredStore implements DesiredStore {
+        final List<DesiredState> saves = new ArrayList<>();
+        void clear() { saves.clear(); }
+        @Override public Optional<DesiredState> read(String pipelineId) { return Optional.empty(); }
+        @Override public void save(DesiredState desired) { saves.add(desired); }
+        @Override public List<String> pipelineIds() { return List.of(); }
+        @Override public void delete(String pipelineId) { }
+    }
+
+    private static final class EmptyStateStore implements StateStore {
+        @Override public Optional<CheckpointDoc> read(String pipelineId) { return Optional.empty(); }
+        @Override public void create(String pipelineId, String stateJson, Instant touchTime) { }
+        @Override public CasOutcome compareAndSwap(String pipelineId, long expectedEpoch, String nextStateJson, Instant touchTime) {
+            throw new UnsupportedOperationException();
+        }
+        @Override public void delete(String pipelineId) { }
+    }
+
+    private static final class EmptyObservationStore implements ObservationStore {
+        @Override public Optional<Observation> read(String pipelineId) { return Optional.empty(); }
+        @Override public void save(Observation observation) { }
+        @Override public void delete(String pipelineId) { }
+    }
+
+    private static final class EmptySrsMetaStore implements SrsMetaStore {
+        @Override public Optional<SrsMeta> read(String miningChainId) { return Optional.empty(); }
+        @Override public void create(String miningChainId, String retention) { }
+        @Override public void advanceSourceReadOffset(String miningChainId, ChainPosition sourceReadOffset) { }
+        @Override public void rewindSourceReadOffset(String miningChainId, String token) { }
+        @Override public void upsertConsumerOffset(String miningChainId, ConsumerOffset offset) { }
+        @Override public void advanceConsumerReadSeq(String miningChainId, String pipelineId, String table, long lastReadSeq) { }
+        @Override public void advanceSinkAcked(String miningChainId, String pipelineId, ChainPosition position) { }
+        @Override public void setCdcStart(String miningChainId, String pipelineId, String cdcStartPosition, long snapshotEpoch) { }
+        @Override public long openEpoch(String miningChainId) { return 0; }
+        @Override public void appendSchemaVersion(String miningChainId, SchemaVersion version) { }
+        @Override public void markSnapshotComplete(String miningChainId, String pipelineId, String table) { }
+        @Override public List<String> miningChainIdsWithConsumer(String pipelineId) { return List.of(); }
+        @Override public void detachConsumer(String miningChainId, String pipelineId) { }
+        @Override public void dropChain(String miningChainId) { }
+    }
+}
