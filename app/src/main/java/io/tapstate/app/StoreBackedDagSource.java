@@ -343,7 +343,7 @@ final class StoreBackedDagSource implements DagSource {
                 pass == null ? List.of() : captured.connectorNodes(pipeline, models));
     }
 
-    private List<PipelineConnectorExecutions.Node> connectorNodes(PipelineResource pipeline, SourceModelSnapshot models) {
+    List<PipelineConnectorExecutions.Node> connectorNodes(PipelineResource pipeline, SourceModelSnapshot models) {
         var nodes = new ArrayList<PipelineConnectorExecutions.Node>();
         boolean bounded = pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.SNAPSHOT_ONLY;
         for (var reference : pipeline.sources()) {
@@ -3100,7 +3100,7 @@ final class StoreBackedDagSource implements DagSource {
                     var outputs = destinations.remove(vertex.stream());
                     if (outputs == null) throw ThreeLayerStorePort.refused();
                     var config = vertex.resolution().config().forStreams(List.of(vertex.table()));
-                    streams.add(new StoppedSyncRows(vertex.stream(), config, List.copyOf(downstream.reversed()), List.copyOf(outputs)));
+                    streams.add(new StoppedSyncRows(vertex.stream(), vertex.sourceId(), config, List.copyOf(downstream.reversed()), List.copyOf(outputs)));
                     continue;
                 }
                 if (!(stepOf(graph.pipeline(), key) instanceof Step.Inline step)

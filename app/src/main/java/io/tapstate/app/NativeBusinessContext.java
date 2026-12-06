@@ -276,7 +276,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 var tables = dag.stoppedNestCandidate(plan, captured.models(), candidate);
                 for (var table : tables.tables().values()) checks.candidate.add(table.preparation());
                 return StoppedSyncTargets.verify(plan, captured.expanded(), captured.snapshot(),
-                        context.getBean(ConnectorProvisioner.class), context.getBean(ValidationMemberResources.Member.class),
+                        checks.connectors, context.getBean(ValidationMemberResources.Member.class),
                         tables, scan, guard, checks.targets, stage == null ? null : stage::append);
             }, stage == null ? null : guard -> {
                 requireVersion.run();
@@ -312,7 +312,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         return inspectOrdinary(intent, epoch, candidate, checks, (plan, captured, guard) -> {
             checks.candidate.addAll(plan.preparations());
             var counts = new java.util.LinkedHashMap<String, Long>();
-            var connectors = context.getBean(ConnectorProvisioner.class);
+            var connectors = checks.connectors;
             var resources = context.getBean(ValidationMemberResources.Member.class);
             for (var stream : plan.streams()) {
                 long count = StoppedSyncTargets.compare(captured.expanded(), captured.snapshot(), connectors,
@@ -337,6 +337,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     }
 
     private static final class StoppedChecks {
+        PipelineConnectorExecutions.StoppedArtifacts connectors;
         final List<SinkPreparationStore.Input> candidate = new java.util.ArrayList<>();
         final List<Runnable> targets = new java.util.ArrayList<>();
     }
@@ -364,13 +365,20 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             }
             var coverage = StoppedWriterCoverage.capture(cache, scope, claim, captured.inputs(), serve, guard);
             var dag = new StoreBackedDagSource(port, context.getBean(NestSettings.class), captured.snapshot());
+            if (checks != null) {
+                var chains = new LinkedHashMap<String, String>();
+                coverage.shared().forEach((binding, progress) -> chains.put(binding, progress.context().key().miningChainId()));
+                checks.connectors = context.getBean(PipelineConnectorExecutions.class).stopped(new ExecutionFence(scope, claim),
+                        dag.connectorNodes(captured.expanded(), captured.models()), chains, guard);
+            }
             var result = inspection.inspect(dag, captured, targets.stream().map(SinkPreparationStore.Snapshot::input).toList(),
                     coverage, scan, guard);
             java.util.function.BiConsumer<String, String> checkSource = (binding, token) -> {
                 if (checks == null) return;
                 guard.run();
-                var source = StoredArtifacts.requireSource(captured.snapshot(), captured.expanded().sourceReference(binding).id());
-                var connector = context.getBean(ConnectorProvisioner.class).resolve(source.connector());
+                var reference = captured.expanded().sourceReference(binding);
+                var source = PipelineSourceConfig.effective(reference, StoredArtifacts.requireSource(captured.snapshot(), reference.id()));
+                var connector = checks.connectors.source(binding);
                 var budget = new ValidationLocalBudget.Amount(NativeValidationPdkRows.rowReadBytes(connector), 0, 1, 1);
                 try (var reservation = context.getBean(ValidationMemberResources.Member.class).reserve(budget, 0)) {
                     if (!PdkMysqlRetention.retained(NativeValidationPdkRows.rowConnection(source, connector), connector, token)) {
@@ -390,6 +398,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 requireRetained = KeyMoveRecovery.requireStoppedLogs(cache.srs(business, guard), coverage.shared().values(), guard, checkSource);
             }
             Runnable requireReceipts = () -> {
+                if (checks != null) checks.connectors.requireCurrent().run();
                 if (!coverage.equals(StoppedWriterCoverage.capture(cache, scope, claim, captured.inputs(), serve, guard))
                         || !baseline.equals(cache.stoppedTargetBatch(scope, claim, captured.inputs(), guard,
                                 checks == null ? null : checks.candidate))) {

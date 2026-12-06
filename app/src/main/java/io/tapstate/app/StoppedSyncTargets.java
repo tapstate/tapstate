@@ -1,6 +1,5 @@
 package io.tapstate.app;
 
-import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.adapters.pdk.PdkSinkPort;
 import io.tapstate.adapters.pdk.PdkValidationReads;
@@ -97,7 +96,7 @@ final class StoppedSyncTargets implements AutoCloseable {
     }
 
     static Map<OperatorPlacement, Long> verify(StoppedNestOutputs plan, PipelineResource pipeline, ArtifactStore artifacts,
-            ConnectorProvisioner connectors, ValidationMemberResources.Member resources,
+            PipelineConnectorExecutions.StoppedArtifacts connectors, ValidationMemberResources.Member resources,
             StoreBackedDagSource.StoppedNestCandidate candidate, NativeStoppedTerminalRecheck.Scan scan, Runnable guard,
             List<Runnable> rechecks, java.util.function.BiConsumer<String, byte[]> staging) {
         var candidates = candidate.tables();
@@ -148,7 +147,7 @@ final class StoppedSyncTargets implements AutoCloseable {
         }
     }
 
-    static <T> T compare(PipelineResource pipeline, ArtifactStore artifacts, ConnectorProvisioner connectors,
+    static <T> T compare(PipelineResource pipeline, ArtifactStore artifacts, PipelineConnectorExecutions.StoppedArtifacts connectors,
             ValidationMemberResources.Member resources, List<Destination> destinations, Runnable guard,
             List<Runnable> rechecks, Function<Consumer<Map<String, Object>>, T> readRows) {
         if (destinations.isEmpty()) throw ThreeLayerStorePort.refused();
@@ -162,7 +161,7 @@ final class StoppedSyncTargets implements AutoCloseable {
                 var writer = sync.stream().filter(s -> PipelineConnectorNodes.syncNodeId(s).equals(output.node()))
                         .findFirst().orElseThrow(ThreeLayerStorePort::refused);
                 var resource = StoredArtifacts.requireSource(artifacts, writer.source());
-                var connector = connectors.resolve(resource.connector());
+                var connector = connectors.target(output.node());
                 var connection = NativeValidationPdkRows.rowConnection(resource, connector);
                 var hash = CanonicalHash.of(resource);
                 var target = destination.target();

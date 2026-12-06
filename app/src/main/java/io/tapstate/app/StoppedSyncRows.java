@@ -1,6 +1,5 @@
 package io.tapstate.app;
 
-import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.adapters.pdk.PdkCapturePort;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
@@ -14,14 +13,14 @@ import java.util.Map;
 import java.util.function.Consumer;
 
 /** One read of the current source image per stream. This does not establish a CDC boundary. */
-record StoppedSyncRows(String stream, CaptureConfig config, List<Step> stages,
+record StoppedSyncRows(String stream, String sourceBinding, CaptureConfig config, List<Step> stages,
         List<StoppedSyncTargets.Destination> destinations) {
     @Override public String toString() { return "StoppedSyncRows[" + stream + "]"; }
 
-    long read(ConnectorProvisioner connectors, ValidationMemberResources.Member resources,
+    long read(PipelineConnectorExecutions.StoppedArtifacts connectors, ValidationMemberResources.Member resources,
             Runnable guard, Consumer<Map<String, Object>> accept) {
         guard.run();
-        var connector = connectors.resolve(config.connectorId());
+        var connector = connectors.source(sourceBinding);
         var budget = new ValidationLocalBudget.Amount(NativeValidationPdkRows.rowReadBytes(connector), 0, 1, 1);
         var transforms = new ArrayList<TransformPort>();
         try (var reservation = resources.reserve(budget, 0); var port = new PdkCapturePort(id -> connector)) {
