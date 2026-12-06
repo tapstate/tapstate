@@ -253,16 +253,30 @@ PY
   printf '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; *) echo unknown ;; esac\n' > "$shim/uname"
   chmod +x "$shim/uname"
   idir="$(mktemp -d)/bin"
-  out="$(PATH="$shim:$PATH" TAPSTATE_BASE_URL="http://127.0.0.1:$port/releases" TAPSTATE_INSTALL_DIR="$idir" sh "$INSTALL_SH" 2>&1)"; rc=$?
+  out="$(PATH="$shim:$PATH" TAPSTATE_VERSION='' TAPSTATE_BASE_URL="http://127.0.0.1:$port/releases" \
+         TAPSTATE_INSTALL_DIR="$idir" sh "$INSTALL_SH" 2>&1)"; rc=$?
   if [ -f "$STUB/pid" ]; then kill "$(cat "$STUB/pid")" 2>/dev/null || true; fi
   rm -rf "$shim"
-  if [ "$rc" -eq 0 ] && [ -x "$idir/tapstate" ] && printf '%s' "$out" | grep -q "tapstate $VERSION"; then
-    ok "a bare run installs the pinned version over HTTP, never asking /releases/latest"
+  if [ "$rc" -eq 0 ] && [ -x "$idir/tapstate" ] && printf '%s' "$out" | grep -q "tapstate $VERSION" \
+     && printf '%s\n' "$out" | grep -Fq "$idir/tapstate add source --id my_db --connector mysql"; then
+    ok "a bare run installs the pinned version over HTTP and recommends add source"
   else
     bad "pinned-default install failed (rc=$rc): $out"
   fi
 else
   printf '  SKIP  pinned-default over HTTP (python3 not available)\n'
+fi
+
+# --- the explicit legacy release needs the scaffold command it shipped ------------------------------
+legacy_version=0.4.5
+VERSION="$legacy_version" make_asset darwin-arm64
+idir="$(mktemp -d)/bin"
+VERSION="$legacy_version" run_install Darwin arm64 glibc "$idir"
+if [ "$RC" -eq 0 ] && [ -x "$idir/versions/$legacy_version/bin/tapstate" ] \
+   && printf '%s\n' "$OUT" | grep -Fq "$idir/tapstate new --kind source --id my_db --connector mysql"; then
+  ok "installing $legacy_version recommends new --kind source"
+else
+  bad "legacy scaffold command for $legacy_version (rc=$RC): $OUT"
 fi
 
 # --- the recommended macOS version: said out loud, never enforced -----------------------------------
