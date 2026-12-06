@@ -771,16 +771,8 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return stoppedTargetBatch(scope, original, expected, requireActive, null).receipts();
     }
 
-    /** A model body is optional for legacy receipts. Losing one during verification invalidates the batch. */
-    public record StoppedTargetBatch(List<SinkPreparationStore.Snapshot> receipts, Set<SinkPreparationStore.Key> modeled) {
-        public StoppedTargetBatch {
-            receipts = List.copyOf(receipts);
-            modeled = Set.copyOf(modeled);
-        }
-    }
-
     /** Without a candidate, capture the baseline. Otherwise check the complete proposed roster against that read. */
-    public StoppedTargetBatch stoppedTargetBatch(PipelineIntentScope scope, WorkloadClaimFence original,
+    public SinkPreparationStore.StoppedBatch stoppedTargetBatch(PipelineIntentScope scope, WorkloadClaimFence original,
             io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive,
             List<SinkPreparationStore.Input> candidate) {
         var access = pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive);

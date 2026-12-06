@@ -216,30 +216,73 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
     }
 
     // A stopped proof cannot finish an interrupted preparation or admit newly selected tables.
-    MongoCacheDomain.StoppedTargetBatch stoppedTargets(PipelinePreparationInputs expected, List<Input> candidate) {
+    StoppedBatch stoppedTargets(PipelinePreparationInputs expected, List<Input> candidate) {
         requireWriter();
         var proposed = candidate == null ? null : sortedTargets(List.copyOf(candidate));
         return access.metadataTransaction(SystemCollections.CACHE_SINK_PREPARATIONS, false, session -> {
             var claim = requireClaimScope(access.verifyOriginalClaim(session, true));
-            if (!MongoPipelineSourcePreparations.retained(claim, access.scope).equals(expected)) throw rebuild(access.scope);
-            var targets = new ArrayList<Input>();
-            var control = marker(claim, targets);
-            if (targets.isEmpty()) throw rebuild(access.scope);
-            var rows = verifyClosure(session, documents(control.get(TARGETS)), control.getString(PREPARATION_ID));
-            var result = new ArrayList<Snapshot>();
-            var modeled = new HashSet<Key>();
-            for (var target : targets) {
-                var raw = rows.get(target.key());
-                // Document.equals ignores the order of embedded _id fields. Point lookups do not.
-                if (!sameBsonId(id(target.key()), raw.get("_id", Document.class))) throw unreadable();
-                var held = decode(raw);
-                if (held.phase() != Phase.READY) throw rebuild(access.scope);
-                if (raw.containsKey("targetModel")) modeled.add(target.key());
-                result.add(held);
-            }
-            if (proposed != null) requireReplacementFits(claim, control, rows, proposed);
-            return new MongoCacheDomain.StoppedTargetBatch(result, modeled);
+            var held = readyTargets(session, claim, expected);
+            if (proposed != null) requireReplacementFits(claim, held.control(), held.rows(), proposed);
+            return held.batch();
         });
+    }
+
+    private record ReadyTargets(Document control, Map<Key, Document> rows, StoppedBatch batch) {}
+
+    private ReadyTargets readyTargets(ClientSession session, Document claim, PipelinePreparationInputs expected) {
+        if (!MongoPipelineSourcePreparations.retained(claim, access.scope).equals(expected)) throw rebuild(access.scope);
+        var targets = new ArrayList<Input>();
+        var control = marker(claim, targets);
+        if (targets.isEmpty()) throw rebuild(access.scope);
+        var rows = verifyClosure(session, documents(control.get(TARGETS)), control.getString(PREPARATION_ID));
+        var result = new ArrayList<Snapshot>();
+        var modeled = new HashSet<Key>();
+        for (var target : targets) {
+            var raw = rows.get(target.key());
+            // Document.equals ignores the order of embedded _id fields. Point lookups do not.
+            if (!sameBsonId(id(target.key()), raw.get("_id", Document.class))) throw unreadable();
+            var held = decode(raw);
+            if (held.phase() != Phase.READY) throw rebuild(access.scope);
+            if (raw.containsKey("targetModel")) modeled.add(target.key());
+            result.add(held);
+        }
+        return new ReadyTargets(control, rows, new StoppedBatch(result, modeled));
+    }
+
+    /** Called inside the successor capture transaction. A retry must observe the entire successor batch. */
+    void switchMatchFields(ClientSession session, MatchFieldChange change, boolean retry) {
+        var claim = access.verifyOriginalClaim(session, true);
+        var held = readyTargets(session, claim, retry ? change.candidate() : change.original());
+        var proposed = sortedTargets(change.targets());
+        requireReplacementFits(claim, held.control(), held.rows(), proposed);
+        var before = change.baseline();
+        var expected = new ArrayList<Snapshot>();
+        var manifest = new ArrayList<Document>();
+        var originals = before.receipts().iterator();
+        for (var next : proposed.values()) {
+            var old = originals.next();
+            if (!old.input().key().equals(next.key())) throw unverified(next.key());
+            expected.add(new Snapshot(next, old.operationId(), old.revision(), old.phase(), old.originalClaim(), old.result()));
+            manifest.add(input(next));
+        }
+        if (before.receipts().equals(expected)
+                || !held.batch().equals(retry ? new StoppedBatch(expected, before.modeled()) : before)) {
+            throw rebuild(access.scope);
+        }
+        if (retry) return;
+
+        var table = SystemCollections.CACHE_SINK_PREPARATIONS.on(access.database);
+        for (var encoded : manifest) {
+            var key = encoded.get("key", Document.class);
+            if (table.updateOne(session, new Document("_id", key),
+                    new Document("$set", new Document(INPUT, encoded))).getMatchedCount() != 1) throw fenced();
+        }
+        var replacement = new Document(held.control()).append(TARGETS, manifest);
+        var update = new Document(SINK_PREPARATIONS, replacement)
+                .append("pipelineSources", MongoPipelineSourcePreparations.encode(change.candidate()));
+        if (SystemCollections.CACHE_WORKLOAD_CLAIMS.on(access.database)
+                .updateOne(session, new Document("_id", claim.get("_id")), new Document("$set", update))
+                .getMatchedCount() != 1) throw fenced();
     }
 
     /** Size the exact READY receipts and their common manifest without modifying either. */

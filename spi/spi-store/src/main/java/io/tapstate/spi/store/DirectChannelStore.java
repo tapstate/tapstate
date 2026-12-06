@@ -23,7 +23,7 @@ public interface DirectChannelStore {
                              WorkloadClaimFence originalCapture,WorkloadClaimFence originalPipeline);
     /** Publish all successor windows and their original resume anchors in one transaction. */
     default void beginRetainedCaptures(Map<String, DirectChannelProgress> stopped,
-            Map<String, WorkloadClaimFence> captures, WorkloadClaimFence pipeline) {
+            Map<String, WorkloadClaimFence> captures, WorkloadClaimFence pipeline, SinkPreparationStore.MatchFieldChange change) {
         throw new io.tapstate.core.common.TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
     }
     default boolean confirmAnchor(DirectChannelContext context,long epoch,String sourcePosition,

@@ -60,6 +60,29 @@ public interface SinkPreparationStore {
     Attempt begin(Input originalTarget);
     Snapshot complete(Attempt originalAttempt,Result originalResult);
 
+    /** A model body is optional for legacy receipts. Losing one invalidates the stopped comparison. */
+    record StoppedBatch(List<Snapshot> receipts, Set<Key> modeled) {
+        public StoppedBatch {
+            receipts = List.copyOf(receipts);
+            modeled = Set.copyOf(modeled);
+        }
+    }
+
+    /** Inputs to a selection-only switch, rechecked against the original receipts at the capture boundary. */
+    record MatchFieldChange(PipelinePreparationInputs original, StoppedBatch baseline,
+            PipelinePreparationInputs candidate, List<Input> targets) {
+        public MatchFieldChange {
+            targets = List.copyOf(targets);
+            if (baseline.receipts().isEmpty() || targets.size() != baseline.receipts().size()
+                    || original.pipelineHash().equals(candidate.pipelineHash())
+                    || !original.sourceHashes().equals(candidate.sourceHashes())
+                    || !original.selectedTables().equals(candidate.selectedTables())
+                    || !original.directChannels().equals(candidate.directChannels())) {
+                throw new IllegalArgumentException("a match-field switch must preserve the complete source preparation");
+            }
+        }
+    }
+
     record Key(PipelineIntentScope scope,PipelineNode.Purpose purpose,String nodeId,String target) {
         public Key {
             Objects.requireNonNull(scope,"scope"); Objects.requireNonNull(purpose,"purpose");

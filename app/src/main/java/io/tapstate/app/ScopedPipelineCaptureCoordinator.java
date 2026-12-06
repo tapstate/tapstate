@@ -294,18 +294,20 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     /** A verified match-field change uses the same execution, owners and buffers as a normal start. */
-    PipelineCaptureCoordinator forRetainedRun(ExecutionFence original, PipelinePreparationInputs candidate,
+    PipelineCaptureCoordinator forRetainedRun(ExecutionFence original, SinkPreparationStore.MatchFieldChange change,
             StoppedWriterCoverage stopped, Runnable requireCurrent, Duration timeout) {
         var command = claim(original);
         requireRun(original.scope(), command, original);
-        return new Run(original.scope(), command, original, new RetainedStart(candidate, stopped, requireCurrent, timeout));
+        return new Run(original.scope(), command, original, new RetainedStart(change, stopped, requireCurrent, timeout));
     }
 
-    private record RetainedStart(PipelinePreparationInputs candidate, StoppedWriterCoverage stopped,
+    private record RetainedStart(SinkPreparationStore.MatchFieldChange change, StoppedWriterCoverage stopped,
             Runnable requireCurrent, Duration timeout) {
         RetainedStart {
-            Objects.requireNonNull(candidate);
-            Objects.requireNonNull(stopped);
+            Objects.requireNonNull(change);
+            if (stopped.direct().isEmpty() || !stopped.shared().isEmpty()
+                    || !stopped.direct().keySet().equals(change.original().sourceHashes().keySet())
+                    || stopped.direct().size() != change.original().directChannels().size()) throw refused();
             Objects.requireNonNull(requireCurrent);
             if (timeout.isNegative() || timeout.isZero()) throw refused();
         }
@@ -426,7 +428,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             requireId(pipeline);
             if (!original.scope().equals(commandScope) || !claim(original).equals(command)) throw refused();
             var inputs = captureInputs(original, captured, models);
-            if (retained != null && !retained.candidate().equals(inputs.preparation())) throw refused();
+            if (retained != null && !retained.change().candidate().equals(inputs.preparation())) throw refused();
             return () -> start(this, inputs);
         }
         @Override public io.tapstate.core.common.FailureFact openingFailureFact(String pipeline, Throwable failure) {
@@ -623,7 +625,6 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (!node.owner().equals(claim(run.original).owner())) throw refused();
         prepareSources(session, pipeline, inputs.sources(), inputs.models(), node);
         if (run.retained != null) {
-            if (run.retained.stopped().direct().isEmpty()) throw refused();
             session.readers = new RetainedDirectCaptures(run.retained.stopped().direct());
             session.handoffFinished = new CompletableFuture<>();
             return () -> {
@@ -634,7 +635,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
                 }
                 run.retained.requireCurrent().run();
-                session.readers.release(() -> publishRetainedReaders(session, run.retained.stopped().direct()));
+                session.readers.release(() -> publishRetainedReaders(session, run.retained));
             };
         }
         startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
@@ -908,14 +909,14 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         session.readers.awaitReady(change.timeout());
     }
 
-    private void publishRetainedReaders(Session session, Map<String, DirectChannelProgress> stopped) {
+    private void publishRetainedReaders(Session session, RetainedStart retained) {
         var owners = new LinkedHashMap<String, WorkloadClaimFence>();
         for (var source : session.sources.values()) {
             source.guard.run();
             owners.put(source.id, source.owner.fence);
         }
         var channels = stores.sources().directChannels(stores.scope(), () -> requireSession(session));
-        channels.beginRetainedCaptures(stopped, owners, claim(session.original));
+        channels.beginRetainedCaptures(retained.stopped().direct(), owners, claim(session.original), retained.change());
     }
 
     private Map<String, DirectSourceRun> prepareDirectSources(
