@@ -185,8 +185,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     private Map<String, SinkTarget> nativeTargets = Map.of();
     private QueuedMove queuedMove;
     private boolean laneCoordination;
-    private java.util.function.Consumer<SinkLaneAcks.Ticket> laneAcknowledgments;
-    private Held<SinkLaneCommand.Fence> queuedFence;
+    private java.util.function.Consumer<List<SinkLaneAcks.Ticket>> laneAcknowledgments;
+    private Held<List<SinkLaneAcks.Ticket>> queuedFence;
 
     private record QueuedMove(long order, List<Envelope> rows, List<SinkLaneAcks.Ticket> replies) {}
 
@@ -460,7 +460,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         }
         HazelcastInstance instance = context.hazelcastInstance();
         if (laneCoordination && laneAcknowledgments == null) {
-            laneAcknowledgments = ticket -> SinkLaneAcks.acknowledge(instance, ticket);
+            laneAcknowledgments = tickets -> SinkLaneAcks.acknowledge(instance, tickets);
         }
         if (instance != null && instance.getCluster() != null) {
             String member = instance.getCluster().getLocalMember().getUuid().toString();
@@ -555,7 +555,15 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     private void enqueueCommand(SinkLaneCommand command, Inbox inbox) {
         if (!laneCoordination) throw new IllegalStateException("lane command reached an uncoordinated writer");
         if (command instanceof SinkLaneCommand.Fence fence) {
-            queuedFence = new Held<>(nextOrder, fence);
+            // Adjacent fences wait for exactly the same prefix of this writer's rows.
+            var replies = new ArrayList<SinkLaneAcks.Ticket>();
+            replies.add(fence.reply());
+            while (replies.size() < maxBatchSize && inbox.peek() instanceof SinkLaneCommand.Fence next
+                    && fence.reply().sameOwner(next.reply())) {
+                inbox.poll();
+                replies.add(next.reply());
+            }
+            queuedFence = new Held<>(nextOrder, replies);
             return;
         }
         var move = (SinkLaneCommand.Move) command;
@@ -573,7 +581,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         rows.add(row);
         replies.add(move.reply());
         while (queuedRows + rows.size() < maxBatchSize && inbox.peek() instanceof SinkLaneCommand.Move next
-                && next.row().op() == row.op() && next.row().src().equals(row.src())) {
+                && next.row().op() == row.op() && next.row().src().equals(row.src())
+                && move.reply().sameOwner(next.reply())) {
             inbox.poll();
             rows.add(next.row());
             replies.add(next.reply());
@@ -587,7 +596,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         return this;
     }
 
-    SinkProcessor withLaneAcknowledgments(java.util.function.Consumer<SinkLaneAcks.Ticket> acknowledgments) {
+    SinkProcessor withLaneAcknowledgments(java.util.function.Consumer<List<SinkLaneAcks.Ticket>> acknowledgments) {
         laneAcknowledgments = Objects.requireNonNull(acknowledgments);
         return this;
     }
@@ -649,7 +658,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         long now = nanoClock.getAsLong();
         boolean wrote = false;
         if (queuedFence != null && firstUnlanded() >= queuedFence.before()) {
-            laneAcknowledgments.accept(queuedFence.value().reply());
+            laneAcknowledgments.accept(queuedFence.value());
             queuedFence = null;
             wrote = true;
         }
@@ -963,7 +972,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             try {
                 settled = settle(batch.future());
                 batch.requireConfirmation(settled.result());
-                for (var ticket : batch.replies()) laneAcknowledgments.accept(ticket);
+                if (!batch.replies().isEmpty()) laneAcknowledgments.accept(batch.replies());
             } catch (RuntimeException | Error failure) {
                 // Recorded here, synchronously, before this rethrow ever reaches Jet's own tasklet
                 // machinery: once the job's terminal result is durable Jet can no longer hand back this

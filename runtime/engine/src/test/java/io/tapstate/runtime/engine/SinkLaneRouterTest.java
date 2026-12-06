@@ -17,12 +17,15 @@ import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
+import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.sink.TargetKeyConstraints;
+import io.tapstate.spi.sink.WriteResult;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -627,6 +630,45 @@ class SinkLaneRouterTest {
                         failure -> assertThat(failure.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void oneRemoteWriteOrFenceGroupReturnsItsTicketsInOneMemberCall(boolean fences) throws Exception {
+        var executor = first.getExecutorService("tapstate-sink-lanes");
+        long started = executor.getLocalExecutorStats().getStartedTaskCount();
+        try (var replies = new SinkLaneAcks(first)) {
+            var tickets = List.of(replies.reserve(), replies.reserve(), replies.reserve());
+            var input = new TestInbox();
+            for (int i = 0; i < tickets.size(); i++) {
+                var row = Envelope.insert(i + 1L, "orders", image(i + 1, "email" + i), null);
+                input.add(fences ? new SinkLaneCommand.Fence("lane" + i, tickets.get(i))
+                        : new SinkLaneCommand.Move("lane" + i, row, tickets.get(i)));
+            }
+            var writer = new SinkWriter() {
+                @Override public CompletableFuture<WriteResult> write(List<Envelope> rows) {
+                    assertThat(fences).isFalse();
+                    assertThat(rows).hasSize(tickets.size());
+                    return CompletableFuture.completedFuture(new WriteResult(rows.size()));
+                }
+                @Override public void close() {}
+            };
+            var sink = new SinkProcessor(writer, 1, 32).withLaneCoordination()
+                    .withNativeTargets(Map.of("orders", new SinkTarget("orders", List.of("id"), true)));
+            sink.withLaneAcknowledgments(batch -> SinkLaneAcks.acknowledge(second, batch));
+            sink.init(new TestOutbox(16), new TestProcessorContext());
+            sink.process(0, input);
+            assertThat(input.isEmpty()).isTrue();
+            assertThat(sink.complete()).isTrue();
+            var pending = new ArrayList<>(tickets);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!pending.isEmpty() && System.nanoTime() < deadline) {
+                pending.removeIf(replies::take);
+                if (!pending.isEmpty()) TimeUnit.MILLISECONDS.sleep(5);
+            }
+            assertThat(pending).isEmpty();
+            assertThat(executor.getLocalExecutorStats().getStartedTaskCount() - started).isEqualTo(1);
+        }
+    }
+
     @Test
     void aCommandAndItsAcknowledgmentCrossActualMemberBoundaries() throws Exception {
         try (var f = fixture(false, 32)) {
@@ -636,14 +678,14 @@ class SinkLaneRouterTest {
             try {
                 for (Object item : f.drain(SinkRouter.BY_KEY)) {
                     wire.put((SinkLaneCommand) item);
-                    SinkLaneAcks.acknowledge(second, wire.take().reply());
+                    SinkLaneAcks.acknowledge(second, List.of(wire.take().reply()));
                 }
                 var applying = f.awaitMove();
                 wire.put(applying);
                 var read = (SinkLaneCommand.Move) wire.take();
                 assertThat(read.row()).isEqualTo(move);
                 assertThat(read.lane()).isEqualTo(applying.lane());
-                SinkLaneAcks.acknowledge(second, read.reply());
+                SinkLaneAcks.acknowledge(second, List.of(read.reply()));
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
                 while (!f.router.complete() && System.nanoTime() < deadline) TimeUnit.MILLISECONDS.sleep(5);
                 assertThat(f.router.complete()).isTrue();
@@ -686,7 +728,7 @@ class SinkLaneRouterTest {
         }
 
         void ack(SinkLaneCommand command) {
-            SinkLaneAcks.acknowledge(first, command.reply());
+            SinkLaneAcks.acknowledge(first, List.of(command.reply()));
             router.tryProcess();
         }
 

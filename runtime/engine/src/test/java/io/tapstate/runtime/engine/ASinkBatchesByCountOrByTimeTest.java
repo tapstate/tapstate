@@ -269,7 +269,7 @@ class ASinkBatchesByCountOrByTimeTest {
         var writer = new ManualWriter();
         var confirmed = new ArrayList<SinkLaneAcks.Ticket>();
         var sink = sink(writer, null, null, 32, 20)
-                .withLaneCoordination().withLaneAcknowledgments(confirmed::add);
+                .withLaneCoordination().withLaneAcknowledgments(confirmed::addAll);
         var ticket = laneTicket(1);
         var input = inbox(row("orders", 1), row("orders", 2),
                 new SinkLaneCommand.Fence("old", ticket), row("orders", 3));
@@ -296,7 +296,7 @@ class ASinkBatchesByCountOrByTimeTest {
         var confirmed = new ArrayList<SinkLaneAcks.Ticket>();
         var ack = new RecordingAck();
         var sink = sink(writer, ack, new ContiguousPrefix(AXES), 32, 20)
-                .withLaneCoordination().withLaneAcknowledgments(confirmed::add);
+                .withLaneCoordination().withLaneAcknowledgments(confirmed::addAll);
         sink.process(0, inbox(at("orders", 1), at("orders", 2),
                 new SinkLaneCommand.Fence("old", laneTicket(1))));
         writer.pending.getFirst().complete(new WriteResult(1));
@@ -316,7 +316,7 @@ class ASinkBatchesByCountOrByTimeTest {
             var ack = new RecordingAck();
             var sink = sink(writer, ack, new ContiguousPrefix(AXES), 2, 20)
                     .withNativeTargets(Map.of("orders", new SinkTarget("archive", List.of("id"), true)))
-                    .withLaneCoordination().withLaneAcknowledgments(confirmed::add);
+                    .withLaneCoordination().withLaneAcknowledgments(confirmed::addAll);
             var input = new TestInbox();
             for (int i = 1; i <= 3; i++) {
                 var row = operation == Op.INSERT ? at("orders", i)
@@ -351,20 +351,22 @@ class ASinkBatchesByCountOrByTimeTest {
         var confirmed = new ArrayList<SinkLaneAcks.Ticket>();
         var sink = sink(writer, null, null, 32, 20)
                 .withNativeTargets(Map.of("orders", new SinkTarget("archive", List.of("id"), true)))
-                .withLaneCoordination().withLaneAcknowledgments(confirmed::add);
+                .withLaneCoordination().withLaneAcknowledgments(confirmed::addAll);
+        var otherRouter = new SinkLaneAcks.Ticket(laneTicket(1).member(), UUID.randomUUID(), 1);
         var changed = Envelope.update(5, "orders", Map.of("id", 5), Map.of("id", 6), null);
         var input = inbox(new SinkLaneCommand.Move("a", row("orders", 1), laneTicket(1)),
                 new SinkLaneCommand.Move("b", row("orders", 2), laneTicket(2)),
                 new SinkLaneCommand.Fence("c", laneTicket(3)),
                 new SinkLaneCommand.Move("d", row("orders", 4), laneTicket(4)),
                 new SinkLaneCommand.Move("e", changed, laneTicket(5)),
-                new SinkLaneCommand.Move("f", row("orders", 7), laneTicket(6)));
-        for (int i = 0; i < 6 && !input.isEmpty(); i++) sink.process(0, input);
+                new SinkLaneCommand.Move("f", row("orders", 7), laneTicket(6)),
+                new SinkLaneCommand.Move("g", row("orders", 8), otherRouter));
+        for (int i = 0; i < 7 && !input.isEmpty(); i++) sink.process(0, input);
         assertThat(input.isEmpty()).isTrue();
         assertThat(sink.complete()).isTrue();
-        assertThat(writer.batches).containsExactly(List.of(1, 2), List.of(4), List.of(6), List.of(7));
+        assertThat(writer.batches).containsExactly(List.of(1, 2), List.of(4), List.of(6), List.of(7), List.of(8));
         assertThat(confirmed).containsExactly(laneTicket(1), laneTicket(2), laneTicket(3),
-                laneTicket(4), laneTicket(5), laneTicket(6));
+                laneTicket(4), laneTicket(5), laneTicket(6), otherRouter);
     }
 
     @Test
@@ -372,7 +374,7 @@ class ASinkBatchesByCountOrByTimeTest {
         var writer = new ManualWriter();
         var confirmed = new ArrayList<SinkLaneAcks.Ticket>();
         var sink = sink(writer, null, null, 32, 20)
-                .withLaneCoordination().withLaneAcknowledgments(confirmed::add);
+                .withLaneCoordination().withLaneAcknowledgments(confirmed::addAll);
         var ticket = laneTicket(2);
         var move = Envelope.update(2, "orders", Map.of("id", 1), Map.of("id", 2), null);
         var left = Envelope.update(1, "orders", Map.of("id", 4), Map.of("id", 4), null);
@@ -412,7 +414,7 @@ class ASinkBatchesByCountOrByTimeTest {
             var confirmed = new ArrayList<SinkLaneAcks.Ticket>();
             var ack = new RecordingAck();
             var sink = sink(writer, ack, new ContiguousPrefix(AXES), 32, 20)
-                    .withLaneCoordination().withLaneAcknowledgments(confirmed::add);
+                    .withLaneCoordination().withLaneAcknowledgments(confirmed::addAll);
             var move = Envelope.update(2, "orders", Map.of("id", 1), Map.of("id", 2), null)
                     .withPosition(new ChainPosition(new SourceOrder(1, 2), "move"));
             var input = inbox(new SinkLaneCommand.Move("new", move, laneTicket(2)), row("orders", 1));
@@ -448,7 +450,7 @@ class ASinkBatchesByCountOrByTimeTest {
             @Override public void close() {}
         };
         var sink = sink(writer, null, null, 32, 20)
-                .withLaneCoordination().withLaneAcknowledgments(confirmed::add);
+                .withLaneCoordination().withLaneAcknowledgments(confirmed::addAll);
         var ticket = laneTicket(1);
         var input = inbox(row("orders", 1), Envelope.ddl(2, "orders", Map.of()),
                 row("orders", 3), new SinkLaneCommand.Fence("old", ticket));
