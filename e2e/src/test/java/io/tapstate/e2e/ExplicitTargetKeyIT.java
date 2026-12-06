@@ -159,8 +159,9 @@ class ExplicitTargetKeyIT {
                 var storage = PreparedNativeStore.create();
                 var server = Tiers.REAL_PROCESS.launch(storage)) {
             sql.execute("CREATE TABLE ORDERS (ID INT PRIMARY KEY, TENANT INT NOT NULL, ORDER_NO INT NOT NULL, "
+                    + (project ? "ALT_NO INT NOT NULL DEFAULT 900, UNIQUE KEY uq_alt (TENANT, ALT_NO), " : "")
                     + "VAL INT, UNIQUE KEY uq_order (TENANT, ORDER_NO))");
-            sql.executeUpdate("INSERT INTO ORDERS VALUES (1, 10, 42, 11), (2, 20, 42, 22)");
+            sql.executeUpdate("INSERT INTO ORDERS (ID, TENANT, ORDER_NO, VAL) VALUES (1, 10, 42, 11), (2, 20, 42, 22)");
             String key = project ? "NUMBER" : "ORDER_NO";
             var rows = client.getDatabase(database).getCollection("live_ORDERS");
             rows.createIndex(new Document("TENANT", 1).append(key, 1), new IndexOptions().unique(true));
@@ -208,7 +209,7 @@ class ExplicitTargetKeyIT {
             String transforms = project ? """
                     transforms:
                       - { id: visible, from: ORDERS, type: filter, expr: "after.VAL >= 0", execution: { parallelism: 4 } }
-                      - { id: renamed, from: visible, type: map, fields: { NUMBER: $ORDER_NO } }
+                      - { id: renamed, from: visible, type: map, fields: { NUMBER: $ORDER_NO, ALT_NO: false } }
                     """ : "";
             workspace.put("orders.tap.yml", """
                     version: tapstate/v1
@@ -247,7 +248,9 @@ class ExplicitTargetKeyIT {
                         () -> control.pipelineStatus(PIPELINE) + " " + returns.find().into(new ArrayList<>()));
             }
             sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=43, VAL=33 WHERE ID=1");
-            sql.executeUpdate("INSERT INTO ORDERS VALUES (3, 10, 42, 44)");
+            sql.executeUpdate(project
+                    ? "INSERT INTO ORDERS (ID, TENANT, ORDER_NO, VAL, ALT_NO) VALUES (3, 10, 42, 44, 901)"
+                    : "INSERT INTO ORDERS VALUES (3, 10, 42, 44)");
             Await.until("in-place key change and reuse of the old key", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
                 return rows.countDocuments(order(key, "a", 1, 10, 43, 33)) == 1
@@ -288,10 +291,10 @@ class ExplicitTargetKeyIT {
                         kind: transform
                         id: order_number
                         type: map
-                        fields: { NUMBER: $ORDER_NO }
+                        fields: { NUMBER: $ORDER_NO, ALT_NO: false }
                         """);
                 var pipeline = workspace.get("orders.tap.yml");
-                var reused = pipeline.replace("type: map, fields: { NUMBER: $ORDER_NO }", "use: order_number");
+                var reused = pipeline.replace("type: map, fields: { NUMBER: $ORDER_NO, ALT_NO: false }", "use: order_number");
                 assertThat(reused).contains("use: order_number");
                 workspace.put("orders.tap.yml", reused);
                 control.apply(workspace);
@@ -352,6 +355,25 @@ class ExplicitTargetKeyIT {
                         order(key, "original", 1, 10, 43, 66), peer);
                 stopAndSettle(control);
                 workspace.put("orders.tap.yml", originalPipeline);
+                if (project) {
+                    // The two projections have the same names, types and proven unique keys.
+                    var mapping = workspace.get("mapping.tap.yml");
+                    workspace.put("mapping.tap.yml", mapping.replace("NUMBER: $ORDER_NO, ALT_NO: false",
+                            "NUMBER: $ALT_NO, ORDER_NO: false"));
+                    control.apply(workspace);
+                    control.lifecycle(PIPELINE, LifecycleVerb.START);
+                    Await.until("changed key origins stop both writers before the pending delete", BOUND,
+                            () -> control.failure(PIPELINE).isPresent() || byId.countDocuments(new Document("ID", 1)) == 0,
+                            () -> control.pipelineStatus(PIPELINE).toString());
+                    assertThat(control.failure(PIPELINE).orElseThrow().code())
+                            .isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED.code());
+                    assertThat(progress.equals(sourceProgress(storage, shared))).isTrue();
+                    assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
+                    assertThat(rows.countDocuments(order(key, "a", 1, 10, 43, 66))).isOne();
+                    assertThat(byId.countDocuments(order(key, "original", 1, 10, 43, 66))).isOne();
+                    stopAndSettle(control);
+                    workspace.put("mapping.tap.yml", mapping);
+                }
                 control.apply(workspace);
                 control.lifecycle(PIPELINE, LifecycleVerb.START);
                 if (project) {

@@ -68,13 +68,18 @@ public interface SinkPreparationStore {
         }
     }
     /** An empty selection is the original inferred-key contract. The physical model hash stays independent. */
-    record Input(Key key, String modelHash, OnFullLoad policy, boolean fullLoad, List<String> matchFields) {
+    record Input(Key key, String modelHash, OnFullLoad policy, boolean fullLoad, List<String> matchFields,
+            String matchOriginHash) {
         public Input(Key key, String modelHash, OnFullLoad policy, boolean fullLoad) {
-            this(key, modelHash, policy, fullLoad, List.of());
+            this(key, modelHash, policy, fullLoad, List.of(), null);
         }
 
         public Input {
             matchFields = List.copyOf(matchFields);
+            // Old development receipts can be inspected, but cannot authorize an explicit selection.
+            if (matchOriginHash != null && (matchFields.isEmpty() || !matchOriginHash.matches("[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("invalid match origin digest");
+            }
             if (!matchFields.isEmpty() && (key.purpose() != PipelineNode.Purpose.SYNC
                     || matchFields.stream().anyMatch(String::isBlank)
                     || new HashSet<>(matchFields).size() != matchFields.size())) {
