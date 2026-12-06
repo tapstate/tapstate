@@ -1012,6 +1012,138 @@ class PipelineDirectPreparationIT {
             assertThat(f.cacheDatabase.getCollection("snapshot_orders").find().first().getLong("order")).isZero();
         });
     }
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void stoppedPrivateSwitchWaitsForBothReadersAndAllocatesTheirWindowsTogether(boolean snapshot) {
+        withFixture(f -> {
+            var peer = source("peer", "second", null);
+            var pipeline = new PipelineResource("flow", null, List.of(SourceRef.spec("input", false), SourceRef.spec("peer", false)),
+                    null, null, null, new Settings(null, null, null, null,
+                            snapshot ? ReadMode.SNAPSHOT_AND_CDC : ReadMode.CDC_ONLY, "latest"), null);
+            f.configuration.artifacts().create(peer);
+            f.configuration.artifacts().save(pipeline);
+            var sources = Map.of("input", f.source(), "peer", peer);
+            var tables = Map.of("orders", new SourceTable("orders", List.of(new SourceField("id", "INT")), List.of("id"), List.of()),
+                    "quiet", new SourceTable("quiet", List.of(new SourceField("id", "INT")), List.of("id"), List.of()));
+            for (var id : sources.keySet()) {
+                f.cache.schemas(f.business(), ACTIVE).save(new DiscoveredSourceModel(id, "mongodb", 0, new SourceModel(List.copyOf(tables.values()))));
+            }
+            var models = SourceModelSnapshot.capture("flow", sources.values(), f.cache.schemas(f.business(), ACTIVE));
+            var inputs = models.preparationInputs(f.scope, pipeline, pipeline, sources);
+            f.preparer(f.configuration, f.cache).prepare(f.scope, inputs);
+            var claims = f.cache.workloadClaims(f.business());
+            var initial = claims.readPipeline(f.scope).orElseThrow().claim();
+            var running = claims.advanceExecution(initial, 1, Set.of(OWNER.nodeId())).orElseThrow();
+            var original = WorkloadClaimFence.from(running);
+            var ports = new ConcurrentHashMap<String, DirectPort>();
+            var buffer = new SnapshotBuffer(8);
+            var channels = f.cache.directChannels(f.business(), ACTIVE);
+            var artifacts = ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts());
+            var member = mock(HazelcastInstance.class);
+            when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+            try (var authorization = ExecutionAuthorization.scoped(f.business(), claims, Duration.ofSeconds(2), System::nanoTime, () -> true);
+                    var runtime = new NativeSrsCaptureRunUnit(f.business(), f.cache.srs(f.business(), ACTIVE), member);
+                    var coordinator = new ScopedPipelineCaptureCoordinator(new ScopedPipelineCaptureCoordinator.Stores(f.business(),
+                            f.cache, f.cache, f.configuration.capturePreparations(), f.cache.capturePreparations(f.business(), ACTIVE),
+                            f.configuration.requiredNotes()), new ScopedPipelineCaptureCoordinator.Execution(() -> Optional.of(f.node),
+                                    authorization, cacheOwnership(f, OWNER), Duration.ofSeconds(10), ACTIVE, CLOCK),
+                            runtime, buffer, fixtureProvisioner(), (fixed, config, guard, preparation, stream) -> {
+                                var id = config.node().nodeId();
+                                if (preparation != null) {
+                                    var load = new NativeDirectSnapshotPort(guard, preparation, "cut-" + id, "cut-" + id, ACTIVE);
+                                    assertThat(ports.putIfAbsent(id, load.direct)).isNull();
+                                    return load;
+                                }
+                                if (stream != null) stream.prepare(tables);
+                                var port = new DirectPort("cut-" + id);
+                                assertThat(ports.putIfAbsent(id, port)).isNull();
+                                return port;
+                            });
+                    var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+                var first = coordinator.forRun(f.scope, original, new ExecutionFence(f.scope, original));
+                first.startCapture("flow", artifacts, models);
+                if (snapshot) for (var port : ports.values()) awaitStarted(port);
+                var prior = new LinkedHashMap<String, DirectChannelProgress>();
+                first.captureBindings().direct().forEach((alias, binding) -> {
+                    assertThat(channels.beginWriterRun(binding.context(), 1, "old", Map.of(
+                            "orders", List.of("writer"), "quiet", List.of("writer")), original)).isTrue();
+                    if (snapshot) {
+                        for (var table : binding.tables()) {
+                            assertThat(channels.advanceWriter(binding.context(), 1, "old", table, "writer",
+                                    new WriterProgress(SourceOrder.snapshotRow(1), null), original)).isTrue();
+                        }
+                    }
+                    prior.put(alias, channels.load(binding.context()));
+                });
+                assertThat(prior).containsOnlyKeys("input", "peer");
+                first.stopCapture("flow", false);
+                var next = WorkloadClaimFence.from(claims.advanceExecution(running, 1, Set.of(OWNER.nodeId())).orElseThrow());
+                var execution = new ExecutionFence(f.scope, next);
+                var offsets = f.cacheDatabase.getCollection("direct_channel_offsets");
+                var second = new Document("_id.sourceId", "peer");
+                for (var attempt : List.of("stop-quiet", "failed-reader", "lost-after-attach", "changed-receipt", "success")) {
+                    ports.clear();
+                    var checks = new java.util.concurrent.atomic.AtomicInteger();
+                    var run = coordinator.forRetainedRun(execution, inputs, new StoppedWriterCoverage(Map.copyOf(prior), Map.of()), () -> {
+                        if (checks.incrementAndGet() != 2) return;
+                        for (var old : prior.values()) assertThat(channels.load(old.context())).isEqualTo(old);
+                        if (attempt.equals("lost-after-attach")) {
+                            ports.get("peer").listener.get().onError(new IllegalStateException("lost after attachment"));
+                        }
+                        if (attempt.equals("changed-receipt")) {
+                            assertThat(offsets.updateOne(second, new Document("$inc", new Document("revision", 1L))).getModifiedCount()).isOne();
+                        }
+                    }, Duration.ofSeconds(10));
+                    var start = workers.submit(() -> run.startCapture("flow", artifacts, models));
+                    await().atMost(Duration.ofSeconds(10)).until(() -> start.isDone()
+                            || ports.size() == 2 && ports.values().stream().allMatch(p -> p.listener.get() != null));
+                    if (start.isDone()) start.get();
+                    assertThat(workers.submit(() -> coordinator.hasScope(f.scope)).get(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                    var callbacks = new ArrayList<java.util.concurrent.Future<?>>();
+                    for (var id : List.of("input", "peer")) {
+                        var port = ports.get(id);
+                        assertThat(port.start.get()).isEqualTo(CaptureStart.resume(new SourcePosition("cut-" + id)));
+                        assertThat(channels.load(prior.get(id).context())).isEqualTo(prior.get(id));
+                        if (id.equals("peer") && attempt.equals("stop-quiet")) {
+                            workers.submit(() -> run.stopCapture("flow", false)).get(5, java.util.concurrent.TimeUnit.SECONDS);
+                        } else if (id.equals("peer") && attempt.equals("failed-reader")) {
+                            port.listener.get().onError(new IllegalStateException("log expired"));
+                        } else {
+                            callbacks.add(workers.submit(() -> port.listener.get().onBatch(
+                                    List.of(Envelope.insert(1, "orders", Map.of("id", id), null)),
+                                    Optional.of(new SourcePosition("next-" + id)))));
+                        }
+                    }
+                    if (!attempt.equals("success")) {
+                        assertThatThrownBy(() -> start.get(10, java.util.concurrent.TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
+                        for (var callback : callbacks) {
+                            assertThatThrownBy(() -> callback.get(5, java.util.concurrent.TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
+                        }
+                        if (attempt.equals("changed-receipt")) {
+                            assertThat(offsets.updateOne(second, new Document("$inc", new Document("revision", -1L))).getModifiedCount()).isOne();
+                        }
+                        for (var old : prior.values()) assertThat(channels.load(old.context())).isEqualTo(old);
+                        assertThat(run.isCapturing("flow")).isFalse();
+                        continue;
+                    }
+                    start.get(10, java.util.concurrent.TimeUnit.SECONDS);
+                    for (var callback : callbacks) callback.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                    assertThat(checks).hasValue(2);
+                    assertThat(run.loadDelivered("flow")).isTrue();
+                    run.captureBindings().direct().forEach((id, binding) -> {
+                        assertThat(binding.epoch()).isEqualTo(2);
+                        assertThat(binding.snapshotEpoch()).isEqualTo(snapshot ? 1L : 0L);
+                        assertThat(channels.load(binding.context()).resumeToken()).isEqualTo("cut-" + id);
+                        assertThat(channels.pending(binding.context(), 2)).extracting(batch -> batch.boundary().token())
+                                .containsExactly("next-" + id);
+                        var rows = buffer.drain(run.captureBindings().bufferKey(id), SrsRingbuffer.ringName(binding.context().channelId(), "orders"));
+                        assertThat(rows).extracting(row -> row.after().get("id")).containsExactly(id);
+                    });
+                    run.stopCapture("flow", false);
+                }
+            }
+        });
+    }
+
     @Test void actualScopedCoordinatorUsesNativePreparationNotesAndCountsAcrossAKeepStateRestart() {
         withFixture(f -> {
             var definition=(PipelineResource)new io.tapstate.core.dsl.DslParser().parse("""

@@ -268,7 +268,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         try {
             source=observe(config, opened.context().captureId(), opened.context().channelId(), opened.epoch(), window.captureFence(),
                     observation -> writer.start(port,config,start,health,observation,retained));fixed.run();
-            source=acknowledgements.follow(channels,opened,source,health,fixed);
+            source=acknowledgements.follow(channels,opened,source,health,fixed,retained);
             provisional=new CaptureRun(Optional.empty(),false,0L,Optional.empty(),Optional.of(source),health);
             register(provisional,requireActive);fixed.run();pendingCloses.remove(ending);return provisional;
         } catch(RuntimeException|Error failure) {

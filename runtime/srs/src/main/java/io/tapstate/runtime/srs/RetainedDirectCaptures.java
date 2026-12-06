@@ -19,7 +19,7 @@ public final class RetainedDirectCaptures implements AutoCloseable {
     private final Map<String, DirectChannelProgress> stopped;
     private final Map<String, Reader> readers = new LinkedHashMap<>();
     private boolean ready;
-    private boolean released;
+    private volatile boolean released;
     private TapstateException failure;
 
     public RetainedDirectCaptures(Map<String, DirectChannelProgress> stopped) {
@@ -89,14 +89,26 @@ public final class RetainedDirectCaptures implements AutoCloseable {
         return reader;
     }
 
-    /** The caller has committed the entire verified selection and still owns all attached writers. */
+    boolean released() { return released; }
+
+    /** The caller has already committed the entire verified selection. */
     public void release() {
+        release(() -> {});
+    }
+
+    /** Every writer must have accepted its exact opening before the control thread replaces any stored cursor. */
+    public void release(Runnable publish) {
         synchronized (this) {
             requireOpen();
             for (var entry : stopped.entrySet()) {
                 var reader = readers.get(entry.getKey());
                 if (!ready || reader == null || reader.target == null) throw abort(entry.getValue());
             }
+        }
+        try { publish.run(); }
+        catch (RuntimeException | Error error) {
+            abort(stopped.values().iterator().next());
+            throw error;
         }
         // A rejected anchor on the last channel must not let the first channel publish a batch.
         // The store and observer callbacks can block, so run them outside the delivery monitor.
@@ -131,6 +143,11 @@ public final class RetainedDirectCaptures implements AutoCloseable {
         if (failure == null) failure = unproven(state);
         notifyAll();
         return failure;
+    }
+
+    /** Wake an opening that is waiting on a quiet source. Its control thread still owns cleanup. */
+    public synchronized void cancel() {
+        if (!released) abort(stopped.values().iterator().next());
     }
 
     @Override public void close() {
@@ -216,7 +233,7 @@ public final class RetainedDirectCaptures implements AutoCloseable {
         @Override public void onAcknowledgeFailed(Throwable error) { target.onAcknowledgeFailed(error); }
         @Override public void acknowledge(SourcePosition position) {
             var source = subscription;
-            if (live && source != null) source.acknowledge(position);
+            if (released && source != null) source.acknowledge(position);
         }
 
         @Override public synchronized void close() {

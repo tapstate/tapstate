@@ -70,6 +70,47 @@ public final class MongoDirectChannelStore implements DirectChannelStore {
             return OptionalLong.of(current.epoch());
         });
     }
+    @Override public void beginRetainedCaptures(Map<String, DirectChannelProgress> stopped,
+            Map<String, WorkloadClaimFence> captures, WorkloadClaimFence pipeline) {
+        var expected = Map.copyOf(stopped);
+        var owners = Map.copyOf(captures);
+        if (expected.isEmpty() || !owners.keySet().equals(expected.keySet()) || pipeline == null) throw fenced();
+        var original = expected.values().iterator().next().context().scope();
+        if (!scope.equals(new CacheBusinessScope(original.clusterId(), original.bindingVersion(), original.cacheIncarnation()))) {
+            throw fenced();
+        }
+        var access = new MongoCachePipelineAccess(client, database, original, pipeline, requireActive);
+        access.stateTransaction(true, session -> {
+            var roster = MongoPipelineSourcePreparations.retained(session, database, original).directChannels();
+            if (roster.size() != expected.size()) throw fenced();
+            Boolean retry = null;
+            for (var prepared : roster) {
+                var context = prepared.context();
+                var source = context.sourceId();
+                var previous = expected.get(source);
+                var capture = owners.get(source);
+                requireCapture(context, capture);
+                if (previous == null || !context.equals(previous.context()) || !prepared.tables().equals(previous.tables())
+                        || previous.current() == null || previous.current().anchor() == null
+                        || previous.current().pendingCount() != 0 || previous.retained() != null
+                        || previous.pendingStartAt() != null || previous.resumeOverride() != null
+                        || previous.epoch() >= Long.MAX_VALUE - 1 || previous.writerRun() == null
+                        || previous.current().pipelineFence().executionGeneration() >= pipeline.executionGeneration()) {
+                    throw unavailable(context);
+                }
+                proveCapture(session, capture);
+                var actual = held(session, context).value();
+                var token = previous.resumeToken();
+                var window = new DirectCaptureWindow(previous.epoch() + 1, capture, pipeline, token, 0, 0, null, null);
+                var baseline = new ChainPosition(SourceOrder.snapshotRow(window.epoch()), token);
+                var opened = next(previous, window, null, cursor(previous.cursor(), baseline), null);
+                if (retry == null) retry = actual.equals(opened);
+                if (!actual.equals(retry ? opened : previous)) throw unavailable(context);
+                if (!retry) replace(session, previous, opened, List.of(), List.of());
+            }
+            return null;
+        });
+    }
     @Override public boolean confirmAnchor(DirectChannelContext context,long epoch,String sourcePosition,Instant initialStartAt,
             WorkloadClaimFence capture,WorkloadClaimFence pipeline) {
         requireToken(sourcePosition); requireCapture(context,capture);

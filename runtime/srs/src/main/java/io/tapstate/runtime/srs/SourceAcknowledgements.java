@@ -121,6 +121,12 @@ public final class SourceAcknowledgements implements AutoCloseable {
     public Subscription follow(io.tapstate.spi.store.DirectChannelStore channels,
             io.tapstate.spi.store.DirectChannelProgress opened, Subscription tail, CaptureHealth health,
             Runnable requireActive) {
+        return follow(channels, opened, tail, health, requireActive, null);
+    }
+
+    Subscription follow(io.tapstate.spi.store.DirectChannelStore channels,
+            io.tapstate.spi.store.DirectChannelProgress opened, Subscription tail, CaptureHealth health,
+            Runnable requireActive, RetainedDirectCaptures retained) {
         Objects.requireNonNull(channels, "channels"); Objects.requireNonNull(opened, "opened");
         Objects.requireNonNull(tail, "tail"); Objects.requireNonNull(requireActive, "requireActive");
         var original = opened.current();
@@ -131,6 +137,8 @@ public final class SourceAcknowledgements implements AutoCloseable {
             @Override public void close() { tail.close(); }
         };
         var one = new Followed(context.channelId(), () -> {
+            // The successor is staged in memory until the complete private roster commits.
+            if (retained != null && !retained.released()) return Optional.empty();
             requireActive.run();
             var state = channels.load(context);
             requireActive.run();
