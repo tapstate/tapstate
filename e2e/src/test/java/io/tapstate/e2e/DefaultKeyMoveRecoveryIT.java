@@ -30,10 +30,21 @@ class DefaultKeyMoveRecoveryIT {
     private static final String HOLD = "waitAfterCommandFinishesExecution";
 
     private enum Crash {
-        INFERRED_UNACKED, EXPLICIT_UNACKED, DIRECT_CONFIRMED, SHARED_CONFIRMED, NEST_UNACKED, NEST_CONFIRMED;
+        INFERRED_UNACKED, EXPLICIT_UNACKED, DIRECT_CONFIRMED, SHARED_CONFIRMED,
+        NEST_UNACKED, NEST_CONFIRMED, SHARED_NEST_UNACKED, SHARED_NEST_CONFIRMED;
 
         boolean nested() {
-            return this == NEST_UNACKED || this == NEST_CONFIRMED;
+            return this == NEST_UNACKED || this == NEST_CONFIRMED
+                    || this == SHARED_NEST_UNACKED || this == SHARED_NEST_CONFIRMED;
+        }
+
+        boolean shared() {
+            return this == SHARED_CONFIRMED || this == SHARED_NEST_UNACKED || this == SHARED_NEST_CONFIRMED;
+        }
+
+        boolean confirmed() {
+            return this == DIRECT_CONFIRMED || this == SHARED_CONFIRMED
+                    || this == NEST_CONFIRMED || this == SHARED_NEST_CONFIRMED;
         }
     }
 
@@ -52,6 +63,12 @@ class DefaultKeyMoveRecoveryIT {
         verifyRecovery(Crash.NEST_UNACKED);
     }
 
+    @ParameterizedTest
+    @EnumSource(value = Crash.class, names = {"SHARED_NEST_CONFIRMED", "SHARED_NEST_UNACKED"})
+    void sharedNestRecoveryRequiresBothSourceAndTargetConfirmation(Crash crash) throws Exception {
+        verifyRecovery(crash);
+    }
+
     @Test
     void aConfirmedNestedMoveResumesAndDeletesOnlyTheOriginalDocument() throws Exception {
         verifyRecovery(Crash.NEST_CONFIRMED);
@@ -65,7 +82,7 @@ class DefaultKeyMoveRecoveryIT {
 
     private void verifyRecovery(Crash crash) throws Exception {
         boolean explicit = crash != Crash.INFERRED_UNACKED;
-        boolean confirmed = crash == Crash.DIRECT_CONFIRMED || crash == Crash.SHARED_CONFIRMED || crash == Crash.NEST_CONFIRMED;
+        boolean confirmed = crash.confirmed();
         DockerGate.require();
         String connector = explicit ? "mongodb-atlas" : "mongodb";
         RealConnectorGate.require("mysql", connector);
@@ -163,11 +180,11 @@ class DefaultKeyMoveRecoveryIT {
             assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
             awaitOriginalBootExpired(storage, cacheClient.getDatabase(storage.cacheDatabase()), originalBoot);
 
-            if (confirmed) {
+            if (confirmed || crash.shared()) {
                 assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
                 assertThat(pending.getList("ranges", Document.class)).singleElement().satisfies(range -> {
                     assertThat(range).containsEntry("table", TABLE).containsKey("privateCapture");
-                    if (crash == Crash.SHARED_CONFIRMED) assertThat(range.get("privateCapture")).isNull();
+                    if (crash.shared()) assertThat(range.get("privateCapture")).isNull();
                     else assertThat(range.getString("privateCapture")).isNotBlank();
                 });
             }
@@ -195,7 +212,7 @@ class DefaultKeyMoveRecoveryIT {
                 assertThat(rows.find().sort(new Document("ID", 1)).into(new ArrayList<>())).isEqualTo(preserved);
                 assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
 
-                if (explicit) verifyBlockedReset(storage, control, "FAILED");
+                if (explicit) verifyBlockedReset(storage, control, crash.shared(), "FAILED");
                 control.stop(PIPELINE, false);
                 Await.until("the original pipeline to stop with its recovery evidence retained", BOUND,
                         () -> "STOPPED".equals(control.pipelineStatus(PIPELINE).get("displayState")),
@@ -203,7 +220,7 @@ class DefaultKeyMoveRecoveryIT {
                 assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
 
                 if (explicit) {
-                    verifyBlockedReset(storage, control, "STOPPED");
+                    verifyBlockedReset(storage, control, crash.shared(), "STOPPED");
                     assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
                 }
 
@@ -262,11 +279,25 @@ class DefaultKeyMoveRecoveryIT {
         assertThat(control.failure(PIPELINE)).isEmpty();
     }
 
-    private static void verifyBlockedReset(PreparedNativeStore storage, ControlPlane control, String state) {
+    private static void verifyBlockedReset(PreparedNativeStore storage, ControlPlane control, boolean shared, String state) {
         var retained = NativePipelineScopes.intent(storage, PIPELINE);
         assertThat(retained.desired().purgeState()).isFalse();
         var original = retained.scope();
         try (var documents = new NativeSrsDocuments(storage)) {
+            if (shared) {
+                var member = documents.pipelineMembership(PIPELINE, "recovery-mysql");
+                assertThat(member).isNotNull();
+                var key = member.get("_id", Document.class);
+                var offset = documents.consumerOffset(key.getString("chain"), key.getString("consumer"));
+                assertThat(offset).isNotNull();
+                assertResetRefused(control);
+                assertThat(documents.pipelineMembership(PIPELINE, "recovery-mysql")).isEqualTo(member);
+                assertThat(offset.equals(documents.consumerOffset(key.getString("chain"), key.getString("consumer"))))
+                        .as("original shared consumer progress").isTrue();
+                assertThat(NativePipelineScopes.intent(storage, PIPELINE)).isEqualTo(retained);
+                assertThat(control.pipelineStatus(PIPELINE)).containsEntry("displayState", state);
+                return;
+            }
             var channel = documents.directChannel(PIPELINE, "recovery-mysql", original.stateGeneration());
             assertThat(channel).isNotNull();
             var key = channel.get("_id", Document.class);
@@ -283,14 +314,18 @@ class DefaultKeyMoveRecoveryIT {
                 assertThat(documents.directChannel(PIPELINE, "recovery-mysql", original.stateGeneration())).isEqualTo(channel);
                 assertThat(documents.directBatches(key)).isEqualTo(batches);
             }
-            var response = control.sourceRequest("POST", "/api/pipelines/" + PIPELINE + ":stop",
-                    Map.of("purgeState", true), null, 409);
-            assertThat(((Map<?, ?>) JsonReader.parse(response.body())).get("code")).isEqualTo("TS0480043");
+            assertResetRefused(control);
             assertThat(NativePipelineScopes.intent(storage, PIPELINE)).isEqualTo(retained);
             assertThat(documents.directChannel(PIPELINE, "recovery-mysql", original.stateGeneration())).isEqualTo(channel);
             assertThat(documents.directBatches(key)).isEqualTo(batches);
             assertThat(control.pipelineStatus(PIPELINE)).containsEntry("displayState", state);
         }
+    }
+
+    private static void assertResetRefused(ControlPlane control) {
+        var response = control.sourceRequest("POST", "/api/pipelines/" + PIPELINE + ":stop",
+                Map.of("purgeState", true), null, 409);
+        assertThat(((Map<?, ?>) JsonReader.parse(response.body())).get("code")).isEqualTo("TS0480043");
     }
 
     private static void prepareBusinessIndexes(MongoDatabase database) {
@@ -356,7 +391,7 @@ class DefaultKeyMoveRecoveryIT {
                   from: %s
                   sync:
                     - { source: %s, write_mode: upsert%s }
-                """.formatted(pipelineId, crash == Crash.SHARED_CONFIRMED, crash.nested() ? """
+                """.formatted(pipelineId, crash.shared(), crash.nested() ? """
                 transforms:
                   - id: assembled
                     type: nest
