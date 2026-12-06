@@ -120,7 +120,7 @@ final class NativePipelineRecovery {
             requireAvailable();
             if (!retireCovered(pass)) throw PipelineKeyMoveWindows.unresolved(id);
             requireOriginalMatchFields(pipeline, targets);
-            return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained);
+            return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained, targets);
         }
         // A completed cache recovery keeps its pinned connectors across later ordinary restarts.
         var recovered = preparer.verifyRetainedSourcesAndInspectSinks(scope, inputs, pass.claim(),
@@ -159,7 +159,7 @@ final class NativePipelineRecovery {
             requireSame(plan,inspected);configuration.cacheRecoveries().authorizeFull(plan,id).requireActive();
         }
         pass.requirePipeline(id);
-        return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.copyOf(hashes), models);
+        return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.copyOf(hashes), models, recovered.targets());
     }
 
     // Opening a capture replaces its writer evidence. Check the frozen roster before that happens,

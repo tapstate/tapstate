@@ -248,6 +248,52 @@ class StoreBackedDagSourceScopedModelTest {
         assertThat(f.views.models.pinned("p", "projected")).isPresent();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "old_orders, new_orders",
+            "new_orders, unchanged",
+            "new_orders+retired_orders, retired_orders"
+    })
+    void renamedPhysicalTargetCannotInheritAnUnverifiedDefault(String originalTables, String outcome) {
+        var f = fixture(false);
+        var id = new SourceField("id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        f.store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1,
+                new SourceModel(List.of(new SourceTable("orders", List.of(id), List.of("id"), List.of())))));
+        var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [{id: src, srs: true}]
+                serve:
+                  from: orders
+                  sync:
+                    - {id: first, source: dest, rename: {prefix: new_}, match_fields: [id], on_full_load: clear}
+                """);
+        f.store.artifacts().save(pipeline);
+        var pass = new Fixture(f.store, pipeline, f.source, f.views).pass(() -> {});
+        var old = java.util.Arrays.stream(originalTables.split("[+]"))
+                .map(table -> new SinkPreparationStore.Key(SCOPE, io.tapstate.core.model.PipelineNode.Purpose.SYNC, "first", table))
+                .map(key -> new SinkPreparationStore.Input(key, "a".repeat(64), io.tapstate.core.model.OnFullLoad.CLEAR, true, List.of("id")))
+                .toList();
+        var source = StoreBackedDagSource.scopedRoot(f.store, NestSettings.defaults(), StoreReachability.assumingReachable(),
+                SourcePlacement.anyMember(), false, () -> List.of(ORIGINAL.owner().nodeId()), ParallelismBudget.DEFAULTS,
+                mock(RequiredNoteStore.class), mock(ConnectorProvisioner.class), f.store.artifacts(), ignored -> false,
+                (fence, epochs) -> SinkAckFactory.NONE, (scopePass, snapshot, models) -> {
+                    NativePipelineRecovery.requireOriginalMatchFields(pipeline, old);
+                    return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), models, old);
+                });
+        if (outcome.equals("unchanged")) {
+            source.prepareStart(pass, "default");
+            return;
+        }
+        assertThatThrownBy(() -> source.prepareStart(pass, "default"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).as("%s", failure.args()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                    assertThat(failure.args()).containsEntry("table", outcome);
+                });
+        assertThat(f.views.writes).isEmpty();
+    }
+
     @Test void startRetainsTheDefinitionCapturedBeforeAnotherApply() {
         var f = fixture(false); var pass = f.pass(() -> {});
         var prepared = f.source.prepareStart(pass, "default");

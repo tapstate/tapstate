@@ -92,6 +92,7 @@ import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ConsumerProgressKind;
 import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.store.PipelineCachePreparations;
 import io.tapstate.spi.store.SourceIndex;
 import io.tapstate.spi.store.SourceModel;
@@ -166,7 +167,16 @@ final class StoreBackedDagSource implements DagSource {
     private static final String LOCAL_MEMBER = "local";
     private final ParallelismBudget parallelismBudget;
     interface CapturedStartGuard {
-        record Inspection(Map<String, String> connectorHashes, SourceModelSnapshot models) {}
+        record Inspection(Map<String, String> connectorHashes, SourceModelSnapshot models,
+                List<SinkPreparationStore.Input> retainedTargets) {
+            Inspection(Map<String, String> connectorHashes, SourceModelSnapshot models) {
+                this(connectorHashes, models, List.of());
+            }
+
+            public Inspection {
+                retainedTargets = List.copyOf(retainedTargets);
+            }
+        }
         Inspection inspect(PipelineConvergencePass pass, ReadOnlyArtifactSnapshot artifacts, SourceModelSnapshot models);
         default void retireCoveredKeyMoves(PipelineConvergencePass pass) {}
         CapturedStartGuard NONE = (pass, artifacts, models) -> new Inspection(Map.of(), models);
@@ -316,7 +326,7 @@ final class StoreBackedDagSource implements DagSource {
         StoreBackedDagSource captured = new StoreBackedDagSource(
                 storePort, sinkWriterBinder, nestSettings, storeReachability, sourcePlacement, snapshot,
                 requireMarkedStore, members, parallelismBudget, records, models::modelForBinding, boundedLoads, CapturedStartGuard.NONE, initialReceipts);
-        var verifiedStreams = captured.requireVerifiedMatchPlan(pipeline, pass);
+        var verifiedStreams = captured.requireVerifiedMatchPlan(pipeline, pass, inspection.retainedTargets());
         captured.requireDiscovered(pipeline);
         Map<String, String> sinkConnectors = captured.sinkConnectors(pipelineId);
         connectorInputs.accept(Set.copyOf(sinkConnectors.values()), inspection.connectorHashes());
@@ -427,12 +437,13 @@ final class StoreBackedDagSource implements DagSource {
     public void validateStart(String pipelineId) {
         PipelineResource pipeline = PipelineInlining.inline(
                 StoredArtifacts.requirePipeline(artifacts(), pipelineId), artifacts());
-        requireVerifiedMatchPlan(pipeline, null);
+        requireVerifiedMatchPlan(pipeline, null, List.of());
         requireDiscovered(pipeline);
     }
 
     /** Refuse an explicit key before capture or model recording can start under an inferred key. */
-    private Map<String, TargetTable> requireVerifiedMatchPlan(PipelineResource pipeline, PipelineConvergencePass pass) {
+    private Map<String, TargetTable> requireVerifiedMatchPlan(PipelineResource pipeline, PipelineConvergencePass pass,
+            List<SinkPreparationStore.Input> retainedTargets) {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null || serve.sync().isEmpty()) return Map.of();
         var selection = serve.sync().stream().filter(SyncElement::hasMatchFields).findFirst();
         if (selection.isEmpty()) {
@@ -448,7 +459,8 @@ final class StoreBackedDagSource implements DagSource {
             return Map.of();
         }
 
-        var verified = validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs));
+        var verified = validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs),
+                retainedTargets);
         var element = selection.orElseThrow();
         if (pass == null || !supportsSelectedKeys(pipeline, serve)
                 || (pass.scope().stateGeneration() > 1 && !replacesPreviousTargets(pipeline, serve))) {
@@ -949,10 +961,11 @@ final class StoreBackedDagSource implements DagSource {
     void validateMatchFields(PipelineResource pipeline, io.tapstate.control.core.SchemaDerivation.PublishedInputs capture) {
         var definitions = capturedDefinitions(capture);
         validateMatchFields(pipeline, definitions, new DraftModelInputs(definitions,
-                id -> capture.models().getOrDefault(id, Optional.empty())));
+                id -> capture.models().getOrDefault(id, Optional.empty())), List.of());
     }
 
-    private Map<String, TargetTable> validateMatchFields(PipelineResource pipeline, ArtifactStore definitions, DraftModelInputs inputs) {
+    private Map<String, TargetTable> validateMatchFields(PipelineResource pipeline, ArtifactStore definitions,
+            DraftModelInputs inputs, List<SinkPreparationStore.Input> retainedTargets) {
         var verified = new LinkedHashMap<String, TargetTable>();
         var source = forDraftModels(inputs);
         var inlined = PipelineInlining.inline(pipeline, inputs);
@@ -980,11 +993,20 @@ final class StoreBackedDagSource implements DagSource {
         }
         // All writers consume the same upstream graph. Resolve names and key choices per writer.
         var streams = source.planStreamModels(firstNode, new ModelBranch(upstream, flow.refs(), null), inputs, null, false);
+        // The old roster checks field order, but a default also applies to newly renamed tables.
+        // Compare both sets of physical names while the selected streams are already being planned.
+        var retainedSelections = new HashMap<String, Set<String>>();
+        for (var target : retainedTargets) {
+            if (!target.matchFields().isEmpty()) {
+                retainedSelections.computeIfAbsent(target.key().nodeId(), ignored -> new HashSet<>()).add(target.key().target());
+            }
+        }
         for (var sync : selected) {
             String node = syncNodeId(sync);
             var unmatched = new LinkedHashSet<String>();
             if (sync.matchFieldsByTable() != null) unmatched.addAll(sync.matchFieldsByTable().keySet());
             var seen = new HashSet<String>();
+            var remaining = retainedSelections.get(node);
             for (var plan : streams.plans()) {
                 String stream = plan.output().stream();
                 if (stream == null) throw MatchFieldsRules.unavailableOutput(node, null, plan.diagnostic());
@@ -1001,6 +1023,9 @@ final class StoreBackedDagSource implements DagSource {
                     throw MatchFieldsRules.unavailableOutput(node, table, "target-namespace-not-proven-distinct");
                 }
                 if (!seen.add(table)) throw MatchFieldsRules.unavailableOutput(node, table, "cross-stream-uniqueness-unproven");
+                if (!retainedTargets.isEmpty() && (remaining == null || !remaining.remove(table))) {
+                    throw unverifiedSelection(pipeline.id(), node, table);
+                }
                 if (plan.diagnostic() != null) throw MatchFieldsRules.unavailableOutput(node, table, plan.diagnostic());
                 var producer = plan.derive().get();
                 MatchFieldsRules.validateOutput(node, table, fields.orElseThrow(), producer.output().evidence());
@@ -1008,8 +1033,16 @@ final class StoreBackedDagSource implements DagSource {
             }
             if (!unmatched.isEmpty()) throw new TapstateException(ActuationError.SYNC_MATCH_TABLE_UNKNOWN,
                     Map.of("node", node, "table", unmatched.iterator().next()), null);
+            if (remaining != null && !remaining.isEmpty()) {
+                throw unverifiedSelection(pipeline.id(), node, remaining.iterator().next());
+            }
         }
         return Map.copyOf(verified);
+    }
+
+    private static TapstateException unverifiedSelection(String pipeline, String node, String table) {
+        return new TapstateException(IoError.SYNC_MATCH_CHANGE_UNVERIFIED,
+                Map.of("pipeline", pipeline, "node", node, "table", table), null);
     }
 
     private static boolean hasVisibleRollup(List<io.tapstate.core.model.Embed> embeds) {
@@ -1257,7 +1290,7 @@ final class StoreBackedDagSource implements DagSource {
     private Function<ExecutionFence,PlannedDag> plannedTopology(
             String pipelineId, PipelineResource pipeline, boolean freshFullLoad, PreparedOperators operators,
             Map<String, TargetTable> verifiedStreams) {
-        if (operators == null) requireVerifiedMatchPlan(pipeline, null);
+        if (operators == null) requireVerifiedMatchPlan(pipeline, null, List.of());
         // Expanded before anything reads the blocks, so every later step - target resolution included -
         // sees one shape rather than having to know a reference from a body.
         Map<String, SourceVertex> sourceVertices = sourceVertices(pipeline);
