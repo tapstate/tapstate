@@ -676,6 +676,70 @@ class DraftModelSaveRefreshIT {
         }
     }
 
+    @Test void aSecondMapEditPreservesTheOutputNameButChangesTheSourceColumnForEachTable() throws Exception {
+        String database = "draft_key_origins";
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl(database),
+                null, Duration.ofSeconds(5), "draft-key-origins-it"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, database + "_state");
+            var tables = List.of("orders", "returns");
+            seed(store, "salesdb", tables);
+            var fields = List.of("id", "tenant", "order_no", "alt_no").stream()
+                    .map(name -> new SourceField(name, "bigint", TapstateType.INT64)).toList();
+            var uniqueKeys = List.of(List.of("tenant", "order_no"), List.of("tenant", "alt_no"));
+            var indexes = uniqueKeys.stream().map(key -> new SourceIndex("uq_" + key.getLast(), key, true)).toList();
+            var models = tables.stream().map(table -> new SourceTable(table, fields, List.of("id"),
+                    indexes, null, uniqueKeys)).toList();
+            store.schemas().save(new DiscoveredSourceModel("salesdb", "mysql", 2, new SourceModel(models)));
+            var calls = new ConcurrentHashMap<String, AtomicInteger>();
+            Map<DraftModelStore.Output, String> previous = Map.of();
+            for (int revision : List.of(1, 2)) {
+                var draft = keyProjection(revision, tables);
+                if (revision == 1) assertThat(store.drafts().create(draft)).isEqualTo(PipelineDraftMutation.CREATED);
+                else assertThat(store.drafts().replace("sync", 1, draft)).isEqualTo(PipelineDraftMutation.REPLACED);
+                calls.clear();
+                var planner = new DraftModelPlanner(store);
+                try (var worker = new DraftModelWorker(store, saved -> planner.plan(saved, null).stream()
+                        .map(plan -> observed(plan, calls)).toList(), Clock.systemUTC())) {
+                    worker.start();
+                    var ready = awaitReady(store.draftModels(), revision, 8);
+                    assertThat(calls.get("selectKey").get()).isEqualTo(2);
+                    if (revision == 2) assertThat(calls).doesNotContainKey("aliases");
+                    for (var table : tables) {
+                        var output = new DraftModelStore.Output("target", table, table);
+                        String id = ready.get(output);
+                        assertThat(id).isNotNull().isNotEqualTo(previous.get(output));
+                        var model = store.draftModels().get("sync", Set.of(id)).get(id);
+                        var body = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(model.modelJson());
+                        var number = (Map<?, ?>) ((Map<?, ?>) body.get("fieldEvidence")).get("number");
+                        assertThat(number.get("origin")).isEqualTo(Map.of("source", "salesdb", "table", table,
+                                "field", revision == 1 ? "order_no" : "alt_no"));
+                        var keys = (List<?>) body.get("candidateKeys");
+                        assertThat(keys).hasSize(1);
+                        assertThat(((Map<?, ?>) keys.getFirst()).get("outputNames"))
+                                .isEqualTo(List.of(List.of("tenant"), List.of("number")));
+                    }
+                    previous = ready;
+                }
+            }
+        }
+    }
+
+    private static PipelineDraft keyProjection(int revision, List<String> tables) {
+        var aliases = Map.of("original", Map.of("sourceField", "order_no"), "alternate", Map.of("sourceField", "alt_no"));
+        var selection = Map.of("id", false, "number", Map.of("sourceField", revision == 1 ? "original" : "alternate"),
+                revision == 1 ? "alternate" : "original", false);
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "salesdb", null, Map.of("tables", tables), Map.of()),
+                new PipelineDraft.Node("aliases", "map", null, null, Map.of("fields", aliases), Map.of()),
+                new PipelineDraft.Node("selectKey", "map", null, null, Map.of("fields", selection), Map.of()),
+                new PipelineDraft.Node("target", "target", null, null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("1", "source", "aliases"), new PipelineDraft.Edge("2", "aliases", "selectKey"),
+                        new PipelineDraft.Edge("3", "selectKey", "target")), new PipelineDraft.Viewport(0, 0, 1));
+        return new PipelineDraft("sync", 1, revision, PipelineDraft.Mode.DAG, "sync", null, graph, null, null, null,
+                null, Instant.EPOCH, Instant.EPOCH.plusSeconds(revision), "author");
+    }
+
     @Test void publishingRediscoveryWithoutTheOnlyUniqueIndexRefreshesSavedModelsWithoutAnotherEdit() throws Exception {
         try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_discovery"),
                 null, Duration.ofSeconds(5), "draft-discovery-it"))) {
