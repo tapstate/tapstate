@@ -270,9 +270,18 @@ public final class PipelineDraftCompiler {
     }
 
     public static boolean matchesViewNode(PipelineDraft draft, String nodeId, String outputId) {
-        if (draft.mode() != PipelineDraft.Mode.DAG) return false;
-        return draft.graph().nodes().stream().anyMatch(node -> "view".equals(node.type())
-                && node.id().equals(nodeId) && graphViewId(node).equals(outputId));
+        return outputId != null && outputId.equals(viewOutputId(draft, nodeId));
+    }
+
+    public static String viewOutputId(PipelineDraft draft, String nodeId) {
+        if (draft.mode() != PipelineDraft.Mode.DAG) return null;
+        String output = null;
+        for (var node : draft.graph().nodes()) {
+            if (!node.id().equals(nodeId)) continue;
+            if (output != null || !"view".equals(node.type())) return null;
+            output = graphViewId(node);
+        }
+        return output;
     }
 
     private static String firstText(Map<String, Object> values, String... names) {

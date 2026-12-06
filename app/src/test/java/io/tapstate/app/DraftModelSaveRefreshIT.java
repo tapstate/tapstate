@@ -9,6 +9,7 @@ import io.tapstate.core.dsl.NodeColumns;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.TableRef;
+import io.tapstate.runtime.probe.PipelinePreviewRequest.DraftModelSelection;
 import io.tapstate.spi.store.*;
 import io.tapstate.testsupport.RequiresCloudReleaseInputs;
 import io.tapstate.testsupport.RequiresDocker;
@@ -662,6 +663,45 @@ class DraftModelSaveRefreshIT {
                 assertThat(calls).doesNotContainKey("peopleFilter");
                 assertThat(calls.get("salesFilter").get()).isOne();
             }
+        }
+    }
+
+    @Test void previewUsesTheCandidateViewAliasButStillFencesTheSavedRevision() throws Exception {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("draft_view_alias"),
+                null, Duration.ofSeconds(5), "draft-view-alias-it"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, "draft_view_alias_state");
+            seed(store, "salesdb", List.of("orders"));
+            var compiler = new io.tapstate.control.core.PipelineDraftCompiler();
+            var source = new PipelineDraft.Node("s", "source", "salesdb", "orders", Map.of(), Map.of());
+            java.util.function.Function<String, PipelineDraft> withView = name -> {
+                var view = new PipelineDraft.Node(name, "view", null, null, Map.of("primaryKey", "id"), Map.of("viewId", name + "_view"));
+                var graph = new PipelineDraft.Graph(List.of(source, view), List.of(new PipelineDraft.Edge("read", "s", name)),
+                        new PipelineDraft.Viewport(0, 0, 1));
+                return new PipelineDraft("sync", 1, 1, PipelineDraft.Mode.DAG, "sync", null, graph, null, null, null,
+                        null, Instant.EPOCH, Instant.EPOCH, "author");
+            };
+            assertThat(store.drafts().create(withView.apply("old"))).isEqualTo(PipelineDraftMutation.CREATED);
+            var candidate = withView.apply("new");
+            var pipeline = compiler.compile(candidate);
+            var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+            var dag = new StoreBackedDagSource(store).forDraftModels(inputs);
+            var chosen = new DraftModelSelection("new", 1, "new_view");
+            var preview = DraftPreviewModels.capture(store, dag, inputs, pipeline, "new_view", chosen, () -> {});
+            assertThat(preview.outputs()).singleElement().satisfies(item -> {
+                assertThat(item.nodeId()).isEqualTo("new");
+                assertThat(item.phase()).isEqualTo(DraftModelStore.Phase.READY);
+            });
+            for (var mismatch : List.of(new DraftModelSelection("new", 1), new DraftModelSelection("new", 1, "other"))) {
+                org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        DraftPreviewModels.capture(store, dag, inputs, pipeline, "new_view", mismatch, () -> {}))
+                        .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(ActuationError.PREVIEW_REFUSED));
+            }
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> DraftPreviewModels.capture(store, dag, inputs, pipeline,
+                    "new_view", new DraftModelSelection("new", 2, "new_view"), () -> {}))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(io.tapstate.control.core.PipelineDraftError.REVISION_CONFLICT));
         }
     }
 

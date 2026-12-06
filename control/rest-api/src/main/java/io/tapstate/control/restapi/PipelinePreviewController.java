@@ -59,7 +59,7 @@ class PipelinePreviewController {
             throw MalformedRequest.rejecting("preview request exceeds the 4 MiB limit", null);
         }
         byte[] bytes = readBounded(request.getInputStream(), MAX_REQUEST_BYTES);
-        PipelinePreviewCommand command = parse(decodeRequest(bytes, json));
+        PipelinePreviewCommand command = parse(decodeRequest(bytes, json), json);
         PreviewResponse response = new PreviewResponse(json, previews.open(AuthenticatedCaller.subject(), command),
                 servletResponse, ApiExceptionHandler.localeFor(request));
         try {
@@ -145,7 +145,7 @@ class PipelinePreviewController {
         return bytes;
     }
 
-    static PipelinePreviewCommand parse(Map<?, ?> body) {
+    static PipelinePreviewCommand parse(Map<?, ?> body, ObjectMapper json) {
         if (body == null) {
             throw MalformedRequest.rejecting("request body is required", null);
         }
@@ -179,17 +179,37 @@ class PipelinePreviewController {
         if (!(body.get("draftModel") instanceof Map<?, ?> selected)) {
             throw MalformedRequest.rejecting("draftModel must be an object", null);
         }
-        rejectUnknown(selected, Set.of("nodeId", "revision"), "draftModel");
+        rejectUnknown(selected, Set.of("nodeId", "revision", "candidate"), "draftModel");
         String node = text(selected.get("nodeId"), "draftModel.nodeId is required");
         if (!(selected.get("revision") instanceof Number revision)) {
             throw MalformedRequest.rejecting("draftModel.revision is required", null);
         }
+        long version;
         try {
-            return new PipelinePreviewCommand(pipelineId, outputId, rootLimit, sampleId, drafts, node,
-                    new BigDecimal(revision.toString()).longValueExact());
+            version = new BigDecimal(revision.toString()).longValueExact();
+            if (version < 1) throw new IllegalArgumentException();
         } catch (IllegalArgumentException | ArithmeticException invalid) {
             throw MalformedRequest.rejecting("draftModel.revision must be a positive integer", null);
         }
+        if (!selected.containsKey("candidate")) {
+            return new PipelinePreviewCommand(pipelineId, outputId, rootLimit, sampleId, drafts, node, version);
+        }
+        if (!(selected.get("candidate") instanceof Map<?, ?> candidate)) {
+            throw MalformedRequest.rejecting("draftModel.candidate must be a draft object", null);
+        }
+        String viewId;
+        try {
+            var draft = PipelineDraftJson.read(json, json.convertValue(candidate,
+                    new tools.jackson.core.type.TypeReference<Map<String, Object>>() {}), pipelineId, version, "preview");
+            viewId = io.tapstate.control.core.PipelineDraftCompiler.viewOutputId(draft, node);
+        } catch (IllegalArgumentException invalid) {
+            throw MalformedRequest.rejecting("invalid draftModel.candidate", null);
+        }
+        if (viewId == null || outputId != null && !viewId.equals(outputId)) {
+            throw MalformedRequest.rejecting("draft node and candidate view differ", null);
+        }
+        return new PipelinePreviewCommand(pipelineId, outputId, rootLimit, sampleId, drafts,
+                new io.tapstate.runtime.probe.PipelinePreviewRequest.DraftModelSelection(node, version, viewId));
     }
 
     private static void rejectUnknown(Map<?, ?> body, Set<String> allowed, String label) {
