@@ -303,7 +303,7 @@ final class MongoDraftModelStore implements DraftModelStore {
                 .append("leaseUntil", next.leaseUntil() == null ? null : Date.from(next.leaseUntil()));
         return replace(previousVersion == null ? null : new Document("_id", key).append("version", previousVersion.toString()),
                 row, session -> {
-                    if (current(session, pipeline).filter(generation::equals).isEmpty()) return false;
+                    if (!admitProgress(session, pipeline, generation)) return false;
                     if (next.phase() == Phase.READY) {
                         var query = new Document("_id", key(pipeline, next.modelId())).append("editModel.input", next.inputFingerprint())
                                 .append("editModel.node", next.output().node()).append("editModel.stream", next.output().stream())
@@ -316,6 +316,15 @@ final class MongoDraftModelStore implements DraftModelStore {
                     }
                     return true;
                 });
+    }
+
+    private boolean admitProgress(ClientSession session, String pipeline, Refresh generation) {
+        if (cache != null) return current(session, pipeline).filter(generation::equals).isPresent();
+        // Legacy snapshot reads cannot conflict with a concurrent begin or retire. Take the
+        // same head write as cleanup, but only if this exact generation still owns the slot.
+        var head = new Document("_id", scope("editHead", pipeline)).append("revision", generation.revision())
+                .append("generation", generation.generation().toString()).append("plan", generation.planFingerprint());
+        return rows.updateOne(session, head, new Document("$inc", new Document("cleanupPage", 1L))).getMatchedCount() == 1;
     }
 
     private boolean replace(Document compare, Document row, Function<ClientSession, Boolean> admitted) {
