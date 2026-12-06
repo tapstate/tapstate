@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.core.dsl.NodeModelEvidence;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.Step;
@@ -31,6 +32,26 @@ final class SourceMoveColumns {
             sink.matchFieldsForTable(table).ifPresent(columns::addAll);
         }
         return Set.copyOf(columns);
+    }
+
+    static List<String> nestConflicts(TargetTable table) {
+        var fields = new LinkedHashSet<>(table.writeKey());
+        table.indexes().stream().filter(io.tapstate.spi.sink.TargetIndex::unique)
+                .forEach(index -> fields.addAll(index.fields()));
+        return List.copyOf(fields);
+    }
+
+    /** The capture guard sees the original root row, before any post-assembly renames. */
+    static Set<String> nestRootColumns(TargetTable table, List<String> selected, NodeModelEvidence evidence) {
+        var fields = new LinkedHashSet<>(nestConflicts(table));
+        fields.addAll(selected);
+        var columns = new LinkedHashSet<String>();
+        for (var field : fields) {
+            var model = evidence.fields().get(field);
+            // An unproven unique projection still needs conservative admission on every update.
+            columns.add(model == null || model.origin() == null ? field : model.origin().field());
+        }
+        return columns;
     }
 
     static Map<String, Set<String>> forDirectInputs(Map<String, Step.Inline> steps,

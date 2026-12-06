@@ -173,6 +173,26 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
     }
 
     @Test
+    void businessKeyCanMoveLocallyButAnUntrackedRootCannotBeRecreatedAtANewAddress() throws Exception {
+        var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of());
+        var processor = throttled(0).withOutputTargets(List.of(target));
+        feed(processor, ROOT_ROWS, customer(1, "C1", "100"));
+        var update = Envelope.update(2, "customer", row("customer_id", "C1"),
+                row("customer_id", "C1", "name", "101"), null).withOrder(at(2));
+        var output = feed(processor, ROOT_ROWS, update).getFirst();
+        assertThat(output.before()).containsEntry("name", "100");
+        assertThat(output.after()).containsEntry("name", "101");
+        var move = Envelope.update(3, "customer", row("customer_id", "C1"),
+                row("customer_id", "C2", "name", "102"), null).withOrder(at(3));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> feed(processor, ROOT_ROWS, move))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
+        assertThat(store.load(List.of("C1")).outputHistory().outputs().get(target).values()).containsEntry("name", "101");
+        assertThat(store.load(List.of("C2"))).isNull();
+        assertThat(drained()).isEmpty();
+    }
+
+    @Test
     void aStoredRootWithoutHistoryCannotInventItsLastOutput() throws Exception {
         var legacy = throttled(WINDOW);
         feed(legacy, ROOT_ROWS, customer(1, "C1", "100"));

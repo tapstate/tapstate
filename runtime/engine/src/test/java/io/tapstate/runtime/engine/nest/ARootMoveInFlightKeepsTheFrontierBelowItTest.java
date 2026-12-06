@@ -271,6 +271,49 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
     }
 
     @Test
+    void restartedDispatcherCannotClaimAnInterruptedTransferByReusingItsSourceOrder() throws Exception {
+        startMember();
+        var roots = stores.forAssembler(TOPOLOGY.assembler());
+        var target = new NestBinding.OutputTarget("dest", "people", "origin", List.of("name"), List.of("customer_id"));
+        var oldOwner = assembler(roots).withOutputTargets(List.of(target));
+        givenACustomerHoldingAPolicy("C1", oldOwner);
+        var move = renamed("C1", "C2");
+        var out = new TestOutbox(8);
+        var first = dispatcher(out);
+        var at = ParkedSubtree.At.ofRoot(List.of("C2"));
+        var parking = stores.forParking(TOPOLOGY.assembler());
+        try {
+            first.process(0, new TestInbox(List.of(move)));
+            var halves = new ArrayList<Object>();
+            out.drainQueueAndReset(0, halves, false);
+            oldOwner.process(ROOT_ROWS, new TestInbox(List.of(halves.getFirst())));
+            assertThat(drained()).isEmpty();
+            assertThat(first.complete()).isFalse();
+        } finally {
+            first.close();
+        }
+        var original = parking.load(at).transfer();
+        assertThat(original.history().outputs().get(target).values()).containsEntry("name", "n");
+        var next = dispatcher(out);
+        try {
+            next.process(0, new TestInbox(List.of(move)));
+            var replay = new ArrayList<Object>();
+            out.drainQueueAndReset(0, replay, false);
+            var receiver = assembler(roots).withOutputTargets(List.of(target));
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    receiver.process(ROOT_ROWS, new TestInbox(List.of(replay.get(1)))))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
+            assertThat(parking.load(at).transfer()).isEqualTo(original);
+            assertThat(roots.load(List.of("C2"))).isNull();
+            assertThat(drained()).isEmpty();
+            assertThat(next.complete()).isFalse();
+        } finally {
+            next.close();
+        }
+    }
+
+    @Test
     void aLaterRootWaitsForTheChildAndReplayingTheMovePreservesBothReplacements() throws Exception {
         startMember();
         var roots = stores.forAssembler(TOPOLOGY.assembler());

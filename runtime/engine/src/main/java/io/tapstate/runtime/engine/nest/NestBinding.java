@@ -1,11 +1,13 @@
 package io.tapstate.runtime.engine.nest;
 
 import com.hazelcast.core.HazelcastInstance;
+import com.hazelcast.function.SupplierEx;
 import com.hazelcast.map.IMap;
 import io.tapstate.runtime.engine.OperatorRunManifest;
 import io.tapstate.runtime.engine.OperatorStepMaps;
 import io.tapstate.runtime.engine.OperatorMapCoordinates.NestMap;
 import io.tapstate.runtime.engine.ReplayFloorFactory;
+import io.tapstate.spi.transform.TransformPort;
 import java.io.Serializable;
 import java.util.List;
 import java.util.Map;
@@ -43,16 +45,20 @@ public record NestBinding(
         Optional<CompiledPlan> compiledPlan,
         Map<String, Long> snapshotEpochs) implements Serializable {
 
-    public record CompiledStep(NestTopology topology, NestSettings settings, List<OutputTarget> outputs)
+    public record OutputStage(String node, SupplierEx<? extends TransformPort> factory) implements Serializable {}
+
+    public record CompiledStep(NestTopology topology, NestSettings settings, List<OutputTarget> outputs,
+            List<OutputStage> stages)
             implements Serializable {
         public CompiledStep {
             Objects.requireNonNull(topology, "topology");
             Objects.requireNonNull(settings, "settings");
             outputs = List.copyOf(outputs);
+            stages = List.copyOf(stages);
         }
 
         public CompiledStep(NestTopology topology, NestSettings settings) {
-            this(topology, settings, List.of());
+            this(topology, settings, List.of(), List.of());
         }
     }
 
