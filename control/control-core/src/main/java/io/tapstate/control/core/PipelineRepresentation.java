@@ -900,8 +900,8 @@ public final class PipelineRepresentation {
                     enumValue(value(value, "on_full_load", "onFullLoad"), OnFullLoad.values(), OnFullLoad::yaml,
                             path + ".onFullLoad"),
                     execution(value.get("execution"), path + "[" + index + "].execution"),
-                    stringsOrNull(value(value, "match_fields", "matchFields"), path + ".matchFields"),
-                    stringListsOrNull(value(value, "match_fields_by_table", "matchFieldsByTable"),
+                    stringsOrNull(targetOption(value, "matchFields", "match_fields"), path + ".matchFields"),
+                    stringListsOrNull(targetOption(value, "matchFieldsByTable", "match_fields_by_table"),
                             path + ".matchFieldsByTable")));
         }
         return List.copyOf(result);
@@ -1055,6 +1055,18 @@ public final class PipelineRepresentation {
         return result;
     }
 
+    static Object targetOption(Map<String, Object> config, String name, String alias) {
+        if (config.containsKey(name) && config.containsKey(alias)
+                && !Objects.equals(config.get(name), config.get(alias))) {
+            throw new IllegalArgumentException("conflicting target options: " + name + " and " + alias);
+        }
+        Object value = config.getOrDefault(name, config.get(alias));
+        if (value == null && (config.containsKey(name) || config.containsKey(alias))) {
+            throw new IllegalArgumentException("target " + name + " cannot be null");
+        }
+        return value;
+    }
+
     private static Map<String, List<String>> stringListsOrNull(Object raw, String path) {
         if (raw == null) {
             return null;
@@ -1062,7 +1074,11 @@ public final class PipelineRepresentation {
         Map<String, Object> value = object(raw, path);
         Map<String, List<String>> result = new LinkedHashMap<>();
         for (Map.Entry<String, Object> entry : value.entrySet()) {
-            result.put(entry.getKey(), stringsOrNull(entry.getValue(), path + "." + entry.getKey()));
+            String tablePath = path + "." + entry.getKey();
+            if (entry.getValue() == null) {
+                throw malformed(tablePath + " cannot be null");
+            }
+            result.put(entry.getKey(), stringsOrNull(entry.getValue(), tablePath));
         }
         return result;
     }
