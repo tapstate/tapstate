@@ -926,7 +926,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             if (!(captures instanceof ScopedPipelineCaptureCoordinator scopedCaptures)) throw ThreeLayerStorePort.refused();
             var rebuilds = new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(owner.port.artifacts(), owner.port.schemas(),
                     owner.original.cache(), owner.context.getBean(SrsStores.class).consumers(), changes,
-                    owner.original.cache().pipelineRebuilds(scope, owner.memberStorage::requireNode)),
+                    owner.original.cache().pipelineRebuilds(scope, owner.memberStorage::requireNode), owner.configuration.keyMoveWindows()),
                     new PipelinePrivateNoteRetirement(owner.configuration.requiredNotes(), changes, connectors),
                     () -> node.currentFence().orElseThrow(ThreeLayerStorePort::refused), owner.memberStorage::requireNode,
                     (request, manifest) -> {
@@ -994,7 +994,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             if (owner.payloadCleanup != null) throw new IllegalStateException("retired payload cleanup already owned");
             owner.payloadCleanup = new RetiredPipelinePayloadCleanup(guard -> owner.original.cache().retiredPipelinePayloads(scope, () -> {
                 guard.run(); owner.memberStorage.requireNode();
-            }), node::currentFence, () -> owner.active.get() && node.active());
+            }), owner.configuration.keyMoveWindows(), node::currentFence, () -> owner.active.get() && node.active());
             return owner.payloadCleanup;
         }
         @Bean RequestMappingHandlerMapping runtimeRequestMappingHandlerMapping() {

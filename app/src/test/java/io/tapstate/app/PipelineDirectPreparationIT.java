@@ -705,7 +705,7 @@ class PipelineDirectPreparationIT {
                 var discovered=new SourceTable(changedTable.name(),changedTable.fields(),changedTable.primaryKey(),changedTable.indexes(),999L);
                 f.cache.schemas(f.business(),ACTIVE).save(new DiscoveredSourceModel("input",f.source().connector(),2,new SourceModel(List.of(discovered,quiet))));
                 var rebuild=new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(f.configuration.artifacts(),f.cache.schemas(f.business(),ACTIVE),
-                        f.cache,stores.consumers(),f.configuration.rebuilds(),f.cache.pipelineRebuilds(f.business(),ACTIVE)),
+                        f.cache,stores.consumers(),f.configuration.rebuilds(),f.cache.pipelineRebuilds(f.business(),ACTIVE), f.configuration.keyMoveWindows()),
                         new PipelinePrivateNoteRetirement(f.configuration.requiredNotes(),f.configuration.rebuilds(),(held,config,purpose,cluster,guard) -> {throw new AssertionError("unchanged source needs no external retirement");}),
                         () -> f.node,ACTIVE,(request,manifest) -> {assertThat(coordinator.hasScope(f.scope)).isFalse();assertThat(oldPhysical.closed).hasValue(1);},TTL,CLOCK);
                 var prepared=rebuild.rebuild(new PipelineConvergencePass(f.configuration.intents().load("flow").orElseThrow(),firstFence,f.cache,ACTIVE),Optional.empty());

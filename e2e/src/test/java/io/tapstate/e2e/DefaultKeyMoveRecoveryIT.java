@@ -4,6 +4,7 @@ import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.IndexOptions;
 import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -145,6 +146,11 @@ class DefaultKeyMoveRecoveryIT {
                         () -> control.pipelineStatus(PIPELINE).toString());
                 assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
 
+                if (explicit) {
+                    verifyBlockedReset(storage, control);
+                    assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
+                }
+
                 String rebuiltId = PIPELINE + "_rebuilt";
                 String rebuiltDatabase = database + "_rebuilt";
                 String rebuiltApplication = application + "-rebuilt";
@@ -170,6 +176,26 @@ class DefaultKeyMoveRecoveryIT {
                 assertThat(targetWrites(targetDatabase, database, rebuiltApplication)).isZero();
                 assertThat(windows.find(new Document("_id", PIPELINE)).first()).isEqualTo(pending);
             }
+        }
+    }
+
+    private static void verifyBlockedReset(PreparedNativeStore storage, ControlPlane control) {
+        var retained = NativePipelineScopes.intent(storage, PIPELINE);
+        assertThat(retained.desired().purgeState()).isFalse();
+        var original = retained.scope();
+        try (var documents = new NativeSrsDocuments(storage)) {
+            var channel = documents.directChannel(PIPELINE, "recovery-mysql", original.stateGeneration());
+            assertThat(channel).isNotNull();
+            var key = channel.get("_id", Document.class);
+            var batches = documents.directBatches(key);
+            assertThat(batches).isNotEmpty();
+            var response = control.sourceRequest("POST", "/api/pipelines/" + PIPELINE + ":stop",
+                    Map.of("purgeState", true), null, 409);
+            assertThat(((Map<?, ?>) JsonReader.parse(response.body())).get("code")).isEqualTo("TS0480043");
+            assertThat(NativePipelineScopes.intent(storage, PIPELINE)).isEqualTo(retained);
+            assertThat(documents.directChannel(PIPELINE, "recovery-mysql", original.stateGeneration())).isEqualTo(channel);
+            assertThat(documents.directBatches(key)).isEqualTo(batches);
+            assertThat(control.pipelineStatus(PIPELINE)).containsEntry("displayState", "STOPPED");
         }
     }
 

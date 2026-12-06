@@ -520,6 +520,9 @@ After the rebuild, use `stop <pipeline-id> --keep-state` for a normal restart.
 row can reuse the old key. Replaying the update against that key could then
 change the later row. Keep the pipeline's state and target available for
 inspection. To stop it explicitly in the CLI, use `stop <pipeline-id> --keep-state`.
+If a reset of that stopped pipeline returns HTTP 409 with `TS0480043`, the
+original stop remains in effect. Tapstate retains the source cursor and pending
+batches so it can check the original write on restart.
 
 On restart, Tapstate checks the original execution's records. For every affected
 source stream, the saved resume position and the durable progress of every

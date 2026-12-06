@@ -443,6 +443,11 @@ final class ThreeLayerStorePort implements StorePort {
                 active();
                 var original = clearing.original();
                 var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
+                // A retained stop has already tried to settle the writers. Reject a known
+                // conflict before recording a purge that would carry into the next start.
+                if (original.desired().filter(intent -> intent.targetState() == PipelineState.STOPPED).isPresent()) {
+                    configuration.keyMoveWindows().requireClear(scope.pipelineId());
+                }
                 var result = configuration.intents().guardedBy(ThreeLayerStorePort.this::active)
                         .compareAndSetClearingStop(scope, original.revision(), desired);
                 return switch (result) {
