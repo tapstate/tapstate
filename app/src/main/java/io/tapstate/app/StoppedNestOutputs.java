@@ -22,7 +22,7 @@ record StoppedNestOutputs(PipelineIntentScope scope, OperatorCoordinatePlan coor
     }
 
     Map<OperatorPlacement, Long> inspect(NativeStoppedTerminalRecheck.Scan scan,
-            BiConsumer<String, NestOutputReplay> visitor) {
+            BiConsumer<String, NestOutputReplay.Stored> visitor) {
         var root = OperatorMapCoordinates.nest(scope, coordinates.nestDatabases().get(step), step,
                 List.of(), OperatorMapCoordinates.NestMap.STATE, null);
         var expected = Set.copyOf(compiled.outputs());
@@ -35,11 +35,12 @@ record StoppedNestOutputs(PipelineIntentScope scope, OperatorCoordinatePlan coor
                     throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
                 }
                 if (!root.equals(placement)) return;
-                var replay = NestOutputReplay.inspectStored(key, bytes, compiled.topology(), step, stages);
+                var stored = NestOutputReplay.readStored(key, bytes, compiled.topology(), step, stages);
+                var replay = stored.replay();
                 if (!expected.equals(replay.targets())) throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
                 replay.positions().forEach((stream, point) ->
                         StoppedWriterCoverage.requireCovered(confirmations.get(stream), point));
-                visitor.accept(key, replay);
+                visitor.accept(key, stored);
             });
             if (!counts.containsKey(root) || !placements.containsAll(counts.keySet())) throw ThreeLayerStorePort.refused();
             return counts;

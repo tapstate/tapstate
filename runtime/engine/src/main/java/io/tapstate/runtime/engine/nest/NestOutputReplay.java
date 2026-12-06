@@ -3,6 +3,7 @@ package io.tapstate.runtime.engine.nest;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.spi.transform.TransformPort;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -24,10 +25,48 @@ public record NestOutputReplay(Optional<Map<String, Object>> image, Map<String, 
     /** Validate the physical root address before a projection can rename or discard its key. */
     public static NestOutputReplay inspectStored(String stateKey, byte[] state, NestTopology topology, String stream,
             List<TransformPort> stages) {
+        return readStored(stateKey, state, topology, stream, stages).replay();
+    }
+
+    public static Stored readStored(String stateKey, byte[] state, NestTopology topology, String stream,
+            List<TransformPort> stages) {
         var vertex = topology.assembler();
         if (!(NestStateMapStore.decodeState(vertex.mapName(), state) instanceof RootAssembly root)
                 || !root.matchesStoredKey(vertex, stateKey)) throw RootMoveAcks.unconfirmed(vertex);
-        return inspect(root, topology, stream, stages);
+        return new Stored(root, vertex, stream, inspect(root, topology, stream, stages));
+    }
+
+    /** A private decode of one original root. Candidate bytes have no authority to replace active state. */
+    public static final class Stored {
+        private final RootAssembly root;
+        private final NestVertex vertex;
+        private final String stream;
+        private final NestOutputReplay replay;
+
+        private Stored(RootAssembly root, NestVertex vertex, String stream, NestOutputReplay replay) {
+            this.root = root;
+            this.vertex = vertex;
+            this.stream = stream;
+            this.replay = replay;
+        }
+
+        public NestOutputReplay replay() { return replay; }
+
+        public byte[] prepare(List<NestBinding.OutputTarget> candidates) {
+            var remaining = new LinkedHashMap<String, String>();
+            for (var target : replay.targets()) {
+                if (remaining.put(target.node(), target.table()) != null) throw RootMoveAcks.unconfirmed(vertex);
+            }
+            var next = new LinkedHashMap<NestBinding.OutputTarget, NestOutputHistory.Last>();
+            for (var target : candidates) {
+                if (!target.table().equals(remaining.remove(target.node()))) throw RootMoveAcks.unconfirmed(vertex);
+                var values = replay.image().map(row -> NestOutputHistory.values(target, stream, row)).orElse(Map.of());
+                next.put(target, new NestOutputHistory.Last(replay.image().isPresent(), values, replay.positions()));
+            }
+            if (!remaining.isEmpty()) throw RootMoveAcks.unconfirmed(vertex);
+            root.outputHistory(new NestOutputHistory(root.outputHistory().version(), next));
+            return StateWaveSize.encode(root);
+        }
     }
 
     public static NestOutputReplay inspect(RootAssembly root, NestTopology topology, String stream,

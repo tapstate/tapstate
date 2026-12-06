@@ -247,17 +247,27 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
 
     Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentSnapshot intent, long epoch,
             java.util.function.BiConsumer<String, io.tapstate.runtime.engine.nest.NestOutputReplay> visitor) {
-        return inspectStoppedNest(intent, epoch, (dag, plan, captured, scan, guard) -> plan.inspect(scan, visitor));
+        return inspectStoppedNest(intent, epoch, (dag, plan, captured, scan, guard) ->
+                plan.inspect(scan, (key, stored) -> visitor.accept(key, stored.replay())));
     }
 
     /** Read-only pairing check. A successful comparison cannot authorize a source handoff. */
     String verifyStoppedNestRows(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate) {
+        return prepareStoppedNestRows(intent, epoch, candidate, null);
+    }
+
+    /**
+     * Stream provisional bytes from the same snapshot used for pairing. The caller must use private staging,
+     * discard the entire attempt on failure and keep it inactive pending source handoff and target exclusion.
+     */
+    String prepareStoppedNestRows(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate,
+            java.util.function.BiConsumer<String, byte[]> staging) {
         var version = io.tapstate.core.model.canonical.CanonicalHash.of(candidate);
         inspectStoppedNest(intent, epoch, (dag, plan, captured, scan, guard) -> {
             var tables = dag.stoppedNestCandidate(plan, captured.models(), candidate);
             return StoppedNestTargets.verify(plan, captured.expanded(), captured.snapshot(),
                     context.getBean(ConnectorProvisioner.class), context.getBean(ValidationMemberResources.Member.class),
-                    tables, scan, guard);
+                    tables, scan, guard, staging);
         });
         if (!version.equals(io.tapstate.core.model.canonical.CanonicalHash.of(candidate))) throw ThreeLayerStorePort.refused();
         return version;

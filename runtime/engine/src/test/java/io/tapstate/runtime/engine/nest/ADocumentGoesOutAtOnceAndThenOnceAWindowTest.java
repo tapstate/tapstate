@@ -215,6 +215,40 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
     }
 
     @Test
+    void stoppedRekeyBuildsEveryDestinationFromOneReleasedImageAndLeavesOriginalReadable() throws Exception {
+        var old = new NestBinding.OutputTarget("names", "people", "old", List.of("name"), List.of());
+        var next = new NestBinding.OutputTarget("names", "people", "new", List.of("customer_id"), List.of());
+        var peer = new NestBinding.OutputTarget("ids", "customers", "id", List.of("customer_id"), List.of());
+        var key = List.of("C1");
+        var address = NestStateKeys.nameOf(key);
+        feed(throttled(0).withOutputTargets(List.of(old, peer)), ROOT_ROWS, customer(1, "C1", "100"));
+        var original = StateWaveSize.encode(store.load(key));
+        var stored = NestOutputReplay.readStored(address, original, TOPOLOGY, "doc", List.of());
+        var wrong = new NestBinding.OutputTarget("names", "other", "new", next.key(), List.of());
+        var missing = new NestBinding.OutputTarget("names", "people", "new", List.of("unknown"), List.of());
+        for (var invalid : List.of(List.of(next), List.of(next, next), List.of(wrong, peer), List.of(peer, missing))) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> stored.prepare(invalid))
+                    .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        }
+        var destinations = List.of(next, peer);
+        var bytes = stored.prepare(destinations);
+        var replay = NestOutputReplay.inspectStored(address, bytes, TOPOLOGY, "doc", List.of());
+        assertThat(replay.targets()).containsExactlyInAnyOrder(next, peer);
+        assertThat(replay.positions()).isEqualTo(stored.replay().positions());
+        assertThat(NestOutputReplay.inspectStored(address, original, TOPOLOGY, "doc", List.of()).targets())
+                .containsExactlyInAnyOrder(old, peer);
+        try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes))) {
+            store.save(key, (RootAssembly) input.readObject());
+        }
+        var deleted = feed(throttled(0).withOutputTargets(destinations), ROOT_ROWS, customerGone(2, "C1")).getFirst();
+        assertThat(deleted.before()).containsExactlyEntriesOf(Map.of("customer_id", "C1"));
+        var gone = NestOutputReplay.readStored(address, StateWaveSize.encode(store.load(key)), TOPOLOGY, "doc", List.of());
+        var reverted = NestOutputReplay.inspectStored(address, gone.prepare(List.of(old, peer)), TOPOLOGY, "doc", List.of());
+        assertThat(reverted.image()).isEmpty();
+        assertThat(reverted.positions().get("customer").order()).isEqualTo(at(2));
+    }
+
+    @Test
     void onlyReleasedDocumentsAdvanceEachTargetKeyAcrossWindowsAndRestarts() throws Exception {
         var byName = new NestBinding.OutputTarget("names", "people", "name-origin",
                 List.of("name"), List.of("customer_id"));

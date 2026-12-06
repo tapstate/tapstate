@@ -796,13 +796,35 @@ class ExplicitTargetKeyIT {
                     .isInstanceOfSatisfying(TapstateException.class, error ->
                             assertThat(error.code()).isEqualTo(io.tapstate.runtime.engine.EngineError.TARGET_KEY_ORDER_UNKNOWN));
             peer.createIndex(new Document("TENANT", 1).append("NUMBER", 1), new IndexOptions().unique(true));
-            assertThat(server.verifyStoppedNestRows(intent, epoch, candidate))
+            var staged = new LinkedHashMap<String, byte[]>();
+            assertThatThrownBy(() -> server.prepareStoppedNestRows(intent, epoch, candidate, (key, bytes) -> {
+                staged.put(key, bytes);
+                throw failure;
+            })).isSameAs(failure);
+            assertThat(staged).hasSize(1);
+            staged.clear();
+            assertThat(server.prepareStoppedNestRows(intent, epoch, candidate,
+                    (key, bytes) -> assertThat(staged.put(key, bytes)).isNull()))
                     .isEqualTo(io.tapstate.core.model.canonical.CanonicalHash.of(candidate));
+            var prepared = replayStoppedRoots(edited, staged);
+            assertThat(prepared.keySet()).isEqualTo(roots.keySet());
+            prepared.forEach((key, replay) -> {
+                var previous = roots.get(key);
+                assertThat(replay.image()).isEqualTo(previous.image());
+                assertThat(replay.rootPresent()).isEqualTo(previous.rootPresent());
+                assertThat(replay.positions()).isEqualTo(previous.positions());
+                assertThat(replay.targets()).hasSize(2).allSatisfy(target -> {
+                    if (target.table().equals("by_id_ORDERS")) {
+                        assertThat(target.key()).containsExactly("TENANT", "NUMBER");
+                        assertThat(previous.targets()).doesNotContain(target);
+                    } else assertThat(previous.targets()).contains(target);
+                });
+            });
             var first = peer.find(new Document("ID", 2)).first();
             var second = peer.find(new Document("ID", 3)).first();
             swapBusinessKeys(peer, first, second);
             try {
-                assertThatThrownBy(() -> server.verifyStoppedNestRows(intent, epoch, candidate))
+                assertThatThrownBy(() -> server.prepareStoppedNestRows(intent, epoch, candidate, (key, bytes) -> {}))
                         .isInstanceOfSatisfying(TapstateException.class, error -> {
                             assertThat(error.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
                             assertThat(error.args()).containsEntry("table", "by_id_ORDERS");
@@ -865,6 +887,10 @@ class ExplicitTargetKeyIT {
 
     private static void verifyStoppedNestOutput(String pipeline, Map<String, byte[]> history,
             MongoCollection<Document> business, MongoCollection<Document> peer) throws Exception {
+        verifyStoppedNestOutput(List.copyOf(replayStoppedRoots(pipeline, history).values()), business, peer);
+    }
+
+    private static Map<String, NestOutputReplay> replayStoppedRoots(String pipeline, Map<String, byte[]> history) {
         var steps = ((PipelineResource) new DslParser().parse(pipeline)).transforms();
         var nest = (TransformBody.Nest) ((Step.Inline) steps.getFirst()).body();
         var topology = NestTopology.compile(PIPELINE, "assembled", nest, alias -> switch (alias) {
@@ -874,16 +900,16 @@ class ExplicitTargetKeyIT {
         });
         var projection = (TransformBody.MapProjection) ((Step.Inline) steps.get(1)).body();
         var filter = (TransformBody.Filter) ((Step.Inline) steps.get(2)).body();
-        var replays = new ArrayList<NestOutputReplay>();
+        var replays = new LinkedHashMap<String, NestOutputReplay>();
         try (var map = StatelessTransforms.map(MapSpec.from(projection));
                 var visible = StatelessTransforms.filter(filter.expr())) {
             for (var state : history.entrySet()) {
                 var replay = NestOutputReplay.inspectStored(state.getKey(), state.getValue(), topology,
                         "assembled", List.of(map, visible));
-                replays.add(replay);
+                replays.put(state.getKey(), replay);
             }
         }
-        verifyStoppedNestOutput(replays, business, peer);
+        return replays;
     }
 
     private static void verifyStoppedNestOutput(List<NestOutputReplay> replays,

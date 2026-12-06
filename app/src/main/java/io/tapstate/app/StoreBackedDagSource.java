@@ -2968,7 +2968,9 @@ final class StoreBackedDagSource implements DagSource {
         return progress;
     }
 
-    Map<String, TargetTable> stoppedNestCandidate(StoppedNestOutputs plan, SourceModelSnapshot models,
+    record StoppedNestCandidate(Map<String, TargetTable> tables, List<NestBinding.OutputTarget> outputs) {}
+
+    StoppedNestCandidate stoppedNestCandidate(StoppedNestOutputs plan, SourceModelSnapshot models,
             PipelineResource candidate) {
         var original = StoredArtifacts.requirePipeline(artifacts(), plan.scope().pipelineId());
         if (!CanonicalHash.of(withoutMatchFields(original)).equals(CanonicalHash.of(withoutMatchFields(candidate)))) {
@@ -2989,7 +2991,9 @@ final class StoreBackedDagSource implements DagSource {
             }
         }
         if (tables.size() != verified.keys().size()) throw ThreeLayerStorePort.refused();
-        return Map.copyOf(tables);
+        var compiled = bindNestOutputs(plan.coordinates().compiledNests(), verified, expanded,
+                owners, ignored -> List.of(), Map.of(), false).get(plan.step());
+        return new StoppedNestCandidate(Map.copyOf(tables), compiled.outputs());
     }
 
     // Only inline writer selections may differ. Preserve routing, transforms, target connections and policies.

@@ -76,7 +76,9 @@ final class StoppedNestTargets implements AutoCloseable {
 
     static Map<OperatorPlacement, Long> verify(StoppedNestOutputs plan, PipelineResource pipeline, ArtifactStore artifacts,
             ConnectorProvisioner connectors, ValidationMemberResources.Member resources,
-            Map<String, TargetTable> candidates, NativeStoppedTerminalRecheck.Scan scan, Runnable guard) {
+            StoreBackedDagSource.StoppedNestCandidate candidate, NativeStoppedTerminalRecheck.Scan scan, Runnable guard,
+            java.util.function.BiConsumer<String, byte[]> staging) {
+        var candidates = candidate.tables();
         var outputs = plan.compiled().outputs();
         if (outputs.isEmpty() || candidates.size() != outputs.size()
                 || outputs.stream().anyMatch(output -> !candidates.containsKey(output.node())
@@ -115,9 +117,12 @@ final class StoppedNestTargets implements AutoCloseable {
                 batch.tables.add(table);
                 table.requireIndexes(guard, resources);
             }
-            var counts = plan.inspect(scan, (key, replay) -> replay.image().ifPresent(image -> {
-                for (var table : batch.tables) table.pairs().accept(image);
-            }));
+            var counts = plan.inspect(scan, (key, stored) -> {
+                stored.replay().image().ifPresent(image -> {
+                    for (var table : batch.tables) table.pairs().accept(image);
+                });
+                if (staging != null) staging.accept(key, stored.prepare(candidate.outputs()));
+            });
             for (var table : batch.tables) table.verify(guard, resources);
             for (var table : batch.tables) table.requireIndexes(guard, resources);
             return counts;
