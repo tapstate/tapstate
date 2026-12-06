@@ -92,28 +92,38 @@ public final class SourceAcknowledgements implements AutoCloseable {
     /** Native capture acknowledgements remain bound to the original epoch and command guard. */
     Subscription follow(io.tapstate.spi.store.SrsChainStore chains, String chainId, long epoch,
             Subscription tail, CaptureHealth health, Runnable requireActive) {
-        return follow(chains, chainId, epoch, tail, health, requireActive, false);
+        return follow(chains, chainId, epoch, tail, health, requireActive, null);
     }
 
     Subscription follow(io.tapstate.spi.store.SrsChainStore chains, String chainId, long epoch,
-            Subscription tail, CaptureHealth health, Runnable requireActive, boolean deferFirstRead) {
+            Subscription tail, CaptureHealth health, Runnable requireActive, io.tapstate.spi.store.SrsChainState opening) {
         Objects.requireNonNull(chains, "chains"); Objects.requireNonNull(requireActive, "requireActive");
         Subscription guarded = new Subscription() {
             @Override public void acknowledge(SourcePosition position) { requireActive.run(); tail.acknowledge(position); }
             @Override public void close() { tail.close(); }
         };
+        var awaiting = new java.util.concurrent.atomic.AtomicReference<>(opening);
         var one = new Followed(chainId, () -> {
             requireActive.run();
             var state = chains.load(chainId).orElseThrow(() -> new io.tapstate.core.common.TapstateException(
                     io.tapstate.spi.store.IoError.SRS_CHECKPOINT_UNPROVEN, java.util.Map.of("chain",chainId),null));
             requireActive.run();
-            if (!chainId.equals(state.miningChainId()) || state.epoch() != epoch || state.checkpoint() == null
-                    || state.checkpoint().position().order().epoch() != epoch) throw new io.tapstate.core.common.TapstateException(
+            if (!chainId.equals(state.miningChainId()) || state.epoch() != epoch) throw new io.tapstate.core.common.TapstateException(
                     io.tapstate.spi.store.IoError.SRS_CHECKPOINT_UNPROVEN,java.util.Map.of("chain",chainId),null);
+            var initial = awaiting.get();
+            if (state.checkpoint() == null || state.checkpoint().position().order().epoch() != epoch) {
+                // The periodic reader can run before the writer's first flush. Never acknowledge its predecessor.
+                if (initial != null && initial.captureId().equals(state.captureId())
+                        && initial.checkpointRevision() == state.checkpointRevision()
+                        && Objects.equals(initial.checkpoint(), state.checkpoint())) return Optional.empty();
+                throw new io.tapstate.core.common.TapstateException(
+                        io.tapstate.spi.store.IoError.SRS_CHECKPOINT_UNPROVEN, java.util.Map.of("chain", chainId), null);
+            }
+            if (initial != null) awaiting.set(null);
             return Optional.of(state.checkpoint().position());
         }, guarded, health, followed);
         followed.add(one);
-        if (!deferFirstRead) one.handOverQuietly();
+        if (opening == null) one.handOverQuietly();
         return one;
     }
 
