@@ -1,0 +1,15 @@
+version: tapstate/v1
+kind: pipeline
+id: copy_shop
+source: [{ id: shop_db, srs: true }]
+settings: { read_mode: snapshot_and_cdc }
+transforms:
+  - { id: numbered, from: orders, type: map, fields: { order_no: "$id" } }
+serve:
+  from: [numbered, customers]
+  sync:
+    - source: tgt_mongo
+      rename: { prefix: live_ }
+      match_fields: [id]
+      match_fields_by_table:
+        live_orders: [order_no]

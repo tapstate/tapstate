@@ -3248,6 +3248,13 @@
     {
       "module": "e2e",
       "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-filtered-order-matches-its-renamed-key/spec.e2e.yml",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A filtered row enters and leaves a renamed match key before source deletion."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/a-join-naming-a-column-its-table-lacks-fails-with-a-code/spec.e2e.yml",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended combination, boundary or failure contract. - assert: { failure_code: TS0360014 }"
@@ -3545,6 +3552,13 @@
       "example": "examples/renamed-parent-keys-keep-expanded-rows-distinct/spec.e2e.yml",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended combination, boundary or failure contract. - cdc: { src_mysql.orders: { delete: { where: { id: 1 } } } }"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/renamed-tables-choose-their-own-match-fields/spec.e2e.yml",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A renamed table overrides a node default that only exists on the other table."
     },
     {
       "module": "e2e",

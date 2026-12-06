@@ -1,0 +1,27 @@
+# Only the renamed orders table lacks id. The override must win before checking the default.
+name: renamed-tables-choose-their-own-match-fields
+setup:
+  databases:
+    shop: { kind: mysql }
+    tgt: { kind: mongo }
+  connectors: [mysql, mongodb]
+  apply: [shop_db.tap.yml, tgt_mongo.tap.yml, pipeline.tap.yml]
+  discover: [shop_db]
+pipeline: pipeline.tap.yml
+seed:
+  shop_db.orders:
+    values:
+      - { id: 7, qty: 3 }
+  shop_db.customers:
+    values:
+      - { id: 7, name: ada }
+steps:
+  - start
+  - await: { doc: { tgt_mongo.live_orders: { where: { order_no: 7 }, expect: { qty: 3 }, absent: [id] } } }
+  - await: { doc: { tgt_mongo.live_customers: { where: { id: 7 }, expect: { name: ada } } } }
+  - cdc: { shop_db.orders: { update: { where: { id: 7 }, set: { qty: 4 } } } }
+  - cdc: { shop_db.customers: { update: { where: { id: 7 }, set: { name: grace } } } }
+  - await: { doc: { tgt_mongo.live_orders: { where: { order_no: 7 }, expect: { qty: 4 } } } }
+  - await: { doc: { tgt_mongo.live_customers: { where: { id: 7 }, expect: { name: grace } } } }
+  - assert: { count: { tgt_mongo.live_customers: 1 } }
+  - assert: { count: { tgt_mongo.live_orders: 1 } }
