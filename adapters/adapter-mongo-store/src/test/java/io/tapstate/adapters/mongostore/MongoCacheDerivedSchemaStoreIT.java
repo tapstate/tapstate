@@ -333,7 +333,14 @@ class MongoCacheDerivedSchemaStoreIT {
                     new Document("$set", new Document("calculation.until", Date.from(Instant.EPOCH)))).getMatchedCount()).isOne();
             assertThat(two.claim("p", 1, id, second, lease)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
             assertThat(one.renew("p", id, first, lease)).isFalse();
-            assertThat(two.renew("p", id, second, lease)).isTrue();
+            var holder = new Document("calculation.attempt", second.toString());
+            var deadline = f.rows().find(holder).first().get("calculation", Document.class).getDate("until");
+            assertThat(two.renew("p", id, second, Duration.ofSeconds(1))).isTrue();
+            assertThat(f.rows().find(holder).first().get("calculation", Document.class).getDate("until"))
+                    .isEqualTo(deadline);
+            assertThat(two.renew("p", id, second, lease.multipliedBy(2))).isTrue();
+            assertThat(f.rows().find(holder).first().get("calculation", Document.class).getDate("until"))
+                    .isAfter(deadline);
             assertThat(one.complete("p", snapshot, first)).isFalse();
             assertThat(one.release("p", id, first)).isFalse();
             assertThat(two.complete("p", snapshot, second)).isTrue();
