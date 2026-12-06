@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Op;
 import io.tapstate.runtime.srs.SrsRingbuffer;
@@ -11,6 +12,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -89,6 +91,67 @@ class KeyMoveRecoveryTest {
         }).when(log).readBatch(eq(ring), longThat(first -> first > 12), anyInt());
         assertThat(KeyMoveRecovery.retire(windows, observed, views, () -> {})).as("trim during scan").isFalse();
         verifyNoInteractions(windows);
+    }
+
+    private static final class StoppedLog {
+        final InMemorySrsLogStore log = new InMemorySrsLogStore();
+        final String ring = SrsRingbuffer.ringName("channel", "orders");
+        final SrsChainStore chains = mock(SrsChainStore.class);
+        final SrsStores stores = new SrsStores(chains, mock(SrsModelStore.class), log, mock(SrsConsumerStore.class));
+        final SrsChainState chain = mock(SrsChainState.class);
+        final SrsModelKey model = new SrsModelKey("channel", "orders", "cache", 3, 1);
+        final SrsConsumerProgress consumer = mock(SrsConsumerProgress.class);
+        final ConsumerOffset cursor = mock(ConsumerOffset.class);
+
+        StoppedLog() {
+            when(chain.miningChainId()).thenReturn("channel");
+            when(chains.load("channel")).thenReturn(java.util.Optional.of(chain));
+            when(consumer.context()).thenReturn(new SrsConsumerContext(new SrsConsumerKey("channel", "flow", "input"), 1));
+            when(consumer.cursor()).thenReturn(cursor);
+        }
+
+        void verify() {
+            KeyMoveRecovery.requireStoppedLogs(stores, List.of(consumer), () -> {});
+        }
+    }
+
+    @Test
+    void stoppedConsumerRequiresTheExactConfirmationAndTheEntireUnreadSuffix() {
+        var f = new StoppedLog();
+        when(f.chain.checkpoint()).thenReturn(new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(3, 19), "end"),
+                Map.of("orders", new SrsTableCheckpoint(f.model, 14))));
+        when(f.cursor.sinkAckedByTable()).thenReturn(Map.of("orders", new ChainPosition(new SourceOrder(3, 12), "t12")));
+        f.log.store(f.ring, 12, record(3, "t12"));
+        f.log.store(f.ring, 14, record(3, "t14"));
+        assertThatThrownBy(f::verify).isInstanceOf(TapstateException.class);
+        f.log.store(f.ring, 13, record(2, "t13"));
+        assertThatThrownBy(f::verify).isInstanceOf(TapstateException.class);
+        f.log.store(f.ring, 13, record(3, "t13"));
+        f.verify();
+        f.log.store(f.ring, 12, record(3, "other"));
+        assertThatThrownBy(f::verify).isInstanceOf(TapstateException.class);
+        f.log.trim(f.ring, 12);
+        f.verify();
+        f.log.trim(f.ring, 13);
+        assertThatThrownBy(f::verify).isInstanceOf(TapstateException.class);
+    }
+
+    @Test
+    void aPinnedSnapshotMustStillHaveSequenceZeroWhenTheFirstChangeHasArrived() {
+        var f = new StoppedLog();
+        var seam = new ChainPosition(SourceOrder.snapshotRow(3), "anchor");
+        when(f.cursor.sinkAckedByTable()).thenReturn(Map.of("orders", seam));
+        when(f.chain.checkpoint()).thenReturn(new SrsCaptureCheckpoint(seam, Map.of("orders", new SrsTableCheckpoint(f.model, -1))));
+        assertThatThrownBy(f::verify).isInstanceOf(TapstateException.class);
+        when(f.consumer.snapshot()).thenReturn(new SrsSnapshotPin(3, "anchor", Map.of("orders", f.model)));
+        f.verify();
+        when(f.chain.checkpoint()).thenReturn(new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(3, 8), "end"),
+                Map.of("orders", new SrsTableCheckpoint(f.model, 0))));
+        assertThatThrownBy(f::verify).isInstanceOf(TapstateException.class);
+        f.log.store(f.ring, 0, record(3, "first"));
+        f.verify();
+        f.log.trim(f.ring, 0);
+        assertThatThrownBy(f::verify).isInstanceOf(TapstateException.class);
     }
 
     private static SrsLogRecord record(long epoch, String token) {

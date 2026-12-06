@@ -288,6 +288,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             var plan = dag.stoppedNestOutputs(scope, captured.expanded(), captured.models(),
                     targets.stream().map(SinkPreparationStore.Snapshot::input).toList(), port.operatorStateStores().defaultDatabase(), coverage);
             var counts = inspection.inspect(dag, plan, captured, scan, guard);
+            if (!coverage.shared().isEmpty()) {
+                var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
+                KeyMoveRecovery.requireStoppedLogs(cache.srs(business, guard), coverage.shared().values(), guard);
+            }
             if (!coverage.equals(StoppedWriterCoverage.capture(cache, scope, claim, captured.inputs(), serve, guard))
                     || !targets.equals(cache.stoppedNestTargets(scope, claim, captured.inputs(), guard))) {
                 throw ThreeLayerStorePort.refused();

@@ -72,19 +72,54 @@ final class KeyMoveRecovery {
         return windows.retire(window, resumable, settled);
     }
 
+    /** Scan each retained suffix only once, against one fixed checkpoint per shared chain. */
+    static void requireStoppedLogs(SrsStores stores, java.util.Collection<SrsConsumerProgress> consumers, Runnable active) {
+        var checkpoints = new HashMap<String, SrsCaptureCheckpoint>();
+        for (var consumer : consumers) {
+            active.run();
+            String chain = consumer.context().key().miningChainId();
+            var checkpoint = checkpoints.computeIfAbsent(chain, id -> {
+                var source = stores.chains().load(id).orElseThrow(ThreeLayerStorePort::refused);
+                if (!id.equals(source.miningChainId()) || source.resumeOverride() != null || source.checkpoint() == null
+                        || source.checkpoint().position().token().isBlank()) throw ThreeLayerStorePort.refused();
+                return source.checkpoint();
+            });
+            for (var entry : consumer.cursor().sinkAckedByTable().entrySet()) {
+                String table = entry.getKey();
+                var end = checkpoint.tables().get(table);
+                var confirmed = entry.getValue();
+                if (end == null || !chain.equals(end.model().miningChainId())
+                        || confirmed.order().epoch() != end.model().captureEpoch()
+                        || confirmed.order().seq() > end.sequence()) throw ThreeLayerStorePort.refused();
+                if (confirmed.order().seq() == SourceOrder.SNAPSHOT_SEQ) {
+                    var pin = consumer.snapshot();
+                    if (pin == null || !end.model().equals(pin.models().get(table))
+                            || !pin.sourcePosition().equals(confirmed.token())) throw ThreeLayerStorePort.refused();
+                }
+                var ring = SrsRingbuffer.ringName(chain, table);
+                if (!replayable(stores.log(), ring, confirmed, end.sequence(), active)) {
+                    throw PipelineKeyMoveWindows.unresolved(consumer.context().key().pipelineId());
+                }
+            }
+        }
+    }
+
     // Both ends have already been tied to the same capture epoch. A checkpoint only proves the
     // high-water mark. Check the original confirmation when retained, then every unread sequence
     // up to that fixed checkpoint. New arrivals do not extend this scan.
     private static boolean replayable(SrsLogStore log, String ring, ChainPosition confirmed, long through,
             Runnable active) {
         var order = confirmed.order();
-        long first = order.seq();
+        // A pinned snapshot precedes ring sequence zero. Its token belongs to the snapshot, not a log entry.
+        long floor = order.seq() == SourceOrder.SNAPSHOT_SEQ ? -1L : order.seq();
+        long first = Math.max(0L, floor);
+        if (through == -1L) return floor == -1L && log.bounds(ring).trimmedThrough() == -1L;
         while (first <= through) {
             active.run();
             int size = (int) Math.min(256L, through - first + 1);
             var batch = log.readBatch(ring, first, size);
             var bounds = batch.bounds();
-            if (bounds.trimmedThrough() > order.seq() || bounds.largestSequence() < through) return false;
+            if (bounds.trimmedThrough() > floor || bounds.largestSequence() < through) return false;
             for (long seq = first; seq < first + size; seq++) {
                 if (seq == bounds.trimmedThrough()) continue;
                 var record = batch.records().get(seq);
