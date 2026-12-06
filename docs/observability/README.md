@@ -501,11 +501,21 @@ check even when the node's default fields stay the same. If any table fails,
 the pipeline keeps its previous capture position and writer progress for all
 tables.
 
-If the original state is still available, stop the pipeline with `--keep-state`, restore
-the previous selection and publish it, then start the pipeline. Check both
-`match_fields` and the override in `match_fields_by_table` for the renamed
-table. Restore the previous rename rules if the set of destination tables
-changed. If the table previously relied on its inferred key, restore that default.
+If startup rejected the edit before capture and you still have the original
+state, stop with `--keep-state`. Restore the previous selection, upstream
+field mappings and destination names. Check both `match_fields` and the
+override in `match_fields_by_table` for the final table. If the table used
+its inferred key, restore that default. Publish and start the pipeline.
+Check that each target applied any deletes that occurred while it was stopped.
+
+An upstream edit can change the meaning of a key while keeping its name.
+For example, a Map can start copying `ALT_NO` into `NUMBER` where it used
+to copy `ORDER_NO`. A delete can then miss the old document, even if another
+target matching on `ID` deletes its copy. If the changed mapping ran and
+the saved position advanced past that delete, restoring the mapping alone
+will not replay it. Stop with `--keep-state`, preserve all targets and
+reconcile each one against the source at a common position. If you cannot
+verify that position, use the independent rebuild below.
 
 After resetting a pipeline that used explicit match fields, removing the fields
 and choosing **keep** could leave rows matched only by the old key. Tapstate
