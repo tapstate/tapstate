@@ -70,23 +70,44 @@ class StoppedKeyPairsTest {
             List<Map<String, Object>> expected, List<Map<String, Object>> actual) {
         try (var pairs = new StoppedKeyPairs("pipeline", target, List.of("number"), model, () -> {}, 1)) {
             expected.forEach(pairs::accept);
-            pairs.verify(new ValidationRowCursor() {
-                int position;
-
-                @Override public Optional<Row> next() {
-                    if (position == actual.size()) return Optional.empty();
-                    int index = position++;
-                    return Optional.of(new Row() {
-                        @Override public long ordinal() { return index; }
-                        @Override public ValidationValues.Row values() {
-                            return ValidationValues.ownRow(actual.get(index), StoppedKeyPairs.LIMITS);
-                        }
-                        @Override public void close() {}
-                    });
-                }
-
-                @Override public void close() {}
-            });
+            pairs.verify(rows(actual));
         }
+    }
+
+    @Test void mixedDocumentIdentityUsesEachRowsDomainEvenWhenTheSampledModelChanges() {
+        var first = fingerprint("object-id", "OBJECT_ID");
+        assertThat(fingerprint("object-id", "STRING(100)")).isEqualTo(first);
+        assertThat(fingerprint("text", "OBJECT_ID")).isNotEqualTo(first);
+    }
+
+    private static byte[] fingerprint(String domain, String sampledType) {
+        var id = new ValidationValues.Typed(domain, sampledType, "codec", "64e001122334455667788990");
+        try (var cursor = new StoppedTargetFingerprint(rows(List.of(Map.of("_id", id))), List.of("_id"))) {
+            try (var row = cursor.next().orElseThrow()) {
+                assertThatThrownBy(cursor::finish).isInstanceOf(TapstateException.class);
+            }
+            assertThat(cursor.next()).isEmpty();
+            return cursor.finish();
+        }
+    }
+
+    private static ValidationRowCursor rows(List<Map<String, Object>> actual) {
+        return new ValidationRowCursor() {
+            int position;
+
+            @Override public Optional<Row> next() {
+                if (position == actual.size()) return Optional.empty();
+                int index = position++;
+                return Optional.of(new Row() {
+                    @Override public long ordinal() { return index; }
+                    @Override public ValidationValues.Row values() {
+                        return ValidationValues.ownRow(actual.get(index), StoppedKeyPairs.LIMITS);
+                    }
+                    @Override public void close() {}
+                });
+            }
+
+            @Override public void close() {}
+        };
     }
 }

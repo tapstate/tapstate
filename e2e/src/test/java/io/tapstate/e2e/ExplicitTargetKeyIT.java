@@ -1002,6 +1002,27 @@ class ExplicitTargetKeyIT {
             })).isSameAs(failure);
             assertThat(staged).hasSize(1);
             staged.clear();
+            // An external writer can replace the document while preserving every business key.
+            var originalPeer = peer.find(new Document("ID", 2)).first();
+            assertThat(originalPeer).isNotNull();
+            // The string and ObjectId have the same printed value but identify different BSON documents.
+            var replacement = new Document(originalPeer).append("_id", originalPeer.getObjectId("_id").toHexString());
+            try {
+                assertThatThrownBy(() -> server.prepareStoppedNestRows(intent, epoch, candidate, (key, bytes) -> {
+                    if (staged.isEmpty()) {
+                        assertThat(peer.deleteOne(new Document("_id", originalPeer.get("_id"))).getDeletedCount()).isOne();
+                        peer.insertOne(replacement);
+                    }
+                    staged.put(key, bytes);
+                })).isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                    assertThat(error.args()).containsEntry("table", "by_id_ORDERS");
+                });
+                assertThat(staged).isNotEmpty();
+            } finally {
+                if (peer.deleteOne(new Document("_id", replacement.get("_id"))).getDeletedCount() == 1) peer.insertOne(originalPeer);
+            }
+            staged.clear();
             try {
                 assertThatThrownBy(() -> server.prepareStoppedNestRows(intent, epoch, candidate, (key, bytes) -> {
                     if (staged.isEmpty()) assertThat(receipts.deleteOne(receiptId).getDeletedCount()).isOne();

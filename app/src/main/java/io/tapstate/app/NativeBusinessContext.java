@@ -249,7 +249,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
 
     Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentSnapshot intent, long epoch,
             java.util.function.BiConsumer<String, io.tapstate.runtime.engine.nest.NestOutputReplay> visitor) {
-        return inspectStoppedNest(intent, epoch, false, (dag, plan, captured, scan, guard) ->
+        return inspectStoppedNest(intent, epoch, null, (dag, plan, captured, scan, guard) ->
                 plan.inspect(scan, (key, stored) -> visitor.accept(key, stored.replay())), null);
     }
 
@@ -271,11 +271,12 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             }
         };
         try (var stage = receiver == null ? null : StoppedNestStaging.open()) {
-            inspectStoppedNest(intent, epoch, true, (dag, plan, captured, scan, guard) -> {
+            var rechecks = new java.util.ArrayList<Runnable>();
+            inspectStoppedNest(intent, epoch, rechecks, (dag, plan, captured, scan, guard) -> {
                 var tables = dag.stoppedNestCandidate(plan, captured.models(), candidate);
                 return StoppedSyncTargets.verify(plan, captured.expanded(), captured.snapshot(),
                         context.getBean(ConnectorProvisioner.class), context.getBean(ValidationMemberResources.Member.class),
-                        tables, scan, guard, stage == null ? null : stage::append);
+                        tables, scan, guard, rechecks, stage == null ? null : stage::append);
             }, stage == null ? null : guard -> {
                 requireVersion.run();
                 stage.deliver(guard, receiver);
@@ -291,8 +292,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     }
 
     private Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentSnapshot intent, long epoch,
-            boolean verifyLogs, StoppedInspection inspection, java.util.function.Consumer<Runnable> afterChecks) {
-        return inspectStoppedSync(intent, epoch, verifyLogs, (dag, captured, targets, coverage, scan, guard) -> {
+            List<Runnable> rechecks, StoppedInspection inspection, java.util.function.Consumer<Runnable> afterChecks) {
+        return inspectStoppedSync(intent, epoch, rechecks, (dag, captured, targets, coverage, scan, guard) -> {
             var plan = dag.stoppedNestOutputs(intent.scope(), captured.expanded(), captured.models(),
                     targets, port.operatorStateStores().defaultDatabase(), coverage);
             return inspection.inspect(dag, plan, captured, scan, guard);
@@ -302,17 +303,18 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     /** The roster is a planning result. A source snapshot and target pairing are still required. */
     List<SinkPreparationStore.Input> stoppedSyncPreparations(PipelineIntentSnapshot intent, long epoch,
             PipelineResource candidate) {
-        return inspectOrdinary(intent, epoch, candidate, false, (plan, captured, guard) -> plan.preparations());
+        return inspectOrdinary(intent, epoch, candidate, null, (plan, captured, guard) -> plan.preparations());
     }
 
     Map<String, Long> compareStoppedSyncRows(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate) {
-        return inspectOrdinary(intent, epoch, candidate, true, (plan, captured, guard) -> {
+        var rechecks = new java.util.ArrayList<Runnable>();
+        return inspectOrdinary(intent, epoch, candidate, rechecks, (plan, captured, guard) -> {
             var counts = new java.util.LinkedHashMap<String, Long>();
             var connectors = context.getBean(ConnectorProvisioner.class);
             var resources = context.getBean(ValidationMemberResources.Member.class);
             for (var stream : plan.streams()) {
                 long count = StoppedSyncTargets.compare(captured.expanded(), captured.snapshot(), connectors,
-                        resources, stream.destinations(), guard, accept -> stream.read(connectors, resources, guard, accept));
+                        resources, stream.destinations(), guard, rechecks, accept -> stream.read(connectors, resources, guard, accept));
                 counts.put(stream.stream(), count);
             }
             return Map.copyOf(counts);
@@ -324,9 +326,9 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     }
 
     private <T> T inspectOrdinary(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate,
-            boolean verifyLogs, OrdinaryInspection<T> inspection) {
+            List<Runnable> rechecks, OrdinaryInspection<T> inspection) {
         var version = io.tapstate.core.model.canonical.CanonicalHash.of(candidate);
-        var result = inspectStoppedSync(intent, epoch, verifyLogs, (dag, captured, targets, coverage, scan, guard) ->
+        var result = inspectStoppedSync(intent, epoch, rechecks, (dag, captured, targets, coverage, scan, guard) ->
                 inspection.inspect(dag.stoppedSyncPlan(intent.scope(), captured.models(), targets, candidate), captured, guard), null);
         if (!version.equals(io.tapstate.core.model.canonical.CanonicalHash.of(candidate))) throw ThreeLayerStorePort.refused();
         return result;
@@ -337,7 +339,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 StoppedWriterCoverage coverage, NativeStoppedTerminalRecheck.Scan scan, Runnable guard);
     }
 
-    private <T> T inspectStoppedSync(PipelineIntentSnapshot intent, long epoch, boolean verifyLogs, SyncInspection<T> inspection,
+    private <T> T inspectStoppedSync(PipelineIntentSnapshot intent, long epoch, List<Runnable> rechecks, SyncInspection<T> inspection,
             java.util.function.Consumer<Runnable> afterChecks) {
         if (!available()) throw StorageRuntime.unavailable();
         var recheck = new NativeStoppedTerminalRecheck(configuration, original.cache(), context.getBean(Engine.class),
@@ -357,7 +359,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             var result = inspection.inspect(dag, captured, targets.stream().map(SinkPreparationStore.Snapshot::input).toList(),
                     coverage, scan, guard);
             java.util.function.BiConsumer<String, String> checkSource = (binding, token) -> {
-                if (!verifyLogs) return;
+                if (rechecks == null) return;
                 guard.run();
                 var source = StoredArtifacts.requireSource(captured.snapshot(), captured.expanded().sourceReference(binding).id());
                 var connector = context.getBean(ConnectorProvisioner.class).resolve(source.connector());
@@ -370,6 +372,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 }
                 guard.run();
             };
+            // Without a delivery step, complete the comparison before the sole source and receipt check.
+            if (afterChecks == null && rechecks != null) rechecks.forEach(Runnable::run);
             Runnable checkDirect = () -> coverage.direct().forEach((binding, state) -> checkSource.accept(binding, state.resumeToken()));
             checkDirect.run();
             Runnable requireRetained = null;
@@ -387,7 +391,9 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             if (afterChecks != null) {
                 requireStopped.run();
                 afterChecks.accept(guard);
-                // Delivery can take as long as the scan. Recheck the original interval without reading it again.
+                // Root delivery can outlive the first target scan.
+                // This detects changed mappings, but cannot exclude writers after the final read.
+                rechecks.forEach(Runnable::run);
                 checkDirect.run();
                 if (requireRetained != null) requireRetained.run();
                 requireReceipts.run();

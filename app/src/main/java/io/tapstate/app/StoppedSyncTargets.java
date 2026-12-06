@@ -9,6 +9,7 @@ import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.validation.ValidationFailureLatch;
+import io.tapstate.core.validation.ValidationKeyBinding;
 import io.tapstate.runtime.engine.SinkTarget;
 import io.tapstate.runtime.engine.validation.ValidationLocalBudget;
 import io.tapstate.spi.sink.DdlPolicy;
@@ -19,7 +20,9 @@ import io.tapstate.spi.sink.WriteMode;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.ConnectionConfig;
 import io.tapstate.spi.store.OperatorPlacement;
+import io.tapstate.spi.store.ValidationRowCursor;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -33,32 +36,53 @@ final class StoppedSyncTargets implements AutoCloseable {
 
     private StoppedSyncTargets() {}
 
-    private record Table(Destination destination, TargetKeyConstraints initial,
-            ConnectionConfig connection, ConnectorRef connector, String hash,
-            PdkValidationReads.Binding binding, StoppedKeyPairs pairs) {
+    private record Table(TargetRead read, StoppedKeyPairs pairs) {}
+
+    // Rechecks retain only the read description and digest, never the sorts or staged rows.
+    private record TargetRead(Destination destination, TargetKeyConstraints initial,
+            ConnectionConfig connection, ConnectorRef connector, String hash, PdkValidationReads.Binding binding,
+            List<ValidationKeyBinding.Component> keys, List<String> fields) {
         @Override public String toString() { return "StoppedSyncTarget[" + destination.previous().node() + "]"; }
 
-        void recheck(String pipeline, Runnable guard, ValidationMemberResources.Member resources) {
-            var current = destination.requireIndexes(connection, connector, guard, resources);
-            if (!initial.equals(current)) {
+        void requireIndexes(String pipeline, Runnable guard, ValidationMemberResources.Member resources) {
+            if (!initial.equals(destination.requireIndexes(connection, connector, guard, resources))) {
                 throw StoreBackedDagSource.unverifiedSelection(pipeline, destination.previous().node(), destination.target().name());
             }
         }
 
-        void verify(Runnable guard, ValidationMemberResources.Member resources) {
+        Runnable verify(String pipeline, Runnable guard, ValidationMemberResources.Member resources, StoppedKeyPairs pairs) {
+            var before = read(guard, resources, pairs::verify);
+            return () -> {
+                var after = read(guard, resources, rows -> {
+                    for (var next = rows.next(); next.isPresent(); next = rows.next()) {
+                        try (var row = next.orElseThrow()) { guard.run(); }
+                    }
+                });
+                if (!Arrays.equals(before, after)) {
+                    throw StoreBackedDagSource.unverifiedSelection(pipeline, destination.previous().node(), destination.target().name());
+                }
+                requireIndexes(pipeline, guard, resources);
+            };
+        }
+
+        private byte[] read(Runnable guard, ValidationMemberResources.Member resources, Consumer<ValidationRowCursor> consume) {
             guard.run();
             var probe = resources.admitRead(false, NativeValidationPdkRows.rowReadBytes(connector));
+            byte[] digest;
             try (probe) {
-                var reader = PdkValidationReads.scan(connection, connector, hash, destination.target().name(), binding, pairs.projection(),
-                        false, guard, probe.queryExecutor(), probe.decodeExecutor(), 2, StoppedKeyPairs.LIMITS);
+                var reader = PdkValidationReads.scanTargetIdentity(connection, connector, hash, destination.target().name(),
+                        binding, keys, guard, probe.queryExecutor(), probe.decodeExecutor(), 2, StoppedKeyPairs.LIMITS);
                 try (reader) {
                     probe.retain(reader, reader.workersExited(), CompletableFuture.allOf(
                             reader.rowsReleased().toCompletableFuture(),
                             PdkValidationReads.cleanupCompleted(reader).toCompletableFuture()));
-                    pairs.verify(reader);
+                    var fingerprint = new StoppedTargetFingerprint(reader, fields);
+                    consume.accept(fingerprint);
+                    digest = fingerprint.finish();
                 }
             }
             probe.released().toCompletableFuture().join();
+            return digest;
         }
     }
 
@@ -75,7 +99,7 @@ final class StoppedSyncTargets implements AutoCloseable {
     static Map<OperatorPlacement, Long> verify(StoppedNestOutputs plan, PipelineResource pipeline, ArtifactStore artifacts,
             ConnectorProvisioner connectors, ValidationMemberResources.Member resources,
             StoreBackedDagSource.StoppedNestCandidate candidate, NativeStoppedTerminalRecheck.Scan scan, Runnable guard,
-            java.util.function.BiConsumer<String, byte[]> staging) {
+            List<Runnable> rechecks, java.util.function.BiConsumer<String, byte[]> staging) {
         var candidates = candidate.tables();
         var outputs = plan.compiled().outputs();
         if (outputs.isEmpty() || candidates.size() != outputs.size()
@@ -86,7 +110,7 @@ final class StoppedSyncTargets implements AutoCloseable {
         var destinations = outputs.stream().map(output -> new Destination(
                 new StoppedKeyPairs.Identity(output.node(), output.table(), output.key(), output.conflicts()),
                 candidates.get(output.node()).target())).toList();
-        return compare(pipeline, artifacts, connectors, resources, destinations, guard, accept ->
+        return compare(pipeline, artifacts, connectors, resources, destinations, guard, rechecks, accept ->
                 plan.candidates(scan, (key, stored) -> {
                     stored.replay().image().ifPresent(accept);
                     if (staging != null) staging.accept(key, candidate.inferred()
@@ -126,7 +150,7 @@ final class StoppedSyncTargets implements AutoCloseable {
 
     static <T> T compare(PipelineResource pipeline, ArtifactStore artifacts, ConnectorProvisioner connectors,
             ValidationMemberResources.Member resources, List<Destination> destinations, Runnable guard,
-            Function<Consumer<Map<String, Object>>, T> readRows) {
+            List<Runnable> rechecks, Function<Consumer<Map<String, Object>>, T> readRows) {
         if (destinations.isEmpty()) throw ThreeLayerStorePort.refused();
         // Expected pairs share a single traversal. Only the current writer needs two additional sorts.
         var budget = new ValidationLocalBudget.Amount((destinations.size() + 2L) * ValidationSortedRows.WORK_BYTES, 1, 0, 0);
@@ -145,7 +169,7 @@ final class StoppedSyncTargets implements AutoCloseable {
                 var proposed = target.writeKey();
                 var facts = destination.requireIndexes(connection, connector, guard, resources);
                 var identity = destination.comparisonIdentity(facts);
-                var fields = StoppedKeyPairs.historyColumns(identity, proposed);
+                var fields = PdkValidationReads.targetIdentityFields(connector, StoppedKeyPairs.historyColumns(identity, proposed));
                 PdkValidationReads.Metadata metadata;
                 var probe = resources.admitRead(false, NativeValidationPdkRows.rowReadBytes(connector));
                 try (probe; var read = PdkValidationReads.inspect(connection, connector, hash, output.table(),
@@ -158,13 +182,16 @@ final class StoppedSyncTargets implements AutoCloseable {
                 probe.released().toCompletableFuture().join();
                 var pairs = new StoppedKeyPairs(pipeline.id(), identity, proposed, metadata.model(), guard,
                         ValidationSortedRows.CHUNK_BYTES / destinations.size());
-                batch.tables.add(new Table(destination, facts, connection, connector, hash, metadata.binding(), pairs));
+                var read = new TargetRead(destination, facts, connection, connector, hash, metadata.binding(), pairs.projection(), fields);
+                batch.tables.add(new Table(read, pairs));
             }
             var result = readRows.apply(image -> {
                 for (var table : batch.tables) table.pairs().accept(image);
             });
-            for (var table : batch.tables) table.verify(guard, resources);
-            for (var table : batch.tables) table.recheck(pipeline.id(), guard, resources);
+            for (var table : batch.tables) {
+                rechecks.add(table.read().verify(pipeline.id(), guard, resources, table.pairs()));
+            }
+            for (var table : batch.tables) table.read().requireIndexes(pipeline.id(), guard, resources);
             return result;
         }
     }
