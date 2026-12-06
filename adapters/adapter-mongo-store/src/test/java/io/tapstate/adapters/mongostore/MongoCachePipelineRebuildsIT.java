@@ -608,6 +608,31 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void firstSelectionAfterAnInferredKeyResetRequiresEveryTargetToClear() {
+        withFixture(f -> {
+            var original = f.domain.sinkPreparations(f.scope, f.advance("flow"), ACTIVE);
+            var inferred = target(f.scope, "orders", OnFullLoad.APPEND, true, List.of());
+            original.prepareTargets(List.of(inferred));
+            original.complete(original.begin(inferred), new SinkPreparationStore.Result(false));
+
+            var reset = resetMatchingTargets(f);
+            var scope = reset.preparation().request().targetScope();
+            var store = f.domain.sinkPreparations(scope, reset.claim(), ACTIVE);
+            assertThat(store.requiresFullReplacement()).isFalse();
+            var selected = target(scope, "orders", OnFullLoad.CLEAR, true, List.of("number"));
+            var append = target(scope, "returns", OnFullLoad.APPEND, true, List.of());
+            var cdc = target(scope, "orders", OnFullLoad.CLEAR, false, List.of("number"));
+            var before = f.snapshot();
+            assertCode(() -> store.prepareTargets(List.of(append, selected)), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+            assertCode(() -> store.prepareTargets(List.of(cdc), List.of()), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+            assertThat(f.snapshot()).isEqualTo(before);
+
+            var clear = target(scope, "returns", OnFullLoad.CLEAR, true, List.of());
+            store.prepareTargets(List.of(selected, clear));
+            assertThat(store.load(selected).phase()).isEqualTo(SinkPreparationStore.Phase.PREPARING);
+        });
+    }
+
     @Test void droppingMatchFieldsRequiresACompletedReplacementEvenAcrossRepeatedResets() {
         withFixture(f -> {
             var original = f.domain.sinkPreparations(f.scope, f.advance("flow"), ACTIVE);

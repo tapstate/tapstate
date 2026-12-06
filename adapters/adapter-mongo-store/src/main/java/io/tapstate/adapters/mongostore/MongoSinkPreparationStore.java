@@ -89,8 +89,12 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         return input.fullLoad() && input.policy() == OnFullLoad.CLEAR;
     }
 
-    private static void requireReplacement(Document marker, List<Input> inputs) {
-        if (!marker.containsKey(REPLACE)) return;
+    private void requireReplacement(Document marker, List<Input> inputs) {
+        // A reset of an inferred-key task has no marker. Its first explicit selection
+        // still needs a clearing snapshot across the whole roster.
+        boolean selectedAfterReset = access.scope.stateGeneration() > 1
+                && inputs.stream().anyMatch(input -> !input.matchFields().isEmpty());
+        if (!selectedAfterReset && !marker.containsKey(REPLACE)) return;
         for (var input : inputs) {
             var key = input.key();
             if (key.purpose() == PipelineNode.Purpose.SYNC && !clearsTarget(input)) throw unverified(key);
