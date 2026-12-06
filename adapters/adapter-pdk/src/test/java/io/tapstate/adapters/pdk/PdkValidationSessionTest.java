@@ -10,12 +10,18 @@ import io.tapstate.core.validation.ValidationValues;
 import io.tapstate.spi.store.ValidationRowCursor;
 import io.tapstate.spi.store.ValidationReadHandle;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -24,6 +30,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import static org.assertj.core.api.Assertions.*;
 
 class PdkValidationSessionTest {
@@ -65,6 +73,7 @@ class PdkValidationSessionTest {
                 import java.util.Map;
                 import java.util.concurrent.CountDownLatch;
                 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
                 import java.util.concurrent.atomic.AtomicInteger;
                 import java.util.concurrent.atomic.AtomicReference;
                 import java.util.function.Consumer;
@@ -737,16 +746,38 @@ class PdkValidationSessionTest {
         }
     }
 
-    @Test void portableMetadataRetainsItsNativeCleanupReceiptAcrossFailure() throws Exception {
+    @ParameterizedTest(name = "worker exits before the error handler: {0}")
+    @ValueSource(booleans = {false, true})
+    void portableMetadataRetainsItsNativeCleanupReceiptAcrossFailure(boolean workerExitsFirst) throws Exception {
         var probe = new Probe("metadata-retry", "stop-retry-twice");
         var connection = new io.tapstate.spi.store.ConnectionConfig("input", "fixture", probe.settings());
-        try (var io = Executors.newSingleThreadExecutor()) {
+        try (var io = metadataQueryExecutor(workerExitsFirst)) {
             var metadata = PdkValidationReads.inspect(connection, hashedArtifact(), "c".repeat(64), "records", List.of("id"),
                     () -> {}, io, decodeIo, LIMITS);
-            assertThatThrownBy(metadata::result).isInstanceOf(TapstateException.class);
+            Throwable readFailure;
+            if (workerExitsFirst) {
+                readFailure = catchThrowable(metadata::result);
+            } else {
+                synchronized (metadataActivityLock(metadata)) {
+                    readFailure = catchThrowable(metadata::result);
+                }
+            }
+            assertThat(readFailure).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(ValidationError.READ_FAILED);
+                assertThat(failure).hasCauseInstanceOf(IllegalStateException.class);
+                assertThat(failure.getCause()).hasMessage("cleanup failed");
+            });
             io.submit(() -> {}).get(3, TimeUnit.SECONDS);
             assertThat(metadata.workersExited().toCompletableFuture()).isCompletedExceptionally();
             assertThat(metadata.cleanupCompleted().toCompletableFuture()).isNotDone();
+            assertThat(probe.stops).hasValue(workerExitsFirst ? 2 : 1);
+
+            if (!workerExitsFirst) {
+                assertThatThrownBy(metadata::close).isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ValidationError.READ_FAILED));
+                assertThat(probe.stops).hasValue(2);
+                assertThat(metadata.cleanupCompleted().toCompletableFuture()).isNotDone();
+            }
             metadata.close();
             metadata.rowsReleased().toCompletableFuture().get(3, TimeUnit.SECONDS);
             metadata.cleanupCompleted().toCompletableFuture().get(3, TimeUnit.SECONDS);
@@ -754,6 +785,44 @@ class PdkValidationSessionTest {
             assertThat(probe.inits).hasValue(1);
             assertThat(probe.queries).hasValue(0);
         }
+    }
+
+    private static ExecutorService metadataQueryExecutor(boolean workerExitsFirst) {
+        if (!workerExitsFirst) return Executors.newSingleThreadExecutor();
+        return new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
+            @Override public void execute(Runnable command) {
+                var completed = new FutureTask<Void>(command, null);
+                super.execute(completed);
+                // The caller cannot observe the failure until the worker's exit callbacks have run.
+                try {
+                    completed.get(3, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                } catch (ExecutionException | TimeoutException failure) {
+                    throw new AssertionError(failure);
+                }
+            }
+        };
+    }
+
+    private static Object metadataActivityLock(PdkValidationReads.MetadataRead metadata) throws ReflectiveOperationException {
+        // Holding the retirement lock delays only the exit callback: the worker still publishes
+        // the native stop failure and the caller still runs the real deferred-read error handler.
+        var wrapper = fieldOfType(metadata, ValidationReadHandle.class);
+        var managedReader = fieldOfType(wrapper, ValidationReadHandle.class);
+        var session = fieldOfType(managedReader, PdkValidationSession.class);
+        var lock = PdkValidationSession.class.getDeclaredField("activityLock");
+        lock.setAccessible(true);
+        return lock.get(session);
+    }
+
+    private static <T> T fieldOfType(Object owner, Class<T> type) throws ReflectiveOperationException {
+        var field = Arrays.stream(owner.getClass().getDeclaredFields())
+                .filter(candidate -> candidate.getType() == type)
+                .findFirst().orElseThrow();
+        field.setAccessible(true);
+        return type.cast(field.get(owner));
     }
 
     @Test void repeatedCleanupFailureCannotBecomeANativeReleaseReceipt() throws Exception {
