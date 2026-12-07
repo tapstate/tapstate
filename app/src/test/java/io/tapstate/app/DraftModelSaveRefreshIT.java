@@ -1225,6 +1225,8 @@ class DraftModelSaveRefreshIT {
         var problems = (Map<?, ?>) ((Map<?, ?>) unknown.get("scriptExits")).get("project");
         var insert = (Map<?, ?>) problems.get("INSERT");
         assertThat(insert.get("diagnostic")).isEqualTo("SYNTAX");
+        assertThat(((Number) insert.get("line")).intValue()).isEqualTo(1);
+        assertThat(((Number) insert.get("column")).intValue()).isEqualTo(19);
         assertThat(insert.get("detail").toString()).contains("line", "column");
     }
 

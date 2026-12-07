@@ -186,14 +186,33 @@ public final class NodeModelDerivation {
             var inputs = resolved.provenInputs();
             var script = scripts != null && step.body() instanceof TransformBody.Js js
                     ? JsStreamModel.derive(step.id(), js.script(), inputs, resolved.evidence(), scripts) : null;
-            var inferred = script == null ? NodeColumns.of(step.id(), step.body(), inputs, join) : script.columns();
-            outputs.put(step.id(), script == null
-                    ? NodeModelEvidence.transform(step.id(), step.body(), inferred, resolved.evidence(), join) : script.evidence());
-            if (!keepRecordedShapes || script == null && resolved.sharedInputs()) return inferred;
+            NodeColumns inferred;
+            NodeModelEvidence model;
+            if (script != null) {
+                inferred = script.columns();
+                model = script.evidence();
+            } else if (keepRecordedShapes && !resolved.sharedInputs()) {
+                try {
+                    inferred = NodeColumns.of(step.id(), step.body(), inputs, join);
+                    model = NodeModelEvidence.transform(step.id(), step.body(), inferred, resolved.evidence(), join);
+                } catch (io.tapstate.core.common.TapstateException refused) {
+                    // Preserve unchanged publish/start recording when unproven JS outputs collide with downstream rules.
+                    inferred = NodeColumns.unknown(step.id() + ": " + refused.code().code());
+                    model = NodeModelEvidence.withScriptHistory(NodeModelEvidence.unknown(), resolved.evidence());
+                }
+            } else {
+                inferred = NodeColumns.of(step.id(), step.body(), inputs, join);
+                model = NodeModelEvidence.transform(step.id(), step.body(), inferred, resolved.evidence(), join);
+            }
+            outputs.put(step.id(), model);
+            if (!keepRecordedShapes) {
+                if (!inferred.known()) differences.put(step.id(), inferred);
+                return inferred;
+            }
+            if (script == null && resolved.sharedInputs()) return inferred;
 
             var recorded = NodeColumns.of(step.id(), step.body(), resolved.inputs(), join);
-            var currentOutput = carried(inferred, inputs);
-            if (!currentOutput.equals(carried(recorded, resolved.inputs()))) differences.put(step.id(), currentOutput);
+            if (!inferred.equals(carried(recorded, resolved.inputs()))) differences.put(step.id(), inferred);
             return recorded;
         }
 
@@ -510,7 +529,8 @@ public final class NodeModelDerivation {
                     continue;
                 }
                 unresolved.remove(step.id());
-                resolvedInputs.put(step.id(), resolved.inputs());
+                resolvedInputs.put(step.id(), evidence != null && !evidence.keepRecordedShapes
+                        ? resolved.provenInputs() : resolved.inputs());
                 JoinPlan join = compiledJoins.get(step.id());
                 // The publication pass also asks for join inputs before it has compiled plans.
                 if (step.body() instanceof TransformBody.Join && join == null) continue;

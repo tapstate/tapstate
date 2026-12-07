@@ -119,11 +119,27 @@ final class DraftModelInputs implements ArtifactStore {
         // Nest describes embedded output properties which the physical root table does not declare.
         var fields = new LinkedHashMap<String, TargetField>();
         table.fields().stream().filter(field -> evidence.scripts().isEmpty() || evidence.fields().containsKey(field.name()))
-                .forEach(field -> fields.put(field.name(), field));
+                .forEach(field -> {
+                    if (!evidence.scripts().isEmpty()) {
+                        var proved = evidence.fields().get(field.name());
+                        boolean keySurvived = !field.primaryKey() || evidence.identities().stream().anyMatch(key ->
+                                key.unavailable() == null
+                                        && key.outputNames().stream().anyMatch(names -> names.contains(field.name())));
+                        if (proved != null && (proved.type() != field.inferredType() || !keySurvived)) {
+                            fields.put(field.name(), new TargetField(field.name(), null, false, proved.type()));
+                            return;
+                        }
+                    }
+                    fields.put(field.name(), field);
+                });
         evidence.fields().forEach((name, field) -> fields.computeIfAbsent(name,
                 ignored -> new TargetField(name, null, false, field.type())));
         model.put("fields", fields.values());
-        model.put("indexes", table.indexes());
+        var indexes = evidence.scripts().isEmpty() ? table.indexes()
+                : table.indexes().stream().filter(index -> fields.keySet().containsAll(index.fields())
+                        && (!index.unique() || evidence.identities().stream().anyMatch(key ->
+                                key.unavailable() == null && key.matches(index.fields())))).toList();
+        model.put("indexes", indexes);
         model.put("fieldEvidence", evidence.fields());
         model.put("candidateKeys", evidence.identities().stream().filter(key -> key.unavailable() == null).toList());
         model.put("unavailableKeys", evidence.identities().stream().filter(key -> key.unavailable() != null).toList());

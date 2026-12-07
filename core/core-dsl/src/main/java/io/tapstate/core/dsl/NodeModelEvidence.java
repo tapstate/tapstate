@@ -1,5 +1,6 @@
 package io.tapstate.core.dsl;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
@@ -20,7 +21,14 @@ import java.util.Objects;
 /** Field provenance and row identity for an authored output. A candidate describes the source domain only. */
 public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> identities, Reason uncertainty,
         Map<String, Map<JsNodeModel.Case, ScriptExit>> scripts) {
-    public record ScriptExit(Integer minEmissions, Integer maxEmissions, JsNodeModel.Diagnostic diagnostic, String detail) {}
+    public record ScriptExit(Integer minEmissions, Integer maxEmissions, JsNodeModel.Diagnostic diagnostic,
+            String detail,
+            @JsonInclude(JsonInclude.Include.NON_NULL) Integer line,
+            @JsonInclude(JsonInclude.Include.NON_NULL) Integer column) {
+        public ScriptExit(Integer minEmissions, Integer maxEmissions, JsNodeModel.Diagnostic diagnostic, String detail) {
+            this(minEmissions, maxEmissions, diagnostic, detail, null, null);
+        }
+    }
 
     public NodeModelEvidence(Map<String, Field> fields, List<Candidate> identities, Reason uncertainty) {
         this(fields, identities, uncertainty, Map.of());
