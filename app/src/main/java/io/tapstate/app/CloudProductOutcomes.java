@@ -4,8 +4,10 @@ import io.tapstate.cloud.sdk.ApiException;
 import io.tapstate.cloud.sdk.api.C2ClusterEventsApi;
 import io.tapstate.cloud.sdk.model.ClusterEventRequest;
 import io.tapstate.core.common.ConnectorErrorDefinitions;
+import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.spi.store.ConnectionTestResult;
+import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.PipelineIntentScope;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
@@ -20,6 +22,7 @@ import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
@@ -31,6 +34,8 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /** Internal occurrence keys are used by the control plane's existing event-center unique index. */
 final class CloudProductOutcomes implements AutoCloseable {
@@ -77,28 +82,49 @@ final class CloudProductOutcomes implements AutoCloseable {
     void connection(ConnectionTestResult result) {
         boolean passed = result.outcome() == ConnectionTestResult.Outcome.PASSED;
         String event = passed ? "data_source_connection_success" : "data_source_connection_failed";
-        String connectorId = result.connectorId().toLowerCase(Locale.ROOT);
-        String connector = switch (connectorId) {
-            case "postgres", "postgresql" -> "postgresql";
-            case "mssql", "sqlserver" -> "sqlserver";
-            case "mongodb", "mongodb-atlas", "oracle", "mysql", "aws-rds-mysql", "mysql-pxc", "db2", "db2i", "dummy" -> connectorId;
-            default -> "other";
-        };
-        String source = switch (connector) {
-            case "mongodb-atlas" -> "mongodb";
-            case "aws-rds-mysql", "mysql-pxc" -> "mysql";
-            case "db2i" -> "db2";
-            case "dummy" -> "other";
-            default -> connector;
-        };
+        String connector = connectorType(result.connectorId());
         var parameters = new LinkedHashMap<String, Object>();
-        parameters.put("source_type", source);
+        parameters.put("source_type", sourceType(connector));
         parameters.put("connector_type", connector);
         if (!passed) {
             parameters.put("error_code", ConnectorErrorDefinitions.TEST_FAILED.code());
             parameters.put("failure_stage", "connection_check");
         }
         submit(event, UUID.randomUUID().toString(), Instant.ofEpochMilli(result.testedAt()), parameters, null);
+    }
+
+    static Map<String, Object> executionSourceDimensions(ConnectorRunBindings bindings) {
+        Set<String> connectors = bindings.effective().stream()
+                .filter(binding -> binding.purpose() == PipelineNode.Purpose.CAPTURE)
+                .map(binding -> connectorType(binding.connectorId()))
+                .collect(Collectors.toUnmodifiableSet());
+        if (connectors.isEmpty()) return Map.of();
+        Set<String> sources = connectors.stream().map(CloudProductOutcomes::sourceType).collect(Collectors.toUnmodifiableSet());
+        return Map.of("source_type", singleOrMixed(sources), "connector_type", singleOrMixed(connectors));
+    }
+
+    private static String singleOrMixed(Set<String> values) {
+        return values.size() == 1 ? values.iterator().next() : "mixed";
+    }
+
+    private static String connectorType(String value) {
+        String connectorId = value.toLowerCase(Locale.ROOT);
+        return switch (connectorId) {
+            case "postgres", "postgresql" -> "postgresql";
+            case "mssql", "sqlserver" -> "sqlserver";
+            case "mongodb", "mongodb-atlas", "oracle", "mysql", "aws-rds-mysql", "mysql-pxc", "db2", "db2i", "dummy" -> connectorId;
+            default -> "other";
+        };
+    }
+
+    private static String sourceType(String connector) {
+        return switch (connector) {
+            case "mongodb-atlas" -> "mongodb";
+            case "aws-rds-mysql", "mysql-pxc" -> "mysql";
+            case "db2i" -> "db2";
+            case "dummy" -> "other";
+            default -> connector;
+        };
     }
 
     void created(PipelineResource pipeline) {
@@ -117,13 +143,19 @@ final class CloudProductOutcomes implements AutoCloseable {
         return transportAllowed ? new PipelineOutcomeReceipts(this, clock) : null;
     }
 
-    void pipeline(String event, PipelineIntentScope scope, long epoch, Instant at, Consumer<Delivery> receipt) {
+    void pipeline(String event, PipelineIntentScope scope, long epoch, Instant at,
+            Supplier<Map<String, Object>> parameters, Consumer<Delivery> receipt) {
         String occurrence = scope.cacheIncarnation() + "/" + scope.bindingVersion() + "/" + scope.stateGeneration()
                 + "/" + epoch + "/" + scope.pipelineId();
-        submit(event, occurrence, at, Map.of(), receipt);
+        submit(event, occurrence, at, parameters, receipt);
     }
 
     private void submit(String event, String occurrence, Instant at, Map<String, Object> params, Consumer<Delivery> receipt) {
+        submit(event, occurrence, at, () -> params, receipt);
+    }
+
+    private void submit(String event, String occurrence, Instant at, Supplier<Map<String, Object>> parameters,
+            Consumer<Delivery> receipt) {
         if (!transportAllowed) return;
         String key = UUID.nameUUIDFromBytes((settings.clusterId() + "/" + event + "/" + occurrence)
                 .getBytes(StandardCharsets.UTF_8)).toString();
@@ -132,7 +164,7 @@ final class CloudProductOutcomes implements AutoCloseable {
                 Delivery delivery = Delivery.RETRYABLE;
                 try {
                     var body = new ClusterEventRequest().type("cluster.product." + event)
-                            .severity(ClusterEventRequest.SeverityEnum.INFO).occurredAt(Date.from(at)).dedupeKey(key).payload(params);
+                            .severity(ClusterEventRequest.SeverityEnum.INFO).occurredAt(Date.from(at)).dedupeKey(key).payload(parameters.get());
                     delivery = deliver(body, receipt != null);
                     if (delivery != Delivery.ACCEPTED) noteLoss(unconfirmed, "unconfirmed", event);
                 } finally {

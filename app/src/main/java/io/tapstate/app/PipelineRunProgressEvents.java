@@ -47,6 +47,10 @@ interface PipelineRunProgressEvents {
 
     default void observeTransitions(PipelineIntentScope scope, ScopedPipelineStateStore store) {}
 
+    default void observeTransitions(PipelineIntentSnapshot intent, ScopedPipelineStateStore store) {
+        observeTransitions(intent.scope(), store);
+    }
+
     default long startRevision(PipelineIntentSnapshot intent) { return 0; }
 
     default void bind(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long startRevision,

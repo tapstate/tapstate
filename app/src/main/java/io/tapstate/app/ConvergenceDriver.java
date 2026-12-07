@@ -582,9 +582,8 @@ final class ConvergenceDriver implements AutoCloseable {
                     localPass = Objects.requireNonNull(actuation.enterPass(snapshot.get().scope()), "local convergence pass");
                     pass = new PipelineConvergencePass(snapshot.get(), permit.claim(),
                             scoped.stores(), scoped.requireActive(), this::expectingPublication);
-                    var scope = pass.scope();
-                    runProgress.observeTransitions(scope, pass.metricState());
-                    actuation.renewalFailure(scope, permit.claim()).ifPresent(pass::renewalFailed);
+                    runProgress.observeTransitions(pass.intent(), pass.metricState());
+                    actuation.renewalFailure(pass.scope(), permit.claim()).ifPresent(pass::renewalFailed);
                 }
             }
             if (!permit.granted()) {

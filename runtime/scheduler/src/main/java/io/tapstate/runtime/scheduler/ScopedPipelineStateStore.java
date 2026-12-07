@@ -24,9 +24,15 @@ public final class ScopedPipelineStateStore implements StateStore {
     private final Runnable requireActive;
     private final AtomicReference<ResumeMetrics.Checkpoint> measured = new AtomicReference<>();
     private Consumer<CheckpointDoc> checkpointListener;
+    private Consumer<CheckpointDoc> checkpointReadListener;
 
     public void onCommittedCheckpoint(Consumer<CheckpointDoc> listener) {
-        checkpointListener = Objects.requireNonNull(listener);
+        observeCheckpoints(listener, listener);
+    }
+
+    public void observeCheckpoints(Consumer<CheckpointDoc> written, Consumer<CheckpointDoc> read) {
+        checkpointListener = Objects.requireNonNull(written);
+        checkpointReadListener = Objects.requireNonNull(read);
     }
 
     private CasOutcome committed(CasOutcome outcome) {
@@ -102,7 +108,7 @@ public final class ScopedPipelineStateStore implements StateStore {
             checkpoint = store.read(pipelineId);
         }
         // A replacement owner can observe a terminal write that committed before its predecessor sent the receipt.
-        if (checkpointListener != null) checkpoint.ifPresent(checkpointListener);
+        if (checkpointReadListener != null) checkpoint.ifPresent(checkpointReadListener);
         return checkpoint;
     }
     @Override public CasOutcome compareAndSwap(String pipelineId,long epoch,String next,Instant at) {

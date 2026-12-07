@@ -1,19 +1,32 @@
 package io.tapstate.app;
 
 import com.hazelcast.core.HazelcastInstance;
+import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.core.model.PipelineNode;
 import io.tapstate.runtime.scheduler.ScopedPipelineStateStore;
+import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
+import io.tapstate.spi.store.PipelineIntentStore;
 import io.tapstate.spi.store.PipelineStoreViews;
+import io.tapstate.spi.store.RequiredNoteOwner;
+import io.tapstate.spi.store.RequiredNoteScope;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -26,9 +39,9 @@ class PipelineOutcomeReceiptsTest {
         var sender = mock(CloudProductOutcomes.class);
         var pending = new ArrayList<Consumer<CloudProductOutcomes.Delivery>>();
         doAnswer(call -> {
-            pending.add(call.getArgument(4));
+            pending.add(call.getArgument(5));
             return null;
-        }).when(sender).pipeline(anyString(), any(), anyLong(), any(), any());
+        }).when(sender).pipeline(anyString(), any(), anyLong(), any(), any(), any());
         var receipts = new PipelineOutcomeReceipts(sender, clock);
         var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
         receipts.terminal(scope, "task_run_failed", 2, at);
@@ -50,7 +63,7 @@ class PipelineOutcomeReceiptsTest {
         receipts.activate(replacement, at.plusSeconds(60));
         receipts.activate(scope, at);
         assertThat(pending).hasSize(4);
-        verify(sender).pipeline(eq("pipeline_activated"), eq(replacement), eq(0L), eq(at.plusSeconds(60)), any());
+        verify(sender).pipeline(eq("pipeline_activated"), eq(replacement), eq(0L), eq(at.plusSeconds(60)), any(), any());
     }
 
     @Test void rereadingMoreThan4096RetainedCheckpointsOnlyResendsTheUnconfirmedOccurrence() {
@@ -64,11 +77,11 @@ class PipelineOutcomeReceiptsTest {
         doAnswer(call -> {
             PipelineIntentScope scope = call.getArgument(1);
             int count = attempts.merge(scope.pipelineId(), 1, Integer::sum);
-            Consumer<CloudProductOutcomes.Delivery> callback = call.getArgument(4);
+            Consumer<CloudProductOutcomes.Delivery> callback = call.getArgument(5);
             callback.accept(scope.pipelineId().equals("p0") && count == 1
                     ? CloudProductOutcomes.Delivery.RETRYABLE : CloudProductOutcomes.Delivery.ACCEPTED);
             return null;
-        }).when(sender).pipeline(anyString(), any(), anyLong(), eq(at), any());
+        }).when(sender).pipeline(anyString(), any(), anyLong(), eq(at), any(), any());
 
         var states = new InMemoryStateStore();
         var views = mock(PipelineStoreViews.class);
@@ -96,5 +109,58 @@ class PipelineOutcomeReceiptsTest {
             assertThat(attempts.remove("p0")).isEqualTo(2);
             assertThat(attempts.values()).hasSize(4096).containsOnly(1);
         }
+    }
+
+    @Test void usesOnlyTheOriginalRunBindingsAndFreezesParametersAcrossDeliveryAttempts() {
+        var at = Instant.now();
+        var now = new AtomicReference<>(at);
+        var clock = mock(Clock.class);
+        when(clock.instant()).thenAnswer(call -> now.get());
+        var source = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var intent = new PipelineIntentSnapshot(source, 4, new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64)));
+        var intents = mock(PipelineIntentStore.class);
+        var bound = new ConnectorRunBindings(source, 4, List.of(
+                connector(source, "documents", PipelineNode.Purpose.CAPTURE, "mongodb-atlas"),
+                connector(source, "warehouse", PipelineNode.Purpose.SYNC, "oracle")), null);
+        when(intents.executionBindings(source)).thenReturn(Optional.of(new PipelineIntentStore.ExecutionBindings(bound, 4)));
+        var member = mock(HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+        var sender = mock(CloudProductOutcomes.class);
+        var store = mock(ScopedPipelineStateStore.class);
+        ArgumentCaptor<Consumer<CheckpointDoc>> checkpointWritten = ArgumentCaptor.captor();
+        ArgumentCaptor<Consumer<CheckpointDoc>> checkpointRead = ArgumentCaptor.captor();
+        ArgumentCaptor<Supplier<Map<String, Object>>> payload = ArgumentCaptor.captor();
+        ArgumentCaptor<Consumer<CloudProductOutcomes.Delivery>> delivery = ArgumentCaptor.captor();
+
+        try (var publisher = new NativePipelineRunProgressPublisher(mock(), mock(), intents, () -> {}, member, mock())
+                .withOutcomes(new PipelineOutcomeReceipts(sender, clock))) {
+            publisher.observeTransitions(intent, store);
+            verify(store).observeCheckpoints(checkpointWritten.capture(), checkpointRead.capture());
+            var terminal = new CheckpointDoc("orders", StateJson.of(PipelineState.COMPLETED), 8, at);
+            checkpointWritten.getValue().accept(terminal);
+            verify(sender).pipeline(eq("task_run_success"), eq(source), eq(8L), eq(at), payload.capture(), delivery.capture());
+            var dimensions = payload.getValue().get();
+            assertThat(dimensions).containsExactlyInAnyOrderEntriesOf(Map.of("source_type", "mongodb", "connector_type", "mongodb-atlas"));
+
+            delivery.getValue().accept(CloudProductOutcomes.Delivery.RETRYABLE);
+            now.set(at.plusSeconds(30));
+            when(intents.executionBindings(source)).thenReturn(Optional.of(new PipelineIntentStore.ExecutionBindings(bound, 5)));
+            checkpointRead.getValue().accept(terminal);
+            verify(sender, times(2)).pipeline(eq("task_run_success"), eq(source), eq(8L), eq(at), payload.capture(), any());
+            assertThat(payload.getValue().get()).isEqualTo(dimensions);
+            verify(intents).executionBindings(source);
+
+            checkpointWritten.getValue().accept(new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 9, at));
+            verify(sender).pipeline(eq("task_run_failed"), eq(source), eq(9L), eq(at), payload.capture(), any());
+            assertThat(payload.getValue().get()).isEmpty();
+        }
+    }
+
+    private static ConnectorRunBindings.Binding connector(PipelineIntentScope scope, String node,
+            PipelineNode.Purpose purpose, String connectorId) {
+        var owner = RequiredNoteOwner.forNode(scope.bindingVersion(), new PipelineNode(scope.pipelineId(), node),
+                purpose, scope.stateGeneration());
+        return new ConnectorRunBindings.Binding(node, purpose, connectorId, "1", "a".repeat(64),
+                new RequiredNoteScope(owner, 1), null, null);
     }
 }

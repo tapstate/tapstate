@@ -14,6 +14,7 @@ import io.tapstate.runtime.engine.Engine;
 import io.tapstate.runtime.scheduler.ScopedPipelineStateStore;
 import io.tapstate.runtime.srs.ChangeStreamReadyObserver;
 import io.tapstate.spi.store.CacheBusinessScope;
+import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
@@ -25,6 +26,7 @@ import io.tapstate.spi.store.WorkloadOwner;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -33,6 +35,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -90,14 +93,38 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     }
 
     @Override public void observeTransitions(PipelineIntentScope pipeline, ScopedPipelineStateStore store) {
-        if (outcomes != null) store.onCommittedCheckpoint(checkpoint -> reportTerminal(pipeline, checkpoint));
+        if (outcomes != null) store.onCommittedCheckpoint(checkpoint -> reportTerminal(pipeline, checkpoint, Map::of));
     }
 
-    private void reportTerminal(PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
+    @Override public void observeTransitions(PipelineIntentSnapshot intent, ScopedPipelineStateStore store) {
+        if (outcomes == null) return;
+        // A read can replay a previous run's checkpoint after a new intent was accepted.
+        Supplier<Map<String, Object>> parameters = () -> sourceDimensionsFor(intent);
+        store.observeCheckpoints(checkpoint -> reportTerminal(intent.scope(), checkpoint, parameters),
+                checkpoint -> reportTerminal(intent.scope(), checkpoint, Map::of));
+    }
+
+    private void reportTerminal(PipelineIntentScope pipeline, CheckpointDoc checkpoint, Supplier<Map<String, Object>> parameters) {
         switch (StateJson.parse(checkpoint.stateJson())) {
-            case COMPLETED -> outcomes.terminal(pipeline, "task_run_success", checkpoint.epoch(), checkpoint.touchTime());
-            case FAILED -> outcomes.terminal(pipeline, "task_run_failed", checkpoint.epoch(), checkpoint.touchTime());
+            case COMPLETED -> outcomes.terminal(pipeline, "task_run_success", checkpoint.epoch(), checkpoint.touchTime(), parameters);
+            case FAILED -> outcomes.terminal(pipeline, "task_run_failed", checkpoint.epoch(), checkpoint.touchTime(), parameters);
             default -> { }
+        }
+    }
+
+    private Map<String, Object> sourceDimensionsFor(PipelineIntentSnapshot intent) {
+        try {
+            return intents.executionBindings(intent.scope())
+                    .filter(current -> current.intentRevision() == intent.intentRevision())
+                    .map(PipelineIntentStore.ExecutionBindings::bindings)
+                    .filter(bindings -> bindings.scope().equals(intent.scope()))
+                    .filter(bindings -> bindings.handoff() == null
+                            || bindings.handoff().phase() == ConnectorRunBindings.Phase.PUBLISHED)
+                    .map(CloudProductOutcomes::executionSourceDimensions)
+                    .orElseGet(Map::of);
+        } catch (RuntimeException unavailable) {
+            LOG.debug("Could not verify connection types for task analytics");
+            return Map.of();
         }
     }
 
