@@ -9,6 +9,7 @@ import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.dsl.DslException;
 import io.tapstate.core.dsl.DslError;
 import io.tapstate.core.dsl.DslParser;
@@ -26,6 +27,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /** Application service for durable draft CAS, preview compilation, and atomic publication. */
@@ -44,6 +46,19 @@ public final class PipelineDraftService {
     private final AuditGate auditGate;
     private final ApplyService validation;
     private final ArtifactQueryService artifacts;
+    private Supplier<FirstPublicationAttempt> firstPublication = () -> null;
+
+    public interface FirstPublicationAttempt {
+        enum Phase { REQUEST_VALIDATION, ARTIFACT_WRITE }
+
+        void created(PipelineResource definition);
+        void failed(TapstateErrorCode code, Phase phase, PipelineResource definition);
+    }
+
+    public PipelineDraftService onFirstPublicationAttempt(Supplier<FirstPublicationAttempt> observer) {
+        firstPublication = Objects.requireNonNull(observer);
+        return this;
+    }
 
     public PipelineDraftService(PipelineDraftStore store) {
         this(store, new PipelineDraftCompiler(), new CanonicalWriter(), Clock.systemUTC(), null, null, null);
@@ -356,14 +371,25 @@ public final class PipelineDraftService {
         if (draft == null) {
             return new PublishResult(PipelineDraftMutation.NOT_FOUND, null, null);
         }
+        boolean creating = draft.baseArtifactHash() == null;
+        var attempt = creating ? firstPublication.get() : null;
         if (draft.revision() != expectedDraftRevision) {
-            return new PublishResult(PipelineDraftMutation.REVISION_CONFLICT, null, null);
+            return publicationRefusal(PipelineDraftMutation.REVISION_CONFLICT, attempt,
+                    FirstPublicationAttempt.Phase.REQUEST_VALIDATION, null);
         }
         if (expectedArtifactHash != null && !Objects.equals(expectedArtifactHash, draft.baseArtifactHash())) {
-            return new PublishResult(PipelineDraftMutation.ARTIFACT_CONFLICT, null, null);
+            return publicationRefusal(PipelineDraftMutation.ARTIFACT_CONFLICT, attempt,
+                    FirstPublicationAttempt.Phase.REQUEST_VALIDATION, null);
         }
-        PipelineResource candidate = compile(pipelineId, draft);
-        var planned = validation == null ? null : validation.captureDraftPublication(updatedBy, candidate);
+        PipelineResource candidate;
+        ApplyService.DraftPublicationPlan planned;
+        try {
+            candidate = compile(pipelineId, draft);
+            planned = validation == null ? null : validation.captureDraftPublication(updatedBy, candidate);
+        } catch (TapstateException refusal) {
+            if (attempt != null) attempt.failed(refusal.code(), FirstPublicationAttempt.Phase.REQUEST_VALIDATION, null);
+            throw refusal;
+        }
         ApplyPlan plan = planned == null ? null : planned.plan();
         PipelineResource artifact = plan == null ? candidate
                 : (PipelineResource) plan.artifacts().getFirst().resource();
@@ -373,13 +399,23 @@ public final class PipelineDraftService {
                 Instant.now(clock), updatedBy, plan == null ? java.util.Map.of() : plan.workspacePreconditions());
         var written = store.publishWithGeneration(publication);
         PipelineDraftMutation outcome = written.mutation();
-        if (validation != null && outcome == PipelineDraftMutation.PUBLISHED && publication.expectedArtifactHash() == null) {
+        if (outcome != PipelineDraftMutation.PUBLISHED) {
+            return publicationRefusal(outcome, attempt, FirstPublicationAttempt.Phase.ARTIFACT_WRITE, artifact);
+        }
+        if (attempt != null) {
+            attempt.created(artifact);
+        } else if (creating && validation != null) {
             validation.publishedNewPipeline(artifact);
         }
-        List<ValidationDiagnostic> warnings = outcome == PipelineDraftMutation.PUBLISHED && planned != null
-                ? validation.refreshPublishedPipeline(pipelineId, planned.inputs(), written.stateGeneration()) : List.of();
-        return new PublishResult(outcome, outcome == PipelineDraftMutation.PUBLISHED ? artifact : null,
-                outcome == PipelineDraftMutation.PUBLISHED ? artifactHash : null, warnings);
+        List<ValidationDiagnostic> warnings = planned == null ? List.of()
+                : validation.refreshPublishedPipeline(pipelineId, planned.inputs(), written.stateGeneration());
+        return new PublishResult(outcome, artifact, artifactHash, warnings);
+    }
+
+    private static PublishResult publicationRefusal(PipelineDraftMutation outcome, FirstPublicationAttempt attempt,
+            FirstPublicationAttempt.Phase phase, PipelineResource definition) {
+        if (attempt != null) attempt.failed(PipelineDraftError.forRefusal(outcome), phase, definition);
+        return new PublishResult(outcome, null, null);
     }
 
     private PipelineResource compile(String pipelineId, PipelineDraft draft) {

@@ -3,6 +3,9 @@ package io.tapstate.control.core;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.canonical.CanonicalWriter;
+import io.tapstate.core.common.TapstateErrorCode;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftStore;
@@ -353,6 +356,69 @@ class PipelineDraftServiceTest {
                 .isEqualTo(PipelineDraftMutation.REVISION_CONFLICT);
         assertThat(service.publish("orders", 6, "stale-hash", "alice").mutation())
                 .isEqualTo(PipelineDraftMutation.ARTIFACT_CONFLICT);
+    }
+
+    @Test
+    void observesFirstPublicationStartsAndConfirmedResultsWithoutCountingUpdates() {
+        var events = new ArrayList<String>();
+        var publications = new MemoryDraftStore() {
+            private boolean refuseWrite = true;
+
+            @Override public PipelineDraftMutation publish(PipelineDraft.Publication publication) {
+                events.add("write");
+                if (refuseWrite) {
+                    refuseWrite = false;
+                    return PipelineDraftMutation.ARTIFACT_CONFLICT;
+                }
+                return super.publish(publication);
+            }
+        };
+        publications.seed(draft(6, "alice", null, null, null, NOW, NOW));
+        var observed = new PipelineDraftService(publications).onFirstPublicationAttempt(() -> {
+            events.add("start");
+            return new PipelineDraftService.FirstPublicationAttempt() {
+                @Override public void created(PipelineResource definition) {
+                    events.add("created " + definition.id());
+                }
+
+                @Override public void failed(TapstateErrorCode code, Phase phase, PipelineResource definition) {
+                    events.add(phase + " " + code.code());
+                }
+            };
+        });
+
+        assertThat(observed.publish("orders", 5, null, "alice").mutation()).isEqualTo(PipelineDraftMutation.REVISION_CONFLICT);
+        assertThat(observed.publish("orders", 6, null, "alice").mutation()).isEqualTo(PipelineDraftMutation.ARTIFACT_CONFLICT);
+        var created = observed.publish("orders", 6, null, "alice");
+        assertThat(created.mutation()).isEqualTo(PipelineDraftMutation.PUBLISHED);
+        publications.seed(draft(7, "alice", created.artifactHash(), 6L, created.artifactHash(), NOW, NOW));
+        assertThat(observed.publish("orders", 7, created.artifactHash(), "alice").mutation()).isEqualTo(PipelineDraftMutation.PUBLISHED);
+
+        assertThat(events).containsExactly("start", "REQUEST_VALIDATION " + PipelineDraftError.REVISION_CONFLICT.code(),
+                "start", "write", "ARTIFACT_WRITE " + PipelineDraftError.ARTIFACT_CONFLICT.code(),
+                "start", "write", "created orders", "write");
+    }
+
+    @Test
+    void doesNotReportAnUncertainCommitAsAFailedCreation() {
+        var uncertain = new TapstateException(IoError.PIPELINE_COMMIT_OUTCOME_UNKNOWN, Map.of("pipeline", "orders"), null);
+        var publications = new MemoryDraftStore() {
+            @Override public PipelineDraftMutation publish(PipelineDraft.Publication publication) {
+                throw uncertain;
+            }
+        };
+        publications.seed(draft(6, "alice", null, null, null, NOW, NOW));
+        var observed = new PipelineDraftService(publications).onFirstPublicationAttempt(() -> new PipelineDraftService.FirstPublicationAttempt() {
+            @Override public void created(PipelineResource definition) {
+                throw new AssertionError("unconfirmed creation sent a success event");
+            }
+
+            @Override public void failed(TapstateErrorCode code, Phase phase, PipelineResource definition) {
+                throw new AssertionError("unconfirmed creation sent a failure event");
+            }
+        });
+
+        assertThatThrownBy(() -> observed.publish("orders", 6, null, "alice")).isSameAs(uncertain);
     }
 
     @Test

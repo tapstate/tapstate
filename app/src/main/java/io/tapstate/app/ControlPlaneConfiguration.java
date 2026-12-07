@@ -839,7 +839,9 @@ class ControlPlaneConfiguration {
     @Bean
     PipelineDraftService pipelineDraftService(
             StorePort storePort, ArtifactQueryService artifacts, AuditGate auditGate, ApplyService applyService) {
-        return new PipelineDraftService(storePort.drafts(), artifacts, auditGate, applyService);
+        var service = new PipelineDraftService(storePort.drafts(), artifacts, auditGate, applyService);
+        return cloudProductOutcomes == null ? service
+                : service.onFirstPublicationAttempt(cloudProductOutcomes::beginPipelineCreation);
     }
 
     @Bean

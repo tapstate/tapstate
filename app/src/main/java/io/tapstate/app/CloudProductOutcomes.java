@@ -3,8 +3,10 @@ package io.tapstate.app;
 import io.tapstate.cloud.sdk.ApiException;
 import io.tapstate.cloud.sdk.api.C2ClusterEventsApi;
 import io.tapstate.cloud.sdk.model.ClusterEventRequest;
+import io.tapstate.control.core.PipelineDraftService.FirstPublicationAttempt;
 import io.tapstate.core.common.ConnectorErrorDefinitions;
 import io.tapstate.core.common.ProductErrorModule;
+import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.spi.store.ConnectionTestResult;
@@ -146,15 +148,51 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     void created(PipelineResource pipeline) {
-        String type = "draft";
+        submit("pipeline_created", UUID.randomUUID().toString(), clock.instant(), Map.of("pipeline_type", pipelineType(pipeline)), null);
+    }
+
+    private static String pipelineType(PipelineResource pipeline) {
         if (pipeline.view() != null && pipeline.serve() != null) {
-            type = "view_and_serve";
-        } else if (pipeline.view() != null) {
-            type = "view";
-        } else if (pipeline.serve() != null) {
-            type = "serve";
+            return "view_and_serve";
         }
-        submit("pipeline_created", UUID.randomUUID().toString(), clock.instant(), Map.of("pipeline_type", type), null);
+        if (pipeline.view() != null) return "view";
+        return pipeline.serve() != null ? "serve" : "draft";
+    }
+
+    FirstPublicationAttempt beginPipelineCreation() {
+        if (!transportAllowed) return null;
+        var attempt = new ProductAttempt();
+        submit("pipeline_create_start", attempt.id, attempt.startedAt, attempt.parameters("draft"), null);
+        return new FirstPublicationAttempt() {
+            @Override public void created(PipelineResource definition) {
+                submit("pipeline_created", attempt.id, clock.instant(), attempt.parameters(pipelineType(definition)), null);
+            }
+
+            @Override public void failed(TapstateErrorCode code, Phase phase, PipelineResource definition) {
+                var parameters = attempt.parameters(definition == null ? "draft" : pipelineType(definition));
+                if (ProductErrorModule.isRegistered(code.code())) parameters.put("error_code", code.code());
+                parameters.put("failure_stage", phase.name().toLowerCase(Locale.ROOT));
+                parameters.put("error_category", phase == Phase.REQUEST_VALIDATION ? "configuration" : "creation");
+                parameters.put("duration_ms", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - attempt.startedNanos));
+                submit("pipeline_create_failed", attempt.id, clock.instant(), parameters, null);
+            }
+        };
+    }
+
+    private final class ProductAttempt {
+        private final String operationId = UUID.randomUUID().toString();
+        private final String id = UUID.randomUUID().toString();
+        private final Instant startedAt = clock.instant();
+        private final long startedNanos = System.nanoTime();
+
+        Map<String, Object> parameters(String pipelineType) {
+            var params = new LinkedHashMap<String, Object>();
+            params.put("operation_id", operationId);
+            params.put("attempt_id", id);
+            params.put("retry_count", 0);
+            params.put("pipeline_type", pipelineType);
+            return params;
+        }
     }
 
     PipelineOutcomeReceipts pipelineReceipts() {

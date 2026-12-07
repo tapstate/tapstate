@@ -246,15 +246,7 @@ class PipelineDraftController {
                 || outcome == PipelineDraftMutation.DELETED || outcome == PipelineDraftMutation.PUBLISHED) {
             return;
         }
-        PipelineDraftError error = switch (outcome) {
-            case NOT_FOUND -> PipelineDraftError.NOT_FOUND;
-            case ALREADY_EXISTS -> PipelineDraftError.ALREADY_EXISTS;
-            case REVISION_CONFLICT -> PipelineDraftError.REVISION_CONFLICT;
-            case MODE_CONFLICT -> PipelineDraftError.MODE_CONFLICT;
-            case ARTIFACT_CONFLICT -> PipelineDraftError.ARTIFACT_CONFLICT;
-            default -> throw new IllegalStateException("unexpected draft mutation: " + outcome);
-        };
-        throw error(error, id);
+        throw error(PipelineDraftError.forRefusal(outcome), id);
     }
 
     private static TapstateException error(PipelineDraftError error, String id) {

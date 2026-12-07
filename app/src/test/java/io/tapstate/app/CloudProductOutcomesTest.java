@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hazelcast.core.HazelcastInstance;
 import com.sun.net.httpserver.HttpServer;
+import io.tapstate.control.core.PipelineDraftError;
+import io.tapstate.control.core.PipelineDraftService.FirstPublicationAttempt;
 import io.tapstate.core.common.ConnectorErrorDefinitions;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
@@ -187,6 +189,50 @@ class CloudProductOutcomesTest {
             log.detachAppender(captured);
             server.stop(0);
         }
+    }
+
+    @Test void pairsPipelineCreationStartsWithConfirmedResultsWithoutProductIdentifiers() throws Exception {
+        var json = new ObjectMapper();
+        var requests = new CopyOnWriteArrayList<JsonNode>();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/api/clusters/012345678901234567890123/events", exchange -> {
+            try (exchange) {
+                var body = json.readTree(exchange.getRequestBody());
+                requests.add(body);
+                var reply = json.writeValueAsBytes(validReceipt(body));
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, reply.length);
+                exchange.getResponseBody().write(reply);
+            }
+        });
+        var settings = CloudRuntimeSettings.resolve(start(server));
+        try {
+            try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 8, Clock.systemUTC())) {
+                outcomes.beginPipelineCreation().failed(PipelineDraftError.ARTIFACT_CONFLICT,
+                        FirstPublicationAttempt.Phase.ARTIFACT_WRITE, PIPELINE);
+                outcomes.beginPipelineCreation().created(PIPELINE);
+            }
+            assertThat(requests).extracting(event -> event.path("type").asText()).containsExactly(
+                    "cluster.product.pipeline_create_start", "cluster.product.pipeline_create_failed",
+                    "cluster.product.pipeline_create_start", "cluster.product.pipeline_created");
+            var failed = requests.get(1).path("payload");
+            var succeeded = requests.get(3).path("payload");
+            for (int index : List.of(0, 2)) {
+                var start = requests.get(index).path("payload");
+                var terminal = requests.get(index + 1).path("payload");
+                assertThat(start.get("operation_id")).isEqualTo(terminal.get("operation_id"));
+                assertThat(start.get("attempt_id")).isEqualTo(terminal.get("attempt_id"));
+                assertThat(start.get("attempt_id")).isNotEqualTo(start.get("operation_id"));
+                assertThat(start.path("retry_count").asInt(-1)).isZero();
+                assertThat(terminal.path("retry_count").asInt(-1)).isZero();
+                assertThat(terminal.toString()).doesNotContain("private-", "test-token", settings.clusterId());
+            }
+            assertThat(failed.get("attempt_id")).isNotEqualTo(succeeded.get("attempt_id"));
+            assertThat(failed.path("error_code").asText()).isEqualTo(PipelineDraftError.ARTIFACT_CONFLICT.code());
+            assertThat(failed.path("failure_stage").asText()).isEqualTo("artifact_write");
+            assertThat(failed.path("duration_ms").asLong(-1)).isNotNegative();
+            assertThat(succeeded.path("pipeline_type").asText()).isEqualTo("view");
+        } finally { server.stop(0); }
     }
 
     @ParameterizedTest
