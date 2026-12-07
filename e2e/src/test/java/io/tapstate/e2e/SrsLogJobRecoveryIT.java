@@ -293,11 +293,19 @@ class SrsLogJobRecoveryIT {
         }
 
         ControlPlane configure(ServerHandle process, Map<String, String> tableSources) {
+            return configure(process, tableSources, false);
+        }
+
+        ControlPlane configure(ServerHandle process, Map<String, String> tableSources, boolean preImage) {
             for (String table : TABLES) source.getCollection(table).insertOne(row(1, "snapshot"));
             var control = new ControlPlane(process.baseUrl());
             storage.loginAndAwaitBusiness(control);
             control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
             selection(TABLES);
+            if (preImage) {
+                workspace.computeIfPresent("input.tap.yml",
+                        (file, yaml) -> yaml.replace("isUri: true", "isUri: true, preImage: true"));
+            }
             var peerSources = Set.copyOf(tableSources.values());
             for (String peer : peerSources) workspace.put(peer + ".tap.yml", workspace.get("input.tap.yml")
                     .replace("id: " + SOURCE, "id: " + peer));
@@ -319,7 +327,9 @@ class SrsLogJobRecoveryIT {
                       sync: [{ source: log_recovery_output }]
                     """.formatted(pipeline(table), tableSources.getOrDefault(table, SOURCE), table));
             control.apply(workspace);
-            var schemaConfig = Map.<String, Object>of("uri", inputUri, "database", source.getName());
+            var schemaConfig = preImage
+                    ? Map.<String, Object>of("uri", inputUri, "database", source.getName(), "preImage", true)
+                    : Map.<String, Object>of("uri", inputUri, "database", source.getName());
             control.discoverSchema(SOURCE, "mongodb", schemaConfig);
             for (String peer : peerSources) control.discoverSchema(peer, "mongodb", schemaConfig);
             for (String table : TABLES) control.lifecycle(pipeline(table), LifecycleVerb.START);

@@ -9,6 +9,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.tapstate.core.common.SourceErrorDefinitions;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.runtime.srs.CaptureError;
+import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.testsupport.DockerGate;
 import java.net.http.HttpResponse;
 import java.time.Duration;
@@ -17,6 +19,7 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import org.bson.Document;
 import org.junit.jupiter.api.Test;
 
 class SrsSourceShutdownRecoveryIT {
@@ -243,6 +246,53 @@ class SrsSourceShutdownRecoveryIT {
                     () -> fixture.marks(chain, a, 4).isEmpty(), () -> fixture.documents.chain(chain).toJson());
             assertThat(fixture.documents.sourceReadOffset(chain)).isEqualTo(lastSourceToken);
             assertThat(fixture.sequence(chain, a)).isEqualTo(heldAck);
+        }
+    }
+
+    @Test
+    void aLegacyZeroTimestampExpiresAndTheAffectedCopyKeepsItsAck() {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        try (var fixture = new SrsLogJobRecoveryIT.Fixture();
+                var process = Tiers.REAL_PROCESS.launch(fixture.storage)) {
+            var control = fixture.configure(process);
+            String chain = fixture.warm(control);
+            String copy = pipeline(A);
+            control.lifecycle(copy, LifecycleVerb.PAUSE);
+            Await.until("the affected Copy to pause at its last successful target write", WAIT,
+                    () -> control.state(copy).filter(PipelineState.PAUSED::equals).isPresent(),
+                    () -> control.state(copy).toString());
+            long heldAck = fixture.sequence(chain, A);
+            fixture.writeMixedBatch(3, 2);
+            var legacy = Await.answered("the next two markers to be durable before seeding legacy BSON", WAIT, () -> {
+                var first = fixture.marks(chain, A, 3);
+                return first.size() == 1 && fixture.marks(chain, A, 4).size() == 1
+                        ? java.util.Optional.of(first.getFirst()) : java.util.Optional.empty();
+            });
+            long expired = SrsLogJobRecoveryIT.logSequence(legacy);
+            assertThat(expired).isEqualTo(heldAck + 1);
+            assertThat(legacy.getLong("ts")).isPositive();
+            assertThat(fixture.events.updateOne(new Document("_id", legacy.get("_id")),
+                    new Document("$set", new Document("ts", 0L))).getModifiedCount()).isOne();
+            String ring = SrsRingbuffer.ringName(chain, A);
+            var bounds = fixture.cache.getCollection("srs_log_bounds");
+            var ringKey = new Document("_id", "srs-log-bounds:" + ring);
+            Await.until("retention maintenance to trim the zero-time marker despite the lagging ACK", WAIT,
+                    () -> fixture.marks(chain, A, 3).isEmpty()
+                            && bounds.find(ringKey).first().getLong("trimmedThrough") == expired,
+                    () -> String.valueOf(bounds.find(ringKey).first()));
+            assertThat(fixture.marks(chain, A, 4)).singleElement()
+                    .satisfies(next -> assertThat(SrsLogJobRecoveryIT.logSequence(next)).isEqualTo(expired + 1));
+            assertThat(fixture.sequence(chain, A)).isEqualTo(heldAck);
+
+            control.lifecycle(copy, LifecycleVerb.RESUME);
+            String code = CaptureError.SRS_RESUME_WINDOW_EXPIRED.code();
+            Await.until("the original consumer to report expiry at the same ACK", WAIT,
+                    () -> control.failureCode(copy).filter(code::equals).isPresent() && control.logs(copy).contains(code),
+                    () -> control.failure(copy) + " " + control.logs(copy));
+            assertThat(fixture.sequence(chain, A)).isEqualTo(heldAck);
+            assertThat(fixture.target.getCollection(A).countDocuments(
+                    new Document("oid", new Document("$in", java.util.List.of(3, 4))))).isZero();
         }
     }
 

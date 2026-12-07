@@ -170,6 +170,15 @@ class SrsReplicaCatchUpRecoveryIT {
 
     @Test
     void discoveredMongoKeyReplaysAssignmentsAndPreservesUntouchedFieldsAfterRestart() throws Exception {
+        verifyAssignmentsAfterRestart(false);
+    }
+
+    @Test
+    void mongoPreImagesKeepRapidAssignmentsDistinctThroughColdReplay() throws Exception {
+        verifyAssignmentsAfterRestart(true);
+    }
+
+    private void verifyAssignmentsAfterRestart(boolean preImage) throws Exception {
         DockerGate.require();
         RealConnectorGate.require("mongodb");
         try (var f = new SrsLogJobRecoveryIT.Fixture()) {
@@ -178,12 +187,18 @@ class SrsReplicaCatchUpRecoveryIT {
             long firstUpdate;
             long lastUpdate;
             Document cut;
+            if (preImage) {
+                for (String table : List.of(A, B)) {
+                    f.source.runCommand(new Document("create", table)
+                            .append("changeStreamPreAndPostImages", new Document("enabled", true)));
+                }
+            }
             var input = f.source.getCollection(A);
             input.insertOne(row(id, "initial").append("oid", id).append("nullable", "supplied")
                     .append("untouched", "keep").append("rank", 1).append("retired", "remove-me")
                     .append("nested", new Document("retired", "also-remove").append("keep", "keep")));
             try (var process = f.debuggableProcess()) {
-                var control = f.configure(process);
+                var control = f.configure(process, Map.of(), preImage);
                 chain = f.warm(control);
                 Await.until("the original Copy to deliver the row before opening the replica", WAIT,
                         () -> f.target.getCollection(A).countDocuments(new Document("oid", id)) == 1,
@@ -239,6 +254,16 @@ class SrsReplicaCatchUpRecoveryIT {
                     lastUpdate = SrsLogJobRecoveryIT.logSequence(removal);
                     assertThat(rapidName).isEqualTo(firstUpdate + 1);
                     assertThat(rapidRank).isEqualTo(rapidName + 1);
+                    if (preImage) {
+                        var updates = f.events.find(new Document("_id.ring", SrsRingbuffer.ringName(chain, A))
+                                .append("_id.seq", new Document("$in", List.of(rapidName, rapidRank))))
+                                .sort(new Document("_id.seq", 1)).into(new ArrayList<>());
+                        assertThat(updates).hasSize(2);
+                        assertThat(updates.get(0).get("before", Document.class)).containsEntry("name", "confirmed")
+                                .containsEntry("rank", 1L);
+                        assertThat(updates.get(1).get("before", Document.class)).containsEntry("name", "rapid")
+                                .containsEntry("rank", 1L);
+                    }
                     assertThat(nullUpdate).isEqualTo(rapidRank + 1);
                     assertThat(lastUpdate).isEqualTo(nullUpdate + 1);
                     Await.until("the source checkpoint to cover the queued assignments and removal", WAIT,
@@ -287,6 +312,80 @@ class SrsReplicaCatchUpRecoveryIT {
                         .isEqualTo(sourceRow.get("rank", Number.class).longValue());
                 assertThat(targetRow).doesNotContainKey("retired")
                         .containsEntry("nested", sourceRow.get("nested"));
+            }
+        }
+    }
+
+    @Test
+    void coldReplayStopsAtAnUnprovedReplacementWithoutAdvancingReplicaAck() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mongodb");
+        try (var f = new SrsLogJobRecoveryIT.Fixture()) {
+            int id = 23;
+            var input = f.source.getCollection(A);
+            input.insertOne(row(id, "before").append("oid", id));
+            String capture;
+            String chain;
+            long unprovedSequence;
+            Document cut;
+            try (var process = f.debuggableProcess()) {
+                var control = f.configure(process);
+                chain = f.warm(control);
+                capture = f.documents.chain(chain).getString("captureId");
+                enable(control, A, capture);
+                Await.until("the replica to confirm the snapshot row", WAIT, () -> {
+                    var current = replicaControl(f, A);
+                    return current != null && "READY".equals(current.getString("phase"));
+                }, () -> String.valueOf(replicaControl(f, A)));
+
+                var vm = process.attachDebugger();
+                var replay = arm(vm, "replay", null);
+                var held = await(vm, replay, System.nanoTime() + WAIT.toNanos()).events();
+                try {
+                    replay.disable();
+                    cut = replicaControl(f, A);
+                    assertThat(cut).containsEntry("write", null);
+                    assertThat(input.replaceOne(new Document("_id", id), row(id, "replacement").append("oid", id))
+                            .getModifiedCount()).isOne();
+                    var filter = new Document("_id.ring", SrsRingbuffer.ringName(chain, A))
+                            .append("op", "u").append("after._id", id).append("after.name", "replacement");
+                    var event = Await.answered("the original PDK replacement to enter the durable log", WAIT,
+                            () -> java.util.Optional.ofNullable(f.events.find(filter).first()));
+                    assertThat(event.get("rowDelta")).isNull();
+                    unprovedSequence = SrsLogJobRecoveryIT.logSequence(event);
+                    assertThat(unprovedSequence).isEqualTo(cut.getLong("acknowledgedThrough") + 1);
+                    Await.until("the capture to durably confirm the unproved replacement", WAIT,
+                            () -> SrsLogJobRecoveryIT.frontier(f.checkpoint(chain), A) >= unprovedSequence,
+                            () -> f.checkpoint(chain).toJson());
+                    process.kill();
+                } finally {
+                    if (process.isAlive()) held.resume();
+                }
+            }
+
+            assertThat(replicaControl(f, A)).isEqualTo(cut);
+            try (var process = Tiers.REAL_PROCESS.launch(f.storage)) {
+                var control = new ControlPlane(process.baseUrl());
+                f.storage.loginAndAwaitBusiness(control);
+                var failed = Await.answered("the cold reader to reject the unproved replacement", WAIT, () -> {
+                    var status = control.srsDetails(SOURCE, suffix(A, capture));
+                    return "FAILED".equals(status.get("state"))
+                            ? java.util.Optional.of(status) : java.util.Optional.empty();
+                });
+                var diagnostic = (Map<?, ?>) failed.get("failure");
+                assertThat(diagnostic.get("code")).isEqualTo("TS0480065");
+                var parameters = (Map<?, ?>) diagnostic.get("params");
+                assertThat(parameters.get("sequence")).isEqualTo(Long.toString(unprovedSequence));
+                assertThat(replicaControl(f, A)).containsEntry("generation", cut.getLong("generation"))
+                        .containsEntry("collection", cut.getString("collection"))
+                        .containsEntry("acknowledgedThrough", cut.getLong("acknowledgedThrough"));
+                assertThat(f.cache.getCollection(cut.getString("collection")).find(new Document("_id", id)).first())
+                        .containsEntry("name", "before");
+                Await.until("the independent Copy to apply and acknowledge the same replacement", WAIT,
+                        () -> f.sequence(chain, A) >= unprovedSequence
+                                && f.target.getCollection(A).countDocuments(
+                                        new Document("oid", id).append("name", "replacement")) == 1,
+                        () -> f.confirmed(chain) + " " + control.failure(SrsLogJobRecoveryIT.pipeline(A)));
             }
         }
     }
