@@ -788,8 +788,12 @@ final class StoreBackedDagSource implements DagSource {
                     var original = declaredOutputColumns(base, originModel.columns());
                     var streamModels = edit.evidenceStreams(inputs.stages, originFingerprint, logical, restored);
                     var derived = streamModels.inputs(stream,
-                            new NodeModelDerivation.StreamOutput(original, originModel.evidence()), terminal);
-                    throwResolutionFailures(derived.resolutionFailures());
+                            new NodeModelDerivation.StreamOutput(original, originModel.evidence()),
+                            new FromClause.Flow(edit.activeReferences(branch.outputs(), path.carriers())));
+                    // Missing sibling tables in a shared flow are reported independently in unresolved.
+                    throwResolutionFailures(derived.resolutionFailures().stream()
+                            .filter(failure -> failure.kind() != NodeModelDerivation.ResolutionFailureKind.SOURCE_TABLE_NOT_DISCOVERED)
+                            .toList());
                     var produced = derived.merged();
                     if (produced == null) throw previewRefused("stream output schema unavailable");
                     var target = targetAfterSteps(base, direct == null, original, produced.columns());
@@ -1741,7 +1745,9 @@ final class StoreBackedDagSource implements DagSource {
             } catch (TapstateException unavailable) {
                 // A transient read failure must reach the worker retry loop, not become a
                 // durable model diagnostic for a draft whose inputs have not changed.
-                if (failures == null || editTerminal != null && unavailable.code() == IoError.STORE_UNAVAILABLE) throw unavailable;
+                if (failures == null || editTerminal != null && DraftModelPlanner.isTransientStoreFailure(unavailable)) {
+                    throw unavailable;
+                }
                 failures.computeIfAbsent(binding, ignored -> new ArrayList<>()).add(unavailable);
             }
         }

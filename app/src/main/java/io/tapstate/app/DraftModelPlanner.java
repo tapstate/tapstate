@@ -101,7 +101,7 @@ final class DraftModelPlanner {
         return DraftTableModels.withSummaries(result);
     }
 
-    private static boolean isTransientStoreFailure(TapstateException failure) {
+    static boolean isTransientStoreFailure(TapstateException failure) {
         var code = failure.code();
         return code == IoError.STORE_UNAVAILABLE
                 || code == IoError.STORE_UNAUTHORIZED

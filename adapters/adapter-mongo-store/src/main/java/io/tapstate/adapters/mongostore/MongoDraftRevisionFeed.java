@@ -44,10 +44,10 @@ final class MongoDraftRevisionFeed implements RevisionFeed {
         scanSession = StoreIo.call(() -> client.startSession(
                 ClientSessionOptions.builder().causallyConsistent(true).build()));
         try {
-            StoreIo.call(() -> client.getDatabase(collection.getNamespace().getDatabaseName())
+            Document ping = StoreIo.call(() -> client.getDatabase(collection.getNamespace().getDatabaseName())
                     .withReadPreference(ReadPreference.primary())
                     .runCommand(scanSession, new Document("ping", 1)));
-            startAt = scanSession.getOperationTime();
+            startAt = ping.get("operationTime") instanceof BsonTimestamp timestamp ? timestamp : null;
             var watch = drafts.watch(List.of(new Document("$project", projection)))
                     .batchSize(PAGE_SIZE).maxAwaitTime(timing.awaitMillis(), TimeUnit.MILLISECONDS);
             if (startAt != null) watch.startAtOperationTime(startAt);

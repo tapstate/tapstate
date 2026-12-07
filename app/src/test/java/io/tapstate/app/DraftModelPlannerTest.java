@@ -94,15 +94,78 @@ class DraftModelPlannerTest {
         });
 
         // A transient store failure must still propagate so background refresh retries.
-        var failingSchemas = Mockito.mock(SchemaStore.class);
-        Mockito.when(failingSchemas.get("people")).thenThrow(
-                new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "down"), null));
-        var unavailableStore = Mockito.mock(StorePort.class);
-        Mockito.when(unavailableStore.artifacts()).thenReturn(store.artifacts());
-        Mockito.when(unavailableStore.schemas()).thenReturn(failingSchemas);
-        assertThatThrownBy(() -> new DraftModelPlanner(unavailableStore).plan(draft, Set.of("healthyTarget")))
-                .isInstanceOfSatisfying(TapstateException.class,
-                        error -> assertThat(error.code()).isEqualTo(IoError.STORE_UNAVAILABLE));
+        for (IoError transientError : List.of(
+                IoError.STORE_UNAVAILABLE,
+                IoError.STORE_UNAUTHORIZED,
+                IoError.STORE_QUOTA_EXCEEDED,
+                IoError.SCHEMA_READ_CONTENTION,
+                IoError.CACHE_AUTH_FENCED,
+                IoError.CACHE_BUSINESS_FENCED)) {
+            var failingSchemas = Mockito.mock(SchemaStore.class);
+            Mockito.when(failingSchemas.get("people")).thenThrow(
+                    new TapstateException(transientError, Map.of("detail", "transient"), null));
+            var unavailableStore = Mockito.mock(StorePort.class);
+            Mockito.when(unavailableStore.artifacts()).thenReturn(store.artifacts());
+            Mockito.when(unavailableStore.schemas()).thenReturn(failingSchemas);
+            assertThatThrownBy(() -> new DraftModelPlanner(unavailableStore).plan(draft, Set.of("healthyTarget")))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(transientError));
+        }
+    }
+
+    @Test
+    void missingTableOnSameSourceNodeDoesNotFailDiscoveredSiblingModel() {
+        var store = new InMemoryStorePort();
+        store.artifacts().save(new SourceResource("crm", null, "mysql", Map.of("host", "test"), SourceMode.CDC,
+                List.of(TableRef.literal("orders"), TableRef.literal("missing")), null, null));
+        store.schemas().save(new DiscoveredSourceModel("crm", "mysql", 1, new SourceModel(List.of(
+                new SourceTable("orders", List.of(new SourceField("id", "bigint", TapstateType.INT64)), List.of("id"), List.of())))));
+
+        // Both direct source->target and source->filter->target must isolate crm.missing from crm.orders.
+        var directGraph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("src", "source", "crm", null, Map.of("tables", List.of("orders", "missing")), Map.of()),
+                new PipelineDraft.Node("tgt", "target", null, null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("e1", "src", "tgt")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        var directDraft = new PipelineDraft("sync_direct", 1, 1, PipelineDraft.Mode.DAG, "sync_direct", null, directGraph,
+                null, null, null, null, Instant.EPOCH, Instant.EPOCH.plusSeconds(1), "author");
+        var directPlanned = new DraftModelPlanner(store).plan(directDraft, Set.of("tgt"));
+
+        assertThat(directPlanned).anySatisfy(plan -> {
+            assertThat(plan.output().node()).isEqualTo("tgt");
+            assertThat(plan.output().table()).isEqualTo("orders");
+            assertThat(plan.diagnostic()).isNull();
+            assertThat(plan.deriveJson()).isNotNull();
+            assertThat(plan.deriveJson().get()).contains("\"id\"");
+        });
+        assertThat(directPlanned).anySatisfy(plan -> {
+            assertThat(plan.output().node()).isEqualTo("tgt");
+            assertThat(plan.output().table()).isNull();
+            assertThat(plan.diagnostic()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED.code());
+        });
+
+        var filteredGraph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("src", "source", "crm", null, Map.of("tables", List.of("orders", "missing")), Map.of()),
+                new PipelineDraft.Node("flt", "filter", null, null, Map.of("expr", "id > 0"), Map.of()),
+                new PipelineDraft.Node("tgt", "target", null, null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("e1", "src", "flt"), new PipelineDraft.Edge("e2", "flt", "tgt")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        var filteredDraft = new PipelineDraft("sync_filtered", 1, 1, PipelineDraft.Mode.DAG, "sync_filtered", null, filteredGraph,
+                null, null, null, null, Instant.EPOCH, Instant.EPOCH.plusSeconds(1), "author");
+        var filteredPlanned = new DraftModelPlanner(store).plan(filteredDraft, Set.of("tgt"));
+
+        assertThat(filteredPlanned).anySatisfy(plan -> {
+            assertThat(plan.output().node()).isEqualTo("tgt");
+            assertThat(plan.output().table()).isEqualTo("orders");
+            assertThat(plan.diagnostic()).isNull();
+            assertThat(plan.deriveJson()).isNotNull();
+            assertThat(plan.deriveJson().get()).contains("\"id\"");
+        });
+        assertThat(filteredPlanned).anySatisfy(plan -> {
+            assertThat(plan.output().node()).isEqualTo("tgt");
+            assertThat(plan.output().table()).isNull();
+            assertThat(plan.diagnostic()).isEqualTo(ActuationError.SOURCE_TABLE_NOT_DISCOVERED.code());
+        });
     }
 
     @Test
