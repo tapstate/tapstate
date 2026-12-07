@@ -118,7 +118,7 @@ class DefaultKeyMoveRecoveryIT {
                         .retainingConnectorDirectory();
                 var targetClient = MongoClients.create(profileTarget ? faultServer.uriForThisHost(database) : externalUri);
                 AutoCloseable cleanup = () -> {
-                    if (externalUri != null) targetClient.getDatabase(database).drop();
+                    if (externalUri != null) ExplicitTargetKeyIT.dropDatabaseOrCollections(targetClient, database);
                 };
                 var configClient = MongoClients.create(storage.configurationUri());
                 var cacheClient = MongoClients.create(storage.cacheUri())) {

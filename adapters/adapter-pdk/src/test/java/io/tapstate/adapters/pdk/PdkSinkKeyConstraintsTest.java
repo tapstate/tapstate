@@ -302,6 +302,89 @@ class PdkSinkKeyConstraintsTest {
         }
     }
 
+    @Test
+    void fallsBackWhenServerRejectsListCatalogWithAtlasOrAuthorizationError(@TempDir Path directory) throws Throwable {
+        var fallbackRows = catalog(Map.of(), List.of(
+                index("_id_", Map.of("_id", 1), Map.of()),
+                index("owner_1", Map.of("owner", 1), Map.of("unique", true))));
+        var expectedSettings = Map.<String, Object>of("isUri", true, "uri", "mongodb://example.invalid/orders_db");
+        List<Throwable> restrictedFailures = List.of(
+                new CodedServerFailure(8000, "$listCatalog is not allowed or the syntax is incorrect"),
+                new CodedServerFailure(13, "not authorized on orders_db to execute command"),
+                new CodedServerFailure(40324, "Unrecognized pipeline stage name: '$listCatalog'"),
+                new RuntimeException("Command failed with error 8000 (AtlasError): '$listCatalog is not allowed'"));
+        try (var connector = PdkConnector.open("mongodb-atlas", IdentityConnectorFixture.ref(directory), expectedSettings)) {
+            for (Throwable failure : restrictedFailures) {
+                var calls = new ArrayList<String>();
+                connector.functions().supportExecuteCommandFunction((context, command, out) ->
+                        out.accept(new ExecuteResult<>().error(failure)));
+                MongoCatalogFallback fallback = (settings, table) -> {
+                    assertThat(settings).isEqualTo(expectedSettings);
+                    calls.add(table);
+                    return fallbackRows.stream().<Map<Object, Object>>map(LinkedHashMap::new).toList();
+                };
+                var rows = PdkSinkKeyConstraints.readCatalog(connector, TARGET.name(), fallback);
+                var proof = PdkSinkKeyConstraints.mongo(rows, TARGET);
+                assertThat(calls).containsExactly("orders");
+                assertThat(proof.provesTableWideUniqueness()).isTrue();
+                assertThat(proof.uniqueKeys()).containsExactly(List.of("_id"), List.of("owner"));
+            }
+        }
+    }
+
+    @Test
+    void doesNotInvokeFallbackOnTransientFailuresOrCodedFencingErrors(@TempDir Path directory) {
+        var transientErrors = List.<Throwable>of(
+                new IllegalStateException("socket reset while reading reply"),
+                new io.tapstate.core.common.TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                        Map.of("connector", "mongodb-atlas", "table", "orders", "detail", "fenced"), null));
+        try (var connector = PdkConnector.open("mongodb-atlas", IdentityConnectorFixture.ref(directory), Map.of())) {
+            for (Throwable error : transientErrors) {
+                var invoked = new java.util.concurrent.atomic.AtomicBoolean();
+                connector.functions().supportExecuteCommandFunction((context, command, out) ->
+                        out.accept(new ExecuteResult<>().error(error)));
+                MongoCatalogFallback fallback = (settings, table) -> {
+                    invoked.set(true);
+                    return List.of();
+                };
+                assertThatThrownBy(() -> PdkSinkKeyConstraints.readCatalog(connector, TARGET.name(), fallback))
+                        .isSameAs(error);
+                assertThat(invoked.get()).isFalse();
+            }
+        }
+    }
+
+    @Test
+    void emptyOrRestrictedFallbackCatalogFailsClosed(@TempDir Path directory) throws Throwable {
+        try (var connector = PdkConnector.open("mongodb-atlas", IdentityConnectorFixture.ref(directory), Map.of())) {
+            connector.functions().supportExecuteCommandFunction((context, command, out) ->
+                    out.accept(new ExecuteResult<>().error(new CodedServerFailure(8000, "$listCatalog is not allowed"))));
+            var empty = PdkSinkKeyConstraints.readCatalog(connector, TARGET.name(), (settings, table) -> List.of());
+            assertThat(PdkSinkKeyConstraints.mongo(empty, TARGET).exactScalarEquality()).isFalse();
+
+            var shardedRow = new LinkedHashMap<Object, Object>(Map.of(
+                    "shardFieldType", "object",
+                    "metadata", Map.of("options", Map.of(), "indexes", List.of(
+                            index("_id_", Map.of("_id", 1), Map.of()),
+                            index("owner_1", Map.of("owner", 1), Map.of("unique", true))))));
+            var sharded = PdkSinkKeyConstraints.readCatalog(connector, TARGET.name(), (settings, table) -> List.of(shardedRow));
+            assertThat(PdkSinkKeyConstraints.mongo(sharded, TARGET).provesTableWideUniqueness()).isFalse();
+        }
+    }
+
+    private static final class CodedServerFailure extends RuntimeException {
+        private final int errorCode;
+
+        private CodedServerFailure(int errorCode, String message) {
+            super(message);
+            this.errorCode = errorCode;
+        }
+
+        public int getErrorCode() {
+            return errorCode;
+        }
+    }
+
     private static Map<String, Object> index(String name, Map<String, Object> fields, Map<String, Object> extra) {
         var spec = new LinkedHashMap<String, Object>(extra);
         spec.put("name", name);

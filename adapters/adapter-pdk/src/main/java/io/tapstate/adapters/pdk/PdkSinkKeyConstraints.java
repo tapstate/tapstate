@@ -56,6 +56,14 @@ final class PdkSinkKeyConstraints {
     static Set<String> checkExisting(PdkConnector connector, Map<String, TargetTable> targets,
             Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks,
             PdkSinkPreparations preparations, boolean previouslyVerified) throws Throwable {
+        return checkExisting(connector, targets, checks, preparations, previouslyVerified, null);
+    }
+
+    /** Check all selected existing collections before preparation can clear or index any collection. */
+    static Set<String> checkExisting(PdkConnector connector, Map<String, TargetTable> targets,
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks,
+            PdkSinkPreparations preparations, boolean previouslyVerified,
+            MongoCatalogFallback fallback) throws Throwable {
         Set<String> missing = new HashSet<>();
         for (String stream : checks.keySet()) {
             var target = targets.get(stream);
@@ -85,13 +93,19 @@ final class PdkSinkKeyConstraints {
                     Map.of("connector", connector.connectorId(), "table", lost.iterator().next(),
                             "detail", "previously prepared target collection is missing"), null);
         }
-        checkCatalogs(connector, targets, checks, table -> !missing.contains(table));
+        checkCatalogs(connector, targets, checks, table -> !missing.contains(table), fallback);
         return Set.copyOf(missing);
     }
 
     static void checkCatalogs(PdkConnector connector, Map<String, TargetTable> targets,
             Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks,
             java.util.function.Predicate<String> include) throws Throwable {
+        checkCatalogs(connector, targets, checks, include, null);
+    }
+
+    static void checkCatalogs(PdkConnector connector, Map<String, TargetTable> targets,
+            Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks,
+            java.util.function.Predicate<String> include, MongoCatalogFallback fallback) throws Throwable {
         var catalogs = new java.util.HashMap<String, List<Map<Object, Object>>>();
         for (var entry : checks.entrySet()) {
             var target = targets.get(entry.getKey());
@@ -99,7 +113,7 @@ final class PdkSinkKeyConstraints {
             var rows = catalogs.get(target.name());
             if (rows == null) {
                 connector.requireActive();
-                rows = readCatalog(connector, target.name());
+                rows = readCatalog(connector, target.name(), fallback);
                 catalogs.put(target.name(), rows);
             }
             entry.getValue().accept(mongo(rows, target));
@@ -108,11 +122,72 @@ final class PdkSinkKeyConstraints {
     }
 
     static List<Map<Object, Object>> readCatalog(PdkConnector connector, String table) throws Throwable {
+        return readCatalog(connector, table, null);
+    }
+
+    static List<Map<Object, Object>> readCatalog(PdkConnector connector, String table,
+            MongoCatalogFallback fallback) throws Throwable {
         if (!Set.of("mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb")
                 .contains(connector.connectorId())) return List.of();
-        return PdkIdentityIndexes.execute(connector, "aggregate", Map.of("collection", table,
-                "pipeline", List.of(Map.of("$listCatalog", Map.of()),
-                        Map.of("$project", Map.of("_id", 0, "metadata", "$md", "shardFieldType", Map.of("$type", "$shard"))))));
+        try {
+            return PdkIdentityIndexes.execute(connector, "aggregate", Map.of("collection", table,
+                    "pipeline", List.of(Map.of("$listCatalog", Map.of()),
+                            Map.of("$project", Map.of("_id", 0, "metadata", "$md", "shardFieldType", Map.of("$type", "$shard"))))));
+        } catch (Throwable failure) {
+            if (failure instanceof Error || failure instanceof InterruptedException || failure instanceof TapstateException) {
+                throw failure;
+            }
+            if (fallback != null && isCatalogCommandRestricted(failure)) {
+                connector.requireActive();
+                var settings = connector.context() == null ? null : connector.context().getConnectionConfig();
+                List<Map<Object, Object>> rows = fallback.read(settings == null ? Map.of() : settings, table);
+                connector.requireActive();
+                return rows == null ? List.of() : rows;
+            }
+            throw failure;
+        }
+    }
+
+    /**
+     * Identifies server-side rejections of {@code $listCatalog} (managed tier command restrictions,
+     * unauthorized roles, or servers without the stage) across isolated connector classloader causes.
+     */
+    static boolean isCatalogCommandRestricted(Throwable failure) {
+        if (failure == null || failure instanceof TapstateException) return false;
+        var seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<Throwable, Boolean>());
+        Throwable current = failure;
+        for (int depth = 0; current != null && depth < 16 && seen.add(current); depth++) {
+            Integer code = reflectiveErrorCode(current);
+            String message = current.getMessage();
+            String lower = message == null ? "" : message.toLowerCase(java.util.Locale.ROOT);
+            if (code != null) {
+                if (code == 13 || code == 59 || code == 40324) return true;
+                if (code == 8000 && (lower.contains("listcatalog") || lower.contains("not allowed")
+                        || lower.contains("not authorized") || lower.contains("unauthorized"))) {
+                    return true;
+                }
+            }
+            if (lower.contains("listcatalog") && (lower.contains("not allowed") || lower.contains("not authorized")
+                    || lower.contains("unauthorized") || lower.contains("unrecognized")
+                    || lower.contains("not supported") || lower.contains("not enabled")
+                    || lower.contains("atlaserror") || lower.contains("8000"))) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    private static Integer reflectiveErrorCode(Throwable cause) {
+        try {
+            var method = cause.getClass().getMethod("getErrorCode");
+            if (method.getParameterCount() == 0 && method.invoke(cause) instanceof Number number) {
+                return number.intValue();
+            }
+        } catch (ReflectiveOperationException ignored) {
+            // Non-driver exception types carry no numeric error code.
+        }
+        return null;
     }
 
     static TargetKeyConstraints mongo(List<? extends Map<?, ?>> rows, TargetTable target) {
