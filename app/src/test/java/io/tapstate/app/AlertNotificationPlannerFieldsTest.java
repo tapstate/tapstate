@@ -114,6 +114,19 @@ class AlertNotificationPlannerFieldsTest {
         JsonNode wire = JSON.readTree(first.state().payload().bytes());
         JsonNode item = sample.cloud() ? wire.path("payload") : wire.path("items").get(0);
         assertThat(item).isNotNull();
+        String kind = sample.kind().name().toLowerCase(java.util.Locale.ROOT);
+        if (sample.cloud()) {
+            assertThat(wire.path("type").asText()).isEqualTo("cluster.alert." + sample.type() + "." + kind);
+            assertThat(wire.path("severity").asText()).isEqualTo(recovery ? "INFO" : "CRITICAL");
+            assertThat(Instant.parse(wire.path("occurredAt").asText())).isEqualTo(recovery ? T.plusSeconds(1) : T);
+            assertThat(item.path("originalSeverity").asText()).isEqualTo("MAJOR");
+            assertThat(item.path("notificationKind").asText()).isEqualTo(kind);
+        } else {
+            assertThat(wire.path("kind").asText()).isEqualTo(kind);
+            assertThat(item.path("state").asText()).isEqualTo(recovery ? "resolved" : "firing");
+            assertThat(item.path("severity").asText()).isEqualTo("major");
+            assertThat(Instant.parse(item.path("occurredAt").asText())).isEqualTo(T);
+        }
         for (var field : sample.fields().entrySet()) assertThat(item.path(field.getKey()).asText()).isEqualTo(field.getValue());
         if (!sample.fields().containsKey("runId")) assertThat(item.has("runId")).isFalse();
         assertThat(new String(first.state().payload().bytes(), java.nio.charset.StandardCharsets.UTF_8))

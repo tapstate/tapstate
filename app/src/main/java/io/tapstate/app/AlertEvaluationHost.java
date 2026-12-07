@@ -156,6 +156,9 @@ final class AlertEvaluationHost {
                 signal = new AlertSignal(rule.key(), rule.revision(), rule.generation(), rule.producerIncarnation(),
                         sequence, observed, condition, definition.effectiveSeverity(catalog));
                 update = AlertLifecycle.evaluate(original, signal, now);
+                if (input instanceof AlertInput.Validation && validation != null) {
+                    update = timestampValidationFault(update, validation.firstOccurredAt());
+                }
             }
             if (update.ignored()) return Result.IGNORED;
             var after = head(binding, before, update, ownership, signal, trace,input instanceof AlertInput.Operational);
@@ -339,6 +342,23 @@ final class AlertEvaluationHost {
         return new AlertStateRecord.Head(update.snapshot(), deployment, ownership, before == null ? null : before.retiredAt(),
                 before != null && before.summariesHandedOff(), episode, member,before == null ? null : before.operationalEvidence(),before == null ? null : before.validationFault());
     }
+    private static AlertUpdate timestampValidationFault(AlertUpdate update, Instant originalAt) {
+        var opened = update.transitions().stream().filter(transition -> transition.kind() == AlertUpdate.Kind.FIRING)
+                .findFirst().orElse(null);
+        // Keep future producer timestamps out of the authoritative episode clock.
+        if (opened == null || !originalAt.isBefore(opened.at())) return update;
+        var snapshot = update.snapshot();
+        var value = snapshot.episode();
+        var episode = new AlertSnapshot.Episode(value.number(), originalAt, value.severity(), value.endedAt(),
+                value.recoveredAt(), value.endReason());
+        var stamped = new AlertSnapshot(snapshot.rule(), snapshot.enabled(), snapshot.status(), snapshot.quality(),
+                snapshot.lastSequence(), snapshot.lastObservedAt(), snapshot.pendingSince(), snapshot.recoverySince(),
+                snapshot.episodeSequence(), episode);
+        var transitions = update.transitions().stream().map(transition -> transition == opened
+                ? new AlertUpdate.Transition(opened.kind(), originalAt, opened.episode(), opened.severity()) : transition).toList();
+        return new AlertUpdate(stamped, transitions, update.ignored());
+    }
+
     private static AlertStateRecord.Episode withBusinessFields(AlertStateRecord.Episode original, ValidationFaultEvidence validation) {
         if(original==null||original.businessFields()!=null)return original;
         var key=original.originalBinding().key();

@@ -1,6 +1,9 @@
 package io.tapstate.adapters.mongostore;
 
 import com.mongodb.client.MongoClients;
+import io.tapstate.core.alerting.AlarmKey;
+import io.tapstate.core.alerting.AlertChannelPolicy;
+import io.tapstate.core.alerting.BuiltinAlarmTypes;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.model.*;
@@ -1323,7 +1326,64 @@ class MongoValidationTaskStoreIT {
                         .contains(ValidationReportAdmission.Reservation.DUPLICATE);
             }
             assertThat(rows.countDocuments()).isEqualTo(2);
+            var incrementalAfterAdmission = f.document(incremental.task());
+            var setup = f.configuration.bindings().load().orElseThrow().setup();
+            var alertHost = new AlertStore.Host(new AlarmKey.Scope(setup.installationId(), setup.clusterId()), setup,
+                    AlertChannelPolicy.Deployment.ON_PREM, () -> {});
+            var alerts = f.configuration.alerts(alertHost, BuiltinAlarmTypes.catalog(), java.time.Clock.systemUTC());
+            finishReservedHandoff(f, original, dueWon ? scheduledStart : atomicStart,
+                    dueWon ? scheduled : atomic, !dueWon, alerts);
+            assertThat(rows.find(quota).first()).containsEntry("reservations", full - 1);
+            assertThat(rows.countDocuments()).isOne();
+
+            var next = replaceHandoffOwner(original);
+            var retryManual = next.start(f.read(manual.task()), "manual", ValidationMode.FULL);
+            assertThat(next.access().admissions().reserve(retryManual)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+            finishReservedHandoff(f, next, retryManual, manual, false, alerts);
+            assertThat(rows.find(quota).first()).containsEntry("reservations", full - 1);
+
+            var scheduledOwner = replaceHandoffOwner(next);
+            var nextDue = dueWon ? due.plusSeconds(60) : due;
+            var afterRace = f.read(scheduled.task());
+            var retryScheduled = scheduledOwner.start(afterRace, "scheduled-after-release", ValidationMode.FULL);
+            retryScheduled = new ValidationReportAdmission.Start(retryScheduled.task(), retryScheduled.configurationRevision(),
+                    retryScheduled.sequence(), ValidationScheduleIdentity.command("cluster", "flow", scheduled.task().taskId(),
+                    scheduled.task().generation(), afterRace.revision(), nextDue).toString(), retryScheduled.run());
+            assertThat(scheduledOwner.access().admissions().reserveScheduled(retryScheduled, nextDue, intervalCalculator()))
+                    .isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+            finishReservedHandoff(f, scheduledOwner, retryScheduled, afterRace, false, alerts);
+            assertThat(rows.find(quota).first()).containsEntry("reservations", full - 1);
+            assertThat(rows.countDocuments()).isOne();
+            assertThat(f.document(incremental.task())).isEqualTo(incrementalAfterAdmission);
         }
+    }
+
+    private static void finishReservedHandoff(Fixture f, HandoffOwner owner, ValidationReportAdmission.Start start,
+            Snapshot task, boolean reportAlreadyOpen, AlertStore alerts) {
+        var access = owner.access();
+        var control = access.control();
+        var ledger = control.snapshot(owner.owner());
+        var spec = new ValidationRunSpec(task.comparison(), ValidationMode.FULL, task.settings().full().method());
+        var run = new ValidationControlStore.Run(start.run(), ledger.countingGeneration() + (ledger.closed() ? 1 : 0), start, spec);
+        assertThat(control.join(run)).isEqualTo(ValidationControlStore.Join.JOINED);
+        if (!reportAlreadyOpen) {
+            assertThat(access.admissions().open(new ValidationReportAdmission.Open(start, spec)))
+                    .isEqualTo(ValidationReportAdmission.Birth.CREATED);
+        }
+        assertThat(control.transition(new ValidationControlStore.Transition(run, ValidationRunState.STARTING, ValidationRunState.RUNNING)))
+                .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+        assertThat(access.admissions().close(start)).isEqualTo(ValidationReportAdmission.Closure.CLOSED);
+        assertThat(control.transition(new ValidationControlStore.Transition(run, ValidationRunState.RUNNING, ValidationRunState.COMPLETED)))
+                .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+        var terminal = retireHandoff(owner, run);
+        f.configuration.reconcileValidationSuccessHandoffs(f.cache, f.scope, null, 8, () -> {});
+        var completion = f.configuration.validationSuccessCompletions(null, 8).getFirst();
+        assertThat(completion.original()).isEqualTo(start);
+        assertThat(completion.completedAt()).isEqualTo(terminal.endedAt());
+        assertThat(alerts.freezeValidationHandoff(start, terminal.endedAt(), alerts.planning().version(), List.of(), List.of()))
+                .isTrue();
+        f.configuration.releaseValidationSuccessHandoff(f.cache, f.scope, completion, () -> {});
+        assertThat(f.configuration.validationSuccessCompletions(null, 8)).isEmpty();
     }
 
     @Test void successHandoffReplaysTheOriginalCompletionAfterTakeoverAndTaskClosure() {

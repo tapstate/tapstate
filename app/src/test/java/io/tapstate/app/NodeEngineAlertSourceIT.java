@@ -50,7 +50,7 @@ class NodeEngineAlertSourceIT {
     @EnumSource(value = NodeEngineObservations.Reason.class, names = {"OUT_OF_MEMORY", "UNEXPECTED_STOP"})
     void anIdleReadyEngineStopUsesItsOriginalNodeAndConfirmedCause(NodeEngineObservations.Reason reason) throws Exception {
         var storage = NativeAppStorage.createOnPremWithAdmin(MONGO, "engine_alert", "engine-admin", "engine-fixture-password");
-        try (var observer = MongoClients.create(storage.configurationUri())) {
+        try (var receiver = receiver(); var observer = MongoClients.create(storage.configurationUri())) {
             var config = observer.getDatabase(storage.configurationDatabase());
             try (var app = start(storage, null, null, 0)) {
                 NativeAppStorage.awaitBusiness(app);
@@ -58,7 +58,7 @@ class NodeEngineAlertSourceIT {
                 var member = child.getBean(HazelcastInstance.class);
                 var source = child.getBean(NodeEngineAlertSource.class);
                 var fence = child.getBean(NodeSessionLease.class).currentFence().orElseThrow();
-                saveRule(app);
+                saveRoute(app, saveRule(app), receiver);
                 await().atMost(Duration.ofSeconds(30)).until(() -> config.getCollection("alert_node_lifecycles")
                         .countDocuments(new Document("nodeId", fence.owner().nodeId()).append("bootId", fence.owner().bootId())) == 1);
                 assertThat(member.getJet().getJobs()).isEmpty();
@@ -85,6 +85,14 @@ class NodeEngineAlertSourceIT {
                 source.tick();
                 source.tick();
                 assertThat(config.getCollection("alert_episodes").countDocuments()).isEqualTo(faults);
+                await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+                    assertThat(receiver.problems()).isEmpty();
+                    assertThat(receiver.received()).singleElement().satisfies(body ->
+                            assertEngineReceipt(body, "fault", fence.owner().nodeId(), reason.id()));
+                    assertThat(child.getBean(PipelineAlertRuntime.class).managementServices().store().deliveries(
+                            null, 100, null, io.tapstate.core.alerting.DeliveryEvidence.Outcome.ACCEPTED,
+                            new io.tapstate.spi.store.AlertStore.ReadAccess(true, Set.of(), () -> {})).rows()).hasSize(1);
+                });
             }
         } finally { cleanup(storage); }
     }
@@ -148,12 +156,8 @@ class NodeEngineAlertSourceIT {
                     });
                     await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
                         assertThat(receiver.problems()).isEmpty();
-                        assertThat(receiver.received()).singleElement().satisfies(body -> {
-                            assertThat(body.get("kind")).isEqualTo("fault");
-                            assertThat(body.get("deliveryId")).isInstanceOf(String.class);
-                            assertThat(JsonWriter.write(body)).contains(original.owner().nodeId())
-                                    .doesNotContain("engine-fixture-password", "Hazelcast", "hazelcast", "Jet");
-                        });
+                        assertThat(receiver.received()).singleElement().satisfies(body ->
+                                assertEngineReceipt(body, "fault", original.owner().nodeId(), "node-session-lost"));
                         var accepted = child.getBean(PipelineAlertRuntime.class).managementServices().store().deliveries(
                                 null, 100, null, io.tapstate.core.alerting.DeliveryEvidence.Outcome.ACCEPTED,
                                 new io.tapstate.spi.store.AlertStore.ReadAccess(true, Set.of(), () -> {}));
@@ -180,6 +184,7 @@ class NodeEngineAlertSourceIT {
                     assertThat(receiver.problems()).isEmpty();
                     assertThat(receiver.received()).extracting(body -> body.get("kind")).containsExactly("fault", "recovery");
                     assertThat(receiver.received()).extracting(body -> body.get("deliveryId")).doesNotHaveDuplicates();
+                    assertEngineReceipt(receiver.received().getLast(), "recovery", originalNode, "node-session-lost");
                 });
             }
         } finally { cleanup(storage); }
@@ -197,6 +202,16 @@ class NodeEngineAlertSourceIT {
             assertThat(config.getCollection("alert_instances").countDocuments(new Document("_id.typeId", "cluster.engine-unavailable")
                     .append("status", "FIRING"))).isZero();
         } finally { cleanup(storage); }
+    }
+
+    private static void assertEngineReceipt(Map<String, Object> body, String kind, String nodeId, String reason) {
+        assertThat(body).containsEntry("kind", kind);
+        assertThat(body.get("deliveryId")).isInstanceOf(String.class);
+        assertThat((List<?>) body.get("items")).singleElement().satisfies(value ->
+                assertThat(AlertHttpModel.object(value)).containsEntry("alarmTypeId", "cluster.engine-unavailable")
+                        .containsEntry("nodeId", nodeId).containsEntry("reason", reason)
+                        .containsEntry("severity", "major").containsEntry("state", kind.equals("fault") ? "firing" : "resolved"));
+        assertThat(JsonWriter.write(body)).doesNotContain("engine-fixture-password", "Hazelcast", "hazelcast", "Jet");
     }
 
     private ConfigurableApplicationContext start(NativeAppStorage storage, MongoRenewedTopology topology, String node, int seedPort) {
