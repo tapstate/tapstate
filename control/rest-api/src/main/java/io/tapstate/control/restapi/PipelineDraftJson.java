@@ -105,11 +105,25 @@ final class PipelineDraftJson {
                 if (shape instanceof String value) {
                     nextRelation.put("shape", value.toUpperCase(java.util.Locale.ROOT));
                 }
+                requireAlternativeMappings(nextRelation.get("orOn"));
                 nextEntry.put("relation", nextRelation);
             }
             return nextEntry;
         }).toList());
         return normalized;
+    }
+
+    private static void requireAlternativeMappings(Object value) {
+        if (value == null) return;
+        if (!(value instanceof List<?> alternatives)) {
+            throw new IllegalArgumentException("relation orOn must be a list of field mappings");
+        }
+        for (Object alternative : alternatives) {
+            if (!(alternative instanceof Map<?, ?> mapping) || mapping.values().stream()
+                    .anyMatch(field -> !(field instanceof String))) {
+                throw new IllegalArgumentException("relation orOn mappings must name parent fields as strings");
+            }
+        }
     }
 
     private static void normalizeTransformMarkers(Map<String, Object> owner, String key) {
@@ -163,6 +177,9 @@ final class PipelineDraftJson {
                 Object shape = nextRelation.get("shape");
                 if (shape instanceof String value) {
                     nextRelation.put("shape", value.toLowerCase(java.util.Locale.ROOT));
+                }
+                if (nextRelation.get("orOn") == null) {
+                    nextRelation.remove("orOn");
                 }
                 nextEntry.put("relation", nextRelation);
             }
