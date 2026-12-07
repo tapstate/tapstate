@@ -78,6 +78,9 @@ final class PdkMongoKeyMove {
         if (!(result.getResult() instanceof Long count) || count < 0 || count > 1) {
             throw new IllegalStateException("Invalid conditional update receipt");
         }
+        // This path runs only when a match_fields value actually changed with upsert disabled,
+        // so count == 0 means no document matched the old key and nothing was written.
+        // Leave acknowledgedRows at 0 so the sink processor fails closed instead of dropping the row.
         return new WriteResult(count);
     }
 

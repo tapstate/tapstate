@@ -70,6 +70,8 @@ final class PdkSinkWriter implements SinkWriter {
     private SinkConfig identityConfig;
     private boolean identityPrepared;
     private final Set<String> verifiedDeferredIdentities = new HashSet<>();
+    private final Set<String> verifiedDeferredSelectedKeys = new HashSet<>();
+    private MongoCatalogFallback catalogFallback;
     // What closing this writer does to its connector: stops and closes it, or - where the connector is shared
     // by the writers of one sink - lets go of this writer's hold on it.
     private final Runnable letGo;
@@ -223,6 +225,7 @@ final class PdkSinkWriter implements SinkWriter {
 
     private io.tapstate.spi.capture.SourceOperationObserver operationObserver=io.tapstate.spi.capture.SourceOperationObserver.NONE;
     PdkSinkWriter withOperationObserver(io.tapstate.spi.capture.SourceOperationObserver observer){operationObserver=java.util.Objects.requireNonNull(observer);preparation.withOperationObserver(observer);return this;}
+    PdkSinkWriter withCatalogFallback(MongoCatalogFallback fallback){catalogFallback=fallback;return this;}
     private void operation(String table,Throwable failure){
         try{operationObserver.completed(table,io.tapstate.spi.capture.SourceOperationObserver.Capability.TARGET_WRITE,failure);}
         catch(RuntimeException unavailable){org.slf4j.LoggerFactory.getLogger(getClass()).warn("Target operation collection is degraded");}
@@ -302,6 +305,10 @@ final class PdkSinkWriter implements SinkWriter {
         if (identity != null && !verifiedDeferredIdentities.contains(stream)) {
             PdkTargetIdentityPlanner.verifyPrepared(connector, identityConfig, targets.get(stream), identity, operationObserver);
             verifiedDeferredIdentities.add(stream);
+        }
+        if (selectedDocumentKey(target) && !verifiedDeferredSelectedKeys.contains(stream)) {
+            PdkSinkKeyConstraints.verifyDeferredSelectedTarget(connector, target, catalogFallback);
+            verifiedDeferredSelectedKeys.add(stream);
         }
     }
 
@@ -391,7 +398,11 @@ final class PdkSinkWriter implements SinkWriter {
             TargetTable target = projectedTarget(entry.getKey(), targets.get(entry.getKey()));
             var models = target == null ? null : tableModel(entry.getKey(), target);
             TapTable table = models == null ? TargetTapTable.bare(rows.get(0).getTableId()) : models.write();
-            preparation.prepareForWrite(target, models == null ? table : models.structure());
+            if (target != null && target.hasDeferredDecimal()) {
+                prepareDeferredTarget(entry.getKey(), target, models.structure());
+            } else {
+                preparation.prepareForWrite(target, models == null ? table : models.structure());
+            }
             if (target != null) {
                 // The connector receives both a table model and record events; its write path may
                 // route by the event table id, so both must name the resolved target collection.

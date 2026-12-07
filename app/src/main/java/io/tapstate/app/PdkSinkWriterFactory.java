@@ -186,9 +186,9 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
         if(memberIndex<0 || localIndex<0)throw new IllegalArgumentException("invalid writer coordinates");
         HazelcastInstance member = localMember();
         if(configured!=null)return ScopedSinkStateProvider.of(member).open(member,configured,config(),provisioner(member),sharing(member),"writer:"+memberIndex+":"+localIndex,startup)
-                .withTargetIdentities(identities).openPrepared(config(),targets);
+                .withTargetIdentities(identities).withCatalogFallback(MongoTargetCatalogProbe::read).openPrepared(config(),targets);
         return new PdkSinkPort(provisioner(member), stateStore(member), sharing(member), purpose)
-                .openPrepared(config(), targets);
+                .withCatalogFallback(MongoTargetCatalogProbe::read).openPrepared(config(), targets);
     }
 
     /** The member's table of shared sink connectors, or null where none is bound. */

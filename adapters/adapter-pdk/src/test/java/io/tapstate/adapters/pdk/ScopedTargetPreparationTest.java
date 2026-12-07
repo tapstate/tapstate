@@ -606,6 +606,247 @@ class ScopedTargetPreparationTest {
         assertThat(PdkSinkPreparations.modelHash(new TargetTable("x\ud800",List.of()))).isNotEqualTo(PdkSinkPreparations.modelHash(new TargetTable("x\udc00",List.of())));
         assertThat(PdkSinkPreparations.modelHash(new TargetTable("a",List.of(new TargetField("b:c","d",false))))).isNotEqualTo(PdkSinkPreparations.modelHash(new TargetTable("a",List.of(new TargetField("b","c:d",false)))));
     }
+    @Test
+    void missingDeferredSelectedTargetIsExcludedFromVerifyAndFinishUntilWritePreparation(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) {
+        var ref = IdentityConnectorFixture.ref(directory);
+        var eager = new TargetTable("orders", List.of(
+                new TargetField("id", "bigint", true, io.tapstate.core.common.TapstateType.INT64),
+                new TargetField("owner", "varchar", false, io.tapstate.core.common.TapstateType.STRING)),
+                List.of(new TargetIndex(List.of("owner"), true)), null, List.of("owner"));
+        var deferred = new TargetTable("ledger", List.of(
+                new TargetField("id", "bigint", true, io.tapstate.core.common.TapstateType.INT64),
+                new TargetField("owner", "varchar", false, io.tapstate.core.common.TapstateType.STRING),
+                TargetField.deferredDecimal("amount", decimalType())),
+                List.of(new TargetIndex(List.of("owner"), true)), null, List.of("owner"));
+        var validCatalog = List.of(Map.of(
+                "shardFieldType", "missing",
+                "metadata", Map.of("options", Map.of(), "indexes", List.of(
+                        Map.of("ready", true, "multikey", false, "spec", Map.of("name", "_id_", "key", Map.of("_id", 1))),
+                        Map.of("ready", true, "multikey", false, "spec", Map.of("name", "owner_1", "key", Map.of("owner", 1), "unique", true))))));
+        var collections = new ArrayList<String>();
+        var settings = new LinkedHashMap<String, Object>();
+        settings.put("collections", collections);
+        settings.put("rows", validCatalog);
+        settings.put("missingCatalogFor", "ledger");
+        var calls = new ArrayList<String>();
+        var store = new MultiReceipts(calls, List.of(eager, deferred));
+        var receipts = new PdkSinkPreparations(store, SCOPE, NODE, PipelineNode.Purpose.SYNC, OnFullLoad.CLEAR, true);
+        var writes = new ArrayList<String>();
+        var port = PdkSinkPort.withScopedState(id -> ref, null, PipelineNode.Purpose.SYNC,
+                noteScopes("mongodb-atlas", ref, settings), CLAIM, receipts)
+                .withOperationObserver(new io.tapstate.spi.capture.SourceOperationObserver() {
+                    @Override public void completed(Capability capability, Throwable failure) {}
+                    @Override public void completed(String table, Capability capability, Throwable failure) {
+                        if (capability == Capability.TARGET_WRITE) writes.add(table);
+                    }
+                });
+        var config = new SinkConfig("mongodb-atlas", settings, WriteMode.UPSERT, DdlPolicy.FAIL, null, NODE, OnFullLoad.CLEAR, true);
+        var targets = new LinkedHashMap<String, TargetTable>();
+        targets.put("orders_stream", eager);
+        targets.put("ledger_stream", deferred);
+        var checked = new ArrayList<String>();
+        Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks = new LinkedHashMap<>();
+        checks.put("orders_stream", proof -> {
+            checked.add("orders_stream");
+            assertThat(proof.provesTableWideUniqueness()).isTrue();
+            assertThat(proof.uniqueKeys()).contains(List.of("owner"));
+        });
+        checks.put("ledger_stream", proof -> {
+            checked.add("ledger_stream");
+            if (!proof.provesTableWideUniqueness() || !proof.uniqueKeys().contains(List.of("owner"))) {
+                throw new IllegalStateException("unproven deferred catalog");
+            }
+        });
+
+        // VERIFY must create and verify only the eager target, excluding the uncreated deferred target.
+        var created = port.verifySelectedTables(config, targets, checks);
+        assertThat(created).containsExactly("orders");
+        assertThat(checked).containsExactly("orders_stream");
+        assertThat(writes).contains("orders").doesNotContain("ledger");
+        assertThat(store.snapshot("ledger").revision()).isZero();
+
+        // FINISH must see the eager target as present and must NOT treat the uncreated deferred target as lost.
+        collections.add("orders");
+        checked.clear();
+        port.finishVerifiedPreparation(config, targets, checks, created);
+        assertThat(checked).containsExactly("orders_stream");
+        assertThat(store.snapshot("ledger").revision()).isZero();
+
+        // COMPLETE pass with only the missing deferred target also succeeds without probing the absent collection.
+        checked.clear();
+        port.prepare(config, Map.of("ledger_stream", deferred), Map.of("ledger_stream", checks.get("ledger_stream")));
+        assertThat(checked).isEmpty();
+
+        // If the deferred target ALREADY exists with an invalid catalog, VERIFY refuses before touching peers.
+        collections.add("ledger");
+        checked.clear();
+        assertThatThrownBy(() -> port.verifySelectedTables(config, targets, checks))
+                .hasRootCauseMessage("unproven deferred catalog");
+        assertThat(checked).contains("ledger_stream");
+
+        // If the deferred target already has a READY receipt and disappears, VERIFY/FINISH still fail closed.
+        collections.remove("ledger");
+        store.complete(store.begin(store.snapshot("ledger").input()), new SinkPreparationStore.Result(true));
+        assertThatThrownBy(() -> port.verifySelectedTables(config, targets, checks))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                    assertThat(failure.args()).containsEntry("table", "ledger");
+                });
+    }
+
+    @Test
+    void deferredSelectedTargetVerifiesCatalogAtWriteAndSnapshotBoundaries(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Throwable {
+        var deferred = new TargetTable("ledger", List.of(
+                new TargetField("id", "bigint", true, io.tapstate.core.common.TapstateType.INT64),
+                new TargetField("owner", "varchar", false, io.tapstate.core.common.TapstateType.STRING),
+                TargetField.deferredDecimal("amount", decimalType())),
+                List.of(new TargetIndex(List.of("owner", "id"), true)), null, List.of("owner", "id"));
+        var compoundKey = new LinkedHashMap<String, Object>();
+        compoundKey.put("owner", 1);
+        compoundKey.put("id", 1);
+        var validCatalog = List.<Map<Object, Object>>of(Map.of(
+                "shardFieldType", "missing",
+                "metadata", Map.of("options", Map.of(), "indexes", List.of(
+                        Map.of("ready", true, "multikey", false, "spec", Map.of("name", "_id_", "key", Map.of("_id", 1))),
+                        Map.of("ready", true, "multikey", false, "spec", Map.of("name", "owner_id_1", "key", compoundKey, "unique", true))))));
+        var wrongKeyCatalog = List.<Map<Object, Object>>of(Map.of(
+                "shardFieldType", "missing",
+                "metadata", Map.of("options", Map.of(), "indexes", List.of(
+                        Map.of("ready", true, "multikey", false, "spec", Map.of("name", "_id_", "key", Map.of("_id", 1))),
+                        Map.of("ready", true, "multikey", false, "spec", Map.of("name", "id_1", "key", Map.of("id", 1), "unique", true))))));
+        var config = new SinkConfig("mongodb-atlas", Map.of("exists", false), WriteMode.UPSERT, DdlPolicy.FAIL, null,
+                NODE, OnFullLoad.CLEAR, true);
+        var event = io.tapstate.core.event.Envelope.insert(1L, "ledger_stream",
+                Map.of("id", 1L, "owner", "alice", "amount", "plain-string"), null);
+
+        // 1. Write-time refusal before any row is written when catalog lacks the selected unique key.
+        var failCalls = new ArrayList<String>();
+        var failStore = new MultiReceipts(failCalls, List.of(deferred));
+        var writesOnFailure = new java.util.concurrent.atomic.AtomicInteger();
+        var connector = PdkConnector.open("mongodb-atlas", IdentityConnectorFixture.ref(directory), Map.of("exists", false));
+        connector.functions().supportExecuteCommandFunction((context, command, out) -> {
+            if ("delete".equals(command.getParams().get("op"))) {
+                out.accept(new io.tapdata.pdk.apis.entity.ExecuteResult<>().result(0L));
+            } else {
+                out.accept(new io.tapdata.pdk.apis.entity.ExecuteResult<>().result(wrongKeyCatalog));
+            }
+        });
+        try (var writer = new PdkSinkWriter(connector, (context, rows, table, result) -> {
+            writesOnFailure.incrementAndGet();
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>((long) rows.size(), 0L, 0L));
+        }, config, Map.of("ledger_stream", deferred), null, true, null, PipelineNode.Purpose.SYNC,
+                new PdkSinkPreparations(failStore, SCOPE, NODE, PipelineNode.Purpose.SYNC, OnFullLoad.CLEAR, true))) {
+            assertThatThrownBy(() -> writer.write(List.of(event)).toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(TapstateException.class)
+                    .cause().satisfies(failure -> {
+                        var coded = (TapstateException) failure;
+                        assertThat(coded.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(coded.args()).containsEntry("table", "ledger");
+                    });
+            assertThat(writesOnFailure).hasValue(0);
+            assertThatThrownBy(() -> writer.snapshotDelivered("ledger_stream"))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            coded -> assertThat(coded.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED));
+        }
+
+        // 2. Write-time verification through catalog fallback succeeds once and caches across subsequent writes.
+        var okCalls = new ArrayList<String>();
+        var okStore = new MultiReceipts(okCalls, List.of(deferred));
+        var writes = new java.util.concurrent.atomic.AtomicInteger();
+        var fallbackCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var okConnector = PdkConnector.open("mongodb-atlas", IdentityConnectorFixture.ref(directory), Map.of("exists", false));
+        okConnector.functions().supportExecuteCommandFunction((context, command, out) -> {
+            if ("delete".equals(command.getParams().get("op"))) {
+                out.accept(new io.tapdata.pdk.apis.entity.ExecuteResult<>().result(0L));
+            } else {
+                out.accept(new io.tapdata.pdk.apis.entity.ExecuteResult<>().error(
+                        new RuntimeException("Command failed with error 8000 (AtlasError): '$listCatalog is not allowed'")));
+            }
+        });
+        try (var writer = new PdkSinkWriter(okConnector, (context, rows, table, result) -> {
+            writes.incrementAndGet();
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>((long) rows.size(), 0L, 0L));
+        }, config, Map.of("ledger_stream", deferred), null, true, null, PipelineNode.Purpose.SYNC,
+                new PdkSinkPreparations(okStore, SCOPE, NODE, PipelineNode.Purpose.SYNC, OnFullLoad.CLEAR, true))
+                .withCatalogFallback((settings, table) -> {
+                    fallbackCalls.incrementAndGet();
+                    return validCatalog;
+                })) {
+            assertThat(writer.write(List.of(event)).toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS).acknowledgedRows())
+                    .isEqualTo(1L);
+            assertThat(writer.write(List.of(event)).toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS).acknowledgedRows())
+                    .isEqualTo(1L);
+            writer.snapshotDelivered("ledger_stream");
+            assertThat(writes).hasValue(2);
+            assertThat(fallbackCalls).hasValue(1);
+            assertThat(okStore.snapshot("ledger").phase()).isEqualTo(SinkPreparationStore.Phase.READY);
+        }
+    }
+
+    private static ConnectorNoteScopes noteScopes(String connectorId, ConnectorRef ref, Map<String, Object> settings) {
+        var local = new RequiredNoteScope(RequiredNoteOwner.forNode(1, NODE, PipelineNode.Purpose.SYNC, 1), 1);
+        var global = new RequiredNoteScope(new RequiredNoteOwner(
+                1, ConnectorStateNamespace.GLOBAL, RequiredNoteOwner.Kind.GLOBAL, "cluster", 0), 1);
+        var store = (RequiredNoteStore) java.lang.reflect.Proxy.newProxyInstance(
+                RequiredNoteStore.class.getClassLoader(),
+                new Class<?>[]{RequiredNoteStore.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "guardedBy" -> proxy;
+                    case "origin" -> ConnectorNoteOrigin.capture(connectorId, ref.contentHash(), settings);
+                    default -> throw new AssertionError("unexpected notes access: " + method.getName());
+                });
+        return ConnectorNoteScopes.of(store,
+                namespace -> namespace.equals(local.owner().namespace()) ? local : global, () -> {});
+    }
+
+    private static final class MultiReceipts implements SinkPreparationStore {
+        private final List<String> calls;
+        private final Map<Input, Snapshot> byInput = new LinkedHashMap<>();
+        private final Map<String, Input> byTable = new LinkedHashMap<>();
+
+        MultiReceipts(List<String> calls, List<TargetTable> targets) {
+            this.calls = calls;
+            for (var target : targets) {
+                var input = PdkSinkPreparations.input(SCOPE, NODE, PipelineNode.Purpose.SYNC, OnFullLoad.CLEAR, true, target);
+                byInput.put(input, new Snapshot(input, UUID.randomUUID().toString(), 0, Phase.PREPARING, null, null));
+                byTable.put(target.name(), input);
+            }
+        }
+
+        synchronized Snapshot snapshot(String table) {
+            return byInput.get(byTable.get(table));
+        }
+
+        @Override public void prepareTargets(List<Input> inputs) {
+            throw new AssertionError("plugin code cannot grant its own preparation roster");
+        }
+
+        @Override public synchronized Snapshot load(Input input) {
+            var current = byInput.get(input);
+            if (current == null) throw refused();
+            return current;
+        }
+
+        @Override public synchronized Attempt begin(Input input) {
+            var current = load(input);
+            if (current.revision() != 0) throw refused();
+            var next = new Snapshot(input, current.operationId(), 1, Phase.PREPARING, CLAIM, null);
+            byInput.put(input, next);
+            calls.add("issued:" + input.key().target());
+            return () -> next;
+        }
+
+        @Override public synchronized Snapshot complete(Attempt attempt, Result result) {
+            var current = byInput.get(attempt.original().input());
+            assertThat(attempt.original()).isEqualTo(current);
+            var next = new Snapshot(current.input(), current.operationId(), 2, Phase.READY, CLAIM, result);
+            byInput.put(current.input(), next);
+            calls.add("ready:" + current.input().key().target());
+            return next;
+        }
+    }
+
     private static PdkSinkPreparations binding(Receipts store){return new PdkSinkPreparations(store,SCOPE,NODE,PipelineNode.Purpose.SYNC,OnFullLoad.CLEAR,true);}
     private static PdkTargetPreparation preparation(String id,ConnectorFunctions functions,Receipts store,Runnable active){return new PdkTargetPreparation(id,null,functions,OnFullLoad.CLEAR,true,NODE,null,false,PipelineNode.Purpose.SYNC,active,binding(store));}
     private static ConnectorFunctions functions(List<String> calls){var functions=new ConnectorFunctions();functions.supportCreateTableV2((context,event) -> {calls.add("create");return new CreateTableOptions().tableExists(true);});functions.supportClearTable((context,event) -> calls.add("clear"));functions.supportCreateIndex((context,table,event) -> calls.add("index"));return functions;}

@@ -284,12 +284,17 @@ class PdkSinkKeyConstraintsTest {
                     .after(Map.of("owner", "new", "tag", "fresh"))
                     .removedFields(List.of("owner", "tag", "stale"));
             var result = PdkMongoKeyMove.execute(connector, target, presentAfter);
-            assertThat(result.written()).isEqualTo(1L);
+            assertThat(result).isEqualTo(new io.tapstate.spi.sink.WriteResult(1L, 1L));
             assertThat(captured).singleElement().satisfies(params -> {
                 @SuppressWarnings("unchecked")
                 var opObject = (Map<String, Object>) params.get("opObject");
                 assertThat(opObject.get("$unset")).isEqualTo(Map.of("stale", 1));
             });
+
+            connector.functions().supportExecuteCommandFunction((context, command, out) ->
+                    out.accept(new ExecuteResult<>().result(0L)));
+            assertThat(PdkMongoKeyMove.execute(connector, target, presentAfter))
+                    .isEqualTo(new io.tapstate.spi.sink.WriteResult(0L, 0L));
 
             var unsetMatch = io.tapdata.entity.event.dml.TapUpdateRecordEvent.create()
                     .table("orders")

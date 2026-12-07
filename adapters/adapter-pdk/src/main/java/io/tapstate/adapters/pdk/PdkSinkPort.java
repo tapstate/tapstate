@@ -176,7 +176,8 @@ public final class PdkSinkPort implements SinkPort {
             Runnable letGo) {
         WriteRecordFunction write = requireWriteFunction(connector.functions().getWriteRecordFunction());
         try {
-            PdkSinkWriter writer = new PdkSinkWriter(connector, write, config, targets, stateStore, true, letGo, purpose,preparations,plannedIdentities,operationObserver);
+            PdkSinkWriter writer = new PdkSinkWriter(connector, write, config, targets, stateStore, true, letGo, purpose,preparations,plannedIdentities,operationObserver)
+                    .withCatalogFallback(catalogFallback);
             writer.prepareTargets();
             return writer;
         } catch (TapstateException e) {
@@ -267,13 +268,20 @@ public final class PdkSinkPort implements SinkPort {
                             .distinct().toList();
                     PdkSinkKeyConstraints.verifyStoredKeys(connector, existing, preparations);
                 }
+                var created = new java.util.HashSet<String>();
                 if (!missing.isEmpty()) {
                     for (var identity : identities.values()) {
-                        if (missing.contains(identity.target().name())) prepareTable(connector, preparation, identity.target(), true);
+                        var target = identity.target();
+                        if (missing.contains(target.name()) && !target.hasDeferredDecimal()) {
+                            prepareTable(connector, preparation, target, true);
+                            created.add(target.name());
+                        }
                     }
-                    PdkSinkKeyConstraints.checkCatalogs(connector, targets, selectedKeys, missing::contains, catalogFallback);
+                    if (!created.isEmpty()) {
+                        PdkSinkKeyConstraints.checkCatalogs(connector, targets, selectedKeys, created::contains, catalogFallback);
+                    }
                 }
-                if (pass == PreparationPass.VERIFY) return missing;
+                if (pass == PreparationPass.VERIFY) return java.util.Set.copyOf(created);
                 for (var identity : identities.values()) {
                     var target = identity.target();
                     if (!missing.contains(target.name()) && !alreadyPrepared.contains(target.name())) {
@@ -281,7 +289,7 @@ public final class PdkSinkPort implements SinkPort {
                     }
                 }
                 PdkTargetIdentityPlanner.verifyEagerTargets(connector, config, targets, identities, operationObserver);
-                return missing;
+                return java.util.Set.copyOf(created);
             });
         } catch (TapstateException e) {
             throw e;
@@ -397,7 +405,8 @@ public final class PdkSinkPort implements SinkPort {
                 initialize(connector);
                 return null;
             });
-            PdkSinkWriter writer = new PdkSinkWriter(connector, write, config, targets, stateStore, preparedAhead, null, purpose,preparations,plannedIdentities,operationObserver);
+            PdkSinkWriter writer = new PdkSinkWriter(connector, write, config, targets, stateStore, preparedAhead, null, purpose,preparations,plannedIdentities,operationObserver)
+                    .withCatalogFallback(catalogFallback);
             writer.prepareTargets();
             return writer;
         } catch (TapstateException e) {
