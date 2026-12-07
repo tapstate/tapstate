@@ -23,6 +23,7 @@ public interface DesiredStore {
     /** Upserts the desired intent for its pipeline id (last write wins). */
     void save(DesiredState desired);
 
+    /** Writes an intent when no captured preparation is available, retaining whether the user chose Start. */
     default void saveExplicitStart(DesiredState desired) {
         save(desired);
     }

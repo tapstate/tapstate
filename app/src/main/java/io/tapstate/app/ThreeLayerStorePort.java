@@ -381,12 +381,12 @@ final class ThreeLayerStorePort implements StorePort {
     @Override public DesiredStore desired() {
         return new DesiredStore() {
             @Override public void save(DesiredState desired) {
-                save(desired, PipelineIntentStore.RunAnalytics.NONE);
+                saveUncaptured(desired, PipelineIntentStore.RunAnalytics.NONE);
             }
             @Override public void saveExplicitStart(DesiredState desired) {
-                save(desired, startAnalytics(Optional.empty()));
+                saveUncaptured(desired, startAnalytics(Optional.empty()));
             }
-            private void save(DesiredState desired, PipelineIntentStore.RunAnalytics analytics) {
+            private void saveUncaptured(DesiredState desired, PipelineIntentStore.RunAnalytics analytics) {
                 var original = scope(desired.pipelineId());
                 var intents = configuration.intents().guardedBy(ThreeLayerStorePort.this::active);
                 var previous = intents.load(desired.pipelineId());
@@ -528,9 +528,15 @@ final class ThreeLayerStorePort implements StorePort {
                     }
                 }
                 var intents = configuration.intents().guardedBy(ThreeLayerStorePort.this::active);
-                boolean committed = explicitStart && !clearsFirst
-                        ? intents.compareAndSetExplicitStart(original, revision, desired, analytics)
-                        : intents.compareAndSet(original, revision, desired, analytics);
+                boolean writesBindings = explicitStart && !clearsFirst;
+                boolean committed;
+                if (PipelineIntentStore.RunAnalytics.NONE.equals(analytics)) {
+                    committed = writesBindings ? intents.compareAndSetExplicitStart(original, revision, desired)
+                            : intents.compareAndSet(original, revision, desired);
+                } else {
+                    committed = writesBindings ? intents.compareAndSetExplicitStart(original, revision, desired, analytics)
+                            : intents.compareAndSet(original, revision, desired, analytics);
+                }
                 if (!committed) throw refused();
             }
             private PipelineIntentStore.RunAnalytics startAnalytics(Optional<StartPreparation> captured) {
