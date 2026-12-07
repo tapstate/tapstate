@@ -18,6 +18,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardWatchEventKinds;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -136,7 +137,8 @@ public final class ObservedMongoConnector implements TapConnector {
         if (stream != null) {
             functions.supportStreamRead((context, tables, offset, size, consumer) -> {
                 Path tail = witness.resolveSibling(witness.getFileName() + ".tail");
-                String start = "START " + offset;
+                String start = "START " + (Files.exists(witness.resolveSibling(witness.getFileName() + ".observe-start-second"))
+                        ? sourceStartSecond(offset) : offset);
                 appendTailObservation(tail, start);
                 try {
                     // An opt-in fixture barrier pins cursor selection before source backlog forwarding.
@@ -147,6 +149,13 @@ public final class ObservedMongoConnector implements TapConnector {
                 }
             });
         }
+    }
+
+    private static long sourceStartSecond(Object offset) {
+        if (offset instanceof Map<?, ?> position && position.get("cdcOffset") instanceof Integer second) {
+            return Integer.toUnsignedLong(second);
+        }
+        throw new AssertionError("the real Mongo connector did not receive a timestamp position");
     }
 
     private Path witnessPath(String resource) {

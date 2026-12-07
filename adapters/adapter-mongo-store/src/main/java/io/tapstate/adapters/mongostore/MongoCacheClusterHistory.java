@@ -31,6 +31,11 @@ final class MongoCacheClusterHistory {
         this.database = database;
     }
 
+    boolean published(ClientSession session) {
+        return MongoCacheClusterRecoveryPreparation.published(SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database)
+                .find(session, new Document("_id", "business")).projection(new Document("installedVersion", 1)).first());
+    }
+
     void seedCluster(ClientSession session, CacheBusinessScope scope, String preparationId) {
         var scopeKey = clusterScope(scope);
         CACHE_CLUSTER_EXECUTION_PROFILES.on(database).insertOne(session,

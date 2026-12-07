@@ -3237,14 +3237,14 @@
     {
       "id": "mongo.cache.cluster_capacity_occupancy",
       "resourceVersion": 2,
-      "proposalVersion": 7,
+      "proposalVersion": 8,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "cluster_capacity_occupancy"
       ],
-      "responsibility": "Pipeline capacity reservation and submitted occupancy. The original Pipeline preparation seeds a root with revision zero and zero receipts. One reserved execution stores its frozen member set and six countable dimensions under the exact Pipeline claim and Cluster profile. A recovery permit and its successor reservation commit in one CACHE transaction. The same reservation carries occupancy into the live execution. A matching native RUNNING Job is recorded for cold recovery eligibility and the last released execution retains its provenance.",
+      "responsibility": "Pipeline capacity reservation and submitted occupancy. Preparing a Pipeline scope seeds a root with revision zero and zero receipts in the same CACHE transaction, including the replacement scope of a clearing stop. One reserved execution stores its frozen member set and six countable dimensions under the exact Pipeline claim and Cluster profile. A recovery permit and its successor reservation commit in one CACHE transaction. The same reservation carries occupancy into the live execution. A matching native RUNNING Job is recorded for cold recovery eligibility and the last released execution retains its provenance.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
         "io.tapstate.adapters.mongostore.MongoRetiredPipelinePayloads",
@@ -3259,20 +3259,21 @@
       "growth": "One reservation and bounded native-execution provenance per prepared Pipeline scope. A pending, allocated or live execution retains occupancy until exact retirement is proved.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/AMemberLosingActuationLetsGoOfItsCaptureIT.java",
         "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java"
       ]
     },
     {
       "id": "mongo.cache.cluster_recovery_queue",
       "resourceVersion": 2,
-      "proposalVersion": 7,
+      "proposalVersion": 8,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "cluster_recovery_queue"
       ],
-      "responsibility": "Single Pipeline recovery aggregate containing the known initial IDLE state, current item and latest terminal outcome. Enqueue order is assigned under the CACHE profile revision. A recovery claim fences capacity-backed permits. The existing Pipeline allocator atomically records the exact successor and start authority. A later holder observes or retires that successor, preserving the original failure or unknown result. The cluster read face retrieves bounded batches by the returned Pipeline scopes and publishes the current reason and named diagnostic parameters.",
+      "responsibility": "Single Pipeline recovery aggregate containing the known initial IDLE state, current item and latest terminal outcome. The scope preparation transaction seeds IDLE for a new Pipeline and for the replacement scope of a clearing stop. Enqueue order is assigned under the CACHE profile revision. A recovery claim fences capacity-backed permits. The existing Pipeline allocator atomically records the exact successor and start authority. A later holder observes or retires that successor, preserving the original failure or unknown result. The cluster read face retrieves bounded batches by the returned Pipeline scopes and publishes the current reason and named diagnostic parameters.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
         "io.tapstate.adapters.mongostore.MongoRetiredPipelinePayloads",
@@ -3288,6 +3289,7 @@
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheClusterHistoryIT.java",
         "app/src/test/java/io/tapstate/app/ClusterProjectionReadBudgetIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/AMemberLosingActuationLetsGoOfItsCaptureIT.java",
         "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java"
       ]
     },

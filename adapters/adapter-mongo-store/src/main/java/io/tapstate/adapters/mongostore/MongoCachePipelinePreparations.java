@@ -179,8 +179,8 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
                     .append("scope", MongoPipelinePreparationFacts.scope(old.scope()))
                     .append("epoch", old.epoch()).append("runtimeWriteFence", old.writeFence())).orElse(null);
             if (!MongoCachePipelineStateStore.seed(database, session, initial, retired)) throw rebuild(original.scope());
-            if (clusterHistoryPublished(session))
-                new MongoCacheClusterHistory(database).seedPipeline(session, original.scope(), original.preparationId());
+            var history = new MongoCacheClusterHistory(database);
+            if (history.published(session)) history.seedPipeline(session, original.scope(), original.preparationId());
             if (admitted) MongoOperatorInventory.insertInitial(session, database, original.scope(), original.preparationId());
             else MongoOperatorInventory.prepareInitial(session, database, original.scope(), original.preparationId());
             if (!vacant || !inputs.directChannels().isEmpty())
@@ -308,12 +308,8 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
         var preparationId = claimRow(session, scope).get("pipelinePreparation", Document.class).getString("preparationId");
         try { MongoOperatorInventory.requireInitial(session, database, scope, preparationId); }
         catch (TapstateException invalid) { throw rebuild(scope); }
-        if (clusterHistoryPublished(session)) new MongoCacheClusterHistory(database).requirePipeline(session, scope, preparationId);
-    }
-
-    private boolean clusterHistoryPublished(ClientSession session) {
-        return MongoCacheClusterRecoveryPreparation.published(SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database)
-                .find(session, new Document("_id", "business")).projection(new Document("installedVersion", 1)).first());
+        var history = new MongoCacheClusterHistory(database);
+        if (history.published(session)) history.requirePipeline(session, scope, preparationId);
     }
     private void requireInitialClaim(ClientSession session,WorkloadClaim claim, PipelineIntentScope scope) {
         // Reuse preserves the complete execution history; the captured terminal predecessor proves it.
