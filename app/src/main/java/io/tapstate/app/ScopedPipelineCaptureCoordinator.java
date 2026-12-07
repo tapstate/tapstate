@@ -316,13 +316,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         for (var session : captured) stop(session);
     }
 
-    void retireExact(ExecutionFence original, WorkloadClaimFence ceiling) {
+    boolean retireExact(ExecutionFence original, WorkloadClaimFence ceiling) {
         requireRun(original.scope(), ceiling, original);
         requireNotLater(original, ceiling);
         Session session;
         synchronized (this) { session = sessions.get(original); }
-        if (session != null) stop(session);
-        if (startingOrActiveCaptures.contains(original)) throw refused();
+        return (session == null || tryStop(session, null)) && !startingOrActiveCaptures.contains(original);
     }
     boolean hasPipelineWork(String pipeline) {
         active();
@@ -2417,9 +2416,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
 
     private void stop(Session session, Long shutdownDeadline) {
+        if (!tryStop(session, shutdownDeadline)) throw refused();
+    }
+
+    private boolean tryStop(Session session, Long shutdownDeadline) {
         synchronized (this) {
-            if (sessions.get(session.original) != session) return;
-            if (session.starting || session.stopping) throw refused();
+            if (sessions.get(session.original) != session) return true;
+            if (session.starting || session.stopping) return false;
             session.stopping = true;
             session.ended.set(true);
         }
@@ -2432,6 +2435,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             }
             for (var owner : originalOwners) detachAndRetire(session, owner, shutdownDeadline);
             synchronized (this) { forgetSession(session); }
+            return true;
         } finally {
             synchronized (this) { session.stopping = false; }
         }

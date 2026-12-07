@@ -232,6 +232,52 @@ final class InProcessServer implements ServerHandle {
         return (boolean) hasWork.invoke(captures, pipeline);
     }
 
+    void withOriginalCaptureClosing(String pipeline, Runnable requestStop, Runnable whileClosing) throws Exception {
+        var actuator = nativeLifecycleActuator();
+        var engine = (io.tapstate.runtime.engine.Engine) field(actuator, "engine");
+        var original = engine.captureRun(pipeline).orElseThrow().operatorManifest().executionIdentity();
+        var scopeMethod = original.getClass().getDeclaredMethod("scope");
+        scopeMethod.setAccessible(true);
+        var scope = (PipelineIntentScope) scopeMethod.invoke(original);
+        var captures = field(actuator, "captureCoordinator");
+        var receipts = field(field(captures, "stores"), "boundedLoads");
+        var retire = captures.getClass().getDeclaredMethod("retireExact", original.getClass(), WorkloadClaimFence.class);
+        retire.setAccessible(true);
+        var ownership = field(actuator, "actuation");
+        var control = ownership.getClass().getDeclaredMethod("control", PipelineIntentScope.class);
+        control.setAccessible(true);
+        try (var held = (AutoCloseable) control.invoke(ownership, scope);
+                var worker = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            var claim = held.getClass().getDeclaredMethod("claim");
+            claim.setAccessible(true);
+            var fence = (WorkloadClaimFence) claim.invoke(held);
+            var endTenure = held.getClass().getDeclaredMethod("endTenure");
+            endTenure.setAccessible(true);
+            var started = new java.util.concurrent.CompletableFuture<Thread>();
+            java.util.concurrent.Future<?> close;
+            // Retirement marks the session as stopping before taking the receipt monitor to close its IO.
+            synchronized (receipts) {
+                close = worker.submit(() -> {
+                    started.complete(Thread.currentThread());
+                    retire.invoke(captures, original, fence);
+                    return null;
+                });
+                var thread = started.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                var threads = java.lang.management.ManagementFactory.getThreadMXBean();
+                Await.until("the original capture to enter retirement before closing its IO",
+                        java.time.Duration.ofSeconds(10), () -> {
+                            var info = threads.getThreadInfo(thread.threadId());
+                            return info != null && info.getLockInfo() != null
+                                    && info.getLockInfo().getIdentityHashCode() == System.identityHashCode(receipts);
+                        }, () -> "original retirement thread=" + threads.getThreadInfo(thread.threadId()));
+                requestStop.run();
+                endTenure.invoke(held);
+                whileClosing.run();
+            }
+            close.get(15, java.util.concurrent.TimeUnit.SECONDS);
+        }
+    }
+
     void endJetRunAndClaim(String pipeline) throws Exception {
         awaitPublishingIdle(convergenceDriver());
         var actuator = nativeLifecycleActuator();

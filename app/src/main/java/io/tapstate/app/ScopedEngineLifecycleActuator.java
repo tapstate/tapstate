@@ -606,6 +606,14 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     }
 
     @Override public void stop(String pipeline,boolean purge) {
+        try {
+            stopAndRelease(pipeline, purge);
+        } catch (HazelcastOperatorReadiness.OriginalCapturePendingException pending) {
+            throw pending.asRefusal();
+        }
+    }
+
+    private void stopAndRelease(String pipeline, boolean purge) {
         requireId(pipeline);
         if (captures instanceof ScopedPipelineCaptureCoordinator scoped) scoped.clearDirectRetries(pass.scope());
         boolean requestedStop = pass.intent().desired().targetState() == PipelineState.STOPPED;
@@ -618,9 +626,10 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
 
     @Override public boolean closeForStop(String pipeline, boolean purge) {
         try {
-            stop(pipeline, purge);
+            stopAndRelease(pipeline, purge);
             return true;
-        } catch (io.tapstate.spi.capture.SnapshotSession.PendingClose pending) {
+        } catch (io.tapstate.spi.capture.SnapshotSession.PendingClose
+                | HazelcastOperatorReadiness.OriginalCapturePendingException pending) {
             return false;
         } catch (TapstateException pending) {
             if (pending.code() == EngineError.JOB_STILL_ENDING || pending.code() == io.tapstate.runtime.srs.CaptureError.STILL_ENDING

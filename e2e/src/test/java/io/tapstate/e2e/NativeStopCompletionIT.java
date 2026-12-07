@@ -45,6 +45,74 @@ class NativeStopCompletionIT {
     private static final String PROCESSOR = "io.tapstate.runtime.srs.SrsSourceProcessor";
     private static final Duration READY = Duration.ofMinutes(2);
 
+    @Test void aTakeoverKeepsStopPendingWhileTheOriginalMemberClosesItsCapture(@TempDir Path directory)
+            throws Exception {
+        try (var storage = PreparedNativeStore.create()) {
+            String address = RoutableAddress.ofThisMachine();
+            int firstPort = RealProcessServer.reservePort();
+            int secondPort = RealProcessServer.reservePort();
+            String seeds = address + ":" + firstPort + "," + address + ":" + secondPort;
+            RealProcessServer.releasePort(firstPort);
+            try (var first = startMember(storage, TwoMemberCluster.NODE_A, firstPort, seeds, address)) {
+                RealProcessServer.releasePort(secondPort);
+                try (var second = RealProcessServer.startPrepared(storage.configurationUri(), "0.0.0.0",
+                        storage.connectorDirectory(), httpPort -> {
+                            var arguments = new java.util.ArrayList<>(TwoMemberCluster.arguments(
+                                    storage.clusterId(), TwoMemberCluster.NODE_B, secondPort, seeds, httpPort, address, null));
+                            arguments.add("--tapstate.converge.interval-ms=15000");
+                            return arguments;
+                        });
+                        var cache = MongoClients.create(storage.cacheUri())) {
+                    var next = new ControlPlane(second.baseUrl());
+                    storage.loginAndAwaitBusiness(next);
+                    var running = RunningPipeline.started(first, directory, storage);
+                    String pipeline = running.pipelineId();
+                    var control = running.control();
+                    assertThat(control.pipelineControllerOf(pipeline)).contains(TwoMemberCluster.NODE_A);
+                    assertThat(first.hasLocalCapture(pipeline)).isTrue();
+                    assertThat(first.stopPublishingObservationsAndAwaitWorkers()).isOne();
+                    first.awaitObservationWorkersIdle();
+                    var previousObservation = Await.answered("the original controller's observation",
+                            () -> control.observedAt(pipeline));
+                    var database = cache.getDatabase(storage.cacheDatabase());
+                    var checkpoints = SystemCollections.CACHE_PIPELINE_STATE.on(database);
+                    var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(database);
+                    var key = new Document("_id", pipeline);
+
+                    first.withOriginalCaptureClosing(pipeline, () -> next.stop(pipeline, false), () -> {
+                        var result = Await.answered("the successor to publish its first Stop result", READY,
+                                () -> java.util.Optional.ofNullable(observations.find(new Document("pipelineId", pipeline)
+                                        .append("observedAt", new Document("$gt", java.util.Date.from(previousObservation))))
+                                        .sort(new Document("observedAt", -1)).first()));
+
+                        assertThat(next.pipelineControllerOf(pipeline)).contains(TwoMemberCluster.NODE_B);
+                        assertThat(checkpoints.find(key).first())
+                                .as("the successor retains the running checkpoint and exact Stop reservation")
+                                .containsEntry("stateJson", "RUNNING").containsKey("stopReservation");
+                        assertThat(result.get("metrics", Document.class))
+                                .as("a pending close publishes no reconciliation failure")
+                                .doesNotContainKey("reconcileFailuresInARow");
+                        assertThat(next.explain(pipeline).get("pending")).isEqualTo(Map.of("reason", "STOP_PENDING"));
+                    });
+
+                    Await.until("the original reservation to retire after the close completes", READY, () -> {
+                        var checkpoint = checkpoints.find(key).first();
+                        return "STOPPED".equals(checkpoint.getString("stateJson")) && !checkpoint.containsKey("stopReservation");
+                    }, () -> String.valueOf(checkpoints.find(key).first()));
+                    assertThat(first.hasLocalCapture(pipeline)).isFalse();
+                }
+            } finally {
+                RealProcessServer.releasePort(secondPort);
+            }
+        }
+    }
+
+    private static InProcessServer startMember(PreparedNativeStore storage, String node, int port, String seeds, String address) {
+        var arguments = new java.util.ArrayList<>(TwoMemberCluster.arguments(storage.clusterId(), node, port, seeds, 0, address, null));
+        arguments.add("--server.address=" + address);
+        return InProcessServer.startPrepared(storage, arguments);
+    }
+
     @Test void stopClosesTheDisplacedCaptureAfterTheJetResultExpires(@TempDir Path directory) throws Exception {
         try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage);
                 var cache = MongoClients.create(storage.cacheUri())) {
