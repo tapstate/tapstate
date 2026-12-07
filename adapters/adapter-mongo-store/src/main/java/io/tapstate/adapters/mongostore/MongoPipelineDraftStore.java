@@ -76,7 +76,7 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
     }
 
     @Override public RevisionFeed watchRevisions() {
-        return new MongoDraftRevisionFeed(drafts, watchTiming);
+        return new MongoDraftRevisionFeed(client, drafts, watchTiming);
     }
 
     @Override
