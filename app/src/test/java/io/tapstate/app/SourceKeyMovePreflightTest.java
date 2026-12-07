@@ -13,6 +13,7 @@ import com.hazelcast.config.SerializerConfig;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.function.SupplierEx;
+import com.hazelcast.jet.Job;
 import com.hazelcast.jet.core.DAG;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.Watermark;
@@ -104,6 +105,14 @@ class SourceKeyMovePreflightTest {
         first = Hazelcast.newHazelcastInstance(config(name));
         second = Hazelcast.newHazelcastInstance(config(name));
         assertThat(first.getCluster().getMembers()).hasSize(2);
+    }
+
+    private static void cancelAndAwaitTermination(Job job) throws Exception {
+        var completion = job.getFuture();
+        if (completion.isDone()) return;
+        // Both members share the test probes. A late write must not signal the next case.
+        job.cancel();
+        completion.handle((result, failure) -> null).get(20, TimeUnit.SECONDS);
     }
 
     @AfterAll static void stop() {
@@ -213,7 +222,7 @@ class SourceKeyMovePreflightTest {
             assertThat(SECOND_TRANSFORMS.get()).as("each actual first-Map output passes the second Map once")
                     .isEqualTo(2);
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
         }
     }
 
@@ -280,7 +289,7 @@ class SourceKeyMovePreflightTest {
             assertThat(TRANSFORMS.get()).as("complete inputs reuse the Map result and incomplete images stop before it")
                     .isEqualTo(missingOldField && explicitKey ? 0 : 1);
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
         }
     }
 
@@ -340,7 +349,7 @@ class SourceKeyMovePreflightTest {
             assertThat(TRANSFORMS.get()).as("complete inputs reuse one evaluation and incomplete images stop before it")
                     .isEqualTo(missingOldField ? 0 : 1);
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
         }
     }
 
@@ -399,7 +408,7 @@ class SourceKeyMovePreflightTest {
             assertThat(TRANSFORMED_WRITES).filteredOn(row -> !row.after().containsKey("external_id")).singleElement()
                     .satisfies(row -> assertThat(row.after()).containsEntry("order_no", 11L));
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
         }
     }
 
@@ -467,7 +476,7 @@ class SourceKeyMovePreflightTest {
             assertThat(fixture.pending.get().ranges()).containsValue(new PipelineKeyMoveWindows.Range(1, 1, 1));
             run.receipt.complete(new WriteResult(1, 1));
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
         }
     }
 
@@ -548,7 +557,7 @@ class SourceKeyMovePreflightTest {
             }
             assertThat(fixture.pending.get()).isNull();
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
         }
     }
 
@@ -591,7 +600,7 @@ class SourceKeyMovePreflightTest {
             if (clear) assertThat(VERIFIED_SINKS).containsExactlyElementsOf(selectFirst ? List.of("first", "second") : List.of("second"));
             else assertThat(VERIFIED_SINKS).isEmpty();
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
         }
     }
 
@@ -668,7 +677,7 @@ class SourceKeyMovePreflightTest {
             }
             assertThat(PREPARATIONS.get()).isEqualTo(explicitKey ? 1 : 0);
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
         }
     }
 
@@ -744,7 +753,7 @@ class SourceKeyMovePreflightTest {
             }
             assertThat(fixture.pending.get()).isNull();
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
         }
     }
 
@@ -813,7 +822,7 @@ class SourceKeyMovePreflightTest {
             }
             assertThat(fixture.pending.get()).as("the unchanged source keys or delete leave no key-move interval").isNull();
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
         }
     }
 
@@ -894,7 +903,7 @@ class SourceKeyMovePreflightTest {
             assertThat(selected.get(3).before()).containsEntry("external_id", 60L);
             assertThat(fixture.pending.get().ranges()).containsValue(new PipelineKeyMoveWindows.Range(1, 3, 3));
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
         }
     }
 
@@ -950,7 +959,7 @@ class SourceKeyMovePreflightTest {
             }
             assertThat(fixture.pending.get()).isNull();
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
         }
     }
 
@@ -1030,7 +1039,7 @@ class SourceKeyMovePreflightTest {
                 assertThat(run.bounds.values()).noneMatch(order -> order.seq() >= 1);
             }
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
         }
     }
 
@@ -1113,7 +1122,7 @@ class SourceKeyMovePreflightTest {
                 assertThat(row.after()).containsEntry("external_id", conflictingKey);
             });
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
         }
     }
 
@@ -1242,7 +1251,7 @@ class SourceKeyMovePreflightTest {
             });
             assertThat(currentInterval.get().ranges()).containsValue(new PipelineKeyMoveWindows.Range(1, 7, 7));
         } finally {
-            if (!job.getFuture().isDone()) job.cancel();
+            cancelAndAwaitTermination(job);
             expansionAcknowledged.completeExceptionally(new java.util.concurrent.CancellationException("test stopped"));
         }
     }
