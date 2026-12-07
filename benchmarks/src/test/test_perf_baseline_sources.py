@@ -331,6 +331,31 @@ class BaselineSourcesTest(unittest.TestCase):
         self.assertEqual("result-unavailable", missing["memory_budget_checks"][0]["status"])
         self.assertNotIn("memory_failures", missing)
 
+    def test_snapshot_tier_allows_numeric_cross_cpu_comparison_without_loosening_provenance(self):
+        row = {"case_id": "filter.snapshot.basic.large", "case_version": 2, "status": "completed",
+               "mode": "snapshot", "scale": "formal", "environment_profile": "ubuntu-24.04-x64-op",
+               "environment": {"arch": "amd64", "cpu_count": 4, "jdk": "21.0.13+9-LTS"},
+               "snapshot_completion": {"status": "eligible", "completion_ms": 2400, "clock_resolution_ms": 1},
+               "snapshot_probe": {"protocol": "snapshot-pdk-ack"},
+               "target_readback_rows": 40000}
+        observed = {"cpu": "AMD", "runner_image": "ubuntu24 build2", "mongo_images": ["mongo@digest"],
+                    "architecture": "x86_64", "cpu_count": "4", "memory_mib": "15983",
+                    "java": 'openjdk version "21.0.13"'}
+        initial = {**observed, "cpu": "Intel", "runner_image": "ubuntu24 build1", "memory_mib": "15701"}
+        row["runner"] = report.runner_identity(row, observed, snapshot=True)
+        _, _, binding = next(report.source_metrics(row))
+        conditions = {key: row.get(key) for key in (*report.CASE_CONDITIONS, "environment_profile")}
+        conditions["runner"] = report.runner_identity(row, initial, snapshot=True)
+        reference = {"conditions": conditions, "measurement": {},
+                     "arms": {"single": {"metrics": {"completion_ms": [
+                         {**binding, "availability": "measured", "summary": {"median": 2000}}]}}}}
+        comparison = report.compare_reference(row, reference, "accepted", {})
+        self.assertEqual(2400, comparison["arms"]["single"]["completion_ms"]["observed"])
+        self.assertFalse(comparison["arms"]["single"]["completion_ms"]["automatic_eligible"])
+        self.assertFalse(report.matches_reference(row, reference, source=True))
+        row["runner"] = report.runner_identity(row, {**observed, "memory_mib": "32768"}, snapshot=True)
+        self.assertEqual("incompatible", report.compare_reference(row, reference, "accepted", {})["status"])
+
     def test_zero_reference_requires_explicit_thresholds(self):
         release = deepcopy(self.fixture["initial"])
         reference = release["cases"][self.nest]["current"]
