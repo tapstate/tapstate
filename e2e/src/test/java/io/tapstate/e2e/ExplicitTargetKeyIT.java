@@ -178,22 +178,24 @@ class ExplicitTargetKeyIT {
         DockerGate.require();
         RealConnectorGate.require("mysql", "mongodb-atlas");
         String database = "orders_" + UUID.randomUUID().toString().replace("-", "");
-        try (var target = NetworkedMongo.start()) {
-            verifyOrders(database, target.uriForThisHost(database), project, shared, tier);
+        boolean interruptSwitch = tier == Tiers.IN_PROCESS && !shared;
+        try (var target = interruptSwitch ? NetworkedMongo.startWithTestCommands() : NetworkedMongo.start()) {
+            verifyOrders(database, target.uriForThisHost(database), project, shared, tier, interruptSwitch ? target : null);
         }
     }
 
     static void verifyOrders(String database, String targetUri, boolean project, boolean shared) throws Exception {
-        verifyOrders(database, targetUri, project, shared, Tiers.REAL_PROCESS);
+        verifyOrders(database, targetUri, project, shared, Tiers.REAL_PROCESS, null);
     }
 
-    private static void verifyOrders(String database, String targetUri, boolean project, boolean shared, Tiers tier) throws Exception {
+    private static void verifyOrders(String database, String targetUri, boolean project, boolean shared, Tiers tier,
+            NetworkedMongo isolatedStore) throws Exception {
         var mysql = SharedMySql.settings(database);
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
                 AutoCloseable dropSource = () -> sql.execute("DROP DATABASE `" + database + "`");
                 var client = MongoClients.create(targetUri);
                 AutoCloseable dropTarget = () -> client.getDatabase(database).drop();
-                var storage = PreparedNativeStore.create();
+                var storage = isolatedStore == null ? PreparedNativeStore.create() : PreparedNativeStore.createOn(isolatedStore);
                 var server = tier.launch(storage)) {
             sql.execute("CREATE TABLE ORDERS (ID INT PRIMARY KEY, TENANT INT NOT NULL, ORDER_NO INT NOT NULL, "
                     + (project ? "ALT_NO INT NOT NULL DEFAULT 900, UNIQUE KEY uq_alt (TENANT, ALT_NO), " : "")
@@ -884,9 +886,42 @@ class ExplicitTargetKeyIT {
             throws Exception {
         workspace.compute("orders.tap.yml", (name, text) -> text.replace("after.VAL >= 1", "after.VAL >= 0"));
         control.apply(workspace);
-        control.lifecycle(PIPELINE, LifecycleVerb.START);
         try (var cache = MongoClients.create(storage.cacheUri())) {
-            var receipts = cache.getDatabase(storage.cacheDatabase()).getCollection("sink_preparations");
+            var database = cache.getDatabase(storage.cacheDatabase());
+            var receipts = database.getCollection("sink_preparations");
+            var before = receipts.find().into(new ArrayList<>());
+            var position = sourceProgress(storage, false);
+            var claims = database.getCollection("workload_claims");
+            var scope = new Document("pipelineScope.pipelineId", PIPELINE).append("sinkPreparations", new Document("$exists", true));
+            var prior = claims.find(scope).first();
+            var first = rows.find().into(new ArrayList<>());
+            var second = peer.find().into(new ArrayList<>());
+            // The private window has already been staged in the transaction when its first target write fails.
+            var admin = cache.getDatabase("admin");
+            var fault = new Document("configureFailPoint", "failCommand");
+            var rule = new Document("failCommands", List.of("update"))
+                    .append("namespace", receipts.getNamespace().getFullName()).append("errorCode", 13);
+            var armed = admin.runCommand(new Document(fault).append("mode", "alwaysOn").append("data", rule));
+            Document disabled;
+            try {
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                Await.until("the interrupted switch reports the target write failure", BOUND,
+                        () -> control.failure(PIPELINE).isPresent(), () -> control.pipelineStatus(PIPELINE).toString());
+                assertThat(control.failure(PIPELINE).orElseThrow().code()).isEqualTo(IoError.STORE_UNAVAILABLE.code());
+            } finally {
+                disabled = admin.runCommand(new Document(fault).append("mode", "off"));
+            }
+            assertThat(disabled.get("count", Number.class).longValue()).isGreaterThan(armed.get("count", Number.class).longValue());
+            stopAndSettle(control);
+            var interrupted = claims.find(scope).first();
+            assertThat(interrupted.getLong("executionGeneration")).isGreaterThan(prior.getLong("executionGeneration"));
+            assertThat(interrupted.get("sinkPreparations")).isEqualTo(prior.get("sinkPreparations"));
+            assertThat(interrupted.get("pipelineSources")).isEqualTo(prior.get("pipelineSources"));
+            assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(before);
+            assertThat(position.equals(sourceProgress(storage, false))).as("old window and writer confirmations").isTrue();
+            assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(first);
+            assertThat(peer.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(second);
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
             Await.until("both targets use ID at the retained cutoff", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
                 var batch = receipts.find().into(new ArrayList<>());
