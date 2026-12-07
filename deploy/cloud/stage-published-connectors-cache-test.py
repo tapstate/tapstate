@@ -28,6 +28,18 @@ CACHE = load("connector_cache", "stage-published-connectors-cache.py")
 FIXTURES = load("connector_cache_fixtures", "stage-published-connectors-test.py")
 
 
+class RepositoryApiTest(unittest.TestCase):
+    def test_repository_metadata_uses_the_route_without_a_trailing_slash(self):
+        with patch.object(CACHE, "command", return_value='{"default_branch":"main"}') as command:
+            self.assertEqual({"default_branch": "main"}, CACHE.api("owner/repo", ""))
+        command.assert_called_once_with(["gh", "api", "repos/owner/repo"], input_text=None)
+
+    def test_repository_subresource_keeps_its_path(self):
+        with patch.object(CACHE, "command", return_value='{"id":7}') as command:
+            self.assertEqual({"id": 7}, CACHE.api("owner/repo", "actions/runs/7"))
+        command.assert_called_once_with(["gh", "api", "repos/owner/repo/actions/runs/7"], input_text=None)
+
+
 class CacheFillTest(unittest.TestCase):
     def setUp(self):
         self.fixture = FIXTURES.PublishedConnectorsTest(methodName="runTest")
@@ -228,6 +240,75 @@ class CacheFillTest(unittest.TestCase):
             return ""
 
         return selection, run, download
+
+    def test_hydrate_logs_only_the_first_successful_lookup(self):
+        selection, run, download = self.hydrate_fixture()
+        queued = dict(run, status="queued", conclusion=None, created_at="2026-12-06T17:37:54Z")
+        output = ("HTTP/2.0 200 OK\nX-Github-Request-Id: 1234:ABCD:5678\n"
+                  "Set-Cookie: secret-value\n\n" + json.dumps(queued))
+        responses = iter(['{"default_branch":"main"}', '{"workflow_run_id":9}', json.dumps(queued), json.dumps(run)])
+
+        def respond(arguments, **kwargs):
+            if arguments[:3] == ["gh", "run", "download"]:
+                return download(arguments)
+            response = next(responses)
+            return output if "--include" in arguments else response
+
+        with patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main", "TAPSTATE_CACHE_SOURCE_SHA": "a" * 40}), \
+                patch.object(CACHE, "command", side_effect=respond) as command, \
+                patch.object(CACHE.time, "sleep") as wait, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            CACHE.hydrate("owner/repo", 7, 1, "onprem", selection, self.cache)
+        self.assertEqual(1, len(stderr.getvalue().splitlines()))
+        calls = [call.args[0] for call in command.call_args_list]
+        self.assertEqual(1, sum("--method" in args for args in calls))
+        self.assertEqual(["gh", "api", "repos/owner/repo/actions/runs/9", "--include"], calls[2])
+        self.assertEqual(["gh", "api", "repos/owner/repo/actions/runs/9"], calls[3])
+        wait.assert_called_once()
+        record = json.loads(stderr.getvalue().split(": ", 1)[1])
+        self.assertEqual("a" * 40, record.pop("source_sha"))
+        self.assertIn("lookup_at", record)
+        self.assertEqual(
+            {"parent_run": 7, "parent_attempt": 1, "profile": "onprem", "child_run": 9,
+             "http_status": 200, "github_request_id": "1234:ABCD:5678",
+             "child_created_at": "2026-12-06T17:37:54Z"},
+            {key: value for key, value in record.items() if key != "lookup_at"})
+        self.assertNotIn("secret-value", stderr.getvalue())
+
+    def test_hydrate_logs_http_and_transport_failures_without_an_extra_call(self):
+        selection, _, _ = self.hydrate_fixture()
+        for error, expected in (
+            (subprocess.CalledProcessError(
+                1, "gh", output="HTTP/2.0 404 Not Found\nX-Github-Request-Id: 1234:ABCD:5678\n\nsecret-value",
+                stderr="secret-value"), {"http_status": 404, "github_request_id": "1234:ABCD:5678"}),
+            (subprocess.CalledProcessError(1, "gh", stderr="dial tcp: connection reset by peer: secret-value"),
+             {"transport_error": "connection"}),
+            (subprocess.TimeoutExpired("gh", 60, output=b"secret-value"), {"transport_error": "timeout"}),
+            (subprocess.TimeoutExpired(
+                "gh", 60, output=b"HTTP/2.0 200 OK\r\nX-Github-Request-Id: 1234:ABCD:5678\r\n"
+                b"Set-Cookie: secret-value\r\n\r\npartial-body-\xff"),
+             {"http_status": 200, "github_request_id": "1234:ABCD:5678", "transport_error": "timeout"}),
+        ):
+            with self.subTest(expected=expected), \
+                    patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main", "TAPSTATE_CACHE_SOURCE_SHA": ""}), \
+                    patch.object(CACHE, "command", side_effect=[
+                        '{"default_branch":"main"}', '{"workflow_run_id":9}', error]) as command, \
+                    patch.object(CACHE.time, "sleep") as wait, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(type(error)) as caught:
+                    CACHE.hydrate("owner/repo", 7, 1, "onprem", selection, self.cache)
+            self.assertIs(error, caught.exception)
+            self.assertEqual(3, command.call_count)
+            self.assertEqual(1, sum("--method" in call.args[0] for call in command.call_args_list))
+            wait.assert_not_called()
+            self.assertEqual(1, len(stderr.getvalue().splitlines()))
+            self.assertEqual(["gh", "api", "repos/owner/repo/actions/runs/9", "--include"], command.call_args.args[0])
+            record = json.loads(stderr.getvalue().split(": ", 1)[1])
+            self.assertIn("lookup_at", record)
+            self.assertEqual({"parent_run": 7, "parent_attempt": 1, "profile": "onprem", "child_run": 9, **expected},
+                             {key: value for key, value in record.items() if key != "lookup_at"})
+            self.assertNotIn("secret-value", stderr.getvalue())
+            self.assertNotIn("partial-body", stderr.getvalue())
 
     def test_hydrate_verifies_receipts_and_populates_only_selected_digests(self):
         selection, run, download = self.hydrate_fixture()

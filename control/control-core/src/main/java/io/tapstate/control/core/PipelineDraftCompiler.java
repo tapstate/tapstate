@@ -295,6 +295,17 @@ public final class PipelineDraftCompiler {
                             "related association contains duplicate child field: " + pair.childField());
                 }
             });
+            if (relation.orOn() != null) {
+                for (Map<String, String> alternative : relation.orOn()) {
+                    if (alternative.isEmpty()) {
+                        throw new IllegalArgumentException("relation alternative requires at least one association condition");
+                    }
+                    alternative.forEach((child, parent) -> {
+                        requiredText(child, "alternative child field");
+                        requiredText(parent, "alternative parent field");
+                    });
+                }
+            }
             List<String> key = relation.key().isEmpty() ? null : relation.key();
             List<String> arrayKey = relation.shape().holdsRows() ? relation.arrayKey() : null;
             EmbedAs shape = switch (relation.shape()) {
@@ -310,7 +321,7 @@ public final class PipelineDraftCompiler {
                     shape,
                     relation.shape().hasPath() ? relation.path() : null,
                     key, arrayKey, null, relation.tracksKeyChanges() ? Boolean.TRUE : null,
-                    embedsFor(related.id(), children), rollup));
+                    embedsFor(related.id(), children), rollup, relation.orOn()));
         }
         return result;
     }
@@ -623,42 +634,62 @@ public final class PipelineDraftCompiler {
             }
             return;
         }
+        if ("aggregate".equals(node.type())) {
+            tables.add(graphStepId(node));
+            return;
+        }
         if ("nest".equals(node.type()) || "join".equals(node.type())) {
-            Step.Inline transform = steps.get(nodeId);
-            if (transform == null) {
-                throw new IllegalArgumentException("graph target requires a connected upstream step: " + nodeId);
-            }
-            String alias = switch (transform.body()) {
-                case TransformBody.Nest nest -> nest.root().from();
-                case TransformBody.Join join -> graphJoinFactAlias(nodeId, join.sql());
-                default -> throw new IllegalStateException("expected a Nest or Join step: " + node.id());
-            };
-            FromRef ref = ((FromClause.Aliases) transform.from()).aliases().get(alias);
-            List<String> candidates = "join".equals(node.type())
-                    ? inputs.getOrDefault(nodeId, List.of()) : List.copyOf(nodes.keySet());
-            for (String candidateId : candidates) {
-                PipelineDraft.Node candidate = nodes.get(candidateId);
-                SourceRef binding = bindings.get(candidateId);
-                if (binding != null) {
-                    for (SourceTableSelection selection : sourceTableSelections(candidate)) {
-                        if (graphFromRef(selection.reference(binding.binding())).equals(ref)) {
-                            tables.add(selection.renameKey());
-                            return;
-                        }
-                    }
-                } else if ("nest".equals(node.type()) && !candidateId.equals(nodeId)
-                        && (FromRef.literal(candidateId).equals(ref)
-                                || FromRef.literal(graphStepId(candidate)).equals(ref))) {
-                    collectOutputTables(candidateId, nodes, inputs, bindings, steps, visited, tables);
-                    return;
-                }
-            }
-            throw new IllegalArgumentException("graph " + node.type()
-                    + " output does not resolve to an upstream table: " + ref);
+            collectNestOrJoinOutputTables(node, nodes, inputs, bindings, steps, visited, tables);
+            return;
         }
         for (String input : inputs.getOrDefault(nodeId, List.of())) {
             collectOutputTables(input, nodes, inputs, bindings, steps, visited, tables);
         }
+    }
+
+    private static void collectNestOrJoinOutputTables(PipelineDraft.Node node, Map<String, PipelineDraft.Node> nodes,
+            Map<String, List<String>> inputs, Map<String, SourceRef> bindings, Map<String, Step.Inline> steps,
+            Set<String> visited, Set<String> tables) {
+        String nodeId = node.id();
+        Step.Inline transform = steps.get(nodeId);
+        if (transform == null) {
+            throw new IllegalArgumentException("graph target requires a connected upstream step: " + nodeId);
+        }
+        String alias = switch (transform.body()) {
+            case TransformBody.Nest nest -> nest.root().from();
+            case TransformBody.Join join -> graphJoinFactAlias(nodeId, join.sql());
+            default -> throw new IllegalStateException("expected a Nest or Join step: " + nodeId);
+        };
+        FromRef ref = ((FromClause.Aliases) transform.from()).aliases().get(alias);
+        boolean nestOutput = "nest".equals(node.type());
+        List<String> candidates = nestOutput ? List.copyOf(nodes.keySet()) : inputs.getOrDefault(nodeId, List.of());
+        for (String candidateId : candidates) {
+            PipelineDraft.Node candidate = nodes.get(candidateId);
+            SourceRef binding = bindings.get(candidateId);
+            if (binding != null) {
+                SourceTableSelection selection = sourceSelectionForRef(candidate, binding, ref);
+                if (selection != null) {
+                    tables.add(selection.renameKey());
+                    return;
+                }
+                continue;
+            }
+            if (nestOutput && !candidateId.equals(nodeId)
+                    && (FromRef.literal(candidateId).equals(ref)
+                            || FromRef.literal(graphStepId(candidate)).equals(ref))) {
+                collectOutputTables(candidateId, nodes, inputs, bindings, steps, visited, tables);
+                return;
+            }
+        }
+        throw new IllegalArgumentException("graph " + node.type()
+                + " output does not resolve to an upstream table: " + ref);
+    }
+
+    private static SourceTableSelection sourceSelectionForRef(PipelineDraft.Node source, SourceRef binding,
+            FromRef ref) {
+        return sourceTableSelections(source).stream()
+                .filter(selection -> graphFromRef(selection.reference(binding.binding())).equals(ref))
+                .findFirst().orElse(null);
     }
 
     private static String graphJoinFactAlias(String nodeId, String sql) {

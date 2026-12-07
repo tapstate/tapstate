@@ -302,6 +302,39 @@ class SharedSrsObservationRoutingTest {
                 new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null));
         assertThatThrownBy(() -> new StoreBackedSinkPositions(port).apply("flow")).isInstanceOf(TapstateException.class);verifyNoInteractions(meta);
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"unrelated", "pipeline", "source", "capture", "storage"})
+    void aConfigWriteDuringTheCursorReadRequiresTheOriginalDependencies(String change) {
+        var storage = mock(StorageBindingStore.class);
+        var binding = bound.preparation();
+        when(configuration.bindings()).thenReturn(storage);
+        when(storage.cachePreparation()).thenReturn(Optional.of(binding));
+        when(configuration.configurationRevision()).thenReturn(1L);
+        var context = topology(2).consumers().getFirst().context();
+        var offset = consumers.observationCursor(context);
+        when(consumers.observationCursor(context)).thenAnswer(call -> {
+            when(configuration.configurationRevision()).thenReturn(2L);
+            switch (change) {
+                case "pipeline" -> memory.artifacts().save(new PipelineResource("flow", null,
+                        List.of(SourceRef.spec("input", false)), null, null, null, null, null));
+                case "source" -> memory.artifacts().save(new SourceResource("input", null, "mongo",
+                        Map.of("host", "new.invalid"), source.mode(), source.tables(), source.srs(), null));
+                case "capture" -> when(captures.read(BUSINESS, preparation.captureId())).thenReturn(Optional.empty());
+                case "storage" -> when(storage.cachePreparation()).thenReturn(Optional.of(new CachePreparation(
+                        "next", new CacheAuthScope("cluster", 2, StorageBinding.Mode.OP, "next-cache", 1))));
+            }
+            return offset;
+        });
+
+        var positions = new StoreBackedSinkPositions(port);
+        if (change.equals("unrelated")) {
+            assertThat(positions.apply("flow")).containsExactly(entry("orders", "new-physical-confirmation"));
+        } else {
+            assertThatThrownBy(() -> positions.apply("flow")).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        }
+    }
     @Test void aBindingOrScopeChangeDuringTheReadCannotRetargetTheOriginalObservation() {
         when(consumers.observationCursor(topology(2).consumers().getFirst().context())).thenAnswer(call -> {
             when(mappings.read("flow")).thenReturn(Optional.of(new PipelineStateMapping("flow",3,PipelineStateMapping.Phase.ACTIVE,null)));

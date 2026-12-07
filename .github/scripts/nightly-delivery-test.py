@@ -60,6 +60,9 @@ class RoutingTest(DeliveryFixture):
                 messages = self.planned()
                 self.assertEqual([('basic', 'group'), ('feature', 'owner')],
                                  [(m['lane'], m['destination']) for m in messages])
+                self.assertEqual('Nightly Test | Basic | o/r | 2026-12-04', messages[0]['text'].splitlines()[0])
+                self.assertEqual(f'Basic: {basic}', messages[0]['text'].splitlines()[2])
+                self.assertEqual('Nightly Feature | o/r | 2026-12-04', messages[1]['text'].splitlines()[0])
                 keys = [m['key'] for m in messages]
                 identities = identities or keys
                 self.assertEqual(identities, keys)
@@ -72,6 +75,7 @@ class RoutingTest(DeliveryFixture):
         message, = self.planned()
         self.assertEqual(('both', 'owner'), (message['lane'], message['destination']))
         self.assertEqual({'basic', 'feature'}, set(message['results']))
+        self.assertEqual('Nightly Both | o/r | 2026-12-04', message['text'].splitlines()[0])
 
     def test_interrupted_manual_full_can_be_recovered_as_one_private_report(self):
         sha = self.context['tested_sha']
@@ -91,6 +95,24 @@ class RoutingTest(DeliveryFixture):
             self.assertEqual('cancelled', message['results']['feature']['conclusion'])
             jobs.pop(0)
             self.assertEqual([], list(consumer.validated_intents('o/r', 3, 'main')))
+
+    def test_automated_full_run_does_not_supply_or_recover_private_reports(self):
+        sha = self.context['tested_sha']
+        identity = 'a0a0a0a0-1111-4222-8333-b4b4b4b4b4b4'
+        event = {'repository': {'default_branch': 'main'},
+                 'inputs': {'scope': 'both', 'source-sha': sha, 'automation-key': identity}}
+        with patch.object(notifier.chain, 'api') as read:
+            self.assertEqual([], notifier.message_plan('o/r', event, 3, sha, 'both', self.destinations))
+        read.assert_not_called()
+        run = {'id': 3, 'path': consumer.BATCH_WORKFLOW, 'head_branch': 'main', 'run_attempt': 1,
+               'head_repository': {'id': 42, 'full_name': 'o/r'}, 'event': 'workflow_dispatch',
+               'display_title': f'Nightly Test Batch (both) @ {sha} | Auto {identity}'}
+        with patch.object(consumer, 'github_run', return_value=run), \
+                patch.object(consumer, 'invoke') as artifacts, \
+                patch.object(consumer, 'message_plan') as rebuild:
+            self.assertEqual([], list(consumer.validated_intents('o/r', 3, 'main')))
+        artifacts.assert_not_called()
+        rebuild.assert_not_called()
 
     def test_single_manual_release_diagnostic_and_rerun_do_not_notify(self):
         for purpose, scope, attempt in [('manual', 'basic', 1), ('manual', 'feature', 1),

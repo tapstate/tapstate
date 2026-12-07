@@ -36,6 +36,8 @@ a-join-naming-a-column-its-table-lacks-fails-with-a-code on IN_PROCESS
 a-join-naming-a-column-its-table-lacks-fails-with-a-code on REAL_PROCESS
 a-large-recompute-finishes-after-the-input-stops on IN_PROCESS
 a-large-recompute-finishes-after-the-input-stops on REAL_PROCESS
+a-map-renames-an-order-key on IN_PROCESS
+a-map-renames-an-order-key on REAL_PROCESS
 a-mongo-collection-lands-in-the-managed-store on IN_PROCESS
 a-mongo-collection-lands-in-the-managed-store on REAL_PROCESS
 a-moving-customer-leaves-the-other-customer-in-place on IN_PROCESS

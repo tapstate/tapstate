@@ -4,7 +4,7 @@ import io.tapstate.benchmarks.PerfCase;
 
 @PerfCase(
         id = "filter.snapshot.basic.small",
-        version = 1,
+        version = 2,
         description = "Retain even keys and verify both retained and excluded rows.",
         group = "filter",
         operators = {"filter"},
@@ -22,7 +22,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "filter.snapshot.basic.standard",
-        version = 1,
+        version = 2,
         description = "Retain even keys and verify both retained and excluded rows.",
         group = "filter",
         operators = {"filter"},
@@ -40,7 +40,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "filter.snapshot.basic.wide",
-        version = 1,
+        version = 2,
         description = "Retain even keys and verify both retained and excluded rows.",
         group = "filter",
         operators = {"filter"},
@@ -58,7 +58,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "filter.snapshot.basic.large",
-        version = 1,
+        version = 2,
         description = "Retain even keys and verify both retained and excluded rows.",
         group = "filter",
         operators = {"filter"},
@@ -76,7 +76,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "filter.live.basic.standard",
-        version = 1,
+        version = 2,
         description = "Measure event-to-acknowledgement latency for filter with live insert, update and delete.",
         group = "filter",
         operators = {"filter"},
@@ -94,7 +94,7 @@ import io.tapstate.benchmarks.PerfCase;
 )
 @PerfCase(
         id = "filter.backlog.basic.standard",
-        version = 1,
+        version = 2,
         description = "Measure catch-up for filter against a fixed insert, update and delete backlog.",
         group = "filter",
         operators = {"filter"},

@@ -424,12 +424,15 @@ final class ControlPlane {
     }
 
     /** A fault witness can wait through the driver's transaction retry window, preserving coded refusals. */
-    Optional<List<String>> artifactIdsIfConfigurationAvailable(Duration timeout) {
+    Optional<List<String>> artifactIdsIfConfigurationAvailable(Duration timeout, String... publishedUnavailableCodes) {
         HttpResponse<String> response = send(authedGet("/api/artifacts", timeout));
-        if (response.statusCode() == 503
-                && Set.of(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE.code(),
-                        io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code()).contains(codeOf(response.body()))) {
-            return Optional.empty();
+        if (response.statusCode() == 503) {
+            String code = codeOf(response.body());
+            if (io.tapstate.spi.store.IoError.STORE_UNAVAILABLE.code().equals(code)
+                    || io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code().equals(code)
+                    || java.util.Arrays.asList(publishedUnavailableCodes).contains(code)) {
+                return Optional.empty();
+            }
         }
         return Optional.of(artifactIds(response));
     }
@@ -1109,6 +1112,16 @@ final class ControlPlane {
                 .map(each -> each instanceof Map<?, ?> row ? row.get("id") : null)
                 .map(String::valueOf)
                 .toList();
+    }
+
+    /** Reads the published model comparison through the authenticated product boundary. */
+    List<?> derivedSchemas(String pipelineId) {
+        HttpResponse<String> response = send(authedGet("/api/pipelines/" + urlSegment(pipelineId) + "/derived-schema"));
+        expect(response, 200, "read derived schemas of " + pipelineId);
+        if (!(JsonReader.parse(response.body()) instanceof List<?> reports)) {
+            throw new AssertionError("derived-schema response is not a list: " + response.body());
+        }
+        return reports;
     }
 
     /** Discovers a source's model, which is what a target table is later derived from. */

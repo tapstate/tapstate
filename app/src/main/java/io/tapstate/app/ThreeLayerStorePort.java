@@ -128,6 +128,20 @@ final class ThreeLayerStorePort implements StorePort {
         return new PlanningScope(original, this::active);
     }
 
+    long observationRevision() {
+        active();
+        return configuration.configurationRevision();
+    }
+
+    void verifySinkObservation(PipelineIntentScope original, long revision, Runnable verifyDependencies) {
+        long current = observationRevision();
+        if (!original.equals(scope(original.pipelineId()))) throw refused();
+        if (current == revision) return;
+        verifyDependencies.run();
+        if (configuration.bindings().cachePreparation().filter(binding -> business().equals(binding.businessScope())).isEmpty()
+                || current != observationRevision() || !original.equals(scope(original.pipelineId()))) throw refused();
+    }
+
     SchemaStore startSchemas() {
         active();
         return bound.cache().admittedStartSchemas(business(), this::active);
@@ -746,19 +760,21 @@ final class ThreeLayerStorePort implements StorePort {
         });
     }
     Optional<SrsMeta> unsharedStartProgress(String chain) { return directPosition(chain); }
-    Optional<ConsumerOffset> sharedSinkOffset(PlanningScope reading, io.tapstate.core.model.SourceResource source,
+    Optional<CapturePreparation> sinkObservationCapture(PipelineIntentScope original, io.tapstate.core.model.SourceResource source,
             SourceCaptureResolution canonical) {
-        var original = reading.scope();
         Supplier<SrsStores> stores = () -> bound.cache().srs(business(), this::active);
         var prepared = sharedDescriptor(original, source, canonical,
                 id -> configuration.capturePreparations().read(business(), id), stores);
         if (prepared.isEmpty()) {
             requireNoOrphanedCapture(canonical, captureId(captureBinding(original, canonical), canonical), stores);
-            return Optional.empty();
         }
+        return prepared;
+    }
+
+    Optional<ConsumerOffset> sharedSinkOffset(PipelineIntentScope original, CapturePreparation prepared, String binding) {
         // The cursor snapshot proves its own attachment, generation and checkpoint dependencies.
         var context = new io.tapstate.spi.store.SrsConsumerContext(
-                new io.tapstate.spi.store.SrsConsumerKey(prepared.orElseThrow().chainId(), original.pipelineId(), canonical.sourceId()),
+                new io.tapstate.spi.store.SrsConsumerKey(prepared.chainId(), original.pipelineId(), binding),
                 original.stateGeneration());
         return bound.cache().observationCursor(business(), context, this::active);
     }

@@ -886,7 +886,7 @@ final class RealProcessServer implements ServerHandle {
         }
     }
 
-    private static Path bootJar() {
+    static Path bootJar() {
         String configured = System.getProperty(BOOT_JAR_PROPERTY);
         if (configured == null || configured.isBlank()) {
             throw new AssertionError(
