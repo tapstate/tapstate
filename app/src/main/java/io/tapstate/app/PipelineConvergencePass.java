@@ -35,7 +35,7 @@ final class PipelineConvergencePass {
     private RetainedSwitch retainedSwitch;
 
     record RetainedSwitch(WorkloadClaimFence prior, SinkPreparationStore.MatchFieldChange change,
-            StoppedWriterCoverage stopped, Runnable requireCurrent, Runnable verifyTargets) {}
+            StoppedWriterCoverage stopped, Runnable requireCurrent, KeyMoveRecovery.VerifiedLogs verifyTargets) {}
 
     void stageRetainedSwitch(RetainedSwitch plan) {
         if (retainedSwitch != null || !claim().equals(plan.prior())

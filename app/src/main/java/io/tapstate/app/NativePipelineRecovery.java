@@ -133,7 +133,7 @@ final class NativePipelineRecovery {
             var changed = changedTarget(pipeline, targets);
             if (changed == null) return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained, targets);
             if (changes == null || scope.stateGeneration() != 1 || StoreBackedDagSource.startsWithNest(pipeline)
-                    || inputs.directChannels().isEmpty() || inputs.directChannels().size() != inputs.sourceHashes().size()
+                    || !inputs.directChannels().isEmpty() && inputs.directChannels().size() != inputs.sourceHashes().size()
                     || pass.metricState().stoppedStart().isEmpty()) {
                 throw StoreBackedDagSource.unverifiedSelection(id, changed.nodeId(), changed.target());
             }

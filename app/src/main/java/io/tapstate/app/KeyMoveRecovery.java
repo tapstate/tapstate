@@ -73,7 +73,12 @@ final class KeyMoveRecovery {
     }
 
     /** Scan each retained suffix only once, against one fixed checkpoint per shared chain. */
-    static Runnable requireStoppedLogs(SrsStores stores, java.util.Collection<SrsConsumerProgress> consumers,
+    interface VerifiedLogs extends Runnable {
+        Map<String, SrsCaptureCheckpoint> verify();
+        @Override default void run() { verify(); }
+    }
+
+    static VerifiedLogs requireStoppedLogs(SrsStores stores, java.util.Collection<SrsConsumerProgress> consumers,
             Runnable active, java.util.function.BiConsumer<String, String> verifySource) {
         var checkpoints = new HashMap<String, SrsCaptureCheckpoint>();
         for (var consumer : consumers) {
@@ -99,7 +104,7 @@ final class KeyMoveRecovery {
             }
         }
         var verified = new HashMap<>(checkpoints);
-        Runnable requireRetained = () -> {
+        VerifiedLogs requireRetained = () -> {
             var latest = verifyAdvances(stores, consumers, verified, active);
             var checked = new java.util.HashSet<String>();
             for (var consumer : consumers) {
@@ -113,6 +118,7 @@ final class KeyMoveRecovery {
             }
             requireRetainedLogs(stores, consumers, latest, active);
             verified.putAll(latest);
+            return Map.copyOf(latest);
         };
         requireRetained.run();
         return requireRetained;
@@ -171,18 +177,7 @@ final class KeyMoveRecovery {
 
     private static void requireContinuation(SrsCaptureCheckpoint previous, SrsCaptureCheckpoint current,
             SrsConsumerProgress consumer) {
-        var before = previous.position().order();
-        var now = current.position().order();
-        if (before.epoch() != now.epoch() || now.seq() < before.seq()
-                || now.equals(before) && !current.equals(previous)) throw ThreeLayerStorePort.refused();
-        if (now.equals(before)) return;
-        for (var table : consumer.cursor().sinkAckedByTable().keySet()) {
-            var end = previous.tables().get(table);
-            var head = current.tables().get(table);
-            if (head == null || !end.model().equals(head.model()) || head.sequence() < end.sequence()) {
-                throw ThreeLayerStorePort.refused();
-            }
-        }
+        if (!current.continues(previous, consumer.cursor().sinkAckedByTable().keySet())) throw ThreeLayerStorePort.refused();
     }
 
     private static SrsCaptureCheckpoint stoppedCheckpoint(SrsStores stores, String chain) {

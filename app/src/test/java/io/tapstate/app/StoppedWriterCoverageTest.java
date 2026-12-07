@@ -95,11 +95,11 @@ class StoppedWriterCoverageTest {
         assertThat(result.confirmed("input", "orders")).isEqualTo(CONFIRMED);
         var reserved = new WorkloadClaimFence(CONTROL.key(), CONTROL.owner(), 4, 3, 1);
         when(window.pipelineFence()).thenReturn(WRITER);
-        assertThat(StoppedWriterCoverage.privateSwitch(views, SCOPE, reserved, inputs, SERVE, () -> {})).isEqualTo(result);
+        assertThat(StoppedWriterCoverage.retainedSwitch(views, SCOPE, reserved, inputs, SERVE, () -> {})).isEqualTo(result);
         assertThatThrownBy(() -> StoppedWriterCoverage.capture(views, SCOPE, reserved, inputs, SERVE, () -> {}))
                 .isInstanceOf(TapstateException.class);
         when(window.pipelineFence()).thenReturn(reserved);
-        assertThatThrownBy(() -> StoppedWriterCoverage.privateSwitch(views, SCOPE, reserved, inputs, SERVE, () -> {}))
+        assertThatThrownBy(() -> StoppedWriterCoverage.retainedSwitch(views, SCOPE, reserved, inputs, SERVE, () -> {}))
                 .isInstanceOf(TapstateException.class);
         when(window.pendingCount()).thenReturn(1L);
         assertThatThrownBy(() -> StoppedWriterCoverage.capture(views, SCOPE, CONTROL, inputs, SERVE, () -> {}))

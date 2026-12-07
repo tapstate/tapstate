@@ -178,7 +178,7 @@ class ExplicitTargetKeyIT {
         DockerGate.require();
         RealConnectorGate.require("mysql", "mongodb-atlas");
         String database = "orders_" + UUID.randomUUID().toString().replace("-", "");
-        boolean interruptSwitch = tier == Tiers.IN_PROCESS && !shared;
+        boolean interruptSwitch = tier == Tiers.IN_PROCESS;
         try (var target = interruptSwitch ? NetworkedMongo.startWithTestCommands() : NetworkedMongo.start()) {
             verifyOrders(database, target.uriForThisHost(database), project, shared, tier, interruptSwitch ? target : null);
         }
@@ -273,6 +273,16 @@ class ExplicitTargetKeyIT {
                         """, String::concat);
             }
             control.apply(workspace);
+            if (isolatedStore != null) {
+                // On a cold connector the first probe can time out for just one target. Both pre-existing
+                // collections must be visible before we answer the initial-load questions.
+                Await.until("both target collections are visible to the initial checks", BOUND, () -> {
+                    var findings = (List<?>) control.startChecks(PIPELINE).get("findings");
+                    return findings.stream().filter(item -> item instanceof Map<?, ?> finding
+                            && "target-not-empty".equals(finding.get("check"))
+                            && "CONFIRM".equals(finding.get("behavior"))).count() == 2;
+                }, () -> "expected keep decisions for both existing targets");
+            }
             control.startAnswering(PIPELINE, "target-not-empty", "keep");
             Await.until("snapshot matches the existing tenant documents despite different source IDs", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
@@ -324,7 +334,8 @@ class ExplicitTargetKeyIT {
             sql.executeUpdate("UPDATE ORDERS SET VAL=66 WHERE ID=1");
             if (server instanceof InProcessServer local) {
                 checkStoppedSyncPreparations(local, storage, control, workspace, shared, sql, shared ? rows : byId);
-                if (!shared) verifyPrivateSwitch(storage, control, workspace, sql, rows, byId);
+                if (shared) verifySharedSwitch(storage, control, sql, rows, returns);
+                else verifyPrivateSwitch(storage, control, workspace, sql, rows, byId);
                 return;
             }
             if (shared) sql.executeUpdate("UPDATE RETURNS SET REF_NO=43 WHERE ID=7");
@@ -881,22 +892,19 @@ class ExplicitTargetKeyIT {
         }
     }
 
-    private static void verifyPrivateSwitch(PreparedNativeStore storage, ControlPlane control,
-            Map<String, String> workspace, Statement sql, MongoCollection<Document> rows, MongoCollection<Document> peer)
-            throws Exception {
-        workspace.compute("orders.tap.yml", (name, text) -> text.replace("after.VAL >= 1", "after.VAL >= 0"));
-        control.apply(workspace);
+    private static void interruptAndRetrySwitch(PreparedNativeStore storage, ControlPlane control, boolean shared,
+            MongoCollection<Document> rows, MongoCollection<Document> peer) {
         try (var cache = MongoClients.create(storage.cacheUri())) {
             var database = cache.getDatabase(storage.cacheDatabase());
             var receipts = database.getCollection("sink_preparations");
             var before = receipts.find().into(new ArrayList<>());
-            var position = sourceProgress(storage, false);
+            var position = sourceProgress(storage, shared);
             var claims = database.getCollection("workload_claims");
             var scope = new Document("pipelineScope.pipelineId", PIPELINE).append("sinkPreparations", new Document("$exists", true));
             var prior = claims.find(scope).first();
             var first = rows.find().into(new ArrayList<>());
             var second = peer.find().into(new ArrayList<>());
-            // The private window has already been staged in the transaction when its first target write fails.
+            // The window or membership has already been staged in the transaction when its first target write fails.
             var admin = cache.getDatabase("admin");
             var fault = new Document("configureFailPoint", "failCommand");
             var rule = new Document("failCommands", List.of("update"))
@@ -918,18 +926,47 @@ class ExplicitTargetKeyIT {
             assertThat(interrupted.get("sinkPreparations")).isEqualTo(prior.get("sinkPreparations"));
             assertThat(interrupted.get("pipelineSources")).isEqualTo(prior.get("pipelineSources"));
             assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(before);
-            assertThat(position.equals(sourceProgress(storage, false))).as("old window and writer confirmations").isTrue();
+            assertThat(position.equals(sourceProgress(storage, shared))).as("old window and writer confirmations").isTrue();
             assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(first);
             assertThat(peer.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(second);
             control.lifecycle(PIPELINE, LifecycleVerb.START);
-            Await.until("both targets use ID at the retained cutoff", BOUND, () -> {
+            Await.until("only the selected table changes its match fields", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
                 var batch = receipts.find().into(new ArrayList<>());
                 return batch.size() == 2 && batch.stream().allMatch(r -> "READY".equals(r.getString("phase")))
-                        && batch.stream().map(r -> r.get("input", Document.class).getList("matchFields", String.class))
-                                .distinct().count() == 1;
+                        && batch.stream().filter(before::contains).count() == 1
+                        && batch.stream().filter(r -> !before.contains(r)).allMatch(r ->
+                                r.get("input", Document.class).getList("matchFields", String.class).size() == 1);
             }, () -> control.pipelineStatus(PIPELINE).toString());
         }
+    }
+
+    private static void verifySharedSwitch(PreparedNativeStore storage, ControlPlane control, Statement sql,
+            MongoCollection<Document> rows, MongoCollection<Document> returns) throws Exception {
+        interruptAndRetrySwitch(storage, control, true, rows, returns);
+        sql.executeUpdate("UPDATE RETURNS SET REF_NO=46 WHERE ID=7");
+        Await.until("the unchanged table catches up and the switched table keeps its document", BOUND, () -> {
+            assertThat(control.failure(PIPELINE)).isEmpty();
+            return rows.countDocuments() == 2 && returns.countDocuments() == 1
+                    && rows.countDocuments(order("ORDER_NO", "a", 1, 10, 43, 66)) == 1
+                    && returns.countDocuments(new Document("_id", "r").append("ID", 7).append("REF_NO", 46)) == 1;
+        }, () -> control.pipelineStatus(PIPELINE).toString());
+        stopAfterConfirmedMoves(control, storage);
+        sql.executeUpdate("DELETE FROM RETURNS WHERE ID=7");
+        control.lifecycle(PIPELINE, LifecycleVerb.START);
+        Await.until("the shared subscriber resumes and deletes using ID", BOUND, () -> {
+            assertThat(control.failure(PIPELINE)).isEmpty();
+            return returns.countDocuments() == 0 && rows.countDocuments() == 2;
+        }, () -> control.pipelineStatus(PIPELINE).toString());
+        stopAndSettle(control);
+    }
+
+    private static void verifyPrivateSwitch(PreparedNativeStore storage, ControlPlane control,
+            Map<String, String> workspace, Statement sql, MongoCollection<Document> rows, MongoCollection<Document> peer)
+            throws Exception {
+        workspace.compute("orders.tap.yml", (name, text) -> text.replace("after.VAL >= 1", "after.VAL >= 0"));
+        control.apply(workspace);
+        interruptAndRetrySwitch(storage, control, false, rows, peer);
         sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=45, VAL=88 WHERE ID=1");
         Await.until("both original documents follow the new match key", BOUND, () -> {
             assertThat(control.failure(PIPELINE)).isEmpty();

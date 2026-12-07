@@ -295,18 +295,19 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
 
     /** A verified match-field change uses the same execution, owners and buffers as a normal start. */
     PipelineCaptureCoordinator forRetainedRun(ExecutionFence original, SinkPreparationStore.MatchFieldChange change,
-            StoppedWriterCoverage stopped, Runnable requireCurrent, Runnable verifyTargets, Duration timeout) {
+            StoppedWriterCoverage stopped, Runnable requireCurrent, KeyMoveRecovery.VerifiedLogs verifyTargets, Duration timeout) {
         var command = claim(original);
         requireRun(original.scope(), command, original);
         return new Run(original.scope(), command, original, new RetainedStart(change, stopped, requireCurrent, verifyTargets, timeout));
     }
 
     private record RetainedStart(SinkPreparationStore.MatchFieldChange change, StoppedWriterCoverage stopped,
-            Runnable requireCurrent, Runnable verifyTargets, Duration timeout) {
+            Runnable requireCurrent, KeyMoveRecovery.VerifiedLogs verifyTargets, Duration timeout) {
         RetainedStart {
             Objects.requireNonNull(change);
-            if (stopped.direct().isEmpty() || !stopped.shared().isEmpty()
-                    || !stopped.direct().keySet().equals(change.original().sourceHashes().keySet())
+            var bindings = stopped.direct().isEmpty() ? stopped.shared().keySet() : stopped.direct().keySet();
+            if (stopped.direct().isEmpty() == stopped.shared().isEmpty()
+                    || !bindings.equals(change.original().sourceHashes().keySet())
                     || stopped.direct().size() != change.original().directChannels().size()) throw refused();
             Objects.requireNonNull(requireCurrent);
             Objects.requireNonNull(verifyTargets);
@@ -629,6 +630,24 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         sessions.put(run.original, session);
         var node = execution.node().get().orElseThrow(ScopedPipelineCaptureCoordinator::refused);
         if (!node.owner().equals(claim(run.original).owner())) throw refused();
+        if (run.retained != null && !run.retained.stopped().shared().isEmpty()) {
+            if (session.bounded) throw refused();
+            session.handoffFinished = new CompletableFuture<>();
+            return () -> {
+                var retained = run.retained;
+                var checked = retained.verifyTargets().verify();
+                retained.requireCurrent().run();
+                var consumers = stores.sources().srs(stores.scope(), () -> requireSession(session)).consumers();
+                consumers.attachRetained(session.original.scope(), claim(session.original),
+                        retained.stopped().shared(), checked, retained.change());
+                synchronized (this) {
+                    if (hostClosing || sessions.get(run.original) != session) throw refused();
+                    requireSession(session);
+                    prepareSources(session, pipeline, inputs.sources(), inputs.models(), node);
+                    startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
+                }
+            };
+        }
         prepareSources(session, pipeline, inputs.sources(), inputs.models(), node);
         if (run.retained != null) {
             session.readers = new RetainedDirectCaptures(run.retained.stopped().direct());
@@ -2560,9 +2579,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private void stop(Session session, Long shutdownDeadline) {
         CompletableFuture<Void> opening = null;
         synchronized (this) {
-            if (session.starting && session.readers != null) {
+            if (session.starting && session.handoffFinished != null) {
                 session.ended.set(true);
-                session.readers.cancel();
+                if (session.readers != null) session.readers.cancel();
                 opening = session.handoffFinished;
             }
         }

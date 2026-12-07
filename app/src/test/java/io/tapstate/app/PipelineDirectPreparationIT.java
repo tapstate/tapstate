@@ -1144,6 +1144,7 @@ class PipelineDirectPreparationIT {
                         if (attempt.equals("changed-receipt")) {
                             assertThat(offsets.updateOne(second, new Document("$inc", new Document("revision", 1L))).getModifiedCount()).isOne();
                         }
+                        return Map.of();
                     }, Duration.ofSeconds(10));
                     var start = workers.submit(() -> run.startCapture("flow", updated, models));
                     await().atMost(Duration.ofSeconds(10)).until(() -> start.isDone()

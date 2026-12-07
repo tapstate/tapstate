@@ -341,7 +341,25 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 memberStorage::requireNode);
     }
 
-    private List<SinkPreparationStore.Input> preparePrivateSwitch(PipelineConvergencePass pass,
+    private java.util.function.BiConsumer<String, String> stoppedSourceCheck(CapturedPreparation captured,
+            StoppedChecks checks, Runnable guard, SinkPreparationStore.Key key) {
+        return (binding, token) -> {
+            if (checks == null) return;
+            guard.run();
+            var reference = captured.expanded().sourceReference(binding);
+            var source = PipelineSourceConfig.effective(reference, StoredArtifacts.requireSource(captured.snapshot(), reference.id()));
+            var connector = checks.connectors.source(binding);
+            var budget = new ValidationLocalBudget.Amount(NativeValidationPdkRows.rowReadBytes(connector), 0, 1, 1);
+            try (var reservation = context.getBean(ValidationMemberResources.Member.class).reserve(budget, 0)) {
+                if (!PdkMysqlRetention.retained(NativeValidationPdkRows.rowConnection(source, connector), connector, token)) {
+                    throw StoreBackedDagSource.unverifiedSelection(key.scope().pipelineId(), key.nodeId(), key.target());
+                }
+            }
+            guard.run();
+        };
+    }
+
+    private List<SinkPreparationStore.Input> prepareRetainedSwitch(PipelineConvergencePass pass,
             ReadOnlyArtifactSnapshot snapshot, SourceModelSnapshot models, PipelinePreparationInputs inputs,
             List<SinkPreparationStore.Input> targets) {
         var scope = pass.scope();
@@ -376,15 +394,20 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         var expanded = PipelineInlining.inline(previous, definitions);
         if (!(expanded.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) throw ThreeLayerStorePort.refused();
         var captured = new CapturedPreparation(definitions, expanded, models, baseline.authoring());
-        var coverage = StoppedWriterCoverage.privateSwitch(cache, scope, prior, captured.inputs(), serve, guard);
+        var coverage = StoppedWriterCoverage.retainedSwitch(cache, scope, prior, captured.inputs(), serve, guard);
         var dag = new StoreBackedDagSource(port, context.getBean(NestSettings.class), definitions);
         var checks = new StoppedChecks(candidate);
         var executions = context.getBean(PipelineConnectorExecutions.class);
         var nodes = dag.connectorNodes(expanded, models);
-        checks.connectors = executions.stopped(new ExecutionFence(scope, prior), nodes, Map.of(), guard);
+        var chains = new LinkedHashMap<String, String>();
+        coverage.shared().forEach((binding, progress) -> chains.put(binding, progress.context().key().miningChainId()));
+        checks.connectors = executions.stopped(new ExecutionFence(scope, prior), nodes, chains, guard);
         var plan = dag.stoppedSyncPlan(scope, models, targets, candidate);
         compareOrdinary(plan, captured, checks, guard);
         var change = new SinkPreparationStore.MatchFieldChange(baseline, inputs, checks.candidate, checks.layout);
+        var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
+        var logs = coverage.shared().isEmpty() ? null : KeyMoveRecovery.requireStoppedLogs(cache.srs(business, guard),
+                coverage.shared().values(), guard, stoppedSourceCheck(captured, checks, guard, targets.getFirst().key()));
         checks.connectors.requireCurrent().run();
         if (!baseline.equals(cache.stoppedTargetBatch(scope, prior, captured.inputs(), guard, change.targets(), checks.layout))) {
             throw ThreeLayerStorePort.refused();
@@ -398,13 +421,17 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 var binding = selected.binding(node.id(), node.purpose());
                 var ref = node.purpose() == PipelineNode.Purpose.CAPTURE
                         ? checks.connectors.source(node.id()) : checks.connectors.target(node.id());
-                if (binding == null ? !selected.current().isEmpty() : !binding.sha256().equals(ref.contentHash())) {
+                if (binding == null ? !selected.current().isEmpty() : !binding.sha256().equals(ref.contentHash())
+                        || node.purpose() == PipelineNode.Purpose.CAPTURE && !Objects.equals(chains.get(node.id()), binding.chainId())) {
                     throw ThreeLayerStorePort.refused();
                 }
             }
         };
         pass.stageRetainedSwitch(new PipelineConvergencePass.RetainedSwitch(prior, change, coverage,
-                requireCurrent, () -> checks.targets.forEach(Runnable::run)));
+                requireCurrent, () -> {
+                    checks.targets.forEach(Runnable::run);
+                    return logs == null ? Map.of() : logs.verify();
+                }));
         return change.targets();
     }
 
@@ -459,21 +486,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             }
             var result = inspection.inspect(dag, captured, targets.stream().map(SinkPreparationStore.Snapshot::input).toList(),
                     coverage, scan, guard);
-            java.util.function.BiConsumer<String, String> checkSource = (binding, token) -> {
-                if (checks == null) return;
-                guard.run();
-                var reference = captured.expanded().sourceReference(binding);
-                var source = PipelineSourceConfig.effective(reference, StoredArtifacts.requireSource(captured.snapshot(), reference.id()));
-                var connector = checks.connectors.source(binding);
-                var budget = new ValidationLocalBudget.Amount(NativeValidationPdkRows.rowReadBytes(connector), 0, 1, 1);
-                try (var reservation = context.getBean(ValidationMemberResources.Member.class).reserve(budget, 0)) {
-                    if (!PdkMysqlRetention.retained(NativeValidationPdkRows.rowConnection(source, connector), connector, token)) {
-                        var key = targets.getFirst().input().key();
-                        throw StoreBackedDagSource.unverifiedSelection(scope.pipelineId(), key.nodeId(), key.target());
-                    }
-                }
-                guard.run();
-            };
+            var checkSource = stoppedSourceCheck(captured, checks, guard, targets.getFirst().input().key());
             // Without a delivery step, complete the comparison before the sole source and receipt check.
             if (afterChecks == null && checks != null) checks.targets.forEach(Runnable::run);
             Runnable checkDirect = () -> coverage.direct().forEach((binding, state) -> checkSource.accept(binding, state.resumeToken()));
@@ -997,7 +1010,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 CloudRuntimeSettings cloud, ParallelismBudget budget, ConnectorProvisioner connectors, ArtifactStore artifacts, SnapshotLoadReceipts boundedLoads,NativePipelineRecovery recovery, ValidationPipelineInitials initialLoads, PipelineConnectorExecutions connectorExecutions) {
             return StoreBackedDagSource.scopedRoot(owner.port, nests, StoreReachability.probing(tester, Duration.ofSeconds(10)),
                     SourcePlacement.on(member.getCluster().getLocalMember().getAddress()), cloud.cloud(),
-                    () -> ClusterMembershipGate.dataMembers(member), budget, owner.configuration.requiredNotes(), connectors, artifacts,owner::captureRecoveryPinned,boundedLoads::forRun,recovery.capturedStartGuard(owner::preparePrivateSwitch)).observedInitialLoads(initialLoads::decorate).withRuntimeBindings(connectorExecutions, owner.original.binding().defaultSourceId());
+                    () -> ClusterMembershipGate.dataMembers(member), budget, owner.configuration.requiredNotes(), connectors, artifacts,owner::captureRecoveryPinned,boundedLoads::forRun,recovery.capturedStartGuard(owner::prepareRetainedSwitch)).observedInitialLoads(initialLoads::decorate).withRuntimeBindings(connectorExecutions, owner.original.binding().defaultSourceId());
         }
         @Bean(destroyMethod = "close") BoundedPipelinePreviewExecutor boundedPipelinePreviewExecutor(StorePort store, ConnectorProvisioner connectors,
                 HazelcastInstance member, NestSettings nests, Clock clock) {
