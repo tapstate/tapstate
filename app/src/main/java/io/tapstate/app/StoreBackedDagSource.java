@@ -657,17 +657,26 @@ final class StoreBackedDagSource implements DagSource {
     /** Builds the official topology with finite sources and run-scoped, no-external-write sinks. */
     DAG previewDag(PipelineResource pipeline, String sampleMap,
             String materializerMap, DagTraceBinding trace, String previewExecutionId) {
-        if (pipeline.transforms() != null
-                && pipeline.transforms().stream().anyMatch(step -> AggregateSteps.of(step) != null)) {
-            // A preview keeps no state behind it, and an aggregate step has nowhere else to keep its groups.
-            throw previewRefused("a pipeline with an aggregate step cannot be previewed");
-        }
         Map<String, SourceVertex> vertices = sourceVertices(pipeline);
         Map<String, String> sourceKeyByTable = sourceKeyByTable(vertices);
         Map<String, List<String>> sourceKeysById = sourceKeysById(vertices);
         Set<String> stepIds = stepIds(pipeline);
         Map<String, SourceVertex> sourceTables = sourceTablesByName(vertices);
         Map<String, CompiledJoin> compiled = compiledJoins(pipeline, sourceTables);
+        boolean hasAggregate = pipeline.transforms() != null
+                && pipeline.transforms().stream().anyMatch(step -> AggregateSteps.of(step) != null);
+        Map<String, AggregateStepSpec> aggregates = hasAggregate
+                ? compiledAggregates(pipeline, sourceTargets(vertices), vertices, compiled)
+                : Map.of();
+        AggregateBinding aggregateBinding = !hasAggregate ? null : new AggregateBinding(step -> {
+            AggregateStepSpec spec = aggregates.get(step.id());
+            if (spec == null) {
+                throw previewRefused("aggregate step '" + step.id()
+                        + "' cannot be previewed because the columns reaching it are not known");
+            }
+            return spec;
+        }, AggregateStores.ephemeral(), ReplayFloorFactory.NONE,
+                io.tapstate.runtime.engine.aggregate.AggregateProcessor.Sweep.DEFAULT);
         Map<String, List<String>> outputKeys = previewTargetKeys(pipeline, vertices,
                 sourceKeyByTable, sourceKeysById, stepIds, compiled);
         boolean viewOutput = pipeline.view() instanceof ViewBlock.Inline;
@@ -678,13 +687,14 @@ final class StoreBackedDagSource implements DagSource {
                 step -> transformBinding(step, inlineStepsById(pipeline), vertices,
                         sourceKeyByTable, sourceKeysById, stepIds, previewExecutionId),
                 element -> new PreviewMaterializerSinkWriterFactory(
-                        materializerMap, sinkKeys, previewWriteMode(element.writeMode())),
+                        materializerMap, sinkKeys, previewWriteMode(element.writeMode()), aggregates.keySet()),
                 ref -> upstreams(ref, sourceKeyByTable, sourceKeysById, vertices, stepIds),
                 sourceKeysById::get,
                 view -> new PreviewMaterializerSinkWriterFactory(
-                        materializerMap, viewKeys, io.tapstate.spi.sink.WriteMode.UPSERT),
+                        materializerMap, viewKeys, io.tapstate.spi.sink.WriteMode.UPSERT, aggregates.keySet()),
                 previewNestBinding(pipeline, sourceTables),
-                compiled.isEmpty() ? null : joinBinding(compiled));
+                compiled.isEmpty() ? null : joinBinding(compiled),
+                aggregateBinding);
         return PipelineDagBuilder.build(pipeline, bindings, null, null, trace);
     }
 

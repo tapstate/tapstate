@@ -397,14 +397,15 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         Map<String, Object> transform = schemaObject(Map.of(
                 "id", string,
                 "name", string,
-                "type", Map.of(JSON_TYPE, JSON_STRING, "enum", List.of("filter", "map", "unwind", "js", "union")),
+                "type", Map.of(JSON_TYPE, JSON_STRING, "enum", List.of("filter", "map", "unwind", "js", "union", "aggregate")),
                 "enabled", Map.of("type", "boolean"),
                 "config", schemaObject(Map.of(
                         "map", mapConfig,
                         "filter", schemaObject(Map.of("expr", string), List.of("expr")),
                         "unwind", Map.of(JSON_TYPE, JSON_OBJECT),
                         "js", schemaObject(Map.of("script", Map.of(JSON_TYPE, JSON_STRING, JSON_DESCRIPTION, JS_TRANSFORM_GUIDANCE)), List.of("script")),
-                        "union", unionConfig), List.of())),
+                        "union", unionConfig,
+                        "aggregate", Map.of(JSON_TYPE, JSON_OBJECT)), List.of())),
                 List.of("id", "name", "type", "enabled", "config"));
         Map<String, Object> root = schemaObject(Map.of(
                 WIZARD_SOURCE, string,

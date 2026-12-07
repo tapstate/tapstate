@@ -474,6 +474,134 @@ class BoundedPipelinePreviewExecutorTest {
         }
     }
 
+    @Test
+    void previewsGroupedAggregateInEphemeralMemoryIncludingNullGroupValues() throws Exception {
+        HazelcastInstance member = member("preview-aggregate-grouped");
+        InMemoryStorePort store = new InMemoryStorePort();
+        store.artifacts().save(new io.tapstate.core.model.SourceResource("orders_src", null, "mysql", Map.of("host", "h"),
+                io.tapstate.core.model.SourceMode.CDC, List.of(io.tapstate.core.model.TableRef.literal("orders")),
+                null, null));
+        store.artifacts().save(new io.tapstate.core.model.SourceResource("sales_dest", null, "mongodb", Map.of("uri", "m"),
+                null, null, null, null));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("orders_src", "mysql", 1L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders", List.of(
+                        new io.tapstate.spi.store.SourceField("id", "bigint", io.tapstate.core.common.TapstateType.INT64),
+                        new io.tapstate.spi.store.SourceField("region", "varchar", io.tapstate.core.common.TapstateType.STRING),
+                        new io.tapstate.spi.store.SourceField("status", "varchar", io.tapstate.core.common.TapstateType.STRING),
+                        new io.tapstate.spi.store.SourceField("amount", "bigint", io.tapstate.core.common.TapstateType.INT64)),
+                        List.of("id"), List.of())))));
+        Map<String, io.tapstate.core.model.RollupField> fields = new java.util.LinkedHashMap<>();
+        fields.put("order_count", io.tapstate.core.model.RollupField.of(
+                io.tapstate.core.model.RollupFunction.COUNT, Boolean.TRUE, null, null, null));
+        fields.put("revenue", io.tapstate.core.model.RollupField.of(
+                io.tapstate.core.model.RollupFunction.SUM, "$amount", null, null, 0L));
+        Step aggregate = Step.inline("by_region", FromClause.list(FromRef.literal("orders_src.orders")),
+                new TransformBody.Aggregate(List.of("id"), "=after.status != 'cancelled'",
+                        Map.of("region", "$region"), fields), null);
+        ServeBlock.Inline serve = new ServeBlock.Inline("target", FromRef.literal("by_region"),
+                List.of(new SyncElement("sales_summary", "sales_dest", WriteMode.UPSERT,
+                        new io.tapstate.core.model.RenameSpec(Map.of("by_region", "sales_by_region"), null, null, null),
+                        null, io.tapstate.core.model.OnFullLoad.CLEAR)), null, null);
+        PipelineResource pipeline = new PipelineResource(".preview_agg", null,
+                List.of(SourceRef.spec("orders_src", true)), List.of(aggregate), null, serve, null, null);
+
+        String sampleMap = "preview.samples." + UUID.randomUUID();
+        String resultMap = "preview.results." + UUID.randomUUID();
+        try {
+            Map<String, Object> nullRegionRow = new java.util.LinkedHashMap<>();
+            nullRegionRow.put("id", 4L);
+            nullRegionRow.put("region", null);
+            nullRegionRow.put("status", "paid");
+            nullRegionRow.put("amount", 15L);
+            List<Envelope> sampleRows = List.of(
+                    Envelope.read(1L, "orders", Map.of("id", 1L, "region", "EU", "status", "paid", "amount", 100L), Map.of())
+                            .withOrder(new io.tapstate.core.event.SourceOrder(0, 0)),
+                    Envelope.read(2L, "orders", Map.of("id", 2L, "region", "EU", "status", "paid", "amount", 50L), Map.of())
+                            .withOrder(new io.tapstate.core.event.SourceOrder(0, 1)),
+                    Envelope.read(3L, "orders", Map.of("id", 3L, "region", "EU", "status", "cancelled", "amount", 999L), Map.of())
+                            .withOrder(new io.tapstate.core.event.SourceOrder(0, 2)),
+                    Envelope.read(4L, "orders", nullRegionRow, Map.of())
+                            .withOrder(new io.tapstate.core.event.SourceOrder(0, 3)));
+            member.<String, io.tapstate.runtime.engine.FiniteEnvelopeSourceProcessor.Sample>getMap(sampleMap)
+                    .put("orders_src", new io.tapstate.runtime.engine.FiniteEnvelopeSourceProcessor.Sample(sampleRows));
+
+            StoreBackedDagSource dagSource = new StoreBackedDagSource(store, NestSettings.defaults(), store.artifacts());
+            var dag = dagSource.previewDag(pipeline, sampleMap, resultMap, null, "preview-agg-exec");
+            member.getJet().newJob(dag).join();
+
+            Map<String, String> materialized = member.getMap(resultMap);
+            assertThat(materialized).hasSize(2);
+            assertThat(PreviewDocumentStorage.decode(materialized.get("by_region:[\"EU\"]")))
+                    .containsEntry("region", "EU")
+                    .containsEntry("order_count", 2L)
+                    .containsEntry("revenue", 150L);
+            assertThat(PreviewDocumentStorage.decode(materialized.get("by_region:[null]")))
+                    .containsEntry("region", null)
+                    .containsEntry("order_count", 1L)
+                    .containsEntry("revenue", 15L);
+            assertThat(dagSource.previewStateMapNames(pipeline)).isEmpty();
+        } finally {
+            member.getMap(sampleMap).destroy();
+            member.getMap(resultMap).destroy();
+            member.shutdown();
+        }
+    }
+
+    @Test
+    void previewsGlobalAggregateAsOneRowKeyedByStepId() throws Exception {
+        HazelcastInstance member = member("preview-aggregate-global");
+        InMemoryStorePort store = new InMemoryStorePort();
+        store.artifacts().save(new io.tapstate.core.model.SourceResource("orders_src", null, "mysql", Map.of("host", "h"),
+                io.tapstate.core.model.SourceMode.CDC, List.of(io.tapstate.core.model.TableRef.literal("orders")),
+                null, null));
+        store.artifacts().save(new io.tapstate.core.model.SourceResource("sales_dest", null, "mongodb", Map.of("uri", "m"),
+                null, null, null, null));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("orders_src", "mysql", 1L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders", List.of(
+                        new io.tapstate.spi.store.SourceField("id", "bigint", io.tapstate.core.common.TapstateType.INT64),
+                        new io.tapstate.spi.store.SourceField("amount", "bigint", io.tapstate.core.common.TapstateType.INT64)),
+                        List.of("id"), List.of())))));
+        Map<String, io.tapstate.core.model.RollupField> fields = new java.util.LinkedHashMap<>();
+        fields.put("order_count", io.tapstate.core.model.RollupField.of(
+                io.tapstate.core.model.RollupFunction.COUNT, Boolean.TRUE, null, null, null));
+        fields.put("revenue", io.tapstate.core.model.RollupField.of(
+                io.tapstate.core.model.RollupFunction.SUM, "$amount", null, null, 0L));
+        Step aggregate = Step.inline("totals", FromClause.list(FromRef.literal("orders_src.orders")),
+                new TransformBody.Aggregate(List.of("id"), null, Map.of(), fields), null);
+        ServeBlock.Inline serve = new ServeBlock.Inline("target", FromRef.literal("totals"),
+                List.of(new SyncElement("sales_total", "sales_dest", WriteMode.UPSERT, null, null,
+                        io.tapstate.core.model.OnFullLoad.CLEAR)), null, null);
+        PipelineResource pipeline = new PipelineResource(".preview_global_agg", null,
+                List.of(SourceRef.spec("orders_src", true)), List.of(aggregate), null, serve, null, null);
+
+        String sampleMap = "preview.samples." + UUID.randomUUID();
+        String resultMap = "preview.results." + UUID.randomUUID();
+        try {
+            List<Envelope> sampleRows = List.of(
+                    Envelope.read(1L, "orders", Map.of("id", 1L, "amount", 40L), Map.of())
+                            .withOrder(new io.tapstate.core.event.SourceOrder(0, 0)),
+                    Envelope.read(2L, "orders", Map.of("id", 2L, "amount", 60L), Map.of())
+                            .withOrder(new io.tapstate.core.event.SourceOrder(0, 1)));
+            member.<String, io.tapstate.runtime.engine.FiniteEnvelopeSourceProcessor.Sample>getMap(sampleMap)
+                    .put("orders_src", new io.tapstate.runtime.engine.FiniteEnvelopeSourceProcessor.Sample(sampleRows));
+
+            StoreBackedDagSource dagSource = new StoreBackedDagSource(store, NestSettings.defaults(), store.artifacts());
+            var dag = dagSource.previewDag(pipeline, sampleMap, resultMap, null, "preview-global-agg-exec");
+            member.getJet().newJob(dag).join();
+
+            Map<String, String> materialized = member.getMap(resultMap);
+            assertThat(materialized).hasSize(1);
+            assertThat(PreviewDocumentStorage.decode(materialized.get("totals:[\"totals\"]")))
+                    .containsEntry("aggregate", "totals")
+                    .containsEntry("order_count", 2L)
+                    .containsEntry("revenue", 100L);
+        } finally {
+            member.getMap(sampleMap).destroy();
+            member.getMap(resultMap).destroy();
+            member.shutdown();
+        }
+    }
+
     private static BoundedPipelinePreviewExecutor executor(HazelcastInstance member) {
         return new BoundedPipelinePreviewExecutor(unusedStore(), (ConnectorProvisioner) connectorId -> null,
                 member, NestSettings.defaults(), java.time.Clock.systemUTC());

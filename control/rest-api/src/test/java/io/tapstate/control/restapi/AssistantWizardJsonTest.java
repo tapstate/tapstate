@@ -62,6 +62,19 @@ class AssistantWizardJsonTest {
         assertThat(AssistantWizardJson.writeTransforms(candidate)).containsExactly(Map.of(
                 "id", "union-orders", "type", "union", "fields", Map.of("from", List.of("src.archive_orders"))));
     }
+    @Test void roundTripsAggregateTransformForWizardCandidates() {
+        Map<String, Object> aggregate = Map.of(
+                "key", List.of("id"),
+                "where", "=after.status != 'cancelled'",
+                "groupBy", Map.of("region", "$region"),
+                "fields", Map.of("order_count", Map.of("count", true)));
+        List<Map<String, Object>> transforms = List.of(Map.of(
+                "id", "sales-by-region", "type", "aggregate", "fields", aggregate));
+
+        List<Map<String, Object>> candidate = AssistantWizardJson.readTransforms(transforms);
+        assertThat(AssistantWizardJson.writeTransforms(candidate)).containsExactly(Map.of(
+                "id", "sales-by-region", "type", "aggregate", "fields", aggregate));
+    }
     @Test void mapTransformsRoundTripLiteralRenameComputeAndDeleteValues() {
         Map<String, Object> wizard = Map.of("root", Map.of("id", "root", "sourceId", "orders", "table", "orders", "key", List.of("id"), "preTransforms", List.of()),
                 "related", List.of(),

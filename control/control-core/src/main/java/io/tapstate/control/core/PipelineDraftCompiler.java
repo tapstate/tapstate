@@ -122,10 +122,18 @@ public final class PipelineDraftCompiler {
             steps.add(step);
             previous = step.id();
         }
+        String outputInputTable = root.table();
+        if (wizard.related().isEmpty()) {
+            for (Step step : steps) {
+                if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
+                    outputInputTable = step.id();
+                }
+            }
+        }
         ServeBlock serve = allowIncompleteOutput && (wizard.output() == null
                 || firstText(wizard.output().config(), "sourceId", "destinationId", "source") == null
                 || firstText(wizard.output().config(), "table", "destinationTable") == null)
-                ? null : compileWizardOutput(wizard.output(), previous, root.table());
+                ? null : compileWizardOutput(wizard.output(), previous, outputInputTable);
         return new PipelineResource(draft.pipelineId(), metadata(draft),
                 sourceRefs(bindings, unionSources), steps, null, serve, null, Map.of());
     }
@@ -332,7 +340,7 @@ public final class PipelineDraftCompiler {
         TransformBody body = switch (transform.type()) {
             case "map" -> wizardMapProjection(transform);
             case "filter" -> new TransformBody.Filter(requiredText(transform.fields(), "expr"));
-            case "js", "unwind" -> wizardTransformBody(transform);
+            case "js", "unwind", "aggregate" -> wizardTransformBody(transform);
             default -> throw new IllegalArgumentException("unsupported wizard transform: " + transform.type());
         };
         return Step.inline(transform.id(), from, body, Map.of());
@@ -737,7 +745,7 @@ public final class PipelineDraftCompiler {
 
     private static boolean isGraphTransform(PipelineDraft.Node node) {
         return switch (node.type()) {
-            case "map", "filter", "js", "unwind", "union", "join", "nest" -> true;
+            case "map", "filter", "js", "unwind", "union", "join", "nest", "aggregate" -> true;
             default -> "transform".equals(node.metadata().get("editorKind"));
         };
     }

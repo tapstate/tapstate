@@ -1,6 +1,7 @@
 package io.tapstate.control.core;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.aggregate.AggregateStepSpec;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.PipelineResource;
@@ -352,6 +353,18 @@ public final class PipelinePreviewService {
         } else if (body instanceof TransformBody.Join) {
             context.put("countEffect", "join");
             pointerPatternsComplete = false;
+        } else if (body instanceof TransformBody.Aggregate aggregate) {
+            if (aggregate.groupBy().isEmpty()) {
+                pointers.add(pointerField(AggregateStepSpec.GLOBAL_KEY));
+            } else {
+                for (String groupName : aggregate.groupBy().keySet()) {
+                    pointers.add(pointerField(groupName));
+                }
+            }
+            for (String fieldName : aggregate.fields().keySet()) {
+                pointers.add(pointerField(fieldName));
+            }
+            context.put("countEffect", "aggregate");
         }
         context.put("pointerPatterns", List.copyOf(pointers));
         context.put("pointerPatternsComplete", pointerPatternsComplete);
