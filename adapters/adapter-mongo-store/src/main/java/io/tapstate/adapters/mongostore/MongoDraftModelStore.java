@@ -442,30 +442,36 @@ final class MongoDraftModelStore implements DraftModelStore {
         // A newer request can reuse the immutable model before its generation head is installed.
         set.append("editRevision", new Document("$max", List.of("$editRevision", revision)));
         var projection = new Document("editModel.rule", 1).append("calculation", 1).append("cacheScope", 1);
-        try {
-            return access(true, session -> {
-                Document row;
-                try {
+        for (int attemptCount = 0; attemptCount < 32; attemptCount++) {
+            try {
+                return access(true, session -> {
                     var head = claimHead(session, pipelineId);
                     if (head != null && (head.revision() > revision || head.retired() && head.revision() == revision)) {
                         return Claim.SUPERSEDED;
                     }
-                    row = rows.findOneAndUpdate(session, identity, List.of(new Document("$set", set)),
-                            new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER).projection(projection));
-                } catch (com.mongodb.MongoWriteException conflict) {
-                    if (conflict.getError().getCode() == 11000) throw new ConcurrentInsert();
-                    throw conflict;
-                } catch (com.mongodb.MongoCommandException conflict) {
-                    if (conflict.getErrorCode() == 11000) throw new ConcurrentInsert();
-                    throw conflict;
-                }
-                return claimState(pipelineId, attempt, row);
-            });
-        } catch (ConcurrentInsert race) {
-            // The winner may already have completed or released the model. Retry through admission
-            // before reporting READY so retirement cannot remove a model still stamped with an old revision.
-            return Claim.BUSY;
+                    Document row;
+                    try {
+                        row = rows.findOneAndUpdate(session, identity, List.of(new Document("$set", set)),
+                                new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER).projection(projection));
+                    } catch (com.mongodb.MongoWriteException conflict) {
+                        if (conflict.getError().getCode() == 11000) throw new ConcurrentInsert();
+                        throw conflict;
+                    } catch (com.mongodb.MongoCommandException conflict) {
+                        if (conflict.getErrorCode() == 11000) throw new ConcurrentInsert();
+                        throw conflict;
+                    }
+                    return claimState(pipelineId, attempt, row);
+                });
+            } catch (HeadConflict headRace) {
+                java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+                if (Thread.currentThread().isInterrupted()) return Claim.BUSY;
+            } catch (ConcurrentInsert race) {
+                // The winner may already have completed or released the model. Retry through admission
+                // before reporting READY so retirement cannot remove a model still stamped with an old revision.
+                return Claim.BUSY;
+            }
         }
+        return Claim.BUSY;
     }
 
     private Refresh claimHead(ClientSession session, String pipeline) {
@@ -473,8 +479,17 @@ final class MongoDraftModelStore implements DraftModelStore {
         // Legacy transactions have no CACHE admission fence. Write the same key as retirement
         // even for a candidate whose saved generation has not arrived yet.
         var key = new Document("_id", scope("editHead", pipeline));
-        var previous = rows.findOneAndUpdate(session, key, new Document("$inc", new Document("cleanupPage", 1L)),
-                new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.BEFORE));
+        Document previous;
+        try {
+            previous = rows.findOneAndUpdate(session, key, new Document("$inc", new Document("cleanupPage", 1L)),
+                    new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.BEFORE));
+        } catch (com.mongodb.MongoWriteException conflict) {
+            if (conflict.getError().getCode() == 11000) throw new HeadConflict();
+            throw conflict;
+        } catch (com.mongodb.MongoCommandException conflict) {
+            if (conflict.getErrorCode() == 11000) throw new HeadConflict();
+            throw conflict;
+        }
         if (previous != null) return readHead(previous, pipeline).refresh();
         // The temporary lock must never become a visible generation.
         rows.deleteOne(session, key);
@@ -573,6 +588,8 @@ final class MongoDraftModelStore implements DraftModelStore {
 
     private static final class ConcurrentInsert extends RuntimeException {}
 
+    private static final class HeadConflict extends RuntimeException {}
+
     private boolean insertIfMissing(ClientSession session, Document key, Document row) {
         try {
             return rows.updateOne(session, key, new Document("$setOnInsert", row), new UpdateOptions().upsert(true))
@@ -601,8 +618,19 @@ final class MongoDraftModelStore implements DraftModelStore {
 
     @Override public Map<String, SavedStage> stages(String pipelineId, Set<String> modelIds) {
         var projection = new Document("cacheScope", 1).append("editStageV1", 1).append("editModel.model", 1);
-        return lookup(pipelineId, modelIds, "editStageV1", projection, (id, row) ->
-                new SavedStage(row.get("editModel", Document.class).getString("model"), row.getString("editStageV1")));
+        return lookup(pipelineId, modelIds, "editStageV1", projection, (id, row) -> decodeStage(pipelineId, row));
+    }
+
+    private static SavedStage decodeStage(String pipeline, Document row) {
+        try {
+            var data = row.get("editModel", Document.class);
+            String model = data.getString("model");
+            String stage = row.getString("editStageV1");
+            if (model == null || stage == null) throw invalid(pipeline);
+            return new SavedStage(model, stage);
+        } catch (IllegalArgumentException | ClassCastException | NullPointerException error) {
+            throw invalid(pipeline);
+        }
     }
 
     private <T> Map<String, T> lookup(String pipelineId, Set<String> modelIds, String field, Document projection,

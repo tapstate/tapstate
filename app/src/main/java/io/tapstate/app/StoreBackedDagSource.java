@@ -906,7 +906,7 @@ final class StoreBackedDagSource implements DagSource {
             var checkpoint = editor && diagnostic == null && !statements.isEmpty()
                     ? inputs.checkpoints.checkpoint(edit, branch.outputs(), path, stream, physical, statements, (step, saved) -> {
                         if (saved.assemblyBase() != null && step.equals(path.assembly())) {
-                            var model = new NodeModelDerivation.StreamOutput(assembledColumns(saved.assemblyBase()), saved.evidence());
+                            var model = new NodeModelDerivation.StreamOutput(assembledColumns(saved.assemblyBase(), saved.evidence()), saved.evidence());
                             assemblyBase.put(step, new DraftModelInputs.Materialized(saved.assemblyBase(), model));
                         } else if (saved.columns() != null) {
                             restored.put(step, new NodeModelDerivation.StreamOutput(saved.columns(), saved.evidence()));
@@ -1185,7 +1185,7 @@ final class StoreBackedDagSource implements DagSource {
         var base = assembledTargets(slice, bases, selected, joins, result.derivation()).get(stream);
         var evidence = result.outputs().get(stream);
         if (base == null || base.fields().isEmpty() || evidence == null) throw previewRefused("assembly output schema unavailable");
-        return new DraftModelInputs.Materialized(base, new NodeModelDerivation.StreamOutput(assembledColumns(base), evidence));
+        return new DraftModelInputs.Materialized(base, new NodeModelDerivation.StreamOutput(assembledColumns(base, evidence), evidence));
     }
 
     /** Builds the official topology with finite sources and run-scoped, no-external-write sinks. */
@@ -2291,6 +2291,10 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private static NodeColumns assembledColumns(TargetTable model) {
+        return assembledColumns(model, null);
+    }
+
+    private static NodeColumns assembledColumns(TargetTable model, NodeModelEvidence evidence) {
         if (model.fields().isEmpty()) {
             return null;
         }
@@ -2298,6 +2302,10 @@ final class StoreBackedDagSource implements DagSource {
         for (TargetField field : model.fields()) {
             TapstateType type = field.inferredType() == null ? TapstateType.UNKNOWN : field.inferredType();
             columns.put(field.name(), JoinSchemaDrift.declaredType(type, !field.primaryKey()));
+        }
+        if (evidence != null) {
+            evidence.fields().forEach((name, field) -> columns.putIfAbsent(name,
+                    JoinSchemaDrift.declaredType(field.type(), field.nullability() != NodeModelEvidence.Nullability.NON_NULL)));
         }
         return NodeColumns.known(columns);
     }
@@ -2389,7 +2397,7 @@ final class StoreBackedDagSource implements DagSource {
             Map<String, SourceVertex> vertices, Function<SourceVertex, NodeColumns> sourceColumns) {
         return vertices.entrySet().stream().map(entry -> {
             SourceVertex vertex = entry.getValue();
-            return new NodeModelDerivation.SourceNode(entry.getKey(), vertex.sourceId(), vertex.sourceId(),
+            return new NodeModelDerivation.SourceNode(entry.getKey(), vertex.sourceId(), vertex.artifactId(),
                     vertex.table(), vertex.stream(), sourceColumns.apply(vertex));
         }).toList();
     }
@@ -4520,13 +4528,17 @@ final class StoreBackedDagSource implements DagSource {
                 NestTable resolved = resolve.apply(ref);
                 NestTable existing = byAlias.putIfAbsent(alias, resolved);
                 if (existing != null && !existing.name().equals(resolved.name())) {
-                    throw new IllegalStateException("alias '" + alias + "' names table '" + existing.name()
+                    throw new NestAliasConflictException("alias '" + alias + "' names table '" + existing.name()
                             + "' on one nest step and '" + resolved.name() + "' on another; a nest binding "
                             + "answers per alias, so the two cannot both be resolved");
                 }
             });
         }
         return byAlias;
+    }
+
+    static final class NestAliasConflictException extends IllegalStateException {
+        NestAliasConflictException(String message) { super(message); }
     }
 
     /**

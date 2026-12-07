@@ -138,11 +138,11 @@ class PipelineDraftController {
             ids.add(node);
         }
         String table = null;
-        if (body.containsKey("table")) {
+        if (body.get("table") != null) {
             if (!(body.get("table") instanceof String name) || name.isBlank()) throw malformed("table must be a nonblank name");
             table = name;
         }
-        boolean unsaved = body.containsKey("candidate");
+        boolean unsaved = body.get("candidate") != null;
         var candidate = unsaved ? parseCandidate(id, revision, body.get("candidate")) : null;
         var draft = service().modelCandidate(id, revision, candidate);
         // Transient identity covers the whole submitted edit, including changes at the same saved revision.

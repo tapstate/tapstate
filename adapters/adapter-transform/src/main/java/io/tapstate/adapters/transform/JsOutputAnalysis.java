@@ -14,6 +14,7 @@ import com.oracle.js.parser.ir.FunctionNode;
 import com.oracle.js.parser.ir.IdentNode;
 import com.oracle.js.parser.ir.IfNode;
 import com.oracle.js.parser.ir.IndexNode;
+import com.oracle.js.parser.ir.JoinPredecessorExpression;
 import com.oracle.js.parser.ir.LexicalContext;
 import com.oracle.js.parser.ir.LiteralNode;
 import com.oracle.js.parser.ir.ObjectNode;
@@ -28,12 +29,14 @@ import io.tapstate.core.dsl.JsNodeModel.*;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import static io.tapstate.core.dsl.JsNodeModel.join;
-import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import static io.tapstate.core.dsl.JsNodeModel.join;
 
 import static io.tapstate.adapters.transform.JsModelParser.limit;
 import static io.tapstate.adapters.transform.JsModelParser.unsupported;
@@ -44,6 +47,7 @@ public final class JsOutputAnalysis {
     private static final int MAX_WORK = 65_536;
     private static final Field NULL = new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.NULL_ONLY, null);
     private static final Field UNKNOWN = new Field(TapstateType.UNKNOWN, Presence.REQUIRED, Nulls.MAY_BE_NULL, null);
+    private static final Field REMOVED = new Field(TapstateType.UNKNOWN, Presence.CONDITIONAL, Nulls.MAY_BE_NULL, null);
 
     @FunctionalInterface
     public interface Prepared {
@@ -56,7 +60,7 @@ public final class JsOutputAnalysis {
 
     /** A single planning operation can reuse parsed scripts across nodes and table models. */
     public static Analyzer forDerivation() {
-        Map<String, Prepared> scripts = new HashMap<>();
+        Map<String, Prepared> scripts = new ConcurrentHashMap<>();
         return (source, events) -> scripts.computeIfAbsent(source, JsOutputAnalysis::prepare).analyze(events);
     }
 
@@ -91,7 +95,7 @@ public final class JsOutputAnalysis {
     }
 
     private static Analysis refused(JsModelParser.Refused problem) {
-        return new Analysis(null, problem.problem, problem.getMessage());
+        return new Analysis(null, problem.problem, problem.getMessage(), problem.line, problem.column);
     }
 
     private final Event event;
@@ -107,26 +111,67 @@ public final class JsOutputAnalysis {
         remaining -= cost;
     }
 
+    /** Sparse copy-on-write overlay over an immutable input image so path forks scale with touched fields. */
     private static final class Shape {
-        final Map<String, Field> fields;
+        Map<String, Field> base;
+        final Map<String, Field> overlay;
         boolean open;
 
-        Shape(Map<String, Field> source) { fields = new LinkedHashMap<>(source); }
+        Shape(Map<String, Field> base, Map<String, Field> overlay, boolean open) {
+            this.base = base;
+            this.overlay = overlay;
+            this.open = open;
+        }
+
+        Field get(String name) {
+            Field changed = overlay.get(name);
+            if (changed != null) return changed == REMOVED ? null : changed;
+            return base.get(name);
+        }
+
+        boolean containsKey(String name) {
+            return get(name) != null;
+        }
+
+        void put(String name, Field value) {
+            overlay.put(name, value);
+        }
+
+        void remove(String name) {
+            if (base.containsKey(name)) overlay.put(name, REMOVED);
+            else overlay.remove(name);
+        }
+
+        void invalidate() {
+            base = Map.of();
+            overlay.clear();
+            open = true;
+        }
     }
 
-    private Shape initialImage(Map<String, Field> fields) {
-        return fields == null ? null : shape(fields);
-    }
-
-    private Shape shape(Map<String, Field> fields) {
-        charge(1 + fields.size());
-        return new Shape(fields);
+    private Shape initialImage(Map<String, Field> fields, boolean open) {
+        if (fields == null) return null;
+        charge(1);
+        return new Shape(fields, new LinkedHashMap<>(), open);
     }
 
     private Shape copy(Shape value) {
         if (value == null) return null;
-        var result = shape(value.fields);
-        result.open = value.open;
+        charge(1 + value.overlay.size());
+        return new Shape(value.base, new LinkedHashMap<>(value.overlay), value.open);
+    }
+
+    private Map<String, Field> materialize(Shape value) {
+        charge(1 + value.base.size() + value.overlay.size());
+        var result = new LinkedHashMap<String, Field>();
+        value.base.forEach((name, field) -> {
+            Field changed = value.overlay.get(name);
+            if (changed == null) result.put(name, field);
+            else if (changed != REMOVED) result.put(name, changed);
+        });
+        value.overlay.forEach((name, field) -> {
+            if (field != REMOVED && !value.base.containsKey(name)) result.put(name, field);
+        });
         return result;
     }
 
@@ -184,7 +229,7 @@ public final class JsOutputAnalysis {
     }
 
     private Analysis run(JsModelParser.Functions functions, Function process, Function filter) {
-        var initial = new Path(initialImage(event.before()), initialImage(event.after()));
+        var initial = new Path(initialImage(event.before(), event.beforeOpen()), initialImage(event.after(), event.afterOpen()));
         List<Path> active = List.of(initial);
         boolean canDrop = false;
         if (filter != null) {
@@ -262,22 +307,22 @@ public final class JsOutputAnalysis {
             if (field == null) throw unsupported("assignment outside a row image");
             var value = read(assignment.getRhs(), path, fn);
             if (field.name == null) invalidate(field.shape);
-            else field.shape.fields.put(field.name, value);
+            else field.shape.put(field.name, value);
         } else if (expr instanceof UnaryNode unary && unary.isTokenType(TokenType.DELETE)) {
             var field = member(unary.getExpression(), path, fn);
             if (field == null) throw unsupported("delete outside a row image");
             if (field.name == null) invalidate(field.shape);
-            else field.shape.fields.remove(field.name);
+            else field.shape.remove(field.name);
         } else if (!fn.filter() && expr instanceof CallNode call && call.getFunction() instanceof AccessNode access
-                && direct(access) && "emit".equals(access.getProperty()) && named(access.getBase(), fn.context)
-                && call.getArgs().size() == 1) {
-            emit(call.getArgs().getFirst(), path, fn);
+                && direct(access) && named(access.getBase(), fn.context) && call.getArgs().size() == 1) {
+            if ("emit".equals(access.getProperty())) emit(call.getArgs().getFirst(), path, fn);
+            else if ("log".equals(access.getProperty())) pureOperand(call.getArgs().getFirst(), path, fn);
+            else throw unsupported("unresolved call or expression effects");
         } else throw unsupported("unresolved call or expression effects");
     }
 
     private void invalidate(Shape shape) {
-        shape.fields.clear();
-        shape.open = true;
+        shape.invalidate();
     }
 
     private record Member(Shape shape, String name) {}
@@ -309,6 +354,11 @@ public final class JsOutputAnalysis {
         return null;
     }
 
+    private static Expression unwrap(Expression expr) {
+        while (expr instanceof JoinPredecessorExpression wrapped) expr = wrapped.getExpression();
+        return expr;
+    }
+
     private static boolean direct(BaseNode access) { return !access.isOptionalChain() && !access.isOptional(); }
     private static boolean named(Expression expr, String name) { return expr instanceof IdentNode id && id.getName().equals(name); }
     private static boolean nullLiteral(Expression expr) {
@@ -317,19 +367,23 @@ public final class JsOutputAnalysis {
 
     private Field read(Expression expr, Path path, Function fn) {
         charge(1);
+        expr = unwrap(expr);
         if (nullLiteral(expr)) return NULL;
         if (expr instanceof LiteralNode<?> literal) {
             if (literal.isString()) return definite(TapstateType.STRING);
             if (literal.getValue() instanceof Boolean) return definite(TapstateType.BOOLEAN);
             if (literal.getValue() instanceof Number numeric && !(numeric instanceof java.math.BigInteger)) {
-                double value = numeric.doubleValue();
-                return definite(value >= -0x1p63 && value < 0x1p63 && value == Math.rint(value)
-                        ? TapstateType.INT64 : TapstateType.DOUBLE);
+                return numberField(numeric.doubleValue());
             }
+        }
+        if (expr instanceof UnaryNode unary && unary.isTokenType(TokenType.SUB)
+                && unary.getExpression() instanceof LiteralNode<?> literal
+                && literal.getValue() instanceof Number numeric && !(numeric instanceof java.math.BigInteger)) {
+            return numberField(-numeric.doubleValue());
         }
         var field = member(expr, path, fn);
         if (field != null) {
-            var input = field.name == null ? null : field.shape.fields.get(field.name);
+            var input = field.name == null ? null : field.shape.get(field.name);
             if (input == null) return UNKNOWN;
             // RowScript converts assigned guest numbers to Long or Double and unwraps tagged values.
             var type = switch (input.type()) {
@@ -342,8 +396,8 @@ public final class JsOutputAnalysis {
                 && !fn.bindings.contains(id.getName()) && call.getArgs().size() == 1) {
             var argument = call.getArgs().getFirst();
             var input = member(argument, path, fn);
-            if (input != null && input.name != null && input.shape.fields.containsKey(input.name)) {
-                var type = input.shape.fields.get(input.name).type();
+            if (input != null && input.name != null && input.shape.containsKey(input.name)) {
+                var type = input.shape.get(input.name).type();
                 if (type == TapstateType.BOOLEAN || type == TapstateType.STRING || type == TapstateType.INT64
                         || type == TapstateType.DOUBLE || type == TapstateType.DECIMAL) {
                     return switch (id.getName()) {
@@ -359,12 +413,19 @@ public final class JsOutputAnalysis {
             objectFields(object, path, fn);
             return definite(TapstateType.MAP);
         }
-        if (expr instanceof BinaryNode binary && binary.isTokenType(TokenType.EQ_STRICT)) {
+        if (expr instanceof BinaryNode binary
+                && (binary.isTokenType(TokenType.EQ_STRICT) || binary.isTokenType(TokenType.NE_STRICT))) {
             pureOperand(binary.getLhs(), path, fn);
             pureOperand(binary.getRhs(), path, fn);
             return definite(TapstateType.BOOLEAN);
         }
         throw unsupported("unsupported value expression");
+    }
+
+    private static Field numberField(double value) {
+        boolean negativeZero = Double.doubleToRawLongBits(value) == Double.doubleToRawLongBits(-0.0d);
+        return definite(!negativeZero && value >= -0x1p63 && value < 0x1p63 && value == Math.rint(value)
+                ? TapstateType.INT64 : TapstateType.DOUBLE);
     }
 
     private static Field definite(TapstateType type) { return new Field(type, Presence.REQUIRED, Nulls.NON_NULL, null); }
@@ -393,23 +454,71 @@ public final class JsOutputAnalysis {
     }
 
     private Truth truth(Expression expr, Path path, Function fn) {
+        charge(1);
+        expr = unwrap(expr);
         if (expr instanceof UnaryNode unary && unary.isTokenType(TokenType.NOT)) {
             return truth(unary.getExpression(), path, fn).negate();
         }
+        if (expr instanceof UnaryNode unary && unary.isTokenType(TokenType.SUB)
+                && unary.getExpression() instanceof LiteralNode<?> literal && !literal.isArray()
+                && literal.getValue() instanceof Number number) {
+            return Truth.of(number.doubleValue() != 0 && !Double.isNaN(number.doubleValue()));
+        }
+        if (expr instanceof BinaryNode binary && binary.isTokenType(TokenType.AND)) {
+            Truth left = truth(binary.getLhs(), path, fn);
+            if (left == Truth.FALSE) return Truth.FALSE;
+            if (left == Truth.UNKNOWN) exploredAlternatives = true;
+            Truth right = truth(binary.getRhs(), path, fn);
+            if (left == Truth.TRUE) return right;
+            return right == Truth.FALSE ? Truth.FALSE : Truth.UNKNOWN;
+        }
+        if (expr instanceof BinaryNode binary && binary.isTokenType(TokenType.OR)) {
+            Truth left = truth(binary.getLhs(), path, fn);
+            if (left == Truth.TRUE) return Truth.TRUE;
+            if (left == Truth.UNKNOWN) exploredAlternatives = true;
+            Truth right = truth(binary.getRhs(), path, fn);
+            if (left == Truth.FALSE) return right;
+            return right == Truth.TRUE ? Truth.TRUE : Truth.UNKNOWN;
+        }
         String image = imageName(expr, path, fn);
         if (image != null) return Truth.of(path.image(image) != null);
+        if (opMember(expr, fn)) return Truth.of(!event.op().isEmpty());
         if (expr instanceof LiteralNode<?> literal && !literal.isArray()) {
             if (literal.getValue() instanceof Boolean value) return Truth.of(value);
             if (literal.getValue() instanceof Number number) return Truth.of(number.doubleValue() != 0 && !Double.isNaN(number.doubleValue()));
             if (literal.isString()) return Truth.of(!literal.getString().isEmpty());
             if (nullLiteral(expr)) return Truth.FALSE;
         }
-        if (expr instanceof BinaryNode comparison && comparison.isTokenType(TokenType.EQ_STRICT)
-                && opMember(comparison.getLhs(), fn) && comparison.getRhs() instanceof LiteralNode<?> literal && literal.isString()) {
-            return Truth.of(event.op().equals(literal.getString()));
+        if (expr instanceof BinaryNode comparison
+                && (comparison.isTokenType(TokenType.EQ_STRICT) || comparison.isTokenType(TokenType.NE_STRICT))) {
+            boolean strictEquals = comparison.isTokenType(TokenType.EQ_STRICT);
+            Truth evaluated = strictComparison(comparison.getLhs(), comparison.getRhs(), strictEquals, path, fn);
+            if (evaluated != null) return evaluated;
         }
         read(expr, path, fn);
         return Truth.UNKNOWN;
+    }
+
+    private Truth strictComparison(Expression lhs, Expression rhs, boolean strictEquals, Path path, Function fn) {
+        if (opMember(lhs, fn) && rhs instanceof LiteralNode<?> literal && literal.isString()) {
+            boolean eq = event.op().equals(literal.getString());
+            return Truth.of(strictEquals ? eq : !eq);
+        }
+        if (opMember(rhs, fn) && lhs instanceof LiteralNode<?> literal && literal.isString()) {
+            boolean eq = event.op().equals(literal.getString());
+            return Truth.of(strictEquals ? eq : !eq);
+        }
+        String lhsImage = imageName(lhs, path, fn);
+        if (lhsImage != null && nullLiteral(rhs)) {
+            boolean isNull = path.image(lhsImage) == null;
+            return Truth.of(strictEquals ? isNull : !isNull);
+        }
+        String rhsImage = imageName(rhs, path, fn);
+        if (rhsImage != null && nullLiteral(lhs)) {
+            boolean isNull = path.image(rhsImage) == null;
+            return Truth.of(strictEquals ? isNull : !isNull);
+        }
+        return null;
     }
 
     private void emit(Expression expr, Path path, Function fn) {
@@ -450,10 +559,10 @@ public final class JsOutputAnalysis {
     }
 
     private Shape objectFields(ObjectNode object, Path path, Function fn) {
-        var result = new Shape(Map.of());
+        var result = new Shape(Map.of(), new LinkedHashMap<>(), false);
         for (var property : object.getElements()) {
             String key = propertyName(property);
-            result.fields.put(key, read(property.getValue(), path, fn));
+            result.put(key, read(property.getValue(), path, fn));
         }
         return result;
     }
@@ -471,13 +580,28 @@ public final class JsOutputAnalysis {
         void add(Shape next) {
             if (next == null) { absent = true; return; }
             if (merged == null) { merged = copy(next); return; }
-            charge(1 + merged.fields.size() + next.fields.size());
-            merged.fields.replaceAll((name, field) -> join(field, next.fields.get(name), next.open));
-            next.fields.forEach((name, field) -> merged.fields.computeIfAbsent(name, ignored -> join(field, null, merged.open)));
-            merged.open |= next.open;
+            if (merged.base == next.base) {
+                charge(1 + merged.overlay.size() + next.overlay.size());
+                var touched = new LinkedHashSet<>(merged.overlay.keySet());
+                touched.addAll(next.overlay.keySet());
+                for (var name : touched) {
+                    var left = merged.get(name);
+                    var right = next.get(name);
+                    if (left == null && right == null) merged.remove(name);
+                    else if (left == null) merged.put(name, join(right, null, merged.open));
+                    else merged.put(name, join(left, right, next.open));
+                }
+                merged.open |= next.open;
+                return;
+            }
+            var leftFields = materialize(merged);
+            var rightFields = materialize(next);
+            leftFields.replaceAll((name, field) -> join(field, rightFields.get(name), next.open));
+            rightFields.forEach((name, field) -> leftFields.computeIfAbsent(name, ignored -> join(field, null, merged.open)));
+            merged = new Shape(Map.of(), leftFields, merged.open || next.open);
         }
 
-        Image result() { return merged == null ? null : new Image(merged.fields, absent, merged.open); }
+        Image result() { return merged == null ? null : new Image(materialize(merged), absent, merged.open); }
     }
 
 

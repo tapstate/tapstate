@@ -171,6 +171,19 @@ class PipelinePreviewControllerTest {
             assertThat(payload.get("reason").asText()).isEqualTo(
                     io.tapstate.messages.MessageCatalog.bundled().render(definition.code(), parameters, locale).message());
         }
+        var conflictDef = io.tapstate.core.common.PipelineDraftErrorDefinitions.REVISION_CONFLICT;
+        var conflictParams = Map.<String, Object>of("id", "orders");
+        var conflictFailure = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", conflictDef.code(), "reason", "Original conflict", "params", conflictParams));
+        for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
+            var output = new ByteArrayOutputStream();
+            PipelinePreviewController.writeEvents(json, output, new TestSession(conflictFailure), locale);
+            var payload = json.readTree(output.toByteArray()).get("payload");
+            assertThat(payload.get("code").asText()).isEqualTo(conflictDef.code());
+            assertThat(payload.get("params")).isEqualTo(json.valueToTree(conflictParams));
+            assertThat(payload.get("reason").asText()).isEqualTo(
+                    io.tapstate.messages.MessageCatalog.bundled().render(conflictDef.code(), conflictParams, locale).message());
+        }
     }
 
     @Test

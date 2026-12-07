@@ -734,7 +734,9 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
 
         private Map<String, Object> failurePayload(Throwable problem) {
             if (problem instanceof TapstateException coded) {
-                if (coded.code() == ActuationError.PREVIEW_ASSOCIATION_KEY_DROPPED) {
+                if (coded.code() == ActuationError.PREVIEW_ASSOCIATION_KEY_DROPPED
+                        || coded.code() == io.tapstate.control.core.PipelineDraftError.REVISION_CONFLICT
+                        || coded.code() == io.tapstate.control.core.PipelineDraftError.NOT_FOUND) {
                     String message = io.tapstate.messages.MessageCatalog.bundled()
                             .render(coded.code(), coded.args()).message();
                     return Map.of("code", coded.code().code(), "reason", message, "params", coded.args());

@@ -199,12 +199,17 @@ final class TargetModelResolver {
 
     static List<NodeModelEvidence.SourceIdentity> sourceConstraints(SourceTable physical) {
         var constraints = new ArrayList<NodeModelEvidence.SourceIdentity>();
+        var seen = new java.util.LinkedHashSet<List<String>>();
         var primary = physical.primaryKey();
-        if (!primary.isEmpty()) constraints.add(new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, primary, true));
+        if (!primary.isEmpty() && new java.util.HashSet<>(primary).size() == primary.size()) {
+            constraints.add(new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, primary, true));
+            seen.add(primary);
+        }
         var required = Set.copyOf(physical.requiredUniqueKeys());
         for (var index : physical.indexes()) {
-            if (!index.unique() || index.fields().isEmpty() || index.fields().equals(primary)
-                    || new java.util.HashSet<>(index.fields()).size() != index.fields().size()) continue;
+            if (!index.unique() || index.fields().isEmpty()
+                    || new java.util.HashSet<>(index.fields()).size() != index.fields().size()
+                    || !seen.add(index.fields())) continue;
             // A database user can name an index like the Mongo connector's retained descriptor.
             // Explicit matching needs observed coverage on this physical table.
             boolean attested = required.contains(index.fields());

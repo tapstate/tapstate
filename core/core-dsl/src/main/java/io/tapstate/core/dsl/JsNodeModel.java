@@ -30,7 +30,12 @@ public final class JsNodeModel {
         }
     }
 
-    public record Event(String op, Map<String, Field> before, Map<String, Field> after) {
+    public record Event(String op, Map<String, Field> before, Map<String, Field> after,
+            boolean beforeOpen, boolean afterOpen) {
+        public Event(String op, Map<String, Field> before, Map<String, Field> after) {
+            this(op, before, after, false, false);
+        }
+
         public Event {
             Objects.requireNonNull(op);
             before = immutable(before);
@@ -44,7 +49,11 @@ public final class JsNodeModel {
     }
 
     public record Output(int minEmissions, int maxEmissions, Image before, Image after) {}
-    public record Analysis(Output output, Diagnostic diagnostic, String detail) {
+    public record Analysis(Output output, Diagnostic diagnostic, String detail, Integer line, Integer column) {
+        public Analysis(Output output, Diagnostic diagnostic, String detail) {
+            this(output, diagnostic, detail, null, null);
+        }
+
         public Analysis {
             if ((output == null) == (diagnostic == null)) throw new IllegalArgumentException("expected an output or diagnostic");
         }
@@ -66,17 +75,35 @@ public final class JsNodeModel {
     }
 
     public static Derived derive(String script, Map<String, Field> row, Map<String, Field> oldRow, Analyzer analyzer) {
+        return derive(script, row, oldRow, false, false, analyzer);
+    }
+
+    public static Derived derive(String script, Map<String, Field> row, Map<String, Field> oldRow,
+            boolean afterMayBeAbsent, boolean openInput, Analyzer analyzer) {
         var before = slots(oldRow, Role.BEFORE);
         var after = slots(row, Role.AFTER);
         var variants = new EnumMap<Case, Event>(Case.class);
-        variants.put(Case.INSERT, new Event("i", null, after));
-        variants.put(Case.SNAPSHOT, new Event("r", null, after));
-        variants.put(Case.UPDATE, new Event("u", before, after));
-        variants.put(Case.UPDATE_WITHOUT_BEFORE, new Event("u", null, after));
-        variants.put(Case.DELETE, new Event("d", before, null));
-        variants.put(Case.DDL, new Event("ddl", null, null));
-        var answers = analyzer.analyze(script, List.copyOf(variants.values()));
-        if (answers.size() != variants.size()) throw new IllegalStateException("JavaScript model analysis lost an event variant");
+        variants.put(Case.INSERT, new Event("i", null, after, false, openInput));
+        variants.put(Case.SNAPSHOT, new Event("r", null, after, false, openInput));
+        variants.put(Case.UPDATE, new Event("u", before, after, openInput, openInput));
+        variants.put(Case.UPDATE_WITHOUT_BEFORE, new Event("u", null, after, false, openInput));
+        variants.put(Case.DELETE, new Event("d", before, null, openInput, false));
+        variants.put(Case.DDL, new Event("ddl", null, null, false, false));
+        var events = new java.util.ArrayList<>(variants.values());
+        var absentCases = new java.util.ArrayList<Case>();
+        if (afterMayBeAbsent) {
+            for (var kind : List.of(Case.INSERT, Case.SNAPSHOT, Case.UPDATE, Case.UPDATE_WITHOUT_BEFORE)) {
+                var base = variants.get(kind);
+                absentCases.add(kind);
+                events.add(new Event(base.op(), base.before(), null, base.beforeOpen(), false));
+            }
+        }
+        var answers = analyzer.analyze(script, List.copyOf(events));
+        if (answers.size() != events.size()) throw new IllegalStateException("JavaScript model analysis lost an event variant");
+        var absentAnswers = new EnumMap<Case, Analysis>(Case.class);
+        for (int j = 0; j < absentCases.size(); j++) {
+            absentAnswers.put(absentCases.get(j), answers.get(variants.size() + j));
+        }
         var operations = new EnumMap<Case, Analysis>(Case.class);
         int i = 0;
         boolean complete = true;
@@ -85,18 +112,29 @@ public final class JsNodeModel {
         boolean unknownRows = false;
         Image rows = null;
         for (var kind : variants.keySet()) {
-            var analysis = answers.get(i++);
+            var present = answers.get(i++);
+            var absent = absentAnswers.get(kind);
+            var analysis = absent == null ? present : combineVariants(present, absent);
             operations.put(kind, analysis);
             boolean writesRow = kind != Case.DELETE && kind != Case.DDL;
             if (analysis.output() == null) {
                 complete = false;
+                if (writesRow && present.output() != null && absent != null && absent.diagnostic() == Diagnostic.ABSENT_IMAGE) {
+                    var partialOutput = present.output();
+                    if (partialOutput.maxEmissions() > 1) mayExpand = true;
+                    if (partialOutput.maxEmissions() > 0) {
+                        missingAfter = true;
+                        if (partialOutput.after() != null) rows = mergeImages(rows, partialOutput.after());
+                    }
+                    continue;
+                }
                 // An opaque script can also change the operation on a delete or DDL event.
                 unknownRows |= writesRow || analysis.diagnostic() != Diagnostic.ABSENT_IMAGE;
                 continue;
             }
             var output = analysis.output();
+            if (output.maxEmissions() > 1) mayExpand = true;
             if (!writesRow || output.maxEmissions() == 0) continue;
-            mayExpand |= output.maxEmissions() > 1;
             // A returned event with no after image is distinct from returning null (no event).
             if (output.after() == null) missingAfter = true;
             else rows = mergeImages(rows, output.after());
@@ -119,6 +157,41 @@ public final class JsNodeModel {
             });
         }
         return new Derived(operations, rows, complete, retained);
+    }
+
+    private static Analysis combineVariants(Analysis present, Analysis absent) {
+        if (present.output() == null) {
+            return present.diagnostic() != Diagnostic.ABSENT_IMAGE || absent.output() != null
+                    || absent.diagnostic() == Diagnostic.ABSENT_IMAGE ? present : absent;
+        }
+        if (absent.output() == null) return absent;
+        var p = present.output();
+        var a = absent.output();
+        int min = Math.min(p.minEmissions(), a.minEmissions());
+        int max = Math.max(p.maxEmissions(), a.maxEmissions());
+        Image before;
+        Image after;
+        if (p.maxEmissions() == 0 && a.maxEmissions() == 0) {
+            before = null;
+            after = null;
+        } else if (p.maxEmissions() == 0) {
+            before = a.before();
+            after = a.after();
+        } else if (a.maxEmissions() == 0) {
+            before = p.before();
+            after = p.after();
+        } else {
+            before = mergeOptionalImages(p.before(), a.before());
+            after = mergeOptionalImages(p.after(), a.after());
+        }
+        return new Analysis(new Output(min, max, before, after), null, null);
+    }
+
+    private static Image mergeOptionalImages(Image one, Image two) {
+        if (one == null && two == null) return null;
+        if (one == null) return new Image(two.fields(), true, two.additionalFieldsUnknown());
+        if (two == null) return new Image(one.fields(), true, one.additionalFieldsUnknown());
+        return mergeImages(one, two);
     }
 
     private static Map<String, Field> slots(Map<String, Field> fields, Role role) {

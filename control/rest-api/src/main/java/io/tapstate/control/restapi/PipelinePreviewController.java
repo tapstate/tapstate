@@ -292,11 +292,24 @@ class PipelinePreviewController {
         }
     }
 
+    private static final java.util.List<io.tapstate.core.common.ProductErrorDefinition> LOCALIZED_FAILURES = java.util.List.of(
+            ActuationErrorDefinitions.PREVIEW_ASSOCIATION_KEY_DROPPED,
+            io.tapstate.core.common.PipelineDraftErrorDefinitions.REVISION_CONFLICT,
+            io.tapstate.core.common.PipelineDraftErrorDefinitions.NOT_FOUND);
+
     private static PipelinePreviewEvent localizeFailure(PipelinePreviewEvent event, Locale locale) {
-        var definition = ActuationErrorDefinitions.PREVIEW_ASSOCIATION_KEY_DROPPED;
         var payload = event.payload();
-        if (!"run.failed".equals(event.kind()) || !definition.code().equals(payload.get("code"))
-                || !(payload.get("params") instanceof Map<?, ?> rawParameters)) {
+        if (!"run.failed".equals(event.kind()) || !(payload.get("params") instanceof Map<?, ?> rawParameters)) {
+            return event;
+        }
+        io.tapstate.core.common.ProductErrorDefinition definition = null;
+        for (var candidate : LOCALIZED_FAILURES) {
+            if (candidate.code().equals(payload.get("code"))) {
+                definition = candidate;
+                break;
+            }
+        }
+        if (definition == null) {
             return event;
         }
         Map<String, Object> parameters = new LinkedHashMap<>();

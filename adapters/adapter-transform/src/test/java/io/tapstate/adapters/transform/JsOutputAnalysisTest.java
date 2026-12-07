@@ -205,6 +205,161 @@ class JsOutputAnalysisTest {
         assertThat(JsOutputAnalysis.analyze(problems.getLast(), List.of(UPDATE)).getFirst().diagnostic()).isEqualTo(Diagnostic.LIMIT);
     }
 
+    @Test void idiomaticNullGuardsLogicalOpsLogAndNegativeLiteralsAgreeWithRuntime() {
+        var nullGuard = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                    if (r.after === null) return r;
+                    r.after.status = 'ok';
+                    return r;
+                }
+                """, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(nullGuard.complete()).isTrue();
+        assertThat(nullGuard.retainedRowFields()).containsExactlyInAnyOrder("id", "vip");
+        assertThat(nullGuard.rows().fields().get("status"))
+                .isEqualTo(new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, null));
+
+        String script = """
+                function process(r, c) {
+                    if (r.after !== null && r.op !== 'd') {
+                        c.log(r.op);
+                        r.after.delta = -1;
+                        r.after.neg = -2.5;
+                        r.after.negZero = -0;
+                    }
+                    if (!r.after || 'd' === r.op) {
+                        return r;
+                    }
+                    if (null !== r.after && r.after.vip) {
+                        r.after.tier = 'gold';
+                    }
+                    return r;
+                };
+                """;
+        var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(derived.complete()).isTrue();
+        assertThat(derived.retainedRowFields()).containsExactlyInAnyOrder("id", "vip");
+        assertThat(derived.rows().fields().get("delta")).isEqualTo(new Field(TapstateType.INT64, Presence.REQUIRED, Nulls.NON_NULL, null));
+        assertThat(derived.rows().fields().get("neg")).isEqualTo(new Field(TapstateType.DOUBLE, Presence.REQUIRED, Nulls.NON_NULL, null));
+        assertThat(derived.rows().fields().get("negZero")).isEqualTo(new Field(TapstateType.DOUBLE, Presence.REQUIRED, Nulls.NON_NULL, null));
+        assertThat(derived.rows().fields().get("tier")).isEqualTo(new Field(TapstateType.STRING, Presence.CONDITIONAL, Nulls.NON_NULL, null));
+
+        var row = io.tapstate.core.event.Envelope.insert(1L, "orders", Map.of("id", 7L, "vip", true), null);
+        try (var js = StatelessTransforms.js(script)) {
+            var after = js.transform(row).getFirst().after();
+            assertThat(after.get("delta")).isEqualTo(-1L);
+            assertThat(after.get("neg")).isEqualTo(-2.5d);
+            assertThat(after.get("negZero")).isInstanceOf(Double.class);
+        }
+
+        // Unknown left operand of && must still mark exploredAlternatives so an unanalyzed else branch is never hidden.
+        var shortCircuitFailure = io.tapstate.core.dsl.JsNodeModel.derive("""
+                function process(r) {
+                    if (r.op === 'd') {
+                        if (r.before.vip && r.after.x) { return r; } else { r.op = 'i'; }
+                    }
+                    return r;
+                }
+                """, ROW, OLD, JsOutputAnalysis::analyze);
+        assertThat(shortCircuitFailure.operations().get(Case.DELETE).diagnostic()).isEqualTo(Diagnostic.UNSUPPORTED);
+        assertThat(shortCircuitFailure.retainedRowFields()).isEmpty();
+    }
+
+    @Test void wideTablesStayWithinWorkBudgetAcrossSixtyFourBranches() {
+        var wideAfter = new java.util.LinkedHashMap<String, Field>();
+        var wideBefore = new java.util.LinkedHashMap<String, Field>();
+        wideAfter.put("id", ID);
+        wideBefore.put("id", OLD.get("id"));
+        for (int i = 0; i < 1_000; i++) {
+            String name = "c" + i;
+            wideAfter.put(name, new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.AFTER, name)));
+            wideBefore.put(name, new Field(TapstateType.STRING, Presence.REQUIRED, Nulls.NON_NULL, new Slot(Role.BEFORE, name)));
+        }
+        String script = """
+                function process(r) {
+                    if (r.after) {
+                        if (r.after.c0) { r.after.f0 = 'a'; }
+                        if (r.after.c1) { r.after.f1 = 'b'; }
+                        if (r.after.c2) { r.after.f2 = 'c'; }
+                        if (r.after.c3) { r.after.f3 = 'd'; }
+                        if (r.after.c4) { r.after.f4 = 'e'; }
+                        if (r.after.c5) { r.after.f5 = 'f'; }
+                    }
+                    return r;
+                }
+                """;
+        var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, wideAfter, wideBefore, JsOutputAnalysis::analyze);
+        assertThat(derived.complete()).isTrue();
+        assertThat(derived.retainedRowFields()).contains("id");
+        assertThat(derived.rows().fields()).hasSize(1_007).containsKeys("id", "c999", "f0", "f5");
+        assertThat(derived.rows().fields().get("f5").presence()).isEqualTo(Presence.CONDITIONAL);
+    }
+
+    @Test void deleteAndDdlFanoutWithholdRetainedRowFields() {
+        for (String op : List.of("d", "ddl")) {
+            var derived = io.tapstate.core.dsl.JsNodeModel.derive(
+                    "function process(r, c) { if (r.op === '" + op + "') { c.emit(r); } return r; }",
+                    ROW, OLD, JsOutputAnalysis::analyze);
+            assertThat(derived.complete()).isTrue();
+            assertThat(derived.retainedRowFields()).isEmpty();
+        }
+    }
+
+    @Test void adversarialKeyMutationsAndUnsupportedConstructsNeverRetainSourceIdentity() {
+        var cases = List.of(
+                "function process(r){ if(r.after){ Object.assign(r.after, {id: 1}); } return r; }",
+                "function process(r){ if(r.after){ return { ...r, after: { ...r.after, id: 1 } }; } return r; }",
+                "function process(r){ if(r.after){ r.after['id'] = 1; } return r; }",
+                "function process(r){ if(r.after){ delete r.after['id']; } return r; }",
+                "function process(r){ if(r.after){ r.after.meta.id = 1; } return r; }",
+                "function process(r){ if(r.after){ r.after.id += 1; } return r; }",
+                "function process(r){ if(r.after){ r.after.id++; } return r; }",
+                "function process(r){ const r2 = r; if(r2.after){ r2.after.id = 1; } return r; }",
+                "function filter(r){ if(r.after){ r.after.id = 1; } return true; } function process(r){ return r; }",
+                "function process(r){ for(let i = 0; i < 1; i++){ if(r.after){ r.after.id = 1; } } return r; }",
+                "function process(r){ try { if(r.after){ r.after.id = 1; } } catch (e) {} return r; }"
+        );
+        for (String script : cases) {
+            var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, ROW, OLD, JsOutputAnalysis::analyze);
+            assertThat(derived.retainedRowFields()).as("script must not retain id: %s", script).doesNotContain("id");
+        }
+    }
+
+    @Test void upstreamAbsentAfterAndOpenImagesPropagateThroughDerive() {
+        var guarded = io.tapstate.core.dsl.JsNodeModel.derive(
+                "function process(r){ if(r.after){ r.after.tag = 'ok'; } return r; }",
+                ROW, OLD, true, false, JsOutputAnalysis::analyze);
+        assertThat(guarded.complete()).isTrue();
+        assertThat(guarded.rows().sometimesAbsent()).isTrue();
+        assertThat(guarded.retainedRowFields()).isEmpty();
+
+        var unguarded = io.tapstate.core.dsl.JsNodeModel.derive(
+                "function process(r){ r.after.tag = 'ok'; return r; }",
+                ROW, OLD, true, false, JsOutputAnalysis::analyze);
+        assertThat(unguarded.complete()).isFalse();
+        assertThat(unguarded.operations().get(Case.INSERT).diagnostic()).isEqualTo(Diagnostic.ABSENT_IMAGE);
+        assertThat(unguarded.rows().sometimesAbsent()).isTrue();
+        assertThat(unguarded.rows().fields()).containsKey("tag");
+
+        var openPassThrough = io.tapstate.core.dsl.JsNodeModel.derive(
+                "function process(r){ if(r.after){ r.after.tag = 'ok'; } return r; }",
+                ROW, OLD, false, true, JsOutputAnalysis::analyze);
+        assertThat(openPassThrough.rows().additionalFieldsUnknown()).isTrue();
+
+        var rebuiltClosed = io.tapstate.core.dsl.JsNodeModel.derive(
+                "function process(r){ return { op: r.op, before: r.before, after: { tag: 'ok' } }; }",
+                ROW, OLD, true, true, JsOutputAnalysis::analyze);
+        assertThat(rebuiltClosed.rows().sometimesAbsent()).isFalse();
+        assertThat(rebuiltClosed.rows().additionalFieldsUnknown()).isFalse();
+        assertThat(rebuiltClosed.rows().fields()).containsOnlyKeys("tag");
+    }
+
+    @Test void syntaxFailureCarriesStructuredLineAndColumn() {
+        var result = JsOutputAnalysis.analyze("function process( {", List.of(UPDATE)).getFirst();
+        assertThat(result.diagnostic()).isEqualTo(Diagnostic.SYNTAX);
+        assertThat(result.line()).isEqualTo(1);
+        assertThat(result.column()).isEqualTo(19);
+    }
+
     private static Output output(String body) {
         var result = JsOutputAnalysis.analyze("function process(r,c){" + body + "}", List.of(UPDATE)).getFirst();
         assertThat(result.diagnostic()).as("%s", result.detail()).isNull();
