@@ -261,6 +261,9 @@ class ColdClusterRecoveryIT {
         Await.until("both recovered readers to prove startup and deliver their first live CDC row", Duration.ofMinutes(2), () -> {
             awaitingFirstBatch.removeIf(pipeline -> {
                 if (witness(pipeline.reads(), "offsets", replacements).isEmpty()) return false;
+                // The CSV tail can accept its offset before the snapshot reads the source file.
+                if ("snapshot_and_cdc".equals(pipeline.mode()) && witness(pipeline.reads(), "reads", replacements).stream()
+                        .noneMatch(read -> read.startsWith("snapshot\torders\t"))) return false;
                 files.cdc(pipeline.sourceAddress(), "orders", CdcOp.INSERT, 1);
                 return true;
             });
