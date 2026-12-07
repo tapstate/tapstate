@@ -48,6 +48,21 @@ class StoppedNestStagingTest {
         }
     }
 
+    @Test void aTransactionRetryReplaysTheEntireSealedImage() {
+        try (var stage = StoppedNestStaging.open()) {
+            stage.append("first", new byte[]{1});
+            stage.append("last", new byte[]{2});
+            stage.seal();
+            assertThatThrownBy(() -> stage.replay(() -> {}, (key, value) -> {
+                throw new IllegalStateException("retry transaction");
+            })).isInstanceOf(IllegalStateException.class);
+            var rows = new LinkedHashMap<String, byte[]>();
+            stage.replay(() -> {}, rows::put);
+            assertThat(rows.keySet()).containsExactly("first", "last");
+            assertThat(rows.get("last")).containsExactly(2);
+        }
+    }
+
     @Test void aLostGuardOrInterruptedReaderCannotResumeAPrefix() {
         var received = new AtomicInteger();
         var stopped = new IllegalStateException("lost ownership");

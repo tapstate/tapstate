@@ -272,6 +272,7 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
             throw rebuild(access.scope);
         }
         if (retry) return;
+        if (change.nest() != null) MongoStoppedNest.replace(session, access, change.nest());
 
         var table = SystemCollections.CACHE_SINK_PREPARATIONS.on(access.database);
         for (var encoded : manifest) {
@@ -326,9 +327,9 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
         for (var input : targets) {
             var key = input.key();
             var raw = originalRow(session, key, retainedStartup ? rows.get(key) : null);
-            if (storedModel(raw).isPresent()) return new PipelineCachePreparations.RetainedSinks(true, targets);
+            if (storedModel(raw).isPresent()) return new PipelineCachePreparations.RetainedSinks(true, targets, readLayout(control));
         }
-        return new PipelineCachePreparations.RetainedSinks(false, targets);
+        return new PipelineCachePreparations.RetainedSinks(false, targets, readLayout(control));
     }
 
     private static boolean sameBsonId(Document expected, Document actual) {

@@ -222,7 +222,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         return value;
     }
 
-    long inspectStopped(ClientSession session, Document inventory, Runnable check, PipelineStoreViews.NestVisitor visitor) {
+    private void requireStoppedPlacement(ClientSession session, Document inventory) {
         if (table != SystemCollections.CACHE_NEST_STATE || !MongoOperatorInventory.knowsPlacement(inventory, placement)) {
             throw MongoCachePipelineAccess.fenced();
         }
@@ -231,6 +231,46 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
             MongoOperatorInventory.requireDatabase(inventory, target.getName(), owner, access.scope);
         }
         new MongoCacheNestShapeStore(access, placement.database()).requirePath(session, placement);
+    }
+
+    void replaceStoppedRoots(ClientSession session, Document inventory, long count,
+            java.util.function.Consumer<java.util.function.BiConsumer<String, byte[]>> replay) {
+        requireStoppedPlacement(session, inventory);
+        if (table.on(target).countDocuments(session, new Document("_id.placement", address)) != count) {
+            throw MongoCachePipelineAccess.claimFenced();
+        }
+        class Batch implements java.util.function.BiConsumer<String, byte[]> {
+            final java.util.ArrayList<ReplaceOneModel<Document>> rows = new java.util.ArrayList<>();
+            long matched;
+            long bytes;
+
+            public void accept(String key, byte[] value) {
+                var identity = id(key);
+                long weight = value.length + 2L * key.length();
+                if (!rows.isEmpty() && (rows.size() == BATCH_KEYS || bytes + weight > BATCH_BYTES)) flush();
+                var filter = new Document("_id", identity).append("pendingRelease", new Document("$exists", false))
+                        .append("releaseKey", new Document("$exists", false));
+                rows.add(new ReplaceOneModel<>(filter, row(identity, value)));
+                bytes += weight;
+            }
+
+            void flush() {
+                if (rows.isEmpty()) return;
+                var result = table.on(target).bulkWrite(session, rows);
+                if (result.getMatchedCount() != rows.size()) throw MongoCachePipelineAccess.claimFenced();
+                matched += rows.size();
+                rows.clear();
+                bytes = 0;
+            }
+        }
+        var batch = new Batch();
+        replay.accept(batch);
+        batch.flush();
+        if (batch.matched != count) throw MongoCachePipelineAccess.claimFenced();
+    }
+
+    long inspectStopped(ClientSession session, Document inventory, Runnable check, PipelineStoreViews.NestVisitor visitor) {
+        requireStoppedPlacement(session, inventory);
         long count = 0;
         try (var cursor = table.on(target).find(session, new Document("_id.placement", address))
                 .hintString("operator_placement").batchSize(BATCH_KEYS).iterator()) {

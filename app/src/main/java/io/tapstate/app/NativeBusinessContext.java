@@ -402,8 +402,20 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         var chains = new LinkedHashMap<String, String>();
         coverage.shared().forEach((binding, progress) -> chains.put(binding, progress.context().key().miningChainId()));
         checks.connectors = executions.stopped(new ExecutionFence(scope, prior), nodes, chains, guard);
-        var plan = dag.stoppedSyncPlan(scope, models, targets, candidate);
-        compareOrdinary(plan, captured, checks, guard);
+        java.util.function.Supplier<PipelineConvergencePass.PreparedNest> prepareNest = null;
+        if (StoreBackedDagSource.startsWithNest(expanded)) {
+            var plan = dag.stoppedNestOutputs(scope, expanded, models, targets,
+                    port.operatorStateStores().defaultDatabase(), coverage);
+            var tables = dag.stoppedNestCandidate(plan, models, candidate);
+            for (var table : tables.tables().values()) checks.candidate.add(table.preparation());
+            prepareNest = () -> {
+                requireBoundary.run();
+                return prepareOpeningNest(pass, applied.epoch(), plan, tables, captured, checks, guard);
+            };
+        } else {
+            var plan = dag.stoppedSyncPlan(scope, models, targets, candidate);
+            compareOrdinary(plan, captured, checks, guard);
+        }
         var change = new SinkPreparationStore.MatchFieldChange(baseline, inputs, checks.candidate, checks.layout);
         var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
         var logs = coverage.shared().isEmpty() ? null : KeyMoveRecovery.requireStoppedLogs(cache.srs(business, guard),
@@ -431,8 +443,34 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 requireCurrent, () -> {
                     checks.targets.forEach(Runnable::run);
                     return logs == null ? Map.of() : logs.verify();
-                }));
+                }, prepareNest));
         return change.targets();
+    }
+
+    private PipelineConvergencePass.PreparedNest prepareOpeningNest(PipelineConvergencePass pass, long epoch,
+            StoppedNestOutputs plan, StoreBackedDagSource.StoppedNestCandidate tables,
+            CapturedPreparation captured, StoppedChecks checks, Runnable guard) {
+        var stage = StoppedNestStaging.open();
+        try {
+            var proof = new java.util.concurrent.atomic.AtomicReference<SinkPreparationStore.NestReplacement>();
+            NativeStoppedTerminalRecheck.Scan scan = visitor -> {
+                var reading = original.cache().readStartingNest(pass.scope(), pass.claim(), epoch, guard,
+                        (placement, key, state, pending) -> {
+                            if (pending) throw PipelineKeyMoveWindows.unresolved(pass.scope().pipelineId());
+                            visitor.accept(placement, key, state, false);
+                        }, plan.root(), receiver -> stage.replay(guard, receiver));
+                if (!proof.compareAndSet(null, reading.replacement())) throw ThreeLayerStorePort.refused();
+                checks.targets.add(reading.reading().requireCurrent());
+                return reading.reading().counts();
+            };
+            StoppedSyncTargets.verify(plan, captured.expanded(), captured.snapshot(), checks.connectors,
+                    context.getBean(ValidationMemberResources.Member.class), tables, scan, guard, checks.targets, stage::append);
+            stage.seal();
+            return new PipelineConvergencePass.PreparedNest(stage, Objects.requireNonNull(proof.get()));
+        } catch (RuntimeException | Error failure) {
+            stage.close();
+            throw failure;
+        }
     }
 
     private interface OrdinaryInspection<T> {

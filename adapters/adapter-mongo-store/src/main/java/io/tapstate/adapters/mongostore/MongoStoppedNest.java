@@ -6,6 +6,10 @@ import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.spi.store.OperatorPlacement;
 import io.tapstate.spi.store.PipelineStoreViews;
+import io.tapstate.spi.store.SinkPreparationStore;
+import java.security.MessageDigest;
+import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.bson.Document;
@@ -14,8 +18,14 @@ import org.bson.Document;
 final class MongoStoppedNest {
     private final MongoCachePipelineAccess access;
     private final long epoch;
+    private final PipelineState requiredState;
 
     MongoStoppedNest(MongoCachePipelineAccess access, long epoch) {
+        this(access, epoch, PipelineState.STOPPED);
+    }
+
+    private MongoStoppedNest(MongoCachePipelineAccess access, long epoch, PipelineState requiredState) {
+        this.requiredState = requiredState;
         this.access = access;
         this.epoch = epoch;
     }
@@ -23,13 +33,79 @@ final class MongoStoppedNest {
     private record Boundary(long checkpointFence, long writes, Document inventory) {}
 
     MongoCacheDomain.StoppedNestReading inspect(MongoClient client, Runnable active, PipelineStoreViews.NestVisitor visitor) {
+        return scan(client, active, visitor, current(true));
+    }
+
+    private record Replacement(MongoStoppedNest scan, Boundary before, OperatorPlacement root,
+            Map<OperatorPlacement, Long> counts, byte[] digest, Runnable active, Consumer<BiConsumer<String, byte[]>> replay)
+            implements SinkPreparationStore.NestReplacement {}
+
+    private static MessageDigest digest() {
+        try { return MessageDigest.getInstance("SHA-256"); }
+        catch (java.security.NoSuchAlgorithmException unavailable) { throw new IllegalStateException(unavailable); }
+    }
+
+    // Frame opaque UTF-16 keys and byte arrays. Inventory order and per-placement counts bind each row to its map.
+    private static void fingerprint(MessageDigest digest, String key, byte[] state, boolean pending) {
+        if (pending) throw MongoCachePipelineAccess.claimFenced();
+        digest.update(java.nio.ByteBuffer.allocate(8).putInt(key.length()).putInt(state.length).array());
+        for (int i = 0; i < key.length(); i++) {
+            digest.update((byte) (key.charAt(i) >>> 8));
+            digest.update((byte) key.charAt(i));
+        }
+        digest.update(state);
+    }
+
+    MongoCacheDomain.StartingNestReading starting(MongoClient client, Runnable active, PipelineStoreViews.NestVisitor visitor,
+            OperatorPlacement root, Consumer<BiConsumer<String, byte[]>> replay) {
+        var opening = new MongoStoppedNest(access, epoch, PipelineState.RUNNING);
+        var before = opening.current(true);
+        var hash = digest();
+        var reading = opening.scan(client, active, (placement, key, state, pending) -> {
+            fingerprint(hash, key, state, pending);
+            visitor.accept(placement, key, state, pending);
+        }, before);
+        if (!reading.counts().containsKey(root)) throw MongoCachePipelineAccess.claimFenced();
+        return new MongoCacheDomain.StartingNestReading(reading,
+                new Replacement(opening, before, root, reading.counts(), hash.digest(), active, replay));
+    }
+
+    static void replace(ClientSession session, MongoCachePipelineAccess access, SinkPreparationStore.NestReplacement proof) {
+        if (!(proof instanceof Replacement image) || !access.scope.equals(image.root().scope())
+                || !access.originalClaim().equals(image.scan().access.originalClaim())) throw MongoCachePipelineAccess.claimFenced();
+        var before = image.before();
+        var current = image.scan().boundary(session);
+        if (!before.inventory().equals(current.inventory())) throw MongoCachePipelineAccess.claimFenced();
+        // The capture transaction advances both fences once. Other startup writes can also advance them.
+        // In that case compare every placement against the scanned bytes under the transaction's write fence.
+        if (current.checkpointFence() != Math.incrementExact(before.checkpointFence())
+                || current.writes() != Math.incrementExact(before.writes())) {
+            if (current.checkpointFence() <= before.checkpointFence() || current.writes() <= before.writes()) {
+                throw MongoCachePipelineAccess.claimFenced();
+            }
+            var hash = digest();
+            for (var location : current.inventory().getList("placements", Document.class)) {
+                var placement = MongoOperatorInventory.placement(access.scope, location);
+                if (placement.resource() != OperatorPlacement.Resource.NEST_STATE) continue;
+                var store = new MongoCacheOperatorStateStore(image.scan().access, placement);
+                long count = store.inspectStopped(session, current.inventory(), image.active(),
+                        (map, key, state, pending) -> fingerprint(hash, key, state, pending));
+                if (count != image.counts().get(placement)) throw MongoCachePipelineAccess.claimFenced();
+            }
+            if (!MessageDigest.isEqual(image.digest(), hash.digest())) throw MongoCachePipelineAccess.claimFenced();
+        }
+        new MongoCacheOperatorStateStore(image.scan().access, image.root()).replaceStoppedRoots(session, before.inventory(),
+                image.counts().get(image.root()), image.replay());
+    }
+
+    private MongoCacheDomain.StoppedNestReading scan(MongoClient client, Runnable active,
+            PipelineStoreViews.NestVisitor visitor, Boundary original) {
         // Run the visitor outside withTransaction: a transient retry must never deliver a prefix twice.
-        var original = current(true);
         return MongoCaptureStartupRows.readSnapshot(client, active, session -> {
-            if (!original.equals(boundary(session))) throw MongoCachePipelineAccess.claimFenced();
+            if (!unchanged(original, boundary(session))) throw MongoCachePipelineAccess.claimFenced();
             var counts = new LinkedHashMap<OperatorPlacement, Long>();
             Runnable check = () -> {
-                if (!original.equals(current(false))) throw MongoCachePipelineAccess.claimFenced();
+                if (!unchanged(original, current(false))) throw MongoCachePipelineAccess.claimFenced();
             };
             for (var location : original.inventory().getList("placements", Document.class)) {
                 var placement = MongoOperatorInventory.placement(access.scope, location);
@@ -39,11 +115,16 @@ final class MongoStoppedNest {
             }
             Runnable requireCurrent = () -> {
                 active.run();
-                if (!original.equals(current(true))) throw MongoCachePipelineAccess.claimFenced();
+                if (!unchanged(original, current(true))) throw MongoCachePipelineAccess.claimFenced();
             };
             requireCurrent.run();
             return new MongoCacheDomain.StoppedNestReading(Map.copyOf(counts), requireCurrent);
         });
+    }
+
+    private boolean unchanged(Boundary before, Boundary current) {
+        // Only the opening path can verify intervening writes against a digest in the final transaction.
+        return requiredState == PipelineState.RUNNING ? before.inventory().equals(current.inventory()) : before.equals(current);
     }
 
     private Boundary current(boolean verifyStorage) {
@@ -69,7 +150,7 @@ final class MongoStoppedNest {
 
     private Boundary boundary(ClientSession session) {
         var state = access.stateRow(session);
-        if (state.getLong("epoch") != epoch || !StateJson.of(PipelineState.STOPPED).equals(state.get("stateJson"))) {
+        if (state.getLong("epoch") != epoch || !StateJson.of(requiredState).equals(state.get("stateJson"))) {
             throw MongoCachePipelineAccess.claimFenced();
         }
         var claim = access.verifyOriginalClaim(session, true);

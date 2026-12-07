@@ -36,6 +36,30 @@ class MongoCacheOperatorStateStoreIT {
     private static final WorkloadOwner OWNER = new WorkloadOwner("node-a", "boot-a");
     private static final Runnable ACTIVE = () -> {};
 
+    @Test void openingNestRechecksBytesWhenOtherWritesAdvanceTheFence() {
+        withFixture(f -> {
+            var root = f.at(OperatorPlacement.Resource.NEST_STATE);
+            var writer = f.writer(root);
+            writer.save(root.mapName(), "one", new byte[]{1});
+            SystemCollections.CACHE_PIPELINE_STATE.on(f.database).updateOne(new Document("_id", SCOPE.pipelineId()),
+                    new Document("$set", new Document("stateJson", "RUNNING").append("epoch", 7L)));
+            var access = new MongoCachePipelineAccess(f.client, f.database, SCOPE, WorkloadClaimFence.from(f.claim), ACTIVE);
+            var image = new MongoStoppedNest(access, 7).starting(f.client, ACTIVE, (p, key, state, pending) -> {},
+                    root, replay -> replay.accept("one", new byte[]{3}));
+            Runnable replace = () -> access.stateTransaction(true, session -> {
+                MongoStoppedNest.replace(session, access, image.replacement());
+                return null;
+            });
+            writer.save(root.mapName(), "one", new byte[]{2});
+            code(replace::run, IoError.WORKLOAD_CLAIM_FENCED);
+            assertThat(writer.load(root.mapName(), "one").orElseThrow()).containsExactly(2);
+            writer.save(root.mapName(), "one", new byte[]{1});
+            replace.run();
+            assertThat(writer.load(root.mapName(), "one").orElseThrow()).containsExactly(3);
+            code(replace::run, IoError.WORKLOAD_CLAIM_FENCED);
+        });
+    }
+
     @Test void stoppedNestVisitsRegisteredRowsOnceAndDiscardsAnInterruptedScan() {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE);

@@ -123,16 +123,18 @@ final class NativePipelineRecovery {
             pass.requirePipeline(id);
             var original = pass.claim();
             var targets = new ArrayList<SinkPreparationStore.Input>();
+            var layout = new ArrayList<SinkPreparationStore.MatchLayout>();
             var retained = captures.retainedPlanningModels(pass, snapshot, models, guard -> {
                 var sinks = preparer.verifyRetainedSourcesAndInspectSinks(scope, inputs, original, guard);
                 targets.addAll(sinks.targets());
+                layout.addAll(sinks.layout());
                 return sinks.hasPreparedModels();
             });
             requireAvailable();
             if (!retireCovered(pass)) throw PipelineKeyMoveWindows.unresolved(id);
-            var changed = changedTarget(pipeline, targets);
+            var changed = changedTarget(pipeline, targets, layout);
             if (changed == null) return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained, targets);
-            if (changes == null || scope.stateGeneration() != 1 || StoreBackedDagSource.startsWithNest(pipeline)
+            if (changes == null || scope.stateGeneration() != 1
                     || !inputs.directChannels().isEmpty() && inputs.directChannels().size() != inputs.sourceHashes().size()
                     || pass.metricState().stoppedStart().isEmpty()) {
                 throw StoreBackedDagSource.unverifiedSelection(id, changed.nodeId(), changed.target());
@@ -183,11 +185,12 @@ final class NativePipelineRecovery {
     // Opening a capture replaces its writer evidence. Check the frozen roster before that happens,
     // then let the normal preparation transaction verify the complete physical plan again.
     static void requireOriginalMatchFields(PipelineResource pipeline, List<SinkPreparationStore.Input> targets) {
-        var changed = changedTarget(pipeline, targets);
+        var changed = changedTarget(pipeline, targets, List.of());
         if (changed != null) throw StoreBackedDagSource.unverifiedSelection(pipeline.id(), changed.nodeId(), changed.target());
     }
 
-    private static SinkPreparationStore.Key changedTarget(PipelineResource pipeline, List<SinkPreparationStore.Input> targets) {
+    private static SinkPreparationStore.Key changedTarget(PipelineResource pipeline, List<SinkPreparationStore.Input> targets,
+            List<SinkPreparationStore.MatchLayout> layout) {
         if (targets.isEmpty()) return null;
         var writers = new HashMap<String, SyncElement>();
         if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null) {
@@ -199,6 +202,8 @@ final class NativePipelineRecovery {
             var key = original.key();
             if (key.purpose() != PipelineNode.Purpose.SYNC) continue;
             var sync = writers.get(key.nodeId());
+            if (sharedNestHistory && sync != null && !layout.isEmpty()
+                    && sync.hasMatchFields() != layout.stream().anyMatch(entry -> entry.node().equals(key.nodeId()))) return key;
             // An inferred Nest peer's effective key comes from the captured output model. The
             // pre-capture match planner checks its exact fields and inferred-origin digest.
             if (sharedNestHistory && sync != null && !sync.hasMatchFields()) continue;

@@ -27,6 +27,7 @@ final class StoppedNestStaging implements AutoCloseable {
     private final DataOutputStream output;
     private long count;
     private boolean sealed;
+    private byte[] expected;
 
     static StoppedNestStaging open() {
         var path = Path.of(System.getProperty("java.io.tmpdir"), "tapstate-nest-" + UUID.randomUUID() + ".candidates");
@@ -65,12 +66,27 @@ final class StoppedNestStaging implements AutoCloseable {
     }
 
     void deliver(Runnable guard, BiConsumer<String, byte[]> receiver) {
+        seal();
+        replay(guard, receiver);
+    }
+
+    void seal() {
         if (sealed) throw ThreeLayerStorePort.refused();
         sealed = true;
         try {
-            guard.run();
             output.flush();
-            byte[] expected = digest.digest();
+            expected = digest.digest();
+        } catch (IOException failure) {
+            throw ioFailure(failure);
+        }
+    }
+
+    // The Mongo driver may replay a transaction. Always validate and rewind the same sealed image.
+    void replay(Runnable guard, BiConsumer<String, byte[]> receiver) {
+        if (expected == null) throw ThreeLayerStorePort.refused();
+        try {
+            guard.run();
+            digest.reset();
             file.position(0);
             var buffer = java.nio.ByteBuffer.allocate(64 * 1024);
             while (file.read(buffer) != -1) {

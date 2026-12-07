@@ -25,8 +25,16 @@ public interface PipelineCachePreparations {
     }
 
     /** The entire verified roster, including inferred keys and targets without a stored model body. */
-    record RetainedSinks(boolean hasPreparedModels, List<SinkPreparationStore.Input> targets) {
-        public RetainedSinks { targets = List.copyOf(targets); }
+    record RetainedSinks(boolean hasPreparedModels, List<SinkPreparationStore.Input> targets,
+            List<SinkPreparationStore.MatchLayout> layout) {
+        public RetainedSinks(boolean hasPreparedModels, List<SinkPreparationStore.Input> targets) {
+            this(hasPreparedModels, targets, List.of());
+        }
+
+        public RetainedSinks {
+            targets = List.copyOf(targets);
+            layout = List.copyOf(layout);
+        }
     }
 
     default RetainedSinks verifySourcesAndInspectSinks(PipelineIntentScope scope, PipelinePreparationInputs expected,

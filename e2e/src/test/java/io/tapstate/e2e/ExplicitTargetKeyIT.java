@@ -273,17 +273,8 @@ class ExplicitTargetKeyIT {
                         """, String::concat);
             }
             control.apply(workspace);
-            if (isolatedStore != null) {
-                // On a cold connector the first probe can time out for just one target. Both pre-existing
-                // collections must be visible before we answer the initial-load questions.
-                Await.until("both target collections are visible to the initial checks", BOUND, () -> {
-                    var findings = (List<?>) control.startChecks(PIPELINE).get("findings");
-                    return findings.stream().filter(item -> item instanceof Map<?, ?> finding
-                            && "target-not-empty".equals(finding.get("check"))
-                            && "CONFIRM".equals(finding.get("behavior"))).count() == 2;
-                }, () -> "expected keep decisions for both existing targets");
-            }
-            control.startAnswering(PIPELINE, "target-not-empty", "keep");
+            if (isolatedStore != null) startKeepingBothTargets(control);
+            else control.startAnswering(PIPELINE, "target-not-empty", "keep");
             Await.until("snapshot matches the existing tenant documents despite different source IDs", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
                 return rows.countDocuments(order(key, "a", 1, 10, 42, 11)) == 1
@@ -536,6 +527,24 @@ class ExplicitTargetKeyIT {
         }
     }
 
+    private static void startKeepingBothTargets(ControlPlane control) {
+        // A cold connector can time out for just one collection. Use the same complete report for both decisions.
+        Await.until("both target collections are visible to the initial checks", BOUND, () -> {
+            var report = control.startChecks(PIPELINE);
+            var decisions = new ArrayList<Map<String, Object>>();
+            for (var item : (List<?>) report.get("findings")) {
+                if (item instanceof Map<?, ?> finding && "CONFIRM".equals(finding.get("behavior"))) {
+                    assertThat(finding.get("check")).isEqualTo("target-not-empty");
+                    decisions.add(Map.of("finding", finding.get("key"), "action", "keep"));
+                }
+            }
+            if (decisions.size() != 2) return false;
+            var answer = control.start(PIPELINE, decisions, (String) report.get("contentHash"));
+            assertThat(answer.status()).as("start keeping both targets").isEqualTo(200);
+            return true;
+        }, () -> "expected keep decisions for both existing targets");
+    }
+
     private enum NestSelection { EXPLICIT, INFERRED_PEER, INFERRED }
 
     private static void verifyNestedOrders(String database, String targetUri, boolean projected, boolean shared,
@@ -549,7 +558,9 @@ class ExplicitTargetKeyIT {
                 AutoCloseable dropSource = () -> sql.execute("DROP DATABASE `" + database + "`");
                 var client = MongoClients.create(targetUri);
                 AutoCloseable dropTarget = () -> client.getDatabase(database).drop();
-                var storage = PreparedNativeStore.create().retainingConnectorDirectory();
+                var isolated = inferred ? NetworkedMongo.startWithTestCommands() : null;
+                var storage = (inferred ? PreparedNativeStore.createOn(isolated) : PreparedNativeStore.create())
+                        .retainingConnectorDirectory();
                 var server = tier.launch(storage)) {
             sql.execute("CREATE TABLE ORDERS (ID INT PRIMARY KEY, TENANT INT NOT NULL, ORDER_NO INT NOT NULL, "
                     + "ACTIVE INT NOT NULL DEFAULT 1, UNIQUE KEY uq_order (TENANT, ORDER_NO))");
@@ -631,7 +642,7 @@ class ExplicitTargetKeyIT {
             if (inferred) pipeline = pipeline.replace("      match_fields: [TENANT, NUMBER]\n", "");
             workspace.put("orders.tap.yml", pipeline);
             control.apply(workspace);
-            control.startAnswering(PIPELINE, "target-not-empty", "keep");
+            startKeepingBothTargets(control);
             var both = new Document("$size", 2);
             Await.until("both target keys match the same assembled order", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
@@ -653,6 +664,25 @@ class ExplicitTargetKeyIT {
                 stopAfterConfirmedMoves(control, storage);
                 sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=999 WHERE ID=1");
                 verifyInferredNest((InProcessServer) server, storage, rows, proposed, shared);
+                workspace.put("orders.tap.yml", proposed);
+                control.apply(workspace);
+                interruptAndRetrySwitch(storage, control, shared, rows, peer, true);
+                Await.until("first selection replays the queued update on both original documents", BOUND, () -> {
+                    assertThat(control.failure(PIPELINE)).isEmpty();
+                    return rows.countDocuments(new Document("_id", "a").append(number, 999)) == 1
+                            && peer.countDocuments(new Document("_id", "original").append(number, 999)) == 1
+                            && rows.countDocuments() == 2 && peer.countDocuments() == 2;
+                }, () -> control.pipelineStatus(PIPELINE).toString());
+                stopAfterConfirmedMoves(control, storage);
+                sql.executeUpdate("DELETE FROM ORDERS WHERE ID=1");
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                Await.until("the next start deletes by the persisted output keys", BOUND, () -> {
+                    assertThat(control.failure(PIPELINE)).isEmpty();
+                    return rows.countDocuments() == 1 && peer.countDocuments() == 1
+                            && rows.countDocuments(new Document("_id", "b")) == 1
+                            && peer.countDocuments(new Document("ID", 2)) == 1;
+                }, () -> control.pipelineStatus(PIPELINE).toString());
+                stopAndSettle(control);
                 return;
             }
             sql.executeUpdate("UPDATE ITEMS SET ORDER_ID=2 WHERE ITEM_ID=6");
@@ -758,6 +788,7 @@ class ExplicitTargetKeyIT {
             }
             assertThat(numbers).containsExactlyInAnyOrder(100L, 102L);
             var address = new Document("_id", "a");
+            var saved = rows.find(address).first();
             assertThat(rows.updateOne(address, new Document("$set", new Document("NUMBER", 999))).getModifiedCount()).isOne();
             assertThatThrownBy(() -> server.prepareStoppedNestRows(intent, epoch, candidate, (key, value) -> {
                 throw new AssertionError("mismatched initial image reached the receiver");
@@ -767,12 +798,14 @@ class ExplicitTargetKeyIT {
             });
             assertThat(roots.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
             assertThat(sourceProgress(storage, shared)).isEqualTo(position);
+            rows.replaceOne(address, saved);
         }
     }
 
     private static void resumeNestedOrders(ControlPlane control, PreparedNativeStore storage,
             Map<String, String> workspace, MongoCollection<Document> rows, MongoCollection<Document> peer,
             boolean projected, boolean shared, String number) throws Exception {
+        var peerId = peer.find(new Document("ID", 2)).first().get("_id");
         if (projected) {
             verifyRejectedNestChange(control, storage, workspace, rows, peer, shared);
         }
@@ -784,7 +817,7 @@ class ExplicitTargetKeyIT {
             assertThat(control.failure(PIPELINE)).isEmpty();
             return rows.countDocuments() == 1 && peer.countDocuments() == 1
                     && rows.countDocuments(new Document(remaining).append("_id", "b")) == 1
-                    && peer.countDocuments(remaining) == 1;
+                    && peer.countDocuments(new Document(remaining).append("_id", peerId)) == 1;
         }, () -> control.pipelineStatus(PIPELINE).toString());
         stopAndSettle(control);
     }
@@ -893,7 +926,7 @@ class ExplicitTargetKeyIT {
     }
 
     private static void interruptAndRetrySwitch(PreparedNativeStore storage, ControlPlane control, boolean shared,
-            MongoCollection<Document> rows, MongoCollection<Document> peer) {
+            MongoCollection<Document> rows, MongoCollection<Document> peer, boolean firstNestSelection) {
         try (var cache = MongoClients.create(storage.cacheUri())) {
             var database = cache.getDatabase(storage.cacheDatabase());
             var receipts = database.getCollection("sink_preparations");
@@ -904,6 +937,10 @@ class ExplicitTargetKeyIT {
             var prior = claims.find(scope).first();
             var first = rows.find().into(new ArrayList<>());
             var second = peer.find().into(new ArrayList<>());
+            var roots = database.getCollection("nest_state");
+            var rootScope = new Document("_id.placement.scope.pipelineId", PIPELINE);
+            var history = firstNestSelection ? roots.find(rootScope).into(new ArrayList<>()) : List.<Document>of();
+            if (firstNestSelection) assertThat(history).isNotEmpty();
             // The window or membership has already been staged in the transaction when its first target write fails.
             var admin = cache.getDatabase("admin");
             var fault = new Document("configureFailPoint", "failCommand");
@@ -929,7 +966,20 @@ class ExplicitTargetKeyIT {
             assertThat(position.equals(sourceProgress(storage, shared))).as("old window and writer confirmations").isTrue();
             assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(first);
             assertThat(peer.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(second);
+            if (firstNestSelection) {
+                assertThat(roots.find(rootScope).into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(history);
+            }
             control.lifecycle(PIPELINE, LifecycleVerb.START);
+            if (firstNestSelection) {
+                Await.until("first selection commits the root history with both targets", BOUND, () -> {
+                    assertThat(control.failure(PIPELINE)).isEmpty();
+                    var batch = receipts.find().into(new ArrayList<>());
+                    return batch.size() == 2 && batch.stream().noneMatch(before::contains)
+                            && batch.stream().allMatch(r -> "READY".equals(r.getString("phase")))
+                            && roots.find(rootScope).into(new ArrayList<>()).stream().anyMatch(r -> !history.contains(r));
+                }, () -> control.pipelineStatus(PIPELINE).toString());
+                return;
+            }
             Await.until("only the selected table changes its match fields", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
                 var batch = receipts.find().into(new ArrayList<>());
@@ -943,7 +993,7 @@ class ExplicitTargetKeyIT {
 
     private static void verifySharedSwitch(PreparedNativeStore storage, ControlPlane control, Statement sql,
             MongoCollection<Document> rows, MongoCollection<Document> returns) throws Exception {
-        interruptAndRetrySwitch(storage, control, true, rows, returns);
+        interruptAndRetrySwitch(storage, control, true, rows, returns, false);
         sql.executeUpdate("UPDATE RETURNS SET REF_NO=46 WHERE ID=7");
         Await.until("the unchanged table catches up and the switched table keeps its document", BOUND, () -> {
             assertThat(control.failure(PIPELINE)).isEmpty();
@@ -966,7 +1016,7 @@ class ExplicitTargetKeyIT {
             throws Exception {
         workspace.compute("orders.tap.yml", (name, text) -> text.replace("after.VAL >= 1", "after.VAL >= 0"));
         control.apply(workspace);
-        interruptAndRetrySwitch(storage, control, false, rows, peer);
+        interruptAndRetrySwitch(storage, control, false, rows, peer, false);
         sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=45, VAL=88 WHERE ID=1");
         Await.until("both original documents follow the new match key", BOUND, () -> {
             assertThat(control.failure(PIPELINE)).isEmpty();
@@ -993,6 +1043,9 @@ class ExplicitTargetKeyIT {
         peer.createIndex(new Document("TENANT", 1).append("NUMBER", 1), new IndexOptions().unique(true));
         var businessBefore = rows.find().into(new ArrayList<>());
         var peerBefore = peer.find().into(new ArrayList<>());
+        var saved = peer.find(new Document("ID", 2)).first();
+        var identity = new Document("_id", saved.get("_id"));
+        peer.updateOne(identity, new Document("$set", new Document("ID", 99)));
         try (var cache = MongoClients.create(storage.cacheUri())) {
             var db = cache.getDatabase(storage.cacheDatabase());
             var roots = db.getCollection("nest_state");
@@ -1025,11 +1078,13 @@ class ExplicitTargetKeyIT {
             assertThat(history.equals(roots.find(scope).sort(order).into(new ArrayList<>())))
                     .as("retained Nest roots and output history").isTrue();
             assertThat(receipts.find().sort(order).into(new ArrayList<>())).isEqualTo(prepared);
+            assertThat(peer.countDocuments(new Document(identity).append("ID", 99))).isOne();
+        } finally {
+            peer.replaceOne(identity, saved);
         }
         assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(businessBefore);
         assertThat(peer.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(peerBefore);
-        workspace.put("orders.tap.yml", pipeline);
-        control.apply(workspace);
+        // Retry the same published selection after repairing the mismatched target.
     }
 
     private static List<NestOutputReplay> onlineStoppedRoots(InProcessServer server, PreparedNativeStore storage,

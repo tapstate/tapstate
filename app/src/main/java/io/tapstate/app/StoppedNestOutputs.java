@@ -47,9 +47,13 @@ record StoppedNestOutputs(PipelineIntentScope scope, OperatorCoordinatePlan coor
         void accept(String key, byte[] bytes, List<TransformPort> stages);
     }
 
-    private Map<OperatorPlacement, Long> visitRoots(NativeStoppedTerminalRecheck.Scan scan, RootVisitor visitor) {
-        var root = OperatorMapCoordinates.nest(scope, coordinates.nestDatabases().get(step), step,
+    OperatorPlacement root() {
+        return OperatorMapCoordinates.nest(scope, coordinates.nestDatabases().get(step), step,
                 List.of(), OperatorMapCoordinates.NestMap.STATE, null);
+    }
+
+    private Map<OperatorPlacement, Long> visitRoots(NativeStoppedTerminalRecheck.Scan scan, RootVisitor visitor) {
+        var root = root();
         var placements = Set.copyOf(coordinates.placements());
         var stages = new ArrayList<TransformPort>();
         try {

@@ -102,9 +102,21 @@ public interface SinkPreparationStore {
         }
     }
 
+    /** Store-issued proof for replacing a verified Nest image in the successor transaction. */
+    interface NestReplacement {}
+
     /** Inputs to a selection-only switch, rechecked against the original receipts at the capture boundary. */
     record MatchFieldChange(StoppedBatch baseline, PipelinePreparationInputs candidate, List<Input> targets,
-            List<MatchLayout> layout) {
+            List<MatchLayout> layout, NestReplacement nest) {
+        public MatchFieldChange(StoppedBatch baseline, PipelinePreparationInputs candidate, List<Input> targets,
+                List<MatchLayout> layout) {
+            this(baseline, candidate, targets, layout, null);
+        }
+
+        public MatchFieldChange withNest(NestReplacement replacement) {
+            return new MatchFieldChange(baseline, candidate, targets, layout, Objects.requireNonNull(replacement));
+        }
+
         public PipelinePreparationInputs original() { return baseline.authoring(); }
 
         public MatchFieldChange {

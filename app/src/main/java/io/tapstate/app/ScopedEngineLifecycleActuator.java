@@ -89,6 +89,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
     private OperatorRunManifest manifest;
     private ExecutionFence original;
     private PipelineCaptureCoordinator capture;
+    private PipelineConvergencePass.RetainedSwitch openingNest;
     private boolean checkingStart;
     private boolean recoveringSource;
     private long progressStartRevision;
@@ -325,6 +326,10 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             run = null;
             var change = pass.takeRetainedSwitch(prior);
             if (change == null) capture = boundCapture(original);
+            else if (change.prepareNest() != null) {
+                openingNest = change;
+                capture = null;
+            }
             else if (captures instanceof ScopedPipelineCaptureCoordinator scoped) {
                 capture = scoped.forRetainedRun(original, change.change(), change.stopped(),
                         change.requireCurrent(), change.verifyTargets(), Duration.ofSeconds(30));
@@ -375,7 +380,30 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         }
     }
 
+    private void prepareOperatorMaps(DagSource.StartPreparation prepared, List<String> members) {
+        try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_OPERATOR_MAPS)) {
+            during(PipelineRunStage.RUN_RESOURCES_PREPARING, () -> {
+                ports.operators().prepare(manifest, prepared.operatorPlan().orElseThrow().capacities(), members, this::require);
+                return null;
+            });
+        }
+    }
+
     private boolean openCapture(DagSource.StartPreparation prepared, List<String> members) {
+        if (openingNest == null) return openCapture(prepared, members, false);
+        var change = openingNest;
+        openingNest = null;
+        if (!(captures instanceof ScopedPipelineCaptureCoordinator scoped)) throw fenced();
+        // The prior execution is fenced. Acquire the new map leases only after the root image,
+        // target receipts and capture windows have committed together.
+        try (var image = change.prepareNest().get()) {
+            capture = scoped.forRetainedRun(original, change.change().withNest(image.replacement()), change.stopped(),
+                    change.requireCurrent(), change.verifyTargets(), Duration.ofSeconds(30));
+            return openCapture(prepared, members, true);
+        }
+    }
+
+    private boolean openCapture(DagSource.StartPreparation prepared, List<String> members, boolean deferMaps) {
         Runnable openCapture;
         try (var captureInputs = new PipelineStartWork<Runnable>()) {
             var captureClaim = command;
@@ -383,12 +411,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                     captureClaim, () -> capture.prepareCaptureStart(id(),
                             prepared.artifactSnapshot().orElseThrow(), prepared.sourceModels().orElseThrow()));
             captureInputs.tryStart(PipelineDiagnostics.branch(Phase.PIPELINE_CAPTURE_INPUTS, prepareCapture));
-            try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_OPERATOR_MAPS)) {
-                during(PipelineRunStage.RUN_RESOURCES_PREPARING, () -> {
-                    ports.operators().prepare(manifest, prepared.operatorPlan().orElseThrow().capacities(), members, this::require);
-                    return null;
-                });
-            }
+            if (!deferMaps) prepareOperatorMaps(prepared, members);
             openCapture = captureInputs.awaitOrRun(() ->
                     PipelineDiagnostics.measure(id(), Phase.PIPELINE_CAPTURE_INPUTS, prepareCapture));
         }
@@ -410,6 +433,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             waitForCapture();
             return false;
         }
+        if (deferMaps) prepareOperatorMaps(prepared, members);
         signal(PipelineRunStage.WAITING_FOR_CAPTURE, PipelineRunProgressEvents.Edge.LEFT);
         return true;
     }

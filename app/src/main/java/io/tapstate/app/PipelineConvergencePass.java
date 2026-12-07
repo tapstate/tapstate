@@ -34,8 +34,13 @@ final class PipelineConvergencePass {
     private final AtomicReference<PipelineCaptureBindings> captures = new AtomicReference<>();
     private RetainedSwitch retainedSwitch;
 
+    record PreparedNest(StoppedNestStaging stage, SinkPreparationStore.NestReplacement replacement) implements AutoCloseable {
+        @Override public void close() { stage.close(); }
+    }
+
     record RetainedSwitch(WorkloadClaimFence prior, SinkPreparationStore.MatchFieldChange change,
-            StoppedWriterCoverage stopped, Runnable requireCurrent, KeyMoveRecovery.VerifiedLogs verifyTargets) {}
+            StoppedWriterCoverage stopped, Runnable requireCurrent, KeyMoveRecovery.VerifiedLogs verifyTargets,
+            java.util.function.Supplier<PreparedNest> prepareNest) {}
 
     void stageRetainedSwitch(RetainedSwitch plan) {
         if (retainedSwitch != null || !claim().equals(plan.prior())
