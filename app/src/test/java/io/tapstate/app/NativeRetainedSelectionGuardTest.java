@@ -61,6 +61,7 @@ class NativeRetainedSelectionGuardTest {
         var batch = new SinkPreparationStore.StoppedBatch(authoring, receipts, java.util.Set.of(), layout);
         assertThat(StoreBackedDagSource.retainedMatchDefinition(edited, batch)).isEqualTo(previous);
         assertThat(StoreBackedDagSource.retainedMatchDefinition(legacy, batch)).isEqualTo(previous);
+        assertThat(StoreBackedDagSource.retainedMatchDefinitionOrNull(changedRoute, batch)).isNull();
         assertThatThrownBy(() -> StoreBackedDagSource.retainedMatchDefinition(changedRoute, batch))
                 .isInstanceOf(TapstateException.class);
         var missing = new SinkPreparationStore.StoppedBatch(authoring, List.of(receipts.getFirst()), java.util.Set.of(), layout);
