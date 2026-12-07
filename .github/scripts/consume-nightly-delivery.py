@@ -12,9 +12,10 @@ import tempfile
 from urllib.parse import urlencode
 
 import nightly_basic_card as basic_card
-import nightly_batch_control as batch
 import nightly_delivery as delivery
-from nightly_notification_intent import confirm_group_readback, message_plan, with_group_card
+from nightly_notification_intent import (
+    confirm_group_readback, group_reservation, message_plan, reserved_group_message,
+)
 
 
 BATCH_WORKFLOW = '.github/workflows/nightly-batch.yml'
@@ -80,16 +81,16 @@ def validated_intents(repo, run_id, branch, errors=None):
                 for message in messages:
                     verify_message(message, lane, run_id)
                 if lane == 'basic':
-                    for index, message in enumerate(messages):
-                        saved = batch.record(repo, f"nightly-control/delivery/{message['key']}")
-                        if saved is not None and saved[0].get('card') is not None:
-                            reservation, source = saved
-                            replay = with_group_card(message, reservation['card'])
-                            if (source != message['results']['basic']['tested_sha']
-                                    or reservation['run_id'] != run_id
-                                    or reservation['text_sha256'] != replay['text_sha256']):
-                                raise ValueError('Basic card reservation does not match the admitted attempt')
-                            messages[index] = replay
+                    fixed = []
+                    for message in messages:
+                        saved = group_reservation(repo, message)
+                        if saved is None and 'card' not in message:
+                            fixed.append(message)
+                            continue
+                        reserved = reserved_group_message(message, saved)
+                        if reserved is not None:
+                            fixed.append(reserved)
+                    messages = fixed
             except (KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError) as error:
                 errors.append(f'{run_id} {lane}: {type(error).__name__}')
                 continue
@@ -106,7 +107,7 @@ def validated_intents(repo, run_id, branch, errors=None):
         for lane in ('basic', 'feature'):
             if lane not in reported and scope in ('both', lane):
                 try:
-                    yield from message_plan(repo, event, run_id, sha, lane, aliases)
+                    yield from message_plan(repo, event, run_id, sha, lane, aliases, group_readback=True)
                 except (KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError) as error:
                     errors.append(f'{run_id} {lane}: {type(error).__name__}')
         if own_errors and errors:
@@ -169,17 +170,39 @@ def readback(command, identity, acknowledgement, expected_chat, message):
             'text_sha256': message['text_sha256']}
 
 
+def message_items(data):
+    items = data.get('messages')
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise ValueError('Feishu search returned an invalid message list')
+    return items
+
+
+def card_history(command, identity, chat, batch_id):
+    start = f"{batch_id}T00:00:00+08:00"
+    end = datetime.now().astimezone().isoformat(timespec='seconds')
+    args = ['+chat-messages-list', '--chat-id', chat, '--start', start, '--end', end,
+            '--no-reactions', '--page-size', '50']
+    seen = set()
+    cursor = []
+    while True:
+        data = lark(command, identity, args + cursor)
+        yield from message_items(data)
+        if data.get('has_more') is False:
+            return
+        token = data.get('page_token')
+        if data.get('has_more') is not True or not isinstance(token, str) or not token or token in seen:
+            raise ValueError('Feishu card history pagination is incomplete')
+        seen.add(token)
+        cursor = ['--page-token', token]
+
+
 def find_message(command, identity, chat, message):
     if 'card' in message:
-        start = f"{message['batch_id']}T00:00:00+08:00"
-        data = lark(command, identity, ['+chat-messages-list', '--chat-id', chat, '--start', start,
-                                       '--no-reactions', '--page-all', '--page-limit', '10'])
+        messages = card_history(command, identity, chat, message['batch_id'])
     else:
         data = lark(command, identity, ['+messages-search', '--chat-id', chat, '--query',
                                        message['text'].splitlines()[0], '--no-reactions', '--page-all', '--page-limit', '2'])
-    messages = data.get('messages')
-    if not isinstance(messages, list) or any(not isinstance(item, dict) for item in messages):
-        raise ValueError('Feishu search returned an invalid message list')
+        messages = message_items(data)
     matches = [item for item in messages if item.get('chat_id') == chat and not item.get('deleted')
                and ('card' not in message or item.get('msg_type') == 'interactive')
                and item.get('content') == message['text']]

@@ -23,7 +23,7 @@ def result(lane, run, batch_id, sha, conclusion):
             'run_id': run, 'attempt': 1, 'tested_sha': sha, 'conclusion': conclusion}
 
 
-def message_plan(repo, event, run_id, tested_sha, route, destinations):
+def message_plan(repo, event, run_id, tested_sha, route, destinations, *, group_readback=False):
     inputs = event.get('inputs') or {}
     if inputs.get('automation-key'):
         return []
@@ -46,6 +46,9 @@ def message_plan(repo, event, run_id, tested_sha, route, destinations):
                    'origin': {'verified': True, 'run_id': named[0]['health_run'], 'kind': 'scheduled_health'}}
         conclusion = terminal['suite_conclusion'] or 'unknown'
         messages = delivery.plan(context, {route: result(route, run_id, slot, tested_sha, conclusion)}, destinations)
+        if route == 'basic' and group_readback:
+            reserved = [reserved_group_message(message, group_reservation(repo, message)) for message in messages]
+            return [message for message in reserved if message is not None]
         if route == 'basic':
             return [prepare_group(repo, message, terminal) for message in messages]
         return messages
@@ -83,12 +86,30 @@ def with_group_card(message, card):
     return {**message, 'card': card, 'text': text, 'text_sha256': delivery.digest(text)}
 
 
+def group_reservation(repo, message):
+    return batch.record(repo, f"nightly-control/delivery/{message['key']}")
+
+
+def reserved_group_message(message, saved):
+    if saved is None:
+        return None
+    reservation, source = saved
+    result = message['results']['basic']
+    card = reservation.get('card')
+    if card is None and 'card' in message:
+        return None
+    replay = with_group_card(message, card) if card is not None else message
+    if (source != result['tested_sha'] or reservation['run_id'] != result['run_id']
+            or reservation['text_sha256'] != replay['text_sha256']):
+        raise ValueError('Basic report reservation does not match the admitted attempt')
+    return replay
+
+
 def prepare_group(repo, message, terminal):
-    saved = batch.record(repo, f"nightly-control/delivery/{message['key']}")
-    if saved is not None:
-        # A reservation survives artifact expiry and must be retried with the original payload.
-        card = saved[0].get('card')
-        return with_group_card(message, card) if card is not None else message
+    # Reuse the sender's reserved payload after artifact expiry.
+    reserved = reserved_group_message(message, group_reservation(repo, message))
+    if reserved is not None:
+        return reserved
     result = message['results']['basic']
     run_id = result['run_id']
     jobs = batch.jobs(repo, run_id)

@@ -499,6 +499,45 @@ class BasicGroupCardTest(DeliveryFixture):
         self.assertEqual(Counter(), counts['integration'])
         self.assertEqual({'connector'}, gaps)
 
+    def test_unreserved_card_is_deferred_until_sender_fixes_the_payload(self):
+        group = self.planned()[0]
+        temporary = basic_card.card('o/r', group['results']['basic'], self.terminal(), {}, set(), [])
+        counts = {'regression': Counter(passed=7)}
+        original = basic_card.card('o/r', group['results']['basic'], self.terminal(), counts, set(), [])
+        candidate = notifier.with_group_card(group, temporary)
+        reserved = notifier.with_group_card(group, original)
+        record = {'card': original, 'run_id': 3, 'text_sha256': reserved['text_sha256']}
+        run = {'id': 3, 'path': consumer.BATCH_WORKFLOW, 'head_branch': 'main', 'run_attempt': 1,
+               'head_repository': {'id': 1, 'full_name': 'o/r'}, 'event': 'workflow_dispatch',
+               'display_title': 'unadmitted'}
+        listing = {'total_count': 1, 'artifacts': [{'name': 'nightly-delivery-basic-1', 'expired': False}]}
+        def download(args, **kwargs):
+            target = Path(args[args.index('--dir') + 1])
+            target.mkdir()
+            (target / 'notification.json').write_text(json.dumps([candidate]))
+        with patch.object(consumer, 'github_run', return_value=run), \
+                patch.object(consumer, 'invoke', return_value=listing), \
+                patch.object(consumer.subprocess, 'run', side_effect=download), \
+                patch.object(notifier.batch, 'record', side_effect=[None, (record, self.context['tested_sha'])]):
+            self.assertEqual([], list(consumer.validated_intents('o/r', 3, 'main')))
+            self.assertEqual([reserved], list(consumer.validated_intents('o/r', 3, 'main')))
+
+    def test_card_history_continues_past_the_first_page_and_rejects_missing_cursor(self):
+        group = self.planned()[0]
+        card = basic_card.card('o/r', group['results']['basic'], self.terminal(), {}, set(), [])
+        group = notifier.with_group_card(group, card)
+        found = {'message_id': 'om_old', 'chat_id': 'oc_group',
+                 'msg_type': 'interactive', 'content': group['text']}
+        pages = [{'messages': [], 'has_more': True, 'page_token': 'older'},
+                 {'messages': [found], 'has_more': False}]
+        with patch.object(consumer, 'lark', side_effect=pages) as lark:
+            ack = consumer.find_message('lark-cli', 'user', 'oc_group', group)
+        self.assertEqual('om_old', ack['message_id'])
+        self.assertEqual(['--page-token', 'older'], lark.call_args.args[2][-2:])
+        with patch.object(consumer, 'lark', return_value={'messages': [found], 'has_more': True}):
+            with self.assertRaisesRegex(ValueError, 'pagination is incomplete'):
+                consumer.find_message('lark-cli', 'user', 'oc_group', group)
+
     def test_card_readback_uses_chat_history_when_the_card_is_not_searchable(self):
         group = self.planned()[0]
         card = basic_card.card('o/r', group['results']['basic'], self.terminal(), {}, set(), [])
@@ -506,7 +545,7 @@ class BasicGroupCardTest(DeliveryFixture):
         found = {'message_id': 'om_group', 'chat_id': 'oc_group',
                  'msg_type': 'interactive', 'content': group['text']}
         plain = dict(found, message_id='om_text', msg_type='text')
-        with patch.object(consumer, 'lark', side_effect=[{'messages': [plain, found]}, {'messages': [found]}]) as lark:
+        with patch.object(consumer, 'lark', side_effect=[{'messages': [plain, found], 'has_more': False}, {'messages': [found]}]) as lark:
             ack = consumer.find_message('lark-cli', 'user', 'oc_group', group)
             receipt = consumer.readback('lark-cli', 'user', ack, 'oc_group', group)
         self.assertEqual('+chat-messages-list', lark.call_args_list[0].args[2][0])
@@ -567,7 +606,7 @@ class BasicGroupCardTest(DeliveryFixture):
             self.assertEqual({'msg_type': 'interactive', 'card': prepared['card']}, json.loads(first))
             collect.assert_called_once()
             records.clear()
-            records[f"nightly-control/delivery/{group['key']}"] = ({'text_sha256': group['text_sha256']}, sha)
+            records[f"nightly-control/delivery/{group['key']}"] = ({'text_sha256': group['text_sha256'], 'run_id': result['run_id']}, sha)
             self.assertEqual(group, notifier.prepare_group('o/r', group, {}))
             collect.assert_called_once()
 
