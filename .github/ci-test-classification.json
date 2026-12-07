@@ -2518,6 +2518,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.DraftModelKeyInferenceIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Draft node-model HTTP contract for derived field provenance, candidate keys, and unavailable-key reasons across Map and Nest transforms. draftNodeModelsTraceRenamedDroppedAndNestedSourceKeysOverHttp"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.DuplicateStableNodeIdsCannotBothJoinIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aSecondProcessClaimingATakenNodeIdIsRefusedAndTheClusterDoesNotGrow"
