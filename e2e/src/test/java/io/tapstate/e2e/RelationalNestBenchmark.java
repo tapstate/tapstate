@@ -4,6 +4,7 @@ import com.mongodb.ReadConcern;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.e2e.mongowitness.RelationalSnapshotContents;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.Files;
@@ -156,7 +157,7 @@ final class RelationalNestBenchmark {
                     evidence.result.put("target_verified_by_table", verify(target, tables, pg, mysql, live ? null : finalRoots));
                     if (!live) {
                         Files.delete(marker);
-                        recordSnapshotCompletion(evidence, writeWitness, finalRoots, tables, clock);
+                        recordSnapshotCompletion(evidence, writeWitness, finalRoots, clock);
                     }
                     evidence.result.put("target_readback_rows", tables.getFirst().rows());
                     evidence.result.put("target_readback", "verified");
@@ -306,7 +307,9 @@ final class RelationalNestBenchmark {
             while (cursor.hasNext()) {
                 Document root = cursor.next();
                 verifyRow(root, tables.getFirst(), tables, expected, seen);
-                if (finalRoots != null) finalRoots.put(rowId(root), canonicalContent(root, tables.getFirst(), tables).toJson());
+                if (finalRoots != null) {
+                    finalRoots.put(RelationalSnapshotContents.id(root), RelationalSnapshotContents.fingerprint(root));
+                }
             }
         }
         var counts = new LinkedHashMap<String, Integer>();
@@ -320,23 +323,22 @@ final class RelationalNestBenchmark {
     }
 
     private static void recordSnapshotCompletion(BenchmarkRunIT.Evidence evidence, Path witness,
-            Map<Long, String> finalRoots, List<Table> tables, BenchmarkClock.Sample start) throws IOException {
+            Map<Long, String> finalRoots, BenchmarkClock.Sample start) throws IOException {
         Path acknowledgements = witness.resolveSibling(witness.getFileName() + ".ack");
         var confirmed = new HashMap<Long, Long>();
         var observed = BenchmarkClock.sample();
         try (var reader = Files.newBufferedReader(acknowledgements)) {
             for (String line; (line = reader.readLine()) != null;) {
-                int separator = line.lastIndexOf('\t');
-                if (separator < 0 || line.startsWith("invalid")) {
+                String[] fields = line.split("\t", -1);
+                if (fields.length != 3) {
                     throw new BenchmarkRunIT.Unverified("Banking target acknowledgement did not identify its writes");
                 }
-                var root = Document.parse(line.substring(0, separator));
-                long key = rowId(root);
-                long stamp = Long.parseLong(line.substring(separator + 1));
+                long key = Long.parseLong(fields[0]);
+                long stamp = Long.parseLong(fields[2]);
                 if (stamp < start.epochMillis() || stamp > observed.epochMillis()) {
                     throw new BenchmarkRunIT.Unverified("Banking target acknowledgement was outside the execution");
                 }
-                if (canonicalContent(root, tables.getFirst(), tables).toJson().equals(finalRoots.get(key))) {
+                if (fields[1].equals(finalRoots.get(key))) {
                     confirmed.merge(key, stamp, Math::max);
                 }
             }
@@ -347,35 +349,12 @@ final class RelationalNestBenchmark {
             throw new BenchmarkRunIT.Unverified("Banking target acknowledgements cover " + confirmed.size()
                     + " of " + finalRoots.size() + " independently verified roots or the clock could not be verified");
         }
-        evidence.result.put("snapshot_probe", Map.of("protocol", "banking-snapshot-pdk-root-ack-v1",
+        evidence.result.put("snapshot_probe", Map.of("protocol", "banking-snapshot-pdk-root-content-ack-v1",
                 "ack_file", acknowledgements.getFileName().toString()));
         evidence.result.put("snapshot_completion", Map.of("status", "eligible", "clock_resolution_ms", 1,
                 "completion_ms", finalAck - start.epochMillis(), "final_target_ack_epoch_ms", finalAck,
                 "started_epoch_ms", start.epochMillis(), "confirmed_target_roots", confirmed.size()));
         evidence.result.put("measurement_status", "eligible");
-    }
-
-    private static long rowId(Document doc) {
-        return doc.get("row_id", Number.class).longValue();
-    }
-
-    private static Document canonicalContent(Document doc, Table table, List<Table> tables) {
-        var canonical = new Document("row_id", rowId(doc))
-                .append("link_id", doc.get("link_id", Number.class).longValue())
-                .append("payload", doc.getString("payload"))
-                .append("amount", amount(doc.get("amount")).stripTrailingZeros().toPlainString());
-        for (var child : tables) {
-            if (!table.name().equals(child.parent())) continue;
-            if (child.reference() || "object".equals(child.shape())) {
-                Document value = doc.get(child.path(), Document.class);
-                if (value != null) canonical.put(child.path(), canonicalContent(value, child, tables));
-            } else {
-                canonical.put(child.path(), doc.getList(child.path(), Document.class, List.of()).stream()
-                        .sorted(java.util.Comparator.comparingLong(RelationalNestBenchmark::rowId))
-                        .map(value -> canonicalContent(value, child, tables)).toList());
-            }
-        }
-        return canonical;
     }
 
     private static Row verifyRow(Document doc, Table table, List<Table> tables,

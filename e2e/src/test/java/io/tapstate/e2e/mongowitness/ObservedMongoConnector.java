@@ -43,7 +43,7 @@ public final class ObservedMongoConnector implements TapConnector {
         delegate.registerCapabilities(functions, codecs);
         Path relationalSnapshot = witnessPath("mongo-relational-snapshot-witness-path.txt");
         if (relationalSnapshot != null) {
-            functions.supportWriteRecord(LatencyWitness.nestBacklogTarget(relationalSnapshot, functions.getWriteRecordFunction()));
+            functions.supportWriteRecord(LatencyWitness.relationalSnapshotTarget(relationalSnapshot, functions.getWriteRecordFunction()));
             return;
         }
         Path nestSnapshot = witnessPath("mongo-nest-snapshot-witness-path.txt");

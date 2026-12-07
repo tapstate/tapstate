@@ -57,12 +57,14 @@ def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch
             entry = expected[key]
             case = entry["case"]
             effective = {name: value for name, value in entry.items() if name not in {"case", "repeats"}}
+            partial_cdc = (pressure.is_formal(entry) and pressure.has_completed_arm(row)
+                           and row.get("status") != "completed" and not pressure.previously_assessed(row))
             if (row.get("case_version") != case["case_version"] or row.get("run_id") != summary["run_id"] or
-                    ((row.get("status") == "completed" or pressure.previously_assessed(row)) and
+                    ((row.get("status") == "completed" or pressure.previously_assessed(row) or partial_cdc) and
                      (row.get("definition_sha256") != case["definition_sha256"] or
                       row.get("effective_load") != effective or
                       row.get("code_sha") != manifest["identity"]["code_sha"] or
-                      not matches_execution(row, manifest["environment"], case)))):
+                      not matches_execution(row, manifest["environment"], case, partial=partial_cdc)))):
                 rows[key] = {"case_id": key[0], "repeat": key[1], "status": "invalid",
                              "reason": "repeat binding mismatch"}
             else:
@@ -122,7 +124,7 @@ def snapshot_coverage(results, entries, verdicts):
     coverage = {}
     for entry in entries:
         case = entry["case"]
-        if entry.get("scale") != "formal" or case.get("mode") != "snapshot":
+        if entry.get("scale") != "formal" or case.get("phase") != "snapshot":
             continue
         case_id = case["id"]
         repeats = by_case[case_id]
@@ -159,7 +161,7 @@ def snapshot_qualified(arm):
     )
 
 
-def matches_execution(row, profile, case):
+def matches_execution(row, profile, case, *, partial=False):
     if row.get("environment_profile") != profile:
         return False
     arms = row.get("paired_arms")
@@ -167,10 +169,10 @@ def matches_execution(row, profile, case):
         return "paired-control" not in case.get("tags", [])
     if not isinstance(arms, dict) or not arms:
         return False
-    if "paired-control" in case.get("tags", []) and len(arms) != 2:
+    if "paired-control" in case.get("tags", []) and (len(arms) > 2 if partial else len(arms) != 2):
         return False
     arm_fields = ("case_id", "environment_profile", "code_sha", "run_id", "repeat", *CASE_CONDITIONS)
-    return all(isinstance(arm, dict) and arm.get("status") == "completed"
+    return all(isinstance(arm, dict) and (partial or arm.get("status") == "completed")
                and all(arm.get(field) == row.get(field) for field in arm_fields) for arm in arms.values())
 
 
@@ -473,7 +475,7 @@ def runner_identity(row, batch, *, snapshot):
             and environment.get("arch") == "amd64" and batch.get("architecture") == "x86_64"
             and environment.get("cpu_count") == 4 and batch.get("cpu_count") == "4"
             and str(batch.get("memory_mib")) in STANDARD_HOSTED_MEMORY_MIB
-            and environment.get("jdk") and batch.get("java", "").startswith('openjdk version "'
+            and environment.get("jdk") and (batch.get("java") or "").startswith('openjdk version "'
                 + environment["jdk"].split("+", 1)[0] + '"')
             and identity.get("mongo_images") and identity.get("runner_image")):
         identity["snapshot_tier"] = {"name": "github-ubuntu24-x64-4vcpu-16gb-v1", "jdk": environment["jdk"]}

@@ -56,7 +56,7 @@ def check_case(case_id, previous, case, measurement, source):
     by_repeat = {row["repeat"]: row for row in rows}
     batches = measurement["batch_evidence"]
     runner = batches[str(measurement["case_context"][case_id]["batch"])]
-    snapshot = current["conditions"].get("mode") == "snapshot" and (
+    snapshot = measurement["case_context"][case_id].get("phase") == "snapshot" and (
         "snapshot_tier" in current["conditions"]["runner"] or "architecture" in runner
     )
     if snapshot:

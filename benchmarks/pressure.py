@@ -77,7 +77,11 @@ def checks(row, entry, limits, environment):
     for cycle in range(2, cycles + 1):
         expected.extend([(cycle, "restart"), (cycle, "measurement")])
     result = []
-    for name, arm in row.get("paired_arms", {"single": row}).items():
+    arms = row.get("paired_arms", {"single": row})
+    for name, arm in arms.items():
+        if name != "single" and arm.get("status") not in {None, "completed"}:
+            result.append({"arm": name, "status": "incomplete-window", "reference_matched": False})
+            continue
         windows = arm.get("pressure_windows", [])
         limit = limits.get(key(row, arm, name))
         if limit and limit["conditions"] != conditions(row, arm, environment):
@@ -100,15 +104,22 @@ def previously_assessed(row):
     return row.get("last_stage") == "cdc-pressure" and row.get("status") in {"failed", "measurement-incomplete"}
 
 
+def has_completed_arm(row):
+    arms = row.get("paired_arms")
+    return isinstance(arms, dict) and any(isinstance(arm, dict) and arm.get("status") == "completed"
+                                         for arm in arms.values())
+
+
 def evaluate(row, entry, limits, environment):
-    if not is_formal(entry) or (row.get("status") != "completed" and not previously_assessed(row)):
+    assess_execution = row.get("status") == "completed" or previously_assessed(row)
+    if not is_formal(entry) or (not assess_execution and not has_completed_arm(row)):
         return
     assessments = checks(row, entry, limits, environment)
     row["pressure_checks"] = assessments
     failed = next((check for check in assessments if check["status"] == "regression"), None)
     incomplete = next((check for check in assessments
                        if check["status"] not in {"passed", "awaiting-reference", "pending-observation"}), None)
-    if failed or incomplete:
+    if assess_execution and (failed or incomplete):
         row.update(status="failed" if failed else "measurement-incomplete", last_stage="cdc-pressure",
                    reason=(failed or incomplete)["status"])
 

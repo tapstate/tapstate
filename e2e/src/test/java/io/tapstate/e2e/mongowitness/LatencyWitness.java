@@ -253,6 +253,18 @@ public final class LatencyWitness {
         }, true);
     }
 
+    static WriteRecordFunction relationalSnapshotTarget(Path file, WriteRecordFunction delegate) {
+        return target(file, delegate, event -> {
+            var row = switch (event) {
+                case TapInsertRecordEvent insert -> insert.getAfter();
+                case TapUpdateRecordEvent update -> update.getAfter();
+                default -> null;
+            };
+            return row == null ? "invalid"
+                    : RelationalSnapshotContents.id(row) + "\t" + RelationalSnapshotContents.fingerprint(row);
+        }, true);
+    }
+
     static WriteRecordFunction nestSnapshotTarget(Path file, WriteRecordFunction delegate) {
         return target(file, delegate, event -> {
             var row = switch (event) {

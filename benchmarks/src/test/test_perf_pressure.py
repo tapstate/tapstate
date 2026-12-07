@@ -109,3 +109,10 @@ class FixedPressureTest(unittest.TestCase):
         cases = pressure.case_coverage([dict(row, repeat=i) for i in (1, 2, 3)], [entry])
         self.assertEqual({"reference_matched": True, "complete": False, "status": "regression",
                           "automatic_verdict": True}, cases["paired"])
+        row.update(status="measurement-incomplete", last_stage="paired-operator", reason="uniform did not start")
+        row["paired_arms"]["uniform"].update(status="failed")
+        pressure.evaluate(row, entry, limits, "fixture")
+        self.assertEqual("paired-operator", row["last_stage"])
+        cases = pressure.case_coverage([dict(row, repeat=i) for i in (1, 2, 3)], [entry])
+        self.assertEqual({"reference_matched": False, "complete": False, "status": "regression",
+                          "automatic_verdict": True}, cases["paired"])
