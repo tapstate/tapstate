@@ -467,6 +467,7 @@ public class CsvConnector implements TapConnector {
             for (String table : tables) {
                 if (!(positions.get(table) instanceof Number saved) || saved.longValue() < 0 || saved.longValue() > ends.get(table))
                     throw new IllegalArgumentException("table offset is unavailable: " + table);
+                rejectExpiredOffset(context, table, saved.longValue());
                 delivered.put(table, saved.longValue());
                 noteRead(context, "offsets", table, saved.longValue());
             }
@@ -505,6 +506,23 @@ public class CsvConnector implements TapConnector {
             }
         }
         consumer.streamReadEnded();
+    }
+
+    private static void rejectExpiredOffset(TapConnectionContext context, String table, long offset) {
+        Path holds = configuredDirectory(context, HOLD);
+        if (holds == null) return;
+        Path retentionFloor = holds.resolve("retained-from-" + table);
+        if (!Files.exists(retentionFloor)) return;
+        try {
+            long earliest = Long.parseLong(Files.readString(retentionFloor).strip());
+            if (offset < earliest) {
+                noteRead(context, "expired-offset", table, offset);
+                throw new IllegalArgumentException("saved offset " + offset + " for " + table
+                        + " predates retained offset " + earliest + "; explicitly run a full load to rebuild the target");
+            }
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
     }
 
     /**

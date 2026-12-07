@@ -553,6 +553,18 @@ class MongoCacheClusterHistoryIT {
                 assertThat(allocated.attempts()).isEqualTo(1);
                 assertThat(claims.advanceExecution(a, 1, nodes)).isEmpty();
 
+                assertThat(claims.release(replacement)).isTrue();
+                recovery = WorkloadClaimFence.from(claims.acquire(key, node, 1, ttl).claim());
+                queue.coordinate(recovery, nodes, 1, Duration.ZERO);
+                assertThat(queue.read(first.scope())).as("a live issued execution retains its permit across holder changes")
+                        .contains(allocated);
+                assertThat(queue.ready(secondIntent, bFence, members, demand)).isFalse();
+                assertThat(queue.read(second.scope()).orElseThrow()).satisfies(item -> {
+                    assertThat(item.state()).isEqualTo(ClusterRecoveryStore.State.WAITING_PERMIT);
+                    assertThat(item.attempts()).isZero();
+                    assertThat(item.successor()).isZero();
+                });
+
                 assertThat(claims.release(successor)).isTrue();
                 assertThat(claims.release(lastSession)).isTrue();
                 membership.publishNativeView(committed, partialView, Duration.ofSeconds(40));

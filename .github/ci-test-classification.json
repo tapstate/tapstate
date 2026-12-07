@@ -2406,7 +2406,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.ColdClusterRecoveryIT",
       "nightly": "feature",
-      "reason": "F-DESIGN L3: A complete cluster restart restores the retained position, finishes an interrupted initial load, starts a previously unpositioned CDC reader, and preserves the stopped pipeline."
+      "reason": "F-DESIGN L3: A complete cluster restart resumes retained positions, handles interrupted or unpositioned starts, and preserves stopped pipelines. Expired source positions fail while healthy pipelines continue."
     },
     {
       "module": "e2e",
@@ -2659,6 +2659,12 @@
       "class": "io.tapstate.e2e.McpOnlineControlIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. readinessProbeTimesOutWhenPeerDoesNotRespond, sourceDraftOverStdioCannotReadAnExistingSourceSecretOrWriteAnArtifact"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.MemberLossRebuildsPipelinesOneAtATimeIT",
+      "nightly": "feature",
+      "reason": "F-COLLAB L3: Three native executions resume their distinct durable positions after a member kill, pause below quorum, and continue past a capacity refusal."
     },
     {
       "module": "e2e",

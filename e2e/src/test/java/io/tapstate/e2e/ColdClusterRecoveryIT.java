@@ -3,8 +3,11 @@ package io.tapstate.e2e;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.event.SourceOrder;
+import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.DockerGate;
@@ -32,6 +35,83 @@ class ColdClusterRecoveryIT {
         assertTakeover(directory, null);
     }
 
+    @Test void anExpiredSourcePositionNeverFallsForwardSilently(@TempDir Path directory) throws Exception {
+        DockerGate.require();
+        byte[] connector = Files.readAllBytes(E2eConnectorJar.buildInto(directory));
+        var reads = Files.createDirectory(directory.resolve("reads"));
+        var holds = Files.createDirectory(directory.resolve("holds"));
+        var pipeline = InitialRead.create(directory, reads, "expired", "cdc_only");
+        var healthy = InitialRead.create(directory, reads, "healthy", "cdc_only");
+        try (var files = new FileEndpoints(); var storage = PreparedNativeStore.create();
+                var client = MongoClients.create(storage.cacheUri())) {
+            var cache = client.getDatabase(storage.cacheDatabase());
+            var queue = SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(cache);
+            var channels = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(cache);
+            var original = TwoMemberCluster.startPrepared(storage);
+            long oldExecution;
+            try (original) {
+                original.awaitBothMembers();
+                var control = original.first();
+                control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
+                for (var source : List.of(pipeline, healthy)) {
+                    source.start(control, files, source.equals(pipeline) ? Map.of("hold", holds.toString()) : Map.of());
+                    var cursor = new Document("_id.scope.pipelineId", source.id());
+                    Await.until(source.id() + " to accept its initial position", WAIT,
+                            () -> witness(source.reads(), "offsets", original).contains("offsets\torders\t3"),
+                            () -> control.failure(source.id()) + " " + channels.find(cursor).first());
+                    files.cdc(source.sourceAddress(), "orders", CdcOp.INSERT, 1);
+                    Await.until(source.id() + " to durably acknowledge its first row", WAIT,
+                            () -> channels.countDocuments(new Document(cursor)
+                                    .append("cursor.sinkAcked.sequence", new Document("$gt", 0L))) == 1,
+                            () -> String.valueOf(channels.find(cursor).first()));
+                }
+                assertThat(files.fetch(pipeline.targetAddress(), "orders", Map.of("id", 4L))).isPresent();
+                oldExecution = control.executionGenerationOf(pipeline.id()).orElseThrow();
+                original.processCarrying(TwoMemberCluster.NODE_A).kill();
+                original.processCarrying(TwoMemberCluster.NODE_B).kill();
+            }
+            var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(cache);
+            var profiles = SystemCollections.CACHE_CLUSTER_EXECUTION_PROFILES.on(cache);
+            Await.until("old authorities to expire before the cold start", WAIT,
+                    () -> claims.countDocuments(new Document("$expr", new Document("$gt", List.of("$leaseUntil", "$$NOW")))) == 0
+                            && profiles.countDocuments(new Document("$expr",
+                                    new Document("$lte", List.of("$authorizationUntil", "$$NOW")))) == 1,
+                    () -> String.valueOf(profiles.find().first()));
+            files.cdc(pipeline.sourceAddress(), "orders", CdcOp.INSERT, 2);
+            files.cdc(healthy.sourceAddress(), "orders", CdcOp.INSERT, 1);
+            Files.writeString(holds.resolve("retained-from-orders"), "5");
+
+            try (var replacements = original.restarted()) {
+                replacements.awaitBothMembers();
+                var outcome = new Document(scope(pipeline.id())).append("state", "REBUILD_FAILED");
+                Await.until("the original cold recovery item to retain the rejection", WAIT,
+                        () -> queue.countDocuments(outcome) == 1,
+                        () -> queue.find(scope(pipeline.id())).first() + " " + replacements.first().failure(pipeline.id()));
+                var failure = queue.find(outcome).first();
+                assertThat(failure).containsEntry("originalExecution", oldExecution)
+                        .containsEntry("successor", oldExecution + 1).containsEntry("attempts", 1)
+                        .containsEntry("reason", io.tapstate.adapters.pdk.ConnectorError.CAPTURE_FAILED.code());
+                assertThat(failure.get("reasonParams", Document.class)).satisfies(reason -> {
+                    assertThat(reason).containsEntry("connector", E2eConnectorJar.CONNECTOR_ID);
+                    assertThat(reason.get("detail")).asString().contains("saved offset 4", "orders", "explicitly run a full load");
+                });
+                assertThat(witness(pipeline.reads(), "reads", replacements)).containsExactly("expired-offset\torders\t4");
+                assertThat(witness(pipeline.reads(), "offsets", replacements)).isEmpty();
+                files.cdc(pipeline.sourceAddress(), "orders", CdcOp.INSERT, 1);
+                files.cdc(healthy.sourceAddress(), "orders", CdcOp.INSERT, 1);
+                Await.until("the healthy pipeline to recover and deliver a row produced after the rejection", WAIT,
+                        () -> queue.countDocuments(new Document(scope(healthy.id())).append("state", "RECOVERED")) == 1
+                                && files.fetch(healthy.targetAddress(), "orders", Map.of("id", 6L)).isPresent(),
+                        () -> String.valueOf(queue.find(scope(healthy.id())).first()));
+                assertThat(queue.find(outcome).first()).isEqualTo(failure);
+                assertThat(witness(pipeline.reads(), "reads", replacements)).containsExactly("expired-offset\torders\t4");
+                assertThat(witness(pipeline.reads(), "offsets", replacements)).isEmpty();
+                assertThat(replacements.first().executionGenerationOf(pipeline.id())).contains(oldExecution + 1);
+                assertThat(files.count(pipeline.targetAddress(), "orders")).isEqualTo(1);
+            }
+        }
+    }
+
     static void assertTakeover(Path directory, Path release) throws Exception {
         byte[] connector = Files.readAllBytes(E2eConnectorJar.buildInto(directory));
         Path source = Files.createDirectories(directory.resolve("source"));
@@ -45,6 +125,7 @@ class ColdClusterRecoveryIT {
         Path cdcHold = Files.createFile(cdcHolds.resolve("offset"));
         var snapshot = InitialRead.create(directory, reads, "pending_snapshot", "snapshot_and_cdc");
         var cdcOnly = InitialRead.create(directory, reads, "pending_cdc", "cdc_only");
+        var stoppedBeforeScan = InitialRead.create(directory, reads, "stopped_before_scan", "cdc_only");
         var input = EndpointAddress.uri(source.toString());
         var output = EndpointAddress.uri(target.toString());
 
@@ -67,6 +148,7 @@ class ColdClusterRecoveryIT {
                     : TwoMemberCluster.startReleased(storage, lease, release);
             long previous;
             long stoppedExecution;
+            long beforeScanExecution;
             Document stoppedState;
             Document stoppedIntent;
             Map<InitialRead, Long> initialReads = new LinkedHashMap<>();
@@ -160,6 +242,19 @@ class ColdClusterRecoveryIT {
                 assertThat(direct).as("the running pure CDC job owns a direct capture window").isNotNull();
                 assertThat(direct.get("current", Document.class)).containsEntry("anchor", null).containsEntry("recordedThrough", 0L);
                 assertThat(direct.get("cursor", Document.class)).containsEntry("sinkAcked", null).containsEntry("cdcStartPosition", null);
+                stoppedBeforeScan.start(control, files, Map.of());
+                var beforeScanAck = new Document("_id.scope.pipelineId", stoppedBeforeScan.id())
+                        .append("cursor.sinkAcked.sequence", new Document("$gt", 0L));
+                Await.until("the additional original CDC job to open its source", WAIT,
+                        () -> witness(stoppedBeforeScan.reads(), "offsets", originals).contains("offsets\torders\t3"),
+                        () -> control.failure(stoppedBeforeScan.id()).toString());
+                files.cdc(stoppedBeforeScan.sourceAddress(), "orders", CdcOp.INSERT, 1);
+                var directOffsets = SystemCollections.DIRECT_CHANNEL_OFFSETS.on(cache);
+                Await.until("the additional original CDC job to run with a durable position", WAIT,
+                        () -> control.state(stoppedBeforeScan.id()).filter(PipelineState.RUNNING::equals).isPresent()
+                                && directOffsets.countDocuments(beforeScanAck) == 1,
+                        () -> control.failure(stoppedBeforeScan.id()).toString());
+                beforeScanExecution = control.executionGenerationOf(stoppedBeforeScan.id()).orElseThrow();
                 originals.processCarrying(TwoMemberCluster.NODE_A).kill();
                 originals.processCarrying(TwoMemberCluster.NODE_B).kill();
             }
@@ -171,6 +266,20 @@ class ColdClusterRecoveryIT {
                             new Document("$expr", new Document("$lte", List.of("$authorizationUntil", "$$NOW")))).first() != null),
                     () -> "live retained claims = " + claims.countDocuments(live));
             files.cdc(input, "orders", CdcOp.INSERT, 1);
+
+            long stoppedIntentRevision;
+            try (var configuration = MongoConfigurationDomain.open(new MongoConnectionSettings(storage.configurationUri(),
+                    null, Duration.ofSeconds(5)), storage.clusterId())) {
+                // Publish through the normal CONFIG intent CAS while no process can sample the prior RUNNING intent.
+                var writer = configuration.intents();
+                var old = writer.load(stoppedBeforeScan.id()).orElseThrow();
+                assertThat(old.desired().targetState()).isEqualTo(PipelineState.RUNNING);
+                var stop = new DesiredState(stoppedBeforeScan.id(), PipelineState.STOPPED, old.desired().revision());
+                assertThat(writer.compareAndSet(old.scope(), old.intentRevision(), stop)).isTrue();
+                stoppedIntentRevision = writer.load(stoppedBeforeScan.id()).orElseThrow().intentRevision();
+                assertThat(stoppedIntentRevision).isEqualTo(old.intentRevision() + 1);
+            }
+            files.cdc(stoppedBeforeScan.sourceAddress(), "orders", CdcOp.INSERT, 1);
 
             Files.delete(hold);
             Files.delete(cdcHold);
@@ -230,6 +339,20 @@ class ColdClusterRecoveryIT {
                     assertThat(control.executionGenerationOf(pipeline.id())).contains(original + 1);
                 }
                 assertThat(witness(cdcOnly.reads(), "reads", replacements)).containsExactly("tail\torders\t1");
+                Await.until("the STOP intent committed before scanning to converge", WAIT,
+                        () -> control.state(stoppedBeforeScan.id()).filter(PipelineState.STOPPED::equals).isPresent(),
+                        () -> control.state(stoppedBeforeScan.id()).toString());
+                assertThat(queue.find(scope(stoppedBeforeScan.id())).first()).doesNotContainKeys("cause", "successor", "attempts");
+                assertThat(control.executionGenerationOf(stoppedBeforeScan.id())).contains(beforeScanExecution);
+                assertThat(witness(stoppedBeforeScan.reads(), "reads", replacements)).isEmpty();
+                assertThat(witness(stoppedBeforeScan.reads(), "offsets", replacements)).isEmpty();
+                assertThat(files.count(stoppedBeforeScan.targetAddress(), "orders")).isEqualTo(1);
+                try (var configuration = MongoConfigurationDomain.open(new MongoConnectionSettings(storage.configurationUri(),
+                        null, Duration.ofSeconds(5)), storage.clusterId())) {
+                    var held = configuration.intents().load(stoppedBeforeScan.id()).orElseThrow();
+                    assertThat(held.intentRevision()).isEqualTo(stoppedIntentRevision);
+                    assertThat(held.desired().targetState()).isEqualTo(PipelineState.STOPPED);
+                }
             }
         }
     }
