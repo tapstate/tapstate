@@ -116,6 +116,25 @@ final class NetworkedMongo implements AutoCloseable {
                 + "?directConnection=true");
     }
 
+    void backupNativeInstallation() throws IOException, InterruptedException {
+        tool("mongodump", "--quiet", "--archive=/tmp/native-upgrade.archive");
+    }
+
+    void restoreNativeInstallation() throws IOException, InterruptedException {
+        for (String database : NativeUpgradeInstallation.DATABASES) {
+            tool("mongosh", "--quiet", "--eval",
+                    "if (!db.getSiblingDB('" + database + "').dropDatabase().ok) quit(1)");
+        }
+        tool("mongorestore", "--quiet", "--archive=/tmp/native-upgrade.archive");
+    }
+
+    private void tool(String... command) throws IOException, InterruptedException {
+        var result = container.execInContainer(command);
+        if (result.getExitCode() != 0) {
+            throw new AssertionError(command[0] + " failed: " + result.getStderr());
+        }
+    }
+
     /**
      * Freezes the store: every process in it stops, while its ports stay open and its connections stay
      * up.
