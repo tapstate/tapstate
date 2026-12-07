@@ -1,8 +1,12 @@
 package io.tapstate.e2e;
 
+import com.mongodb.MongoCommandException;
+import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.IndexOptions;
+import io.tapstate.adapters.mongostore.MongoTargetCatalogProbe;
 import io.tapstate.adapters.pdk.ConnectorError;
 import io.tapstate.adapters.pdk.ConnectorIntrospector;
 import io.tapstate.adapters.pdk.ConnectorRef;
@@ -47,7 +51,23 @@ class ExplicitTargetKeyIT {
         var jars = List.of(ConnectorJars.pathFor("mongodb-atlas"));
         var info = new ConnectorIntrospector().introspect(jars);
         var ref = new ConnectorRef(jars, info.className(), info.pdkApiVersion(), null, info.spec());
-        return new PdkSinkPort(id -> ref);
+        return new PdkSinkPort(id -> ref).withCatalogFallback(MongoTargetCatalogProbe::read);
+    }
+
+    static void dropDatabaseOrCollections(MongoClient client, String database) {
+        MongoDatabase db = client.getDatabase(database);
+        try {
+            db.drop();
+        } catch (MongoCommandException denied) {
+            if (denied.getErrorCode() != 8000 && denied.getErrorCode() != 13) {
+                throw denied;
+            }
+            for (String collection : db.listCollectionNames()) {
+                if (!collection.startsWith("system.")) {
+                    db.getCollection(collection).drop();
+                }
+            }
+        }
     }
 
     @Test
@@ -69,7 +89,7 @@ class ExplicitTargetKeyIT {
         var change = Envelope.update(1, "input", Map.of("tenant", "A", "number", old),
                 Map.of("tenant", "A", "number", old + 1, "amount", 27L, "reference", "first"), null);
         try (var client = MongoClients.create(uri);
-                AutoCloseable cleanup = () -> client.getDatabase(database).drop()) {
+                AutoCloseable cleanup = () -> dropDatabaseOrCollections(client, database)) {
             var rows = client.getDatabase(database).getCollection("orders");
             rows.createIndex(new Document("tenant", 1).append("number", 1), new IndexOptions().unique(true));
             var peer = new Document("_id", "peer").append("tenant", "B").append("number", old);
@@ -114,7 +134,7 @@ class ExplicitTargetKeyIT {
                 new TargetField("tenant", "varchar", true, TapstateType.STRING),
                 new TargetField("number", "bigint", true, TapstateType.INT64)), List.of(), null, List.of("tenant", "number"));
         try (var client = MongoClients.create(uri);
-                AutoCloseable cleanup = () -> client.getDatabase(database).drop()) {
+                AutoCloseable cleanup = () -> dropDatabaseOrCollections(client, database)) {
             var rows = client.getDatabase(database).getCollection("orders");
             rows.createIndex(new Document("tenant", 1).append("number", 1), new IndexOptions().unique(true));
             rows.insertMany(List.of(new Document("tenant", "A").append("number", 42L),
@@ -185,7 +205,7 @@ class ExplicitTargetKeyIT {
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
                 AutoCloseable dropSource = () -> sql.execute("DROP DATABASE `" + database + "`");
                 var client = MongoClients.create(targetUri);
-                AutoCloseable dropTarget = () -> client.getDatabase(database).drop();
+                AutoCloseable dropTarget = () -> dropDatabaseOrCollections(client, database);
                 var storage = isolatedStore == null ? PreparedNativeStore.create() : PreparedNativeStore.createOn(isolatedStore);
                 var server = tier.launch(storage)) {
             sql.execute("CREATE TABLE ORDERS (ID INT PRIMARY KEY, TENANT INT NOT NULL, ORDER_NO INT NOT NULL, "

@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.mongostore.MongoTargetCatalogProbe;
 import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.adapters.pdk.PdkSinkPort;
 import io.tapstate.adapters.pdk.PdkValidationReads;
@@ -100,7 +101,7 @@ final class StoppedSyncTargets implements AutoCloseable {
             guard.run();
             var budget = new ValidationLocalBudget.Amount(NativeValidationPdkRows.rowReadBytes(connector), 0, 1, 1);
             try (var reservation = resources.reserve(budget, 0)) {
-                var port = new PdkSinkPort(id -> connector);
+                var port = new PdkSinkPort(id -> connector).withCatalogFallback(MongoTargetCatalogProbe::read);
                 var config = new SinkConfig(connection.connectorId(), connection.settings(), WriteMode.UPSERT, DdlPolicy.FAIL);
                 var node = previous.node();
                 // Inspect all physical unique indexes even when the new writer falls back to its primary key.

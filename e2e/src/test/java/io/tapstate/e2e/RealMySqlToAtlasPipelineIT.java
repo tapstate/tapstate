@@ -80,7 +80,7 @@ class RealMySqlToAtlasPipelineIT {
         String storeUri = SharedMongo.replicaSetUrl("ts_plan_mm_" + suffix);
         try (MongoClient atlas = MongoClients.create(targetUri);
              AtlasRuntime runtime = new AtlasRuntime(mode, storeUri)) {
-            try (AutoCloseable targetCleanup = () -> atlas.getDatabase(targetDatabase).drop()) {
+            try (AutoCloseable targetCleanup = () -> ExplicitTargetKeyIT.dropDatabaseOrCollections(atlas, targetDatabase)) {
                 MongoCollection<Document> targetRows = atlas.getDatabase(targetDatabase).getCollection(COLLECTION);
                 String acknowledged;
                 Map<Long, String> beforeShutdown;

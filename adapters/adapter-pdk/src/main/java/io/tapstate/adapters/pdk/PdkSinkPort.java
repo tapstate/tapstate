@@ -38,8 +38,11 @@ public final class PdkSinkPort implements SinkPort {
 
     private io.tapstate.spi.capture.SourceOperationObserver operationObserver=io.tapstate.spi.capture.SourceOperationObserver.NONE;
     private java.util.function.Supplier<io.tapstate.spi.capture.SourceOperationObserver> sharedInitialization=()->operationObserver;
+    private MongoCatalogFallback catalogFallback;
     public PdkSinkPort withSharedInitialization(java.util.function.Supplier<io.tapstate.spi.capture.SourceOperationObserver> observer){sharedInitialization=Objects.requireNonNull(observer);return this;}
     public PdkSinkPort withOperationObserver(io.tapstate.spi.capture.SourceOperationObserver observer){operationObserver=Objects.requireNonNull(observer);return this;}
+    /** Fallback catalog reader used when a MongoDB server restricts {@code $listCatalog}. */
+    public PdkSinkPort withCatalogFallback(MongoCatalogFallback fallback){catalogFallback=fallback;return this;}
     private void operation(io.tapstate.spi.capture.SourceOperationObserver.Capability capability,Throwable failure){report(operationObserver,capability,failure);}
     private void report(io.tapstate.spi.capture.SourceOperationObserver observer,io.tapstate.spi.capture.SourceOperationObserver.Capability capability,Throwable failure){
         try{observer.completed(capability,failure);}catch(RuntimeException unavailable){org.slf4j.LoggerFactory.getLogger(getClass()).warn("Target operation collection is degraded");}
@@ -52,7 +55,8 @@ public final class PdkSinkPort implements SinkPort {
     /** The exact assessed models frozen into this run's preparation roster, separate from input lineage. */
     public PdkSinkPort withTargetIdentities(Map<String, TargetIdentityPlan> identities) {
         return new PdkSinkPort(provisioner, stateStore, sharing, purpose, noteScopes, execution, preparations,
-                Objects.requireNonNull(identities, "identities")).withOperationObserver(operationObserver).withSharedInitialization(sharedInitialization);
+                Objects.requireNonNull(identities, "identities")).withOperationObserver(operationObserver)
+                .withSharedInitialization(sharedInitialization).withCatalogFallback(catalogFallback);
     }
 
     /** Configured writes use already prepared CONFIG notes and the caller's fixed run authority. */
@@ -255,7 +259,7 @@ public final class PdkSinkPort implements SinkPort {
                 PdkTargetIdentityPlanner.requireSame(config, plannedIdentities, identities);
                 var missing = selectedKeys.isEmpty() ? java.util.Set.<String>of()
                         : PdkSinkKeyConstraints.checkExisting(connector, targets, selectedKeys, preparations,
-                                pass == PreparationPass.FINISH);
+                                pass == PreparationPass.FINISH, catalogFallback);
                 if (pass != PreparationPass.FINISH && !selectedKeys.isEmpty()
                         && !(config.fullLoad() && config.onFullLoad() == io.tapstate.spi.sink.OnFullLoad.CLEAR)) {
                     var existing = selectedKeys.keySet().stream().map(targets::get)
@@ -267,7 +271,7 @@ public final class PdkSinkPort implements SinkPort {
                     for (var identity : identities.values()) {
                         if (missing.contains(identity.target().name())) prepareTable(connector, preparation, identity.target(), true);
                     }
-                    PdkSinkKeyConstraints.checkCatalogs(connector, targets, selectedKeys, missing::contains);
+                    PdkSinkKeyConstraints.checkCatalogs(connector, targets, selectedKeys, missing::contains, catalogFallback);
                 }
                 if (pass == PreparationPass.VERIFY) return missing;
                 for (var identity : identities.values()) {
@@ -324,7 +328,7 @@ public final class PdkSinkPort implements SinkPort {
                     var catalog = byTable.get(target.name());
                     if (catalog == null) {
                         try {
-                            catalog = PdkSinkKeyConstraints.readCatalog(connector, target.name());
+                            catalog = PdkSinkKeyConstraints.readCatalog(connector, target.name(), catalogFallback);
                         } catch (InterruptedException interrupted) {
                             Thread.currentThread().interrupt();
                             throw interrupted;

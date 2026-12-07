@@ -3,6 +3,7 @@ package io.tapstate.app;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.function.SupplierEx;
+import io.tapstate.adapters.mongostore.MongoTargetCatalogProbe;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.adapters.pdk.PdkSinkPort;
 import io.tapstate.adapters.pdk.SharedSinkConnectors;
@@ -241,11 +242,12 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
     }
 
     private PdkSinkPort preparationPort(HazelcastInstance coordinator, String operation) {
-        return configured == null
+        return (configured == null
                 ? new PdkSinkPort(provisioner(coordinator), stateStore(coordinator), null, purpose)
                 : ScopedSinkStateProvider.of(coordinator)
                         .open(coordinator, configured, config(), provisioner(coordinator), null, operation)
-                        .withTargetIdentities(identities);
+                        .withTargetIdentities(identities))
+                .withCatalogFallback(MongoTargetCatalogProbe::read);
     }
 
     SinkConfig config() {
