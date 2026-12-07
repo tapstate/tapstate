@@ -305,8 +305,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             Runnable requireCurrent, KeyMoveRecovery.VerifiedLogs verifyTargets, Duration timeout) {
         RetainedStart {
             Objects.requireNonNull(change);
-            var bindings = stopped.direct().isEmpty() ? stopped.shared().keySet() : stopped.direct().keySet();
-            if (stopped.direct().isEmpty() == stopped.shared().isEmpty()
+            var bindings = new HashSet<>(stopped.direct().keySet());
+            bindings.addAll(stopped.shared().keySet());
+            if (bindings.isEmpty() || bindings.size() != stopped.direct().size() + stopped.shared().size()
                     || !bindings.equals(change.original().sourceHashes().keySet())
                     || stopped.direct().size() != change.original().directChannels().size()) throw refused();
             Objects.requireNonNull(requireCurrent);
@@ -630,53 +631,58 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         sessions.put(run.original, session);
         var node = execution.node().get().orElseThrow(ScopedPipelineCaptureCoordinator::refused);
         if (!node.owner().equals(claim(run.original).owner())) throw refused();
-        if (run.retained != null && !run.retained.stopped().shared().isEmpty()) {
-            if (session.bounded) throw refused();
-            session.handoffFinished = new CompletableFuture<>();
-            return () -> {
-                var retained = run.retained;
-                var checked = retained.verifyTargets().verify();
-                retained.requireCurrent().run();
-                var consumers = stores.sources().srs(stores.scope(), () -> requireSession(session)).consumers();
-                consumers.attachRetained(session.original.scope(), claim(session.original),
-                        retained.stopped().shared(), checked, retained.change());
+        if (run.retained == null) {
+            prepareSources(session, inputs, node, null);
+            startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
+            return null;
+        }
+        if (session.bounded) throw refused();
+        var retained = run.retained;
+        var direct = retained.stopped().direct();
+        if (!direct.isEmpty()) {
+            prepareSources(session, inputs, node, direct.keySet());
+            session.readers = new RetainedDirectCaptures(direct);
+        }
+        session.handoffFinished = new CompletableFuture<>();
+        return () -> {
+            if (session.readers != null) {
+                prepareRetainedReaders(session, retained);
                 synchronized (this) {
-                    if (hostClosing || sessions.get(run.original) != session) throw refused();
-                    requireSession(session);
-                    prepareSources(session, pipeline, inputs.sources(), inputs.models(), node);
+                    requireOpening(session);
                     startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
                 }
-            };
-        }
-        prepareSources(session, pipeline, inputs.sources(), inputs.models(), node);
-        if (run.retained != null) {
-            session.readers = new RetainedDirectCaptures(run.retained.stopped().direct());
-            session.handoffFinished = new CompletableFuture<>();
-            return () -> {
-                prepareRetainedReaders(session, run.retained);
-                synchronized (this) {
-                    if (hostClosing || sessions.get(run.original) != session) throw refused();
-                    requireSession(session);
-                    startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
+            }
+            var checked = retained.verifyTargets().verify();
+            retained.requireCurrent().run();
+            Runnable publish = () -> {
+                publishRetainedReaders(session, retained, checked);
+                // Attaching a shared source changes its durable membership. Only open it after the
+                // transaction, while any private callbacks are still held at their proven positions.
+                if (!retained.stopped().shared().isEmpty()) {
+                    synchronized (this) {
+                        requireOpening(session);
+                        prepareSources(session, inputs, node, retained.stopped().shared().keySet());
+                        startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
+                    }
                 }
-                run.retained.verifyTargets().run();
-                run.retained.requireCurrent().run();
-                session.readers.release(() -> publishRetainedReaders(session, run.retained));
             };
-        }
-        startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
-        return null;
+            if (session.readers == null) publish.run();
+            else session.readers.release(publish);
+        };
     }
 
-    private void prepareSources(
-            Session session,
-            PipelineResource pipeline,
-            Map<String, SourceResource> sourceDefinitions,
-            SourceModelSnapshot models,
-            WorkloadClaimFence node) {
+    private void requireOpening(Session session) {
+        if (hostClosing || sessions.get(session.original) != session) throw refused();
+        requireSession(session);
+    }
+
+    private void prepareSources(Session session, CaptureInputs inputs, WorkloadClaimFence node,
+            Set<String> bindings) {
+        var pipeline = inputs.pipeline();
         for (String binding : pipeline.sourceBindings()) {
+            if (bindings != null && !bindings.contains(binding)) continue;
             var reference = pipeline.sourceReference(binding);
-            prepareSource(session, pipeline, reference, sourceDefinitions.get(reference.id()), models, node);
+            prepareSource(session, pipeline, reference, inputs.sources().get(reference.id()), inputs.models(), node);
         }
     }
 
@@ -893,9 +899,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
 
     private void prepareRetainedReaders(Session session, RetainedStart change) {
         var stopped = change.stopped().direct();
-        if (session.bounded
-                || !session.sources.keySet().equals(stopped.keySet())
-                || !change.stopped().shared().isEmpty()) throw refused();
+        if (session.bounded || !session.sources.keySet().equals(stopped.keySet())) throw refused();
         change.requireCurrent().run();
         for (var source : session.sources.values()) {
             var previous = stopped.get(source.id);
@@ -935,14 +939,20 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         session.readers.awaitReady(change.timeout());
     }
 
-    private void publishRetainedReaders(Session session, RetainedStart retained) {
+    private void publishRetainedReaders(Session session, RetainedStart retained, Map<String, SrsCaptureCheckpoint> checked) {
         var owners = new LinkedHashMap<String, WorkloadClaimFence>();
         for (var source : session.sources.values()) {
             source.guard.run();
             owners.put(source.id, source.owner.fence);
         }
-        var channels = stores.sources().directChannels(stores.scope(), () -> requireSession(session));
-        channels.beginRetainedCaptures(retained.stopped().direct(), owners, claim(session.original), retained.change());
+        if (retained.stopped().shared().isEmpty()) {
+            var channels = stores.sources().directChannels(stores.scope(), () -> requireSession(session));
+            channels.beginRetainedCaptures(retained.stopped().direct(), owners, claim(session.original), retained.change());
+        } else {
+            var consumers = stores.sources().srs(stores.scope(), () -> requireSession(session)).consumers();
+            consumers.attachRetained(session.original.scope(), claim(session.original), retained.stopped().shared(),
+                    checked, retained.stopped().direct(), owners, retained.change());
+        }
     }
 
     private Map<String, DirectSourceRun> prepareDirectSources(
@@ -1028,10 +1038,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                         snapshots.sources(),
                         session.snapshot && !session.sources.isEmpty());
         for (var source : session.sources.values()) {
+            if (source.retainedPort != null && source.run != null) continue;
             source.snapshotEpoch = snapshots.epoch();
             source.readTables = Set.copyOf(source.selected.tables());
         }
         for (var source : session.sources.values()) {
+            if (source.retainedPort != null && source.run != null) continue;
             startSource(session, source, state, snapshots.epoch(), logged, direct);
         }
         var sampled =

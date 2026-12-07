@@ -16,6 +16,7 @@ import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.ConsumerOffset;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsChainState;
+import io.tapstate.spi.store.DirectChannelProgress;
 import io.tapstate.spi.store.SrsCaptureCheckpoint;
 import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.store.SrsLogBounds;
@@ -2146,12 +2147,19 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     }
     @Override public void attachRetained(PipelineIntentScope original, WorkloadClaimFence command,
             Map<String, SrsConsumerProgress> stopped, Map<String, SrsCaptureCheckpoint> checked,
+            Map<String, DirectChannelProgress> direct, Map<String, WorkloadClaimFence> captures,
             SinkPreparationStore.MatchFieldChange change) {
         var expected = Map.copyOf(stopped);
         var checkpoints = Map.copyOf(checked);
+        var channels = Map.copyOf(direct);
+        var owners = Map.copyOf(captures);
         var inputs = change.original();
-        if (expected.isEmpty() || !inputs.directChannels().isEmpty() || !expected.keySet().equals(inputs.sourceHashes().keySet())
-                || !expected.keySet().equals(inputs.selectedTables().keySet())
+        var bindings = new java.util.HashSet<>(expected.keySet());
+        bindings.addAll(channels.keySet());
+        if (expected.isEmpty() || bindings.size() != expected.size() + channels.size()
+                || !channels.keySet().equals(owners.keySet()) || inputs.directChannels().size() != channels.size()
+                || !bindings.equals(inputs.sourceHashes().keySet()) || !bindings.equals(inputs.selectedTables().keySet())
+                || inputs.directChannels().stream().anyMatch(channel -> !original.equals(channel.context().scope()))
                 || !scope.equals(new CacheBusinessScope(original.clusterId(), original.bindingVersion(), original.cacheIncarnation()))) {
             throw fenced();
         }
@@ -2185,6 +2193,11 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                         || !member.commandFence().equals(before.writerRun().commandFence())) throw fenced();
                 requireRetainedLog(session, view.state(), checkpoints.get(key.miningChainId()), before);
                 attachInSnapshot(session, context, tables, command, view, member, member.revision());
+            }
+            if (!channels.isEmpty()) {
+                boolean directReplay = new MongoDirectChannelStore(client, database, scope, requireActive)
+                        .stageRetained(session, channels, owners, command, change);
+                if (directReplay != Boolean.TRUE.equals(replay)) throw fenced();
             }
             new MongoSinkPreparationStore(access).switchMatchFields(session, change, Boolean.TRUE.equals(replay));
             return null;

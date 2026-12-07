@@ -170,6 +170,15 @@ class ExplicitTargetKeyIT {
         verifyOrders(project, shared, Tiers.IN_PROCESS);
     }
 
+    @Test void mixedCaptureSwitchesThePrivateWindowAndSharedSubscriptionTogether() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mysql", "mongodb-atlas");
+        String database = "mixed_" + UUID.randomUUID().toString().replace("-", "");
+        try (var target = NetworkedMongo.startWithTestCommands()) {
+            verifyOrders(database, target.uriForThisHost(database), false, true, Tiers.IN_PROCESS, target, true);
+        }
+    }
+
     private void verifyOrders(boolean project, boolean shared) throws Exception {
         verifyOrders(project, shared, Tiers.REAL_PROCESS);
     }
@@ -180,16 +189,16 @@ class ExplicitTargetKeyIT {
         String database = "orders_" + UUID.randomUUID().toString().replace("-", "");
         boolean interruptSwitch = tier == Tiers.IN_PROCESS;
         try (var target = interruptSwitch ? NetworkedMongo.startWithTestCommands() : NetworkedMongo.start()) {
-            verifyOrders(database, target.uriForThisHost(database), project, shared, tier, interruptSwitch ? target : null);
+            verifyOrders(database, target.uriForThisHost(database), project, shared, tier, interruptSwitch ? target : null, false);
         }
     }
 
     static void verifyOrders(String database, String targetUri, boolean project, boolean shared) throws Exception {
-        verifyOrders(database, targetUri, project, shared, Tiers.REAL_PROCESS, null);
+        verifyOrders(database, targetUri, project, shared, Tiers.REAL_PROCESS, null, false);
     }
 
     private static void verifyOrders(String database, String targetUri, boolean project, boolean shared, Tiers tier,
-            NetworkedMongo isolatedStore) throws Exception {
+            NetworkedMongo isolatedStore, boolean mixed) throws Exception {
         var mysql = SharedMySql.settings(database);
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
                 AutoCloseable dropSource = () -> sql.execute("DROP DATABASE `" + database + "`");
@@ -216,8 +225,9 @@ class ExplicitTargetKeyIT {
             }
             var returns = client.getDatabase(database).getCollection("live_RETURNS");
             if (shared) {
-                sql.execute("CREATE TABLE RETURNS (ID INT PRIMARY KEY, REF_NO INT NOT NULL UNIQUE)");
-                sql.executeUpdate("INSERT INTO RETURNS VALUES (7, 42)");
+                sql.execute("CREATE TABLE RETURNS (ID INT PRIMARY KEY, REF_NO INT NOT NULL UNIQUE"
+                        + (mixed ? ", VAL INT NOT NULL DEFAULT 0" : "") + ")");
+                sql.executeUpdate("INSERT INTO RETURNS (ID, REF_NO) VALUES (7, 42)");
                 returns.createIndex(new Document("REF_NO", 1), new IndexOptions().unique(true));
                 returns.createIndex(new Document("ID", 1), new IndexOptions().unique(true));
                 returns.insertOne(new Document("_id", "r").append("ID", 107L).append("REF_NO", 42L));
@@ -235,7 +245,11 @@ class ExplicitTargetKeyIT {
                     config: %s
                     mode: cdc
                     tables: %s
-                    """.formatted(JsonWriter.write(mysql), shared ? "[ORDERS, RETURNS]" : "[ORDERS]"));
+                    """.formatted(JsonWriter.write(mysql), shared && !mixed ? "[ORDERS, RETURNS]" : "[ORDERS]"));
+            if (mixed) {
+                workspace.put("returns.tap.yml", workspace.get("source.tap.yml")
+                        .replace("mysql_orders", "mysql_returns").replace("[ORDERS]", "[RETURNS]"));
+            }
             workspace.put("target.tap.yml", """
                     version: tapstate/v1
                     kind: source
@@ -245,6 +259,7 @@ class ExplicitTargetKeyIT {
                     """.formatted(JsonWriter.write(Map.of("isUri", true, "uri", targetUri))));
             control.apply(workspace);
             control.discoverSchema("mysql_orders", "mysql", mysql);
+            if (mixed) control.discoverSchema("mysql_returns", "mysql", mysql);
             String transforms = project ? """
                     transforms:
                       - { id: visible, from: ORDERS, type: filter, expr: "after.VAL >= 0", execution: { parallelism: 4 } }
@@ -264,6 +279,11 @@ class ExplicitTargetKeyIT {
                           %smatch_fields_by_table: { live_ORDERS: [TENANT, %s] }
                     """.formatted(shared, transforms, shared ? "[ORDERS, RETURNS]" : project ? "renamed" : "ORDERS",
                             shared ? "match_fields: [REF_NO]\n      " : "", key));
+            if (mixed) {
+                workspace.compute("orders.tap.yml", (name, text) -> text
+                        .replace("srs: true}]", "srs: true}, {id: mysql_returns, as: returns_input, srs: false}]")
+                        .replace("from: [ORDERS, RETURNS]", "from: [mysql_orders.ORDERS, returns_input.RETURNS]"));
+            }
             if (project) {
                 workspace.merge("orders.tap.yml", """
                             - id: primary_copy
@@ -324,8 +344,15 @@ class ExplicitTargetKeyIT {
             stopAfterConfirmedMoves(control, storage);
             sql.executeUpdate("UPDATE ORDERS SET VAL=66 WHERE ID=1");
             if (server instanceof InProcessServer local) {
-                checkStoppedSyncPreparations(local, storage, control, workspace, shared, sql, shared ? rows : byId);
-                if (shared) verifySharedSwitch(storage, control, sql, rows, returns);
+                if (mixed) {
+                    // Both readers have positioned deliveries waiting at the stopped boundary.
+                    sql.executeUpdate("UPDATE RETURNS SET VAL=71 WHERE ID=7");
+                    workspace.compute("orders.tap.yml", (name, text) -> text.replace("[REF_NO]", "[ID]"));
+                    control.apply(workspace);
+                } else {
+                    checkStoppedSyncPreparations(local, storage, control, workspace, shared, sql, shared ? rows : byId);
+                }
+                if (shared) verifySharedSwitch(storage, control, sql, rows, returns, mixed);
                 else verifyPrivateSwitch(storage, control, workspace, sql, rows, byId);
                 return;
             }
@@ -666,7 +693,7 @@ class ExplicitTargetKeyIT {
                 verifyInferredNest((InProcessServer) server, storage, rows, proposed, shared);
                 workspace.put("orders.tap.yml", proposed);
                 control.apply(workspace);
-                interruptAndRetrySwitch(storage, control, shared, rows, peer, true);
+                interruptAndRetrySwitch(storage, control, shared, rows, peer, true, () -> {});
                 Await.until("first selection replays the queued update on both original documents", BOUND, () -> {
                     assertThat(control.failure(PIPELINE)).isEmpty();
                     return rows.countDocuments(new Document("_id", "a").append(number, 999)) == 1
@@ -926,7 +953,7 @@ class ExplicitTargetKeyIT {
     }
 
     private static void interruptAndRetrySwitch(PreparedNativeStore storage, ControlPlane control, boolean shared,
-            MongoCollection<Document> rows, MongoCollection<Document> peer, boolean firstNestSelection) {
+            MongoCollection<Document> rows, MongoCollection<Document> peer, boolean firstNestSelection, Runnable verifyRollback) {
         try (var cache = MongoClients.create(storage.cacheUri())) {
             var database = cache.getDatabase(storage.cacheDatabase());
             var receipts = database.getCollection("sink_preparations");
@@ -964,6 +991,7 @@ class ExplicitTargetKeyIT {
             assertThat(interrupted.get("pipelineSources")).isEqualTo(prior.get("pipelineSources"));
             assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(before);
             assertThat(position.equals(sourceProgress(storage, shared))).as("old window and writer confirmations").isTrue();
+            verifyRollback.run();
             assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(first);
             assertThat(peer.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(second);
             if (firstNestSelection) {
@@ -992,8 +1020,27 @@ class ExplicitTargetKeyIT {
     }
 
     private static void verifySharedSwitch(PreparedNativeStore storage, ControlPlane control, Statement sql,
-            MongoCollection<Document> rows, MongoCollection<Document> returns) throws Exception {
-        interruptAndRetrySwitch(storage, control, true, rows, returns, false);
+            MongoCollection<Document> rows, MongoCollection<Document> returns, boolean mixed) throws Exception {
+        if (mixed) {
+            try (var documents = new NativeSrsDocuments(storage)) {
+                var direct = documents.directChannel(PIPELINE, "returns_input");
+                var member = documents.pipelineMembership(PIPELINE, "mysql_orders");
+                assertThat(direct).isNotNull();
+                assertThat(member).isNotNull();
+                interruptAndRetrySwitch(storage, control, true, rows, returns, false, () -> {
+                    assertThat(documents.directChannel(PIPELINE, "returns_input")).isEqualTo(direct);
+                    assertThat(documents.pipelineMembership(PIPELINE, "mysql_orders")).isEqualTo(member);
+                });
+                assertThat(documents.directChannel(PIPELINE, "returns_input")).isNotEqualTo(direct);
+                assertThat(documents.pipelineMembership(PIPELINE, "mysql_orders")).isNotEqualTo(member);
+                Await.until("the private reader delivers the held row after both switches commit", BOUND, () -> {
+                    assertThat(control.failure(PIPELINE)).isEmpty();
+                    return returns.countDocuments(new Document("_id", "r").append("VAL", 71)) == 1;
+                }, () -> control.pipelineStatus(PIPELINE).toString());
+            }
+        } else {
+            interruptAndRetrySwitch(storage, control, true, rows, returns, false, () -> {});
+        }
         sql.executeUpdate("UPDATE RETURNS SET REF_NO=46 WHERE ID=7");
         Await.until("the unchanged table catches up and the switched table keeps its document", BOUND, () -> {
             assertThat(control.failure(PIPELINE)).isEmpty();
@@ -1016,7 +1063,7 @@ class ExplicitTargetKeyIT {
             throws Exception {
         workspace.compute("orders.tap.yml", (name, text) -> text.replace("after.VAL >= 1", "after.VAL >= 0"));
         control.apply(workspace);
-        interruptAndRetrySwitch(storage, control, false, rows, peer, false);
+        interruptAndRetrySwitch(storage, control, false, rows, peer, false, () -> {});
         sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=45, VAL=88 WHERE ID=1");
         Await.until("both original documents follow the new match key", BOUND, () -> {
             assertThat(control.failure(PIPELINE)).isEmpty();

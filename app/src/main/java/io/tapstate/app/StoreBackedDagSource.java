@@ -547,7 +547,12 @@ final class StoreBackedDagSource implements DagSource {
                     && (pipeline.settings() == null || pipeline.settings().readMode() != ReadMode.CDC_ONLY)
                     && serve.from() instanceof FromClause.Flow flow && flow.refs().equals(List.of(FromRef.literal(previous)));
         }
-        if (pipeline.sources().size() != 1) return false;
+        // Independent raw copies have one capture owner per source. Repeated aliases of one
+        // physical source and projected multi-source routes still need a shared ownership proof.
+        if (pipeline.sources().size() != 1) {
+            return (pipeline.transforms() == null || pipeline.transforms().isEmpty())
+                    && new HashSet<>(pipeline.sourceIds()).size() == pipeline.sources().size();
+        }
         return pipeline.transforms() == null || pipeline.transforms().stream().allMatch(step ->
                 step instanceof Step.Inline inline && (inline.body() instanceof TransformBody.MapProjection
                         || inline.body() instanceof TransformBody.Filter));
@@ -1112,7 +1117,7 @@ final class StoreBackedDagSource implements DagSource {
                 var ordered = fields.orElseGet(producer.table()::writeKey);
                 var evidence = producer.output().evidence();
                 MatchFieldsRules.validateOutput(node, table, ordered, evidence);
-                String hash = matchOriginHash(node, table, ordered, evidence, resources);
+                String hash = matchOriginHash(node, table, ordered, evidence, streams.owners().get(stream), resources);
                 // A later explicit selection of the same columns still needs a verified cutoff.
                 if (fields.isEmpty()) hash = CanonicalHash.ofText("nest-inferred-v1/" + hash);
                 if (prior != null && (!ordered.equals(prior.matchFields()) || !hash.equals(prior.matchOriginHash()))) {
@@ -1132,14 +1137,16 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private static String matchOriginHash(String node, String table, List<String> ordered,
-            NodeModelEvidence evidence, Map<String, String> resources) {
+            NodeModelEvidence evidence, String binding, Map<String, String> resources) {
+        // Field evidence names the physical artifact. The graph owns its (possibly aliased) binding.
+        var resource = resources.get(binding);
         var origins = new ArrayList<List<String>>();
         for (String field : ordered) {
             var origin = evidence.fields().get(field).origin();
-            if (origin == null || !resources.containsKey(origin.source())) {
+            if (origin == null || !origin.source().equals(resource)) {
                 throw MatchFieldsRules.unavailableOutput(node, table, "unverified-match-origin");
             }
-            origins.add(List.of(resources.get(origin.source()), origin.source(), origin.table(), origin.field()));
+            origins.add(List.of(resource, binding, origin.table(), origin.field()));
         }
         return CanonicalHash.ofText(JsonWriter.write(List.of("match-origin-v1", origins)));
     }

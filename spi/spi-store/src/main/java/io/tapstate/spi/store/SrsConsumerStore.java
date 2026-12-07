@@ -21,6 +21,14 @@ public interface SrsConsumerStore {
     default void attachRetained(PipelineIntentScope scope, WorkloadClaimFence command,
             Map<String, SrsConsumerProgress> stopped, Map<String, SrsCaptureCheckpoint> checked,
             SinkPreparationStore.MatchFieldChange change) {
+        attachRetained(scope, command, stopped, checked, Map.of(), Map.of(), change);
+    }
+
+    /** Private capture windows in a mixed pipeline must commit with the shared subscriptions. */
+    default void attachRetained(PipelineIntentScope scope, WorkloadClaimFence command,
+            Map<String, SrsConsumerProgress> stopped, Map<String, SrsCaptureCheckpoint> checked,
+            Map<String, DirectChannelProgress> direct, Map<String, WorkloadClaimFence> owners,
+            SinkPreparationStore.MatchFieldChange change) {
         throw new io.tapstate.core.common.TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
     }
 

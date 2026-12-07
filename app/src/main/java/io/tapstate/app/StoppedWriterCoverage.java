@@ -24,9 +24,6 @@ record StoppedWriterCoverage(Map<String, DirectChannelProgress> direct, Map<Stri
 
     static StoppedWriterCoverage retainedSwitch(SrsStoreViews views, PipelineIntentScope scope, WorkloadClaimFence claim,
             PipelinePreparationInputs inputs, ServeBlock.Inline serve, Runnable guard) {
-        if (!inputs.directChannels().isEmpty() && inputs.directChannels().size() != inputs.selectedTables().size()) {
-            throw ThreeLayerStorePort.refused();
-        }
         return capture(views, scope, claim, inputs, serve, guard, true);
     }
 

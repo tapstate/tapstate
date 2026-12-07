@@ -81,37 +81,47 @@ public final class MongoDirectChannelStore implements DirectChannelStore {
         }
         var access = new MongoCachePipelineAccess(client, database, original, pipeline, requireActive);
         access.stateTransaction(true, session -> {
-            var roster = change.original().directChannels();
-            if (roster.size() != expected.size() || roster.size() != change.original().sourceHashes().size()) throw fenced();
-            Boolean retry = null;
-            for (var prepared : roster) {
-                var context = prepared.context();
-                var source = context.sourceId();
-                var previous = expected.get(source);
-                var capture = owners.get(source);
-                requireCapture(context, capture);
-                if (previous == null || !context.equals(previous.context()) || !prepared.tables().equals(previous.tables())
-                        || previous.current() == null || previous.current().anchor() == null
-                        || previous.current().pendingCount() != 0 || previous.retained() != null
-                        || previous.pendingStartAt() != null || previous.resumeOverride() != null
-                        || previous.epoch() >= Long.MAX_VALUE - 1 || previous.writerRun() == null
-                        || previous.current().pipelineFence().executionGeneration() >= pipeline.executionGeneration()) {
-                    throw unavailable(context);
-                }
-                proveCapture(session, capture);
-                var actual = held(session, context, prepared).value();
-                var token = previous.resumeToken();
-                var window = new DirectCaptureWindow(previous.epoch() + 1, capture, pipeline, token, 0, 0, null, null);
-                var baseline = new ChainPosition(SourceOrder.snapshotRow(window.epoch()), token);
-                var opened = next(previous, window, null, cursor(previous.cursor(), baseline), null);
-                if (retry == null) retry = actual.equals(opened);
-                if (!actual.equals(retry ? opened : previous)) throw unavailable(context);
-                if (!retry) replace(session, previous, opened, List.of(), List.of());
-            }
+            if (expected.size() != change.original().sourceHashes().size()) throw fenced();
+            boolean retry = stageRetained(session, expected, owners, pipeline, change);
             new MongoSinkPreparationStore(access).switchMatchFields(session, change, retry);
             return null;
         });
     }
+
+    boolean stageRetained(ClientSession session, Map<String, DirectChannelProgress> expected,
+            Map<String, WorkloadClaimFence> owners, WorkloadClaimFence pipeline, SinkPreparationStore.MatchFieldChange change) {
+        var roster = change.original().directChannels();
+        if (expected.isEmpty() || !owners.keySet().equals(expected.keySet()) || roster.size() != expected.size()) {
+            throw fenced();
+        }
+        Boolean retry = null;
+        for (var prepared : roster) {
+            var context = prepared.context();
+            var source = context.sourceId();
+            var previous = expected.get(source);
+            var capture = owners.get(source);
+            requireCapture(context, capture);
+            if (previous == null || !context.equals(previous.context()) || !prepared.tables().equals(previous.tables())
+                    || previous.current() == null || previous.current().anchor() == null
+                    || previous.current().pendingCount() != 0 || previous.retained() != null
+                    || previous.pendingStartAt() != null || previous.resumeOverride() != null
+                    || previous.epoch() >= Long.MAX_VALUE - 1 || previous.writerRun() == null
+                    || previous.current().pipelineFence().executionGeneration() >= pipeline.executionGeneration()) {
+                throw unavailable(context);
+            }
+            proveCapture(session, capture);
+            var actual = held(session, context, prepared).value();
+            var token = previous.resumeToken();
+            var window = new DirectCaptureWindow(previous.epoch() + 1, capture, pipeline, token, 0, 0, null, null);
+            var baseline = new ChainPosition(SourceOrder.snapshotRow(window.epoch()), token);
+            var opened = next(previous, window, null, cursor(previous.cursor(), baseline), null);
+            if (retry == null) retry = actual.equals(opened);
+            if (!actual.equals(retry ? opened : previous)) throw unavailable(context);
+            if (!retry) replace(session, previous, opened, List.of(), List.of());
+        }
+        return Boolean.TRUE.equals(retry);
+    }
+
     @Override public boolean confirmAnchor(DirectChannelContext context,long epoch,String sourcePosition,Instant initialStartAt,
             WorkloadClaimFence capture,WorkloadClaimFence pipeline) {
         requireToken(sourcePosition); requireCapture(context,capture);
