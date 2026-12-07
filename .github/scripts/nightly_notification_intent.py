@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+import nightly_basic_card as basic_card
 import nightly_batch_control as batch
 import nightly_chain as chain
 import nightly_delivery as delivery
@@ -22,7 +23,7 @@ def result(lane, run, batch_id, sha, conclusion):
             'run_id': run, 'attempt': 1, 'tested_sha': sha, 'conclusion': conclusion}
 
 
-def message_plan(repo, event, run_id, tested_sha, route, destinations):
+def message_plan(repo, event, run_id, tested_sha, route, destinations, *, group_readback=False):
     inputs = event.get('inputs') or {}
     if inputs.get('automation-key'):
         return []
@@ -44,7 +45,13 @@ def message_plan(repo, event, run_id, tested_sha, route, destinations):
                    'purpose': 'daily', 'scope': 'both',
                    'origin': {'verified': True, 'run_id': named[0]['health_run'], 'kind': 'scheduled_health'}}
         conclusion = terminal['suite_conclusion'] or 'unknown'
-        return delivery.plan(context, {route: result(route, run_id, slot, tested_sha, conclusion)}, destinations)
+        messages = delivery.plan(context, {route: result(route, run_id, slot, tested_sha, conclusion)}, destinations)
+        if route == 'basic' and group_readback:
+            reserved = [reserved_group_message(message, group_reservation(repo, message)) for message in messages]
+            return [message for message in reserved if message is not None]
+        if route == 'basic':
+            return [prepare_group(repo, message, terminal) for message in messages]
+        return messages
     if route != 'both' or scope != 'both':
         return []
     run = chain.api(repo, f'actions/runs/{run_id}/attempts/1')
@@ -74,6 +81,50 @@ def message_plan(repo, event, run_id, tested_sha, route, destinations):
     return delivery.plan(context, results, destinations)
 
 
+def with_group_card(message, card):
+    text = basic_card.readback_text(card)
+    return {**message, 'card': card, 'text': text, 'text_sha256': delivery.digest(text)}
+
+
+def group_reservation(repo, message):
+    return batch.record(repo, f"nightly-control/delivery/{message['key']}")
+
+
+def reserved_group_message(message, saved):
+    if saved is None:
+        return None
+    reservation, source = saved
+    result = message['results']['basic']
+    card = reservation.get('card')
+    if card is None and 'card' in message:
+        return None
+    replay = with_group_card(message, card) if card is not None else message
+    if (source != result['tested_sha'] or reservation['run_id'] != result['run_id']
+            or reservation['text_sha256'] != replay['text_sha256']):
+        raise ValueError('Basic report reservation does not match the admitted attempt')
+    return replay
+
+
+def prepare_group(repo, message, terminal):
+    # Reuse the sender's reserved payload after artifact expiry.
+    reserved = reserved_group_message(message, group_reservation(repo, message))
+    if reserved is not None:
+        return reserved
+    result = message['results']['basic']
+    run_id = result['run_id']
+    jobs = batch.jobs(repo, run_id)
+    counts, gaps = basic_card.collect(repo, run_id, jobs)
+    if result['conclusion'] in ('cancelled', 'timed_out'):
+        # The workflow timestamp can include time spent waiting for other lanes.
+        completion = max((job['completed_at'] for job in jobs
+                          if job['name'].startswith('basic / ')
+                          and job['name'] != 'basic / notify-feishu'
+                          and job['conclusion'] not in ('skipped', None)
+                          and job.get('completed_at')), default=None)
+        terminal = {**terminal, 'updated_at': completion}
+    return with_group_card(message, basic_card.card(repo, result, terminal, counts, gaps))
+
+
 def send_group(repo, message, sha, webhook):
     marker = f"nightly-control/delivery/{message['key']}"
     digest = message['text_sha256']
@@ -83,7 +134,8 @@ def send_group(repo, message, sha, webhook):
         saved = batch.record(repo, key)
         if saved is None:
             break
-        if saved[1] != sha or saved[0]['text_sha256'] != digest:
+        if (saved[1] != sha or saved[0]['text_sha256'] != digest
+                or saved[0].get('card') != message.get('card')):
             raise ValueError('Basic report reservation does not match the planned delivery')
         rejected = batch.record(repo, key + '-rejected')
         if rejected is None:
@@ -101,9 +153,13 @@ def send_group(repo, message, sha, webhook):
         raise ValueError('The scheduled Basic group webhook is not configured')
     reservation = {'transmission': uuid4().hex, 'run_id': message['results']['basic']['run_id'],
                    'text_sha256': digest}
+    if 'card' in message:
+        reservation['card'] = message['card']
+        payload = {'msg_type': 'interactive', 'card': message['card']}
+    else:
+        payload = {'msg_type': 'text', 'content': {'text': message['text']}}
     if batch.publish(repo, key, reservation, sha) != (reservation, sha):
         return
-    payload = {'msg_type': 'text', 'content': {'text': message['text']}}
     request = Request(webhook, json.dumps(payload).encode(), {'Content-Type': 'application/json'})
     with urlopen(request, timeout=20) as response:
         acknowledgement = json.load(response)
