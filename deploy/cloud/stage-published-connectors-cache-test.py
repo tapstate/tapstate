@@ -284,6 +284,10 @@ class CacheFillTest(unittest.TestCase):
             (subprocess.CalledProcessError(1, "gh", stderr="dial tcp: connection reset by peer: secret-value"),
              {"transport_error": "connection"}),
             (subprocess.TimeoutExpired("gh", 60, output=b"secret-value"), {"transport_error": "timeout"}),
+            (subprocess.TimeoutExpired(
+                "gh", 60, output=b"HTTP/2.0 200 OK\r\nX-Github-Request-Id: 1234:ABCD:5678\r\n"
+                b"Set-Cookie: secret-value\r\n\r\npartial-body-\xff"),
+             {"http_status": 200, "github_request_id": "1234:ABCD:5678", "transport_error": "timeout"}),
         ):
             with self.subTest(expected=expected), \
                     patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main", "TAPSTATE_CACHE_SOURCE_SHA": ""}), \
@@ -304,6 +308,7 @@ class CacheFillTest(unittest.TestCase):
             self.assertEqual({"parent_run": 7, "parent_attempt": 1, "profile": "onprem", "child_run": 9, **expected},
                              {key: value for key, value in record.items() if key != "lookup_at"})
             self.assertNotIn("secret-value", stderr.getvalue())
+            self.assertNotIn("partial-body", stderr.getvalue())
 
     def test_hydrate_verifies_receipts_and_populates_only_selected_digests(self):
         selection, run, download = self.hydrate_fixture()

@@ -35,10 +35,13 @@ def command(arguments: list[str], *, timeout: int = 60, input_text: str | None =
                           timeout=timeout, check=True).stdout
 
 
-def lookup_response(output: str, diagnostic: dict) -> str:
-    headers, separator, body = output.partition("\n\n")
-    if not separator or not headers.startswith("HTTP/"):
+def lookup_response(output: str | bytes, diagnostic: dict) -> str:
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    sections = re.split(r"\r?\n\r?\n", output, maxsplit=1)
+    if len(sections) != 2 or not sections[0].startswith("HTTP/"):
         return output
+    headers, body = sections
     status_line, *fields = headers.splitlines()
     status = re.fullmatch(r"HTTP/\S+ ([1-5][0-9]{2})(?: .*)?", status_line)
     if status:
@@ -82,7 +85,8 @@ def logged_run_lookup(arguments: list[str], context: dict) -> dict:
         if diagnostic.get("http_status", 0) < 400:
             diagnostic["transport_error"] = transport_error(error.stderr or "")
         raise
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
+        lookup_response(error.output or "", diagnostic)
         diagnostic["transport_error"] = "timeout"
         raise
     except OSError:
