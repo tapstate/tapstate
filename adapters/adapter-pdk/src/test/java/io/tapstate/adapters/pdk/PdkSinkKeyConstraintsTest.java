@@ -152,8 +152,11 @@ class PdkSinkKeyConstraintsTest {
     void oneShardCatalogOrAnOlderResponseCannotAttestCollectionWideUniqueness() {
         var metadata = Map.of("options", Map.of(), "indexes", List.of(
                 index("_id_", Map.of("_id", 1), Map.of()), index("id_1", Map.of("id", 1), Map.of("unique", true))));
+        var metadataWithShard = Map.of("options", Map.of(), "shard", "sh1RS", "indexes", List.of(
+                index("_id_", Map.of("_id", 1), Map.of()), index("id_1", Map.of("id", 1), Map.of("unique", true))));
         for (var row : List.of(Map.of("metadata", metadata, "shardFieldType", "string"),
-                Map.of("metadata", metadata))) {
+                Map.of("metadata", metadata),
+                Map.of("metadata", metadataWithShard, "shardFieldType", "missing"))) {
             var result = PdkSinkKeyConstraints.mongo(List.of(row), TARGET);
             assertThat(result.exactScalarEquality()).isTrue();
             assertThat(result.uniqueKeys()).contains(List.of("id"));

@@ -290,9 +290,12 @@ final class PdkSinkKeyConstraints {
             }
         }
         if (target.matchFields() != null && !fields.keySet().containsAll(guarded)) return TargetKeyConstraints.unknown();
-        // Even a sharded collection can yield a single catalog row before its ranges are distributed.
-        // A shard-local _id index cannot establish a table-wide identity or safe shard-key changes.
-        boolean tableWide = "missing".equals(rows.getFirst().get("shardFieldType"));
+        // On a sharded deployment ($listCatalog on mongos or a shardsvr), the server adds a
+        // top-level string "shard" field even before ranges split across multiple shards.
+        // Reject whenever "shard" is present (top-level or nested under metadata) so shard-local
+        // unique indexes are never claimed as table-wide unique.
+        boolean tableWide = "missing".equals(rows.getFirst().get("shardFieldType"))
+                && !metadata.containsKey("shard");
         return new TargetKeyConstraints(keys, true, generated, fields, tableWide);
     }
 

@@ -151,7 +151,7 @@ public final class MongoTargetCatalogProbe {
         }
         Object shardedObj = storageStats.get("sharded");
         boolean sharded = Boolean.TRUE.equals(shardedObj) || (isMongos && !Boolean.FALSE.equals(shardedObj));
-        String shardFieldType = sharded ? "object" : "missing";
+        String shardFieldType = sharded ? "string" : "missing";
 
         List<Map<String, Object>> normalizedIndexes = new ArrayList<>(indexSpecs.size());
         for (Document spec : indexSpecs) {
@@ -301,11 +301,11 @@ public final class MongoTargetCatalogProbe {
             }
             StringBuilder assembled = new StringBuilder("mongodb://");
             String user = stringValue(settings.get("user"));
-            String password = stringValue(settings.get("password"));
+            String password = rawNonEmptyString(settings.get("password"));
             if (user != null && password != null) {
-                assembled.append(URLEncoder.encode(user, StandardCharsets.UTF_8))
+                assembled.append(percentEncodeUserInfo(user))
                         .append(':')
-                        .append(URLEncoder.encode(password, StandardCharsets.UTF_8))
+                        .append(percentEncodeUserInfo(password))
                         .append('@');
             }
             assembled.append(host).append('/').append(configuredDb);
@@ -334,6 +334,14 @@ public final class MongoTargetCatalogProbe {
         return stringValue(settings.get("sslCA")) != null
                 || stringValue(settings.get("sslKey")) != null
                 || stringValue(settings.get("sslPass")) != null;
+    }
+
+    private static String percentEncodeUserInfo(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private static String rawNonEmptyString(Object value) {
+        return value instanceof String text && !text.isEmpty() ? text : null;
     }
 
     private static String stringValue(Object value) {

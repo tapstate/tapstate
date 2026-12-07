@@ -13,16 +13,20 @@ public final class PdkMysqlRetention {
     private PdkMysqlRetention() {}
 
     public static boolean retained(ConnectionConfig source, ConnectorRef ref, String token) {
-        if (!PdkIdentityIndexes.isMysql(source.connectorId()) || token == null || token.isBlank()) return false;
+        if (!PdkIdentityIndexes.isMysql(source.connectorId(), ref.className()) || token == null || token.isBlank()) return false;
         try (var connector = PdkConnector.open(source.connectorId(), ref, source.settings())) {
-            return connector.underLoader(() -> {
-                var value = ConnectorOffsetCodec.fromToken(source.connectorId(), token,
-                        connector.connector().getClass().getClassLoader());
-                var point = decode(value.getClass().getName(), PdkJsonProvider.parser().toJson(value));
-                connector.connector().init(connector.context());
-                return point.retained(sql -> PdkIdentityIndexes.execute(connector, "executeQuery",
-                        Map.of("sql", sql, "batchSize", 256)));
-            });
+            try {
+                return connector.underLoader(() -> {
+                    var value = ConnectorOffsetCodec.fromToken(source.connectorId(), token,
+                            connector.connector().getClass().getClassLoader());
+                    var point = decode(value.getClass().getName(), PdkJsonProvider.parser().toJson(value));
+                    connector.connector().init(connector.context());
+                    return point.retained(sql -> PdkIdentityIndexes.execute(connector, "executeQuery",
+                            Map.of("sql", sql, "batchSize", 256)));
+                });
+            } finally {
+                connector.stopQuietly();
+            }
         } catch (Error fatal) {
             throw fatal;
         } catch (Throwable unavailable) {

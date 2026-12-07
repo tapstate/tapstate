@@ -47,6 +47,19 @@ class MongoTargetCatalogProbeTest {
         assertThat(stdResolved.database()).isEqualTo("sales");
         assertThat(stdResolved.enableSsl()).isTrue();
 
+        var spacedCredentials = MongoTargetCatalogProbe.resolveTarget(Map.of(
+                "isUri", false,
+                "host", "localhost:27017",
+                "database", "sales",
+                "user", "app user+1@host%2",
+                "password", " p@ss word+1:%2/3*4~5 ",
+                "additionalString", "authSource=admin"));
+        assertThat(spacedCredentials).isNotNull();
+        assertThat(spacedCredentials.connectionString().getCredential()).isNotNull();
+        assertThat(spacedCredentials.connectionString().getCredential().getUserName()).isEqualTo("app user+1@host%2");
+        assertThat(new String(spacedCredentials.connectionString().getCredential().getPassword()))
+                .isEqualTo(" p@ss word+1:%2/3*4~5 ");
+
         var stdNoAuth = MongoTargetCatalogProbe.resolveTarget(Map.of(
                 "isUri", false,
                 "host", "localhost:27017",
@@ -171,12 +184,12 @@ class MongoTargetCatalogProbeTest {
         var shardedOnMongos = MongoTargetCatalogProbe.assembleCatalog(
                 new Document(), true, new Document("sharded", true), Set.of(),
                 List.of(idSpec, uniqueSpec), Map.of("_id_", false, "uq_tenant_order", false));
-        assertThat(shardedOnMongos.getFirst()).containsEntry("shardFieldType", "object");
+        assertThat(shardedOnMongos.getFirst()).containsEntry("shardFieldType", "string");
 
         var unknownOnMongos = MongoTargetCatalogProbe.assembleCatalog(
                 new Document(), true, new Document(), Set.of(),
                 List.of(idSpec, uniqueSpec), Map.of("_id_", false, "uq_tenant_order", false));
-        assertThat(unknownOnMongos.getFirst()).containsEntry("shardFieldType", "object");
+        assertThat(unknownOnMongos.getFirst()).containsEntry("shardFieldType", "string");
 
         var unshardedOnMongos = MongoTargetCatalogProbe.assembleCatalog(
                 new Document(), true, new Document("sharded", false), Set.of(),

@@ -775,6 +775,56 @@ class NodeModelDerivationTest {
         assertThat(model.fields().get("fee_total").type()).isEqualTo(TapstateType.UNKNOWN);
     }
 
+    @Test
+    void deleteDroppingJsScriptPreservesSourcePrimaryKeyWhileMutatingOrFanoutDeleteWithholdsIt() {
+        var orders = source("db", "db", "orders", Map.of("id", "INT64 NOT NULL", "status", "STRING NULL"));
+        var primary = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var graph = pipeline(List.of(SourceRef.bare("db")), List.of(
+                step("js", new TransformBody.Js("function process(r){ if (r.op === 'd') return null; return r; }"), "db")));
+
+        JsNodeModel.Analyzer dropDelete = (script, events) -> events.stream().map(event -> {
+            if ("d".equals(event.op())) return new JsNodeModel.Analysis(new JsNodeModel.Output(0, 0, null, null), null, null);
+            var before = event.before() == null ? null : new JsNodeModel.Image(event.before(), false, false);
+            var after = event.after() == null ? null : new JsNodeModel.Image(event.after(), false, false);
+            return new JsNodeModel.Analysis(new JsNodeModel.Output(1, 1, before, after), null, null);
+        }).toList();
+        var kept = NodeModelDerivation.deriveWithEvidence(graph, List.of(orders), Set.of("db"), Map.of(), false,
+                Map.of("db", List.of(primary)), dropDelete);
+        assertThat(kept.derivation().models().get("js").origins()).containsEntry("id", "id");
+        assertThat(kept.derivation().models().get("js").unchangedFields()).contains("id");
+        assertThat(kept.outputs().get("js").identities()).singleElement()
+                .satisfies(key -> assertThat(key.matches(List.of("id"))).isTrue());
+
+        JsNodeModel.Analyzer mutateDelete = (script, events) -> events.stream().map(event -> {
+            if ("d".equals(event.op())) {
+                var mutated = new java.util.LinkedHashMap<>(event.before());
+                mutated.put("id", new JsNodeModel.Field(TapstateType.INT64, JsNodeModel.Presence.REQUIRED,
+                        JsNodeModel.Nulls.NON_NULL, null));
+                return new JsNodeModel.Analysis(new JsNodeModel.Output(1, 1, new JsNodeModel.Image(mutated, false, false), null), null, null);
+            }
+            var before = event.before() == null ? null : new JsNodeModel.Image(event.before(), false, false);
+            var after = event.after() == null ? null : new JsNodeModel.Image(event.after(), false, false);
+            return new JsNodeModel.Analysis(new JsNodeModel.Output(1, 1, before, after), null, null);
+        }).toList();
+        var mutated = NodeModelDerivation.deriveWithEvidence(graph, List.of(orders), Set.of("db"), Map.of(), false,
+                Map.of("db", List.of(primary)), mutateDelete);
+        assertThat(mutated.derivation().models().get("js").origins()).doesNotContainKey("id");
+        assertThat(mutated.derivation().models().get("js").unchangedFields()).doesNotContain("id");
+        assertThat(mutated.outputs().get("js").identities()).singleElement()
+                .satisfies(key -> assertThat(key.matches(List.of("id"))).isFalse());
+
+        JsNodeModel.Analyzer fanoutDelete = (script, events) -> events.stream().map(event -> {
+            var before = event.before() == null ? null : new JsNodeModel.Image(event.before(), false, false);
+            var after = event.after() == null ? null : new JsNodeModel.Image(event.after(), false, false);
+            int max = "d".equals(event.op()) ? 2 : 1;
+            return new JsNodeModel.Analysis(new JsNodeModel.Output(1, max, before, after), null, null);
+        }).toList();
+        var fanout = NodeModelDerivation.deriveWithEvidence(graph, List.of(orders), Set.of("db"), Map.of(), false,
+                Map.of("db", List.of(primary)), fanoutDelete);
+        assertThat(fanout.derivation().models().get("js").origins()).doesNotContainKey("id");
+        assertThat(fanout.derivation().models().get("js").unchangedFields()).doesNotContain("id");
+    }
+
     private static NodeModelDerivation.Result derive(PipelineResource graph, List<NodeModelDerivation.SourceNode> sources) {
         return NodeModelDerivation.derive(graph, sources, Set.copyOf(graph.sourceIds()), Map.of(), false);
     }

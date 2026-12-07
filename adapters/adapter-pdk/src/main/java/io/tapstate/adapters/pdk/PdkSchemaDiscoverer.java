@@ -74,7 +74,6 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
         return countBudget;
     }
 
-    private static final String MYSQL_CONNECTOR = "io.tapdata.connector.mysql.MysqlConnector";
     private static final Logger LOG = LoggerFactory.getLogger(PdkSchemaDiscoverer.class);
 
     @Override
@@ -100,8 +99,7 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
         try {
             List<TapTable> tables = drive(connector);
             return toSourceModel(tables, countRows ? counts(connector, tables) : Map.of(), null,
-                    PdkIdentityIndexes.isMysql(connector.connectorId())
-                            || MYSQL_CONNECTOR.equals(connector.connector().getClass().getName()));
+                    PdkIdentityIndexes.isMysql(connector.connectorId(), connector.connector().getClass().getName()));
         } finally {
             connector.stopQuietly();
             connector.close();

@@ -360,6 +360,38 @@ class JsOutputAnalysisTest {
         assertThat(result.column()).isEqualTo(19);
     }
 
+    @Test void deleteDroppingScriptRetainsPrimaryKeyEndToEndThroughStreamDerivation() {
+        var orders = new io.tapstate.core.dsl.NodeModelDerivation.SourceNode("db", "db", "db", "orders", "orders",
+                io.tapstate.core.dsl.NodeColumns.known(Map.of("id", "INT64 NOT NULL", "vip", "BOOLEAN NOT NULL")));
+        var pk = new io.tapstate.core.dsl.NodeModelEvidence.SourceIdentity(
+                io.tapstate.core.dsl.NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var dropDeletes = new io.tapstate.core.model.PipelineResource("flow", null,
+                List.of(io.tapstate.core.model.SourceRef.bare("db")),
+                List.of(io.tapstate.core.model.Step.inline("js",
+                        io.tapstate.core.model.FromClause.list(io.tapstate.core.model.FromRef.literal("db")),
+                        new io.tapstate.core.model.TransformBody.Js("function process(r){ if (r.op === \"d\") return null; return r; }"), null)),
+                null, null, null, null);
+        var kept = io.tapstate.core.dsl.NodeModelDerivation.deriveWithEvidence(dropDeletes, List.of(orders),
+                java.util.Set.of("db"), Map.of(), false, Map.of("db", List.of(pk)), JsOutputAnalysis::analyze);
+        assertThat(kept.derivation().models().get("js").known()).isTrue();
+        assertThat(kept.derivation().models().get("js").origins()).containsEntry("id", "id");
+        assertThat(kept.derivation().models().get("js").unchangedFields()).contains("id");
+        assertThat(kept.outputs().get("js").identities()).singleElement()
+                .satisfies(key -> assertThat(key.matches(List.of("id"))).isTrue());
+
+        var mutateDeletes = new io.tapstate.core.model.PipelineResource("flow", null,
+                List.of(io.tapstate.core.model.SourceRef.bare("db")),
+                List.of(io.tapstate.core.model.Step.inline("js",
+                        io.tapstate.core.model.FromClause.list(io.tapstate.core.model.FromRef.literal("db")),
+                        new io.tapstate.core.model.TransformBody.Js("function process(r){ if (r.op === \"d\") { r.before.id = 0; } return r; }"), null)),
+                null, null, null, null);
+        var dropped = io.tapstate.core.dsl.NodeModelDerivation.deriveWithEvidence(mutateDeletes, List.of(orders),
+                java.util.Set.of("db"), Map.of(), false, Map.of("db", List.of(pk)), JsOutputAnalysis::analyze);
+        assertThat(dropped.derivation().models().get("js").origins()).doesNotContainKey("id");
+        assertThat(dropped.outputs().get("js").identities()).singleElement()
+                .satisfies(key -> assertThat(key.matches(List.of("id"))).isFalse());
+    }
+
     private static Output output(String body) {
         var result = JsOutputAnalysis.analyze("function process(r,c){" + body + "}", List.of(UPDATE)).getFirst();
         assertThat(result.diagnostic()).as("%s", result.detail()).isNull();

@@ -205,6 +205,66 @@ class NativeRetainedSelectionGuardTest {
                 Map.of("k", io.tapstate.core.model.FieldRule.computed("after.code"))))).isTrue();
     }
 
+    @Test
+    void matchFieldSwitchWithChangedSourcePreparationThrowsCodedRefusalInsteadOfIllegalArgument() {
+        var f = new Fixture();
+        var key = new SinkPreparationStore.Key(f.scope, PipelineNode.Purpose.SYNC, "copy", "orders");
+        var originalTarget = new SinkPreparationStore.Input(key, "a".repeat(64), OnFullLoad.APPEND, true,
+                List.of("id"), "b".repeat(64));
+        var candidateTarget = new SinkPreparationStore.Input(key, "a".repeat(64), OnFullLoad.APPEND, true,
+                List.of("order_no"), "c".repeat(64));
+        var receipt = new SinkPreparationStore.Snapshot(originalTarget, java.util.UUID.randomUUID().toString(),
+                2L, SinkPreparationStore.Phase.READY, f.fence, new SinkPreparationStore.Result(false));
+        var channel = io.tapstate.spi.store.DirectChannelPreparation.of(f.scope, f.source,
+                io.tapstate.core.model.ReadMode.SNAPSHOT_AND_CDC, null, List.of("orders", "items"));
+        var reducedChannel = io.tapstate.spi.store.DirectChannelPreparation.of(f.scope, f.source,
+                io.tapstate.core.model.ReadMode.SNAPSHOT_AND_CDC, null, List.of("orders"));
+        var otherChannel = io.tapstate.spi.store.DirectChannelPreparation.of(f.scope, f.source,
+                io.tapstate.core.model.ReadMode.CDC_ONLY, null, List.of("orders", "items"));
+        var baselineAuthoring = new PipelinePreparationInputs("1".repeat(64), Map.of("input", "2".repeat(64)),
+                Map.of("input", java.util.Set.of("orders", "items")), List.of(channel));
+        var baseline = new SinkPreparationStore.StoppedBatch(baselineAuthoring, List.of(receipt),
+                java.util.Set.of(key), List.of());
+
+        var validCandidate = new PipelinePreparationInputs("9".repeat(64), Map.of("input", "2".repeat(64)),
+                Map.of("input", java.util.Set.of("orders", "items")), List.of(channel));
+        var accepted = NativeBusinessContext.verifiedMatchFieldChange("flow", key, baseline, validCandidate,
+                List.of(candidateTarget), List.of());
+        assertThat(accepted.targets()).containsExactly(candidateTarget);
+
+        var emptyBaseline = new SinkPreparationStore.StoppedBatch(baselineAuthoring, List.of(),
+                java.util.Set.of(), List.of());
+        assertThatThrownBy(() -> NativeBusinessContext.verifiedMatchFieldChange("flow", key, emptyBaseline, validCandidate,
+                List.of(), List.of()))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
+
+        var rejectedCandidates = List.of(
+                baselineAuthoring,
+                new PipelinePreparationInputs("9".repeat(64), Map.of("input", "3".repeat(64)),
+                        Map.of("input", java.util.Set.of("orders", "items")), List.of(channel)),
+                new PipelinePreparationInputs("9".repeat(64), Map.of("input", "2".repeat(64)),
+                        Map.of("input", java.util.Set.of("orders")), List.of(reducedChannel)),
+                new PipelinePreparationInputs("9".repeat(64), Map.of("input", "2".repeat(64)),
+                        Map.of("input", java.util.Set.of("orders", "items")), List.of(otherChannel)));
+        for (var mismatch : rejectedCandidates) {
+            assertThatThrownBy(() -> NativeBusinessContext.verifiedMatchFieldChange("flow", key, baseline, mismatch,
+                    List.of(candidateTarget), List.of()))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                        assertThat(failure.args())
+                                .containsEntry("pipeline", "flow")
+                                .containsEntry("node", "copy")
+                                .containsEntry("table", "orders");
+                    });
+        }
+
+        assertThatThrownBy(() -> NativeBusinessContext.verifiedMatchFieldChange("flow", key, baseline, validCandidate,
+                List.of(), List.of()))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
+    }
+
     private static final class Fixture {
         final PipelineIntentScope scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 1);
         final WorkloadClaimFence fence = new WorkloadClaimFence(

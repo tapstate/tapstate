@@ -123,8 +123,9 @@ final class JsStreamModel {
     private static boolean unchangedOldImage(String name, JsNodeModel.Derived derived) {
         for (var kind : List.of(JsNodeModel.Case.UPDATE, JsNodeModel.Case.DELETE)) {
             var output = derived.operations().get(kind).output();
-            if (output == null || output.minEmissions() != 1 || output.maxEmissions() != 1
-                    || output.before() == null || output.before().sometimesAbsent()) return false;
+            if (output == null || output.maxEmissions() > 1) return false;
+            if (output.maxEmissions() == 0) continue;
+            if (output.before() == null || output.before().sometimesAbsent()) return false;
             var field = output.before().fields().get(name);
             if (field == null || !new JsNodeModel.Slot(JsNodeModel.Role.BEFORE, name).equals(field.retainedInput())) return false;
         }

@@ -13,10 +13,15 @@ import java.util.Set;
 /** Target unique-key evidence from portable indexes or exact relational metadata. */
 final class PdkIdentityIndexes {
     private static final Set<String> MYSQL = Set.of("mysql", "aws-rds-mysql", "aliyun-rds-mysql", "aliyun-rds-mariadb");
+    private static final String MYSQL_CONNECTOR = "io.tapdata.connector.mysql.MysqlConnector";
     private PdkIdentityIndexes() { }
 
     static boolean isMysql(String connector) {
         return MYSQL.contains(connector);
+    }
+
+    static boolean isMysql(String connector, String className) {
+        return MYSQL.contains(connector) || MYSQL_CONNECTOR.equals(className);
     }
 
     static boolean supports(String connector) {

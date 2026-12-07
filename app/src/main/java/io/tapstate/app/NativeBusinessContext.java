@@ -388,6 +388,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         if (!baseline.receipts().stream().map(SinkPreparationStore.Snapshot::input).toList().equals(targets)) {
             throw ThreeLayerStorePort.refused();
         }
+        requireMatchSwitchAuthoring(id, changed, baseline, inputs);
         var candidate = StoredArtifacts.requirePipeline(snapshot, id);
         var previous = StoreBackedDagSource.retainedMatchDefinitionOrNull(candidate, baseline);
         if (previous == null) {
@@ -419,7 +420,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             var plan = dag.stoppedSyncPlan(scope, models, targets, candidate);
             compareOrdinary(plan, captured, checks, guard);
         }
-        var change = new SinkPreparationStore.MatchFieldChange(baseline, inputs, checks.candidate, checks.layout);
+        var change = verifiedMatchFieldChange(id, changed, baseline, inputs, checks.candidate, checks.layout);
         var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
         var logs = coverage.shared().isEmpty() ? null : KeyMoveRecovery.requireStoppedLogs(cache.srs(business, guard),
                 coverage.shared().values(), guard, stoppedSourceCheck(captured, checks, guard, targets.getFirst().key()));
@@ -448,6 +449,29 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     return logs == null ? Map.of() : logs.verify();
                 }, prepareNest));
         return change.targets();
+    }
+
+    static void requireMatchSwitchAuthoring(String pipelineId, SinkPreparationStore.Key changed,
+            SinkPreparationStore.StoppedBatch baseline, PipelinePreparationInputs candidate) {
+        var original = baseline.authoring();
+        if (baseline.receipts().isEmpty()
+                || original.pipelineHash().equals(candidate.pipelineHash())
+                || !original.sourceHashes().equals(candidate.sourceHashes())
+                || !original.selectedTables().equals(candidate.selectedTables())
+                || !original.directChannels().equals(candidate.directChannels())) {
+            throw StoreBackedDagSource.unverifiedSelection(pipelineId, changed.nodeId(), changed.target());
+        }
+    }
+
+    static SinkPreparationStore.MatchFieldChange verifiedMatchFieldChange(String pipelineId,
+            SinkPreparationStore.Key changed, SinkPreparationStore.StoppedBatch baseline,
+            PipelinePreparationInputs candidate, List<SinkPreparationStore.Input> targets,
+            List<SinkPreparationStore.MatchLayout> layout) {
+        requireMatchSwitchAuthoring(pipelineId, changed, baseline, candidate);
+        if (targets.size() != baseline.receipts().size()) {
+            throw StoreBackedDagSource.unverifiedSelection(pipelineId, changed.nodeId(), changed.target());
+        }
+        return new SinkPreparationStore.MatchFieldChange(baseline, candidate, targets, layout);
     }
 
     private PipelineConvergencePass.PreparedNest prepareOpeningNest(PipelineConvergencePass pass, long epoch,
