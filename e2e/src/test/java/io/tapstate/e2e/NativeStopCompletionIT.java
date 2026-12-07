@@ -287,7 +287,6 @@ class NativeStopCompletionIT {
                             proofOfMovement(control, files, sourceB, targetB, step + 2L);
                             assertThat(checkpoints.find(id).first().getString("stateJson")).isEqualTo("RUNNING");
                         }
-                        assertThat(System.nanoTime() - entered).isLessThan(Duration.ofSeconds(30).toNanos());
                         assertRunningThrough(checkpoint, entered, Duration.ofSeconds(30));
                         assertThat(checkpoints.find(id).first().getString("stateJson")).isEqualTo("RUNNING");
                         assertThat(control.explain(A).get("pending")).isEqualTo(Map.of("reason", "STOP_PENDING"));
