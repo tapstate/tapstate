@@ -133,6 +133,9 @@ def artifact_order(item):
     return item["created_at"], item["id"]
 
 
+PER_RUN_SIGNALS = {"comparison", "execution", "comparison-gap", "pressure-regression"}
+
+
 def latest_state(repository, branch, now):
     committed = latest_artifact(repository, branch, "performance-notification-state")
     state = {"updated_at": (now - timedelta(days=1)).isoformat(), "active": {}}
@@ -156,11 +159,25 @@ def latest_state(repository, branch, now):
     state = proposed.get("previous", state)
     pending = dict(state.get("pending", proposed.get("pending", {})))
     if status != "rejected":
+        prior_slots = settled_markers(state)
+        changed_runs = {marker["run_id"] for slot, marker in settled_markers(proposed).items()
+                        if marker != prior_slots.get(slot) and type(marker.get("run_id")) is int}
+        # Older intents identified their run through a single changed observation marker.
+        run_id = next(iter(changed_runs)) if len(changed_runs) == 1 else None
         before, after = state["active"], proposed["active"]
         for key in before.keys() | after.keys():
             if before.get(key) != after.get(key):
-                pending[key] = after.get(key)
+                signal = after.get(key)
+                if (run_id is not None and isinstance(signal, dict) and "run_id" not in signal
+                        and signal.get("kind") in PER_RUN_SIGNALS):
+                    signal = {**signal, "run_id": run_id}
+                pending[key] = signal
     return {**state, "pending": pending}
+
+
+def settled_markers(state):
+    legacy = state.get("observation", {})
+    return state.get("settled_slots", {legacy["due_at"]: legacy} if legacy.get("due_at") else {})
 
 
 def state_from_intent(proposed):
@@ -371,8 +388,7 @@ def prepare(output, repository, branch, *, now=None, managed=False):
     runner.write_json(output / "health.json", check)
 
     previous = latest_state(repository, branch, now)
-    legacy = previous.get("observation", {})
-    prior_slots = previous.get("settled_slots", {legacy["due_at"]: legacy} if legacy.get("due_at") else {})
+    prior_slots = settled_markers(previous)
     observed_slots = {item["due_at"] for item in observed}
     candidate_ids = {run["id"] for run in candidates}
     slots = {due_at: marker for due_at, marker in prior_slots.items()
@@ -391,11 +407,27 @@ def prepare(output, repository, branch, *, now=None, managed=False):
         # A late report can add alerts, but it cannot prove recovery from a newer observation.
         if any(other > slot for other in slots):
             healthy = set()
+    report = health.get("report") or {}
+    per_run = (PER_RUN_SIGNALS
+               if "snapshot_coverage" in report or "cdc_coverage" in report else set())
+    for signal in active.values():
+        if signal["kind"] in per_run:
+            signal["run_id"] = performance["id"]
     confirmed, pending = reconcile_pending(previous, active, healthy)
     # An ambiguous card suppresses repeat delivery of its signal, but a material escalation can proceed.
     eligible = {key: signal for key, signal in active.items()
-                if key not in pending or (isinstance(pending[key], dict) and notifications.escalated(pending[key], signal))}
+                if key not in pending or (isinstance(pending[key], dict)
+                    and (notifications.escalated(pending[key], signal)
+                         or (signal["kind"] in per_run and "run_id" in pending[key]
+                             and pending[key]["run_id"] != signal["run_id"])))}
     notices, next_state = notifications.changes(confirmed, eligible, healthy - pending.keys())
+    if per_run:
+        # Preserve the attempt identity even when an active incident recurs in a new run.
+        run_notices = {key: signal for key, signal in eligible.items() if signal["kind"] in per_run}
+        notices = [item for item in notices if item.get("recovered") or item["kind"] not in per_run]
+        notices.extend(run_notices.values())
+        next_state.update(run_notices)
+
     runner.write_json(output / "health.json", {**check, **observe_run(health, now), "pending_delivery": pending})
     settled = (health["status"] in {"reported", "report-removed-after-rerun"}
                or health["status"] in notifications.WORKFLOW_ANOMALIES)

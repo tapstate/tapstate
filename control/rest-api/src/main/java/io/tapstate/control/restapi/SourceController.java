@@ -42,10 +42,11 @@ class SourceController {
     @PostMapping("/sources")
     ResponseEntity<SourceView> create(@RequestBody SourceInput input) {
         SourceView created = sources.create(AuthenticatedCaller.subject(), input);
-        return ResponseEntity.created(UriComponentsBuilder.fromPath("/api/sources/{id}")
-                        .buildAndExpand(created.id()).encode().toUri())
-                .eTag(created.contentHash())
-                .body(created);
+        return ConditionalHttpHeaders.created(
+                UriComponentsBuilder.fromPath("/api/sources/{id}")
+                        .buildAndExpand(created.id()).encode().toUri(),
+                created.contentHash(),
+                created);
     }
 
     @Verb("source.list")
@@ -60,7 +61,7 @@ class SourceController {
     @GetMapping("/sources/{id}")
     ResponseEntity<SourceView> get(@PathVariable("id") String id) {
         SourceView view = sources.get(id);
-        return ResponseEntity.ok().eTag(view.contentHash()).body(view);
+        return ConditionalHttpHeaders.ok(view.contentHash(), view);
     }
 
     @Verb("source.schema")
@@ -77,7 +78,7 @@ class SourceController {
             @RequestBody SourceInput input) {
         SourceView replaced = sources.replace(
                 AuthenticatedCaller.subject(), id, expectedHash(id, ifMatch), input);
-        return ResponseEntity.ok().eTag(replaced.contentHash()).body(replaced);
+        return ConditionalHttpHeaders.ok(replaced.contentHash(), replaced);
     }
 
     @Verb("source.delete")

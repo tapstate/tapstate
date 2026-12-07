@@ -82,6 +82,16 @@ class PerfReportTest(unittest.TestCase):
         self.row["snapshot_completion"] = {"status": "insufficient"}
         self.assertNotIn("completion_ms", {metric for metric, _, _ in report.source_metrics(self.row)})
 
+    def test_insufficient_formal_snapshot_evidence_blocks_automatic_regression(self):
+        case_id = "copy.snapshot.basic.standard"
+        entries = [{"case": {"id": case_id, "phase": "snapshot"}, "scale": "formal", "repeats": 3}]
+        rows = [{"case_id": case_id, "status": "completed", "mode": "snapshot"} for _ in range(2)]
+        verdicts = {case_id: {"metrics": [{"arm": "single", "metric": "completion_ms",
+                                           "status": "suspected-regression"}], "comparison": "suspected-regression"}}
+        coverage = report.snapshot_coverage(rows, entries, verdicts)[case_id]
+        self.assertFalse(coverage["comparable"])
+        self.assertFalse(coverage["automatic_verdict"])
+
     def test_duplicate_repeat_invalidates_observation(self):
         result = report.reconcile(self.manifest, [self.summary, self.summary], self.baseline)
         self.assertEqual("invalid", result["results"][0]["status"])

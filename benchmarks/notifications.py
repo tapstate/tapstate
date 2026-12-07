@@ -1,5 +1,6 @@
 """Derive performance notifications from a reconciled report and delivery receipts."""
 
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from html import escape
 import re
@@ -39,7 +40,7 @@ def workflow_problem(health):
     return None
 
 
-def signals(health):
+def signals(health, *, include_legacy_gaps=False):
     active, healthy = {}, set()
     report = health.get("report")
     problem = workflow_problem(health)
@@ -78,6 +79,23 @@ def signals(health):
             active[comparison_key(case_id, conditions[case_id], report["case_verdicts"][case_id], metric)] = {
                 "kind": "comparison", "case_id": case_id, "context": report["case_context"][case_id],
                 "metric": metric,
+            }
+    gaps = actions_report.primary_comparison_gaps(report, include_legacy=include_legacy_gaps)
+    for case_id, reasons in gaps.items():
+        active[f"comparison-gap:{case_id}"] = {
+            "kind": "comparison-gap", "case_id": case_id, "context": report["case_context"][case_id],
+            "reason": ", ".join(reasons),
+        }
+    for coverage in (report.get("snapshot_coverage", {}), report.get("cdc_coverage", {})):
+        for case_id, assessment in coverage.items():
+            if assessment["complete"]:
+                healthy.add(f"comparison-gap:{case_id}")
+    for case_id, assessment in report.get("cdc_coverage", {}).items():
+        if assessment["complete"] and assessment["status"] == "passed":
+            healthy.add(f"pressure-regression:{case_id}")
+        if assessment["status"] == "regression":
+            active[f"pressure-regression:{case_id}"] = {
+                "kind": "pressure-regression", "case_id": case_id, "context": report["case_context"][case_id],
             }
     return active, healthy
 
@@ -163,6 +181,34 @@ def card(health, updates, details_url):
                 comparison.append(f"{label} {coverage[key]} \u9879")
         lines.append("**\u6bd4\u8f83** " + " · ".join(comparison))
 
+        snapshots = report.get("snapshot_coverage", {})
+        if snapshots:
+            lines.append(f"**Snapshot** {sum(fact['comparable'] for fact in snapshots.values())}/{len(snapshots)}")
+        cdc = report.get("cdc_coverage", {})
+        if cdc:
+            counts = Counter(fact["status"] for fact in cdc.values())
+            lines.append(f"**CDC** {sum(fact['reference_matched'] for fact in cdc.values())}/{len(cdc)} references · "
+                         f"{sum(fact['complete'] for fact in cdc.values())}/{len(cdc)} complete · "
+                         f"{counts['passed']} passed · {counts['regression']} regressions · "
+                         f"{counts['pending-observation']} pending · {counts['insufficient-evidence']} insufficient")
+        eligible = actions_report.automatic_verdict_count(report)
+        lines.append(f"**Automatic primary regression assessment** {eligible}/{len(report['selected_ids'])}")
+        if not eligible:
+            lines.append("Regression assessment unavailable")
+        if updates:
+            kinds = ("comparison", "pressure-regression", "execution", "comparison-gap")
+            affected = {key: {item["case_id"] for item in updates if item["kind"] == key
+                              and not item.get("recovered")} for key in kinds}
+            if any(affected.values()):
+                labels = ("Suspected regressions", "CDC pressure regressions", "Failed cases", "Comparison gaps")
+                lines.append(" · ".join([f"{label} {len(affected[key])}" for key, label in zip(kinds, labels)]
+                                        + [f"Affected cases {len(set().union(*affected.values()))}"]))
+        for kind, label in (("comparison-gap", "Comparison gap"), ("pressure-regression", "CDC pressure regression")):
+            example = next((item for item in updates if item["kind"] == kind and not item.get("recovered")), None)
+            if example:
+                reason = f" · {short(example['reason'])}" if "reason" in example else ""
+                lines.append(f"**{label}** {example['case_id']}{reason}")
+
     problem = workflow_problem(health)
     if problem:
         lines.append(f"**\u6d41\u7a0b\u5f02\u5e38** {short(WORKFLOW_ANOMALIES.get(problem, problem))}")
@@ -184,7 +230,8 @@ def card(health, updates, details_url):
     recovered = [item for item in updates if item.get("recovered")]
     if recovered:
         summary = ["\u6d41\u7a0b"] if any(item["kind"] == "workflow" for item in recovered) else []
-        for kind, label in (("execution", "\u7528\u4f8b\u8fd0\u884c"), ("comparison", "\u7528\u4f8b\u6027\u80fd")):
+        for kind, label in (("execution", "\u7528\u4f8b\u8fd0\u884c"), ("comparison", "\u7528\u4f8b\u6027\u80fd"),
+                            ("comparison-gap", "Comparison gaps"), ("pressure-regression", "CDC pressure regressions")):
             cases = {item["case_id"] for item in recovered if item["kind"] == kind}
             if cases:
                 summary.append(f"{label} {len(cases)} \u9879")
