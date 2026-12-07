@@ -31,7 +31,6 @@ UNAVAILABLE = '\u6682\u65e0\u53ef\u7528\u7684\u7528\u4f8b\u7edf\u8ba1'
 CANCELLED = '\u6267\u884c\u5df2\u53d6\u6d88'
 TIMED_OUT = '\u6267\u884c\u8d85\u65f6'
 DETAILS = '\u67e5\u770b\u672c\u6b21\u6267\u884c'
-PREPARATION = '\u6d4b\u8bd5\u51c6\u5907\u5931\u8d25\uff0c\u7528\u4f8b\u672a\u5f00\u59cb'
 CATEGORIES = (('regression', REGRESSION), ('integration', INTEGRATION), ('connector', CONNECTOR))
 OUTCOMES = (('passed', PASSED), ('failed', FAILED), ('skipped', SKIPPED))
 JOB = re.compile(r'basic / (reactor-regression / test-shards|real-connectors / connector-witnesses) \(([\w-]+)\)')
@@ -63,7 +62,9 @@ def shard_reports(archive, connector):
     with zipfile.ZipFile(io.BytesIO(archive)) as reports:
         for entry in reports.infolist():
             match = re.search(r'(?:^|/)target/(surefire|failsafe)-reports/TEST-[^/]+\.xml$', entry.filename)
-            if not match:
+            # A connector failure upload uses e2e/target as its common archive root.
+            connector_fallback = connector and re.fullmatch(r'failsafe-reports/TEST-[^/]+\.xml', entry.filename)
+            if not match and not connector_fallback:
                 continue
             if entry.filename in seen or entry.file_size > REPORT_LIMIT:
                 complete = False
@@ -145,7 +146,7 @@ def markdown(content, **style):
     return {'tag': 'markdown', 'content': content, **style}
 
 
-def card(repo, result, terminal, counts, gaps, jobs):
+def card(repo, result, terminal, counts, gaps):
     passed = result['conclusion'] == 'success'
     title = DOT.join((TITLE, PASSED if passed else FAILED))
     slot = date.fromisoformat(result['batch_id'])
@@ -179,15 +180,7 @@ def card(repo, result, terminal, counts, gaps, jobs):
         if 'connector' in gaps:
             timing.append(CONNECTOR_PARTIAL)
     else:
-        preflight = any(job['name'] in ('basic / prepare', 'basic / maven-inputs / prepare-inputs')
-                        and job['conclusion'] == 'failure' for job in jobs)
-        entry_steps = ('Execute this full reactor shard', 'Run this exact connector witness shard')
-        no_entry = all(
-            any(step['name'] in entry_steps and step.get('conclusion') == 'skipped'
-                for step in job.get('steps', []))
-            for job in jobs if JOB.fullmatch(job['name']) and job['conclusion'] != 'skipped'
-        )
-        elements = [markdown(DOT.join((heading, PREPARATION if preflight and no_entry else UNAVAILABLE)))]
+        elements = [markdown(DOT.join((heading, UNAVAILABLE)))]
 
     elements.extend((markdown(DOT.join(timing), text_size='notation'), markdown(f'[{DETAILS}]({details})')))
     return {'schema': '2.0', 'config': {'width_mode': 'default', 'summary': {'content': title}},

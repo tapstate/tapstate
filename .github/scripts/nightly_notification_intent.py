@@ -114,7 +114,7 @@ def prepare_group(repo, message, terminal):
     run_id = result['run_id']
     jobs = batch.jobs(repo, run_id)
     counts, gaps = basic_card.collect(repo, run_id, jobs)
-    return with_group_card(message, basic_card.card(repo, result, terminal, counts, gaps, jobs))
+    return with_group_card(message, basic_card.card(repo, result, terminal, counts, gaps))
 
 
 def send_group(repo, message, sha, webhook):

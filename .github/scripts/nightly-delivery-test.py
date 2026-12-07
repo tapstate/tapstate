@@ -478,7 +478,7 @@ class BasicGroupCardTest(DeliveryFixture):
         self.assertEqual({'integration': {'failed': 2, 'skipped': 1, 'passed': 1}, 'connector': {'passed': 1}}, counts)
         self.assertEqual({'reactor-regression'}, gaps)
         result = dict(self.results['basic'], conclusion='failure')
-        card = basic_card.card('o/r', result, self.terminal(), counts, gaps, jobs)
+        card = basic_card.card('o/r', result, self.terminal(), counts, gaps)
         headline, table, timing, link = card['body']['elements']
         self.assertEqual('red', card['header']['template'])
         self.assertIn('Tapstate Nightly', card['header']['title']['content'])
@@ -501,9 +501,9 @@ class BasicGroupCardTest(DeliveryFixture):
 
     def test_unreserved_card_is_deferred_until_sender_fixes_the_payload(self):
         group = self.planned()[0]
-        temporary = basic_card.card('o/r', group['results']['basic'], self.terminal(), {}, set(), [])
+        temporary = basic_card.card('o/r', group['results']['basic'], self.terminal(), {}, set())
         counts = {'regression': Counter(passed=7)}
-        original = basic_card.card('o/r', group['results']['basic'], self.terminal(), counts, set(), [])
+        original = basic_card.card('o/r', group['results']['basic'], self.terminal(), counts, set())
         candidate = notifier.with_group_card(group, temporary)
         reserved = notifier.with_group_card(group, original)
         record = {'card': original, 'run_id': 3, 'text_sha256': reserved['text_sha256']}
@@ -524,7 +524,7 @@ class BasicGroupCardTest(DeliveryFixture):
 
     def test_card_history_continues_past_the_first_page_and_rejects_missing_cursor(self):
         group = self.planned()[0]
-        card = basic_card.card('o/r', group['results']['basic'], self.terminal(), {}, set(), [])
+        card = basic_card.card('o/r', group['results']['basic'], self.terminal(), {}, set())
         group = notifier.with_group_card(group, card)
         found = {'message_id': 'om_old', 'chat_id': 'oc_group',
                  'msg_type': 'interactive', 'content': group['text']}
@@ -540,7 +540,7 @@ class BasicGroupCardTest(DeliveryFixture):
 
     def test_card_readback_uses_chat_history_when_the_card_is_not_searchable(self):
         group = self.planned()[0]
-        card = basic_card.card('o/r', group['results']['basic'], self.terminal(), {}, set(), [])
+        card = basic_card.card('o/r', group['results']['basic'], self.terminal(), {}, set())
         group = notifier.with_group_card(group, card)
         found = {'message_id': 'om_group', 'chat_id': 'oc_group',
                  'msg_type': 'interactive', 'content': group['text']}
@@ -557,7 +557,7 @@ class BasicGroupCardTest(DeliveryFixture):
                   'integration': {'passed': 136, 'failed': 0, 'skipped': 51},
                   'connector': {'passed': 80, 'failed': 0, 'skipped': 0}}
         card = basic_card.card('o/r', self.results['basic'], self.terminal(),
-                               {kind: Counter(cases) for kind, cases in counts.items()}, set(), [])
+                               {kind: Counter(cases) for kind, cases in counts.items()}, set())
         headline, table, timing, _ = card['body']['elements']
         self.assertEqual('green', card['header']['template'])
         self.assertIn(f'{basic_card.PASSED} **16,180**', headline['content'])
@@ -572,12 +572,44 @@ class BasicGroupCardTest(DeliveryFixture):
                                     f'| {basic_card.CONNECTOR} | 80 | 0 | 0 |'))
         self.assertIn(expected_table, basic_card.readback_text(card))
 
-    def test_known_preflight_without_tests_does_not_publish_zero_counts(self):
-        jobs = [{'name': 'basic / maven-inputs / prepare-inputs', 'conclusion': 'failure'}]
+    def test_missing_reports_after_basic_starts_do_not_publish_zero_counts(self):
         result = dict(self.results['basic'], conclusion='failure')
-        card = basic_card.card('o/r', result, self.terminal(), {}, {'reactor-regression', 'connector'}, jobs)
-        self.assertIn(basic_card.PREPARATION, card['body']['elements'][0]['content'])
+        card = basic_card.card('o/r', result, self.terminal(), {}, {'reactor-regression', 'connector'})
+        self.assertIn(basic_card.UNAVAILABLE, card['body']['elements'][0]['content'])
         self.assertNotIn('table', {item['tag'] for item in card['body']['elements']})
+
+    def test_failed_preparation_without_test_entry_does_not_plan_a_group_card(self):
+        sha, slot = self.context['tested_sha'], self.context['batch_id']
+        repo = {'id': 1, 'default_branch': 'main', 'full_name': 'o/r'}
+        run = {'id': 3, 'path': notifier.batch.WORKFLOW, 'head_branch': 'main', 'run_attempt': 1,
+               'head_repository': {'id': 1}, 'event': 'workflow_dispatch', 'actor': {'login': 'github-actions[bot]'},
+               'display_title': notifier.batch.title(slot, 1, 'both', sha)}
+        jobs = [{'name': name, 'status': 'completed', 'conclusion': verdict} for name, verdict in (
+            ('basic / maven-inputs / prepare-inputs', 'failure'),
+            ('basic / reactor-regression / test-shards (app-2)', 'skipped'),
+            ('basic / real-connectors / connector-witnesses (shard-1)', 'skipped'),
+            ('basic / verify-full-basic', 'failure'),
+        )]
+        event = {'repository': repo, 'inputs': {'daily-slot': slot, 'generation': '1', 'scope': 'both'}}
+        with patch.object(notifier.chain, 'api', return_value=run), \
+                patch.object(notifier.batch, 'record', return_value=({'run': 3}, sha)), \
+                patch.object(notifier.batch, 'jobs', return_value=jobs) as read_jobs, \
+                patch.object(notifier, 'prepare_group') as prepare:
+            self.assertEqual([], notifier.message_plan('o/r', event, 3, sha, 'basic', self.destinations))
+        read_jobs.assert_called_once_with('o/r', 3)
+        prepare.assert_not_called()
+
+    def test_connector_failure_archive_counts_reports_at_the_upload_common_root(self):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as reports:
+            reports.writestr('failsafe-reports/TEST-Connector.xml',
+                             '<testsuite tests="1"><testcase><failure/></testcase></testsuite>')
+        counts, complete = basic_card.shard_reports(archive.getvalue(), connector=True)
+        self.assertEqual({'connector': {'failed': 1}}, counts)
+        self.assertTrue(complete)
+        counts, complete = basic_card.shard_reports(archive.getvalue(), connector=False)
+        self.assertEqual({}, counts)
+        self.assertFalse(complete)
 
     def test_retry_uses_exact_card_after_reports_disappear_and_keeps_legacy_receipts(self):
         group = self.planned()[0]
