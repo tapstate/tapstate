@@ -91,7 +91,8 @@ class CloudProductOutcomesTest {
         var time = Instant.now().minusSeconds(1).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
         try (var outcomes = CloudProductOutcomes.loopbackFixture(CloudRuntimeSettings.resolve(settings), 256, Clock.systemUTC())) {
             for (var outcome : ConnectionTestResult.Outcome.values()) {
-                outcomes.connection(new ConnectionTestResult("private-source", "private-custom-connector",
+                String connector = outcome == ConnectionTestResult.Outcome.PASSED ? "mongodb-atlas" : "private-custom-connector";
+                outcomes.connection(new ConnectionTestResult("private-source", connector,
                         outcome, List.of(), time.toEpochMilli()));
             }
             outcomes.created();
@@ -111,7 +112,13 @@ class CloudProductOutcomesTest {
                 assertThat(wire).isNotNull().doesNotContain("private-", "test-token", settings.getClusterId());
                 var body = json.readTree(wire);
                 assertThat(body.path("type").asText()).isEqualTo("cluster.product." + event);
-                if (event.startsWith("data_source")) assertThat(body.at("/payload/source_type").asText()).isEqualTo("other");
+                if (event.equals("data_source_connection_success")) {
+                    assertThat(body.at("/payload/source_type").asText()).isEqualTo("mongodb");
+                    assertThat(body.at("/payload/connector_type").asText()).isEqualTo("mongodb-atlas");
+                } else if (event.equals("data_source_connection_failed")) {
+                    assertThat(body.at("/payload/source_type").asText()).isEqualTo("other");
+                    assertThat(body.at("/payload/connector_type").asText()).isEqualTo("other");
+                }
                 if (!event.equals("pipeline_created")) {
                     assertThat(Instant.parse(body.path("occurredAt").asText())).isEqualTo(time);
                 }

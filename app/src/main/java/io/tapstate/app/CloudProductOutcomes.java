@@ -74,15 +74,22 @@ final class CloudProductOutcomes implements AutoCloseable {
     void connection(ConnectionTestResult result) {
         String event = result.outcome() == ConnectionTestResult.Outcome.PASSED
                 ? "data_source_connection_success" : "data_source_connection_failed";
-        String type = switch (result.connectorId().toLowerCase(Locale.ROOT)) {
-            case "mongodb", "mongodb-atlas" -> "mongodb";
+        String connectorId = result.connectorId().toLowerCase(Locale.ROOT);
+        String connector = switch (connectorId) {
             case "postgres", "postgresql" -> "postgresql";
             case "mssql", "sqlserver" -> "sqlserver";
-            case "oracle" -> "oracle";
-            case "mysql" -> "mysql";
+            case "mongodb", "mongodb-atlas", "oracle", "mysql", "aws-rds-mysql", "mysql-pxc", "db2", "db2i", "dummy" -> connectorId;
             default -> "other";
         };
-        submit(event, UUID.randomUUID().toString(), Instant.ofEpochMilli(result.testedAt()), Map.of("source_type", type), null);
+        String source = switch (connector) {
+            case "mongodb-atlas" -> "mongodb";
+            case "aws-rds-mysql", "mysql-pxc" -> "mysql";
+            case "db2i" -> "db2";
+            case "dummy" -> "other";
+            default -> connector;
+        };
+        submit(event, UUID.randomUUID().toString(), Instant.ofEpochMilli(result.testedAt()),
+                Map.of("source_type", source, "connector_type", connector), null);
     }
 
     void created() {
