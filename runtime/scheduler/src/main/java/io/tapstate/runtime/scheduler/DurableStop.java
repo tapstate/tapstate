@@ -54,7 +54,7 @@ final class DurableStop {
         boolean replacing = target == PipelineState.RUNNING && (retained != null || continuation != null
                 || actual == PipelineState.PAUSED && actuator.requiresResumeTeardown(id)
                 || rebuild && (actual != PipelineState.RUNNING || rebuildOwed));
-        if (retained == null && !replacing && (!stopping || actual == PipelineState.STOPPED && !command.purgeState())) {
+        if (retained == null && !replacing && !stopping) {
             return null;
         }
 

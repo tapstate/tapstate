@@ -28,6 +28,7 @@ import org.bson.Document;
 
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.CachePreparation;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelinePreparation;
 import io.tapstate.spi.store.PipelineStateMapping;
 import java.util.Arrays;
@@ -1735,7 +1736,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         requireOpen();
         if (MongoValidationClaimObservation.lacksSnapshotRead(connection.client())) return RetainedStart.FALLBACK;
         var store = new MongoPipelineIntentStore(connection.client(), connection.database(), clusterId, bindings);
-        return ((MongoPipelineIntentStore) store.guardedBy(() -> { requireOpen(); active.run(); }))
+        return store.guardedBy(() -> { requireOpen(); active.run(); })
                 .commitRetainedStart(scope, expected, desired, inputs, artifacts, verifyRetainedSources);
     }
 
@@ -1783,6 +1784,15 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     }
 
     public io.tapstate.spi.store.PipelineIntentStore intents() {
+        return pipelineIntentStore();
+    }
+
+    /** A retained Stop completion permit requires a claimed convergence pass. */
+    public Optional<PipelineIntentSnapshot> loadForStoppedRecheck(String pipelineId) {
+        return pipelineIntentStore().loadForStoppedRecheck(pipelineId);
+    }
+
+    private MongoPipelineIntentStore pipelineIntentStore() {
         requireOpen();
         return new MongoPipelineIntentStore(connection.client(), connection.database(), clusterId, bindings,
                 (MongoRequiredNoteStore) requiredNotes).guardedBy(this::requireOpen);

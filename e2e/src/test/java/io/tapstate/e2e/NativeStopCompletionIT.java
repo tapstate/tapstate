@@ -11,11 +11,14 @@ import com.sun.jdi.VirtualMachine;
 import com.sun.jdi.event.BreakpointEvent;
 import com.sun.jdi.event.EventSet;
 import com.sun.jdi.request.EventRequest;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.common.IoErrorDefinitions;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.spi.store.StopReservation.StopPermit;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
@@ -69,6 +72,8 @@ class NativeStopCompletionIT {
 
     @Test void deleteWaitsForStopRecoveryAfterTheCheckpointCommits(@TempDir Path directory) throws Exception {
         try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage);
+                var configuration = MongoConfigurationDomain.openExisting(
+                        new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)));
                 var config = MongoClients.create(storage.configurationUri()); var cache = MongoClients.create(storage.cacheUri())) {
             var running = RunningPipeline.started(server, directory, storage);
             var control = running.control();
@@ -79,8 +84,10 @@ class NativeStopCompletionIT {
             var intents = SystemCollections.PIPELINE_INTENTS.on(configDb);
             var checkpoints = SystemCollections.CACHE_PIPELINE_STATE.on(cache.getDatabase(storage.cacheDatabase()));
             var key = new Document("_id", pipeline);
+            var intentStore = configuration.intents();
             assertThat(server.stopPublishingObservations()).isOne();
 
+            StopPermit originalPermit;
             try (var interrupted = server.interruptStopBeforePermitRelease()) {
                 control.stop(pipeline, false);
                 assertThat(server.publishObservationsOnce()).isOne();
@@ -89,6 +96,8 @@ class NativeStopCompletionIT {
                                 && intents.find(key).first().containsKey("stopCompletionPermit"),
                         () -> String.valueOf(checkpoints.find(key).first()));
 
+                originalPermit = intentStore.stopCompletionPermit(intentStore.loadForActuation(pipeline).orElseThrow())
+                        .orElseThrow();
                 var refusal = control.sourceRequest("DELETE", "/api/artifacts/" + pipeline, null,
                         "\"" + artifact.contentHash() + "\"", 500);
                 var error = (Map<?, ?>) JsonReader.parse(refusal.body());
@@ -102,6 +111,22 @@ class NativeStopCompletionIT {
                     () -> !intents.find(key).first().containsKey("stopCompletionPermit")
                             && !checkpoints.find(key).first().containsKey("stopReservation"),
                     () -> String.valueOf(checkpoints.find(key).first()));
+            server.awaitStopWorkerIdle(pipeline);
+            server.awaitObservationWorkersIdle();
+
+            var stopped = checkpoints.find(key).first();
+            var originalIntent = intentStore.loadForActuation(pipeline).orElseThrow();
+            assertThat(intentStore.acquireStopCompletion(originalIntent, originalPermit))
+                    .as("a delayed grant for the already retired reservation").isTrue();
+            var refusal = control.sourceRequest("DELETE", "/api/artifacts/" + pipeline, null,
+                    "\"" + artifact.contentHash() + "\"", 500);
+            assertThat(((Map<?, ?>) JsonReader.parse(refusal.body())).get("code"))
+                    .isEqualTo(IoErrorDefinitions.PIPELINE_INTENT_FENCED.code());
+
+            assertThat(server.publishObservationsOnce()).isOne();
+            server.awaitStopWorkerIdle(pipeline);
+            assertThat(intentStore.stopCompletionPermit(originalIntent)).as("the delayed CONFIG permit").isEmpty();
+            assertThat(checkpoints.find(key).first()).isEqualTo(stopped);
             control.deleteArtifact(pipeline, artifact.contentHash());
             assertThat(control.artifact(pipeline)).isEmpty();
         }

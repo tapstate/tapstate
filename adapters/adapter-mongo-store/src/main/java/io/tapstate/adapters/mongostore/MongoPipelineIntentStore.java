@@ -85,7 +85,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         this.requireActive = requireActive;
         this.notes = notes;
     }
-    @Override public PipelineIntentStore guardedBy(Runnable additional) {
+    @Override public MongoPipelineIntentStore guardedBy(Runnable additional) {
         Objects.requireNonNull(additional, "requireActive");
         return new MongoPipelineIntentStore(client, client.getDatabase(intents.getNamespace().getDatabaseName()), clusterId, bindings, notes,
                 () -> { requireActive.run(); additional.run(); });
@@ -143,7 +143,12 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         if(current.deleted() || !current.scope().equals(scope) || current.desired().targetState()!=PipelineState.STOPPED || current.desired().purgeState())throw fenced();
     }
     @Override public Optional<PipelineIntentSnapshot> loadForActuation(String pipelineId) {
-        return actuation(pipelineId, false).map(ActuationReading::intent);
+        return Optional.ofNullable(actuation(pipelineId, false).reading()).map(ActuationReading::intent);
+    }
+
+    Optional<PipelineIntentSnapshot> loadForStoppedRecheck(String pipelineId) {
+        var attempt = actuation(pipelineId, false);
+        return attempt.hasStopPermit() ? Optional.empty() : Optional.ofNullable(attempt.reading()).map(ActuationReading::intent);
     }
 
     @Override public Optional<StopPermit> stopCompletionPermit(PipelineIntentSnapshot original) {
@@ -202,15 +207,15 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     @Override public Optional<ActuationReading> readForActuation(String pipelineId) {
-        return actuation(pipelineId, true);
+        return Optional.ofNullable(actuation(pipelineId, true).reading());
     }
 
-    private record ActuationAttempt(ActuationReading reading, boolean needsTransaction) {
-        private static final ActuationAttempt ABSENT = new ActuationAttempt(null, false);
-        private static final ActuationAttempt NEEDS_TRANSACTION = new ActuationAttempt(null, true);
+    private record ActuationAttempt(ActuationReading reading, boolean needsTransaction, boolean hasStopPermit) {
+        private static final ActuationAttempt ABSENT = new ActuationAttempt(null, false, false);
+        private static final ActuationAttempt NEEDS_TRANSACTION = new ActuationAttempt(null, true, false);
     }
 
-    private Optional<ActuationReading> actuation(String pipelineId, boolean readVersion) {
+    private ActuationAttempt actuation(String pipelineId, boolean readVersion) {
         requireId(pipelineId);
         var result = readSnapshot(session -> bindings.supportsActuationBatch()
                 ? batchActuation(session, pipelineId, readVersion)
@@ -219,7 +224,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             // Shared recovery reads the complete current actuation state again in its CONFIG transaction.
             result = transaction(session -> unbatchedActuation(session, pipelineId, readVersion));
         }
-        return Optional.ofNullable(result.reading());
+        return result;
     }
 
     private ActuationAttempt unbatchedActuation(ClientSession session, String pipelineId, boolean readVersion) {
@@ -292,7 +297,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         var shared = MongoPipelineSharedRecoveryFacts.read(mapping);
         var revision = facts.version() == null ? java.util.OptionalLong.empty()
                 : java.util.OptionalLong.of(ConfigurationVersion.revision(facts.version()));
-        var attempt = new ActuationAttempt(new ActuationReading(snapshot, revision), false);
+        var attempt = new ActuationAttempt(new ActuationReading(snapshot, revision), false,
+                row.containsKey(MongoStopReservation.PERMIT));
         if (shared.isPresent()) {
             if (snapshot.desired().targetState() == PipelineState.STOPPED && !snapshot.desired().purgeState()) return attempt;
             if (!session.hasActiveTransaction()) return ActuationAttempt.NEEDS_TRANSACTION;
