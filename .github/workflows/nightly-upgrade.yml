@@ -12,11 +12,8 @@
 # carrying the risk by default. See the trigger block for why the alternative is no evidence at all
 # until after the merge.
 #
-# The rollback witness needs a binary that already shipped with the migration gate but predates the
-# changesets under test. The first such release is 0.5.0; its published image carries the exact jar
-# an operator could roll back to. The forward-upgrade witness starts the last pre-migration image,
-# 0.4.5, so its store really has no recorded migration version. These are historical boundaries,
-# rather than floating "latest" releases: later releases cannot stand in for either side of them.
+# The lane pins a released native OP installation for continued delivery, a real
+# legacy store for safe refusal, and an older native binary for the CONFIG v4 rollback boundary.
 #
 # Which classes run is derived from the source rather than listed here. A witness asks for this lane
 # by calling the lane gate, and this reads those calls back. A hand-maintained list fails open: the
@@ -85,56 +82,20 @@ jobs:
           echo "classes=$classes" >> "$GITHUB_OUTPUT"
           echo "running: $classes"
 
-      - name: the published binary with the migration gate
-        id: old-binary
-        run: |
-          set -euo pipefail
-          image=ghcr.io/tapstate/tapstate:0.5.0
-          docker pull "$image"
-          container="$(docker create "$image")"
-          trap 'docker rm "$container" >/dev/null' EXIT
-          jar="$RUNNER_TEMP/tapstate-0.5.0.jar"
-          docker cp "$container:/opt/tapstate/tapstate.jar" "$jar"
-          test -s "$jar"
-          echo "jar=$jar" >> "$GITHUB_OUTPUT"
-
       - name: run them against a published release
         run: >
           mvn -B -pl e2e -am verify
           -Dapi.version=1.44
           -Dtapstate.e2e.upgrade-lane=true
-          -Dtapstate.e2e.old-binary-jar=${{ steps.old-binary.outputs.jar }}
           -Dtest=ZzzNoSuchSurefireSelector -Dsurefire.failIfNoSpecifiedTests=false
           -Dit.test=${{ steps.witnesses.outputs.classes }}
           -Dfailsafe.failIfNoSpecifiedTests=false
 
-      - name: every witness the lane named actually ran
-        # The gate skips when the lane did not ask, and a skipped class still writes a report. So the
-        # reports are read for what they say rather than counted: a class that reports no tests run is
-        # a witness that was named, was gated out anyway, and would otherwise leave this lane green
-        # having proven nothing.
+      - name: require every upgrade witness to pass
         if: always()
-        run: |
-          set -euo pipefail
-          status=0
-          IFS=',' read -ra named <<< "${{ steps.witnesses.outputs.classes }}"
-          for class in "${named[@]}"; do
-            report="e2e/target/failsafe-reports/io.tapstate.e2e.$class.txt"
-            if [ ! -f "$report" ]; then
-              echo "$class: no report at all, so it never ran" >&2
-              status=1
-              continue
-            fi
-            line="$(grep -m1 'Tests run:' "$report" || true)"
-            case "$line" in
-              *"Tests run: 0"*|"")
-                echo "$class: $line -- named by this lane and did not run" >&2
-                status=1
-                ;;
-              *) echo "$class: $line" ;;
-            esac
-          done
-          exit "$status"
+        env:
+          WITNESSES: ${{ steps.witnesses.outputs.classes }}
+        run: python3 .github/scripts/check-upgrade-witnesses.py e2e/target/failsafe-reports
 
       - name: the scene where a witness failed
         if: failure()
@@ -147,6 +108,7 @@ jobs:
           # temporary directory the run throws away. Read once with nothing here, this lane costs a
           # local reproduction to learn anything from.
           path: |
+            e2e/target/failsafe-reports/
             e2e/target/failure-scenes/
             /tmp/tapstate-e2e-server*/server.out
           if-no-files-found: ignore
