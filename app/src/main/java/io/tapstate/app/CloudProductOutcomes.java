@@ -3,6 +3,8 @@ package io.tapstate.app;
 import io.tapstate.cloud.sdk.ApiException;
 import io.tapstate.cloud.sdk.api.C2ClusterEventsApi;
 import io.tapstate.cloud.sdk.model.ClusterEventRequest;
+import io.tapstate.core.common.ConnectorErrorDefinitions;
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.spi.store.ConnectionTestResult;
 import io.tapstate.spi.store.PipelineIntentScope;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
@@ -15,6 +17,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Locale;
 import java.util.concurrent.ExecutionException;
@@ -72,8 +75,8 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     void connection(ConnectionTestResult result) {
-        String event = result.outcome() == ConnectionTestResult.Outcome.PASSED
-                ? "data_source_connection_success" : "data_source_connection_failed";
+        boolean passed = result.outcome() == ConnectionTestResult.Outcome.PASSED;
+        String event = passed ? "data_source_connection_success" : "data_source_connection_failed";
         String connectorId = result.connectorId().toLowerCase(Locale.ROOT);
         String connector = switch (connectorId) {
             case "postgres", "postgresql" -> "postgresql";
@@ -88,12 +91,26 @@ final class CloudProductOutcomes implements AutoCloseable {
             case "dummy" -> "other";
             default -> connector;
         };
-        submit(event, UUID.randomUUID().toString(), Instant.ofEpochMilli(result.testedAt()),
-                Map.of("source_type", source, "connector_type", connector), null);
+        var parameters = new LinkedHashMap<String, Object>();
+        parameters.put("source_type", source);
+        parameters.put("connector_type", connector);
+        if (!passed) {
+            parameters.put("error_code", ConnectorErrorDefinitions.TEST_FAILED.code());
+            parameters.put("failure_stage", "connection_check");
+        }
+        submit(event, UUID.randomUUID().toString(), Instant.ofEpochMilli(result.testedAt()), parameters, null);
     }
 
-    void created() {
-        submit("pipeline_created", UUID.randomUUID().toString(), Instant.now(), Map.of(), null);
+    void created(PipelineResource pipeline) {
+        String type = "draft";
+        if (pipeline.view() != null && pipeline.serve() != null) {
+            type = "view_and_serve";
+        } else if (pipeline.view() != null) {
+            type = "view";
+        } else if (pipeline.serve() != null) {
+            type = "serve";
+        }
+        submit("pipeline_created", UUID.randomUUID().toString(), clock.instant(), Map.of("pipeline_type", type), null);
     }
 
     PipelineOutcomeReceipts pipelineReceipts() {

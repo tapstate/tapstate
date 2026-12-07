@@ -93,12 +93,16 @@ class ApplyServiceTest {
 
     @Test
     void countsOnlyNewlyCommittedPipelinesAcrossRepeatedWorkspaceApplies() {
-        var creations = new AtomicInteger();
-        service.onPipelineCreated(creations::incrementAndGet);
+        var creations = new ArrayList<PipelineResource>();
+        service.onPipelineCreatedWithDefinition(creations::add);
         var batch = nestBatch(null);
         service.apply("author", batch);
         service.apply("author", batch);
-        assertThat(creations).hasValue(1);
+        assertThat(creations).singleElement().satisfies(pipeline -> {
+            assertThat(pipeline.id()).isEqualTo("nested_orders");
+            assertThat(pipeline.serve()).isNotNull();
+            assertThat(pipeline.view()).isNull();
+        });
     }
 
     @Test

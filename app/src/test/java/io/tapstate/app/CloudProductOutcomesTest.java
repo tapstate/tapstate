@@ -4,8 +4,13 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hazelcast.core.HazelcastInstance;
 import com.sun.net.httpserver.HttpServer;
+import io.tapstate.core.common.ConnectorErrorDefinitions;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.ViewBlock;
 import io.tapstate.runtime.scheduler.ScopedPipelineStateStore;
 import io.tapstate.spi.store.ConnectionTestResult;
 import io.tapstate.spi.store.PipelineStoreViews;
@@ -38,6 +43,10 @@ import static org.mockito.Mockito.when;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class CloudProductOutcomesTest {
+    private static final PipelineResource PIPELINE = new PipelineResource("private-pipeline", null,
+            List.of(SourceRef.bare("private-source")), null,
+            new ViewBlock.Inline("private-view", FromRef.literal("private-source"), "id", null), null, null, null);
+
     @ParameterizedTest
     @CsvSource({"127.0.0.1,false", "localhost,false", "control-plane.invalid,false",
             "localhost,true", "control-plane.invalid,true"})
@@ -57,7 +66,7 @@ class CloudProductOutcomesTest {
         when(settings.token()).thenThrow(new AssertionError("unexpected credential lookup"));
         try (var outcomes = fixture ? CloudProductOutcomes.loopbackFixture(settings, 8, Clock.systemUTC())
                 : new CloudProductOutcomes(settings)) {
-            outcomes.created();
+            outcomes.created(PIPELINE);
         } finally { server.stop(0); }
         verify(settings, never()).token();
         verify(settings, never()).clusterId();
@@ -95,7 +104,7 @@ class CloudProductOutcomesTest {
                 outcomes.connection(new ConnectionTestResult("private-source", connector,
                         outcome, List.of(), time.toEpochMilli()));
             }
-            outcomes.created();
+            outcomes.created(PIPELINE);
             var scope = new PipelineIntentScope(settings.getClusterId(), 1, "cache", "private-pipeline", 1);
             var receipts = outcomes.pipelineReceipts();
             receipts.activate(scope, time);
@@ -112,12 +121,18 @@ class CloudProductOutcomesTest {
                 assertThat(wire).isNotNull().doesNotContain("private-", "test-token", settings.getClusterId());
                 var body = json.readTree(wire);
                 assertThat(body.path("type").asText()).isEqualTo("cluster.product." + event);
+                if (event.equals("pipeline_created")) {
+                    assertThat(body.at("/payload/pipeline_type").asText()).isEqualTo("view");
+                }
                 if (event.equals("data_source_connection_success")) {
                     assertThat(body.at("/payload/source_type").asText()).isEqualTo("mongodb");
                     assertThat(body.at("/payload/connector_type").asText()).isEqualTo("mongodb-atlas");
+                    assertThat(body.at("/payload/error_code").isMissingNode()).isTrue();
                 } else if (event.equals("data_source_connection_failed")) {
                     assertThat(body.at("/payload/source_type").asText()).isEqualTo("other");
                     assertThat(body.at("/payload/connector_type").asText()).isEqualTo("other");
+                    assertThat(body.at("/payload/error_code").asText()).isEqualTo(ConnectorErrorDefinitions.TEST_FAILED.code());
+                    assertThat(body.at("/payload/failure_stage").asText()).isEqualTo("connection_check");
                 }
                 if (!event.equals("pipeline_created")) {
                     assertThat(Instant.parse(body.path("occurredAt").asText())).isEqualTo(time);
@@ -157,7 +172,7 @@ class CloudProductOutcomesTest {
         log.addAppender(captured);
         try {
             try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 2, Clock.systemUTC())) {
-                if (event.equals("pipeline_created")) outcomes.created();
+                if (event.equals("pipeline_created")) outcomes.created(PIPELINE);
                 else outcomes.connection(new ConnectionTestResult("source", "mongodb",
                         event.endsWith("success") ? ConnectionTestResult.Outcome.PASSED : ConnectionTestResult.Outcome.FAILED,
                         List.of(), Instant.now().toEpochMilli()));
@@ -204,10 +219,10 @@ class CloudProductOutcomesTest {
             });
             var settings = CloudRuntimeSettings.resolve(start(server));
             try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 8, Clock.systemUTC())) {
-                outcomes.created();
+                outcomes.created(PIPELINE);
                 assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
                 int queued = recover ? 1 : 8;
-                for (int i = 0; i < queued; i++) outcomes.created();
+                for (int i = 0; i < queued; i++) outcomes.created(PIPELINE);
                 var closer = Thread.startVirtualThread(outcomes::close);
                 assertThat(closer.join(Duration.ofSeconds(10))).as("sender must fit within container grace").isTrue();
                 var keys = requests.stream().map(body -> body.path("dedupeKey").asText()).toList();
@@ -251,10 +266,10 @@ class CloudProductOutcomesTest {
         captured.start();
         log.addAppender(captured);
         try (var outcomes = CloudProductOutcomes.loopbackFixture(CloudRuntimeSettings.resolve(start(server)), 1, Clock.systemUTC())) {
-            outcomes.created();
+            outcomes.created(PIPELINE);
             assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
-            outcomes.created();
-            outcomes.created();
+            outcomes.created(PIPELINE);
+            outcomes.created(PIPELINE);
             assertThat(captured.list).extracting(ch.qos.logback.classic.spi.ILoggingEvent::getFormattedMessage)
                     .contains("Cloud product outcome queue rejected (1 total, latest event pipeline_created)");
             var interruptedAfterClose = new AtomicBoolean();
@@ -402,7 +417,7 @@ class CloudProductOutcomesTest {
 
     private static void awaitSender(CloudProductOutcomes outcomes, Semaphore processed) throws InterruptedException {
         // The single sender handles this marker after it finishes any delivery triggered by the read.
-        outcomes.created();
+        outcomes.created(PIPELINE);
         assertThat(processed.tryAcquire(5, TimeUnit.SECONDS)).isTrue();
     }
 

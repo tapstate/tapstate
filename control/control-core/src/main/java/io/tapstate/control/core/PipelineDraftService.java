@@ -374,7 +374,7 @@ public final class PipelineDraftService {
         var written = store.publishWithGeneration(publication);
         PipelineDraftMutation outcome = written.mutation();
         if (validation != null && outcome == PipelineDraftMutation.PUBLISHED && publication.expectedArtifactHash() == null) {
-            validation.publishedNewPipeline();
+            validation.publishedNewPipeline(artifact);
         }
         List<ValidationDiagnostic> warnings = outcome == PipelineDraftMutation.PUBLISHED && planned != null
                 ? validation.refreshPublishedPipeline(pipelineId, planned.inputs(), written.stateGeneration()) : List.of();

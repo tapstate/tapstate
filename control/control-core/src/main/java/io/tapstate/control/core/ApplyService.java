@@ -40,6 +40,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -114,7 +115,7 @@ public final class ApplyService {
     private final DeploymentProfile deploymentProfile;
     private final DslParser parser = new DslParser();
     private final CanonicalWriter writer = new CanonicalWriter();
-    private Runnable pipelineCreated = () -> {};
+    private Consumer<PipelineResource> pipelineCreated = ignored -> {};
     private static final Set<String> SOURCE_PATCH_FIELDS = Set.of(
             "metadata", "config", "mode", "tables", "srs", "execution", "experimental");
     private static final String PRE_IMAGE = "preImage";
@@ -635,7 +636,7 @@ public final class ApplyService {
                 List.of(new AuditContext(principal, prepared.id(), expectedContentHash)),
                 () -> store.writeAll(List.of(write)));
         if (outcome.appliedSuccessfully() && intent == ArtifactWrite.Intent.CREATE_ONLY
-                && prepared.resource() instanceof PipelineResource) pipelineCreated.run();
+                && prepared.resource() instanceof PipelineResource pipeline) pipelineCreated.accept(pipeline);
         return new ArtifactWriteResult(prepared, outcome);
     }
 
@@ -761,11 +762,16 @@ public final class ApplyService {
         }
     }
 
-    void publishedNewPipeline() {
-        pipelineCreated.run();
+    void publishedNewPipeline(PipelineResource pipeline) {
+        pipelineCreated.accept(pipeline);
     }
 
     public ApplyService onPipelineCreated(Runnable listener) {
+        Objects.requireNonNull(listener);
+        return onPipelineCreatedWithDefinition(ignored -> listener.run());
+    }
+
+    public ApplyService onPipelineCreatedWithDefinition(Consumer<PipelineResource> listener) {
         pipelineCreated = Objects.requireNonNull(listener);
         return this;
     }
@@ -852,9 +858,10 @@ public final class ApplyService {
             }
             return new ApplyResult(outcomes, plan.warnings());
         });
-        for (var outcome : result.outcomes()) {
-            if ("pipeline".equals(outcome.kind()) && outcome.change() == ArtifactOutcome.Change.CREATED) {
-                pipelineCreated.run();
+        for (int index = 0; index < result.outcomes().size(); index++) {
+            if (result.outcomes().get(index).change() == ArtifactOutcome.Change.CREATED
+                    && plan.artifacts().get(index).resource() instanceof PipelineResource pipeline) {
+                pipelineCreated.accept(pipeline);
             }
         }
         // Every pipeline in the batch, whether or not this apply wrote it. An unchanged pipeline is
