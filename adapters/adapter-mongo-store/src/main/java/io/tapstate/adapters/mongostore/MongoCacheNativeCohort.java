@@ -96,6 +96,23 @@ final class MongoCacheNativeCohort {
                 .append("publisher", WorkloadClaimDocuments.stored(publisher))
                 .append("content", content).append("hash", hash(content)));
         replaceRegistry(session, ownRow, next);
+        if (!MongoCacheClusterHistory.bootstrapReady(profile) && meetsBootstrapMinimum(profile, tuples.size())) {
+            var nodes = tuples.stream().map(member -> member.getString("node"))
+                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
+            if (qualify(session, profile, committed.revision(), publisher, nodes)) {
+                new MongoCacheClusterHistory(database).recordBootstrapReady(session, profile);
+            }
+        }
+    }
+
+    private static boolean meetsBootstrapMinimum(Document profile, int members) {
+        var inputs = profile.get("inputs", Document.class);
+        try {
+            int minimum = "SINGLE".equals(inputs.get("deployment")) ? 1 : Integer.parseInt(inputs.getString("bootstrap-members"));
+            return minimum > 0 && members >= minimum;
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
     }
 
     Observation observe(ClientSession session, Document profile, ClusterMembership committed, List<NativeMember> local,

@@ -392,7 +392,9 @@ cohort or reassembly, it keeps durable positions and goes through admission for 
    outstanding authorization promises can no longer authorize work. Keep the existing storage
    binding and required history, then start the compatible binaries together.
 2. Wait for bootstrap and qualified quorum. Tapstate uses the same takeover path after a same-version
-   restart or a supported stopped upgrade. It selects a pipeline only when the durable record shows
+   restart or a supported stopped upgrade. Each profile generation records bootstrap readiness once.
+   After that, each recovery permit uses the current qualified quorum and available capacity.
+   Tapstate selects a pipeline only when the durable record shows
    it actually ran in `RUNNING` before shutdown and the current intent still asks the same pipeline
    instance to run. Pipelines that were paused, stopped, completed or failed stay out of this list.
 3. Tapstate resumes from a valid durable position. A snapshot task with no saved progress starts its

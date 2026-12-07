@@ -110,7 +110,12 @@ class ColdClusterRecoveryIT {
                 stoppedExecution = control.executionGenerationOf("stopped").orElseThrow();
                 stoppedState = states.find(stoppedId).projection(new Document("runtimeWriteFence", 0)).first();
                 stoppedIntent = intents.find(stoppedId).first();
-                if (release == null) assertThat(profile.find().first()).containsEntry("profileGeneration", 1L);
+                if (release == null) {
+                    Await.until("the original generation to record its bootstrap readiness", WAIT,
+                            () -> profile.find(new Document("profileGeneration", 1L)
+                                    .append("bootstrapReadyGeneration", 1L)).first() != null,
+                            () -> "profile = " + profile.find().first());
+                }
                 snapshot.start(control, files, Map.of("hold", holds.toString()));
                 Await.until("the combined source to ask for its initial position", WAIT,
                         () -> held(holds, "held-offset-", originals), () -> "state = " + control.state(snapshot.id()));
@@ -170,10 +175,13 @@ class ColdClusterRecoveryIT {
             Files.delete(hold);
             Files.delete(cdcHold);
             for (var pipeline : initialReads.keySet()) files.cdc(pipeline.sourceAddress(), "orders", CdcOp.INSERT, 1);
+            long replacementGeneration = release == null ? 2L : 1L;
             try (var replacements = originals.restarted(() -> {
                 var liveNodes = new Document(live).append("_id.resourceType", "NODE_SESSION");
                 Await.until("only the first replacement's node lease to be live", WAIT,
                         () -> claims.countDocuments(liveNodes) == 1, () -> "live node leases = " + claims.countDocuments(liveNodes));
+                assertThat(profile.find().first()).containsEntry("profileGeneration", replacementGeneration)
+                        .doesNotContainKey("bootstrapReadyGeneration");
                 assertThat(queue.countDocuments(new Document("state",
                         new Document("$in", List.of("PERMITTED", "STARTING"))))).isZero();
                 assertThat(queue.countDocuments(new Document("successor", new Document("$exists", true)))).isZero();
@@ -188,7 +196,8 @@ class ColdClusterRecoveryIT {
                 Await.until("the successor to record matching startup evidence", Duration.ofMinutes(1),
                         () -> queue.find(new Document(running).append("state", "RECOVERED")).first() != null,
                         () -> "queue = " + queue.find(running).first());
-                assertThat(profile.find().first()).containsEntry("profileGeneration", release == null ? 2L : 1L);
+                assertThat(profile.find().first()).containsEntry("profileGeneration", replacementGeneration)
+                        .containsEntry("bootstrapReadyGeneration", replacementGeneration);
                 assertThat(version.find(new Document("_id", "business")).first()).containsEntry("installedVersion", 3);
                 var replayed = new java.util.ArrayList<String>();
                 for (String node : List.of(TwoMemberCluster.NODE_A, TwoMemberCluster.NODE_B)) {

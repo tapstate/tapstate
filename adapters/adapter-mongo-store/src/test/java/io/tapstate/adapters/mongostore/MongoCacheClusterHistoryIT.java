@@ -469,8 +469,9 @@ class MongoCacheClusterHistoryIT {
                 assertThat(queue.ready(waitingIntent, unknownFence, members, Optional.empty())).isFalse();
                 var poisonedIntent = running(poisoned);
                 var badFence = WorkloadClaimFence.from(bad);
+                var oversizedDemand = Optional.of(new ClusterCapacity(11, 1, 1, 1, 1, 1));
                 queue.discover(poisonedIntent, badFence, ClusterRecoveryStore.Cause.MEMBER_LOSS).orElseThrow();
-                queue.ready(poisonedIntent, badFence, members, Optional.of(new ClusterCapacity(11, 1, 1, 1, 1, 1)));
+                queue.ready(poisonedIntent, badFence, members, oversizedDemand);
                 var firstItem = queue.discover(firstIntent, aFence, cold).orElseThrow();
                 assertThat(queue.discover(firstIntent, aFence, cold)).contains(firstItem);
                 assertThat(queue.discover(secondIntent, bFence, cold).orElseThrow().sequence()).isGreaterThan(firstItem.sequence());
@@ -480,6 +481,28 @@ class MongoCacheClusterHistoryIT {
 
                 var key = new WorkloadClaimKey("cluster", WorkloadClaimType.CLUSTER_RECOVERY, "cluster");
                 var holder = claims.acquire(key, node, 1, ttl).claim();
+                var profileRows = SystemCollections.CACHE_CLUSTER_EXECUTION_PROFILES.on(db);
+                var partialView = observed.subList(0, 2);
+                var partialNodes = Set.of(node.nodeId(), peer.nodeId());
+                var partialMembers = partialNodes.stream().sorted().toList();
+                for (int round = 0; round < 2; round++) {
+                    membership.publishNativeView(committed, partialView, Duration.ofSeconds(40));
+                    peerMembership.publishNativeView(committed, partialView, Duration.ofSeconds(40));
+                }
+                assertThat(membership.observe("cluster", partialView, true).nativeView().qualified()).isTrue();
+                assertThat(queue.ready(firstIntent, aFence, partialMembers, demand)).isFalse();
+                queue.coordinate(WorkloadClaimFence.from(holder), partialNodes, 1, Duration.ZERO);
+                assertThat(queue.read(first.scope()).orElseThrow()).satisfies(item -> {
+                    assertThat(item.state()).as("ordinary quorum must not issue a cold permit below the frozen bootstrap minimum")
+                            .isEqualTo(ClusterRecoveryStore.State.WAITING_PERMIT);
+                    assertThat(item.successor()).isZero();
+                    assertThat(item.attempts()).isZero();
+                });
+                assertThat(claims.read(a.key()).orElseThrow().claim().executionGeneration()).isEqualTo(a.executionGeneration());
+                assertThat(cache.clusterCapacity(business).view().orElseThrow().used()).isEmpty();
+                assertThat(profileRows.find().first()).doesNotContainKey("bootstrapReadyGeneration");
+                assertThat(queue.ready(firstIntent, aFence, members, demand)).isFalse();
+
                 queue.coordinate(WorkloadClaimFence.from(holder), Set.of(node.nodeId()), 1, Duration.ZERO);
                 assertThat(queue.ready(firstIntent, aFence, members, demand)).isFalse();
                 queue.coordinate(WorkloadClaimFence.from(holder), nodes, 1, Duration.ZERO);
@@ -490,6 +513,8 @@ class MongoCacheClusterHistoryIT {
                     lastMembership.publishNativeView(committed, observed, Duration.ofSeconds(40));
                 }
                 assertThat(membership.observe("cluster", observed, true).nativeView().qualified()).isTrue();
+                assertThat(profileRows.find().first()).containsEntry("profileGeneration", 1L)
+                        .containsEntry("bootstrapReadyGeneration", 1L);
                 var joining = new java.util.ArrayList<>(observed);
                 joining.add(nativeMember(new WorkloadOwner("joining", "new-boot"), 18004));
                 var fullButUncommitted = membership.observe("cluster", joining, true).nativeView();
@@ -529,7 +554,15 @@ class MongoCacheClusterHistoryIT {
                 assertThat(claims.advanceExecution(a, 1, nodes)).isEmpty();
 
                 assertThat(claims.release(successor)).isTrue();
-                queue.coordinate(recovery, nodes, 1, Duration.ZERO);
+                assertThat(claims.release(lastSession)).isTrue();
+                membership.publishNativeView(committed, partialView, Duration.ofSeconds(40));
+                peerMembership.publishNativeView(committed, partialView, Duration.ofSeconds(40));
+                assertThat(peerMembership.observe("cluster", partialView, true).nativeView().qualified()).isTrue();
+                assertThat(profileRows.find().first()).containsEntry("profileGeneration", 1L)
+                        .containsEntry("bootstrapReadyGeneration", 1L);
+                assertThat(queue.ready(poisonedIntent, badFence, partialMembers, oversizedDemand)).isFalse();
+                assertThat(queue.ready(secondIntent, bFence, partialMembers, demand)).isFalse();
+                queue.coordinate(recovery, partialNodes, 1, Duration.ZERO);
                 assertThat(queue.read(first.scope()).orElseThrow().state()).isEqualTo(ClusterRecoveryStore.State.OUTCOME_UNKNOWN);
                 var successorHolder = claims.acquirePipeline(first.scope(), peer, 1, ttl).claim();
                 assertThat(queue.discover(firstIntent, WorkloadClaimFence.from(successorHolder), cold).orElseThrow().sequence())
@@ -542,7 +575,7 @@ class MongoCacheClusterHistoryIT {
                 var replayCommands = new ArrayList<String>();
                 MongoCommandObservation.COLLECTIONS.set((command, collection) -> replayCommands.add(command + ":" + collection));
                 try {
-                    assertThatThrownBy(() -> claims.advanceExecution(successorHolder, 1, nodes))
+                    assertThatThrownBy(() -> claims.advanceExecution(successorHolder, 1, partialNodes))
                             .isInstanceOfSatisfying(TapstateException.class,
                                     failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
                 } finally {
@@ -552,12 +585,15 @@ class MongoCacheClusterHistoryIT {
                         "abortTransaction:").doesNotContain("commitTransaction:");
                 assertThat(protectedTables.stream().map(table -> table.on(db).find()
                         .sort(new Document("_id", 1)).into(new ArrayList<>())).toList()).isEqualTo(beforeReplay);
-                assertThat(queue.ready(secondIntent, bFence, members, demand)).isTrue();
-                var next = claims.advanceExecution(b, 1, nodes).orElseThrow();
+                assertThat(queue.ready(secondIntent, bFence, partialMembers, demand))
+                        .as("the same generation can issue a cold permit on the remaining quorum").isTrue();
+                assertThat(cache.clusterCapacity(business).view().orElseThrow().used())
+                        .containsOnlyKeys(node.nodeId(), peer.nodeId());
+                var next = claims.advanceExecution(b, 1, partialNodes).orElseThrow();
                 assertThat(queue.result(secondIntent, WorkloadClaimFence.from(next), false, "original-failure", Duration.ZERO)).isFalse();
                 assertThat(queue.read(second.scope()).orElseThrow().state()).isEqualTo(ClusterRecoveryStore.State.STARTING);
                 cache.clusterCapacity(business).release(second.scope(), WorkloadClaimFence.from(next), next.executionGeneration());
-                queue.coordinate(recovery, nodes, 1, Duration.ZERO);
+                queue.coordinate(recovery, partialNodes, 1, Duration.ZERO);
                 assertThat(queue.read(second.scope()).orElseThrow()).satisfies(item -> {
                     assertThat(item.state()).isEqualTo(ClusterRecoveryStore.State.REBUILD_FAILED);
                     assertThat(item.reason()).isEqualTo("original-failure");

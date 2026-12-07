@@ -25,6 +25,7 @@ final class MongoCacheClusterHistory {
             CACHE_CLUSTER_CAPACITY_OCCUPANCY, CACHE_CLUSTER_RECOVERY_QUEUE);
     private static final int FORMAT_VERSION = 2;
     static final String PROFILE_REJECTION = "lastProfileRejection";
+    private static final String BOOTSTRAP_READY_GENERATION = "bootstrapReadyGeneration";
     private final MongoDatabase database;
 
     MongoCacheClusterHistory(MongoDatabase database) {
@@ -67,6 +68,7 @@ final class MongoCacheClusterHistory {
         requireCounter(root, "profileGeneration");
         requireCounter(root, "enqueueSequence");
         long generation = root.getLong("profileGeneration");
+        bootstrapReady(root);
         if (generation == 0 && "GENESIS".equals(root.get("phase")) && !root.containsKey("profileHash")) return root;
         if (generation == 0 || !"ACTIVE".equals(root.get("phase")) || !(root.get("authorizationUntil") instanceof Date)
                 || !(root.get("inputs") instanceof Document facts) || !(root.get("profileHash") instanceof String hash))
@@ -159,9 +161,22 @@ final class MongoCacheClusterHistory {
         if (generation != original.getLong("profileGeneration")) {
             next.remove("authorizationUntil");
             next.remove(PROFILE_REJECTION);
+            next.remove(BOOTSTRAP_READY_GENERATION);
         }
         recordAuthorization(next, claim);
         replaceRoot(session, CACHE_CLUSTER_EXECUTION_PROFILES, original, next);
+    }
+
+    static boolean bootstrapReady(Document profile) {
+        if (!profile.containsKey(BOOTSTRAP_READY_GENERATION)) return false;
+        if (!(profile.get(BOOTSTRAP_READY_GENERATION) instanceof Long ready) || ready < 1
+                || !ready.equals(profile.get("profileGeneration"))) throw unreadable(BOOTSTRAP_READY_GENERATION);
+        return true;
+    }
+
+    void recordBootstrapReady(ClientSession session, Document profile) {
+        replaceRoot(session, CACHE_CLUSTER_EXECUTION_PROFILES, profile,
+                new Document(profile).append(BOOTSTRAP_READY_GENERATION, profile.getLong("profileGeneration")));
     }
 
     void recordProfileRejection(ClientSession session, Document profile, io.tapstate.spi.store.WorkloadOwner owner,

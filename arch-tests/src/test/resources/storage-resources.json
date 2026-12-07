@@ -3191,14 +3191,14 @@
     {
       "id": "mongo.cache.cluster_execution_profiles",
       "resourceVersion": 2,
-      "proposalVersion": 10,
+      "proposalVersion": 11,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "cluster_execution_profiles"
       ],
-      "responsibility": "Current Cluster execution profile and admission authority. Initial genesis is generation zero, with no observed profile or prior authorization. The pre-join NODE_SESSION transaction installs the canonical profile hash and ordered inputs, advances its generation only after old authority retires, and fences renewal and release by touching the original profile revision. Capacity admission and retirement contend on the profile revision and publish a bounded per-member aggregate plus the latest refusal. A versioned native-membership protocol and rebuild ceiling are part of the immutable profile. The recovery queue allocates its monotonic ordering sequence through the same profile revision. It also retains the latest pre-join profile rejection for the current generation as an observational diagnostic.",
+      "responsibility": "Current Cluster execution profile and admission authority. Initial genesis is generation zero, with no observed profile or prior authorization. The pre-join NODE_SESSION transaction installs the canonical profile hash and ordered inputs, advances its generation only after old authority retires, and fences renewal and release by touching the original profile revision. Capacity admission and retirement contend on the profile revision and publish a bounded per-member aggregate plus the latest refusal. A versioned native-membership protocol and rebuild ceiling are part of the immutable profile. The recovery queue allocates its monotonic ordering sequence through the same profile revision. It also retains the latest pre-join profile rejection for the current generation as an observational diagnostic. A first complete, mutually qualified native member view at or above the configured bootstrap size witnesses readiness for that profile generation. The existing profile CAS records the witnessed generation as a single optional BSON long. The record and its underlying membership and NODE fences share the CACHE transaction. A superseding profile generation clears it. An older record without the field waits for a qualifying view.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
         "io.tapstate.adapters.mongostore.MongoCacheClusterCapacityStore",
@@ -3283,14 +3283,14 @@
     {
       "id": "mongo.cache.cluster_recovery_queue",
       "resourceVersion": 2,
-      "proposalVersion": 9,
+      "proposalVersion": 10,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "cluster_recovery_queue"
       ],
-      "responsibility": "Single Pipeline recovery aggregate containing the known initial IDLE state, current item and latest terminal outcome. The scope preparation transaction seeds IDLE for a new Pipeline and for the replacement scope of a clearing stop. Enqueue order is assigned under the CACHE profile revision. A recovery claim fences capacity-backed permits. The existing Pipeline allocator atomically records the exact successor and start authority. A later holder observes or retires that successor, preserving the original failure or unknown result. The cluster read face retrieves bounded batches by the returned Pipeline scopes and publishes the current reason and named diagnostic parameters.",
+      "responsibility": "Single Pipeline recovery aggregate containing the known initial IDLE state, current item and latest terminal outcome. The scope preparation transaction seeds IDLE for a new Pipeline and for the replacement scope of a clearing stop. Enqueue order is assigned under the CACHE profile revision. A recovery claim fences capacity-backed permits. The existing Pipeline allocator atomically records the exact successor and start authority. A later holder observes or retires that successor, preserving the original failure or unknown result. The cluster read face retrieves bounded batches by the returned Pipeline scopes and publishes the current reason and named diagnostic parameters. Whole-cluster restart permits and execution allocation require the current profile generation to have witnessed bootstrap readiness. After that proof, each permit uses current quorum, native topology and capacity. Waiting before a permit consumes no execution or attempt.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheClusterHistory",
         "io.tapstate.adapters.mongostore.MongoRetiredPipelinePayloads",

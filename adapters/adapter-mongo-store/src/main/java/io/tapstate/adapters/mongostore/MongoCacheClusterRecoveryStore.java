@@ -191,10 +191,11 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
                 .sort(new Document(SEQUENCE, 1)).first();
         if (row == null) return 0;
         var item = decode(row);
+        long sequence = item.sequence();
+        if (item.cause() == Cause.FULL_CLUSTER_RESTART && !MongoCacheClusterHistory.bootstrapReady(profile)) return sequence;
         var proposal = row.get(PROPOSAL, Document.class);
         var pipeline = WorkloadClaimDocuments.readPipeline(proposal.get("pipeline", Document.class));
         var members = proposal.getList("members", String.class);
-        long sequence = item.sequence();
         if (!nodes.equals(Set.copyOf(members)) || !pipelineLive(session, pipeline)) return sequence;
         if (!new MongoCacheNativeCohort(database, business).qualify(session, profile, recovery.topologyRevision(), recovery, nodes)) return 0;
         var coordinatorLease = touchCoordinator(session, recovery).getDate("leaseUntil");
@@ -403,6 +404,8 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
         if (!new MongoCacheNativeCohort(database, business).qualify(session, profile, before.topologyRevision(), before, planned))
             throw fenced();
         if (item == null || item.state().terminal()) return;
+        if (item.cause() == Cause.FULL_CLUSTER_RESTART && (!MongoCacheClusterHistory.bootstrapReady(profile)
+                || !profile.get(PROFILE).equals(row.get(PROFILE)))) throw fenced();
         var proposal = row.get(PROPOSAL, Document.class);
         if (item.state() != State.PERMITTED || proposal == null || frontier(item) != before.executionGeneration()
                 || !WorkloadClaimDocuments.stored(before).equals(proposal.get("pipeline"))
