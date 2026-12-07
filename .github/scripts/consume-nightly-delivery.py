@@ -11,8 +11,10 @@ import subprocess
 import tempfile
 from urllib.parse import urlencode
 
+import nightly_basic_card as basic_card
+import nightly_batch_control as batch
 import nightly_delivery as delivery
-from nightly_notification_intent import confirm_group_readback, message_plan
+from nightly_notification_intent import confirm_group_readback, message_plan, with_group_card
 
 
 BATCH_WORKFLOW = '.github/workflows/nightly-batch.yml'
@@ -77,6 +79,17 @@ def validated_intents(repo, run_id, branch, errors=None):
                     raise ValueError('Nightly delivery artifact is not a message list')
                 for message in messages:
                     verify_message(message, lane, run_id)
+                if lane == 'basic':
+                    for index, message in enumerate(messages):
+                        saved = batch.record(repo, f"nightly-control/delivery/{message['key']}")
+                        if saved is not None and saved[0].get('card') is not None:
+                            reservation, source = saved
+                            replay = with_group_card(message, reservation['card'])
+                            if (source != message['results']['basic']['tested_sha']
+                                    or reservation['run_id'] != run_id
+                                    or reservation['text_sha256'] != replay['text_sha256']):
+                                raise ValueError('Basic card reservation does not match the admitted attempt')
+                            messages[index] = replay
             except (KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError) as error:
                 errors.append(f'{run_id} {lane}: {type(error).__name__}')
                 continue
@@ -109,6 +122,8 @@ def validated_intents(repo, run_id, branch, errors=None):
 
 def verify_message(message, lane, run_id):
     selected = {'basic', 'feature'} if lane == 'both' else {lane}
+    if 'card' in message and (lane != 'basic' or basic_card.readback_text(message['card']) != message['text']):
+        raise ValueError('Nightly card does not match its readback content and route')
     if (lane not in ROUTES or message['lane'] != lane or message['destination'] != ROUTES[lane]
             or set(message['results']) != selected or delivery.digest(message['text']) != message['text_sha256']
             or any(result['run_id'] != run_id or result['attempt'] != 1
@@ -146,6 +161,8 @@ def readback(command, identity, acknowledgement, expected_chat, message):
         raise ValueError('Feishu readback returned an invalid message list')
     matches = [item for item in messages if item.get('message_id') == message_id]
     if (len(matches) != 1 or matches[0].get('chat_id') != expected_chat
+            or matches[0].get('deleted')
+            or ('card' in message and matches[0].get('msg_type') != 'interactive')
             or delivery.digest(matches[0]['content']) != message['text_sha256']):
         raise ValueError('Feishu readback does not match the intended chat and text')
     return {'readback': True, 'message_id': message_id, 'target': message['target'],
@@ -153,12 +170,18 @@ def readback(command, identity, acknowledgement, expected_chat, message):
 
 
 def find_message(command, identity, chat, message):
-    data = lark(command, identity, ['+messages-search', '--chat-id', chat, '--query',
-                                   message['text'].splitlines()[0], '--no-reactions', '--page-all', '--page-limit', '2'])
+    if 'card' in message:
+        start = f"{message['batch_id']}T00:00:00+08:00"
+        data = lark(command, identity, ['+chat-messages-list', '--chat-id', chat, '--start', start,
+                                       '--no-reactions', '--page-all', '--page-limit', '10'])
+    else:
+        data = lark(command, identity, ['+messages-search', '--chat-id', chat, '--query',
+                                       message['text'].splitlines()[0], '--no-reactions', '--page-all', '--page-limit', '2'])
     messages = data.get('messages')
     if not isinstance(messages, list) or any(not isinstance(item, dict) for item in messages):
         raise ValueError('Feishu search returned an invalid message list')
-    matches = [item for item in messages if item.get('chat_id') == chat
+    matches = [item for item in messages if item.get('chat_id') == chat and not item.get('deleted')
+               and ('card' not in message or item.get('msg_type') == 'interactive')
                and item.get('content') == message['text']]
     if len(matches) != 1:
         raise ValueError('The message search did not identify one exact delivery')
