@@ -56,6 +56,7 @@ class PipelineStopConvergenceTest {
         var intents = mock(PipelineIntentStore.class);
         var states = mock(PipelineStoreViews.class);
         var ownership = mock(PipelineActuationOwnership.class);
+        when(ownership.finishStoppedRelease(anyString())).thenReturn(true);
         var claims = new InMemoryWorkloadClaimStore();
         var owner = new WorkloadOwner("node", "boot");
         for (String id : ids) actual.create(id, StateJson.of(PipelineState.RUNNING), clock.instant());
@@ -143,6 +144,7 @@ class PipelineStopConvergenceTest {
         });
         var states = mock(PipelineStoreViews.class);
         var ownership = mock(PipelineActuationOwnership.class);
+        when(ownership.finishStoppedRelease(anyString())).thenReturn(true);
         var actuator = mock(LifecycleActuator.class);
         var scoped = new ConvergenceDriver.ScopedPorts(intents, states, () -> {},
                 ignored -> actuator, ignored -> RebuildAdmission.never(), ignored -> {});

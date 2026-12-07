@@ -63,7 +63,8 @@ class CloudStorageContinuationTest {
             when(artifacts.get("atlas-store")).thenReturn(Optional.of(SOURCE));
             when(cache.cloudSessions(PREPARATION.authScope())).thenReturn(mock(CloudSessionStore.class));
             when(target.identity(any())).thenReturn(new StorageSetupService.ConnectorIdentity("a".repeat(64), "b".repeat(64)));
-            var open = configurations.when(() -> MongoConfigurationDomain.open(any(MongoConnectionSettings.class), eq("cluster")));
+            var open = configurations.when(() -> MongoConfigurationDomain.openForBusinessStartup(
+                    any(MongoConnectionSettings.class), eq("cluster")));
             if (configurationUnavailable) open.thenThrow(StorageRuntime.unavailable()).thenReturn(configuration);
             else open.thenReturn(configuration);
             doThrow(StorageRuntime.unavailable()).when(bridge).claimConfiguration(anyString(), anyString());
