@@ -760,6 +760,32 @@ class SourceIdentityTest(unittest.TestCase):
                 self.assertEqual((lane, pinned, 'full', '.github/workflows/nightly-batch.yml'),
                                  (record['lane'], record['tested_sha'], record['profile'], record['workflow']))
 
+    def test_automated_batch_requires_exact_full_non_daily_inputs(self):
+        request = {'automation-key': 'a0a0a0a0-1111-4222-8333-b4b4b4b4b4b4',
+                   'scope': 'both', 'source-sha': 'a' * 40}
+        batch_control.validate_automation_inputs(request)
+        for changes in ({'automation-key': 'not-a-uuid'}, {'automation-key': request['automation-key'].upper()},
+                        {'scope': 'basic'}, {'source-sha': ''}, {'source-sha': 'main'},
+                        {'daily-slot': '2026-12-06'}, {'generation': '1'}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                batch_control.validate_automation_inputs(dict(request, **changes))
+        for lane in ('basic', 'feature'):
+            environment = dict(NIGHTLY_LANE=lane, NIGHTLY_BATCH_SOURCE='a' * 40,
+                GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REPOSITORY='o/r',
+                GITHUB_RUN_ID='10', GITHUB_RUN_ATTEMPT='1', GITHUB_REF='refs/heads/main',
+                GITHUB_SHA='b' * 40, GITHUB_WORKFLOW_SHA='c' * 40,
+                GITHUB_WORKFLOW_REF='o/r/.github/workflows/nightly-batch.yml@refs/heads/main')
+            event = {'repository': {'default_branch': 'main'}, 'inputs': request}
+            record = source.source_record(event, environment, {'eligible': 'true', 'sha': 'a' * 40})
+            self.assertEqual(record['automation_key'], request['automation-key'])
+            self.assertEqual((record['run_id'], record['attempt'], record['event'], record['profile'],
+                              record['tested_sha'], record['workflow']),
+                             (10, 1, 'workflow_dispatch', 'full', 'a' * 40, '.github/workflows/nightly-batch.yml'))
+            self.assertNotIn('daily_slot', record)
+            self.assertNotIn('generation', record)
+            with self.assertRaisesRegex(ValueError, 'differs from the pinned request'):
+                source.source_record(event, environment, {'eligible': 'true', 'sha': 'd' * 40})
+
     def test_non_default_manual_source_is_partial_for_both_suites(self):
         event = {'repository': {'default_branch': 'trunk'}}
         for lane in ('basic', 'feature'):
