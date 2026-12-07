@@ -3339,6 +3339,13 @@
     {
       "module": "e2e",
       "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-script-emits-two-distinct-rows/spec.e2e.yml",
+      "nightly": "feature",
+      "reason": "R-FEATURE: JavaScript fan-out preserves two distinct row images across successive ctx.emit calls followed by return null."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/a-script-reshapes-the-assembled-document/spec.e2e.yml",
       "nightly": "basic",
       "reason": "R-BASIC: Classical Pipeline sync, merge, lifecycle or required diagnostic guarantee. - cdc: { src_js_items.js_items: { insert: { values: [ { id: 4, order_id: 1, sku: sku-3 } ] } } }"
