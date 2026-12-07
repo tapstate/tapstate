@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import importlib.util
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -33,11 +35,74 @@ def command(arguments: list[str], *, timeout: int = 60, input_text: str | None =
                           timeout=timeout, check=True).stdout
 
 
-def api(repo: str, route: str, payload: dict | None = None) -> dict:
+def lookup_response(output: str | bytes, diagnostic: dict) -> str:
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    sections = re.split(r"\r?\n\r?\n", output, maxsplit=1)
+    if len(sections) != 2 or not sections[0].startswith("HTTP/"):
+        return output
+    headers, body = sections
+    status_line, *fields = headers.splitlines()
+    status = re.fullmatch(r"HTTP/\S+ ([1-5][0-9]{2})(?: .*)?", status_line)
+    if status:
+        diagnostic["http_status"] = int(status[1])
+    for field in fields:
+        name, _, value = field.partition(":")
+        value = value.strip()
+        if name.lower() == "x-github-request-id" and re.fullmatch(r"[0-9A-Fa-f:]{8,80}", value):
+            diagnostic["github_request_id"] = value
+        if name.lower() == "x-ratelimit-remaining" and value == "0":
+            diagnostic["rate_limit_exhausted"] = True
+    return body
+
+
+def transport_error(stderr: str) -> str:
+    message = stderr.lower()
+    for label, patterns in (
+        ("timeout", ("timeout", "deadline exceeded")),
+        ("dns", ("no such host", "could not resolve", "name resolution")),
+        ("tls", ("tls:", "x509:", "certificate")),
+        ("connection", ("connection refused", "connection reset", "network is unreachable")),
+        ("eof", (" eof",)),
+    ):
+        if any(pattern in message for pattern in patterns):
+            return label
+    return "unknown"
+
+
+def logged_run_lookup(arguments: list[str], context: dict) -> dict:
+    diagnostic = dict(context, lookup_at=datetime.now(timezone.utc).isoformat(timespec="milliseconds"))
+    try:
+        body = lookup_response(command([*arguments, "--include"]), diagnostic)
+        run = json.loads(body) if body.strip() else {}
+        created_at = run.get("created_at") if isinstance(run, dict) else None
+        if isinstance(created_at, str) and re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z", created_at):
+            diagnostic["child_created_at"] = created_at
+        return run
+    except subprocess.CalledProcessError as error:
+        lookup_response(error.stdout or "", diagnostic)
+        if diagnostic.get("http_status", 0) < 400:
+            diagnostic["transport_error"] = transport_error(error.stderr or "")
+        raise
+    except subprocess.TimeoutExpired as error:
+        lookup_response(error.output or "", diagnostic)
+        diagnostic["transport_error"] = "timeout"
+        raise
+    except OSError:
+        diagnostic["transport_error"] = "cli_start_failure"
+        raise
+    finally:
+        print("connector cache first run lookup: " + json.dumps(diagnostic), file=sys.stderr)
+
+
+def api(repo: str, route: str, payload: dict | None = None, *, lookup: dict | None = None) -> dict:
     endpoint = f"repos/{repo}/{route}" if route else f"repos/{repo}"
     arguments = ["gh", "api", endpoint]
     if payload is not None:
         arguments.extend(("--method", "POST", "--input", "-"))
+    if lookup is not None:
+        return logged_run_lookup(arguments, lookup)
     output = command(arguments, input_text=json.dumps(payload) if payload is not None else None)
     return json.loads(output) if output.strip() else {}
 
@@ -154,6 +219,7 @@ def hydrate(repo: str, parent: int, attempt: int, profile: str, selection: Path,
         # Reconcile a lost response without issuing a second dispatch.
         pass
     deadline = started + wait_seconds
+    first_lookup = True
     while time.monotonic() < deadline:
         if run_id is None:
             query = urlencode({"branch": branch, "event": "workflow_dispatch", "per_page": 100})
@@ -164,7 +230,14 @@ def hydrate(repo: str, parent: int, attempt: int, profile: str, selection: Path,
             elif runs["total_count"] >= 100:
                 raise ValueError("Cannot reconcile a fill dispatch with a truncated run list")
         if run_id is not None:
-            run = api(repo, f"actions/runs/{run_id}")
+            lookup = None
+            if first_lookup:
+                lookup = {"parent_run": parent, "parent_attempt": attempt, "profile": profile, "child_run": run_id}
+                source_sha = os.environ.get("TAPSTATE_CACHE_SOURCE_SHA", "")
+                if re.fullmatch(r"[0-9a-f]{40}", source_sha):
+                    lookup["source_sha"] = source_sha
+                first_lookup = False
+            run = api(repo, f"actions/runs/{run_id}", lookup=lookup)
             if (run.get("path", "").split("@", 1)[0] != WORKFLOW or run.get("head_branch") != branch
                     or run.get("event") != "workflow_dispatch"):
                 raise ValueError("Connector fill response belongs to another run")
