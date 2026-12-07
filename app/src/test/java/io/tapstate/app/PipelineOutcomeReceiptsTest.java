@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import com.hazelcast.core.HazelcastInstance;
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.core.common.ConnectorErrorDefinitions;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.DesiredState;
@@ -18,6 +19,7 @@ import io.tapstate.spi.store.RequiredNoteOwner;
 import io.tapstate.spi.store.RequiredNoteScope;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -168,6 +170,38 @@ class PipelineOutcomeReceiptsTest {
                 purpose, scope.stateGeneration());
         return new ConnectorRunBindings.Binding(node, purpose, connectorId, "1", "a".repeat(64),
                 new RequiredNoteScope(owner, 1), null, null);
+    }
+
+    @Test void replaysOnlyTheStoredFailureCodeForTheObservedCheckpoint() {
+        var at = Instant.now();
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var intent = new PipelineIntentSnapshot(scope, 5, new DesiredState("orders", PipelineState.RUNNING, "a".repeat(64)));
+        var cache = mock(MongoCacheDomain.class);
+        var member = mock(HazelcastInstance.class);
+        when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+        var sender = mock(CloudProductOutcomes.class);
+        var store = mock(ScopedPipelineStateStore.class);
+        ArgumentCaptor<Consumer<CheckpointDoc>> replay = ArgumentCaptor.captor();
+        ArgumentCaptor<Supplier<Map<String, Object>>> payload = ArgumentCaptor.captor();
+        var failed = new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 8, at);
+        var laterFailure = new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 10, at.plusSeconds(1));
+        String timeout = ConnectorErrorDefinitions.READ_TIMEOUT.code();
+        when(cache.pipelineTerminalFailureCode(eq(scope), eq(failed), any())).thenReturn(Optional.of(timeout));
+        when(cache.pipelineTerminalFailureCode(eq(scope), eq(laterFailure), any())).thenReturn(Optional.empty());
+
+        try (var publisher = new NativePipelineRunProgressPublisher(cache, mock(), mock(), () -> {}, member, mock())
+                .withOutcomes(new PipelineOutcomeReceipts(sender, Clock.fixed(at.plusSeconds(2), ZoneOffset.UTC)))) {
+            publisher.observeTransitions(intent, store);
+            verify(store).observeCheckpoints(any(), replay.capture());
+            replay.getValue().accept(failed);
+            verify(sender).pipeline(eq("task_run_failed"), eq(scope), eq(8L), eq(at), payload.capture(), any());
+            assertThat(payload.getValue().get()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    "error_code", timeout, "error_category", "timeout", "failure_stage", "source_read"));
+
+            replay.getValue().accept(laterFailure);
+            verify(sender).pipeline(eq("task_run_failed"), eq(scope), eq(10L), eq(at.plusSeconds(1)), payload.capture(), any());
+            assertThat(payload.getValue().get()).isEmpty();
+        }
     }
 
     @Test void classifiesOnlyKnownFailureStagesAndConfirmedTimeouts() {

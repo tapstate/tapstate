@@ -8,6 +8,8 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
@@ -20,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Function;
 
 /** A fixed Pipeline state identity and, for mutations, the original actuation claim. */
@@ -105,6 +108,20 @@ final class MongoCachePipelineAccess {
 
     CheckpointDoc readCheckpoint(MongoStructureProof structures) {
         return readCheckpoint(structures, false, MongoStateStore::toCheckpoint);
+    }
+
+    Optional<String> terminalFailureCode(CheckpointDoc expected) {
+        requirePipeline(expected.pipelineId());
+        if (StateJson.parse(expected.stateJson()) != PipelineState.FAILED) return Optional.empty();
+        return observationTransaction(session -> {
+            var state = stateRow(session);
+            var checkpoint = MongoStateStore.toCheckpoint(state);
+            if (checkpoint.epoch() != expected.epoch() || !checkpoint.touchTime().equals(expected.touchTime())
+                    || !checkpoint.stateJson().equals(expected.stateJson())) return Optional.empty();
+            var claim = requirePreparedClaim(session, true);
+            var failure = MongoTerminalFailure.read(state, claim, expected.epoch());
+            return failure == null ? Optional.empty() : Optional.of(failure.code());
+        });
     }
 
     <T> T readCheckpoint(MongoStructureProof structures, boolean resume, Function<Document, T> decode) {

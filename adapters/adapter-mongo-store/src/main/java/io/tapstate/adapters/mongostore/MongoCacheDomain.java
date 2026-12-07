@@ -1,6 +1,7 @@
 package io.tapstate.adapters.mongostore;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.WorkloadClaimFence;
@@ -21,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /** Owns the CACHE clients and keeps authentication preparation independent from business-domain assembly. */
@@ -808,6 +810,11 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     /** A fixed read view refuses missing checkpoints rather than interpreting them as a new Pipeline. */
     @Override public io.tapstate.spi.store.StateStore pipelineStates(io.tapstate.spi.store.PipelineIntentScope scope) {
         return new MongoCachePipelineStateStore(pipelineAccess(scope, null, () -> {}), claimOperations.structures);
+    }
+
+    /** Reads the persisted cause code for the observed terminal epoch under the same execution fence. */
+    public Optional<String> pipelineTerminalFailureCode(PipelineIntentScope scope, CheckpointDoc expected, Runnable active) {
+        return pipelineAccess(scope, null, active).terminalFailureCode(expected);
     }
 
     /** Reads the original checkpoint, prepared claim and business admission in one snapshot. */

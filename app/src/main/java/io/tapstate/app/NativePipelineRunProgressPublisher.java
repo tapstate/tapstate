@@ -99,10 +99,9 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
 
     @Override public void observeTransitions(PipelineIntentSnapshot intent, ScopedPipelineStateStore store) {
         if (outcomes == null) return;
-        // A read can replay a previous run's checkpoint after a new intent was accepted.
         store.observeCheckpoints((checkpoint, failure) -> reportTerminal(intent.scope(), checkpoint,
                         () -> terminalParameters(intent, failure)),
-                checkpoint -> reportTerminal(intent.scope(), checkpoint, Map::of));
+                checkpoint -> reportTerminal(intent.scope(), checkpoint, () -> replayedFailureParameters(intent.scope(), checkpoint)));
     }
 
     private Map<String, Object> terminalParameters(PipelineIntentSnapshot intent, ObservationFailure failure) {
@@ -111,6 +110,18 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         var parameters = new LinkedHashMap<String, Object>(source);
         parameters.putAll(CloudProductOutcomes.taskFailureDimensions(failure.code()));
         return Map.copyOf(parameters);
+    }
+
+    private Map<String, Object> replayedFailureParameters(PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
+        if (StateJson.parse(checkpoint.stateJson()) != PipelineState.FAILED) return Map.of();
+        try {
+            return cache.pipelineTerminalFailureCode(pipeline, checkpoint, active)
+                    .map(CloudProductOutcomes::taskFailureDimensions)
+                    .orElseGet(Map::of);
+        } catch (RuntimeException unavailable) {
+            LOG.debug("Could not verify the persisted task error code for analytics");
+            return Map.of();
+        }
     }
 
     private void reportTerminal(PipelineIntentScope pipeline, CheckpointDoc checkpoint, Supplier<Map<String, Object>> parameters) {
