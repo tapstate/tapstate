@@ -16,16 +16,24 @@ import static org.assertj.core.api.Assertions.assertThat;
 final class UpgradeStoreImage {
     private UpgradeStoreImage() {}
 
-    static Map<String, List<String>> catalog(MongoDatabase database) {
-        var indexes = new TreeMap<String, List<String>>();
-        for (String name : database.listCollectionNames()) {
-            var definitions = database.getCollection(name).listIndexes().into(new ArrayList<>());
+    static Map<String, CollectionDefinition> catalog(MongoDatabase database) {
+        var catalog = new TreeMap<String, CollectionDefinition>();
+        for (Document collection : database.listCollections()) {
+            String name = collection.getString("name");
+            String type = collection.getString("type");
+            // Views have definition options and no indexes of their own.
+            var definitions = "view".equals(type) ? new ArrayList<Document>()
+                    : database.getCollection(name).listIndexes().into(new ArrayList<>());
             definitions.sort(Comparator.comparing(index -> index.getString("name")));
             // BSON field order inside the key document distinguishes compound index definitions.
-            indexes.put(name, definitions.stream().map(Document::toJson).toList());
+            catalog.put(name, new CollectionDefinition(type,
+                    collection.get("options", new Document()), definitions.stream().map(Document::toJson).toList()));
         }
-        return indexes;
+        return catalog;
     }
+
+    record CollectionDefinition(String type, Document options, List<String> indexes) {}
+
 
     static Document configVersion(MongoDatabase database) {
         var row = database.getCollection("schema_migrations").find(new Document("_id", "config")).first();
@@ -37,7 +45,7 @@ final class UpgradeStoreImage {
         var result = new LinkedHashMap<String, Object>();
         // The connector catalog contains GridFS files; stream the content through mongod's hash.
         result.put("collections", database.runCommand(new Document("dbHash", 1)).get("collections"));
-        result.put("indexes", catalog(database));
+        result.put("catalog", catalog(database));
         return result;
     }
 }

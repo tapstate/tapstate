@@ -11,6 +11,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -30,6 +31,10 @@ final class NativeUpgradeInstallation implements AutoCloseable {
     static final List<String> DATABASES = List.of(CONFIG, CACHE, MASTER);
 
     private static final String CONTAINER_OWNER = "io.tapstate.e2e.native-upgrade";
+    private static final Pattern SAFE_DIAGNOSTIC = Pattern.compile(
+            "\\bTS[0-9]{7}\\b|Starting Bootstrap|Started Bootstrap|First clearing Stop enabled\\."
+                    + "|First clearing Stop is already enabled\\.|Installation authorization saved"
+                    + "|Verified CACHE-only setup|native installation smoke [a-z-]+ failed");
     private static final String INSTALL_DRIVER = "../deploy/docker/native-install-smoke.py";
     private final NetworkedMongo mongo;
     private final String image;
@@ -50,7 +55,7 @@ final class NativeUpgradeInstallation implements AutoCloseable {
         runCommand(candidate, "installation", "--initialize");
         var server = start(workspace, candidate);
         try {
-            requireSuccess(command(List.of("python3", INSTALL_DRIVER, "install", "--server", server.containerId(),
+            requireSuccess(command("first-time OP setup", List.of("python3", INSTALL_DRIVER, "install", "--server", server.containerId(),
                     "--mongo", mongo.uriForContainers("{database}"), "--username", username,
                     "--password", password)), "first-time OP setup");
             return server;
@@ -73,7 +78,7 @@ final class NativeUpgradeInstallation implements AutoCloseable {
     }
 
     void requireOldVersionRefusal(String... secrets) throws IOException, InterruptedException {
-        var refusal = runOwnedContainer(imageCommand(null, "installation", "--authorize"));
+        var refusal = runOwnedContainer("published rollback refusal", imageCommand(null, "installation", "--authorize"));
         assertThat(Arrays.stream(secrets).noneMatch(refusal.output()::contains))
                 .as("old-binary diagnostics do not contain credentials or key material").isTrue();
         assertThat(refusal.exitCode()).as("published binary rejects the newer CONFIG").isEqualTo(1);
@@ -85,7 +90,7 @@ final class NativeUpgradeInstallation implements AutoCloseable {
         mongo.backupNativeInstallation();
         DockerClientFactory.instance().client().createVolumeCmd().withName(backup).exec();
         hasBackup = true;
-        requireSuccess(runOwnedContainer(List.of("--user", "0:0",
+        requireSuccess(runOwnedContainer("installation backup", List.of("--user", "0:0",
                 "-v", volume + ":" + STATE + ":ro", "-v", backup + ":/backup",
                 "--entrypoint", "tar", image, "-C", STATE, "-cf", "/backup/state.tar", ".")),
                 "back up the stopped installation volume");
@@ -95,14 +100,15 @@ final class NativeUpgradeInstallation implements AutoCloseable {
         mongo.restoreNativeInstallation();
         DockerClientFactory.instance().client().createVolumeCmd().withName(restored).exec();
         activeVolume = restored;
-        requireSuccess(runOwnedContainer(List.of("--user", "0:0",
+        requireSuccess(runOwnedContainer("installation restore", List.of("--user", "0:0",
                 "-v", activeVolume + ":" + STATE, "-v", backup + ":/backup:ro",
                 "--entrypoint", "tar", image, "-C", STATE, "-xf", "/backup/state.tar")),
                 "restore the stopped installation volume");
     }
 
     private void runCommand(Path candidate, String... action) throws IOException, InterruptedException {
-        requireSuccess(runOwnedContainer(imageCommand(candidate, action)), String.join(" ", action));
+        String activity = String.join(" ", action);
+        requireSuccess(runOwnedContainer(activity, imageCommand(candidate, action)), activity);
     }
 
     private List<String> imageCommand(Path candidate, String... action) {
@@ -118,13 +124,13 @@ final class NativeUpgradeInstallation implements AutoCloseable {
         return args;
     }
 
-    private CommandResult runOwnedContainer(List<String> arguments) throws IOException, InterruptedException {
+    private CommandResult runOwnedContainer(String activity, List<String> arguments) throws IOException, InterruptedException {
         String name = volume + "-" + UUID.randomUUID();
         var args = new ArrayList<>(List.of("docker", "run", "--rm", "--name", name,
                 "--label", CONTAINER_OWNER + "=" + volume));
         args.addAll(arguments);
         try {
-            return command(args);
+            return command(activity, args);
         } finally {
             var docker = DockerClientFactory.instance().client();
             try {
@@ -139,20 +145,43 @@ final class NativeUpgradeInstallation implements AutoCloseable {
         }
     }
 
-    private static CommandResult command(List<String> args) throws IOException, InterruptedException {
+    private static CommandResult command(String activity, List<String> args) throws IOException, InterruptedException {
         Path output = Files.createTempFile("native-upgrade-command", ".log");
         try {
             Process process = new ProcessBuilder(args).redirectErrorStream(true).redirectOutput(output.toFile()).start();
             try {
-                if (!process.waitFor(180, TimeUnit.SECONDS)) {
-                    throw new AssertionError("native upgrade fixture command timed out: " + args.getFirst());
+                try {
+                    if (!process.waitFor(180, TimeUnit.SECONDS)) {
+                        throw new AssertionError("native upgrade fixture command timed out: " + activity);
+                    }
+                    return new CommandResult(process.exitValue(), Files.readString(output));
+                } finally {
+                    if (process.isAlive()) process.destroyForcibly();
                 }
-                return new CommandResult(process.exitValue(), Files.readString(output));
-            } finally {
-                if (process.isAlive()) process.destroyForcibly();
+            } catch (InterruptedException | AssertionError failure) {
+                try {
+                    retainInterruptedCommand(activity, output);
+                } catch (IOException retentionFailure) {
+                    failure.addSuppressed(retentionFailure);
+                }
+                throw failure;
             }
         } finally {
             Files.deleteIfExists(output);
+        }
+    }
+
+    private static void retainInterruptedCommand(String activity, Path output) throws IOException {
+        Path scenes = Path.of(System.getProperty("tapstate.e2e.build-directory", "target"), "failure-scenes");
+        Files.createDirectories(scenes);
+        // CI uploads these files. Keep only known phase markers and coded diagnostics from raw output.
+        try (var lines = Files.lines(output)) {
+            var diagnostics = lines.flatMap(line -> SAFE_DIAGNOSTIC.matcher(line).results())
+                    .map(result -> result.group()).distinct().toList();
+            Files.writeString(scenes.resolve(output.getFileName()),
+                    "Interrupted or timed out: " + activity + "\n"
+                            + "Captured bytes: " + Files.size(output) + "\n"
+                            + String.join("\n", diagnostics) + "\n");
         }
     }
 
