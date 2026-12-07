@@ -4,7 +4,7 @@ id: copy_shop
 source: [{ id: shop_db, srs: true }]
 settings: { read_mode: snapshot_and_cdc }
 transforms:
-  - { id: numbered, from: orders, type: map, fields: { order_no: "$id" } }
+  - { id: numbered, from: [orders], type: map, fields: { order_no: "$id" } }
 serve:
   from: [numbered, customers]
   sync:

@@ -33,6 +33,13 @@ final class SourceMoveColumns {
         return Set.copyOf(columns);
     }
 
+    static List<String> writeConflictColumns(TargetTable table) {
+        var fields = new LinkedHashSet<>(table.writeKey());
+        table.indexes().stream().filter(io.tapstate.spi.sink.TargetIndex::unique)
+                .forEach(index -> fields.addAll(index.fields()));
+        return List.copyOf(fields);
+    }
+
     static Map<String, Set<String>> forDirectInputs(Map<String, Step.Inline> steps,
             Map<String, StoreBackedDagSource.CompiledJoin> joins, Map<String, OperatorCoordinatePlan.NestStep> nests,
             Function<FromRef, List<String>> producers, Set<String> sources) {

@@ -3,6 +3,7 @@ package io.tapstate.adapters.mongostore;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
@@ -762,6 +763,20 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             io.tapstate.spi.store.WorkloadClaimFence original, Runnable requireActive) {
         if (Objects.requireNonNull(original, ORIGINAL_ARGUMENT).executionGeneration() < 1) throw MongoCachePipelineAccess.claimFenced();
         return new MongoCacheNestShapeStore(pipelineAccess(scope, original, requireActive), database);
+    }
+
+    /** Without a candidate, capture the baseline. Otherwise check the complete proposed roster against that read. */
+    public SinkPreparationStore.StoppedBatch stoppedTargetBatch(PipelineIntentScope scope, WorkloadClaimFence original,
+            io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive,
+            List<SinkPreparationStore.Input> candidate) {
+        return stoppedTargetBatch(scope, original, Objects.requireNonNull(expected), requireActive, candidate, List.of());
+    }
+
+    public SinkPreparationStore.StoppedBatch stoppedTargetBatch(PipelineIntentScope scope, WorkloadClaimFence original,
+            io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive,
+            List<SinkPreparationStore.Input> candidate, List<SinkPreparationStore.MatchLayout> layout) {
+        var access = pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive);
+        return new MongoSinkPreparationStore(access).stoppedTargets(expected, candidate, List.copyOf(layout));
     }
 
     @Override public io.tapstate.spi.store.KeyedStateStore operatorState(io.tapstate.spi.store.OperatorPlacement placement) {

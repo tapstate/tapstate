@@ -4,10 +4,10 @@ id: visible_orders
 source: [{ id: src_mysql, srs: false }]
 settings: { read_mode: snapshot_and_cdc }
 transforms:
-  - { id: visible, from: orders, type: filter, expr: "after.qty > 0" }
-  - { id: renamed, from: visible, type: map, fields: { order_no: "$id" } }
+  - { id: visible, from: [orders], type: filter, expr: "after.qty > 0" }
+  - { id: renamed, from: [visible], type: map, fields: { order_no: "$id" } }
 serve:
-  from: renamed
+  from: [renamed]
   sync:
     - source: tgt_mongo
       match_fields: [order_no]

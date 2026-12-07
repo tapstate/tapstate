@@ -501,12 +501,33 @@ check even when the node's default fields stay the same. If any table fails,
 the pipeline keeps its previous capture position and writer progress for all
 tables.
 
+When you change match fields and keep the saved position, each private reader
+must report a positioned heartbeat or change before the switch. A quiet source
+can reach the wait limit even while its log is intact. `TS0350014` names the
+source that timed out. All targets keep their previous match fields and capture
+positions, including those using shared capture in the same pipeline. Preserve
+the state, check connectivity and log coverage, and retry when the source is
+active. To resume under the old fields, restore the previous configuration.
+
 If startup rejected the edit before capture and you still have the original
 state, stop with `--keep-state`. Restore the previous selection, upstream
 field mappings and destination names. Check both `match_fields` and the
 override in `match_fields_by_table` for the final table. If the table used
-its inferred key, restore that default. Publish and start the pipeline.
-Check that each target applied any deletes that occurred while it was stopped.
+its inferred key, restore that default.
+
+For example, one Nest output can feed a collection matched on
+`[TENANT, NUMBER]` and another that infers `[ID]`. Adding an explicit
+`match_fields: [ID]` to the second destination changes its saved selection
+even when the columns happen to agree today. Removing that explicit setting
+also requires verification. Restore the original choice on that destination
+before resuming both writers.
+
+Before resuming, verify that the retained change log covers every source
+from its saved position, including any backlog in shared capture. A pipeline
+can report `RUNNING` before the reader discovers that a required log has
+expired. If coverage is uncertain, use the independent rebuild below.
+Otherwise, publish and start the pipeline. Check that each target applied
+the updates and deletes that occurred while it was stopped.
 
 An upstream edit can change the meaning of a key while keeping its name.
 For example, a Map can start copying `ALT_NO` into `NUMBER` where it used
@@ -516,6 +537,24 @@ the saved position advanced past that delete, restoring the mapping alone
 will not replay it. Stop with `--keep-state`, preserve all targets and
 reconcile each one against the source at a common position. If you cannot
 verify that position, use the independent rebuild below.
+
+For a direct table copy, you can check which record owns each proposed key
+using a full **Unique key** validation run. First establish that both tables
+represent the same source position and keep them stable throughout the scan.
+Confirm that each key is independently unique and non-null. Select the stable
+identity followed by the proposed match fields, listing shared columns once.
+For example, with identity `(tenant, id)` and proposed key `(tenant, order_no)`,
+compare `(tenant, id, order_no)` on both sides. If two orders traded numbers,
+each key set alone still matches. The combined check reports two missing pairs
+and two unexpected pairs. Target-only fields stay outside the comparison.
+
+Check the report for table failures and incomplete scans before interpreting
+the differences. A clean result verifies the observed pairs only. You still
+need to verify the rest of the output, settled writes and source log coverage.
+For Map, Filter and Nest, compare the output at the saved position with the
+target, including which rows were visible. A direct source comparison cannot
+establish that correspondence. Validation leaves the retained selection in
+place and does not clear `TS0480050`.
 
 After resetting a pipeline that used explicit match fields, removing the fields
 and choosing **keep** could leave rows matched only by the old key. Tapstate
@@ -545,6 +584,12 @@ inspection. To stop it explicitly in the CLI, use `stop <pipeline-id> --keep-sta
 If a reset of that stopped pipeline returns HTTP 409 with `TS0480043`, the
 original stop remains in effect. Tapstate retains the source cursor and pending
 batches so it can check the original write on restart.
+
+A planned stop can also leave this interval open. The new document may be
+visible in every target while the source position or a writer confirmation
+is still pending. On restart, Tapstate checks that interval before checking
+an edited match configuration. Resolve `TS0480043` first. If the next start
+reports `TS0480050`, restore the previous match settings as described above.
 
 Manual position changes also return HTTP 409 with `TS0480043` when a pending
 key move needs the selected capture's progress. For a shared capture, this

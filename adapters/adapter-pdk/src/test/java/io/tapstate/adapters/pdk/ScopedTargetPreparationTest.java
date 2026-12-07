@@ -16,6 +16,26 @@ import static org.assertj.core.api.Assertions.*;
 
 class ScopedTargetPreparationTest {
     @Test
+    void onlyAFreshPreparationCanCreateAMissingSelectedTable(@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory)
+            throws Throwable {
+        var target = new TargetTable("orders", TARGET.fields(), TARGET.indexes(), null, List.of("id"));
+        var store = new Receipts(new ArrayList<>(), target);
+        var receipts = binding(store);
+        var targets = Map.of("orders_stream", target);
+        Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks = Map.of("orders_stream", evidence -> {});
+        try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(directory), Map.of("exists", false))) {
+            assertThat(PdkSinkKeyConstraints.checkExisting(connector, targets, checks, receipts, false))
+                    .containsExactly("orders");
+            receipts.complete(receipts.begin(target), true);
+            assertThatThrownBy(() -> PdkSinkKeyConstraints.checkExisting(connector, targets, checks, binding(store), false))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(failure.args()).containsEntry("table", "orders");
+                    });
+        }
+    }
+
+    @Test
     void checksStoredKeyTypesOnceAndSkipsTheTargetQueryOnResume(@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory)
             throws Throwable {
         var target = new TargetTable("orders", List.of(

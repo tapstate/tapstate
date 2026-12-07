@@ -5,6 +5,8 @@ import io.tapstate.app.IsolatedConnectionDiagnostics;
 import io.tapstate.app.ObservationWorkerFixture;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
+import java.util.function.BiConsumer;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.testsupport.MongoRenewedTopology;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -56,7 +58,7 @@ final class InProcessServer implements ServerHandle {
         this.ownsStagingDirectory = ownsStagingDirectory;
     }
 
-    void inspectStorageNow() throws ReflectiveOperationException {
+    private Object nativeBusiness() throws ReflectiveOperationException {
         Class<?> rootType = Class.forName("io.tapstate.app.StorageRoot");
         var root = context.getBean(rootType);
         var runtimeMethod = rootType.getDeclaredMethod("runtime");
@@ -64,7 +66,33 @@ final class InProcessServer implements ServerHandle {
         var runtime = runtimeMethod.invoke(root);
         var businessMethod = runtime.getClass().getDeclaredMethod("business");
         businessMethod.setAccessible(true);
-        var business = ((java.util.Optional<?>) businessMethod.invoke(runtime)).orElseThrow();
+        return ((java.util.Optional<?>) businessMethod.invoke(runtime)).orElseThrow();
+    }
+
+    @SuppressWarnings("unchecked")
+    List<io.tapstate.spi.store.SinkPreparationStore.Input> stoppedSyncPreparations(PipelineIntentSnapshot intent,
+            long epoch, io.tapstate.core.model.PipelineResource candidate) throws ReflectiveOperationException {
+        var business = nativeBusiness();
+        var method = business.getClass().getDeclaredMethod("stoppedSyncPreparations",
+                PipelineIntentSnapshot.class, long.class, io.tapstate.core.model.PipelineResource.class);
+        method.setAccessible(true);
+        return (List<io.tapstate.spi.store.SinkPreparationStore.Input>) org.springframework.util.ReflectionUtils
+                .invokeMethod(method, business, intent, epoch, candidate);
+    }
+
+    @SuppressWarnings("unchecked")
+    Map<String, Long> compareStoppedSyncRows(PipelineIntentSnapshot intent,
+            long epoch, io.tapstate.core.model.PipelineResource candidate) throws ReflectiveOperationException {
+        var business = nativeBusiness();
+        var method = business.getClass().getDeclaredMethod("compareStoppedSyncRows",
+                PipelineIntentSnapshot.class, long.class, io.tapstate.core.model.PipelineResource.class);
+        method.setAccessible(true);
+        return (Map<String, Long>) org.springframework.util.ReflectionUtils
+                .invokeMethod(method, business, intent, epoch, candidate);
+    }
+
+    void inspectStorageNow() throws ReflectiveOperationException {
+        var business = nativeBusiness();
         var field = business.getClass().getDeclaredField("storageInspection");
         field.setAccessible(true);
         var inspection = field.get(business);

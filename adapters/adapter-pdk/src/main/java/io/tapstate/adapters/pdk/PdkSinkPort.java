@@ -254,7 +254,8 @@ public final class PdkSinkPort implements SinkPort {
                 identities.values().forEach(TargetIdentityProjection::requireUsable);
                 PdkTargetIdentityPlanner.requireSame(config, plannedIdentities, identities);
                 var missing = selectedKeys.isEmpty() ? java.util.Set.<String>of()
-                        : PdkSinkKeyConstraints.checkExisting(connector, targets, selectedKeys);
+                        : PdkSinkKeyConstraints.checkExisting(connector, targets, selectedKeys, preparations,
+                                pass == PreparationPass.FINISH);
                 if (pass != PreparationPass.FINISH && !selectedKeys.isEmpty()
                         && !(config.fullLoad() && config.onFullLoad() == io.tapstate.spi.sink.OnFullLoad.CLEAR)) {
                     var existing = selectedKeys.keySet().stream().map(targets::get)

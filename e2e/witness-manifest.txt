@@ -128,6 +128,8 @@ two-tables-become-one-document-in-the-managed-store on IN_PROCESS
 two-tables-become-one-document-in-the-managed-store on REAL_PROCESS
 renamed-parent-keys-keep-expanded-rows-distinct on IN_PROCESS
 renamed-parent-keys-keep-expanded-rows-distinct on REAL_PROCESS
+renamed-tables-choose-their-own-match-fields on IN_PROCESS
+renamed-tables-choose-their-own-match-fields on REAL_PROCESS
 an-unwind-index-cannot-overwrite-a-parent-column on IN_PROCESS
 an-unwind-index-cannot-overwrite-a-parent-column on REAL_PROCESS
 an-unwind-element-key-cannot-overwrite-a-parent-column on IN_PROCESS
@@ -142,3 +144,5 @@ several-tables-feed-one-array-and-each-keeps-its-own-rows on IN_PROCESS
 several-tables-feed-one-array-and-each-keeps-its-own-rows on REAL_PROCESS
 a-filter-reads-the-clock-when-each-row-arrives on IN_PROCESS
 a-filter-reads-the-clock-when-each-row-arrives on REAL_PROCESS
+a-filtered-order-matches-its-renamed-key on IN_PROCESS
+a-filtered-order-matches-its-renamed-key on REAL_PROCESS

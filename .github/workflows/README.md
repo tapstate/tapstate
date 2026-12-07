@@ -62,6 +62,21 @@ null. Nightly runs the MySQL and MongoDB example
 `a-script-reshapes-the-assembled-document` with the published connectors to
 verify the document rewritten by a child insert after Nest.
 
+## Target match fields
+
+PR and main run the unit cases for stopped target selection, key pairing,
+source retention and writer coverage. `NativeStoppedTerminalRecheckTest`
+changes the configuration revision, desired state, execution plan or checkpoint during
+comparison and verifies that the original stop can no longer authorize it.
+
+The full connector suite runs `a-filtered-order-matches-its-renamed-key` and
+`renamed-tables-choose-their-own-match-fields` in both execution modes.
+`ExplicitTargetKeyIT` also interrupts the preparation write on a local replica
+set. It checks that private windows, shared subscriptions and target receipts
+survive the failure, then retries the same selection and checks the queued
+changes. These cases require the published MySQL and MongoDB connectors.
+Managed Atlas checks use the controlled fixture in `RealMySqlToAtlasPipelineIT`.
+
 ## Hundred-table verification
 
 `AHundredTablesShareTheSinksWritersIT` runs in the default verification inventory.

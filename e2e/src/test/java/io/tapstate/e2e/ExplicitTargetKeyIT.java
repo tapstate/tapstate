@@ -1,6 +1,7 @@
 package io.tapstate.e2e;
 
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.IndexOptions;
 import io.tapstate.adapters.pdk.ConnectorError;
 import io.tapstate.adapters.pdk.ConnectorIntrospector;
@@ -9,9 +10,11 @@ import io.tapstate.adapters.pdk.PdkSinkPort;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.spi.sink.DdlPolicy;
 import io.tapstate.spi.sink.SinkConfig;
 import io.tapstate.spi.sink.TargetField;
@@ -21,6 +24,8 @@ import io.tapstate.spi.store.IoError;
 import io.tapstate.testsupport.DockerGate;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.sql.Statement;
 import java.time.Duration;
@@ -141,23 +146,48 @@ class ExplicitTargetKeyIT {
         verifyOrders(false, true);
     }
 
+    @ParameterizedTest
+    @CsvSource({"true,false", "false,true"})
+    void stoppedOrdinarySelectionRebuildsEveryPreparationBeforeReadingNewRows(boolean project, boolean shared) throws Exception {
+        verifyOrders(project, shared, Tiers.IN_PROCESS);
+    }
+
+    @Test void mixedCaptureSwitchesThePrivateWindowAndSharedSubscriptionTogether() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mysql", "mongodb-atlas");
+        String database = "mixed_" + UUID.randomUUID().toString().replace("-", "");
+        try (var target = NetworkedMongo.startWithTestCommands()) {
+            verifyOrders(database, target.uriForThisHost(database), false, true, Tiers.IN_PROCESS, target, true);
+        }
+    }
+
     private void verifyOrders(boolean project, boolean shared) throws Exception {
+        verifyOrders(project, shared, Tiers.REAL_PROCESS);
+    }
+
+    private void verifyOrders(boolean project, boolean shared, Tiers tier) throws Exception {
         DockerGate.require();
         RealConnectorGate.require("mysql", "mongodb-atlas");
         String database = "orders_" + UUID.randomUUID().toString().replace("-", "");
-        try (var target = NetworkedMongo.start()) {
-            verifyOrders(database, target.uriForThisHost(database), project, shared);
+        boolean interruptSwitch = tier == Tiers.IN_PROCESS;
+        try (var target = interruptSwitch ? NetworkedMongo.startWithTestCommands() : NetworkedMongo.start()) {
+            verifyOrders(database, target.uriForThisHost(database), project, shared, tier, interruptSwitch ? target : null, false);
         }
     }
 
     static void verifyOrders(String database, String targetUri, boolean project, boolean shared) throws Exception {
+        verifyOrders(database, targetUri, project, shared, Tiers.REAL_PROCESS, null, false);
+    }
+
+    private static void verifyOrders(String database, String targetUri, boolean project, boolean shared, Tiers tier,
+            NetworkedMongo isolatedStore, boolean mixed) throws Exception {
         var mysql = SharedMySql.settings(database);
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
                 AutoCloseable dropSource = () -> sql.execute("DROP DATABASE `" + database + "`");
                 var client = MongoClients.create(targetUri);
                 AutoCloseable dropTarget = () -> client.getDatabase(database).drop();
-                var storage = PreparedNativeStore.create();
-                var server = Tiers.REAL_PROCESS.launch(storage)) {
+                var storage = isolatedStore == null ? PreparedNativeStore.create() : PreparedNativeStore.createOn(isolatedStore);
+                var server = tier.launch(storage)) {
             sql.execute("CREATE TABLE ORDERS (ID INT PRIMARY KEY, TENANT INT NOT NULL, ORDER_NO INT NOT NULL, "
                     + (project ? "ALT_NO INT NOT NULL DEFAULT 900, UNIQUE KEY uq_alt (TENANT, ALT_NO), " : "")
                     + "VAL INT, UNIQUE KEY uq_order (TENANT, ORDER_NO))");
@@ -177,8 +207,9 @@ class ExplicitTargetKeyIT {
             }
             var returns = client.getDatabase(database).getCollection("live_RETURNS");
             if (shared) {
-                sql.execute("CREATE TABLE RETURNS (ID INT PRIMARY KEY, REF_NO INT NOT NULL UNIQUE)");
-                sql.executeUpdate("INSERT INTO RETURNS VALUES (7, 42)");
+                sql.execute("CREATE TABLE RETURNS (ID INT PRIMARY KEY, REF_NO INT NOT NULL UNIQUE"
+                        + (mixed ? ", VAL INT NOT NULL DEFAULT 0" : "") + ")");
+                sql.executeUpdate("INSERT INTO RETURNS (ID, REF_NO) VALUES (7, 42)");
                 returns.createIndex(new Document("REF_NO", 1), new IndexOptions().unique(true));
                 returns.createIndex(new Document("ID", 1), new IndexOptions().unique(true));
                 returns.insertOne(new Document("_id", "r").append("ID", 107L).append("REF_NO", 42L));
@@ -196,7 +227,11 @@ class ExplicitTargetKeyIT {
                     config: %s
                     mode: cdc
                     tables: %s
-                    """.formatted(JsonWriter.write(mysql), shared ? "[ORDERS, RETURNS]" : "[ORDERS]"));
+                    """.formatted(JsonWriter.write(mysql), shared && !mixed ? "[ORDERS, RETURNS]" : "[ORDERS]"));
+            if (mixed) {
+                workspace.put("returns.tap.yml", workspace.get("source.tap.yml")
+                        .replace("mysql_orders", "mysql_returns").replace("[ORDERS]", "[RETURNS]"));
+            }
             workspace.put("target.tap.yml", """
                     version: tapstate/v1
                     kind: source
@@ -206,6 +241,7 @@ class ExplicitTargetKeyIT {
                     """.formatted(JsonWriter.write(Map.of("isUri", true, "uri", targetUri))));
             control.apply(workspace);
             control.discoverSchema("mysql_orders", "mysql", mysql);
+            if (mixed) control.discoverSchema("mysql_returns", "mysql", mysql);
             String transforms = project ? """
                     transforms:
                       - { id: visible, from: ORDERS, type: filter, expr: "after.VAL >= 0", execution: { parallelism: 4 } }
@@ -225,6 +261,11 @@ class ExplicitTargetKeyIT {
                           %smatch_fields_by_table: { live_ORDERS: [TENANT, %s] }
                     """.formatted(shared, transforms, shared ? "[ORDERS, RETURNS]" : project ? "renamed" : "ORDERS",
                             shared ? "match_fields: [REF_NO]\n      " : "", key));
+            if (mixed) {
+                workspace.compute("orders.tap.yml", (name, text) -> text
+                        .replace("srs: true}]", "srs: true}, {id: mysql_returns, as: returns_input, srs: false}]")
+                        .replace("from: [ORDERS, RETURNS]", "from: [mysql_orders.ORDERS, returns_input.RETURNS]"));
+            }
             if (project) {
                 workspace.merge("orders.tap.yml", """
                             - id: primary_copy
@@ -234,7 +275,8 @@ class ExplicitTargetKeyIT {
                         """, String::concat);
             }
             control.apply(workspace);
-            control.startAnswering(PIPELINE, "target-not-empty", "keep");
+            if (isolatedStore != null) startKeepingBothTargets(control);
+            else control.startAnswering(PIPELINE, "target-not-empty", "keep");
             Await.until("snapshot matches the existing tenant documents despite different source IDs", BOUND, () -> {
                 assertThat(control.failure(PIPELINE)).isEmpty();
                 return rows.countDocuments(order(key, "a", 1, 10, 42, 11)) == 1
@@ -281,8 +323,21 @@ class ExplicitTargetKeyIT {
             }, () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
             assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                     order(key, "a", 1, 10, 43, 33), order(key, "b", 2, 20, 42, 22));
-            stopAndSettle(control);
+            stopAfterConfirmedMoves(control, storage);
             sql.executeUpdate("UPDATE ORDERS SET VAL=66 WHERE ID=1");
+            if (server instanceof InProcessServer local) {
+                if (mixed) {
+                    // Both readers have positioned deliveries waiting at the stopped boundary.
+                    sql.executeUpdate("UPDATE RETURNS SET VAL=71 WHERE ID=7");
+                    workspace.compute("orders.tap.yml", (name, text) -> text.replace("[REF_NO]", "[ID]"));
+                    control.apply(workspace);
+                } else {
+                    checkStoppedSyncPreparations(local, storage, control, workspace, shared, sql, shared ? rows : byId);
+                }
+                if (shared) verifySharedSwitch(storage, control, sql, rows, returns, mixed);
+                else verifyPrivateSwitch(storage, control, workspace, sql, rows, byId);
+                return;
+            }
             if (shared) sql.executeUpdate("UPDATE RETURNS SET REF_NO=43 WHERE ID=7");
             if (project) {
                 // Moving the same mapping to a shared definition preserves both match-key origins.
@@ -308,7 +363,7 @@ class ExplicitTargetKeyIT {
             }, () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
             assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                     order(key, "a", 1, 10, 43, 66), order(key, "b", 2, 20, 42, 22));
-            stopAndSettle(control);
+            stopAfterConfirmedMoves(control, storage);
             if (shared) {
                 assertThat(returns.find().into(new ArrayList<>())).containsExactly(
                         new Document("_id", "r").append("ID", 7L).append("REF_NO", 43L));
@@ -334,6 +389,7 @@ class ExplicitTargetKeyIT {
                     sql.executeUpdate("DELETE FROM ORDERS WHERE ID=1");
                 } else {
                     sql.executeUpdate("UPDATE ORDERS SET VAL=77 WHERE ID=1");
+                    if (!shared) sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=46 WHERE ID=1");
                 }
                 if (shared) sql.executeUpdate("UPDATE RETURNS SET REF_NO=44 WHERE ID=7");
                 control.lifecycle(PIPELINE, LifecycleVerb.START);
@@ -341,8 +397,9 @@ class ExplicitTargetKeyIT {
                         () -> control.failure(PIPELINE).isPresent(), () -> control.pipelineStatus(PIPELINE).toString());
                 var failure = control.failure(PIPELINE).orElseThrow();
                 assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED.code());
-                assertThat(failure.params()).containsEntry("pipeline", PIPELINE)
-                        .containsEntry("table", shared ? "live_RETURNS" : "live_ORDERS");
+                assertThat(failure.params()).containsEntry("pipeline", PIPELINE);
+                if (project) assertThat(failure.params().get("table")).isIn("by_id_ORDERS", "live_ORDERS");
+                else assertThat(failure.params()).containsEntry("table", shared ? "live_RETURNS" : "live_ORDERS");
                 // Keep opaque source offsets out of assertion output.
                 assertThat(progress.equals(sourceProgress(storage, shared)))
                         .as("original capture and writer progress").isTrue();
@@ -354,6 +411,7 @@ class ExplicitTargetKeyIT {
                 if (project) assertThat(byId.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                         order(key, "original", 1, 10, 43, 66), peer);
                 stopAndSettle(control);
+                if (!shared && !project) sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=43 WHERE ID=1");
                 workspace.put("orders.tap.yml", originalPipeline);
                 if (project) {
                     // The two projections have the same names, types and proven unique keys.
@@ -440,6 +498,257 @@ class ExplicitTargetKeyIT {
         }
     }
 
+    private static void startKeepingBothTargets(ControlPlane control) {
+        // A cold connector can time out for just one collection. Use the same complete report for both decisions.
+        Await.until("both target collections are visible to the initial checks", BOUND, () -> {
+            var report = control.startChecks(PIPELINE);
+            var decisions = new ArrayList<Map<String, Object>>();
+            for (var item : (List<?>) report.get("findings")) {
+                if (item instanceof Map<?, ?> finding && "CONFIRM".equals(finding.get("behavior"))) {
+                    assertThat(finding.get("check")).isEqualTo("target-not-empty");
+                    decisions.add(Map.of("finding", finding.get("key"), "action", "keep"));
+                }
+            }
+            if (decisions.size() != 2) return false;
+            var answer = control.start(PIPELINE, decisions, (String) report.get("contentHash"));
+            assertThat(answer.status()).as("start keeping both targets").isEqualTo(200);
+            return true;
+        }, () -> "expected keep decisions for both existing targets");
+    }
+
+    private static void checkStoppedSyncPreparations(InProcessServer server, PreparedNativeStore storage,
+            ControlPlane control, Map<String, String> workspace, boolean shared, Statement sql, MongoCollection<Document> peer) throws Exception {
+        var pipeline = workspace.get("orders.tap.yml");
+        var intent = NativePipelineScopes.intent(storage, PIPELINE);
+        var parser = new DslParser();
+        try (var cache = MongoClients.create(storage.cacheUri())) {
+            var db = cache.getDatabase(storage.cacheDatabase());
+            var receipts = db.getCollection("sink_preparations");
+            var frozen = receipts.find().into(new ArrayList<>());
+            var position = sourceProgress(storage, shared);
+            long epoch = db.getCollection("pipeline_state").find(new Document("_id", PIPELINE)).first().getLong("epoch");
+            var original = server.stoppedSyncPreparations(intent, epoch, (PipelineResource) parser.parse(pipeline));
+            assertThat(original).hasSize(2);
+            var changed = shared ? "live_RETURNS" : "live_ORDERS";
+            var selection = shared ? "[REF_NO]" : "[TENANT, NUMBER]";
+            var edited = pipeline.replace(selection, "[ID]");
+            var candidate = (PipelineResource) parser.parse(edited);
+            var proposed = server.stoppedSyncPreparations(intent, epoch, candidate);
+            assertThat(proposed).hasSize(2);
+            for (var previous : original) {
+                if (!changed.equals(previous.key().target())) {
+                    assertThat(proposed).contains(previous);
+                    continue;
+                }
+                var next = proposed.stream().filter(t -> t.key().equals(previous.key())).findFirst().orElseThrow();
+                assertThat(next.matchFields()).containsExactly("ID");
+                assertThat(next.modelHash()).isEqualTo(previous.modelHash());
+                assertThat(next.matchOriginHash()).isNotNull().isNotEqualTo(previous.matchOriginHash());
+            }
+            if (shared) {
+                var fallback = pipeline.replace("match_fields: [REF_NO]", "");
+                var inferred = server.stoppedSyncPreparations(intent, epoch, (PipelineResource) parser.parse(fallback));
+                assertThat(inferred.stream().filter(t -> changed.equals(t.key().target())).findFirst().orElseThrow()
+                        .matchFields()).isEmpty();
+            }
+            if (!shared) {
+                // Only live_ORDERS has a destination-only unique index on (TENANT, VAL).
+                // The stopped source has VAL=66, while the last confirmed target still holds 33.
+                assertThatThrownBy(() -> server.compareStoppedSyncRows(intent, epoch, candidate))
+                        .isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                            assertThat(error.args()).containsEntry("table", "live_ORDERS");
+                        });
+                sql.executeUpdate("UPDATE ORDERS SET VAL=33 WHERE ID=1");
+                sql.executeUpdate("INSERT INTO ORDERS (ID, TENANT, ORDER_NO, VAL) VALUES (4, 30, 42, -1)");
+            }
+            var visible = shared ? Map.of("ORDERS", 2L, "RETURNS", 1L) : Map.of("ORDERS", 2L);
+            assertThat(server.compareStoppedSyncRows(intent, epoch, candidate)).isEqualTo(visible);
+            var defaults = pipeline.replaceAll("(?m)^ +match_fields.*\\R", "");
+            assertThat(defaults).doesNotContain("match_fields");
+            var inferred = (PipelineResource) parser.parse(defaults);
+            assertThat(server.stoppedSyncPreparations(intent, epoch, inferred)).hasSize(2).allSatisfy(input -> {
+                assertThat(input.matchFields()).isEmpty();
+                assertThat(input.matchOriginHash()).isNull();
+            });
+            assertThat(server.compareStoppedSyncRows(intent, epoch, inferred)).isEqualTo(visible);
+            String change = shared ? "UPDATE RETURNS SET REF_NO=%d WHERE ID=7" : "UPDATE ORDERS SET ORDER_NO=%d WHERE ID=1";
+            sql.executeUpdate(change.formatted(55));
+            try {
+                assertThatThrownBy(() -> server.compareStoppedSyncRows(intent, epoch, candidate))
+                        .isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                            if (shared) assertThat(error.args()).containsEntry("table", changed);
+                            else assertThat(error.args().get("table")).isIn(changed, "by_id_ORDERS");
+                        });
+            } finally {
+                sql.executeUpdate(change.formatted(shared ? 42 : 43));
+            }
+            var row = peer.find(new Document("ID", 1)).first();
+            var filter = new Document("_id", row.get("_id"));
+            peer.updateOne(filter, new Document("$set", new Document("ID", 99)));
+            try {
+                assertThatThrownBy(() -> server.compareStoppedSyncRows(intent, epoch, candidate))
+                        .isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                            assertThat(error.args()).containsEntry("table", shared ? "live_ORDERS" : "by_id_ORDERS");
+                        });
+            } finally {
+                peer.replaceOne(filter, row);
+            }
+            var moved = (PipelineResource) parser.parse(edited.replace("prefix: live_", "prefix: other_"));
+            assertThatThrownBy(() -> server.stoppedSyncPreparations(intent, epoch, moved)).isInstanceOf(TapstateException.class);
+            // Publication replaces the CONFIG definition. The original writer selection must still be provable.
+            workspace.put("orders.tap.yml", edited);
+            control.apply(workspace);
+            var saved = NativePipelineScopes.intent(storage, PIPELINE);
+            assertThat(server.stoppedSyncPreparations(saved, epoch, candidate)).isEqualTo(proposed);
+            assertThat(server.compareStoppedSyncRows(saved, epoch, candidate)).isEqualTo(visible);
+            if (!shared) {
+                var changedFilter = edited.replace("after.VAL >= 0", "after.VAL >= 1");
+                assertThat(changedFilter).isNotEqualTo(edited);
+                workspace.put("orders.tap.yml", changedFilter);
+                control.apply(workspace);
+                var modified = NativePipelineScopes.intent(storage, PIPELINE);
+                var modifiedPipeline = (PipelineResource) parser.parse(changedFilter);
+                assertThatThrownBy(() -> server.stoppedSyncPreparations(modified, epoch, modifiedPipeline))
+                        .isInstanceOf(TapstateException.class);
+            }
+            assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(frozen);
+            assertThat(sourceProgress(storage, shared).equals(position)).isTrue();
+        }
+    }
+
+    private static void interruptAndRetrySwitch(PreparedNativeStore storage, ControlPlane control, boolean shared,
+            MongoCollection<Document> rows, MongoCollection<Document> peer, boolean firstNestSelection, Runnable verifyRollback) {
+        try (var cache = MongoClients.create(storage.cacheUri())) {
+            var database = cache.getDatabase(storage.cacheDatabase());
+            var receipts = database.getCollection("sink_preparations");
+            var before = receipts.find().into(new ArrayList<>());
+            var position = sourceProgress(storage, shared);
+            var claims = database.getCollection("workload_claims");
+            var scope = new Document("pipelineScope.pipelineId", PIPELINE).append("sinkPreparations", new Document("$exists", true));
+            var prior = claims.find(scope).first();
+            var first = rows.find().into(new ArrayList<>());
+            var second = peer.find().into(new ArrayList<>());
+            var roots = database.getCollection("nest_state");
+            var rootScope = new Document("_id.placement.scope.pipelineId", PIPELINE);
+            var history = firstNestSelection ? roots.find(rootScope).into(new ArrayList<>()) : List.<Document>of();
+            if (firstNestSelection) assertThat(history).isNotEmpty();
+            // The window or membership has already been staged in the transaction when its first target write fails.
+            var admin = cache.getDatabase("admin");
+            var fault = new Document("configureFailPoint", "failCommand");
+            var rule = new Document("failCommands", List.of("update"))
+                    .append("namespace", receipts.getNamespace().getFullName()).append("errorCode", 13);
+            var armed = admin.runCommand(new Document(fault).append("mode", "alwaysOn").append("data", rule));
+            Document disabled;
+            try {
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                Await.until("the interrupted switch reports the target write failure", BOUND,
+                        () -> control.failure(PIPELINE).isPresent(), () -> control.pipelineStatus(PIPELINE).toString());
+                assertThat(control.failure(PIPELINE).orElseThrow().code()).isEqualTo(IoError.STORE_UNAVAILABLE.code());
+            } finally {
+                disabled = admin.runCommand(new Document(fault).append("mode", "off"));
+            }
+            assertThat(disabled.get("count", Number.class).longValue()).isGreaterThan(armed.get("count", Number.class).longValue());
+            stopAndSettle(control);
+            var interrupted = claims.find(scope).first();
+            assertThat(interrupted.getLong("executionGeneration")).isGreaterThan(prior.getLong("executionGeneration"));
+            assertThat(interrupted.get("sinkPreparations")).isEqualTo(prior.get("sinkPreparations"));
+            assertThat(interrupted.get("pipelineSources")).isEqualTo(prior.get("pipelineSources"));
+            assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(before);
+            assertThat(position.equals(sourceProgress(storage, shared))).as("old window and writer confirmations").isTrue();
+            verifyRollback.run();
+            assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(first);
+            assertThat(peer.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(second);
+            if (firstNestSelection) {
+                assertThat(roots.find(rootScope).into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(history);
+            }
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            if (firstNestSelection) {
+                Await.until("first selection commits the root history with both targets", BOUND, () -> {
+                    assertThat(control.failure(PIPELINE)).isEmpty();
+                    var batch = receipts.find().into(new ArrayList<>());
+                    return batch.size() == 2 && batch.stream().noneMatch(before::contains)
+                            && batch.stream().allMatch(r -> "READY".equals(r.getString("phase")))
+                            && roots.find(rootScope).into(new ArrayList<>()).stream().anyMatch(r -> !history.contains(r));
+                }, () -> control.pipelineStatus(PIPELINE).toString());
+                return;
+            }
+            Await.until("only the selected table changes its match fields", BOUND, () -> {
+                assertThat(control.failure(PIPELINE)).isEmpty();
+                var batch = receipts.find().into(new ArrayList<>());
+                return batch.size() == 2 && batch.stream().allMatch(r -> "READY".equals(r.getString("phase")))
+                        && batch.stream().filter(before::contains).count() == 1
+                        && batch.stream().filter(r -> !before.contains(r)).allMatch(r ->
+                                r.get("input", Document.class).getList("matchFields", String.class).size() == 1);
+            }, () -> control.pipelineStatus(PIPELINE).toString());
+        }
+    }
+
+    private static void verifySharedSwitch(PreparedNativeStore storage, ControlPlane control, Statement sql,
+            MongoCollection<Document> rows, MongoCollection<Document> returns, boolean mixed) throws Exception {
+        if (mixed) {
+            try (var documents = new NativeSrsDocuments(storage)) {
+                var direct = documents.directChannel(PIPELINE, "returns_input");
+                var member = documents.pipelineMembership(PIPELINE, "mysql_orders");
+                assertThat(direct).isNotNull();
+                assertThat(member).isNotNull();
+                interruptAndRetrySwitch(storage, control, true, rows, returns, false, () -> {
+                    assertThat(documents.directChannel(PIPELINE, "returns_input")).isEqualTo(direct);
+                    assertThat(documents.pipelineMembership(PIPELINE, "mysql_orders")).isEqualTo(member);
+                });
+                assertThat(documents.directChannel(PIPELINE, "returns_input")).isNotEqualTo(direct);
+                assertThat(documents.pipelineMembership(PIPELINE, "mysql_orders")).isNotEqualTo(member);
+                Await.until("the private reader delivers the held row after both switches commit", BOUND, () -> {
+                    assertThat(control.failure(PIPELINE)).isEmpty();
+                    return returns.countDocuments(new Document("_id", "r").append("VAL", 71)) == 1;
+                }, () -> control.pipelineStatus(PIPELINE).toString());
+            }
+        } else {
+            interruptAndRetrySwitch(storage, control, true, rows, returns, false, () -> {});
+        }
+        sql.executeUpdate("UPDATE RETURNS SET REF_NO=46 WHERE ID=7");
+        Await.until("the unchanged table catches up and the switched table keeps its document", BOUND, () -> {
+            assertThat(control.failure(PIPELINE)).isEmpty();
+            return rows.countDocuments() == 2 && returns.countDocuments() == 1
+                    && rows.countDocuments(order("ORDER_NO", "a", 1, 10, 43, 66)) == 1
+                    && returns.countDocuments(new Document("_id", "r").append("ID", 7).append("REF_NO", 46)) == 1;
+        }, () -> control.pipelineStatus(PIPELINE).toString());
+        stopAfterConfirmedMoves(control, storage);
+        sql.executeUpdate("DELETE FROM RETURNS WHERE ID=7");
+        control.lifecycle(PIPELINE, LifecycleVerb.START);
+        Await.until("the shared subscriber resumes and deletes using ID", BOUND, () -> {
+            assertThat(control.failure(PIPELINE)).isEmpty();
+            return returns.countDocuments() == 0 && rows.countDocuments() == 2;
+        }, () -> control.pipelineStatus(PIPELINE).toString());
+        stopAndSettle(control);
+    }
+
+    private static void verifyPrivateSwitch(PreparedNativeStore storage, ControlPlane control,
+            Map<String, String> workspace, Statement sql, MongoCollection<Document> rows, MongoCollection<Document> peer)
+            throws Exception {
+        workspace.compute("orders.tap.yml", (name, text) -> text.replace("after.VAL >= 1", "after.VAL >= 0"));
+        control.apply(workspace);
+        interruptAndRetrySwitch(storage, control, false, rows, peer, false, () -> {});
+        sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=45, VAL=88 WHERE ID=1");
+        Await.until("both original documents follow the new match key", BOUND, () -> {
+            assertThat(control.failure(PIPELINE)).isEmpty();
+            return rows.countDocuments() == 2 && peer.countDocuments() == 2
+                    && rows.countDocuments(order("NUMBER", "a", 1, 10, 45, 88)) == 1
+                    && peer.countDocuments(order("NUMBER", "original", 1, 10, 45, 88)) == 1;
+        }, () -> control.pipelineStatus(PIPELINE).toString());
+        stopAndSettle(control);
+        sql.executeUpdate("UPDATE ORDERS SET VAL=89 WHERE ID=1");
+        control.lifecycle(PIPELINE, LifecycleVerb.START);
+        Await.until("a normal restart retains the switched key", BOUND, () -> {
+            assertThat(control.failure(PIPELINE)).isEmpty();
+            return rows.countDocuments(order("NUMBER", "a", 1, 10, 45, 89)) == 1
+                    && peer.countDocuments(order("NUMBER", "original", 1, 10, 45, 89)) == 1;
+        }, () -> control.pipelineStatus(PIPELINE).toString());
+        stopAndSettle(control);
+    }
+
     private static Document sourceProgress(PreparedNativeStore storage, boolean shared) {
         try (var documents = new NativeSrsDocuments(storage)) {
             if (!shared) return documents.directChannel(PIPELINE, "mysql_orders");
@@ -448,6 +757,20 @@ class ExplicitTargetKeyIT {
             var key = member.get("_id", Document.class);
             return documents.consumerOffset(key.getString("chain"), key.getString("consumer"));
         }
+    }
+
+    // Target visibility precedes durable source and writer confirmations. A planned
+    // restart must not race the separate recovery guard for interrupted key moves.
+    private static void stopAfterConfirmedMoves(ControlPlane control, PreparedNativeStore storage) {
+        try (var config = MongoClients.create(storage.configurationUri())) {
+            var windows = config.getDatabase(storage.configurationDatabase()).getCollection("pipeline_key_move_windows");
+            var filter = new Document("_id", PIPELINE);
+            Await.until("all key moves are durably confirmed before planned stop", BOUND, () -> {
+                assertThat(control.failure(PIPELINE)).isEmpty();
+                return windows.countDocuments(filter) == 0;
+            }, () -> control.pipelineStatus(PIPELINE).toString());
+        }
+        stopAndSettle(control);
     }
 
     private static void stopAndSettle(ControlPlane control) {

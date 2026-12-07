@@ -61,6 +61,44 @@ class NativeStoppedTerminalRecheckTest {
         verifyNoMoreInteractions(f.cache, f.intents, f.operators);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"edit", "restart", "new-plan", "checkpoint"})
+    void ordinaryInspectionRejectsAChangedStopDuringComparison(String change) {
+        var f = new Fixture();
+        var ownership = mock(PipelineActuationOwnership.class);
+        var command = mock(PipelineActuationOwnership.Control.class);
+        when(ownership.controlAfterPass(eq(SCOPE), eq(false), any())).thenReturn(command);
+        when(command.claim()).thenReturn(FENCE);
+        var states = mock(StateStore.class);
+        when(f.cache.pipelineStates(SCOPE)).thenReturn(states);
+        when(states.read("p")).thenReturn(Optional.of(CHECKPOINT));
+        var preparations = mock(PipelineStatePreparations.class);
+        var node = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
+                FENCE.owner(), 1, 0, 1);
+        when(f.config.preparations()).thenReturn(preparations);
+        when(preparations.read("p")).thenReturn(Optional.of(new PipelinePreparation("p", 2,
+                PipelinePreparation.Phase.COMPLETE, SCOPE, java.util.UUID.randomUUID().toString(), node)));
+        when(f.config.keyMoveWindows()).thenReturn(mock(PipelineKeyMoveWindows.class));
+        var compared = new java.util.concurrent.atomic.AtomicBoolean();
+        assertThatThrownBy(() -> f.recheck.inspectStopped(ownership, PROCESSED, 7, (claim, guard) -> {
+                guard.run();
+                compared.set(true);
+                switch (change) {
+                    case "edit" -> when(f.config.configurationRevision()).thenReturn(2L);
+                    case "checkpoint" -> when(states.read("p")).thenReturn(Optional.of(
+                            new CheckpointDoc("p", "STOPPED", 8, Instant.EPOCH)));
+                    case "restart" -> when(f.intents.loadForActuation("p")).thenReturn(Optional.of(
+                            new PipelineIntentSnapshot(SCOPE, 13, new DesiredState("p", PipelineState.RUNNING, "revision", false))));
+                    case "new-plan" -> when(f.plans.terminalAt(SCOPE, FENCE)).thenReturn(false);
+                }
+                return 1;
+            }))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        assertThat(compared.get()).isTrue();
+        verify(command).close();
+    }
+
     @Test void localCompletionReceiptsCannotAuthorizeRemoteTenuresOrAChangedTopology() {
         var member = mock(com.hazelcast.core.HazelcastInstance.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
         var local = mock(com.hazelcast.cluster.Member.class);

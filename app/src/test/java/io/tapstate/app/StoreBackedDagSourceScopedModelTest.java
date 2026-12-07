@@ -40,6 +40,55 @@ class StoreBackedDagSourceScopedModelTest {
             new WorkloadClaimKey("cluster-a", WorkloadClaimType.PIPELINE_ACTUATION, "p"), new WorkloadOwner("node-a", "boot-a"), 3, 0, 1);
 
     @Test
+    void stoppedInferredRosterCanPlanFirstSelectionOnlyWithEveryOriginalReceipt() {
+        var f = fixture(false);
+        var parser = new io.tapstate.core.dsl.DslParser();
+        var text = """
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [{id: src, srs: true}]
+                serve:
+                  from: orders
+                  sync:
+                    - {id: first, source: dest}
+                    - {id: peer, source: dest, rename: {prefix: copy_}}
+                """;
+        f.store.artifacts().save(parser.parse(text));
+        var id = new SourceField("id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        var model = new SourceModel(List.of(new SourceTable("orders", List.of(id), List.of("id"), List.of())));
+        f.store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1, model));
+        var source = StoredArtifacts.requireSource(f.store.artifacts(), "src");
+        var snapshot = SourceModelSnapshot.capture("p", List.of(source), f.store.schemas());
+        var scope = new PipelineIntentScope("cluster-a", 1, "cache-a", "p", 1);
+        var physical = TargetModelResolver.resolveAll(source, model).get("orders");
+        var old = new ArrayList<SinkPreparationStore.Input>();
+        for (var node : List.of("first", "peer")) {
+            var table = node.equals("first") ? "orders" : "copy_orders";
+            var target = new io.tapstate.spi.sink.TargetTable(table, physical.fields(), physical.indexes());
+            old.add(new SinkPreparationStore.Input(new SinkPreparationStore.Key(scope,
+                    io.tapstate.core.model.PipelineNode.Purpose.SYNC, node, table),
+                    io.tapstate.adapters.pdk.PdkSinkPreparations.modelHash(target),
+                    io.tapstate.core.model.OnFullLoad.APPEND, true));
+        }
+        var proposal = (PipelineResource) parser.parse(text.replace("id: first,", "id: first, match_fields: [id],"));
+        var plan = f.source.stoppedSyncPlan(scope, snapshot, old.reversed(), proposal);
+        assertThat(plan.streams()).singleElement().satisfies(stream -> {
+            assertThat(stream.destinations()).hasSize(2);
+            assertThat(stream.destinations()).allSatisfy(d -> assertThat(d.previous().key()).containsExactly("id"));
+        });
+        var result = plan.preparations();
+        assertThat(result.getFirst()).isEqualTo(old.getLast());
+        assertThat(result.getLast().matchFields()).containsExactly("id");
+        assertThat(result.getLast().matchOriginHash()).isNotBlank();
+        for (var partial : List.of(List.of(old.getFirst()), List.of(old.getFirst(), old.getFirst()))) {
+            assertThatThrownBy(() -> f.source.stoppedSyncPlan(scope, snapshot, partial, proposal))
+                    .isInstanceOf(TapstateException.class);
+        }
+        assertThat(f.views.models.latest("p", "orders")).isEmpty();
+    }
+
+    @Test
     void publicationUsesCapturedModelsAndLeavesOnlyTheMissingBranchUnresolved() {
         var f = fixture(false);
         var pending = new SourceResource("pending", null, "mysql", Map.of("host", "h"),

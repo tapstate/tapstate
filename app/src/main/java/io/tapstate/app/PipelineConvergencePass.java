@@ -8,6 +8,7 @@ import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineStoreViews;
 import io.tapstate.spi.store.StateStore;
+import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimType;
 
@@ -31,6 +32,24 @@ final class PipelineConvergencePass {
     private final Runnable requireActive;
     private final io.tapstate.runtime.scheduler.ScopedPipelineStateStore state;
     private final AtomicReference<PipelineCaptureBindings> captures = new AtomicReference<>();
+    private RetainedSwitch retainedSwitch;
+
+    record RetainedSwitch(WorkloadClaimFence prior, SinkPreparationStore.MatchFieldChange change,
+            StoppedWriterCoverage stopped, Runnable requireCurrent, KeyMoveRecovery.VerifiedLogs verifyTargets) {}
+
+    void stageRetainedSwitch(RetainedSwitch plan) {
+        if (retainedSwitch != null || !claim().equals(plan.prior())
+                || !intent.desired().revision().equals(plan.change().candidate().pipelineHash())) throw fenced();
+        retainedSwitch = plan;
+    }
+
+    RetainedSwitch takeRetainedSwitch(WorkloadClaimFence prior) {
+        var plan = retainedSwitch;
+        retainedSwitch = null;
+        if (plan != null && (!prior.equals(plan.prior())
+                || claim().executionGeneration() != Math.addExact(prior.executionGeneration(), 1))) throw fenced();
+        return plan;
+    }
 
     private final io.tapstate.spi.store.RateHistoryStore rateHistory = rateHistory(null);
 

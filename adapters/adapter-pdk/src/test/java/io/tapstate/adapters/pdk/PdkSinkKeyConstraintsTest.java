@@ -29,17 +29,37 @@ class PdkSinkKeyConstraintsTest {
             List.of(new TargetField("id", "bigint", true, TapstateType.INT64), new TargetField("owner", "varchar", false, TapstateType.STRING)),
             List.of(new TargetIndex(List.of("owner"), true)));
 
-    @Test
-    void invalidMatchNamesCannotTriggerPreparationOfAMissingCollection(@TempDir Path directory) {
-        var ref = IdentityConnectorFixture.ref(directory);
-        var config = new SinkConfig("mongodb-atlas", Map.of("exists", false), WriteMode.UPSERT, DdlPolicy.FAIL);
-        var writes = new ArrayList<String>();
-        var port = new PdkSinkPort(id -> ref).withOperationObserver(new SourceOperationObserver() {
+    private static PdkSinkPort observingPort(ConnectorRef ref, List<String> writes) {
+        return new PdkSinkPort(id -> ref).withOperationObserver(new SourceOperationObserver() {
             public void completed(Capability capability, Throwable failure) { }
             public void completed(String table, Capability capability, Throwable failure) {
                 if (capability == Capability.TARGET_WRITE) writes.add(table);
             }
         });
+    }
+
+    @Test
+    void refusesACollectionLostBetweenVerificationAndPreparation(@TempDir Path directory) {
+        var ref = IdentityConnectorFixture.ref(directory);
+        var config = new SinkConfig("mongodb-atlas", Map.of("exists", false), WriteMode.UPSERT, DdlPolicy.FAIL);
+        var target = new TargetTable("orders", TARGET.fields(), TARGET.indexes(), null, List.of("owner"));
+        var writes = new ArrayList<String>();
+        var port = observingPort(ref, writes);
+        assertThatThrownBy(() -> port.finishVerifiedPreparation(config, Map.of("stream", target),
+                Map.of("stream", evidence -> {}), java.util.Set.of()))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                    assertThat(failure.args()).containsEntry("table", "orders");
+                });
+        assertThat(writes).isEmpty();
+    }
+
+    @Test
+    void invalidMatchNamesCannotTriggerPreparationOfAMissingCollection(@TempDir Path directory) {
+        var ref = IdentityConnectorFixture.ref(directory);
+        var config = new SinkConfig("mongodb-atlas", Map.of("exists", false), WriteMode.UPSERT, DdlPolicy.FAIL);
+        var writes = new ArrayList<String>();
+        var port = observingPort(ref, writes);
         for (String field : List.of("owner.number", "$number", "order\0number")) {
             var target = new TargetTable("orders", List.of(TARGET.fields().getFirst(),
                     new TargetField(field, "bigint", false, TapstateType.INT64)),
@@ -168,12 +188,7 @@ class PdkSinkKeyConstraintsTest {
                 index("id_1", Map.of("id", 1), Map.of("unique", true))));
         var ref = IdentityConnectorFixture.ref(directory);
         var writes = new ArrayList<String>();
-        var port = new PdkSinkPort(id -> ref).withOperationObserver(new SourceOperationObserver() {
-            public void completed(Capability capability, Throwable failure) { }
-            public void completed(String table, Capability capability, Throwable failure) {
-                if (capability == Capability.TARGET_WRITE) writes.add(table);
-            }
-        });
+        var port = observingPort(ref, writes);
         var config = new SinkConfig("mongodb", Map.of("collections", archiveExists ? List.of("orders", "archive") : List.of("orders"),
                 "rows", catalog, "missingCatalogFor", "archive"), WriteMode.UPSERT, DdlPolicy.FAIL, null, null, OnFullLoad.CLEAR, true);
         var streams = Map.of("live", TARGET, "archived", new TargetTable("archive", TARGET.fields(), TARGET.indexes()));

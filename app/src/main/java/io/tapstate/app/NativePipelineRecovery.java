@@ -68,10 +68,15 @@ final class NativePipelineRecovery {
         return views.pipelineObservations(summary.targetScope()).read(id).map(io.tapstate.core.lifecycle.Observation::failure)
                 .map(io.tapstate.core.lifecycle.ObservationFailure::code).orElse(io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code());
     }
-    StoreBackedDagSource.CapturedStartGuard capturedStartGuard() {
+    interface MatchChangeInspector {
+        List<SinkPreparationStore.Input> inspect(PipelineConvergencePass pass, ReadOnlyArtifactSnapshot snapshot,
+                SourceModelSnapshot models, PipelinePreparationInputs inputs, List<SinkPreparationStore.Input> targets);
+    }
+
+    StoreBackedDagSource.CapturedStartGuard capturedStartGuard(MatchChangeInspector changes) {
         return new StoreBackedDagSource.CapturedStartGuard() {
             @Override public Inspection inspect(PipelineConvergencePass pass,ReadOnlyArtifactSnapshot snapshot,SourceModelSnapshot models) {
-                return inspectCaptured(pass,snapshot,models);
+                return inspectCaptured(pass,snapshot,models,changes);
             }
             @Override public void retireCoveredKeyMoves(PipelineConvergencePass pass) {
                 requireAvailable();
@@ -92,6 +97,12 @@ final class NativePipelineRecovery {
 
     StoreBackedDagSource.CapturedStartGuard.Inspection inspectCaptured(
             PipelineConvergencePass pass, ReadOnlyArtifactSnapshot snapshot, SourceModelSnapshot models) {
+        return inspectCaptured(pass, snapshot, models, null);
+    }
+
+    private StoreBackedDagSource.CapturedStartGuard.Inspection inspectCaptured(
+            PipelineConvergencePass pass, ReadOnlyArtifactSnapshot snapshot, SourceModelSnapshot models,
+            MatchChangeInspector changes) {
         requireAvailable();String id=pass.scope().pipelineId();pass.requirePipeline(id);
         var authored=StoredArtifacts.requirePipeline(snapshot,id);
         var pipeline=PipelineInlining.inline(authored,snapshot);
@@ -119,8 +130,14 @@ final class NativePipelineRecovery {
             });
             requireAvailable();
             if (!retireCovered(pass)) throw PipelineKeyMoveWindows.unresolved(id);
-            requireOriginalMatchFields(pipeline, targets);
-            return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained, targets);
+            var changed = changedTarget(pipeline, targets);
+            if (changed == null) return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained, targets);
+            if (changes == null || scope.stateGeneration() != 1 || StoreBackedDagSource.startsWithNest(pipeline)
+                    || pass.metricState().stoppedStart().isEmpty()) {
+                throw StoreBackedDagSource.unverifiedSelection(id, changed.nodeId(), changed.target());
+            }
+            var candidate = changes.inspect(pass, snapshot, retained, inputs, targets);
+            return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained, candidate);
         }
         // A completed cache recovery keeps its pinned connectors across later ordinary restarts.
         var recovered = preparer.verifyRetainedSourcesAndInspectSinks(scope, inputs, pass.claim(),
@@ -165,7 +182,12 @@ final class NativePipelineRecovery {
     // Opening a capture replaces its writer evidence. Check the frozen roster before that happens,
     // then let the normal preparation transaction verify the complete physical plan again.
     static void requireOriginalMatchFields(PipelineResource pipeline, List<SinkPreparationStore.Input> targets) {
-        if (targets.isEmpty()) return;
+        var changed = changedTarget(pipeline, targets);
+        if (changed != null) throw StoreBackedDagSource.unverifiedSelection(pipeline.id(), changed.nodeId(), changed.target());
+    }
+
+    private static SinkPreparationStore.Key changedTarget(PipelineResource pipeline, List<SinkPreparationStore.Input> targets) {
+        if (targets.isEmpty()) return null;
         var writers = new HashMap<String, SyncElement>();
         if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null) {
             for (var sync : serve.sync()) writers.put(PipelineConnectorNodes.syncNodeId(sync), sync);
@@ -175,11 +197,9 @@ final class NativePipelineRecovery {
             if (key.purpose() != PipelineNode.Purpose.SYNC) continue;
             var sync = writers.get(key.nodeId());
             var fields = sync == null ? List.<String>of() : sync.matchFieldsForTable(key.target()).orElse(List.of());
-            if (!original.matchFields().equals(fields)) {
-                throw new TapstateException(IoError.SYNC_MATCH_CHANGE_UNVERIFIED,
-                        Map.of("pipeline", pipeline.id(), "node", key.nodeId(), "table", key.target()), null);
-            }
+            if (!original.matchFields().equals(fields)) return key;
         }
+        return null;
     }
 
     private ConnectorProvisioner fixed(Map<String,String> hashes) {

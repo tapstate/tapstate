@@ -422,6 +422,113 @@ class MongoSinkPreparationStoreIT {
             assertCode(() -> store.prepareModels(List.of(original)),IoError.DOCUMENT_UNREADABLE);assertThat(f.snapshot()).isEqualTo(before);
         });
     }
+    @Test void stoppedBatchCannotIncludeAReadyReceiptWithAnUnaddressablePhysicalId() {
+        withFixture(f -> {
+            var inputs = authoring(f);
+            var store = f.store();
+            var first = f.input("orders");
+            var last = f.input("returns");
+            store.prepareTargets(List.of(first, last));
+            for (var input : List.of(first, last)) store.complete(store.begin(input), new SinkPreparationStore.Result(false));
+            assertThat(f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, null).receipts()).hasSize(2);
+            var id = MongoSinkPreparationStore.id(last.key());
+            var saved = f.rows().findOneAndDelete(new Document("_id", id));
+            var reversed = new Document();
+            for (var name : new ArrayList<>(id.keySet()).reversed()) reversed.put(name, id.get(name));
+            f.rows().insertOne(new Document(saved).append("_id", reversed));
+            assertThat(f.rows().find(new Document("_id", id)).first()).isNull();
+            var before = f.snapshot();
+            assertCode(() -> f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, null).receipts(), IoError.DOCUMENT_UNREADABLE);
+            assertThat(f.snapshot()).isEqualTo(before);
+        });
+    }
+
+    @Test void stoppedBatchPreservesUnusedDefaultsAndExplicitOverridesAcrossReopen() {
+        withFixture(f -> {
+            var inputs = authoring(f);
+            var targets = List.of("orders", "returns").stream().map(name -> new SinkPreparationStore.Input(
+                    f.input(name).key(), "a".repeat(64), OnFullLoad.CLEAR, true, List.of("id"), "b".repeat(64))).toList();
+            var layout = List.of(new SinkPreparationStore.MatchLayout("sink", List.of("tenant", "number"),
+                    List.of("orders", "returns")));
+            var store = f.store();
+            var invalid = List.of(new SinkPreparationStore.MatchLayout("sink", List.of("tenant"), List.of("orders")));
+            assertCode(() -> store.prepareTargets(targets, List.of(), invalid), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+            assertThat(f.rows().countDocuments()).isZero();
+            store.prepareTargets(targets.reversed(), List.of(), layout);
+            for (var target : targets) store.complete(store.begin(target), new SinkPreparationStore.Result(false));
+            var saved = f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, null);
+            assertThat(saved.layout()).isEqualTo(layout);
+            assertThat(saved.authoring()).isEqualTo(inputs);
+            assertThat(saved.receipts()).extracting(SinkPreparationStore.Snapshot::input)
+                    .containsExactlyInAnyOrderElementsOf(targets);
+            // Equivalent syntax on a later start must not relabel the original authoring hash.
+            f.store().prepareTargets(targets, List.of(), List.of(new SinkPreparationStore.MatchLayout("sink", List.of("id"), List.of())));
+            assertThat(f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, null)).isEqualTo(saved);
+            f.claims().updateOne(new Document("_id", MongoWorkloadClaimStore.id(f.fence.key())),
+                    new Document("$set", new Document("sinkPreparations.matchLayout.0.overrides", List.of("!"))));
+            assertCode(() -> f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, null), IoError.DOCUMENT_UNREADABLE);
+        });
+    }
+
+    @Test void stoppedBatchChecksBothPhysicalReceiptsAndNoticesALostModelBody() {
+        withFixture(f -> {
+            var inputs = authoring(f);
+            var store = f.store();
+            var first = f.input("orders");
+            var last = prepared(f, "returns", "STRING(100)");
+            store.prepareTargets(List.of(first, last.input()), List.of(last));
+            for (var input : List.of(first, last.input())) store.complete(store.begin(input), new SinkPreparationStore.Result(true));
+            var baseline = f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, null);
+            assertThat(baseline.modeled()).containsExactly(last.input().key());
+            var selected = new SinkPreparationStore.Input(last.input().key(), last.input().modelHash(),
+                    last.input().policy(), true, List.of("id"), "d".repeat(64));
+            var before = f.snapshot();
+            var proposed = List.of(selected, first);
+            assertThat(f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, proposed)).isEqualTo(baseline);
+            assertCode(() -> f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, List.of(selected)),
+                    IoError.PIPELINE_STATE_REBUILD_REQUIRED);
+            var altered = new SinkPreparationStore.Input(first.key(), first.modelHash(), OnFullLoad.APPEND, true);
+            assertCode(() -> f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, List.of(selected, altered)),
+                    IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+            assertThat(f.snapshot()).isEqualTo(before);
+
+            f.rows().updateOne(new Document("_id", MongoSinkPreparationStore.id(selected.key())),
+                    new Document("$set", new Document("formatVersion", 1)).append("$unset", new Document("targetModel", "")));
+            var changed = f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, proposed);
+            assertThat(changed.receipts()).isEqualTo(baseline.receipts());
+            assertThat(changed).isNotEqualTo(baseline);
+        });
+    }
+
+    @Test void stoppedBatchReservesTheSelectedFieldsInTheLastReadyReceiptBeforeDelivery() {
+        var width = new AtomicInteger();
+        withFixture(f -> {
+            var small = prepared(f, "returns", "");
+            var store = f.store();
+            store.prepareModels(List.of(small));
+            store.complete(store.begin(small.input()), new SinkPreparationStore.Result(false));
+            int bytes = MongoConnectionDiagnostic.bsonSize(f.rows().find().first());
+            // Leave 32 bytes free in the existing receipt. The new field and origin digest need more.
+            width.set((int) (SinkPreparationStore.MAX_MODEL_ROW_BYTES - bytes - 32) / 2);
+        });
+        withFixture(f -> {
+            var inputs = authoring(f);
+            var first = f.input("orders");
+            var last = prepared(f, "returns", "x".repeat(width.get()));
+            var store = f.store();
+            store.prepareTargets(List.of(first, last.input()), List.of(last));
+            for (var input : List.of(first, last.input())) store.complete(store.begin(input), new SinkPreparationStore.Result(false));
+            var before = f.snapshot();
+            var selected = new SinkPreparationStore.Input(last.input().key(), last.input().modelHash(),
+                    last.input().policy(), true, List.of("id"), "c".repeat(64));
+            assertCode(() -> f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, List.of(first, selected)),
+                    IoError.SINK_MODEL_CAPACITY);
+            assertThat(f.snapshot()).isEqualTo(before);
+            assertThat(f.domain.stoppedTargetBatch(f.scope, f.fence, inputs, ACTIVE, List.of(first, last.input()))
+                    .receipts()).hasSize(2);
+        });
+    }
+
     @Test void rowOverheadAndCompleteScopeBudgetsRefuseAtomically() {
         withFixture(f -> {
             var before=f.snapshot();var tooLarge=prepared(f,"orders","x".repeat(524240));
