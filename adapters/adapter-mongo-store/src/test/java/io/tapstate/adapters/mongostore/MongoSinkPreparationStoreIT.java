@@ -453,6 +453,8 @@ class MongoSinkPreparationStoreIT {
             var store = f.store();
             var invalid = List.of(new SinkPreparationStore.MatchLayout("sink", List.of("tenant"), List.of("orders")));
             assertCode(() -> store.prepareTargets(targets, List.of(), invalid), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+            var emptyOverride = List.of(f.input("orders"), targets.get(1));
+            assertCode(() -> store.prepareTargets(emptyOverride, List.of(), layout), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
             assertThat(f.rows().countDocuments()).isZero();
             store.prepareTargets(targets.reversed(), List.of(), layout);
             for (var target : targets) store.complete(store.begin(target), new SinkPreparationStore.Result(false));

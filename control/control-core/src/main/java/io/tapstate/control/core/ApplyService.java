@@ -24,6 +24,8 @@ import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TransformResource;
+import io.tapstate.core.model.ViewBlock;
+import io.tapstate.core.model.ViewResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.runtime.probe.ConnectionProbe;
@@ -453,6 +455,7 @@ public final class ApplyService {
                 }
             }
             if (!proofInputs.isEmpty()) {
+                includeViewStores(proofInputs, candidate, submittedIds, managedSource, validatedById, workspacePreconditions);
                 var captured = new SchemaDerivation.PublishedInputs(validatedById, observedModels, managedSource);
                 for (var pipeline : proofInputs) derivation.validateMatchFields(pipeline, captured);
             }
@@ -490,41 +493,88 @@ public final class ApplyService {
         return new CandidateWorkspacePlan(plan, List.copyOf(candidateById.values()));
     }
 
-    private List<PipelineResource> changedMatchFieldConsumers(List<Resource> submitted, List<Resource> stored,
+    private void includeViewStores(List<PipelineResource> proofInputs, List<Resource> candidate,
+            Set<String> submittedIds, Optional<String> managedSource, Map<String, Resource> validatedById,
+            Map<String, String> workspacePreconditions) {
+        if (proofInputs.stream().noneMatch(pipeline -> pipeline.view() != null)) return;
+        for (Resource resource : candidate) {
+            if (resource instanceof SourceResource source
+                    && (managedSource.map(source.id()::equals).orElse(false) || storeMarked(source)
+                            || "atlas-store".equals(source.id()))) {
+                validatedById.putIfAbsent(source.id(), source);
+                if (!submittedIds.contains(source.id())) {
+                    workspacePreconditions.computeIfAbsent(source.id(), ignored -> storedHash(source));
+                }
+            }
+        }
+    }
+
+    private record ChangedDefinitions(Set<String> serves, Set<String> transforms, Set<String> views,
+            Map<String, SourceResource> connections) {
+        boolean isEmpty() {
+            return serves.isEmpty() && transforms.isEmpty() && views.isEmpty() && connections.isEmpty();
+        }
+    }
+
+    private static ChangedDefinitions changedDefinitions(List<Resource> submitted, List<Resource> stored,
             Set<String> submittedIds, Map<String, Resource> candidate) {
         var serves = new LinkedHashSet<String>();
         var transforms = new LinkedHashSet<String>();
+        var views = new LinkedHashSet<String>();
         for (var resource : submitted) {
-            if (resource instanceof ServeResource serve && serve.sync() != null
-                    && serve.sync().stream().anyMatch(SyncElement::hasMatchFields)) serves.add(serve.id());
-            if (resource instanceof TransformResource transform) transforms.add(transform.id());
+            switch (resource) {
+                case ServeResource serve -> {
+                    if (serve.sync() != null && serve.sync().stream().anyMatch(SyncElement::hasMatchFields)) {
+                        serves.add(serve.id());
+                    }
+                }
+                case TransformResource transform -> transforms.add(transform.id());
+                case ViewResource view -> views.add(view.id());
+                default -> { }
+            }
         }
         var editedConnections = new LinkedHashMap<String, SourceResource>();
         for (var previous : stored) {
             if (!submittedIds.contains(previous.id())) continue;
-            var next = candidate.get(previous.id());
-            if (previous instanceof SourceResource prior && next instanceof SourceResource replacement
-                    && (!prior.connector().equals(replacement.connector()) || !prior.config().equals(replacement.config()))) {
-                editedConnections.put(prior.id(), prior);
-            }
-            if (previous instanceof ServeResource prior && next instanceof ServeResource serve
-                    && Objects.equals(prior.sync(), serve.sync())) serves.remove(prior.id());
-            if (previous instanceof TransformResource prior && next instanceof TransformResource transform
-                    && prior.body().equals(transform.body())) transforms.remove(prior.id());
+            pruneUnchangedDefinition(previous, candidate.get(previous.id()), serves, transforms, views, editedConnections);
         }
-        if (serves.isEmpty() && transforms.isEmpty() && editedConnections.isEmpty()) return List.of();
+        return new ChangedDefinitions(serves, transforms, views, editedConnections);
+    }
+
+    private static void pruneUnchangedDefinition(Resource previous, Resource next, Set<String> serves,
+            Set<String> transforms, Set<String> views, Map<String, SourceResource> editedConnections) {
+        if (previous instanceof SourceResource prior && next instanceof SourceResource replacement
+                && (!prior.connector().equals(replacement.connector()) || !prior.config().equals(replacement.config()))) {
+            editedConnections.put(prior.id(), prior);
+        } else if (previous instanceof ServeResource prior && next instanceof ServeResource serve
+                && Objects.equals(prior.sync(), serve.sync())) {
+            serves.remove(prior.id());
+        } else if (previous instanceof TransformResource prior && next instanceof TransformResource transform
+                && prior.body().equals(transform.body())) {
+            transforms.remove(prior.id());
+        } else if (previous instanceof ViewResource prior && next instanceof ViewResource view
+                && Objects.equals(prior.primaryKey(), view.primaryKey())
+                && Objects.equals(prior.storage(), view.storage())) {
+            views.remove(prior.id());
+        }
+    }
+
+    private List<PipelineResource> changedMatchFieldConsumers(List<Resource> submitted, List<Resource> stored,
+            Set<String> submittedIds, Map<String, Resource> candidate) {
+        var changed = changedDefinitions(submitted, stored, submittedIds, candidate);
+        if (changed.isEmpty()) return List.of();
         // Resolve each edited destination at most once, and only for pipelines with competing writers.
         var moved = new LinkedHashMap<String, Boolean>();
-        java.util.function.Predicate<String> movedTarget = id -> editedConnections.containsKey(id)
+        java.util.function.Predicate<String> movedTarget = id -> changed.connections().containsKey(id)
                 && moved.computeIfAbsent(id, key -> !derivation.sameTargetDatabase(
-                        editedConnections.get(key), (SourceResource) candidate.get(key)));
+                        changed.connections().get(key), (SourceResource) candidate.get(key)));
         var consumers = new ArrayList<PipelineResource>();
         for (var resource : stored) {
             if (!(resource instanceof PipelineResource pipeline) || submittedIds.contains(pipeline.id())) continue;
             var sync = SchemaDerivation.syncTargets(pipeline, candidate);
             if (sync.stream().noneMatch(SyncElement::hasMatchFields)) continue;
             boolean competingWriters = sync.size() > 1 || pipeline.view() != null;
-            if (usesChangedDefinition(pipeline, serves, transforms)
+            if (usesChangedDefinition(pipeline, changed)
                     || competingWriters && sync.stream().map(SyncElement::source).anyMatch(movedTarget)) {
                 consumers.add(pipeline);
             }
@@ -532,10 +582,11 @@ public final class ApplyService {
         return consumers;
     }
 
-    private static boolean usesChangedDefinition(PipelineResource pipeline, Set<String> serves, Set<String> transforms) {
-        if (pipeline.serve() instanceof ServeBlock.Use use && serves.contains(use.use())) return true;
-        return !transforms.isEmpty() && pipeline.transforms() != null && pipeline.transforms().stream()
-                .anyMatch(step -> step instanceof Step.Use use && transforms.contains(use.use()));
+    private static boolean usesChangedDefinition(PipelineResource pipeline, ChangedDefinitions changed) {
+        if (pipeline.serve() instanceof ServeBlock.Use use && changed.serves().contains(use.use())) return true;
+        if (pipeline.view() instanceof ViewBlock.Use use && changed.views().contains(use.use())) return true;
+        return !changed.transforms().isEmpty() && pipeline.transforms() != null && pipeline.transforms().stream()
+                .anyMatch(step -> step instanceof Step.Use use && changed.transforms().contains(use.use()));
     }
 
     private static boolean connectorChanged(List<Resource> stored, SourceResource replacement) {
