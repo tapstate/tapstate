@@ -381,9 +381,10 @@ def summary(result, repository):
         f"{counts.get('not-run', 0)} not run · {missing} with missing repeat evidence |",
         f"| Execution | {counts.get('completed', 0)} completed · **{failed} failed** |",
         f"| Comparison | {coverage.get('comparable', 0)} comparable · {coverage.get('incomparable', 0)} incomparable · "
-        f"{coverage.get('unavailable', 0)} unavailable · "
-        + (f"**{suspected} suspected regressions**" if eligible else "**Regression assessment unavailable**") + " |",
-        f"| Automatic regression assessment | {eligible}/{planned} |",
+        f"{coverage.get('unavailable', 0)} unavailable"
+        + (f" · **{suspected} suspected regressions**" if eligible or suspected else "") + " |",
+        f"| Automatic primary regression assessment | {eligible}/{planned}"
+        + ("" if eligible else " · **Regression assessment unavailable**") + " |",
         *([f"| Snapshot primary comparisons | {sum(fact['comparable'] for fact in snapshots.values())}/{len(snapshots)} |"]
           if snapshots else []),
         *([f"| CDC pressure | {sum(fact['reference_matched'] for fact in cdc.values())}/{len(cdc)} reference matches · "

@@ -192,7 +192,7 @@ def card(health, updates, details_url):
                          f"{counts['passed']} passed · {counts['regression']} regressions · "
                          f"{counts['pending-observation']} pending · {counts['insufficient-evidence']} insufficient")
         eligible = actions_report.automatic_verdict_count(report)
-        lines.append(f"**Automatic regression assessment** {eligible}/{len(report['selected_ids'])}")
+        lines.append(f"**Automatic primary regression assessment** {eligible}/{len(report['selected_ids'])}")
         if not eligible:
             lines.append("Regression assessment unavailable")
         if updates:

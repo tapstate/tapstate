@@ -881,6 +881,54 @@ class NotificationTest(unittest.TestCase):
                     self.assertEqual(attempted["active"], pending["pending"])
                     self.assertEqual({}, pending["active"])
 
+    def test_known_rss_regression_remains_visible_without_primary_assessment(self):
+        nightly, performance, _ = scheduled(21)
+        case = CASE_IDS[4]
+        with tempfile.TemporaryDirectory() as directory:
+            result = raw_results(Path(directory), nightly, performance, {case: (100, 100)}, self.cases,
+                                 baseline_memory=memory_observation(1, 15),
+                                 observed_memory=memory_observation(70, 15))
+            self.assertTrue(any("rss" in metric["metric"] and metric["status"] == "suspected-regression"
+                                for metric in result["case_verdicts"][case]["metrics"]))
+            result["snapshot_coverage"] = {
+                case: {"complete": False, "comparable": False, "automatic_verdict": False,
+                       "reasons": ["insufficient-snapshot-evidence"]}
+            }
+            summary = actions_report.summary(result, REPOSITORY)
+            self.assertIn("**1 suspected regressions**", summary)
+            self.assertIn("Regression assessment unavailable", summary)
+
+    def test_legacy_ambiguous_case_delivery_binds_to_the_run_in_its_intent(self):
+        nightly, run, now = scheduled(21)
+        case = CASE_IDS[1]
+        key = f"comparison-gap:{case}"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = raw_results(root / "input", nightly, run, {case: "incompatible"}, self.cases)
+            result["snapshot_coverage"] = {
+                case: {"complete": False, "comparable": False, "automatic_verdict": False,
+                       "reasons": ["incompatible-conditions"]}
+            }
+            active, _ = notifications.signals({"status": "reported", "report": result})
+            slot = now.replace(hour=10, minute=0, second=0, microsecond=0).isoformat()
+            prior = {"active": {}, "updated_at": now.isoformat(), "settled_slots": {}}
+            proposed = {**prior, "active": {key: active[key]}, "previous": prior, "settled_slots": {
+                slot: actions_health.observation_marker(
+                    {"performance": run, "report": result, "status": "reported", "due_at": slot})
+            }}
+            receipt = {"status": "unknown", "intent_sha256": catalog.digest(proposed)}
+            with patch.object(actions_watch, "latest_artifact", side_effect=[None, ({"id": 8}, {"id": 7})]), \
+                    patch.object(actions_watch, "artifact", side_effect=[proposed, receipt]):
+                previous = actions_watch.latest_state(REPOSITORY, "main", now)
+            self.prepare(root / "poll", result, nightly, run, now, previous)
+            self.assertFalse((root / "poll/card.json").exists())
+            next_nightly, next_run, next_now = scheduled(22)
+            next_report = raw_results(root / "next-input", next_nightly, next_run, {case: "incompatible"}, self.cases)
+            next_report["snapshot_coverage"] = result["snapshot_coverage"]
+            self.prepare(root / "next", next_report, next_nightly, next_run, next_now, previous)
+            intent = catalog.read_json(root / "next/next-state.json")
+            self.assertEqual(next_run["id"], intent["active"][key]["run_id"])
+
     def test_pending_comparison_gap_is_not_sent_twice_for_one_run(self):
         nightly, run, now = scheduled(21)
         case = CASE_IDS[1]

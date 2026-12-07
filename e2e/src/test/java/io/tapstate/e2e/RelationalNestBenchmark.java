@@ -330,12 +330,14 @@ final class RelationalNestBenchmark {
         try (var reader = Files.newBufferedReader(acknowledgements)) {
             for (String line; (line = reader.readLine()) != null;) {
                 String[] fields = line.split("\t", -1);
-                if (fields.length != 4) {
+                if (fields.length != 5) {
                     throw new BenchmarkRunIT.Unverified("Banking target acknowledgement did not identify its writes");
                 }
                 long key = Long.parseLong(fields[0]);
                 long stamp = Long.parseLong(fields[2]);
-                if (!start.admitsAcknowledgement(stamp, Long.parseLong(fields[3]), observed)) {
+                var acknowledgement = new BenchmarkClock.Sample(Long.parseLong(fields[3]), stamp,
+                        Long.parseLong(fields[4]));
+                if (!start.admitsAcknowledgement(acknowledgement, observed)) {
                     throw new BenchmarkRunIT.Unverified("Banking target acknowledgement clock could not be verified");
                 }
                 if (fields[1].equals(finalRoots.get(key))) {

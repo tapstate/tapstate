@@ -52,9 +52,11 @@ public final class ObservedDummyConnector implements TapConnector {
             functions.supportWriteRecord((context, events, table, consumer) ->
                     write.writeRecord(context, events, table, result -> {
                         boolean successful = result.getErrorMap() == null || result.getErrorMap().isEmpty();
-                        long monotonicNanos = System.nanoTime();
+                        long beforeNanos = System.nanoTime();
+                        long wallMillis = System.currentTimeMillis();
+                        long afterNanos = System.nanoTime();
                         append((successful ? String.valueOf(result.getInsertedCount()) : "error")
-                                + "\t" + System.currentTimeMillis() + "\t" + monotonicNanos);
+                                + "\t" + wallMillis + "\t" + beforeNanos + "\t" + afterNanos);
                         consumer.accept(result);
                     }));
             return;

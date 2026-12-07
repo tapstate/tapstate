@@ -312,8 +312,9 @@ public final class LatencyWitness {
                 confirmation.callbacks++;
                 confirmation.confirmed = result.getInsertedCount() + result.getModifiedCount() + result.getRemovedCount();
                 confirmation.error = result.getErrorMap() != null && !result.getErrorMap().isEmpty();
-                if (verifyClock) confirmation.monotonicNanos = System.nanoTime();
+                if (verifyClock) confirmation.beforeNanos = System.nanoTime();
                 confirmation.epochMillis = System.currentTimeMillis();
+                if (verifyClock) confirmation.afterNanos = System.nanoTime();
                 consumer.accept(result);
             });
             // A result that covers the entire successful call proves every member was acknowledged
@@ -322,7 +323,9 @@ public final class LatencyWitness {
                 var lines = new StringBuilder();
                 for (String event : batch) {
                     lines.append(event).append('\t').append(confirmation.epochMillis);
-                    if (verifyClock) lines.append('\t').append(confirmation.monotonicNanos);
+                    if (verifyClock) {
+                        lines.append('\t').append(confirmation.beforeNanos).append('\t').append(confirmation.afterNanos);
+                    }
                     lines.append('\n');
                 }
                 append(file.resolveSibling(file.getFileName() + ".ack"), lines);
@@ -381,7 +384,8 @@ public final class LatencyWitness {
         int callbacks;
         long confirmed;
         long epochMillis;
-        long monotonicNanos;
+        long beforeNanos;
+        long afterNanos;
         boolean error;
     }
 }

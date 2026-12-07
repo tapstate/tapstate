@@ -20,7 +20,8 @@ class SnapshotAcknowledgementEvidenceTest {
                 now.epochMillis() - 10_000, now.afterNanos() - 10_000_000_000L);
         var trace = directory.resolve("dummy.tsv");
         Files.writeString(trace, "4\t" + (start.epochMillis() + 5_000)
-                + "\t" + (start.beforeNanos() + 8_000_000_000L) + "\n");
+                + "\t" + (start.beforeNanos() + 8_000_000_000L)
+                + "\t" + (start.beforeNanos() + 8_001_000_000L) + "\n");
         var evidence = evidence();
         assertThrows(BenchmarkRunIT.Unverified.class,
                 () -> BenchmarkRunIT.recordDummyCompletion(evidence, trace, start, start.beforeNanos(), 4));

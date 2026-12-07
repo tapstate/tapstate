@@ -10,12 +10,13 @@ final class BenchmarkClock {
     private BenchmarkClock() {}
 
     record Sample(long beforeNanos, long epochMillis, long afterNanos) {
-        boolean admitsAcknowledgement(long wallMillis, long monotonicNanos, Sample observed) {
-            // The benchmark harness and its dedicated connector subprocess run on the same host.
-            // Verify both wall-clock anchors against the callback reading before using its timestamp.
-            var acknowledgement = new Sample(monotonicNanos, wallMillis, monotonicNanos);
-            return monotonicNanos >= beforeNanos && monotonicNanos <= observed.afterNanos()
-                    && wallMillis >= epochMillis && wallMillis <= observed.epochMillis()
+        boolean admitsAcknowledgement(Sample acknowledgement, Sample observed) {
+            // The benchmark harness and its connector subprocess share the host monotonic clock.
+            return acknowledgement.beforeNanos() >= beforeNanos
+                    && acknowledgement.afterNanos() >= acknowledgement.beforeNanos()
+                    && acknowledgement.afterNanos() <= observed.afterNanos()
+                    && acknowledgement.epochMillis() >= epochMillis
+                    && acknowledgement.epochMillis() <= observed.epochMillis()
                     && acknowledgement.consistentWith(this) && observed.consistentWith(acknowledgement);
         }
 
