@@ -391,17 +391,26 @@ def prepare(output, repository, branch, *, now=None, managed=False):
         # A late report can add alerts, but it cannot prove recovery from a newer observation.
         if any(other > slot for other in slots):
             healthy = set()
+    report = health.get("report") or {}
+    per_run = ({"comparison", "execution", "comparison-gap", "pressure-regression"}
+               if "snapshot_coverage" in report or "cdc_coverage" in report else set())
+    for signal in active.values():
+        if signal["kind"] in per_run:
+            signal["run_id"] = performance["id"]
     confirmed, pending = reconcile_pending(previous, active, healthy)
     # An ambiguous card suppresses repeat delivery of its signal, but a material escalation can proceed.
     eligible = {key: signal for key, signal in active.items()
-                if key not in pending or (isinstance(pending[key], dict) and notifications.escalated(pending[key], signal))}
+                if key not in pending or (isinstance(pending[key], dict)
+                    and (notifications.escalated(pending[key], signal)
+                         or (signal["kind"] in per_run and "run_id" in pending[key]
+                             and pending[key]["run_id"] != signal["run_id"])))}
     notices, next_state = notifications.changes(confirmed, eligible, healthy - pending.keys())
-    report = health.get("report") or {}
-    if "snapshot_coverage" in report or "cdc_coverage" in report:
-        # A settled slot suppresses polling of the same run. Distinct runs each get their case alerts.
-        per_run = {"comparison", "execution", "comparison-gap", "pressure-regression"}
+    if per_run:
+        # Preserve the attempt identity even when an active incident recurs in a new run.
+        run_notices = {key: signal for key, signal in eligible.items() if signal["kind"] in per_run}
         notices = [item for item in notices if item.get("recovered") or item["kind"] not in per_run]
-        notices.extend(item for item in active.values() if item["kind"] in per_run)
+        notices.extend(run_notices.values())
+        next_state.update(run_notices)
 
     runner.write_json(output / "health.json", {**check, **observe_run(health, now), "pending_delivery": pending})
     settled = (health["status"] in {"reported", "report-removed-after-rerun"}

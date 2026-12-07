@@ -262,7 +262,7 @@ public final class LatencyWitness {
             };
             return row == null ? "invalid"
                     : RelationalSnapshotContents.id(row) + "\t" + RelationalSnapshotContents.fingerprint(row);
-        }, true);
+        }, true, true);
     }
 
     static WriteRecordFunction nestSnapshotTarget(Path file, WriteRecordFunction delegate) {
@@ -296,6 +296,11 @@ public final class LatencyWitness {
 
     private static WriteRecordFunction target(Path file, WriteRecordFunction delegate,
             Function<TapRecordEvent, String> describe, boolean requireCompleteTrace) {
+        return target(file, delegate, describe, requireCompleteTrace, false);
+    }
+
+    private static WriteRecordFunction target(Path file, WriteRecordFunction delegate,
+            Function<TapRecordEvent, String> describe, boolean requireCompleteTrace, boolean verifyClock) {
         return (context, events, table, consumer) -> {
             if (!active(file)) {
                 delegate.writeRecord(context, events, table, consumer);
@@ -307,6 +312,7 @@ public final class LatencyWitness {
                 confirmation.callbacks++;
                 confirmation.confirmed = result.getInsertedCount() + result.getModifiedCount() + result.getRemovedCount();
                 confirmation.error = result.getErrorMap() != null && !result.getErrorMap().isEmpty();
+                if (verifyClock) confirmation.monotonicNanos = System.nanoTime();
                 confirmation.epochMillis = System.currentTimeMillis();
                 consumer.accept(result);
             });
@@ -315,7 +321,9 @@ public final class LatencyWitness {
             if (confirmation.callbacks == 1 && !confirmation.error && confirmation.confirmed == batch.size()) {
                 var lines = new StringBuilder();
                 for (String event : batch) {
-                    lines.append(event).append('\t').append(confirmation.epochMillis).append('\n');
+                    lines.append(event).append('\t').append(confirmation.epochMillis);
+                    if (verifyClock) lines.append('\t').append(confirmation.monotonicNanos);
+                    lines.append('\n');
                 }
                 append(file.resolveSibling(file.getFileName() + ".ack"), lines);
             } else if (requireCompleteTrace && !batch.isEmpty()) {
@@ -373,6 +381,7 @@ public final class LatencyWitness {
         int callbacks;
         long confirmed;
         long epochMillis;
+        long monotonicNanos;
         boolean error;
     }
 }

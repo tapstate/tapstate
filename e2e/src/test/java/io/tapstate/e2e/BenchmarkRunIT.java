@@ -256,21 +256,27 @@ class BenchmarkRunIT {
         }
     }
 
-    private static void recordDummyCompletion(Evidence evidence, Path witness, BenchmarkClock.Sample start,
+    static void recordDummyCompletion(Evidence evidence, Path witness, BenchmarkClock.Sample start,
             long measurement, int expectedRows) throws IOException {
         long confirmed = 0;
         long lastAcknowledgement = 0;
+        var observed = BenchmarkClock.sample();
         try (var reader = Files.newBufferedReader(witness)) {
             for (String line; (line = reader.readLine()) != null;) {
                 String[] fields = line.split("\t", -1);
-                if (fields[0].equals("error")) throw new Unverified("Dummy target did not acknowledge a batch");
+                if (fields.length != 3 || fields[0].equals("error")) {
+                    throw new Unverified("Dummy target did not record a qualified batch acknowledgement");
+                }
+                long stamp = Long.parseLong(fields[1]);
+                if (!start.admitsAcknowledgement(stamp, Long.parseLong(fields[2]), observed)) {
+                    throw new Unverified("Dummy target acknowledgement clock could not be verified");
+                }
                 confirmed += Long.parseLong(fields[0]);
-                lastAcknowledgement = Math.max(lastAcknowledgement, Long.parseLong(fields[1]));
+                lastAcknowledgement = Math.max(lastAcknowledgement, stamp);
             }
         }
-        var observed = BenchmarkClock.sample();
         if (confirmed != expectedRows || lastAcknowledgement <= start.epochMillis()
-                || lastAcknowledgement > observed.epochMillis() || !observed.consistentWith(start)) {
+                || !observed.consistentWith(start)) {
             throw new Unverified("Dummy target acknowledged " + confirmed + " of " + expectedRows
                     + " expected rows or its completion clock could not be verified");
         }

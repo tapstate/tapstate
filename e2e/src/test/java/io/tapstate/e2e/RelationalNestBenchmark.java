@@ -322,26 +322,30 @@ final class RelationalNestBenchmark {
         return counts;
     }
 
-    private static void recordSnapshotCompletion(BenchmarkRunIT.Evidence evidence, Path witness,
-            Map<Long, String> finalRoots, BenchmarkClock.Sample start) throws IOException {
+    static void recordSnapshotCompletion(BenchmarkRunIT.Evidence evidence, Path witness,
+            Map<Long, String> finalRoots, BenchmarkClock.Sample start) {
         Path acknowledgements = witness.resolveSibling(witness.getFileName() + ".ack");
         var confirmed = new HashMap<Long, Long>();
         var observed = BenchmarkClock.sample();
         try (var reader = Files.newBufferedReader(acknowledgements)) {
             for (String line; (line = reader.readLine()) != null;) {
                 String[] fields = line.split("\t", -1);
-                if (fields.length != 3) {
+                if (fields.length != 4) {
                     throw new BenchmarkRunIT.Unverified("Banking target acknowledgement did not identify its writes");
                 }
                 long key = Long.parseLong(fields[0]);
                 long stamp = Long.parseLong(fields[2]);
-                if (stamp < start.epochMillis() || stamp > observed.epochMillis()) {
-                    throw new BenchmarkRunIT.Unverified("Banking target acknowledgement was outside the execution");
+                if (!start.admitsAcknowledgement(stamp, Long.parseLong(fields[3]), observed)) {
+                    throw new BenchmarkRunIT.Unverified("Banking target acknowledgement clock could not be verified");
                 }
                 if (fields[1].equals(finalRoots.get(key))) {
                     confirmed.merge(key, stamp, Math::max);
                 }
             }
+        } catch (IOException unavailable) {
+            evidence.result.put("snapshot_completion", Map.of("status", "insufficient",
+                    "reason", "Banking target acknowledgement evidence is unavailable"));
+            return;
         }
         long finalAck = confirmed.values().stream().mapToLong(Long::longValue).max().orElse(0);
         if (!confirmed.keySet().equals(finalRoots.keySet()) || !observed.consistentWith(start)

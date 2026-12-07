@@ -108,6 +108,11 @@ def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch
             "statistics": summarize_repeats(results), "case_verdicts": verdict.case_verdicts(results, baseline)}
     if snapshots := snapshot_coverage(results, entries, result["case_verdicts"]):
         result["snapshot_coverage"] = snapshots
+        without_completion = {case_id for case_id, coverage in snapshots.items() if not coverage["comparable"]
+                              and any(metric["metric"] == "completion_ms"
+                                      for metric in result["case_verdicts"][case_id]["metrics"])}
+        if without_completion:
+            result["case_verdicts"] = verdict.case_verdicts(results, baseline, without_completion=without_completion)
     if cdc := pressure.case_coverage(results, entries):
         result["cdc_coverage"] = cdc
     if baseline_status is not None:
@@ -139,7 +144,8 @@ def snapshot_coverage(results, entries, verdicts):
         )} if complete_evidence else set()
         qualified = verdicts[case_id]["metrics"]
         eligible = {m["arm"] for m in qualified if m["metric"] == "completion_ms"}
-        regression = any(m["metric"] == "completion_ms" and m["status"] == "suspected-regression" for m in qualified)
+        regression = any(m["arm"] in compared and m["metric"] == "completion_ms"
+                         and m["status"] == "suspected-regression" for m in qualified)
         reasons = []
         if not complete_evidence:
             reasons.append("insufficient-snapshot-evidence")
@@ -149,8 +155,8 @@ def snapshot_coverage(results, entries, verdicts):
                                    if any("completion_ms" not in row["comparisons"].get("arms", {}).get(arm, {})
                                           for arm in observed_arms)}))
         coverage[case_id] = {"comparable": bool(compared), "complete": bool(compared) and compared == observed_arms,
-                             "reasons": reasons, "automatic_verdict": regression or eligible == observed_arms
-                             and bool(eligible) and compared == observed_arms}
+                             "reasons": reasons, "automatic_verdict": regression or
+                             (bool(eligible) and eligible == observed_arms == compared)}
     return coverage
 
 

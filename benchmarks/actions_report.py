@@ -313,17 +313,21 @@ def sync_rates(results):
                 continue
             completion = arm.get(probe[0], {})
             duration = completion.get("completion_ms")
-            writes = completion.get("confirmed_target_writes")
+            units = completion.get("confirmed_target_writes")
+            suffix = ""
+            if units is None and probe[0] == "snapshot_completion":
+                units = completion.get("confirmed_target_roots")
+                suffix = " roots/s"
             if (completion.get("status") == "eligible" and type(duration) is int and duration > 0
-                    and type(writes) is int and writes >= 0):
-                rates.setdefault(row["case_id"], {}).setdefault(name, []).append(writes * 1000 / duration)
+                    and type(units) is int and units >= 0):
+                rates.setdefault(row["case_id"], {}).setdefault((name, suffix), []).append(units * 1000 / duration)
     return rates
 
 
 def sync_rate_label(rates, repeats):
     labels = []
-    for name, values in sorted(rates.items()):
-        label = f"{fmean(values):,.1f}"
+    for (name, suffix), values in sorted(rates.items()):
+        label = f"{fmean(values):,.1f}{suffix}"
         if name != "single":
             label = f"{name} {label}"
         if isinstance(repeats, int) and len(values) != repeats:
@@ -447,11 +451,12 @@ def summary(result, repository):
     rates = sync_rates(result["results"])
     lines.extend(["", "<details><summary>Coverage by case</summary>", "",
                   "For each eligible snapshot or backlog repeat, divide confirmed target writes by measured "
-                  "completion time in seconds. The table averages those rates per arm. "
+                  "completion time in seconds. The table averages those rates per arm in writes/s. "
+                  "Snapshot evidence that confirms root documents reports roots/s. "
                   "Backlog completion includes writes for the initial backlog and incoming changes covered "
                   "by the completion interval.", "",
                   "| Case | Profile | Repeats | Execution | Comparison | Evidence qualification | "
-                  "Covered measurements | Avg confirmed target writes/s |",
+                  "Covered measurements | Avg confirmed target rate |",
                   "|---|---|---:|---|---|---|---|---:|"])
     for case_id in result["selected_ids"]:
         context = result["case_context"].get(case_id, {})

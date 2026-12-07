@@ -255,7 +255,7 @@ class NotificationTest(unittest.TestCase):
             ]
             report["results"] = [row for case_rows in rows.values() for row in case_rows]
             summary = actions_report.summary(report, REPOSITORY)
-            self.assertIn("Avg confirmed target writes/s", summary)
+            self.assertIn("Avg confirmed target rate", summary)
             self.assertIn("each eligible snapshot or backlog repeat", summary)
             self.assertIn("initial backlog and incoming changes", summary)
             self.assertIn("| Offered source changes/s | Actual committed source changes/s | CDC window (s) |", summary)
@@ -880,6 +880,58 @@ class NotificationTest(unittest.TestCase):
                         pending = actions_watch.latest_state(REPOSITORY, "main", now)
                     self.assertEqual(attempted["active"], pending["pending"])
                     self.assertEqual({}, pending["active"])
+
+    def test_pending_comparison_gap_is_not_sent_twice_for_one_run(self):
+        nightly, run, now = scheduled(21)
+        case = CASE_IDS[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = raw_results(root / "input", nightly, run, {case: "incompatible"}, self.cases)
+            result["snapshot_coverage"] = {case: {"complete": False, "comparable": False, "automatic_verdict": False,
+                                                  "reasons": ["incompatible-conditions"]}}
+            signals, _ = notifications.signals({"status": "reported", "report": result})
+            key = f"comparison-gap:{case}"
+            self.assertIn(key, signals)
+            previous = {"active": {}, "pending": {key: {**signals[key], "run_id": run["id"]}},
+                        "updated_at": now.isoformat()}
+            self.prepare(root / "poll", result, nightly, run, now, previous)
+            self.assertFalse((root / "poll/card.json").exists())
+            next_nightly, next_run, next_now = scheduled(22)
+            next_report = raw_results(root / "next-input", next_nightly, next_run, {case: "incompatible"}, self.cases)
+            next_report["snapshot_coverage"] = result["snapshot_coverage"]
+            self.prepare(root / "next", next_report, next_nightly, next_run, next_now, previous)
+            proposed = catalog.read_json(root / "next/next-state.json")
+            self.assertEqual(next_run["id"], proposed["active"][key]["run_id"])
+
+    def test_complete_evidence_recovers_primary_gaps_and_pressure_regressions(self):
+        nightly, run, now = scheduled(21)
+        snapshot, cdc = CASE_IDS[1], CASE_IDS[4]
+        with tempfile.TemporaryDirectory() as directory:
+            result = raw_results(Path(directory), nightly, run, {snapshot: (100, 100), cdc: (100, 100)}, self.cases)
+            result["snapshot_coverage"] = {snapshot: {"complete": False, "comparable": False, "automatic_verdict": False,
+                                                      "reasons": ["reference-unavailable"]}}
+            result["cdc_coverage"] = {cdc: {"complete": True, "reference_matched": True, "status": "regression", "automatic_verdict": True}}
+            health = {"status": "reported", "report": result, "due_at": now.isoformat()}
+            previous, _ = notifications.signals(health)
+            result["snapshot_coverage"][snapshot]["complete"] = True
+            result["cdc_coverage"][cdc]["status"] = "pending-observation"
+            active, healthy = notifications.signals(health)
+            updates, state = notifications.changes(previous, active, healthy)
+            self.assertEqual(["comparison-gap"], [item["kind"] for item in updates])
+            self.assertIn(f"pressure-regression:{cdc}", state)
+            result["cdc_coverage"][cdc]["status"] = "passed"
+            active, healthy = notifications.signals(health)
+            updates, state = notifications.changes(state, active, healthy)
+            self.assertEqual({"pressure-regression"}, {item["kind"] for item in updates})
+            self.assertNotIn(f"pressure-regression:{cdc}", state)
+            text = notifications.card(health, updates, "https://example.invalid")["card"]["elements"][0]["content"]
+            self.assertIn("CDC pressure regressions 1", text)
+
+    def test_banking_snapshot_rate_shows_confirmed_roots_per_second(self):
+        row = {"case_id": "nest.snapshot.banking.deep", "mode": "snapshot", "status": "completed",
+               "snapshot_completion": {"status": "eligible", "completion_ms": 4000, "confirmed_target_roots": 32}}
+        rates = actions_report.sync_rates([row])
+        self.assertEqual("8.0 roots/s", actions_report.sync_rate_label(rates[row["case_id"]], 1))
 
     def test_uncertain_recovery_ends_the_episode_and_same_reason_can_recur(self):
         nightly, run, now = scheduled(21)
