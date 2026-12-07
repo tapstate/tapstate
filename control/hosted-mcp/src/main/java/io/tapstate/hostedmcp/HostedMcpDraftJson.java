@@ -17,12 +17,24 @@ import tools.jackson.databind.json.JsonMapper;
 final class HostedMcpDraftJson {
 
     private static final String SOFT_DELETE = "softDelete";
+    private static final String PIPELINE_ID = "pipelineId";
+    private static final String SCHEMA_VERSION = "schemaVersion";
+    private static final String MODE = "mode";
+    private static final String NAME = "name";
+    private static final String DESCRIPTION = "description";
+    private static final String GRAPH = "graph";
+    private static final String WIZARD = "wizard";
+    private static final String BASE_ARTIFACT_HASH = "baseArtifactHash";
+    private static final String VIEWPORT = "viewport";
+    private static final String RELATED = "related";
+    private static final String RELATION = "relation";
+    private static final String SHAPE = "shape";
     private static final Pattern EMPTY_MARKER = Pattern.compile("[\\p{Zs}\\u0009-\\u000D\\u2028\\u2029\\uFEFF]*");
     private static final Set<String> CREATE_KEYS = Set.of(
-            "pipelineId", "schemaVersion", "mode", "name", "description", "graph", "wizard", "baseArtifactHash");
+            PIPELINE_ID, SCHEMA_VERSION, MODE, NAME, DESCRIPTION, GRAPH, WIZARD, BASE_ARTIFACT_HASH);
     private static final Set<String> REPLACE_KEYS = Set.of(
-            "pipelineId", "expectedRevision", "schemaVersion", "mode", "name", "description", "graph", "wizard",
-            "baseArtifactHash");
+            PIPELINE_ID, "expectedRevision", SCHEMA_VERSION, MODE, NAME, DESCRIPTION, GRAPH, WIZARD,
+            BASE_ARTIFACT_HASH);
 
     private HostedMcpDraftJson() {
     }
@@ -41,21 +53,21 @@ final class HostedMcpDraftJson {
     private static PipelineDraft read(JsonMapper json, Map<String, Object> body, String expectedId,
             long revision, String updatedBy) {
         try {
-            String id = text(body.get("pipelineId"), "pipelineId");
+            String id = text(body.get(PIPELINE_ID), PIPELINE_ID);
             if (expectedId != null && !expectedId.equals(id)) {
                 throw new IllegalArgumentException("pipelineId does not match target");
             }
             int schemaVersion = schemaVersion(
-                    body.getOrDefault("schemaVersion", PipelineDraft.CURRENT_SCHEMA_VERSION));
-            String modeText = text(body.get("mode"), "mode").toUpperCase(Locale.ROOT);
+                    body.getOrDefault(SCHEMA_VERSION, PipelineDraft.CURRENT_SCHEMA_VERSION));
+            String modeText = text(body.get(MODE), MODE).toUpperCase(Locale.ROOT);
             PipelineDraft.Mode mode = PipelineDraft.Mode.valueOf(modeText);
-            Map<String, Object> graph = object(body.get("graph"), "graph");
-            Map<String, Object> wizard = object(body.get("wizard"), "wizard");
-            PipelineDraft.Graph graphModel = graph == null ? null
-                    : json.convertValue(normalizeGraphForModel(graph), PipelineDraft.Graph.class);
-            PipelineDraft.Wizard wizardModel = wizard == null ? null
-                    : json.convertValue(normalizeWizardForModel(wizard), PipelineDraft.Wizard.class);
-            Object baseHashValue = body.get("baseArtifactHash");
+            PipelineDraft.Graph graphModel = body.get(GRAPH) == null ? null
+                    : json.convertValue(normalizeGraphForModel(requireObject(body.get(GRAPH), GRAPH)),
+                            PipelineDraft.Graph.class);
+            PipelineDraft.Wizard wizardModel = body.get(WIZARD) == null ? null
+                    : json.convertValue(normalizeWizardForModel(requireObject(body.get(WIZARD), WIZARD)),
+                            PipelineDraft.Wizard.class);
+            Object baseHashValue = body.get(BASE_ARTIFACT_HASH);
             if (baseHashValue != null && !(baseHashValue instanceof String)) {
                 throw new IllegalArgumentException("baseArtifactHash must be a string or null");
             }
@@ -64,8 +76,8 @@ final class HostedMcpDraftJson {
                     schemaVersion,
                     revision,
                     mode,
-                    textOrNull(body.get("name")),
-                    textOrNull(body.get("description")),
+                    textOrNull(body.get(NAME)),
+                    textOrNull(body.get(DESCRIPTION)),
                     graphModel,
                     wizardModel,
                     (String) baseHashValue,
@@ -83,16 +95,16 @@ final class HostedMcpDraftJson {
 
     static Map<String, Object> write(JsonMapper json, PipelineDraft draft) {
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("pipelineId", draft.pipelineId());
-        result.put("schemaVersion", draft.schemaVersion());
+        result.put(PIPELINE_ID, draft.pipelineId());
+        result.put(SCHEMA_VERSION, draft.schemaVersion());
         result.put("revision", draft.revision());
-        result.put("mode", draft.mode().name().toLowerCase(Locale.ROOT));
-        result.put("name", draft.name());
-        result.put("description", draft.description());
-        result.put("graph", draft.graph() == null ? null : json.convertValue(draft.graph(), Map.class));
-        result.put("wizard", draft.wizard() == null ? null
+        result.put(MODE, draft.mode().name().toLowerCase(Locale.ROOT));
+        result.put(NAME, draft.name());
+        result.put(DESCRIPTION, draft.description());
+        result.put(GRAPH, draft.graph() == null ? null : json.convertValue(draft.graph(), Map.class));
+        result.put(WIZARD, draft.wizard() == null ? null
                 : normalizeWizardForWire(json.convertValue(draft.wizard(), Map.class)));
-        result.put("baseArtifactHash", draft.baseArtifactHash());
+        result.put(BASE_ARTIFACT_HASH, draft.baseArtifactHash());
         result.put("publishedDraftRevision", draft.publishedDraftRevision());
         result.put("publishedArtifactHash", draft.publishedArtifactHash());
         result.put("createdAt", draft.createdAt().toString());
@@ -105,43 +117,42 @@ final class HostedMcpDraftJson {
         Map<String, Object> normalized = new LinkedHashMap<>(graph);
         normalized.putIfAbsent("nodes", List.of());
         normalized.putIfAbsent("edges", List.of());
-        if (!normalized.containsKey("viewport") || normalized.get("viewport") == null) {
-            normalized.put("viewport", Map.of("x", 0.0, "y", 0.0, "zoom", 1.0));
+        if (!normalized.containsKey(VIEWPORT) || normalized.get(VIEWPORT) == null) {
+            normalized.put(VIEWPORT, Map.of("x", 0.0, "y", 0.0, "zoom", 1.0));
         }
         return normalized;
     }
 
     private static Map<String, Object> normalizeWizardForModel(Map<String, Object> wizard) {
         Map<String, Object> normalized = new LinkedHashMap<>(wizard);
-        normalized.putIfAbsent("related", List.of());
+        normalized.putIfAbsent(RELATED, List.of());
         normalized.putIfAbsent("transforms", List.of());
         normalizeTransformMarkers(normalized, "transforms");
-        Map<String, Object> root = object(wizard.get("root"), "root");
-        if (root != null) {
-            var nextRoot = new LinkedHashMap<>(root);
+        if (wizard.get("root") != null) {
+            var nextRoot = new LinkedHashMap<>(requireObject(wizard.get("root"), "root"));
             normalizeTransformMarkers(nextRoot, "preTransforms");
             normalized.put("root", nextRoot);
         }
-        Object relatedValue = normalized.get("related");
+        Object relatedValue = normalized.get(RELATED);
         if (!(relatedValue instanceof List<?> related)) {
             return normalized;
         }
-        normalized.put("related", related.stream().map(item -> {
+        normalized.put(RELATED, related.stream().map(item -> {
             if (!(item instanceof Map<?, ?> relationEntry)) {
                 return item;
             }
             Map<String, Object> nextEntry = new LinkedHashMap<>();
             relationEntry.forEach((key, value) -> nextEntry.put(String.valueOf(key), value));
             normalizeTransformMarkers(nextEntry, "preTransforms");
-            Object relationValue = nextEntry.get("relation");
+            Object relationValue = nextEntry.get(RELATION);
             if (relationValue instanceof Map<?, ?> relation) {
                 Map<String, Object> nextRelation = new LinkedHashMap<>();
                 relation.forEach((key, value) -> nextRelation.put(String.valueOf(key), value));
-                Object shape = nextRelation.get("shape");
+                Object shape = nextRelation.get(SHAPE);
                 if (shape instanceof String value) {
-                    nextRelation.put("shape", value.toUpperCase(Locale.ROOT));
+                    nextRelation.put(SHAPE, value.toUpperCase(Locale.ROOT));
                 }
-                nextEntry.put("relation", nextRelation);
+                nextEntry.put(RELATION, nextRelation);
             }
             return nextEntry;
         }).toList());
@@ -186,25 +197,25 @@ final class HostedMcpDraftJson {
 
     private static Map<String, Object> normalizeWizardForWire(Map<String, Object> wizard) {
         Map<String, Object> normalized = new LinkedHashMap<>(wizard);
-        Object relatedValue = normalized.get("related");
+        Object relatedValue = normalized.get(RELATED);
         if (!(relatedValue instanceof List<?> related)) {
             return normalized;
         }
-        normalized.put("related", related.stream().map(item -> {
+        normalized.put(RELATED, related.stream().map(item -> {
             if (!(item instanceof Map<?, ?> relationEntry)) {
                 return item;
             }
             Map<String, Object> nextEntry = new LinkedHashMap<>();
             relationEntry.forEach((key, value) -> nextEntry.put(String.valueOf(key), value));
-            Object relationValue = nextEntry.get("relation");
+            Object relationValue = nextEntry.get(RELATION);
             if (relationValue instanceof Map<?, ?> relation) {
                 Map<String, Object> nextRelation = new LinkedHashMap<>();
                 relation.forEach((key, value) -> nextRelation.put(String.valueOf(key), value));
-                Object shape = nextRelation.get("shape");
+                Object shape = nextRelation.get(SHAPE);
                 if (shape instanceof String value) {
-                    nextRelation.put("shape", value.toLowerCase(Locale.ROOT));
+                    nextRelation.put(SHAPE, value.toLowerCase(Locale.ROOT));
                 }
-                nextEntry.put("relation", nextRelation);
+                nextEntry.put(RELATION, nextRelation);
             }
             return nextEntry;
         }).toList());
@@ -255,10 +266,7 @@ final class HostedMcpDraftJson {
     }
 
     @SuppressWarnings("unchecked")
-    private static Map<String, Object> object(Object value, String field) {
-        if (value == null) {
-            return null;
-        }
+    private static Map<String, Object> requireObject(Object value, String field) {
         if (value instanceof Map<?, ?> map) {
             return (Map<String, Object>) map;
         }

@@ -371,17 +371,10 @@ public final class PipelineDraftService {
             String expectedArtifactHash, boolean firstPublishOnly, String updatedBy) {
         PipelineDraft draft = store.get(Objects.requireNonNull(pipelineId, "pipelineId"))
                 .orElse(null);
-        if (draft == null) {
-            return new PublishResult(PipelineDraftMutation.NOT_FOUND, null, null);
-        }
-        if (draft.revision() != expectedDraftRevision) {
-            return new PublishResult(PipelineDraftMutation.REVISION_CONFLICT, null, null);
-        }
-        if (firstPublishOnly && draft.baseArtifactHash() != null) {
-            return new PublishResult(PipelineDraftMutation.ARTIFACT_CONFLICT, null, null);
-        }
-        if (expectedArtifactHash != null && !Objects.equals(expectedArtifactHash, draft.baseArtifactHash())) {
-            return new PublishResult(PipelineDraftMutation.ARTIFACT_CONFLICT, null, null);
+        PipelineDraftMutation precheck = checkPublicationPreconditions(
+                draft, expectedDraftRevision, expectedArtifactHash, firstPublishOnly);
+        if (precheck != null) {
+            return new PublishResult(precheck, null, null);
         }
         PipelineResource candidate = compile(pipelineId, draft);
         var planned = validation == null ? null : validation.captureDraftPublication(updatedBy, candidate);
@@ -394,13 +387,30 @@ public final class PipelineDraftService {
                 Instant.now(clock), updatedBy, plan == null ? java.util.Map.of() : plan.workspacePreconditions());
         var written = store.publishWithGeneration(publication);
         PipelineDraftMutation outcome = written.mutation();
-        if (validation != null && outcome == PipelineDraftMutation.PUBLISHED && publication.expectedArtifactHash() == null) {
+        if (outcome != PipelineDraftMutation.PUBLISHED) {
+            return new PublishResult(outcome, null, null, List.of());
+        }
+        if (validation != null && publication.expectedArtifactHash() == null) {
             validation.publishedNewPipeline();
         }
-        List<ValidationDiagnostic> warnings = outcome == PipelineDraftMutation.PUBLISHED && planned != null
-                ? validation.refreshPublishedPipeline(pipelineId, planned.inputs(), written.stateGeneration()) : List.of();
-        return new PublishResult(outcome, outcome == PipelineDraftMutation.PUBLISHED ? artifact : null,
-                outcome == PipelineDraftMutation.PUBLISHED ? artifactHash : null, warnings);
+        List<ValidationDiagnostic> warnings = planned == null ? List.of()
+                : validation.refreshPublishedPipeline(pipelineId, planned.inputs(), written.stateGeneration());
+        return new PublishResult(outcome, artifact, artifactHash, warnings);
+    }
+
+    private static PipelineDraftMutation checkPublicationPreconditions(PipelineDraft draft,
+            long expectedDraftRevision, String expectedArtifactHash, boolean firstPublishOnly) {
+        if (draft == null) {
+            return PipelineDraftMutation.NOT_FOUND;
+        }
+        if (draft.revision() != expectedDraftRevision) {
+            return PipelineDraftMutation.REVISION_CONFLICT;
+        }
+        if ((firstPublishOnly && draft.baseArtifactHash() != null)
+                || (expectedArtifactHash != null && !Objects.equals(expectedArtifactHash, draft.baseArtifactHash()))) {
+            return PipelineDraftMutation.ARTIFACT_CONFLICT;
+        }
+        return null;
     }
 
     private PipelineResource compile(String pipelineId, PipelineDraft draft) {

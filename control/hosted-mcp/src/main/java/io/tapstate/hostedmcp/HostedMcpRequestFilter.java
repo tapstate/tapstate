@@ -56,14 +56,14 @@ final class HostedMcpRequestFilter extends OncePerRequestFilter {
         String tool = null;
         try {
             JsonNode message = json.readTree(body);
-            if (message == null || !message.isObject() || !"2.0".equals(message.path("jsonrpc").asText())
+            if (message == null || !message.isObject() || !"2.0".equals(message.path("jsonrpc").asString(""))
                     || !message.hasNonNull("id") || !message.path("method").isString()) {
                 response.sendError(400);
                 return;
             }
             method = message.get("method").asString();
             if ("tools/call".equals(method)) {
-                tool = message.path("params").path("name").asText(null);
+                tool = message.path("params").path("name").asString(null);
                 if (!HostedMcpTools.supports(tool)) {
                     response.sendError(400);
                     return;

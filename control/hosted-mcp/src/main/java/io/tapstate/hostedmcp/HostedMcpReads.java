@@ -14,6 +14,7 @@ import java.util.Map;
 
 /** Projects control reads without Source settings or executable Pipeline content. */
 public final class HostedMcpReads implements HostedMcpReadAccess {
+    private static final String ITEMS = "items";
     private final SourceProjectionService sources;
     private final PipelineViewService pipelines;
     private final PipelineDraftService drafts;
@@ -31,17 +32,17 @@ public final class HostedMcpReads implements HostedMcpReadAccess {
     public Object execute(String subject, String clusterId, Operation operation, int offset, int limit) {
         return audit.dispatch(operation, new AuditContext(subject, clusterId), () -> {
             if (operation == ControlOperations.SOURCE_LIST) {
-                return Map.of("items", sources.list().stream().skip(offset).limit(limit)
+                return Map.of(ITEMS, sources.list().stream().skip(offset).limit(limit)
                         .map(source -> Map.of("id", source.id(), "connector", source.connector())).toList());
             }
             if (operation == ControlOperations.PIPELINE_DRAFT_LIST) {
-                return Map.of("items", drafts.listSummaries(offset, limit).stream()
+                return Map.of(ITEMS, drafts.listSummaries(offset, limit).stream()
                         .map(HostedMcpReads::draftSummary).toList());
             }
             if (operation != ControlOperations.PIPELINE_LIST) {
                 throw new IllegalStateException("Unsupported hosted read operation");
             }
-            return Map.of("items", pipelines.list(offset, limit).stream()
+            return Map.of(ITEMS, pipelines.list(offset, limit).stream()
                     .map(pipeline -> Map.of("id", pipeline.id(), "contentHash", pipeline.contentHash())).toList());
         });
     }

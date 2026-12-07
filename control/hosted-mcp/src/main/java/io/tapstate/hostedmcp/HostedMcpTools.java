@@ -39,6 +39,12 @@ final class HostedMcpTools {
             ControlOperations.PIPELINE_DRAFT_PUBLISH);
 
     private static final System.Logger LOG = System.getLogger(HostedMcpTools.class.getName());
+    private static final String TYPE_STRING = "string";
+    private static final String TYPE_OBJECT = "object";
+    private static final String DESCRIPTION = "description";
+    private static final String PIPELINE_ID = "pipelineId";
+    private static final String REVISION = "revision";
+    private static final String PIPELINE_DRAFT_ID_DESC = "Pipeline draft identifier";
     private final HostedMcpAccess access;
 
     HostedMcpTools(HostedMcpAccess access) {
@@ -63,34 +69,38 @@ final class HostedMcpTools {
                     .description(description(operation))
                     .inputSchema(inputSchema(operation))
                     .build();
-            return new SyncToolSpecification(tool, (context, request) -> {
-                var verified = (HostedMcpCredentialVerifier.VerifiedRequest) context.get(VERIFIED_REQUEST);
-                if (verified == null) {
-                    throw new IllegalStateException("Hosted request was not authenticated");
-                }
-                try {
-                    Map<String, Object> arguments = request.arguments() == null ? Map.of() : request.arguments();
-                    return result(access.execute(verified, operation, arguments), false);
-                } catch (TapstateException failure) {
-                    // Runtime arguments and rendered messages may contain connection details.
-                    Map<String, Object> body = new LinkedHashMap<>();
-                    body.put("code", failure.code().code());
-                    if (failure.code() == PipelineDraftError.INVALID
-                            && failure.getCause() instanceof TapstateException cause) {
-                        body.put("detailCode", cause.code().code());
-                    }
-                    return result(body, true);
-                } catch (Throwable failure) {
-                    String correlationId = java.util.UUID.randomUUID().toString();
-                    // Keep exception identity for diagnosis without logging credentials from its message.
-                    LOG.log(System.Logger.Level.ERROR,
-                            "Hosted MCP callback failed: correlationId={0}, operation={1}, exception={2}",
-                            correlationId, operation.id(), failure.getClass().getName());
-                    return result(Map.of("code", McpSchema.ErrorCodes.INTERNAL_ERROR,
-                            "correlationId", correlationId), true);
-                }
-            });
+            return new SyncToolSpecification(tool, (context, request) -> invoke(operation, context, request));
         }).toList();
+    }
+
+    @SuppressWarnings("java:S1181")
+    private McpSchema.CallToolResult invoke(Operation operation,
+            io.modelcontextprotocol.common.McpTransportContext context, McpSchema.CallToolRequest request) {
+        var verified = (HostedMcpCredentialVerifier.VerifiedRequest) context.get(VERIFIED_REQUEST);
+        if (verified == null) {
+            throw new IllegalStateException("Hosted request was not authenticated");
+        }
+        try {
+            Map<String, Object> arguments = request.arguments() == null ? Map.of() : request.arguments();
+            return result(access.execute(verified, operation, arguments), false);
+        } catch (TapstateException failure) {
+            // Runtime arguments and rendered messages may contain connection details.
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("code", failure.code().code());
+            if (failure.code() == PipelineDraftError.INVALID
+                    && failure.getCause() instanceof TapstateException cause) {
+                body.put("detailCode", cause.code().code());
+            }
+            return result(body, true);
+        } catch (Throwable failure) {
+            String correlationId = java.util.UUID.randomUUID().toString();
+            // Keep exception identity for diagnosis without logging credentials from its message.
+            LOG.log(System.Logger.Level.ERROR,
+                    "Hosted MCP callback failed: correlationId={0}, operation={1}, exception={2}",
+                    correlationId, operation.id(), failure.getClass().getName());
+            return result(Map.of("code", McpSchema.ErrorCodes.INTERNAL_ERROR,
+                    "correlationId", correlationId), true);
+        }
     }
 
     private static McpSchema.CallToolResult result(Object body, boolean error) {
@@ -150,17 +160,17 @@ final class HostedMcpTools {
             props.put("id", string("New Source artifact identifier"));
             props.put("profileId", string("Operator-configured Cluster connection profile identifier"));
             props.put("mode", Map.of(
-                    "type", "string",
+                    "type", TYPE_STRING,
                     "enum", List.of("snapshot"),
-                    "description", "Source ingestion mode; hosted creation supports snapshot only"));
-            props.put("description", string("Optional free-text Source description"));
+                    DESCRIPTION, "Source ingestion mode; hosted creation supports snapshot only"));
+            props.put(DESCRIPTION, string("Optional free-text Source description"));
             return object(List.of("id", "profileId"), props, false);
         }
         if (operation == ControlOperations.PIPELINE_GET) {
             return object(List.of("id"), Map.of("id", string("Applied Pipeline identifier")), false);
         }
         if (operation == ControlOperations.PIPELINE_DRAFT_GET) {
-            return object(List.of("pipelineId"), Map.of("pipelineId", string("Pipeline draft identifier")), false);
+            return object(List.of(PIPELINE_ID), Map.of(PIPELINE_ID, string(PIPELINE_DRAFT_ID_DESC)), false);
         }
         if (operation == ControlOperations.PIPELINE_DRAFT_CREATE) {
             return draftSchema(false);
@@ -170,22 +180,22 @@ final class HostedMcpTools {
         }
         if (operation == ControlOperations.PIPELINE_DRAFT_PREVIEW) {
             Map<String, Object> props = new LinkedHashMap<>();
-            props.put("pipelineId", string("Pipeline draft identifier"));
-            props.put("revision", positiveInteger("Draft revision to compile and validate"));
-            return object(List.of("pipelineId", "revision"), props, false);
+            props.put(PIPELINE_ID, string(PIPELINE_DRAFT_ID_DESC));
+            props.put(REVISION, positiveInteger("Draft revision to compile and validate"));
+            return object(List.of(PIPELINE_ID, REVISION), props, false);
         }
         if (operation == ControlOperations.PIPELINE_DRAFT_PUBLISH) {
             Map<String, Object> props = new LinkedHashMap<>();
-            props.put("pipelineId", string("Pipeline draft identifier"));
-            props.put("revision", positiveInteger("Reviewed draft revision to publish"));
-            return object(List.of("pipelineId", "revision"), props, false);
+            props.put(PIPELINE_ID, string(PIPELINE_DRAFT_ID_DESC));
+            props.put(REVISION, positiveInteger("Reviewed draft revision to publish"));
+            return object(List.of(PIPELINE_ID, REVISION), props, false);
         }
         throw new IllegalStateException("No input schema for hosted operation: " + operation.id());
     }
 
     private static Map<String, Object> draftSchema(boolean requireExpectedRevision) {
         Map<String, Object> props = new LinkedHashMap<>();
-        props.put("pipelineId", string("Pipeline identifier"));
+        props.put(PIPELINE_ID, string("Pipeline identifier"));
         if (requireExpectedRevision) {
             props.put("expectedRevision", positiveInteger(
                     "Last read draft revision; write is refused if the draft has moved on"));
@@ -194,30 +204,30 @@ final class HostedMcpTools {
                 "type", "integer",
                 "minimum", 1,
                 "maximum", 1,
-                "description", "Draft schema version (defaults to 1)"));
+                DESCRIPTION, "Draft schema version (defaults to 1)"));
         props.put("mode", Map.of(
-                "type", "string",
+                "type", TYPE_STRING,
                 "enum", List.of("dag", "wizard"),
-                "description", "Authoring mode matching the Console builder"));
+                DESCRIPTION, "Authoring mode matching the Console builder"));
         props.put("name", nullableString("Optional display name"));
-        props.put("description", nullableString("Optional free-text description"));
+        props.put(DESCRIPTION, nullableString("Optional free-text description"));
         props.put("graph", Map.of(
-                "type", "object",
-                "description", "DAG authoring payload (required when mode is dag, omitted when wizard)"));
+                "type", TYPE_OBJECT,
+                DESCRIPTION, "DAG authoring payload (required when mode is dag, omitted when wizard)"));
         props.put("wizard", Map.of(
-                "type", "object",
-                "description", "Wizard authoring payload (required when mode is wizard, omitted when dag)"));
+                "type", TYPE_OBJECT,
+                DESCRIPTION, "Wizard authoring payload (required when mode is wizard, omitted when dag)"));
         props.put("baseArtifactHash", nullableString("Optional base applied Pipeline content hash"));
         List<String> required = requireExpectedRevision
-                ? List.of("pipelineId", "expectedRevision", "mode")
-                : List.of("pipelineId", "mode");
+                ? List.of(PIPELINE_ID, "expectedRevision", "mode")
+                : List.of(PIPELINE_ID, "mode");
         return object(required, props, false);
     }
 
     private static Map<String, Object> object(
             List<String> required, Map<String, Object> properties, boolean additionalProperties) {
         Map<String, Object> schema = new LinkedHashMap<>();
-        schema.put("type", "object");
+        schema.put("type", TYPE_OBJECT);
         schema.put("properties", properties);
         schema.put("additionalProperties", additionalProperties);
         if (!required.isEmpty()) {
@@ -227,7 +237,7 @@ final class HostedMcpTools {
     }
 
     private static Map<String, Object> string(String description) {
-        return Map.of("type", "string", "minLength", 1, "description", description);
+        return Map.of("type", TYPE_STRING, "minLength", 1, DESCRIPTION, description);
     }
 
     private static Map<String, Object> nullableString(String description) {
@@ -235,6 +245,6 @@ final class HostedMcpTools {
     }
 
     private static Map<String, Object> positiveInteger(String description) {
-        return Map.of("type", "integer", "minimum", 1, "description", description);
+        return Map.of("type", "integer", "minimum", 1, DESCRIPTION, description);
     }
 }

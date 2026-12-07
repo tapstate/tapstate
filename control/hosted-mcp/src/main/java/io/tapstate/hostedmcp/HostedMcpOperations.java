@@ -36,12 +36,23 @@ import tools.jackson.databind.json.JsonMapper;
 public final class HostedMcpOperations implements HostedMcpAccess {
 
     private static final System.Logger LOG = System.getLogger(HostedMcpOperations.class.getName());
-    private static final Set<String> LIST_KEYS = Set.of("limit", "offset");
-    private static final Set<String> SOURCE_CREATE_KEYS = Set.of("id", "profileId", "mode", "description");
+    private static final String LIMIT = "limit";
+    private static final String OFFSET = "offset";
+    private static final String PROFILE_ID = "profileId";
+    private static final String PIPELINE_ID = "pipelineId";
+    private static final String REVISION = "revision";
+    private static final String ITEMS = "items";
+    private static final String CONNECTOR = "connector";
+    private static final String CONTENT_HASH = "contentHash";
+    private static final String SNAPSHOT = "snapshot";
+    private static final String CALL_ID = "callId";
+    private static final String MUST_BE_POSITIVE_INT = " must be a positive integer";
+    private static final Set<String> LIST_KEYS = Set.of(LIMIT, OFFSET);
+    private static final Set<String> SOURCE_CREATE_KEYS = Set.of("id", PROFILE_ID, "mode", "description");
     private static final Set<String> PIPELINE_GET_KEYS = Set.of("id");
-    private static final Set<String> DRAFT_GET_KEYS = Set.of("pipelineId");
-    private static final Set<String> DRAFT_PREVIEW_KEYS = Set.of("pipelineId", "revision");
-    private static final Set<String> DRAFT_PUBLISH_KEYS = Set.of("pipelineId", "revision");
+    private static final Set<String> DRAFT_GET_KEYS = Set.of(PIPELINE_ID);
+    private static final Set<String> DRAFT_PREVIEW_KEYS = Set.of(PIPELINE_ID, REVISION);
+    private static final Set<String> DRAFT_PUBLISH_KEYS = Set.of(PIPELINE_ID, REVISION);
     private static final Pattern SAFE_CONSOLE_ID = Pattern.compile("[A-Za-z0-9._-]+");
 
     private final SourceProjectionService sources;
@@ -88,21 +99,21 @@ public final class HostedMcpOperations implements HostedMcpAccess {
         return audit.dispatch(operation, new AuditContext(request.subject(), request.clusterId()), () -> {
             if (operation == ControlOperations.SOURCE_LIST) {
                 rejectUnknownKeys(args, LIST_KEYS);
-                int offset = bound(args, "offset", 0, 0, Integer.MAX_VALUE);
-                int limit = bound(args, "limit", ListBounds.DEFAULT_LIMIT, 1, ListBounds.MAX_LIMIT);
-                return Map.of("items", sources.list().stream().skip(offset).limit(limit)
-                        .map(source -> Map.of("id", source.id(), "connector", source.connector())).toList());
+                int offset = bound(args, OFFSET, 0, 0, Integer.MAX_VALUE);
+                int limit = bound(args, LIMIT, ListBounds.DEFAULT_LIMIT, 1, ListBounds.MAX_LIMIT);
+                return Map.of(ITEMS, sources.list().stream().skip(offset).limit(limit)
+                        .map(source -> Map.of("id", source.id(), CONNECTOR, source.connector())).toList());
             }
             if (operation == HostedMcpTools.SOURCE_PROFILE_LIST) {
                 rejectUnknownKeys(args, Set.of());
-                return Map.of("items", profiles.summaries());
+                return Map.of(ITEMS, profiles.summaries());
             }
             if (operation == ControlOperations.PIPELINE_LIST) {
                 rejectUnknownKeys(args, LIST_KEYS);
-                int offset = bound(args, "offset", 0, 0, Integer.MAX_VALUE);
-                int limit = bound(args, "limit", ListBounds.DEFAULT_LIMIT, 1, ListBounds.MAX_LIMIT);
-                return Map.of("items", pipelines.list(offset, limit).stream()
-                        .map(pipeline -> Map.of("id", pipeline.id(), "contentHash", pipeline.contentHash())).toList());
+                int offset = bound(args, OFFSET, 0, 0, Integer.MAX_VALUE);
+                int limit = bound(args, LIMIT, ListBounds.DEFAULT_LIMIT, 1, ListBounds.MAX_LIMIT);
+                return Map.of(ITEMS, pipelines.list(offset, limit).stream()
+                        .map(pipeline -> Map.of("id", pipeline.id(), CONTENT_HASH, pipeline.contentHash())).toList());
             }
             if (operation == ControlOperations.PIPELINE_GET) {
                 rejectUnknownKeys(args, PIPELINE_GET_KEYS);
@@ -111,14 +122,14 @@ public final class HostedMcpOperations implements HostedMcpAccess {
             }
             if (operation == ControlOperations.PIPELINE_DRAFT_LIST) {
                 rejectUnknownKeys(args, LIST_KEYS);
-                int offset = bound(args, "offset", 0, 0, Integer.MAX_VALUE);
-                int limit = bound(args, "limit", ListBounds.DEFAULT_LIMIT, 1, ListBounds.MAX_LIMIT);
-                return Map.of("items", drafts.listSummaries(offset, limit).stream()
+                int offset = bound(args, OFFSET, 0, 0, Integer.MAX_VALUE);
+                int limit = bound(args, LIMIT, ListBounds.DEFAULT_LIMIT, 1, ListBounds.MAX_LIMIT);
+                return Map.of(ITEMS, drafts.listSummaries(offset, limit).stream()
                         .map(HostedMcpOperations::draftSummary).toList());
             }
             if (operation == ControlOperations.PIPELINE_DRAFT_GET) {
                 rejectUnknownKeys(args, DRAFT_GET_KEYS);
-                String pipelineId = requiredText(args, "pipelineId");
+                String pipelineId = requiredText(args, PIPELINE_ID);
                 PipelineDraft draft = drafts.find(pipelineId)
                         .orElseThrow(() -> draftError(PipelineDraftError.NOT_FOUND, pipelineId));
                 Map<String, Object> body = HostedMcpDraftJson.write(json, draft);
@@ -127,12 +138,12 @@ public final class HostedMcpOperations implements HostedMcpAccess {
             }
             if (operation == ControlOperations.PIPELINE_DRAFT_PREVIEW) {
                 rejectUnknownKeys(args, DRAFT_PREVIEW_KEYS);
-                String pipelineId = requiredText(args, "pipelineId");
-                long revision = positiveLong(args, "revision");
+                String pipelineId = requiredText(args, PIPELINE_ID);
+                long revision = positiveLong(args, REVISION);
                 PipelineResource artifact = drafts.preview(pipelineId, revision);
                 Map<String, Object> body = new LinkedHashMap<>();
-                body.put("pipelineId", pipelineId);
-                body.put("revision", revision);
+                body.put(PIPELINE_ID, pipelineId);
+                body.put(REVISION, revision);
                 body.put("dsl", new CanonicalWriter().write(artifact));
                 putConsolePath(body, pipelineId);
                 return body;
@@ -165,16 +176,16 @@ public final class HostedMcpOperations implements HostedMcpAccess {
             Map<String, Object> args) {
         rejectUnknownKeys(args, SOURCE_CREATE_KEYS);
         String id = requiredText(args, "id");
-        String profileId = requiredText(args, "profileId");
+        String profileId = requiredText(args, PROFILE_ID);
         String mode = optionalText(args, "mode");
-        if (mode != null && !"snapshot".equals(mode)) {
+        if (mode != null && !SNAPSHOT.equals(mode)) {
             throw malformed("hosted source creation supports snapshot mode only");
         }
         String description = optionalText(args, "description");
         HostedMcpSourceProfile profile = profiles.find(profileId)
                 .orElseThrow(() -> malformed("unknown hosted source profile"));
         Metadata metadata = description == null ? null : new Metadata(Map.of(), description);
-        SourceInput input = new SourceInput(id, metadata, profile.connector(), profile.config(), "snapshot",
+        SourceInput input = new SourceInput(id, metadata, profile.connector(), profile.config(), SNAPSHOT,
                 null, null, null, null, null, List.of());
 
         enforceWriteDeadline(request);
@@ -183,11 +194,11 @@ public final class HostedMcpOperations implements HostedMcpAccess {
             auditLog(request, ControlOperations.SOURCE_CREATE, created.id(), "created");
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("id", created.id());
-            body.put("connector", created.connector());
-            body.put("mode", "snapshot");
-            body.put("profileId", profile.id());
-            body.put("contentHash", created.contentHash());
-            body.put("callId", request.callId());
+            body.put(CONNECTOR, created.connector());
+            body.put("mode", SNAPSHOT);
+            body.put(PROFILE_ID, profile.id());
+            body.put(CONTENT_HASH, created.contentHash());
+            body.put(CALL_ID, request.callId());
             return body;
         } catch (TapstateException failure) {
             auditLog(request, ControlOperations.SOURCE_CREATE, id, failure.code().code());
@@ -213,7 +224,7 @@ public final class HostedMcpOperations implements HostedMcpAccess {
 
     private Map<String, Object> replaceDraft(HostedMcpCredentialVerifier.VerifiedRequest request,
             Map<String, Object> args) {
-        String pipelineId = requiredText(args, "pipelineId");
+        String pipelineId = requiredText(args, PIPELINE_ID);
         long expectedRevision = positiveLong(args, "expectedRevision");
         PipelineDraft replacement = HostedMcpDraftJson.readForReplace(
                 json, args, pipelineId, expectedRevision + 1, request.subject());
@@ -234,8 +245,8 @@ public final class HostedMcpOperations implements HostedMcpAccess {
     private Map<String, Object> publishDraft(HostedMcpCredentialVerifier.VerifiedRequest request,
             Map<String, Object> args) {
         rejectUnknownKeys(args, DRAFT_PUBLISH_KEYS);
-        String pipelineId = requiredText(args, "pipelineId");
-        long revision = positiveLong(args, "revision");
+        String pipelineId = requiredText(args, PIPELINE_ID);
+        long revision = positiveLong(args, REVISION);
         enforceWriteDeadline(request);
         try {
             PipelineDraftService.PublishResult result = drafts.publishFirst(
@@ -243,13 +254,13 @@ public final class HostedMcpOperations implements HostedMcpAccess {
             refuse(result.mutation(), pipelineId);
             auditLog(request, ControlOperations.PIPELINE_DRAFT_PUBLISH, pipelineId, "published");
             Map<String, Object> body = new LinkedHashMap<>();
-            body.put("pipelineId", pipelineId);
-            body.put("revision", revision);
+            body.put(PIPELINE_ID, pipelineId);
+            body.put(REVISION, revision);
             body.put("artifactHash", result.artifactHash());
             body.put("published", true);
             body.put("state", "stopped");
             body.put("warnings", result.warnings().stream().map(w -> Map.of("code", w.code())).toList());
-            body.put("callId", request.callId());
+            body.put(CALL_ID, request.callId());
             putConsolePath(body, pipelineId);
             return body;
         } catch (TapstateException failure) {
@@ -276,12 +287,12 @@ public final class HostedMcpOperations implements HostedMcpAccess {
     private static Map<String, Object> pipelineSummary(PipelineView view) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("id", view.id());
-        body.put("contentHash", view.contentHash());
+        body.put(CONTENT_HASH, view.contentHash());
         body.put("sources", view.sources().stream().map(source -> {
             Map<String, Object> entry = new LinkedHashMap<>();
             entry.put("id", source.id());
             if (source.connector() != null) {
-                entry.put("connector", source.connector());
+                entry.put(CONNECTOR, source.connector());
             }
             return entry;
         }).toList());
@@ -294,9 +305,9 @@ public final class HostedMcpOperations implements HostedMcpAccess {
 
     private static Map<String, Object> draftSummary(PipelineDraftSummary draft) {
         Map<String, Object> summary = new LinkedHashMap<>();
-        summary.put("pipelineId", draft.pipelineId());
+        summary.put(PIPELINE_ID, draft.pipelineId());
         summary.put("mode", draft.mode().name().toLowerCase(Locale.ROOT));
-        summary.put("revision", draft.revision());
+        summary.put(REVISION, draft.revision());
         if (draft.publishedDraftRevision() != null) {
             summary.put("publishedDraftRevision", draft.publishedDraftRevision());
         }
@@ -305,9 +316,9 @@ public final class HostedMcpOperations implements HostedMcpAccess {
 
     private static Map<String, Object> draftMutationBody(PipelineDraft draft, String callId) {
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("pipelineId", draft.pipelineId());
+        body.put(PIPELINE_ID, draft.pipelineId());
         body.put("mode", draft.mode().name().toLowerCase(Locale.ROOT));
-        body.put("revision", draft.revision());
+        body.put(REVISION, draft.revision());
         if (draft.baseArtifactHash() != null) {
             body.put("baseArtifactHash", draft.baseArtifactHash());
         }
@@ -319,7 +330,7 @@ public final class HostedMcpOperations implements HostedMcpAccess {
         }
         body.put("updatedAt", draft.updatedAt().toString());
         body.put("updatedBy", draft.updatedBy());
-        body.put("callId", callId);
+        body.put(CALL_ID, callId);
         putConsolePath(body, draft.pipelineId());
         return body;
     }
@@ -380,17 +391,17 @@ public final class HostedMcpOperations implements HostedMcpAccess {
     private static long positiveLong(Map<String, Object> arguments, String field) {
         Object value = arguments.get(field);
         if (!(value instanceof Number number)) {
-            throw malformed(field + " must be a positive integer");
+            throw malformed(field + MUST_BE_POSITIVE_INT);
         }
         try {
             long parsed = new BigDecimal(number.toString()).longValueExact();
             if (parsed < 1) {
-                throw malformed(field + " must be a positive integer");
+                throw malformed(field + MUST_BE_POSITIVE_INT);
             }
             return parsed;
         } catch (NumberFormatException | ArithmeticException invalid) {
             throw new TapstateException(ControlError.MALFORMED_REQUEST,
-                    Map.of("reason", field + " must be a positive integer"), invalid);
+                    Map.of("reason", field + MUST_BE_POSITIVE_INT), invalid);
         }
     }
 

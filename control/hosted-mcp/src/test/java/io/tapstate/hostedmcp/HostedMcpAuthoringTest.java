@@ -415,6 +415,151 @@ class HostedMcpAuthoringTest {
         assertThat(audits).isEmpty();
     }
 
+    @Test
+    void authorsWizardDraftsAndListsResourcesThroughOperationsFacade() throws Exception {
+        Map<String, Object> wizardV1 = Map.of(
+                "root", Map.of(
+                        "id", "root-orders",
+                        "sourceId", "existing_orders",
+                        "table", "orders",
+                        "key", List.of("id"),
+                        "preTransforms", List.of(
+                                Map.of("id", "t-clean", "type", "map",
+                                        "fields", Map.of("id", "id"), "softDelete", "   "))),
+                "related", List.of(
+                        Map.of("id", "rel-customer", "parentId", "root-orders",
+                                "sourceId", "existing_orders", "table", "customers",
+                                "relation", Map.of(
+                                        "on", List.of(Map.of("childField", "id", "parentField", "customer_id")),
+                                        "shape", "object",
+                                        "path", "customer"),
+                                "preTransforms", List.of())),
+                "transforms", List.of(
+                        Map.of("id", "t-doc", "type", "map",
+                                "fields", Map.of("status", "status"), "softDelete", "is_deleted")),
+                "output", Map.of("kind", "view", "config", Map.of("viewId", "orders_wizard_view")));
+
+        HttpResponse<String> created = callTool("pipeline_draft_create",
+                Map.of("pipelineId", "wizard_sync", "mode", "wizard", "name", "Wizard Sync",
+                        "wizard", wizardV1),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(isToolError(created)).isFalse();
+        assertThat(structured(created).path("mode").asText()).isEqualTo("wizard");
+
+        HttpResponse<String> fetched = callTool("pipeline_draft_get",
+                Map.of("pipelineId", "wizard_sync"), List.of("workload:read"), CLUSTER_A);
+        assertThat(isToolError(fetched)).isFalse();
+        JsonNode wizardWire = structured(fetched).path("wizard");
+        assertThat(wizardWire.path("related").get(0).path("relation").path("shape").asText()).isEqualTo("object");
+        assertThat(wizardWire.path("root").path("preTransforms").get(0).path("softDelete").isNull()).isTrue();
+
+        HttpResponse<String> replaced = callTool("pipeline_draft_replace",
+                Map.of("pipelineId", "wizard_sync", "expectedRevision", 1, "mode", "wizard",
+                        "name", "Wizard Sync v2", "wizard", wizardV1),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(isToolError(replaced)).isFalse();
+        assertThat(structured(replaced).path("revision").asLong()).isEqualTo(2L);
+
+        // Publish a DAG draft as well so pipeline_list and pipeline_draft_list cover published markers.
+        Map<String, Object> dagGraph = Map.of(
+                "nodes", List.of(
+                        Map.of("id", "s1", "type", "source", "sourceId", "existing_orders",
+                                "table", "orders", "config", Map.of(), "metadata", Map.of()),
+                        Map.of("id", "v1", "type", "view",
+                                "config", Map.of("primaryKey", "id", "writeMode", "append"),
+                                "metadata", Map.of("viewId", "dag_v1"))),
+                "edges", List.of(Map.of("id", "e1", "source", "s1", "target", "v1")));
+        assertThat(isToolError(callTool("pipeline_draft_create",
+                Map.of("pipelineId", "dag_published", "mode", "dag", "graph", dagGraph),
+                List.of("workload:read", "workload:write"), CLUSTER_A))).isFalse();
+        assertThat(isToolError(callTool("pipeline_draft_publish",
+                Map.of("pipelineId", "dag_published", "revision", 1),
+                List.of("workload:read", "workload:write"), CLUSTER_A))).isFalse();
+
+        HttpResponse<String> sourcesList = callTool("source_list",
+                Map.of("limit", 10, "offset", 0), List.of("workload:read"), CLUSTER_A);
+        assertThat(structured(sourcesList).path("items")).hasSize(1);
+
+        HttpResponse<String> pipelinesList = callTool("pipeline_list",
+                Map.of("limit", 10, "offset", 0), List.of("workload:read"), CLUSTER_A);
+        assertThat(structured(pipelinesList).path("items")).hasSize(1);
+
+        HttpResponse<String> draftsList = callTool("pipeline_draft_list",
+                Map.of("limit", 10, "offset", 0), List.of("workload:read"), CLUSTER_A);
+        assertThat(structured(draftsList).path("items")).hasSize(2);
+    }
+
+    @Test
+    void validatesDraftPayloadsOperationArgumentsAndSourceProfileInvariants() {
+        var directAccess = application.getBean(HostedMcpAccess.class);
+        var writeReq = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user-a", "org-a", CLUSTER_A, "call-val",
+                java.util.Set.of("workload:read", "workload:write"), clock.instant().plusSeconds(20));
+        var readReq = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user-a", "org-a", CLUSTER_A, "call-read",
+                java.util.Set.of("workload:read"), clock.instant().plusSeconds(20));
+
+        assertRefused(directAccess, readReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "s", "profileId", "pilot-mysql"), ControlError.FORBIDDEN);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "s", "profileId", "missing-profile"), ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, readReq, io.tapstate.control.core.ControlOperations.SOURCE_LIST,
+                Map.of("extra", 1), ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, readReq, io.tapstate.control.core.ControlOperations.SOURCE_LIST,
+                Map.of("limit", 0), ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, readReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_GET,
+                Map.of("pipelineId", "missing_draft"), PipelineDraftError.NOT_FOUND);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_REPLACE,
+                Map.of("pipelineId", "missing_draft", "expectedRevision", 1, "mode", "dag", "graph", Map.of()),
+                PipelineDraftError.NOT_FOUND);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_PUBLISH,
+                Map.of("pipelineId", "missing_draft", "revision", 1), PipelineDraftError.NOT_FOUND);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_PUBLISH,
+                Map.of("pipelineId", "missing_draft", "revision", 0), ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_CREATE,
+                Map.of("pipelineId", "bad_schema", "schemaVersion", "one", "mode", "dag", "graph", Map.of()),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_CREATE,
+                Map.of("pipelineId", "bad_hash", "mode", "dag", "baseArtifactHash", 123, "graph", Map.of()),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_CREATE,
+                Map.of("pipelineId", "bad_graph", "mode", "dag", "graph", "not-an-object"),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_CREATE,
+                Map.of("pipelineId", "bad_soft_delete", "mode", "wizard", "wizard", Map.of(
+                        "transforms", List.of(Map.of("id", "t1", "type", "filter", "softDelete", "del")))),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_CREATE,
+                Map.of("pipelineId", "dup_soft_delete", "mode", "wizard", "wizard", Map.of(
+                        "transforms", List.of(Map.of("id", "t1", "type", "map",
+                                "fields", Map.of("del", "del"), "softDelete", "del")))),
+                ControlError.MALFORMED_REQUEST);
+
+        var nestedProfile = new HostedMcpSourceProfile("nested-db", "mysql",
+                Map.of("nested", Map.of("k", "v"), "items", List.of("a", "b")), "   ");
+        assertThat(nestedProfile.description()).isNull();
+        assertThat(HostedMcpSourceProfiles.empty().isEmpty()).isTrue();
+        assertThat(HostedMcpSourceProfiles.empty().find(null)).isEmpty();
+        assertThat(HostedMcpSourceProfiles.of(List.of()).isEmpty()).isTrue();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                new HostedMcpSourceProfile("BAD_UPPER", "mysql", Map.of("host", "h"), null))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                new HostedMcpSourceProfile("empty-cfg", "mysql", Map.of(), null))
+                .isInstanceOf(IllegalArgumentException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                HostedMcpSourceProfiles.of(List.of(nestedProfile, nestedProfile)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static void assertRefused(HostedMcpAccess access, HostedMcpCredentialVerifier.VerifiedRequest request,
+            io.tapstate.control.core.Operation operation, Map<String, Object> args,
+            io.tapstate.core.common.TapstateErrorCode expectedCode) {
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> access.execute(request, operation, args))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        err -> assertThat(err.code()).isEqualTo(expectedCode));
+    }
+
     private HttpResponse<String> callTool(String tool, Map<String, Object> arguments,
             List<String> scopes, String cluster) throws Exception {
         byte[] body = requestBody(tool, arguments);

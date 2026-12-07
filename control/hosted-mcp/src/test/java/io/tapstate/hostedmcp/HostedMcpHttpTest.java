@@ -134,6 +134,42 @@ class HostedMcpHttpTest {
     }
 
     @Test
+    void refusesOversizedCookieUnsupportedMethodToolAndBoundsReadLists() throws Exception {
+        byte[] oversized = new byte[262_145];
+        assertThat(post(oversized, credential(oversized, "tools/list", null, CLUSTER), "2025-11-25").statusCode())
+                .isEqualTo(413);
+        byte[] badMethod = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertThat(post(badMethod, credential(badMethod, "resources/list", null, CLUSTER), "2025-11-25").statusCode())
+                .isEqualTo(400);
+        byte[] badTool = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"pipeline_start\"}}"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertThat(post(badTool, credential(badTool, "tools/call", "pipeline_start", CLUSTER), "2025-11-25").statusCode())
+                .isEqualTo(400);
+        byte[] notObject = "[]".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertThat(post(notObject, credential(notObject, "tools/list", null, CLUSTER), "2025-11-25").statusCode())
+                .isEqualTo(400);
+        HttpRequest withCookie = HttpRequest.newBuilder(base())
+                .header("Content-Type", "application/json")
+                .header("MCP-Protocol-Version", "2025-11-25")
+                .header("Authorization", "Bearer " + credential(LIST, "tools/list", null, CLUSTER))
+                .header("Cookie", "SESSION=abc")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(LIST)).build();
+        assertThat(http.send(withCookie, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(401);
+
+        byte[] pipelineList = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"pipeline_list\",\"arguments\":{}}}"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        assertThat(post(pipelineList, credential(pipelineList, "tools/call", "pipeline_list", CLUSTER), "2025-11-25")
+                .statusCode()).isEqualTo(200);
+        byte[] outOfRange = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"pipeline_list\",\"arguments\":{\"limit\":0}}}"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        HttpResponse<String> badLimit = post(outOfRange, credential(outOfRange, "tools/call", "pipeline_list", CLUSTER),
+                "2025-11-25");
+        assertThat(badLimit.statusCode()).isEqualTo(200);
+        assertThat(badLimit.body()).contains("isError", "true");
+    }
+
+    @Test
     void refusesExpiredOverlongWrongAudienceAndUnsignedClaims() throws Exception {
         assertThat(post(LIST, credential(LIST, "tools/list", null, CLUSTER,
                 claims -> claims.expirationTime(Date.from(Instant.now().minusSeconds(1)))),

@@ -272,33 +272,28 @@ class PipelineDraftController {
             if (escaped) {
                 current.append(ch);
                 escaped = false;
-                continue;
-            }
-            if (inQuotes && ch == '\\') {
+            } else if (inQuotes && ch == '\\') {
                 current.append(ch);
                 escaped = true;
-                continue;
-            }
-            if (ch == '"') {
+            } else if (ch == '"') {
                 inQuotes = !inQuotes;
                 current.append(ch);
-                continue;
-            }
-            if (ch == ',' && !inQuotes) {
-                String token = current.toString().trim();
-                if (!token.isEmpty()) {
-                    tags.add(token);
-                }
+            } else if (ch == ',' && !inQuotes) {
+                addTrimmedTag(tags, current);
                 current.setLength(0);
-                continue;
+            } else {
+                current.append(ch);
             }
-            current.append(ch);
         }
-        String trailing = current.toString().trim();
-        if (!trailing.isEmpty()) {
-            tags.add(trailing);
-        }
+        addTrimmedTag(tags, current);
         return tags;
+    }
+
+    private static void addTrimmedTag(List<String> tags, StringBuilder current) {
+        String token = current.toString().trim();
+        if (!token.isEmpty()) {
+            tags.add(token);
+        }
     }
 
     private static void refuse(PipelineDraftMutation outcome, String id) {

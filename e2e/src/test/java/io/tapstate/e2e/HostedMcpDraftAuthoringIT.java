@@ -143,9 +143,11 @@ class HostedMcpDraftAuthoringIT {
                 assertThat(sourceCreated.statusCode()).as(sourceCreated.body()).isEqualTo(200);
                 assertThat(sourceCreated.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
                 assertThat(isToolError(sourceCreated.body())).as(sourceCreated.body()).isFalse();
-                Map<?, ?> sourceResult = structuredContent(sourceCreated.body());
-                assertThat(sourceResult.get("id")).isEqualTo("crm_orders");
-                assertThat(sourceResult.get("mode")).isEqualTo("snapshot");
+                @SuppressWarnings("unchecked")
+                Map<String, Object> sourceResult = (Map<String, Object>) structuredContent(sourceCreated.body());
+                assertThat(sourceResult)
+                        .containsEntry("id", "crm_orders")
+                        .containsEntry("mode", "snapshot");
                 String originalSourceHash = (String) sourceResult.get("contentHash");
                 assertThat(originalSourceHash).isNotBlank();
 
@@ -154,8 +156,9 @@ class HostedMcpDraftAuthoringIT {
                         Map.of("id", "crm_orders", "profileId", "pilot-mysql", "description", "Overwrite"),
                         List.of("workload:read", "workload:write"));
                 assertThat(isToolError(duplicateSource.body())).as(duplicateSource.body()).isTrue();
-                assertThat(structuredContent(duplicateSource.body()).get("code"))
-                        .isEqualTo(SourceError.ALREADY_EXISTS.code());
+                @SuppressWarnings("unchecked")
+                Map<String, Object> duplicateError = (Map<String, Object>) structuredContent(duplicateSource.body());
+                assertThat(duplicateError).containsEntry("code", SourceError.ALREADY_EXISTS.code());
                 assertThat(control.artifact("crm_orders")).isPresent().get()
                         .extracting(ControlPlane.StoredArtifact::contentHash)
                         .isEqualTo(originalSourceHash);
@@ -175,9 +178,10 @@ class HostedMcpDraftAuthoringIT {
                                 "description", "Initial draft", "graph", graphV1),
                         List.of("workload:read", "workload:write"));
                 assertThat(isToolError(draftCreated.body())).as(draftCreated.body()).isFalse();
-                Map<?, ?> createdDraft = structuredContent(draftCreated.body());
+                @SuppressWarnings("unchecked")
+                Map<String, Object> createdDraft = (Map<String, Object>) structuredContent(draftCreated.body());
                 assertThat(((Number) createdDraft.get("revision")).longValue()).isEqualTo(1L);
-                assertThat(createdDraft.get("consolePath")).isEqualTo("/pipelines/orders_sync/build");
+                assertThat(createdDraft).containsEntry("consolePath", "/pipelines/orders_sync/build");
 
                 var draftReplaced = callTool(http, mcpUri, jwksKeys, issuer, clusterId,
                         "pipeline_draft_replace",
@@ -223,9 +227,11 @@ class HostedMcpDraftAuthoringIT {
                         Map.of("pipelineId", "orders_sync", "revision", 2),
                         List.of("workload:read", "workload:write"));
                 assertThat(isToolError(published.body())).as(published.body()).isFalse();
-                Map<?, ?> publishedContent = structuredContent(published.body());
-                assertThat(publishedContent.get("published")).isEqualTo(Boolean.TRUE);
-                assertThat(publishedContent.get("state")).isEqualTo("stopped");
+                @SuppressWarnings("unchecked")
+                Map<String, Object> publishedContent = (Map<String, Object>) structuredContent(published.body());
+                assertThat(publishedContent)
+                        .containsEntry("published", Boolean.TRUE)
+                        .containsEntry("state", "stopped");
                 String publishedHash = (String) publishedContent.get("artifactHash");
                 assertThat(publishedHash).isNotBlank();
                 assertThat(control.artifact("orders_sync")).isPresent().get()
@@ -240,14 +246,16 @@ class HostedMcpDraftAuthoringIT {
                 var listResponse = http.send(listProbe, HttpResponse.BodyHandlers.ofString());
                 assertThat(listResponse.statusCode()).as(listResponse.body()).isEqualTo(200);
                 List<?> items = (List<?>) ((Map<?, ?>) JsonReader.parse(listResponse.body())).get("items");
-                Map<?, ?> ordersItem = items.stream()
-                        .map(Map.class::cast)
+                @SuppressWarnings("unchecked")
+                Map<String, Object> ordersItem = items.stream()
+                        .map(item -> (Map<String, Object>) item)
                         .filter(item -> "orders_sync".equals(item.get("id")))
                         .findFirst()
                         .orElseThrow();
-                assertThat(ordersItem.get("contentHash")).isEqualTo(publishedHash);
-                Map<?, ?> lifecycleStatus = (Map<?, ?>) ordersItem.get("status");
-                assertThat(lifecycleStatus.get("desiredState")).isNotEqualTo("RUNNING");
+                assertThat(ordersItem).containsEntry("contentHash", publishedHash);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> lifecycleStatus = (Map<String, Object>) ordersItem.get("status");
+                assertThat(lifecycleStatus).doesNotContainEntry("desiredState", "RUNNING");
             }
         } finally {
             cloud.stop(0);

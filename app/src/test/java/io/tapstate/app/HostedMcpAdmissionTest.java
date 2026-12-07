@@ -119,5 +119,40 @@ class HostedMcpAdmissionTest {
         assertThat(profile.toString()).doesNotContain("internal-secret-host", "super-secret-password");
         assertThat(resolved.toString()).doesNotContain("internal-secret-host", "super-secret-password");
         assertThat(resolved.summaries().toString()).doesNotContain("internal-secret-host", "super-secret-password");
+
+        var emptyProperties = new HostedMcpProperties();
+        emptyProperties.setSourceProfiles(null);
+        assertThat(emptyProperties.isEnabled()).isFalse();
+        assertThat(emptyProperties.getSourceProfiles()).isEmpty();
+        assertThat(emptyProperties.toSourceProfiles().isEmpty()).isTrue();
+    }
+
+    @Test
+    void hostedMcpTrustRequiresHttpsCloudSettings() {
+        var config = new HostedMcpRuntimeConfiguration();
+        var onPrem = CloudRuntimeSettings.resolve(new CloudProperties());
+        assertThat(catchThrowable(() -> config.hostedMcpTrust(onPrem)))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        err -> assertThat(err.code()).isEqualTo(ControlError.MALFORMED_REQUEST));
+
+        var httpProps = new CloudProperties();
+        httpProps.setBaseUrl("http://127.0.0.1:8080");
+        httpProps.setToken("tok");
+        httpProps.setAtlasUri("mongodb://127.0.0.1:27017/cfg");
+        httpProps.setClusterId("cluster-1");
+        var httpCloud = CloudRuntimeSettings.resolve(httpProps);
+        assertThat(catchThrowable(() -> config.hostedMcpTrust(httpCloud)))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        err -> assertThat(err.code()).isEqualTo(ControlError.MALFORMED_REQUEST));
+
+        var httpsProps = new CloudProperties();
+        httpsProps.setBaseUrl("https://cloud.example.test");
+        httpsProps.setToken("tok");
+        httpsProps.setAtlasUri("mongodb://127.0.0.1:27017/cfg");
+        httpsProps.setClusterId("cluster-1");
+        var trust = config.hostedMcpTrust(CloudRuntimeSettings.resolve(httpsProps));
+        assertThat(trust.clusterId()).isEqualTo("cluster-1");
+        assertThat(trust.issuer()).isEqualTo("https://cloud.example.test");
+        assertThat(trust.jwksUri().toString()).isEqualTo("https://cloud.example.test/v1/api/jwks.json");
     }
 }
