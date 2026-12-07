@@ -352,7 +352,7 @@ class ASrsSwitchWhilePausedCarriesOnFromTheRecordedPositionIT {
                     control.lifecycle(pipeline, LifecycleVerb.RESUME);
                     var failure = Await.answered("a coded refusal before starting a shared reader", TIMEOUT,
                             () -> control.failure(pipeline));
-                    assertThat(failure.code()).isEqualTo("TS0480049");
+                    assertThat(failure.code()).isEqualTo("TS0480067");
                     assertThat(failure.params()).containsEntry("source", SOURCE_ID)
                             .containsEntry("reason", "latest direct token has no unique committed shared boundary");
                     assertThat(index.find(new Document("chain", chain).append("token", older)).first()).isNotNull();

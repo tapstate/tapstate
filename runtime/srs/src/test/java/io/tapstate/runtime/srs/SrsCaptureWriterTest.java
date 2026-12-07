@@ -8,6 +8,8 @@ import io.tapstate.core.event.*;
 import io.tapstate.spi.capture.*;
 import io.tapstate.spi.store.*;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -43,6 +45,63 @@ class SrsCaptureWriterTest {
     @AfterAll static void stopMember() { if (member != null) member.shutdown(); }
     private static SourceTable table(String name) { return new SourceTable(name, List.of(new SourceField("id", "int")), List.of("id"), List.of(), 99L); }
     private static void code(Throwable error, IoError code) { assertThat(error).isInstanceOfSatisfying(TapstateException.class, e -> assertThat(e.code()).isEqualTo(code)); }
+
+    @Test void incompleteFirstMetadataCannotPublishTheEpochOrItsModels() {
+        var f = new Fixture();
+        var attempted = new AtomicBoolean();
+        try (var writer = f.firstWriter(() -> {
+            attempted.set(true);
+            return f.firstEpoch(1, f.chain, "capture", f.actual.keySet(), null);
+        })) {
+            assertThatThrownBy(() -> writer.prepare(Map.of("orders", f.actual.get("orders"))))
+                    .satisfies(error -> code(error, IoError.SRS_CHECKPOINT_UNPROVEN));
+            assertThat(attempted).isFalse();
+            assertThatThrownBy(writer::opened).satisfies(error -> code(error, IoError.SRS_CHECKPOINT_UNPROVEN));
+            assertThat(f.published).isEmpty();
+            assertThat(f.saved).isEmpty();
+        }
+    }
+
+    @Test void completeFirstMetadataUsesOneCommittedEpochForAllModels() {
+        var f = new Fixture();
+        var receipt = f.firstEpoch(1, f.chain, "capture", f.actual.keySet(), null);
+        var attempted = new AtomicBoolean();
+        try (var writer = f.firstWriter(() -> {
+            assertThat(attempted.getAndSet(true)).isFalse();
+            return receipt;
+        })) {
+            writer.prepare(f.actual);
+            writer.prepare(f.actual);
+            assertThat(attempted).isTrue();
+            assertThat(writer.opened()).isEqualTo(receipt);
+            assertThat(f.published.keySet()).hasSize(f.actual.size())
+                    .allSatisfy(key -> assertThat(key.captureEpoch()).isOne());
+            assertThat(f.saved).isEmpty();
+        }
+    }
+
+    private enum UnprovenFirstEpoch { EPOCH, CHAIN, CAPTURE, SELECTION, RESUME_TOKEN }
+
+    @ParameterizedTest @EnumSource(UnprovenFirstEpoch.class)
+    void firstMetadataCannotUseAnUnprovenEpochReceipt(UnprovenFirstEpoch mismatch) {
+        var f = new Fixture();
+        var selection = f.actual.keySet();
+        var receipt = switch (mismatch) {
+            case EPOCH -> f.firstEpoch(2, f.chain, "capture", selection, null);
+            case CHAIN -> f.firstEpoch(1, "another-chain", "capture", selection, null);
+            case CAPTURE -> f.firstEpoch(1, f.chain, "another-capture", selection, null);
+            case SELECTION -> f.firstEpoch(1, f.chain, "capture", Set.of("orders"), null);
+            case RESUME_TOKEN -> f.firstEpoch(1, f.chain, "capture", selection,
+                    new SourceResumeOverride("cut", 0, Instant.EPOCH));
+        };
+        try (var writer = f.firstWriter(() -> receipt)) {
+            assertThatThrownBy(() -> writer.prepare(f.actual))
+                    .satisfies(error -> code(error, IoError.SRS_CHECKPOINT_UNPROVEN));
+            assertThatThrownBy(writer::opened).satisfies(error -> code(error, IoError.SRS_CHECKPOINT_UNPROVEN));
+            assertThat(f.published).isEmpty();
+            assertThat(f.saved).isEmpty();
+        }
+    }
 
     @Test void actualModelsPrecedeEventsAndCheckpointIncludesQuietTablesAndActualPerTableSequences() {
         var f = new Fixture(); var writer = f.writer(); var callback = new AtomicReference<CaptureListener>();
@@ -619,6 +678,16 @@ class SrsCaptureWriterTest {
             return new SrsCaptureWriter(SCOPE, opened, FENCE, new SrsStores(chains, models, SHARED_LOG, unusedConsumers, index), member, () -> {
                 if (!active.get()) throw new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
             }, false, batchCheckpoints);
+        }
+        SrsChainState firstEpoch(long epoch, String chainId, String captureId, Set<String> serving,
+                SourceResumeOverride override) {
+            return new SrsChainState(chainId, captureId, null, epoch, actual.keySet(), serving,
+                    0, null, null, 0, 0, override);
+        }
+        SrsCaptureWriter firstWriter(java.util.function.Supplier<SrsChainState> publish) {
+            var unopened = firstEpoch(0, chain, "capture", Set.of(), null);
+            return new SrsCaptureWriter(SCOPE, unopened, FENCE, new SrsStores(chains, models, SHARED_LOG, unusedConsumers),
+                    member, () -> {}, false, true, actual.keySet(), publish);
         }
         CapturePort port(SrsCaptureWriter writer, AtomicReference<CaptureListener> callback, boolean prepare) {
             return new CapturePort() {

@@ -1,115 +1,169 @@
 # Tapstate
 
-**From fragmented database changes to one live view of the business.**
+Tapstate is an open-source operational data engine for building and maintaining live views of data across multiple databases.
 
-Tapstate is an open-source, **operational data engine** that can be used to build a state layer for applications and AI agents. It captures changes from operational databases, incrementally transforms and combines them, and keeps business entities up to date.
+For example, you have orders in MySQL, shipments in PostgreSQL, and you want a MongoDB collection where each order document contains its shipment details. Tapstate builds these documents and keeps them updated as the underlying data changes.
 
-**Capture → Transform → Consolidate → Materialize. One deployable.**
+It handles the initial load, change data capture (CDC), incremental transformations and writes to the target database. You don't need to set up Kafka or Flink for this.
 
-[**Try Tapstate in minutes**](#try-it-in-minutes) · [**Try Tapstate Cloud**](#try-tapstate-cloud)
+[Quickstart](#try-it-in-minutes) · [Cloud](https://cloud.tapstate.com) · [Documentation](https://tapstate.dev/docs)
 
-![Tapstate Operational State Layer: operational systems flow through CDC into Capture, Transform, Consolidate, and Materialize, maintaining live business state for Agentic AI and mission-critical applications.](docs/assets/operational-state-layer.svg)
+![Tapstate architecture](docs/assets/operational-state-layer.svg)
 
-*Conceptual architecture: the current version stores state in MongoDB; stable state-consumption APIs and push delivery are not yet available.*
+MongoDB is currently the supported state store. Applications can query the resulting collections directly. The serving interfaces shown in the diagram are conceptual; dedicated state APIs and push delivery are not yet available.
 
 ## Try it in minutes
 
-Run a local playground with Docker, or [try Tapstate Cloud](#try-tapstate-cloud) with your own MongoDB Atlas cluster.
+### Local installation
 
-### Run a local playground
+**Requirements:** Docker with Compose and `jq`.
 
-**Requirements:** Docker with the Compose plugin, and `jq`.
-
-Run this from an empty directory. The installer creates `tapstate-demo/` there and keeps everything inside it:
+Run from an empty directory:
 
 ```sh
 curl -fsSL https://install.tapstate.dev/demo | sh
 ```
 
-It starts a local playground with MySQL, PostgreSQL, MongoDB, and Tapstate. No existing database or Atlas account is needed.
+This starts Tapstate, MySQL, PostgreSQL and MongoDB with a preconfigured pipeline and sample data.
 
-The installer asks you to choose an administrator username and password. Open **http://127.0.0.1:8080**, sign in with them, and explore the running pipeline. The installer also writes `tapstate-demo/tapstate-mcp.json`, an MCP configuration you can hand to an AI agent so it can manage the playground's pipelines.
+1. Open http://127.0.0.1:8080 and log in with the admin account created during installation.
+2. Explore the running pipeline: MySQL orders + PostgreSQL shipments → MongoDB documents.
+3. Change a source record and watch the MongoDB document update.
 
-**What you'll see:** MySQL orders and PostgreSQL shipments continuously assembled into live order documents in MongoDB. Change a source record and watch the consolidated state update—without re-running a join or batch job.
+Using an AI coding assistant? Connect it to Tapstate with the generated `tapstate-demo/tapstate-mcp.json`.
 
-**Start over.** This deletes the playground's data and its administrator account, so it is also the way back if you lose the credentials. Run `docker compose down -v` in `tapstate-demo/`, remove the directory, and run the installer again.
+[Full quickstart](https://tapstate.dev/docs/overview/quickstart) · [Standalone installation](deploy/op/README.md)
 
-[Follow the full quickstart](https://tapstate.dev/docs/overview/quickstart) · [Explore the documentation](https://tapstate.dev/docs)
-
-For a single-node installation with your own MongoDB, see the [OP server archive guide](deploy/op/README.md).
-
-> **Alpha preview — local evaluation only.** The bundled MongoDB has no authentication, and Tapstate users with tokens can access control-plane data through source declarations. Use non-sensitive data and do not expose the playground to untrusted networks.
+> The playground is for local evaluation only. MongoDB authentication is disabled, and control-plane data is accessible to authenticated Tapstate users through source declarations. Do not use sensitive data or expose it to untrusted networks.
 
 ### Try Tapstate Cloud
 
-Tapstate Cloud runs the engine for you, with nothing to install. **For now, the cloud supports MongoDB Atlas as the only state store:** you connect your own Atlas cluster, and Tapstate maintains the live business state in it. Self-managed MongoDB is supported by the local playground and the [OP server archive](deploy/op/README.md), not yet by the cloud.
+If you don't want to install anything locally, you can also use [Tapstate Cloud](https://cloud.tapstate.com).
 
-[**Start with Tapstate Cloud →**](https://cloud.tapstate.com)
+It's currently in public preview. You'll need your own MongoDB Atlas cluster. Self-managed MongoDB is supported in the local version but not yet in the cloud.
 
-## Why operational state?
+## Why we built Tapstate
 
-Enterprise AI needs three complementary kinds of context:
+We've been working on CDC and real-time data integration at TapData for several years. One requirement that keeps coming up is building a combined view of business data from multiple source systems.
 
-- **Knowledge (RAG):** What does the enterprise know?
-- **Agent memory:** What has the agent learned or done?
-- **Operational state:** What is true across business systems *right now*?
+A customer profile, for instance, might contain information from a CRM database, an order system, a payment system and a loyalty program. Applications need to read that profile frequently, and the data needs to be reasonably up to date.
 
-RAG and memory cannot, on their own, reconcile live orders, customers, payments, inventory, or entitlements scattered across databases. Agents and applications need a **consistent, current view of business entities**, not just access to more tools.
+It's easy enough to write a join. Keeping the result of that join up to date as records in different databases are inserted, updated or deleted takes considerably more work.
 
-Tapstate focuses on that third context. The same operational state can support traditional applications, APIs, and AI workflows.
+A common approach is to use CDC connectors, Kafka, Flink and a database to store the results. We've seen this architecture at quite a few companies. It works, but there are a lot of components to deploy, monitor and troubleshoot.
 
-## Why Tapstate?
-
-For state-centric workloads, teams often assemble and operate **CDC + Kafka + Flink + a serving database** before applications can consume a consolidated business view.
-
-Tapstate shortens that path with one engine:
-
-- **Capture** — initial load and log-based change data capture (CDC).
-- **Transform** — filter, map, join, and reshape changes incrementally.
-- **Consolidate** — assemble current business entities across tables and databases.
-- **Materialize** — maintain the latest state in MongoDB, the current reference store.
-
+We wanted something simpler for this particular workload.
 
 ![Traditional streaming stack vs. Tapstate](docs/assets/stack-comparison.png)
 
-This is a **state path**, not a universal replacement for an event stack. Kafka is valuable for event distribution; Flink is valuable for complex event processing and windowed analytics. 
+Tapstate is designed specifically for maintaining materialized business entities from operational databases. If you're doing general-purpose event streaming, complex event processing or window-based analytics, Kafka and Flink may still be the better tools.
 
-[Compare Tapstate with a streaming stack](https://tapstate.dev/docs/overview/vs-streaming-stack) · [How Nest assembles live documents](docs/nest/README.md)
+[Tapstate vs. a traditional streaming stack](https://tapstate.dev/docs/overview/vs-streaming-stack)
 
-## What can you build?
+## How it works
 
-- **AI agents and copilots:** Provide fresh, unified business facts for operational workflows.
-- **Customer 360:** Keep one up-to-date view of a customer across systems.
-- **Order and fulfillment:** Combine orders, payments, and shipments as they change.
-- **Inventory and entitlement:** Maintain current availability and access state.
-- **Operational applications:** Reuse the same consolidated state instead of rebuilding joins in every consumer.
+Tapstate reads the existing data from your source databases and then follows their change logs.
 
-## What works today
+You define how the data should be transformed and how records from different tables relate to each other. The engine processes changes incrementally and updates the affected documents in the state store.
 
-Tapstate is currently an **open-source Alpha preview**, not a production-ready serving platform.
+One of the operators we use quite a lot is `Nest`. It lets you build documents with nested objects and arrays from related records, including records coming from different databases.
 
-| Capability | Current scope |
+For example, a customer document might contain:
+
+```json
+{
+  "customer_id": 1001,
+  "name": "Alice",
+  "loyalty_level": "gold",
+  "orders": [
+    {
+      "order_id": 501,
+      "amount": 120,
+      "status": "shipped"
+    },
+    {
+      "order_id": 502,
+      "amount": 85,
+      "status": "pending"
+    }
+  ]
+}
+```
+
+When the status of order 502 changes, Tapstate updates the corresponding customer document. Your application doesn't have to query the order database and join the results again.
+
+You can read more about [how Nest works](docs/nest/README.md).
+
+## Keeping the data correct
+
+One of the harder problems we've encountered with CDC pipelines is knowing whether the data at the destination is actually correct.
+
+A pipeline can be running with no errors, yet some records may be missing. A missed source change, a failed write or an issue during recovery can leave the destination out of sync for a long time without anyone noticing.
+
+This is particularly difficult when the destination contains documents assembled from several source tables.
+
+An area we're actively working on is verifying the materialized state against the original data, identifying discrepancies and repairing the affected records where it is safe to do so.
+
+Some basic validation capabilities are already in place. Continuous verification and repair of more complex joined and nested views are still under development.
+
+We consider this an important part of the engine, especially for applications where incorrect data can affect actual business decisions.
+
+## What people can use it for
+
+- Customer profiles built from CRM, orders, payments and loyalty systems.
+- Order tracking across sales, warehouse and shipping databases.
+- Inventory views across stores and warehouses.
+- Read models for applications that currently query several backend systems.
+- Providing current business data to AI agents.
+
+The last one has become increasingly interesting to us. An AI agent handling a customer inquiry often needs information from several operational systems. Giving it access to an already assembled customer document can save a lot of database queries and tool calls.
+
+We refer to this shared collection of live business data as an Operational State Layer.
+
+## Current status
+
+Tapstate is still in alpha. Here is what is available today.
+
+| | Supported |
 |---|---|
-| Sources | MySQL, PostgreSQL, Oracle, SQL Server; Db2 LUW / IBM i in preview; MongoDB |
-| Transforms | Filter, map, join (including N:1), unwind, and nest across sources |
-| State store | MongoDB (bundled locally, or bring your own MongoDB / Atlas) |
-| Management | Web UI, CLI (`.tap.yml`), and MCP for AI-assisted pipeline authoring and operations |
-| Observability | Pipeline status, metrics, and logs |
+| Source databases | MySQL, PostgreSQL, Oracle, SQL Server, MongoDB |
+| Preview connectors | Db2 LUW, IBM i (AS/400) |
+| Transformations | Filter, map, join (including N:1), unwind, nest |
+| Target database | MongoDB and MongoDB Atlas |
+| Pipeline configuration | Web UI, YAML (`.tap.yml`), CLI and MCP |
+| Monitoring | Pipeline status, metrics and logs |
 
-**Current limitations:** No production-grade high availability, exactly-once guarantee, stable State Data API, or push/subscription delivery. Delivery is at-least-once. MCP currently manages Tapstate resources; it is **not** a general-purpose API for agents to query materialized business state.
+Some things we haven't finished yet:
 
-MongoDB is the current reference implementation for state storage, **not a requirement of the long-term architecture**. Other stores and state-consumption interfaces remain on the roadmap.
+- Production-grade high availability.
+- Exactly-once delivery. The current engine uses at-least-once delivery.
+- Advanced state verification and repair.
+- A dedicated API and subscription mechanism for consuming materialized state.
+- Support for additional state stores.
 
-[Connector details](https://tapstate.dev/docs/connectors) · [Storage setup](docs/storage/README.md) · [MCP integration](https://tapstate.dev/docs/reference/mcp)
+For now, applications should read the materialized data directly from MongoDB. The MCP server is used to configure and operate Tapstate itself.
 
-## Next steps
+## Documentation
 
-- [Quickstart](https://tapstate.dev/docs/overview/quickstart) — run and modify your first pipeline.
-- [Concepts and DSL](https://tapstate.dev/docs/concepts/dsl) — understand sources, resources, and pipelines.
-- [Transforms](https://tapstate.dev/docs/reference/transforms) — model live business entities.
-- [Architecture](https://tapstate.dev/docs/overview/architecture) — understand the state path.
-- [Operate pipelines](https://tapstate.dev/docs/guides/observe-a-pipeline) — inspect health and behavior.
-- [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md)
+- [Quickstart](https://tapstate.dev/docs/overview/quickstart)
+- [Architecture](https://tapstate.dev/docs/overview/architecture)
+- [Connectors](https://tapstate.dev/docs/connectors)
+- [Pipeline definition and DSL](https://tapstate.dev/docs/concepts/dsl)
+- [Transformation operators](https://tapstate.dev/docs/reference/transforms)
+- [Storage configuration](docs/storage/README.md)
+- [Monitoring pipelines](https://tapstate.dev/docs/guides/observe-a-pipeline)
+- [MCP integration](https://tapstate.dev/docs/reference/mcp)
 
-Tapstate is an **Apache-2.0** open-source project from the team behind TapData, built on years of real-time CDC and data integration experience.
+## Contributing
 
+We're still relatively early in the development of Tapstate, and there are quite a few areas where we'd appreciate feedback, particularly around CDC, incremental computation and data consistency.
+
+If you've built something similar using Kafka, Flink or other streaming systems, we'd be interested in hearing about your experience.
+
+Feel free to open an issue if you run into a problem or have an idea. See [CONTRIBUTING.md](CONTRIBUTING.md) if you'd like to contribute code, and [SECURITY.md](SECURITY.md) for reporting security issues.
+
+## License
+
+Apache License 2.0.
+
+Tapstate is developed by the team behind [TapData](https://tapdata.io).

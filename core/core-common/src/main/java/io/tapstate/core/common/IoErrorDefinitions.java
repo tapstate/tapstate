@@ -111,8 +111,8 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition CLEARING_PIPELINE_INPUT_CONFLICT =
             DEFINITIONS.define(48, Severity.ERROR, Set.of(PIPELINE, "id"));
 
-    public static final ProductErrorDefinition DIRECT_TO_SRS_UNPROVEN =
-            DEFINITIONS.define(49, Severity.ERROR, Set.of(PIPELINE, "source", "reason"));
+    public static final ProductErrorDefinition SHARED_CDC_START_CHECKPOINT_UNPROVEN =
+            DEFINITIONS.define(49, Severity.ERROR, Set.of("chain"));
     public static final ProductErrorDefinition SRS_TO_DIRECT_UNPROVEN =
             DEFINITIONS.define(50, Severity.ERROR, Set.of(PIPELINE, "source", "reason"));
     public static final ProductErrorDefinition DIRECT_TO_SRS_WINDOW_EXPIRED =
@@ -147,6 +147,8 @@ public final class IoErrorDefinitions {
             DEFINITIONS.define(65, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
     public static final ProductErrorDefinition SRS_REPLICA_PREDECESSOR_UNAVAILABLE =
             DEFINITIONS.define(66, Severity.ERROR, Set.of("source", "table", "sequence", "fields"));
+    public static final ProductErrorDefinition DIRECT_TO_SRS_UNPROVEN =
+            DEFINITIONS.define(67, Severity.ERROR, Set.of(PIPELINE, "source", "reason"));
 
     private IoErrorDefinitions() {}
 

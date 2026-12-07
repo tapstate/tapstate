@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "graph": [
     {
       "id": "nest_customers",
@@ -17,13 +17,13 @@
       {
         "name": "customers",
         "source": "cbs",
-        "rows": 5664,
+        "rows": 11328,
         "payload_bytes": 224
       },
       {
         "name": "accounts",
         "source": "cbs",
-        "rows": 7836,
+        "rows": 15672,
         "payload_bytes": 128,
         "parent": "customers",
         "as": "array",
@@ -32,7 +32,7 @@
       {
         "name": "account_holders",
         "source": "cbs",
-        "rows": 12102,
+        "rows": 24204,
         "payload_bytes": 96,
         "parent": "accounts",
         "as": "array",
@@ -41,7 +41,7 @@
       {
         "name": "transactions",
         "source": "cbs",
-        "rows": 46470,
+        "rows": 92940,
         "payload_bytes": 112,
         "parent": "accounts",
         "as": "array",
@@ -50,7 +50,7 @@
       {
         "name": "cheques",
         "source": "cbs",
-        "rows": 7254,
+        "rows": 14508,
         "payload_bytes": 96,
         "parent": "accounts",
         "as": "array",
@@ -59,7 +59,7 @@
       {
         "name": "deposits",
         "source": "cbs",
-        "rows": 8124,
+        "rows": 16248,
         "payload_bytes": 160,
         "parent": "accounts",
         "as": "array",
@@ -68,7 +68,7 @@
       {
         "name": "cards",
         "source": "cards",
-        "rows": 8346,
+        "rows": 16692,
         "payload_bytes": 160,
         "parent": "accounts",
         "as": "array",
@@ -77,7 +77,7 @@
       {
         "name": "card_controls",
         "source": "cards",
-        "rows": 50076,
+        "rows": 100152,
         "payload_bytes": 64,
         "parent": "cards",
         "as": "array",
@@ -86,7 +86,7 @@
       {
         "name": "mandates",
         "source": "payments",
-        "rows": 9270,
+        "rows": 18540,
         "payload_bytes": 96,
         "parent": "accounts",
         "as": "array",
@@ -95,7 +95,7 @@
       {
         "name": "crm_customers",
         "source": "crm",
-        "rows": 5664,
+        "rows": 11328,
         "payload_bytes": 224,
         "parent": "customers",
         "as": "object",
@@ -104,7 +104,7 @@
       {
         "name": "service_requests",
         "source": "crm",
-        "rows": 5742,
+        "rows": 11484,
         "payload_bytes": 144,
         "parent": "accounts",
         "as": "array",
@@ -113,7 +113,7 @@
       {
         "name": "offers",
         "source": "crm",
-        "rows": 9804,
+        "rows": 19608,
         "payload_bytes": 144,
         "parent": "customers",
         "as": "array",
@@ -125,8 +125,8 @@
   "parameters": {
     "generator": "deterministic-relational-v1",
     "allow_manual_mix_override": false,
-    "snapshot_rows": 176352,
-    "root_rows": 5664,
+    "snapshot_rows": 352704,
+    "root_rows": 11328,
     "ordering": "default parallel snapshot"
   },
   "expected": {

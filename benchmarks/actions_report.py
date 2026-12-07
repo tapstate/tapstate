@@ -405,7 +405,12 @@ def summary(result, repository):
     lines.extend(workflow_anomalies(result, repository, run_id))
     rates = sync_rates(result["results"])
     lines.extend(["", "<details><summary>Coverage by case</summary>", "",
-                  "| Case | Profile | Repeats | Execution | Comparison | Evidence qualification | Covered measurements | Avg sync rate (writes/s) |",
+                  "For each eligible snapshot or backlog repeat, divide confirmed target writes by measured "
+                  "completion time in seconds. The table averages those rates per arm. "
+                  "Backlog completion includes writes for the initial backlog and incoming changes covered "
+                  "by the completion interval.", "",
+                  "| Case | Profile | Repeats | Execution | Comparison | Evidence qualification | "
+                  "Covered measurements | Avg confirmed target writes/s |",
                   "|---|---|---:|---|---|---|---|---:|"])
     for case_id in result["selected_ids"]:
         context = result["case_context"].get(case_id, {})
@@ -419,6 +424,20 @@ def summary(result, repository):
                            case.get("execution"), case.get("comparison"), case.get("comparison_reasons") or "-",
                            measurements or None, sync_rate_label(rates.get(case_id, {}), context.get("repeats"))))
     lines.extend(["", "</details>"])
+    pressure_rows = [(row, check) for row in result["results"] for check in row.get("pressure_checks", [])]
+    if pressure_rows:
+        lines.extend(["", "<details><summary>Fixed CDC pressure</summary>", "",
+                      "The offered rate is the configured source change rate. The actual rate divides "
+                      "committed source business changes by the listed CDC window in seconds.", "",
+                      "| Case | Repeat | Arm / cycle | Offered source changes/s | "
+                      "Actual committed source changes/s | CDC window (s) | Peak lag | Result |",
+                      "|---|---:|---|---:|---:|---:|---:|---|"])
+        for row, check in pressure_rows:
+            actual = check.get("achieved_per_second")
+            lines.append(table(row["case_id"], row["repeat"], f"{check['arm']} / {check.get('cycle', '-')} {check.get('phase', '')}",
+                               check.get("offered_per_second", "-"), round(actual, 2) if actual is not None else None,
+                               check.get("seconds", "-"), check.get("peak_lag", "-"), check["status"]))
+        lines.extend(["", "</details>"])
     lines.extend(execution_failures(result, repository, run_id))
     lines.extend(other_execution_outcomes(result, repository, run_id))
     lines.extend(regressions(result, repository, run_id))

@@ -141,6 +141,20 @@ final class ThreeLayerStorePort implements StorePort {
         return new PlanningScope(original, this::active);
     }
 
+    long observationRevision() {
+        active();
+        return configuration.configurationRevision();
+    }
+
+    void verifySinkObservation(PipelineIntentScope original, long revision, Runnable verifyDependencies) {
+        long current = observationRevision();
+        if (!original.equals(scope(original.pipelineId()))) throw refused();
+        if (current == revision) return;
+        verifyDependencies.run();
+        if (configuration.bindings().cachePreparation().filter(binding -> business().equals(binding.businessScope())).isEmpty()
+                || current != observationRevision() || !original.equals(scope(original.pipelineId()))) throw refused();
+    }
+
     SchemaStore startSchemas() {
         active();
         return bound.cache().admittedStartSchemas(business(), this::active);
@@ -812,28 +826,37 @@ final class ThreeLayerStorePort implements StorePort {
         });
     }
     Optional<SrsMeta> unsharedStartProgress(String chain) { return directPosition(chain); }
-    Optional<ConsumerOffset> sharedSinkOffset(PlanningScope reading, io.tapstate.core.model.SourceResource source,
-            SourceCaptureResolution canonical) {
-        var original = reading.scope();
+    record SinkObservationRoute(CapturePreparation capture, DirectChannelContext direct) {}
+
+    Optional<SinkObservationRoute> sinkObservationRoute(PipelineIntentScope original,
+            io.tapstate.core.model.SourceResource source, SourceCaptureResolution canonical) {
         var binding = captureBinding(original, canonical);
         if (binding != null && binding.captureId() == null) {
-            // The authored shared route can precede its handoff. Observe the last committed direct route.
-            return bound.cache().retainedSourceRoutes(original, this::active).directChannels().stream()
-                    .filter(channel -> canonical.sourceId().equals(channel.context().sourceId()))
-                    .findFirst()
-                    .map(channel -> bound.cache().directChannels(business(), this::active).load(channel.context()).cursor());
+            // Authoring can request shared reading before the original direct route hands over.
+            var tables = Set.copyOf(canonical.tables());
+            // An old channel's global ACK cannot serve a different table selection.
+            var direct = bound.cache().retainedSourceRoutes(original, this::active).directChannels().stream()
+                    .filter(channel -> canonical.sourceId().equals(channel.context().sourceId()) && tables.equals(channel.tables()))
+                    .map(DirectChannelPreparation::context)
+                    .findFirst().orElseThrow(ThreeLayerStorePort::refused);
+            return Optional.of(new SinkObservationRoute(null, direct));
         }
         Supplier<SrsStores> stores = () -> bound.cache().srs(business(), this::active);
         var prepared = sharedDescriptor(original, source, canonical, binding,
                 id -> configuration.capturePreparations().read(business(), id), stores);
         if (prepared.isEmpty()) {
             requireNoOrphanedCapture(canonical, captureId(binding, canonical), stores);
-            return Optional.empty();
+        }
+        return prepared.map(capture -> new SinkObservationRoute(capture, null));
+    }
+
+    Optional<ConsumerOffset> sinkObservationOffset(PipelineIntentScope original, SinkObservationRoute route, String binding) {
+        if (route.direct() != null) {
+            return Optional.of(bound.cache().directChannels(business(), this::active).load(route.direct()).cursor());
         }
         // The cursor snapshot proves its own attachment, generation and checkpoint dependencies.
-        var context = new io.tapstate.spi.store.SrsConsumerContext(
-                new io.tapstate.spi.store.SrsConsumerKey(prepared.orElseThrow().chainId(), original.pipelineId(), canonical.sourceId()),
-                original.stateGeneration());
+        var context = new SrsConsumerContext(new SrsConsumerKey(route.capture().chainId(),
+                original.pipelineId(), binding), original.stateGeneration());
         return bound.cache().observationCursor(business(), context, this::active);
     }
 

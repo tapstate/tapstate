@@ -13,6 +13,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /** Native physical tails and private snapshot attachments have independent lifetimes and authority. */
 public final class NativeSrsCaptureRunUnit implements AutoCloseable {
@@ -75,16 +76,39 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         return startTail(scope, opened, originalCapture, config, start, ports, requireActive, priorCacheHistory, false);
     }
 
-    @SuppressWarnings("java:S2095") // The original owner keeps the registered tail through any pending close.
     public Tail startTail(CacheBusinessScope scope, SrsChainState opened, WorkloadClaimFence originalCapture,
             CaptureConfig config, CaptureStart start, Function<SrsCaptureWriter, CapturePort> ports,
             Runnable requireActive, boolean priorCacheHistory, boolean skipEmptyStartupAck) {
+        return startTail(scope, new TailEpoch(opened, start, null), originalCapture, config, ports, requireActive,
+                priorCacheHistory, skipEmptyStartupAck);
+    }
+
+    /** Publishes an original chain's serving epoch from its stream metadata callback. */
+    public Tail startFirstTail(CacheBusinessScope scope, FirstEpoch first, WorkloadClaimFence originalCapture,
+            CaptureConfig config, Function<SrsCaptureWriter, CapturePort> ports, Runnable requireActive,
+            boolean skipEmptyStartupAck) {
+        return startTail(scope, new TailEpoch(first.unopened(), CaptureStart.present(), first.publish()), originalCapture,
+                config, ports, requireActive, false, skipEmptyStartupAck);
+    }
+
+    public record FirstEpoch(SrsChainState unopened, Supplier<SrsChainState> publish) { }
+
+    private record TailEpoch(SrsChainState state, CaptureStart start, Supplier<SrsChainState> publish) { }
+
+    @SuppressWarnings("java:S2095") // The original owner keeps the registered tail through any pending close.
+    private Tail startTail(CacheBusinessScope scope, TailEpoch epoch, WorkloadClaimFence originalCapture,
+            CaptureConfig config, Function<SrsCaptureWriter, CapturePort> ports, Runnable requireActive,
+            boolean priorCacheHistory, boolean skipEmptyStartupAck) {
         Tail provisional = null;
         try {
             synchronized (this) {
                 Runnable fixed = guard(requireActive); fixed.run();
                 var stores = views.srs(scope, fixed);
-                var writer = new SrsCaptureWriter(scope, opened, originalCapture, stores, member, fixed, priorCacheHistory, true);
+                var state = epoch.state();
+                var writer = epoch.publish() == null
+                        ? new SrsCaptureWriter(scope, state, originalCapture, stores, member, fixed, priorCacheHistory, true)
+                        : new SrsCaptureWriter(scope, state, originalCapture, stores, member, fixed, false, true,
+                                Set.copyOf(config.streams()), epoch.publish());
                 var health = new CaptureHealth();
                 var owned = new Tail(writer, null, health, requireActive);
                 provisional = owned;
@@ -93,12 +117,14 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                 try {
                     tails.add(owned);
                     var port = Objects.requireNonNull(ports.apply(writer), "prepared capture port");
-                    if (port instanceof AutoCloseable opening) owned.opening = () -> closeOpening(opening, opened.captureId());
-                    var source = observe(config, opened.captureId(), opened.miningChainId(), opened.epoch(), originalCapture,
-                            observation -> writer.start(port, config, start, health, observation));
+                    if (port instanceof AutoCloseable opening) owned.opening = () -> closeOpening(opening, state.captureId());
+                    long servingEpoch = epoch.publish() == null ? state.epoch() : 1;
+                    var source = observe(config, state.captureId(), state.miningChainId(), servingEpoch, originalCapture,
+                            observation -> writer.start(port, config, epoch.start(), health, observation));
                     owned.subscription = source;
                     fixed.run();
                     owned.opening = null;
+                    var opened = epoch.publish() == null ? state : writer.opened();
                     boolean awaitingCheckpoint = opened.checkpoint() == null || opened.checkpoint().position().order().epoch() != opened.epoch();
                     owned.subscription = acknowledgements.follow(stores.chains().guardedBy(fixed), opened.miningChainId(),
                             opened.epoch(), source, health, fixed, skipEmptyStartupAck && awaitingCheckpoint);

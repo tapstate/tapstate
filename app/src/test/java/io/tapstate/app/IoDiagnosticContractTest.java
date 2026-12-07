@@ -27,11 +27,14 @@ class IoDiagnosticContractTest {
         var clearingInputConflict = IoError.CLEARING_PIPELINE_INPUT_CONFLICT;
         assertThat(clearingInputConflict.code()).isEqualTo("TS0480048");
         assertThat(clearingInputConflict.placeholders()).containsExactlyInAnyOrder("pipeline", "id");
+        var sharedCdcStartCheckpointUnproven = IoError.SHARED_CDC_START_CHECKPOINT_UNPROVEN;
+        assertThat(sharedCdcStartCheckpointUnproven.code()).isEqualTo("TS0480049");
+        assertThat(sharedCdcStartCheckpointUnproven.placeholders()).containsExactly("chain");
         var codesWithoutHistoricalAliases = Set.of(commitOutcomeUnknown, keyMoveUncertain,
                 IoError.KEY_MOVE_NOT_INSTALLED, clearUnproven, captureConflict, clearedStartVersionConflict,
-                clearingInputConflict);
+                clearingInputConflict, sharedCdcStartCheckpointUnproven);
         var srsCodesWithoutHistoricalAliases = Set.of(
-                srsDiagnostic(IoError.DIRECT_TO_SRS_UNPROVEN, "TS0480049", "pipeline", "source", "reason"),
+                srsDiagnostic(IoError.DIRECT_TO_SRS_UNPROVEN, "TS0480067", "pipeline", "source", "reason"),
                 srsDiagnostic(IoError.SRS_TO_DIRECT_UNPROVEN, "TS0480050", "pipeline", "source", "reason"),
                 srsDiagnostic(IoError.DIRECT_TO_SRS_WINDOW_EXPIRED, "TS0480051",
                         "pipeline", "source", "table", "sequence", "firstRetained"),
@@ -58,8 +61,11 @@ class IoDiagnosticContractTest {
                 srsDiagnostic(IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE, "TS0480066",
                         "source", "table", "sequence", "fields"));
         var codes = List.of(IoError.values());
-        assertThat(codes).hasSize(66).extracting(IoError::code).doesNotHaveDuplicates();
+        assertThat(codes).hasSize(67).extracting(IoError::code).doesNotHaveDuplicates();
         var catalog = MessageCatalog.bundled();
+        String legacySharedCdcStart = "io.shared-cdc-start-checkpoint-unproven";
+        assertThat(catalog.render(legacySharedCdcStart, Map.of("chain", "value-chain")))
+                .isEqualTo(new MessageCatalog.Rendered(legacySharedCdcStart, null));
         for (var code : codes) {
             var params = new HashMap<String, Object>();
             code.placeholders().forEach(name -> params.put(name, "value-" + name));

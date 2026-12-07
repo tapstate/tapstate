@@ -196,8 +196,8 @@
     "solution": "Wait for the clearing Stop to complete, then retry the write."
   },
   "TS0480049": {
-    "message": "Pipeline {pipeline} source {source} cannot resume through the shared log: {reason}.",
-    "solution": "Restore the direct read mode and resume from its retained checkpoint, or retry after the shared index can prove that checkpoint."
+    "message": "Tapstate cannot verify that the earlier shared CDC start for chain {chain} established a source checkpoint.",
+    "solution": "Keep the shared chain and its consumers' progress. Review the earliest pipeline startup logs for this source and ask your deployment administrator to verify the chain checkpoint and retained changes before resuming."
   },
   "TS0480050": {
     "message": "Pipeline {pipeline} source {source} cannot resume directly: {reason}.",
@@ -266,5 +266,9 @@
   "TS0480066": {
     "message": "Source {source} table {table} has no verified previous replica row for event {sequence} and key fields {fields}.",
     "solution": "Check whether the retained checkpoint can restore the row before this update. If it cannot, verify the connector's update mode and confirm a rebuild of this table replica."
+  },
+  "TS0480067": {
+    "message": "Pipeline {pipeline} source {source} cannot resume through the shared log: {reason}.",
+    "solution": "Restore the direct read mode and resume from its retained checkpoint, or retry after the shared index can prove that checkpoint."
   }
 }

@@ -2544,14 +2544,14 @@
     {
       "id": "mongo.store.pipeline_drafts",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "pipeline_drafts"
       ],
-      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Existing drafts retain their shape when the option is absent.",
+      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoPipelineDraftStore"
       ],
@@ -3347,14 +3347,14 @@
     {
       "id": "mongo.config.pipeline_drafts",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pipeline_drafts"
       ],
-      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Existing drafts retain their shape when the option is absent.",
+      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoConfigurationDraftStore"
       ],
@@ -3631,14 +3631,14 @@
     {
       "id": "mongo.cache.srs_chains",
       "resourceVersion": 4,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_chains"
       ],
-      "responsibility": "Capture chain membership, actual source checkpoints, one bounded pending explicit-full model baseline and its monotonic restriction against unproven source-position edits. A shared CDC handoff opens a versioned physical chain from the old consumer's acknowledged source position. A new chain uses its own sequence space and a first serving epoch above the transferred Pipeline order floor. Retain the current per-table effective retention policy and capture or trim-only authority.",
+      "responsibility": "Capture chain membership, actual source checkpoints, one bounded pending explicit-full model baseline and its monotonic restriction against unproven source-position edits. A shared CDC handoff opens a versioned physical chain from the old consumer's acknowledged source position. A new chain uses its own sequence space and a first serving epoch above the transferred Pipeline order floor. For an original shared chain at epoch zero, the first serving epoch is published only after the same source session initializes and discovers the serving selection, with the live capture claim and current consumer revision still required. Source position sampling and stream delivery follow publication and model preparation. A failure before publication leaves the chain unopened. An opened chain without proof of prior progress continues to refuse automatic reopening. Retain the current per-table effective retention policy and capture or trim-only authority.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsChainStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
@@ -3653,6 +3653,7 @@
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsChainStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/IndependentCdcRecoveryIT.java",
         "e2e/src/test/java/io/tapstate/e2e/MongoSampledStringWidthRestartIT.java",
         "e2e/src/test/java/io/tapstate/e2e/ThreeLayerSharedCaptureIT.java"
       ]
