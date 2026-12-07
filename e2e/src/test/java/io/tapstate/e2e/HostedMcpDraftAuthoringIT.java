@@ -93,6 +93,9 @@ class HostedMcpDraftAuthoringIT {
                     "--tapstate.cloud.mcp.source-profiles.pilot-mysql.connector=mysql",
                     "--tapstate.cloud.mcp.source-profiles.pilot-mysql.description=Pilot orders snapshot",
                     "--tapstate.cloud.mcp.source-profiles.pilot-mysql.config.host=" + SECRET_HOST,
+                    "--tapstate.cloud.mcp.source-profiles.pilot-mysql.config.port=3306",
+                    "--tapstate.cloud.mcp.source-profiles.pilot-mysql.config.database=orders",
+                    "--tapstate.cloud.mcp.source-profiles.pilot-mysql.config.username=pilot",
                     "--tapstate.cloud.mcp.source-profiles.pilot-mysql.config.password=" + SECRET_PASSWORD,
                     "--SDK_STATUS_SENDER_ENABLED=false");
 
@@ -137,6 +140,7 @@ class HostedMcpDraftAuthoringIT {
                         List.of("workload:read", "workload:write"));
                 assertThat(sourceCreated.statusCode()).as(sourceCreated.body()).isEqualTo(200);
                 assertThat(sourceCreated.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
+                assertThat(isToolError(sourceCreated.body())).as(sourceCreated.body()).isFalse();
                 Map<?, ?> sourceResult = structuredContent(sourceCreated.body());
                 assertThat(sourceResult.get("id")).isEqualTo("crm_orders");
                 assertThat(sourceResult.get("mode")).isEqualTo("snapshot");
@@ -163,7 +167,7 @@ class HostedMcpDraftAuthoringIT {
                         Map.of("pipelineId", "orders_sync", "mode", "dag", "name", "Orders Sync",
                                 "description", "Initial draft", "graph", graphV1),
                         List.of("workload:read", "workload:write"));
-                assertThat(isToolError(draftCreated.body())).isFalse();
+                assertThat(isToolError(draftCreated.body())).as(draftCreated.body()).isFalse();
                 Map<?, ?> createdDraft = structuredContent(draftCreated.body());
                 assertThat(((Number) createdDraft.get("revision")).longValue()).isEqualTo(1L);
                 assertThat(createdDraft.get("consolePath")).isEqualTo("/pipelines/orders_sync/build");
@@ -173,7 +177,7 @@ class HostedMcpDraftAuthoringIT {
                         Map.of("pipelineId", "orders_sync", "expectedRevision", 1, "mode", "dag",
                                 "name", "Orders Sync v2", "description", "Reviewed draft", "graph", graphV1),
                         List.of("workload:read", "workload:write"));
-                assertThat(isToolError(draftReplaced.body())).isFalse();
+                assertThat(isToolError(draftReplaced.body())).as(draftReplaced.body()).isFalse();
                 assertThat(((Number) structuredContent(draftReplaced.body()).get("revision")).longValue())
                         .isEqualTo(2L);
 
@@ -182,28 +186,38 @@ class HostedMcpDraftAuthoringIT {
                         Map.of("pipelineId", "orders_sync", "expectedRevision", 1, "mode", "dag",
                                 "name", "Stale edit", "graph", graphV1),
                         List.of("workload:read", "workload:write"));
-                assertThat(isToolError(staleReplace.body())).isTrue();
+                assertThat(isToolError(staleReplace.body())).as(staleReplace.body()).isTrue();
 
                 // 5. Console session verifies conditional If-None-Match 304 Not Modified on the stored revision.
                 var conditionalProbe = HttpRequest.newBuilder(server.baseUrl().resolve("/api/pipelines/orders_sync/draft"))
                         .timeout(Duration.ofSeconds(15))
                         .header("Cookie", cookie)
+                        .header("Origin", server.baseUrl().toString())
                         .header("If-None-Match", "\"2\"")
                         .GET().build();
                 var notModified = http.send(conditionalProbe, HttpResponse.BodyHandlers.ofString());
-                assertThat(notModified.statusCode()).isEqualTo(304);
+                assertThat(notModified.statusCode()).as(notModified.body()).isEqualTo(304);
                 assertThat(notModified.headers().firstValue("ETag")).contains("\"2\"");
                 assertThat(notModified.headers().firstValue("Cache-Control")).get().asString()
                         .contains("no-store", "no-transform");
                 assertThat(notModified.body()).isEmpty();
 
-                // 6. Explicit publication produces a stopped Pipeline without starting runtime execution.
+                // 6. Read-only preview compiles the draft DSL, and explicit publication produces a stopped Pipeline.
+                var previewed = callTool(http, mcpUri, jwksKeys, issuer, clusterId,
+                        "pipeline_draft_preview",
+                        Map.of("pipelineId", "orders_sync", "revision", 2),
+                        List.of("workload:read"));
+                assertThat(isToolError(previewed.body())).as(previewed.body()).isFalse();
+                assertThat(String.valueOf(structuredContent(previewed.body()).get("dsl")))
+                        .contains("kind: pipeline", "id: orders_sync", "- id: crm_orders");
+
                 var published = callTool(http, mcpUri, jwksKeys, issuer, clusterId,
                         "pipeline_draft_publish",
-                        Map.of("pipelineId", "orders_sync", "expectedRevision", 2),
+                        Map.of("pipelineId", "orders_sync", "revision", 2),
                         List.of("workload:read", "workload:write"));
-                assertThat(isToolError(published.body())).isFalse();
+                assertThat(isToolError(published.body())).as(published.body()).isFalse();
                 assertThat(structuredContent(published.body()).get("published")).isEqualTo(Boolean.TRUE);
+                assertThat(structuredContent(published.body()).get("state")).isEqualTo("stopped");
                 assertThat(control.state("orders_sync")).isNotEqualTo(Optional.of(PipelineState.RUNNING));
             }
         } finally {
