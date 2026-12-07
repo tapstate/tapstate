@@ -10,6 +10,7 @@ import io.tapstate.core.catalog.TapstateCatalog;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.dsl.NodeModelDerivation;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
@@ -75,7 +76,11 @@ class SchemaRefreshAllNodesTest {
         var schemas = new StoreBackedDerivedSchemas(store, audit);
         var source = new StoreBackedDagSource(store);
 
-        schemas.derive("shared_models");
+        try (var derivation = org.mockito.Mockito.mockStatic(NodeModelDerivation.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+            schemas.derive("shared_models");
+            derivation.verify(() -> NodeModelDerivation.derive(any(), any(), any(), any(),
+                    org.mockito.ArgumentMatchers.anyBoolean()));
+        }
         var published = store.derivedSchemas().latest("shared_models", "mapped").orElseThrow();
         assertThat(published.schema()).containsKey("order_no").doesNotContainKey("id");
         var historicalScript = store.derivedSchemas().latest("shared_models", "legacy_script");

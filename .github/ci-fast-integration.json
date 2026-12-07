@@ -1,457 +1,100 @@
 [
-  {
-    "module": "e2e",
-    "class": "io.tapstate.app.AStorageTestExplainsItsOriginalFailureIT",
-    "method": "authenticationAndPermissionsHaveDifferentEvidenceForTheSameSetup"
-  },
-  {
-    "module": "e2e",
-    "class": "io.tapstate.e2e.AuthoringRequiresItsOriginalGlobalScopeIT"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.AlertNotificationPlannerIT",
-    "method": "aLongCloudEpisodeSendsFaultAndRecoveryEmail"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.CloudClusterContextCarriesTheCurrentEgressAddressIT"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.PipelineLaunchLatencyIT",
-    "method": "nativeLaunchStagesKeepTheirRequestCostsVisible"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.PipelineFirstStatePreparerIT",
-    "method": "deferredStartDiagnosticsSurviveReopenAndDoNotCarryOverToRetry"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.PipelineFirstStatePreparerIT",
-    "method": "clearingStopSettlesAfterFailedUnassignedFirstStart"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.PipelineFirstStatePreparerIT",
-    "method": "aCarriedStartReportsVersionConflictAfterItsClearCommits"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.PipelineFirstStatePreparerIT",
-    "method": "anIssuedFirstStartCannotBeClearedAsNeverPrepared"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.PipelineFirstStatePreparerIT",
-    "method": "contradictoryCacheStateLeavesTheFirstClearUnproven"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.PipelineFirstStatePreparerIT",
-    "method": "aFirstClearReceiptOnlyAdmitsDeletionForItsOriginalStop"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.NativeIdlePipelineCostIT",
-    "method": "warmNestObservationPublishesBatchedFactsAndAdvancesAfterCdc"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.NativeValidationApiIT"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.PreparedSrsSnapshotIT",
-    "method": "aNestWatermarkDoesNotPreventRecoveryOfAnEmptyTableLog"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.NativeConnectorHandoffIT"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.SourceConfigEncryptionIT"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.ReadableArtifactInventoryIT",
-    "method": "mongoRetainsNumericCollectionCollation"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoConnectionReplicaSetIT"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoAlertStorageSchemaIT",
-    "method": "alertInventoryUsesTheAtlasSupportedNameFilter"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoAlertStorageSchemaIT",
-    "method": "cloudBootstrapResumesOnlyTheOriginalIncompleteAlertPreparation"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoAlertStorageSchemaIT",
-    "method": "ordinaryLegacyOpenIsLoadOnlyAndExplicitPreparationPreservesOtherFeatureFactsAndKeys"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoAlertStorageSchemaIT",
-    "method": "supportedVersionOneIsLoadOnlyUntilExplicitAuthorityPreparation"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoKeyedStateStoreIT"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoAiProviderSettingsStoreIT",
-    "method": "encryptedCredentialsSurviveRotationAndCannotCrossWorkspaceOrEndpoint"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoConfigurationAiProviderSettingsIT",
-    "method": "encryptedConfigurationSurvivesReopenAndExplicitDeletionWithoutAnyCache"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoValidationAiSchemaCompositionIT"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoPipelineIntentStoreIT"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoStorageBindingStoreIT",
-    "method": "statusProjectsOnlyTheCommittedBindingAndValidatesItsManagedSource"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT",
-    "method": "sharedNoteLookupsRespectPipelineNodeSettingsAndTheCurrentArtifactHash"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT",
-    "method": "aVersionedCaptureGrantRequiresTheExactPreparedRevisionAndRetainsItsArtifact"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT",
-    "method": "legacyRoutingRequiresTheNamedMembershipAndRejectsOrphanedProgress"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT",
-    "method": "sharedHistoryInspectionRejectsAConflictingPriorPhysicalIdentity"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT",
-    "method": "sharedHistoryInspectionRejectsMissingNoteScope"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT",
-    "method": "rebuildClaimsTheRevisionBeforeAlertWritesCanInvalidateInputValidation"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT",
-    "method": "clearingPinsAuthoringDependenciesThroughRegistrationAndCompletion"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT",
-    "method": "aDriftedClearCannotRestoreUnprovenInputsOrBlockOtherWrites"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT",
-    "method": "aRacingBeginRollsBackItsProvisionalRevisionAndReturnsTheWinner"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT",
-    "method": "saturationAtBeginReservesTwoConfigurationVersionAdvances"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT",
-    "method": "completedDeletionReusesTheSameIdWithoutResettingClaimOrCheckpointHistory"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT",
-    "method": "reopenedCleanupUsesOnlyTheFrozenDeletedScopeAfterItsReplacementIsRunning"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT",
-    "method": "concurrentIndependentCacheClientsPublishOneSuccessorAndReplayItsOriginalReceipt"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCacheRateHistoryStoreIT",
-    "method": "runtimeSamplingBudgetAlsoBoundsAMetadataStall"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoDirectChannelStoreIT",
-    "method": "laterCompletedBatchesCannotSkipTheBlockedPrefixAndThenSettleTogether"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoDirectChannelStoreIT",
-    "method": "losingAuthorityAfterAnExistingBatchDeletionRollsBackTheWholeSettlement"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsLogStoreIT"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "nodeBackedWriterUsesTheNodeLeaseAndRejectsBothOldExecutionsAndOldBoots"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "handoffSeedsOnlyTheCandidateFromTheOriginalGlobalAck"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "handoffDuringInitialLoadSeedsOnlyTheCandidateFromTheOriginalSnapshotPin"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "preparedHandoffReattachesAfterThePipelineBootChanges"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "handoffWithPublishedModelsReattachesAfterThePipelineBootChanges"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparationIT",
-    "method": "retainedStartupPreparesOnlyTheAbsentAggregateStructure"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparationIT",
-    "method": "missingAggregateStructureWithRetainedReferencesIsNotCreated"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparationIT",
-    "method": "retainedStartupDoesNotRepairAnIncompleteBusinessCache"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCacheConnectorRegistryIT",
-    "method": "exactCatalogRowsKeepDistinctHashesWithTheSameVersionAndSpec"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCacheConnectorRegistryIT",
-    "method": "preparesAndRecordsOnePossessionPerNodeAndHash"
-  },
-  {
-    "module": "e2e",
-    "class": "io.tapstate.adapters.pdk.AConnectorPoolFinishesBeforeItsLoaderIsRetiredIT"
-  },
-  {
-    "module": "e2e",
-    "class": "io.tapstate.e2e.InitialClusterLifecycleIT"
-  },
-  {
-    "module": "e2e",
-    "class": "io.tapstate.e2e.OversizedConnectorUploadKeepsItsRefusalIT"
-  },
-  {
-    "module": "e2e",
-    "class": "io.tapstate.e2e.CloudConfigurationWriteConcernIT",
-    "method": "aReplacementCloudRuntimeResumesTheOriginalAlertPreparation"
-  },
-  {
-    "module": "e2e",
-    "class": "io.tapstate.e2e.AHundredTablesShareTheSinksWritersIT"
-  },
-  {
-    "module": "e2e",
-    "class": "io.tapstate.e2e.PublishedExamplesIT",
-    "example": "examples/the-snapshot-half-reaches-the-target/spec.e2e.yml"
-  },
-  {
-    "module": "e2e",
-    "class": "io.tapstate.e2e.PublishedExamplesIT",
-    "example": "examples/a-cdc-only-pipeline-carries-its-changes/spec.e2e.yml"
-  },
-  {
-    "module": "e2e",
-    "class": "io.tapstate.e2e.RealDummyPipelineIT",
-    "method": "publishedDummyRunsThroughTheCli"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.NativeReadReconnectIT"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoAlertReceiverStoreIT",
-    "method": "aMatchedButUnchangedKeyRowCannotAuthorizeReceiverUse"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoAuthenticationRecoveryIT",
-    "method": "partialContentsAndMissingOriginalAdministratorRefuseWithoutRepair"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCacheMetadataStoresIT",
-    "method": "aWarmClaimViewCannotRecreateADroppedClaimNamespace"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCacheMetadataStoresIT",
-    "method": "legacyClaimsDoNotUseCatalogOrWritePreparationRecords"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT",
-    "method": "connectorVersionsRemainReadableDuringRebuildAndRejectDamagedWitnesses"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT",
-    "method": "connectorVersionsRemainReadableDuringRetirement"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "retainedStartupAttachBatchesTheReadAndPreservesCursorAndFence"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "theSequenceCeilingAdvancesTheFloorWhenTheRecordMatchesTheReportedEpoch"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "theSequenceCeilingKeepsTheFloorWhenTheRecordHasADifferentEpoch"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "reattachmentRecoversAnEmptyRingFromAnOldCeiling"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "reattachmentRecoversTheRetainedRecordWithTheOriginalToken"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "reattachmentCannotRecoverFromARecordWithADifferentToken"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "reattachmentCannotRecoverFromATrimmedRecord"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "reattachmentKeepsACeilingBackedByAPhysicalRecord"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "reattachmentCannotTreatReadAheadInANonemptyRingAsAnEmptyRing"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "reattachmentCannotTreatARingWithUnacknowledgedEventsAsEmpty"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "reattachmentCannotBorrowProofFromAnEarlierMembership"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "aLateFiniteTokenStillWaitsForTheOtherWritersDurableBound"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT",
-    "method": "startPredictionDoesNotAdoptACollationAliasForACursorIdentity"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT",
-    "method": "aBulkObservationPreservesTheSuccessfulEntryAndReportsBothFailuresInOrder"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT",
-    "method": "aFailedCheckpointSuppliesItsCauseEvenWhenTheFirstObservationWriteFails"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT",
-    "method": "aTerminalCauseSurvivesClaimTransferButNeverCrossesAnEpochOrExecution"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoConfigurationArtifactStoreIT",
-    "method": "clusterRetrySettingsKeepAnAtomicRevisionAndInheritIndividualOverrides"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoRequiredNoteStoreIT",
-    "method": "artifactBindingCopiesOriginalNotesWithoutMutatingTheirOwner"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoRequiredNoteStoreIT",
-    "method": "localArtifactMarkerRemainsBoundToTheExactOriginalAndSurvivesClear"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoRequiredNoteStoreIT",
-    "method": "privateRetirementRefusesOtherOperationsOwnersAndOrdinaryScopeManagement"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT",
-    "method": "aSettledStopCanBeRepublishedOnlyForTheSameCheckpointAndExecution"
-  },
-  {
-    "module": "adapters/adapter-mongo-store",
-    "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT",
-    "method": "aStoppedObservationCanFollowTheSameClaimToItsCurrentTopology"
-  },
-  {
-    "module": "app",
-    "class": "io.tapstate.app.HostedMcpDraftReadBudgetIT",
-    "method": "boundedHttpPagesUseTheConfigurationDraftProjection"
-  },
-  {
-    "module": "e2e",
-    "class": "io.tapstate.e2e.HostedMcpDraftAuthoringIT",
-    "method": "hostedCredentialsEnforceScopesAuthorSnapshotDraftsAndPublishStoppedPipelines"
-  }
+  {"module": "e2e", "class": "io.tapstate.app.AStorageTestExplainsItsOriginalFailureIT", "method": "authenticationAndPermissionsHaveDifferentEvidenceForTheSameSetup"},
+  {"module": "e2e", "class": "io.tapstate.e2e.AuthoringRequiresItsOriginalGlobalScopeIT"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStoreIT", "method": "sharedDraftCalculationsAdmitOneWorkerAndFenceExpiredAttempts"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStoreIT", "method": "expiryKeepsTheCurrentOrPendingModelAndGivesOlderUndatedSnapshotsAFullPeriod"},
+  {"module": "app", "class": "io.tapstate.app.DraftModelSaveRefreshIT"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheSchemaStoreIT", "method": "discoveryFeedOnlyEmitsPublishedEnvelopesForTheCurrentCacheOwner"},
+  {"module": "app", "class": "io.tapstate.app.AlertNotificationPlannerIT", "method": "aLongCloudEpisodeSendsFaultAndRecoveryEmail"},
+  {"module": "app", "class": "io.tapstate.app.CloudClusterContextCarriesTheCurrentEgressAddressIT"},
+  {"module": "app", "class": "io.tapstate.app.PipelineLaunchLatencyIT", "method": "nativeLaunchStagesKeepTheirRequestCostsVisible"},
+  {"module": "app", "class": "io.tapstate.app.PipelineFirstStatePreparerIT", "method": "deferredStartDiagnosticsSurviveReopenAndDoNotCarryOverToRetry"},
+  {"module": "app", "class": "io.tapstate.app.PipelineFirstStatePreparerIT", "method": "clearingStopSettlesAfterFailedUnassignedFirstStart"},
+  {"module": "app", "class": "io.tapstate.app.PipelineFirstStatePreparerIT", "method": "aCarriedStartReportsVersionConflictAfterItsClearCommits"},
+  {"module": "app", "class": "io.tapstate.app.PipelineFirstStatePreparerIT", "method": "anIssuedFirstStartCannotBeClearedAsNeverPrepared"},
+  {"module": "app", "class": "io.tapstate.app.PipelineFirstStatePreparerIT", "method": "contradictoryCacheStateLeavesTheFirstClearUnproven"},
+  {"module": "app", "class": "io.tapstate.app.PipelineFirstStatePreparerIT", "method": "aFirstClearReceiptOnlyAdmitsDeletionForItsOriginalStop"},
+  {"module": "app", "class": "io.tapstate.app.NativeIdlePipelineCostIT", "method": "warmNestObservationPublishesBatchedFactsAndAdvancesAfterCdc"},
+  {"module": "app", "class": "io.tapstate.app.NativeValidationApiIT"},
+  {"module": "app", "class": "io.tapstate.app.PreparedSrsSnapshotIT", "method": "aNestWatermarkDoesNotPreventRecoveryOfAnEmptyTableLog"},
+  {"module": "app", "class": "io.tapstate.app.NativeConnectorHandoffIT"},
+  {"module": "app", "class": "io.tapstate.app.SourceConfigEncryptionIT"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.ReadableArtifactInventoryIT", "method": "mongoRetainsNumericCollectionCollation"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConnectionReplicaSetIT"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAlertStorageSchemaIT", "method": "alertInventoryUsesTheAtlasSupportedNameFilter"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAlertStorageSchemaIT", "method": "cloudBootstrapResumesOnlyTheOriginalIncompleteAlertPreparation"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAlertStorageSchemaIT", "method": "ordinaryLegacyOpenIsLoadOnlyAndExplicitPreparationPreservesOtherFeatureFactsAndKeys"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAlertStorageSchemaIT", "method": "supportedVersionOneIsLoadOnlyUntilExplicitAuthorityPreparation"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoKeyedStateStoreIT"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAiProviderSettingsStoreIT", "method": "encryptedCredentialsSurviveRotationAndCannotCrossWorkspaceOrEndpoint"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationAiProviderSettingsIT", "method": "encryptedConfigurationSurvivesReopenAndExplicitDeletionWithoutAnyCache"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoValidationAiSchemaCompositionIT"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoPipelineIntentStoreIT"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoStorageBindingStoreIT", "method": "statusProjectsOnlyTheCommittedBindingAndValidatesItsManagedSource"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT", "method": "sharedNoteLookupsRespectPipelineNodeSettingsAndTheCurrentArtifactHash"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT", "method": "aVersionedCaptureGrantRequiresTheExactPreparedRevisionAndRetainsItsArtifact"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT", "method": "legacyRoutingRequiresTheNamedMembershipAndRejectsOrphanedProgress"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT", "method": "sharedHistoryInspectionRejectsAConflictingPriorPhysicalIdentity"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCapturePreparationsIT", "method": "sharedHistoryInspectionRejectsMissingNoteScope"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "rebuildClaimsTheRevisionBeforeAlertWritesCanInvalidateInputValidation"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "clearingPinsAuthoringDependenciesThroughRegistrationAndCompletion"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "aDriftedClearCannotRestoreUnprovenInputsOrBlockOtherWrites"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "aRacingBeginRollsBackItsProvisionalRevisionAndReturnsTheWinner"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "saturationAtBeginReservesTwoConfigurationVersionAdvances"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "completedDeletionReusesTheSameIdWithoutResettingClaimOrCheckpointHistory"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "reopenedCleanupUsesOnlyTheFrozenDeletedScopeAfterItsReplacementIsRunning"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "concurrentIndependentCacheClientsPublishOneSuccessorAndReplayItsOriginalReceipt"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheRateHistoryStoreIT", "method": "runtimeSamplingBudgetAlsoBoundsAMetadataStall"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoDirectChannelStoreIT", "method": "laterCompletedBatchesCannotSkipTheBlockedPrefixAndThenSettleTogether"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoDirectChannelStoreIT", "method": "losingAuthorityAfterAnExistingBatchDeletionRollsBackTheWholeSettlement"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsLogStoreIT"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "nodeBackedWriterUsesTheNodeLeaseAndRejectsBothOldExecutionsAndOldBoots"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "handoffSeedsOnlyTheCandidateFromTheOriginalGlobalAck"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "handoffDuringInitialLoadSeedsOnlyTheCandidateFromTheOriginalSnapshotPin"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "preparedHandoffReattachesAfterThePipelineBootChanges"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "handoffWithPublishedModelsReattachesAfterThePipelineBootChanges"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparationIT", "method": "retainedStartupPreparesOnlyTheAbsentAggregateStructure"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparationIT", "method": "missingAggregateStructureWithRetainedReferencesIsNotCreated"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparationIT", "method": "retainedStartupDoesNotRepairAnIncompleteBusinessCache"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheConnectorRegistryIT", "method": "exactCatalogRowsKeepDistinctHashesWithTheSameVersionAndSpec"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheConnectorRegistryIT", "method": "preparesAndRecordsOnePossessionPerNodeAndHash"},
+  {"module": "e2e", "class": "io.tapstate.adapters.pdk.AConnectorPoolFinishesBeforeItsLoaderIsRetiredIT"},
+  {"module": "e2e", "class": "io.tapstate.e2e.InitialClusterLifecycleIT"},
+  {"module": "e2e", "class": "io.tapstate.e2e.OversizedConnectorUploadKeepsItsRefusalIT"},
+  {"module": "e2e", "class": "io.tapstate.e2e.CloudConfigurationWriteConcernIT", "method": "aReplacementCloudRuntimeResumesTheOriginalAlertPreparation"},
+  {"module": "e2e", "class": "io.tapstate.e2e.AHundredTablesShareTheSinksWritersIT"},
+  {"module": "e2e", "class": "io.tapstate.e2e.PublishedExamplesIT", "example": "examples/the-snapshot-half-reaches-the-target/spec.e2e.yml"},
+  {"module": "e2e", "class": "io.tapstate.e2e.PublishedExamplesIT", "example": "examples/a-cdc-only-pipeline-carries-its-changes/spec.e2e.yml"},
+  {"module": "e2e", "class": "io.tapstate.e2e.RealDummyPipelineIT", "method": "publishedDummyRunsThroughTheCli"},
+  {"module": "app", "class": "io.tapstate.app.NativeReadReconnectIT"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAlertReceiverStoreIT", "method": "aMatchedButUnchangedKeyRowCannotAuthorizeReceiverUse"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoAuthenticationRecoveryIT", "method": "partialContentsAndMissingOriginalAdministratorRefuseWithoutRepair"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheMetadataStoresIT", "method": "aWarmClaimViewCannotRecreateADroppedClaimNamespace"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheMetadataStoresIT", "method": "legacyClaimsDoNotUseCatalogOrWritePreparationRecords"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "connectorVersionsRemainReadableDuringRebuildAndRejectDamagedWitnesses"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "connectorVersionsRemainReadableDuringRetirement"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "retainedStartupAttachBatchesTheReadAndPreservesCursorAndFence"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "theSequenceCeilingAdvancesTheFloorWhenTheRecordMatchesTheReportedEpoch"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "theSequenceCeilingKeepsTheFloorWhenTheRecordHasADifferentEpoch"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "reattachmentRecoversAnEmptyRingFromAnOldCeiling"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "reattachmentRecoversTheRetainedRecordWithTheOriginalToken"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "reattachmentCannotRecoverFromARecordWithADifferentToken"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "reattachmentCannotRecoverFromATrimmedRecord"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "reattachmentKeepsACeilingBackedByAPhysicalRecord"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "reattachmentCannotTreatReadAheadInANonemptyRingAsAnEmptyRing"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "reattachmentCannotTreatARingWithUnacknowledgedEventsAsEmpty"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "reattachmentCannotBorrowProofFromAnEarlierMembership"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "aLateFiniteTokenStillWaitsForTheOtherWritersDurableBound"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSrsConsumerStoreIT", "method": "startPredictionDoesNotAdoptACollationAliasForACursorIdentity"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT", "method": "aBulkObservationPreservesTheSuccessfulEntryAndReportsBothFailuresInOrder"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT", "method": "aFailedCheckpointSuppliesItsCauseEvenWhenTheFirstObservationWriteFails"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT", "method": "aTerminalCauseSurvivesClaimTransferButNeverCrossesAnEpochOrExecution"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationArtifactStoreIT", "method": "clusterRetrySettingsKeepAnAtomicRevisionAndInheritIndividualOverrides"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoRequiredNoteStoreIT", "method": "artifactBindingCopiesOriginalNotesWithoutMutatingTheirOwner"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoRequiredNoteStoreIT", "method": "localArtifactMarkerRemainsBoundToTheExactOriginalAndSurvivesClear"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoRequiredNoteStoreIT", "method": "privateRetirementRefusesOtherOperationsOwnersAndOrdinaryScopeManagement"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT", "method": "aSettledStopCanBeRepublishedOnlyForTheSameCheckpointAndExecution"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineStoresIT", "method": "aStoppedObservationCanFollowTheSameClaimToItsCurrentTopology"},
+  {"module": "app", "class": "io.tapstate.app.HostedMcpDraftReadBudgetIT", "method": "boundedHttpPagesUseTheConfigurationDraftProjection"},
+  {"module": "e2e", "class": "io.tapstate.e2e.HostedMcpDraftAuthoringIT", "method": "hostedCredentialsEnforceScopesAuthorSnapshotDraftsAndPublishStoppedPipelines"}
 ]

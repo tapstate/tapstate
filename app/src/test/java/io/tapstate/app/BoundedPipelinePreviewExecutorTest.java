@@ -405,6 +405,13 @@ class BoundedPipelinePreviewExecutorTest {
             Map<String, Object> coded = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
                     new TapstateException(ActuationError.PREVIEW_REFUSED, Map.of("reason", "coded reason"), null));
             assertThat(coded).containsEntry("reason", "coded reason");
+            Map<String, Object> revisionConflict = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(io.tapstate.control.core.PipelineDraftError.REVISION_CONFLICT, Map.of("id", "orders"), null));
+            assertThat(revisionConflict)
+                    .containsEntry("code", io.tapstate.control.core.PipelineDraftError.REVISION_CONFLICT.code())
+                    .containsEntry("params", Map.of("id", "orders"))
+                    .containsEntry("reason", io.tapstate.messages.MessageCatalog.bundled()
+                            .render(io.tapstate.control.core.PipelineDraftError.REVISION_CONFLICT, Map.of("id", "orders")).message());
             Map<String, Object> generic = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
                     new IllegalArgumentException("internal detail"));
             assertThat(generic).containsEntry("reason", "the preview could not be completed safely")

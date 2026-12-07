@@ -738,6 +738,27 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         return readPointSnapshot(session -> Optional.ofNullable(findForRead(session, id)).map(this::decode));
     }
 
+    @Override public Map<String, Resource> getAll(Set<String> ids) {
+        // Point lookups cost one aggregate in a source-only workspace. A full batch visits each kind once.
+        if (ids.size() <= collections.size()) return ArtifactStore.super.getAll(ids);
+        var requested = List.copyOf(ids);
+        return readSnapshot(session -> {
+            var found = new LinkedHashMap<String, Resource>();
+            for (int at = 0; at < requested.size(); at += INVENTORY_ID_BATCH_SIZE) {
+                var page = requested.subList(at, Math.min(at + INVENTORY_ID_BATCH_SIZE, requested.size()));
+                var rows = page.stream().mapToLong(id -> 3L * id.length()).sum() <= INVENTORY_ID_BATCH_BYTES
+                        ? exactNamedRows(session, Set.copyOf(page), false, kind -> MongoStartConfigRead.boundedValue())
+                        : Optional.<Map<String, Document>>empty();
+                if (rows.isPresent()) rows.get().forEach((id, raw) -> found.put(id, decode(raw)));
+                else for (String id : page) {
+                    var raw = findForRead(session, id);
+                    if (raw != null) found.put(id, decode(raw));
+                }
+            }
+            return Map.copyOf(found);
+        });
+    }
+
     @Override public Optional<io.tapstate.spi.store.SourceBindingSnapshot> sourceBinding(String id) {
         return ordinarySourceBinding(id);
     }
@@ -1022,24 +1043,28 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     /** Match the requested keys using each collection's own collation inside the same snapshot. */
     private Optional<Map<String, Document>> publicationRows(ClientSession session, Set<String> ids, boolean includeStore,
             String materializeId) {
+        return exactNamedRows(session, ids, includeStore, kind -> {
+            if (materializeId == null || "serve".equals(kind)) return "$$ROOT";
+            return new Document(CONDITIONAL, List.of(
+                    new Document("$eq", List.of("$_id", new Document("$literal", materializeId))),
+                    "$$ROOT", new Document("_id", "$_id").append("kind", "$kind").append("contentHash", "$contentHash")));
+        });
+    }
+
+    private Optional<Map<String, Document>> exactNamedRows(ClientSession session, Set<String> ids,
+            boolean includeStore, java.util.function.Function<String, Object> selectRow) {
         var requested = List.copyOf(ids);
         var result = new LinkedHashMap<String, Document>();
         for (var entry : collections.entrySet()) {
             Document filter = new Document("_id", new Document("$in", requested));
             if (includeStore && "source".equals(entry.getKey())) filter = new Document("$or",
                     List.of(filter, new Document("body.metadata.labels.store", "true")));
-            Object selectedRow = "$$ROOT";
-            if (materializeId != null && !"serve".equals(entry.getKey())) {
-                selectedRow = new Document(CONDITIONAL, List.of(
-                        new Document("$eq", List.of("$_id", new Document("$literal", materializeId))),
-                        "$$ROOT", new Document("_id", "$_id").append("kind", "$kind").append("contentHash", "$contentHash")));
-            }
-            var projection = new Document("row", selectedRow).append(MATCHED_IDS, matchingRequestedIds(requested));
+            var projection = new Document("row", selectRow.apply(entry.getKey())).append(MATCHED_IDS, matchingRequestedIds(requested));
             try (var cursor = entry.getValue().aggregate(session, List.of(new Document("$match", filter),
                     new Document("$project", projection))).batchSize(32).iterator()) {
                 while (cursor.hasNext()) {
                     var selected = cursor.next();
-                    Document row = selected.get("row", Document.class);
+                    if (!(selected.get("row") instanceof Document row)) return Optional.empty();
                     requireKind(row, entry.getKey());
                     String id = row.getString("_id");
                     var keys = selected.getList(MATCHED_IDS, String.class);
