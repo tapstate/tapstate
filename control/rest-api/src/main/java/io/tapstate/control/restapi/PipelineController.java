@@ -66,10 +66,11 @@ class PipelineController {
     @PostMapping("/pipelines")
     ResponseEntity<PipelineView> create(@RequestBody PipelineInput input) {
         PipelineView created = pipelines.create(AuthenticatedCaller.subject(), input);
-        return ResponseEntity.created(UriComponentsBuilder.fromPath("/api/pipelines/{id}")
-                        .buildAndExpand(created.id()).encode().toUri())
-                .eTag(created.contentHash())
-                .body(created);
+        return ConditionalHttpHeaders.created(
+                UriComponentsBuilder.fromPath("/api/pipelines/{id}")
+                        .buildAndExpand(created.id()).encode().toUri(),
+                created.contentHash(),
+                created);
     }
 
     @Verb("pipeline.update")
@@ -80,7 +81,7 @@ class PipelineController {
             @RequestBody PipelineInput input) {
         PipelineView replaced = pipelines.replace(
                 AuthenticatedCaller.subject(), id, expectedHash(id, ifMatch), input);
-        return ResponseEntity.ok().eTag(replaced.contentHash()).body(replaced);
+        return ConditionalHttpHeaders.ok(replaced.contentHash(), replaced);
     }
 
     @Verb("pipeline.start")
