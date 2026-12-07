@@ -19,6 +19,19 @@ record StoppedWriterCoverage(Map<String, DirectChannelProgress> direct, Map<Stri
 
     static StoppedWriterCoverage capture(SrsStoreViews views, PipelineIntentScope scope, WorkloadClaimFence claim,
             PipelinePreparationInputs inputs, ServeBlock.Inline serve, Runnable guard) {
+        return capture(views, scope, claim, inputs, serve, guard, false);
+    }
+
+    static StoppedWriterCoverage privateSwitch(SrsStoreViews views, PipelineIntentScope scope, WorkloadClaimFence claim,
+            PipelinePreparationInputs inputs, ServeBlock.Inline serve, Runnable guard) {
+        if (inputs.directChannels().isEmpty() || inputs.directChannels().size() != inputs.selectedTables().size()) {
+            throw ThreeLayerStorePort.refused();
+        }
+        return capture(views, scope, claim, inputs, serve, guard, true);
+    }
+
+    private static StoppedWriterCoverage capture(SrsStoreViews views, PipelineIntentScope scope, WorkloadClaimFence claim,
+            PipelinePreparationInputs inputs, ServeBlock.Inline serve, Runnable guard, boolean privateSwitch) {
         var cache = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
         var runId = StoreBackedDagSource.runIdOf(new ExecutionFence(scope, claim));
         var vertices = new HashSet<String>();
@@ -29,6 +42,7 @@ record StoppedWriterCoverage(Map<String, DirectChannelProgress> direct, Map<Stri
         var shared = new HashMap<String, SrsConsumerProgress>();
         var remaining = new HashMap<>(inputs.selectedTables());
         Set<String> roster = null;
+        WorkloadClaimFence lastWriter = null;
         for (var channel : inputs.directChannels()) {
             var state = views.directChannels(cache, guard).load(channel.context());
             var window = state.current();
@@ -37,7 +51,20 @@ record StoppedWriterCoverage(Map<String, DirectChannelProgress> direct, Map<Stri
             if (!channel.context().equals(state.context()) || !state.tables().equals(remaining.remove(source))
                     || window == null || window.anchor() == null || window.pendingCount() != 0
                     || state.retained() != null || state.resumeOverride() != null || state.pendingStartAt() != null
-                    || run == null || !sameExecution(run.commandFence(), claim)) throw ThreeLayerStorePort.refused();
+                    || run == null) throw ThreeLayerStorePort.refused();
+            if (privateSwitch) {
+                // A failed handoff can reserve an execution without opening a single window. A later
+                // writer could only have started by replacing these windows and their confirmations.
+                if (lastWriter == null) {
+                    lastWriter = run.commandFence();
+                    var execution = new ExecutionFence(scope, lastWriter);
+                    ScopedPipelineCaptureCoordinator.requireNotLater(execution, claim);
+                    runId = StoreBackedDagSource.runIdOf(execution);
+                }
+                if (!lastWriter.equals(run.commandFence()) || !lastWriter.equals(window.pipelineFence())) {
+                    throw ThreeLayerStorePort.refused();
+                }
+            } else if (!sameExecution(run.commandFence(), claim)) throw ThreeLayerStorePort.refused();
             roster = requireWriters(run.accounting(), state.cursor(), state.tables(), vertices, runId, roster);
             var boundary = state.cursor().sinkAcked().order();
             for (var point : state.cursor().sinkAckedByTable().values()) {

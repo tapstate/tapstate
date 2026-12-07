@@ -295,20 +295,21 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
 
     /** A verified match-field change uses the same execution, owners and buffers as a normal start. */
     PipelineCaptureCoordinator forRetainedRun(ExecutionFence original, SinkPreparationStore.MatchFieldChange change,
-            StoppedWriterCoverage stopped, Runnable requireCurrent, Duration timeout) {
+            StoppedWriterCoverage stopped, Runnable requireCurrent, Runnable verifyTargets, Duration timeout) {
         var command = claim(original);
         requireRun(original.scope(), command, original);
-        return new Run(original.scope(), command, original, new RetainedStart(change, stopped, requireCurrent, timeout));
+        return new Run(original.scope(), command, original, new RetainedStart(change, stopped, requireCurrent, verifyTargets, timeout));
     }
 
     private record RetainedStart(SinkPreparationStore.MatchFieldChange change, StoppedWriterCoverage stopped,
-            Runnable requireCurrent, Duration timeout) {
+            Runnable requireCurrent, Runnable verifyTargets, Duration timeout) {
         RetainedStart {
             Objects.requireNonNull(change);
             if (stopped.direct().isEmpty() || !stopped.shared().isEmpty()
                     || !stopped.direct().keySet().equals(change.original().sourceHashes().keySet())
                     || stopped.direct().size() != change.original().directChannels().size()) throw refused();
             Objects.requireNonNull(requireCurrent);
+            Objects.requireNonNull(verifyTargets);
             if (timeout.isNegative() || timeout.isZero()) throw refused();
         }
     }
@@ -336,8 +337,13 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         for (var session : captured) stop(session);
     }
     boolean hasPipelineWork(String pipeline) {
+        return hasOtherPipelineWork(pipeline, null);
+    }
+
+    boolean hasOtherPipelineWork(String pipeline, ExecutionFence opening) {
         active();
-        return startingOrActiveCaptures.stream().anyMatch(original -> original.pipelineId().equals(pipeline));
+        return startingOrActiveCaptures.stream().anyMatch(original ->
+                original.pipelineId().equals(pipeline) && !original.equals(opening));
     }
     synchronized boolean hasScope(PipelineIntentScope scope) {
         active(); return sessions.keySet().stream().anyMatch(original -> original.scope().equals(scope));
@@ -634,6 +640,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     requireSession(session);
                     startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
                 }
+                run.retained.verifyTargets().run();
                 run.retained.requireCurrent().run();
                 session.readers.release(() -> publishRetainedReaders(session, run.retained));
             };

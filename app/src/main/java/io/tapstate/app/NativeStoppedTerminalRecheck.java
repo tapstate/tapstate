@@ -149,6 +149,10 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
     }
 
     private boolean terminal(PipelineIntentScope scope, WorkloadClaimFence original) {
+        return terminal(scope, original, null);
+    }
+
+    boolean terminal(PipelineIntentScope scope, WorkloadClaimFence original, WorkloadClaimFence opening) {
         if (engine.isLost()) return false;
         var run = engine.captureRun(scope.pipelineId());
         if (run.isPresent()) {
@@ -158,7 +162,8 @@ final class NativeStoppedTerminalRecheck implements StoppedTerminalRecheck {
                     || !HazelcastExecutionPlans.originalOrPrior(fence, scope, original)) return false;
         }
         if (!plans.terminalAt(scope, original)) return false;
-        operators.requireTerminal(scope, original, active);
+        if (opening == null) operators.requireTerminal(scope, original, active);
+        else operators.requireTerminal(scope, original, active, opening);
         active.run();
         return !engine.isLost();
     }

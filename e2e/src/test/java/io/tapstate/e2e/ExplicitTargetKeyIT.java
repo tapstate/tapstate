@@ -322,6 +322,7 @@ class ExplicitTargetKeyIT {
             sql.executeUpdate("UPDATE ORDERS SET VAL=66 WHERE ID=1");
             if (server instanceof InProcessServer local) {
                 checkStoppedSyncPreparations(local, storage, control, workspace, shared, sql, shared ? rows : byId);
+                if (!shared) verifyPrivateSwitch(storage, control, workspace, sql, rows, byId);
                 return;
             }
             if (shared) sql.executeUpdate("UPDATE RETURNS SET REF_NO=43 WHERE ID=7");
@@ -375,6 +376,7 @@ class ExplicitTargetKeyIT {
                     sql.executeUpdate("DELETE FROM ORDERS WHERE ID=1");
                 } else {
                     sql.executeUpdate("UPDATE ORDERS SET VAL=77 WHERE ID=1");
+                    if (!shared) sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=46 WHERE ID=1");
                 }
                 if (shared) sql.executeUpdate("UPDATE RETURNS SET REF_NO=44 WHERE ID=7");
                 control.lifecycle(PIPELINE, LifecycleVerb.START);
@@ -382,8 +384,9 @@ class ExplicitTargetKeyIT {
                         () -> control.failure(PIPELINE).isPresent(), () -> control.pipelineStatus(PIPELINE).toString());
                 var failure = control.failure(PIPELINE).orElseThrow();
                 assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED.code());
-                assertThat(failure.params()).containsEntry("pipeline", PIPELINE)
-                        .containsEntry("table", shared ? "live_RETURNS" : "live_ORDERS");
+                assertThat(failure.params()).containsEntry("pipeline", PIPELINE);
+                if (project) assertThat(failure.params().get("table")).isIn("by_id_ORDERS", "live_ORDERS");
+                else assertThat(failure.params()).containsEntry("table", shared ? "live_RETURNS" : "live_ORDERS");
                 // Keep opaque source offsets out of assertion output.
                 assertThat(progress.equals(sourceProgress(storage, shared)))
                         .as("original capture and writer progress").isTrue();
@@ -395,6 +398,7 @@ class ExplicitTargetKeyIT {
                 if (project) assertThat(byId.find().into(new ArrayList<>())).containsExactlyInAnyOrder(
                         order(key, "original", 1, 10, 43, 66), peer);
                 stopAndSettle(control);
+                if (!shared && !project) sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=43 WHERE ID=1");
                 workspace.put("orders.tap.yml", originalPipeline);
                 if (project) {
                     // The two projections have the same names, types and proven unique keys.
@@ -873,6 +877,40 @@ class ExplicitTargetKeyIT {
             assertThat(receipts.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(frozen);
             assertThat(sourceProgress(storage, shared).equals(position)).isTrue();
         }
+    }
+
+    private static void verifyPrivateSwitch(PreparedNativeStore storage, ControlPlane control,
+            Map<String, String> workspace, Statement sql, MongoCollection<Document> rows, MongoCollection<Document> peer)
+            throws Exception {
+        workspace.compute("orders.tap.yml", (name, text) -> text.replace("after.VAL >= 1", "after.VAL >= 0"));
+        control.apply(workspace);
+        control.lifecycle(PIPELINE, LifecycleVerb.START);
+        try (var cache = MongoClients.create(storage.cacheUri())) {
+            var receipts = cache.getDatabase(storage.cacheDatabase()).getCollection("sink_preparations");
+            Await.until("both targets use ID at the retained cutoff", BOUND, () -> {
+                assertThat(control.failure(PIPELINE)).isEmpty();
+                var batch = receipts.find().into(new ArrayList<>());
+                return batch.size() == 2 && batch.stream().allMatch(r -> "READY".equals(r.getString("phase")))
+                        && batch.stream().map(r -> r.get("input", Document.class).getList("matchFields", String.class))
+                                .distinct().count() == 1;
+            }, () -> control.pipelineStatus(PIPELINE).toString());
+        }
+        sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=45, VAL=88 WHERE ID=1");
+        Await.until("both original documents follow the new match key", BOUND, () -> {
+            assertThat(control.failure(PIPELINE)).isEmpty();
+            return rows.countDocuments() == 2 && peer.countDocuments() == 2
+                    && rows.countDocuments(order("NUMBER", "a", 1, 10, 45, 88)) == 1
+                    && peer.countDocuments(order("NUMBER", "original", 1, 10, 45, 88)) == 1;
+        }, () -> control.pipelineStatus(PIPELINE).toString());
+        stopAndSettle(control);
+        sql.executeUpdate("UPDATE ORDERS SET VAL=89 WHERE ID=1");
+        control.lifecycle(PIPELINE, LifecycleVerb.START);
+        Await.until("a normal restart retains the switched key", BOUND, () -> {
+            assertThat(control.failure(PIPELINE)).isEmpty();
+            return rows.countDocuments(order("NUMBER", "a", 1, 10, 45, 89)) == 1
+                    && peer.countDocuments(order("NUMBER", "original", 1, 10, 45, 89)) == 1;
+        }, () -> control.pipelineStatus(PIPELINE).toString());
+        stopAndSettle(control);
     }
 
     private static void verifyRejectedNestChange(ControlPlane control, PreparedNativeStore storage,

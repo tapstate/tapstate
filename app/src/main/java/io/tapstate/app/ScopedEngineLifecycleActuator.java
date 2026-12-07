@@ -310,6 +310,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             ExecutionFence originalBeforeStart) {
         PipelineActuationOwnership.Execution execution;
         try (var timing = PipelineDiagnostics.phase(Phase.PIPELINE_EXECUTION_CLAIM)) {
+            var prior = command;
             boolean resumeExecution = shouldResumeExecution();
             execution = during(PipelineRunStage.RUN_RESOURCES_PREPARING, () -> resumeExecution
                     ? ownership.beginExecution(pass.scope(), command, pass.intent().intentRevision())
@@ -321,7 +322,13 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                 if (recoveringSource) scoped.carryDirectRetries(originalBeforeStart, original);
                 else scoped.clearDirectRetries(pass.scope());
             }
-            run = null; capture = boundCapture(original);
+            run = null;
+            var change = pass.takeRetainedSwitch(prior);
+            if (change == null) capture = boundCapture(original);
+            else if (captures instanceof ScopedPipelineCaptureCoordinator scoped) {
+                capture = scoped.forRetainedRun(original, change.change(), change.stopped(),
+                        change.requireCurrent(), change.verifyTargets(), Duration.ofSeconds(30));
+            } else throw fenced();
             PipelineDiagnostics.execution(original);
         }
         return execution;

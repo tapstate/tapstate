@@ -1132,8 +1132,8 @@ class PipelineDirectPreparationIT {
                 for (var attempt : List.of("stop-quiet", "failed-reader", "lost-after-attach", "changed-receipt", "changed-target", "success")) {
                     ports.clear();
                     var checks = new java.util.concurrent.atomic.AtomicInteger();
-                    var run = coordinator.forRetainedRun(execution, change, new StoppedWriterCoverage(Map.copyOf(prior), Map.of()), () -> {
-                        if (checks.incrementAndGet() != 2) return;
+                    var run = coordinator.forRetainedRun(execution, change, new StoppedWriterCoverage(Map.copyOf(prior), Map.of()),
+                            checks::incrementAndGet, () -> {
                         for (var old : prior.values()) assertThat(channels.load(old.context())).isEqualTo(old);
                         if (attempt.equals("lost-after-attach")) {
                             ports.get("peer").listener.get().onError(new IllegalStateException("lost after attachment"));
@@ -1150,6 +1150,8 @@ class PipelineDirectPreparationIT {
                             || ports.size() == 2 && ports.values().stream().allMatch(p -> p.listener.get() != null));
                     if (start.isDone()) start.get();
                     assertThat(workers.submit(() -> coordinator.hasScope(f.scope)).get(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                    assertThat(coordinator.hasPipelineWork("flow")).isTrue();
+                    assertThat(coordinator.hasOtherPipelineWork("flow", execution)).isFalse();
                     var callbacks = new ArrayList<java.util.concurrent.Future<?>>();
                     for (var id : List.of("input", "peer")) {
                         var port = ports.get(id);
