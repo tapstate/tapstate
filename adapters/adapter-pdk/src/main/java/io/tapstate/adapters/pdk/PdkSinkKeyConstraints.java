@@ -82,11 +82,21 @@ final class PdkSinkKeyConstraints {
         connector.requireActive();
         names.tableNames(connector.context(), 1000, missing::removeAll);
         // Creating an index can implicitly recreate a dropped collection without its historical rows.
-        // Check the entire missing set before issuing any preparation writes.
-        Set<String> lost = previouslyVerified ? missing : Set.of();
-        if (!previouslyVerified && !missing.isEmpty() && preparations != null) {
-            lost = preparations.readyTables(checks.keySet().stream().map(targets::get)
-                    .filter(target -> missing.contains(target.name())).toList());
+        // Check the entire missing set before issuing any preparation writes. Deferred targets are
+        // not created during VERIFY, so they are only lost on FINISH if they already hold a READY receipt.
+        Set<String> eagerTables = new HashSet<>();
+        for (var target : targets.values()) {
+            if (!target.hasDeferredDecimal()) eagerTables.add(target.name());
+        }
+        Set<String> lost = new HashSet<>();
+        if (previouslyVerified) {
+            for (String table : missing) {
+                if (eagerTables.contains(table)) lost.add(table);
+            }
+        }
+        if (!missing.isEmpty() && preparations != null) {
+            lost.addAll(preparations.readyTables(checks.keySet().stream().map(targets::get)
+                    .filter(target -> missing.contains(target.name())).toList()));
         }
         if (!lost.isEmpty()) {
             throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
@@ -95,6 +105,29 @@ final class PdkSinkKeyConstraints {
         }
         checkCatalogs(connector, targets, checks, table -> !missing.contains(table), fallback);
         return Set.copyOf(missing);
+    }
+
+    /** Verifies a deferred selected-key collection right after write-time preparation creates it. */
+    static void verifyDeferredSelectedTarget(PdkConnector connector, TargetTable target,
+            MongoCatalogFallback fallback) throws Throwable {
+        connector.requireActive();
+        var constraints = mongo(readCatalog(connector, target.name(), fallback), target);
+        connector.requireActive();
+        List<String> columns = target.matchFields();
+        Set<String> selected = Set.copyOf(columns);
+        boolean proven = constraints.exactScalarEquality()
+                && constraints.provesTableWideUniqueness()
+                && columns.stream().allMatch(column -> {
+                    var type = constraints.fieldTypes().get(column);
+                    return type == TapstateType.INT64 || type == TapstateType.STRING;
+                })
+                && constraints.uniqueKeys().stream()
+                        .anyMatch(key -> key.size() == columns.size() && Set.copyOf(key).equals(selected));
+        if (!proven) {
+            throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                    Map.of("connector", connector.connectorId(), "table", target.name(),
+                            "detail", "cannot verify target unique index for match_fields " + columns), null);
+        }
     }
 
     static void checkCatalogs(PdkConnector connector, Map<String, TargetTable> targets,
