@@ -307,6 +307,37 @@ class NodeModelDerivationTest {
         assertThat(result.models().get("nested").columns()).containsOnlyKeys("id");
     }
 
+    @Test
+    void regexUpstreamsMatchBindingWhenDistinctFromSourceId() {
+        var graph = pipeline(List.of(SourceRef.of("pg_main", true, Map.of(), "crm")), List.of(
+                Step.inline("by_binding_only", FromClause.list(FromRef.regex("crm")), new TransformBody.Filter("true"), null),
+                Step.inline("by_binding_table", FromClause.list(FromRef.regex("crm\\..*")), new TransformBody.Filter("true"), null)));
+        var aliased = new NodeModelDerivation.SourceNode("crm", "crm", "pg_main", "orders", "crm.orders",
+                NodeColumns.known(Map.of("id", "INT64 NOT NULL")));
+        var result = NodeModelDerivation.derive(graph, List.of(aliased), Set.of("pg_main", "crm"), Map.of(), false);
+
+        assertThat(result.resolutionFailures()).isEmpty();
+        assertThat(result.unresolvedBranches()).isEmpty();
+        assertThat(result.models().get("by_binding_only").columns()).containsOnlyKeys("id");
+        assertThat(result.models().get("by_binding_table").columns()).containsOnlyKeys("id");
+    }
+
+    @Test
+    void unresolvedNestRootIsNotRecordedInResolvedInputs() {
+        var nest = Step.inline("broken_nest", FromClause.aliases(Map.of("other", FromRef.literal("ready.orders"))),
+                new TransformBody.Nest(null, null, new NestRoot("missing_root", List.of("id"), null, null, List.of())), null);
+        var graph = pipeline(List.of(SourceRef.bare("ready")), List.of(nest));
+        var result = derive(graph, List.of(source("ready", "ready", "orders", Map.of("id", "INT64 NOT NULL"))));
+
+        assertThat(result.models()).doesNotContainKey("broken_nest");
+        assertThat(result.resolvedInputs()).doesNotContainKey("broken_nest");
+        assertThat(result.unresolvedBranches()).containsOnlyKeys("broken_nest");
+        assertThat(result.unresolvedBranches().get("broken_nest")).singleElement().satisfies(diagnostic -> {
+            assertThat(diagnostic.kind()).isEqualTo(NodeModelDerivation.DiagnosticKind.UNRESOLVED_PRODUCER);
+            assertThat(diagnostic.reference()).isEqualTo("missing_root");
+        });
+    }
+
     private static NodeModelDerivation.Result derive(PipelineResource graph, List<NodeModelDerivation.SourceNode> sources) {
         return NodeModelDerivation.derive(graph, sources, Set.copyOf(graph.sourceIds()), Map.of(), false);
     }

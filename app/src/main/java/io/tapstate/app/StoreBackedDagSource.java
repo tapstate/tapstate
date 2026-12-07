@@ -2026,7 +2026,7 @@ final class StoreBackedDagSource implements DagSource {
             Map<String, SourceVertex> vertices, Function<SourceVertex, NodeColumns> sourceColumns) {
         return vertices.entrySet().stream().map(entry -> {
             SourceVertex vertex = entry.getValue();
-            return new NodeModelDerivation.SourceNode(entry.getKey(), vertex.sourceId(), vertex.sourceId(),
+            return new NodeModelDerivation.SourceNode(entry.getKey(), vertex.sourceId(), vertex.artifactId(),
                     vertex.table(), vertex.stream(), sourceColumns.apply(vertex));
         }).toList();
     }
@@ -3987,13 +3987,17 @@ final class StoreBackedDagSource implements DagSource {
                 NestTable resolved = resolve.apply(ref);
                 NestTable existing = byAlias.putIfAbsent(alias, resolved);
                 if (existing != null && !existing.name().equals(resolved.name())) {
-                    throw new IllegalStateException("alias '" + alias + "' names table '" + existing.name()
+                    throw new NestAliasConflictException("alias '" + alias + "' names table '" + existing.name()
                             + "' on one nest step and '" + resolved.name() + "' on another; a nest binding "
                             + "answers per alias, so the two cannot both be resolved");
                 }
             });
         }
         return byAlias;
+    }
+
+    static final class NestAliasConflictException extends IllegalStateException {
+        NestAliasConflictException(String message) { super(message); }
     }
 
     /**
