@@ -162,6 +162,27 @@ class AggregateStepRulesTest {
     }
 
     @Test
+    @DisplayName("a filter downstream of the step is refused because aggregate output updates carry no before image")
+    void aFilterDownstreamOfTheStepIsRefused() {
+        assertThatThrownBy(() -> Workspace.of(batch("""
+                  - id: by_region
+                    from: [ orders ]
+                    type: aggregate
+                    key: [ id ]
+                    groupBy: { region: $region }
+                    fields: { order_count: { count: true } }
+                  - { id: enriched, from: [ by_region ], type: map, fields: { label: $region } }
+                  - { id: big_only, from: [ enriched ], type: filter, expr: "after.order_count > 1" }
+                """)))
+                .isInstanceOfSatisfying(DslException.class, error -> {
+                    assertThat(error.code()).isEqualTo(DslError.COMPOSITION);
+                    assertThat(error.path()).isEqualTo("transforms[2].from");
+                    assertThat(String.valueOf(error.args().get("detail")))
+                            .contains("big_only", "by_region");
+                });
+    }
+
+    @Test
     @DisplayName("a source table, and a map or union over source tables, are inputs the step accepts")
     void statelessInputsAreAccepted() {
         assertThatCode(() -> Workspace.of(batch("""
