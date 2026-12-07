@@ -272,6 +272,9 @@ public final class HostedMcpOperations implements HostedMcpAccess {
 
     private SourceInput buildUpdatedSourceInput(String id, Map<String, Object> args, SourceView current,
             HostedMcpSourceProfile profile, List<SourceTableDraft> requestedTables) {
+        if (current.mode() != null && !SNAPSHOT.equals(current.mode())) {
+            throw malformed("hosted source updates support snapshot Sources only");
+        }
         String connector;
         Map<String, Object> config;
         List<String> clearSecrets;
@@ -282,9 +285,6 @@ public final class HostedMcpOperations implements HostedMcpAccess {
                     ? secretsMissingFromProfile(current.configuredSecrets(), config)
                     : List.of();
         } else {
-            if (current.mode() != null && !SNAPSHOT.equals(current.mode())) {
-                throw malformed("hosted source updates support snapshot Sources only");
-            }
             connector = current.connector();
             config = current.config();
             clearSecrets = List.of();

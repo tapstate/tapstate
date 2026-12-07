@@ -273,6 +273,26 @@ class HostedMcpDraftAuthoringIT {
                         .extracting(ControlPlane.StoredArtifact::contentHash)
                         .isEqualTo(publishedHash);
 
+                String publishedEtag = "\"2:2:" + publishedHash + "\"";
+                var postPublishRevalidate = http.send(conditionalProbe, HttpResponse.BodyHandlers.ofString());
+                assertThat(postPublishRevalidate.statusCode()).as(postPublishRevalidate.body()).isEqualTo(200);
+                assertThat(postPublishRevalidate.headers().firstValue("ETag")).contains(publishedEtag);
+                @SuppressWarnings("unchecked")
+                Map<String, Object> refreshedDraft = (Map<String, Object>) JsonReader.parse(postPublishRevalidate.body());
+                assertThat(((Number) refreshedDraft.get("publishedDraftRevision")).longValue()).isEqualTo(2L);
+                assertThat(refreshedDraft).containsEntry("publishedArtifactHash", publishedHash);
+
+                var postPublishNotModified = http.send(
+                        HttpRequest.newBuilder(server.baseUrl().resolve("/api/pipelines/orders_sync/draft"))
+                                .timeout(Duration.ofSeconds(15))
+                                .header("Cookie", cookie)
+                                .header("Origin", server.baseUrl().toString())
+                                .header("If-None-Match", publishedEtag)
+                                .GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+                assertThat(postPublishNotModified.statusCode()).as(postPublishNotModified.body()).isEqualTo(304);
+                assertThat(postPublishNotModified.headers().firstValue("ETag")).contains(publishedEtag);
+
                 var listProbe = HttpRequest.newBuilder(server.baseUrl().resolve("/api/pipelines"))
                         .timeout(Duration.ofSeconds(15))
                         .header("Cookie", cookie)

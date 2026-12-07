@@ -686,6 +686,10 @@ class HostedMcpAuthoringTest {
         assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
                 Map.of("id", "cdc_existing", "expectedContentHash", cdcHash, "description", "blocked"),
                 ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
+                Map.of("id", "cdc_existing", "expectedContentHash", cdcHash, "profileId", "pilot-mysql"),
+                ControlError.MALFORMED_REQUEST);
+        assertThat(CanonicalHash.of(artifacts.get("cdc_existing").orElseThrow())).isEqualTo(cdcHash);
     }
 
     private static void assertRefused(HostedMcpAccess access, HostedMcpCredentialVerifier.VerifiedRequest request,

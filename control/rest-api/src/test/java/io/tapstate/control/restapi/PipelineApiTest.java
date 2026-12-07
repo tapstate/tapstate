@@ -486,10 +486,43 @@ class PipelineApiTest {
         assertThat(context.getBean(PipelineCatalogService.class).find("draft-p1").orElseThrow().hasArtifact())
                 .isTrue();
 
+        String publishedHash = String.valueOf(published.getBody().get("artifactHash"));
+        String publishedEtag = "\"2:2:" + publishedHash + "\"";
+        ResponseEntity<Map> postPublishRevalidated = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"2\"")
+                .retrieve().toEntity(Map.class);
+        assertThat(postPublishRevalidated.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(postPublishRevalidated.getHeaders().getETag()).isEqualTo(publishedEtag);
+        assertThat(postPublishRevalidated.getBody())
+                .containsEntry("revision", 2)
+                .containsEntry("publishedDraftRevision", 2)
+                .containsEntry("publishedArtifactHash", publishedHash)
+                .containsEntry("baseArtifactHash", publishedHash);
+
+        ResponseEntity<Void> postPublishUnchanged = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, publishedEtag)
+                .retrieve().toBodilessEntity();
+        assertThat(postPublishUnchanged.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+        assertThat(postPublishUnchanged.getHeaders().getETag()).isEqualTo(publishedEtag);
+
+        int emptyMarkerStatus = client().method(HttpMethod.DELETE).uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_MATCH, "\"2::\"")
+                .exchange((req, res) -> res.getStatusCode().value());
+        assertThat(emptyMarkerStatus).isEqualTo(428);
+
+        int staleMarkerStatus = client().method(HttpMethod.DELETE).uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_MATCH, "\"2:1:" + publishedHash + "\"")
+                .exchange((req, res) -> res.getStatusCode().value());
+        assertThat(staleMarkerStatus).isEqualTo(412);
+
         ResponseEntity<Void> deleted = client().method(HttpMethod.DELETE)
                 .uri("/api/pipelines/draft-p1/draft")
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
-                .header(HttpHeaders.IF_MATCH, "\"2\"")
+                .header(HttpHeaders.IF_MATCH, publishedEtag)
                 .retrieve().toBodilessEntity();
         assertThat(deleted.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
         assertThat(context.getBean(FakePipelineDraftStore.class).get("draft-p1")).isEmpty();

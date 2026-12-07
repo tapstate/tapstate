@@ -68,11 +68,14 @@ class PipelineDraftController {
             @RequestHeader(name = HttpHeaders.IF_NONE_MATCH, required = false) String ifNoneMatch) {
         if (ifNoneMatch != null && !ifNoneMatch.isBlank()) {
             var summary = service().findSummary(id);
-            if (summary.isPresent() && etagMatches(ifNoneMatch, summary.orElseThrow().revision())) {
-                return ResponseEntity.status(HttpStatus.NOT_MODIFIED)
-                        .cacheControl(CacheControl.noStore().noTransform())
-                        .eTag(etag(summary.orElseThrow().revision()))
-                        .build();
+            if (summary.isPresent()) {
+                String currentEtag = DraftEntityTag.format(summary.orElseThrow());
+                if (etagMatches(ifNoneMatch, currentEtag)) {
+                    return ResponseEntity.status(HttpStatus.NOT_MODIFIED)
+                            .cacheControl(CacheControl.noStore().noTransform())
+                            .eTag(currentEtag)
+                            .build();
+                }
             }
         }
         PipelineDraft draft = service().find(id).orElseThrow(() -> error(PipelineDraftError.NOT_FOUND, id));
@@ -90,7 +93,7 @@ class PipelineDraftController {
         PipelineDraft created = service().find(id).orElseThrow(() -> error(PipelineDraftError.NOT_FOUND, id));
         URI location = UriComponentsBuilder.fromPath("/api/pipelines/{id}/draft")
                 .buildAndExpand(id).encode().toUri();
-        return ConditionalHttpHeaders.created(location, etag(created.revision()),
+        return ConditionalHttpHeaders.created(location, DraftEntityTag.format(created),
                 PipelineDraftJson.write(json, created));
     }
 
@@ -175,11 +178,11 @@ class PipelineDraftController {
                 AuthenticatedCaller.subject(), id, expected, (String) hash);
         refuse(outcome, id);
         PipelineDraft rebased = service().find(id).orElseThrow(() -> error(PipelineDraftError.NOT_FOUND, id));
-        return ConditionalHttpHeaders.ok(etag(rebased.revision()), PipelineDraftJson.write(json, rebased));
+        return ConditionalHttpHeaders.ok(DraftEntityTag.format(rebased), PipelineDraftJson.write(json, rebased));
     }
 
     private ResponseEntity<Map<String, Object>> response(PipelineDraft draft) {
-        return ConditionalHttpHeaders.ok(etag(draft.revision()), PipelineDraftJson.write(json, draft));
+        return ConditionalHttpHeaders.ok(DraftEntityTag.format(draft), PipelineDraftJson.write(json, draft));
     }
 
     private static Map<String, Object> summaryJson(PipelineDraftSummary draft) {
@@ -220,15 +223,15 @@ class PipelineDraftController {
                 .orElseThrow(() -> error(PipelineDraftError.NOT_FOUND, id));
     }
 
-    private static long expectedRevision(String id, String ifMatch) {
-        if (ifMatch == null || !ifMatch.matches("\"[1-9][0-9]*\"")) {
-            throw error(PipelineDraftError.PRECONDITION_REQUIRED, id);
+    private long expectedRevision(String id, String ifMatch) {
+        DraftEntityTag.Parsed parsed = DraftEntityTag.parsePrecondition(id, ifMatch);
+        if (parsed.composite()) {
+            var summary = service().findSummary(id);
+            if (summary.isPresent() && !ifMatch.equals(DraftEntityTag.format(summary.orElseThrow()))) {
+                throw error(PipelineDraftError.REVISION_CONFLICT, id);
+            }
         }
-        try {
-            return Long.parseLong(ifMatch.substring(1, ifMatch.length() - 1));
-        } catch (NumberFormatException error) {
-            throw error(PipelineDraftError.PRECONDITION_REQUIRED, id);
-        }
+        return parsed.revision();
     }
 
     private static long number(Object value, String field) {
@@ -248,12 +251,7 @@ class PipelineDraftController {
         }
     }
 
-    private static String etag(long revision) {
-        return "\"" + revision + "\"";
-    }
-
-    private static boolean etagMatches(String header, long revision) {
-        String expected = etag(revision);
+    private static boolean etagMatches(String header, String expected) {
         for (String candidate : splitEntityTags(header)) {
             if ("*".equals(candidate) || expected.equals(candidate) || ("W/" + expected).equals(candidate)) {
                 return true;
