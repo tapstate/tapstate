@@ -251,15 +251,16 @@ public final class HostedMcpOperations implements HostedMcpAccess {
             throw malformed("hosted source updates support snapshot mode only");
         }
         List<SourceTableDraft> requestedTables = args.containsKey(TABLES) ? parseTables(args.get(TABLES)) : null;
-
-        SourceView current = sources.get(id);
-        if (!expectedContentHash.equals(current.contentHash())) {
-            throw new TapstateException(SourceError.VERSION_CONFLICT, Map.of("id", id), null);
-        }
-        SourceInput input = buildUpdatedSourceInput(id, args, current, profileId, requestedTables);
+        HostedMcpSourceProfile profile = profileId == null ? null : profiles.find(profileId)
+                .orElseThrow(() -> malformed("unknown hosted source profile"));
 
         enforceWriteDeadline(request);
         try {
+            SourceView current = sources.get(id);
+            if (!expectedContentHash.equals(current.contentHash())) {
+                throw new TapstateException(SourceError.VERSION_CONFLICT, Map.of("id", id), null);
+            }
+            SourceInput input = buildUpdatedSourceInput(id, args, current, profile, requestedTables);
             SourceView updated = sources.replace(request.subject(), id, expectedContentHash, input);
             auditLog(request, ControlOperations.SOURCE_UPDATE, updated.id(), "updated");
             return sourceMutationBody(updated, profileId, request.callId());
@@ -270,13 +271,11 @@ public final class HostedMcpOperations implements HostedMcpAccess {
     }
 
     private SourceInput buildUpdatedSourceInput(String id, Map<String, Object> args, SourceView current,
-            String profileId, List<SourceTableDraft> requestedTables) {
+            HostedMcpSourceProfile profile, List<SourceTableDraft> requestedTables) {
         String connector;
         Map<String, Object> config;
         List<String> clearSecrets;
-        if (profileId != null) {
-            HostedMcpSourceProfile profile = profiles.find(profileId)
-                    .orElseThrow(() -> malformed("unknown hosted source profile"));
+        if (profile != null) {
             connector = profile.connector();
             config = profile.config();
             clearSecrets = connector.equals(current.connector())

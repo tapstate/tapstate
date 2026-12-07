@@ -200,18 +200,6 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         return active.get() ? Optional.ofNullable(availability) : Optional.empty();
     }
 
-    Object hostedMcpRead(String subject, String clusterId, io.tapstate.control.core.Operation operation,
-            int offset, int limit) {
-        if (!available()) throw StorageRuntime.unavailable();
-        original.requireBusiness();
-        return new io.tapstate.hostedmcp.HostedMcpReads(
-                context.getBean(io.tapstate.control.core.SourceProjectionService.class),
-                context.getBean(io.tapstate.control.core.PipelineViewService.class),
-                context.getBean(io.tapstate.control.core.PipelineDraftService.class),
-                context.getBean(io.tapstate.control.core.AuditGate.class))
-                .execute(subject, clusterId, operation, offset, limit);
-    }
-
     Object hostedMcpCall(io.tapstate.hostedmcp.HostedMcpCredentialVerifier.VerifiedRequest request,
             io.tapstate.control.core.Operation operation, java.util.Map<String, Object> arguments,
             io.tapstate.hostedmcp.HostedMcpSourceProfiles profiles, java.time.Clock clock) {

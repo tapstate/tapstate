@@ -647,11 +647,19 @@ class HostedMcpAuthoringTest {
         var readReq = new HostedMcpCredentialVerifier.VerifiedRequest(
                 "user-a", "org-a", CLUSTER_A, "call-src-read",
                 java.util.Set.of("workload:read"), clock.instant().plusSeconds(20));
+        var expiredWriteReq = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user-a", "org-a", CLUSTER_A, "call-src-expired",
+                java.util.Set.of("workload:read", "workload:write"), clock.instant());
 
+        assertRefused(directAccess, expiredWriteReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
+                Map.of("id", "missing_src", "expectedContentHash", "abc"), ControlError.UNAUTHENTICATED);
         assertRefused(directAccess, readReq, io.tapstate.control.core.ControlOperations.SOURCE_GET,
                 Map.of("id", "missing_src"), SourceError.NOT_FOUND);
         assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
                 Map.of("id", "missing_src", "expectedContentHash", "abc"), SourceError.NOT_FOUND);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
+                Map.of("id", "s", "expectedContentHash", "abc", "profileId", "missing-profile"),
+                ControlError.MALFORMED_REQUEST);
         assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
                 Map.of("id", "s", "expectedContentHash", "abc", "mode", "cdc"),
                 ControlError.MALFORMED_REQUEST);
