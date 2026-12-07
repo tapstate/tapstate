@@ -118,20 +118,23 @@ final class DraftModelInputs implements ArtifactStore {
         model.put("table", table.name());
         // Nest describes embedded output properties which the physical root table does not declare.
         var fields = new LinkedHashMap<String, TargetField>();
-        table.fields().stream().filter(field -> evidence.scripts().isEmpty() || evidence.fields().containsKey(field.name()))
-                .forEach(field -> {
-                    if (!evidence.scripts().isEmpty()) {
-                        var proved = evidence.fields().get(field.name());
-                        boolean keySurvived = !field.primaryKey() || evidence.identities().stream().anyMatch(key ->
-                                key.unavailable() == null
-                                        && key.outputNames().stream().anyMatch(names -> names.contains(field.name())));
-                        if (proved != null && (proved.type() != field.inferredType() || !keySurvived)) {
-                            fields.put(field.name(), new TargetField(field.name(), null, false, proved.type()));
-                            return;
-                        }
-                    }
-                    fields.put(field.name(), field);
-                });
+        for (var field : table.fields()) {
+            if (!evidence.scripts().isEmpty() && !evidence.fields().containsKey(field.name())) continue;
+            var ev = evidence.fields().get(field.name());
+            boolean typeMismatch = ev != null && (evidence.scripts().isEmpty()
+                    ? field.inferredType() != null && field.inferredType() != ev.type()
+                    : field.inferredType() != ev.type());
+            boolean lostPrimaryKey = field.primaryKey() && ev != null
+                    && (ev.presence() == NodeModelEvidence.Presence.CONDITIONAL
+                    || (!evidence.scripts().isEmpty() && evidence.identities().stream().noneMatch(key ->
+                            key.unavailable() == null
+                                    && key.outputNames().stream().anyMatch(names -> names.contains(field.name())))));
+            if (typeMismatch || lostPrimaryKey) {
+                fields.put(field.name(), new TargetField(field.name(), null, false, ev.type()));
+            } else {
+                fields.put(field.name(), field);
+            }
+        }
         evidence.fields().forEach((name, field) -> fields.computeIfAbsent(name,
                 ignored -> new TargetField(name, null, false, field.type())));
         model.put("fields", fields.values());

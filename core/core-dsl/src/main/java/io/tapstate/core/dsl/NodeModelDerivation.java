@@ -528,18 +528,18 @@ public final class NodeModelDerivation {
                     if (!resolved.diagnostics().isEmpty()) unresolved.put(step.id(), resolved.diagnostics());
                     continue;
                 }
-                unresolved.remove(step.id());
-                resolvedInputs.put(step.id(), evidence != null && !evidence.keepRecordedShapes
-                        ? resolved.provenInputs() : resolved.inputs());
-                JoinPlan join = compiledJoins.get(step.id());
-                // The publication pass also asks for join inputs before it has compiled plans.
-                if (step.body() instanceof TransformBody.Join && join == null) continue;
                 if (step.body() instanceof TransformBody.Nest nest
                         && !resolved.inputs().containsKey(nest.root().from())) {
                     unresolved.put(step.id(), List.of(diagnostic(step.id(), nest.root().from(),
                             DiagnosticKind.UNRESOLVED_PRODUCER, "nest root is not among the resolved inputs", step.id(), null)));
                     continue;
                 }
+                unresolved.remove(step.id());
+                resolvedInputs.put(step.id(), evidence != null && !evidence.keepRecordedShapes
+                        ? resolved.provenInputs() : resolved.inputs());
+                JoinPlan join = compiledJoins.get(step.id());
+                // The publication pass also asks for join inputs before it has compiled plans.
+                if (step.body() instanceof TransformBody.Join && join == null) continue;
                 NodeColumns authored = evidence == null ? NodeColumns.of(step.id(), step.body(), resolved.inputs(), join)
                         : evidence.step(step, resolved, join);
                 boolean inherited = !authored.known();
@@ -957,6 +957,8 @@ public final class NodeModelDerivation {
         for (SourceNode vertex : vertices.values()) {
             if (pattern.matcher(vertex.table()).matches()
                     || pattern.matcher(vertex.key()).matches()
+                    || pattern.matcher(vertex.binding()).matches()
+                    || pattern.matcher(vertex.binding() + "." + vertex.table()).matches()
                     || pattern.matcher(vertex.sourceId()).matches()
                     || pattern.matcher(vertex.sourceId() + "." + vertex.table()).matches()) {
                 matches.add(vertex.key());

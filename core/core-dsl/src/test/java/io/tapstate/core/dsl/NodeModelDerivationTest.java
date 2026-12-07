@@ -515,6 +515,248 @@ class NodeModelDerivationTest {
         }
     }
 
+    @Test
+    void regexUpstreamsMatchBindingWhenDistinctFromSourceId() {
+        var graph = pipeline(List.of(SourceRef.of("pg_main", true, Map.of(), "crm")), List.of(
+                Step.inline("by_binding_only", FromClause.list(FromRef.regex("crm")), new TransformBody.Filter("true"), null),
+                Step.inline("by_binding_table", FromClause.list(FromRef.regex("crm\\..*")), new TransformBody.Filter("true"), null)));
+        var aliased = new NodeModelDerivation.SourceNode("crm", "crm", "pg_main", "orders", "crm.orders",
+                NodeColumns.known(Map.of("id", "INT64 NOT NULL")));
+        var result = NodeModelDerivation.derive(graph, List.of(aliased), Set.of("pg_main", "crm"), Map.of(), false);
+
+        assertThat(result.resolutionFailures()).isEmpty();
+        assertThat(result.unresolvedBranches()).isEmpty();
+        assertThat(result.models().get("by_binding_only").columns()).containsOnlyKeys("id");
+        assertThat(result.models().get("by_binding_table").columns()).containsOnlyKeys("id");
+    }
+
+    @Test
+    void unresolvedNestRootIsNotRecordedInResolvedInputs() {
+        var nest = Step.inline("broken_nest", FromClause.aliases(Map.of("other", FromRef.literal("ready.orders"))),
+                new TransformBody.Nest(null, null, new NestRoot("missing_root", List.of("id"), null, null, List.of())), null);
+        var graph = pipeline(List.of(SourceRef.bare("ready")), List.of(nest));
+        var result = derive(graph, List.of(source("ready", "ready", "orders", Map.of("id", "INT64 NOT NULL"))));
+
+        assertThat(result.models()).doesNotContainKey("broken_nest");
+        assertThat(result.resolvedInputs()).doesNotContainKey("broken_nest");
+        assertThat(result.unresolvedBranches()).containsOnlyKeys("broken_nest");
+        assertThat(result.unresolvedBranches().get("broken_nest")).singleElement().satisfies(diagnostic -> {
+            assertThat(diagnostic.kind()).isEqualTo(NodeModelDerivation.DiagnosticKind.UNRESOLVED_PRODUCER);
+            assertThat(diagnostic.reference()).isEqualTo("missing_root");
+        });
+    }
+
+    @Test
+    void renamingAnUndeclaredFieldOntoAPrimaryKeyDropsKeyProofAndOrigin() {
+        var orders = source("db", "db", "orders", Map.of("id", "INT64 NOT NULL", "status", "STRING NULL"));
+        var primary = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var graph = pipeline(List.of(SourceRef.bare("db")), List.of(
+                step("overwrite", new TransformBody.MapProjection(Map.of("id", FieldRule.rename("legacy_id"))), "db")));
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(orders), Set.of("db"), Map.of(), false,
+                Map.of("db", List.of(primary)));
+        var output = result.outputs().get("overwrite");
+
+        assertThat(output.fields().get("id")).isEqualTo(new NodeModelEvidence.Field(
+                TapstateType.UNKNOWN, NodeModelEvidence.Nullability.UNKNOWN, NodeModelEvidence.Presence.REQUIRED, null));
+        assertThat(output.identities()).singleElement().satisfies(key -> {
+            assertThat(key.unavailable()).isEqualTo(NodeModelEvidence.Reason.INCOMPLETE_COMPONENTS);
+            assertThat(key.matches(List.of("id"))).isFalse();
+        });
+    }
+
+    @Test
+    void swapAndChainedRenamesWithNonRequiredFieldsPreserveExactTypePresenceAndOrigin() {
+        var orders = source("db", "db", "orders", Map.of("a", "INT64 NULL", "b", "STRING NULL"));
+        var primary = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("a"), true);
+        var graph = pipeline(List.of(SourceRef.bare("db")), List.of(
+                step("swap", new TransformBody.MapProjection(Map.of("a", FieldRule.rename("b"), "b", FieldRule.rename("a"))), "db"),
+                step("chain", new TransformBody.MapProjection(Map.of("a", FieldRule.rename("b"), "c", FieldRule.rename("a"))), "db")));
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(orders), Set.of("db"), Map.of(), false,
+                Map.of("db", List.of(primary)));
+
+        var swapped = result.outputs().get("swap");
+        assertThat(swapped.fields().get("a")).isEqualTo(new NodeModelEvidence.Field(
+                TapstateType.STRING, NodeModelEvidence.Nullability.UNKNOWN, NodeModelEvidence.Presence.UNKNOWN,
+                new NodeModelEvidence.Origin("db", "orders", "b")));
+        assertThat(swapped.fields().get("b").origin()).isEqualTo(new NodeModelEvidence.Origin("db", "orders", "a"));
+        assertThat(swapped.identities()).singleElement().satisfies(key -> assertThat(key.matches(List.of("b"))).isTrue());
+
+        var chained = result.outputs().get("chain");
+        assertThat(chained.fields().get("a")).isEqualTo(new NodeModelEvidence.Field(
+                TapstateType.STRING, NodeModelEvidence.Nullability.UNKNOWN, NodeModelEvidence.Presence.UNKNOWN,
+                new NodeModelEvidence.Origin("db", "orders", "b")));
+        assertThat(chained.identities()).singleElement().satisfies(key -> assertThat(key.matches(List.of("c"))).isTrue());
+    }
+
+    @Test
+    void nestPreservesSecondaryUniqueKeysPermutedRootKeysAndSoleAvailableUniqueKey() {
+        var root = source("orders", "sales", "orders", Map.of(
+                "tenant", "STRING NULL", "id", "INT64 NULL", "order_no", "STRING NULL", "email", "STRING NULL"));
+        var child = source("lines", "sales", "lines", Map.of("id", "INT64 NULL", "order_id", "INT64 NULL"));
+        var pk = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("tenant", "id"), true);
+        var secondary = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, List.of("order_no"), true, true);
+        var nullable = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, List.of("email"), true, false);
+        var linePk = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var embed = new io.tapstate.core.model.Embed("child", Map.of("id", "order_id"), io.tapstate.core.model.EmbedAs.ARRAY,
+                "items", List.of("id"), null, null, null, List.of());
+        var from = FromClause.aliases(Map.of("parent", FromRef.literal("orders"), "child", FromRef.literal("lines")));
+
+        var permuted = Step.inline("permuted", from, new TransformBody.Nest(null, null,
+                new NestRoot("parent", List.of("id", "tenant"), null, null, List.of(embed))), null);
+        var bySecondary = Step.inline("by_secondary", from, new TransformBody.Nest(null, null,
+                new NestRoot("parent", List.of("order_no"), null, null, List.of(embed))), null);
+        var omitted = Step.inline("omitted", from, new TransformBody.Nest(null, null,
+                new NestRoot("parent", null, null, null, List.of(embed))), null);
+        var graph = pipeline(List.of(SourceRef.bare("orders"), SourceRef.bare("lines")), List.of(permuted, bySecondary, omitted));
+
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(root, child), Set.of("orders", "lines"), Map.of(), false,
+                Map.of("orders", List.of(pk, secondary, nullable), "lines", List.of(linePk)));
+        for (String name : List.of("permuted", "by_secondary")) {
+            var model = result.outputs().get(name);
+            assertThat(model.uncertainty()).isNull();
+            assertThat(model.identities()).hasSize(3);
+            assertThat(model.identities().get(0).matches(List.of("tenant", "id"))).isTrue();
+            assertThat(model.identities().get(1).matches(List.of("order_no"))).isTrue();
+            assertThat(model.identities().get(2).unavailable()).isEqualTo(NodeModelEvidence.Reason.NULLABILITY_UNPROVEN);
+        }
+
+        // PK-less root with one verified unique key and one unverified unique key still resolves the verified key.
+        var unverified = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, List.of("email"), false, false);
+        var pkLess = NodeModelDerivation.deriveWithEvidence(
+                pipeline(List.of(SourceRef.bare("orders"), SourceRef.bare("lines")), List.of(omitted)),
+                List.of(root, child), Set.of("orders", "lines"), Map.of(), false,
+                Map.of("orders", List.of(secondary, unverified), "lines", List.of(linePk)));
+        var pkLessModel = pkLess.outputs().get("omitted");
+        assertThat(pkLessModel.uncertainty()).isNull();
+        assertThat(pkLessModel.identities()).hasSize(2);
+        assertThat(pkLessModel.identities().get(0).matches(List.of("order_no"))).isTrue();
+        assertThat(pkLessModel.identities().get(1).unavailable()).isEqualTo(NodeModelEvidence.Reason.PARTIAL_OR_UNVERIFIED_INDEX);
+    }
+
+    @Test
+    void unionPreservesNestEmbeddedFieldsConditionalPresenceAndNonNullNullability() {
+        var rootA = source("orders_a", "sales", "orders_a", Map.of("id", "INT64 NULL"));
+        var rootB = source("orders_b", "sales", "orders_b", Map.of("id", "INT64 NULL", "tag", "STRING NOT NULL"));
+        var lines = source("lines", "sales", "lines", Map.of("id", "INT64 NULL", "order_id", "INT64 NULL"));
+        var extra = source("extra", "sales", "extra", Map.of("order_id", "INT64 NULL", "tag", "STRING NOT NULL"));
+        var pk = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var fkPk = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("order_id"), true);
+        var arrayEmbed = new io.tapstate.core.model.Embed("child", Map.of("id", "order_id"), io.tapstate.core.model.EmbedAs.ARRAY,
+                "items", List.of("id"), null, null, null, List.of());
+        var flatEmbed = new io.tapstate.core.model.Embed("ext", Map.of("id", "order_id"), io.tapstate.core.model.EmbedAs.FLAT,
+                null, null, null, null, List.of());
+
+        var nestA = Step.inline("nest_a", FromClause.aliases(Map.of("p", FromRef.literal("orders_a"),
+                "child", FromRef.literal("lines"), "ext", FromRef.literal("extra"))),
+                new TransformBody.Nest(null, null, new NestRoot("p", List.of("id"), null, null, List.of(arrayEmbed, flatEmbed))), null);
+        var nestB = Step.inline("nest_b", FromClause.aliases(Map.of("p", FromRef.literal("orders_b"),
+                "child", FromRef.literal("lines"))),
+                new TransformBody.Nest(null, null, new NestRoot("p", List.of("id"), null, null, List.of(arrayEmbed))), null);
+        var union = step("merged", new TransformBody.Union(), "nest_a", "nest_b");
+        var graph = pipeline(List.of(SourceRef.bare("orders_a"), SourceRef.bare("orders_b"),
+                SourceRef.bare("lines"), SourceRef.bare("extra")), List.of(nestA, nestB, union));
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(rootA, rootB, lines, extra),
+                Set.of("orders_a", "orders_b", "lines", "extra"), Map.of(), false,
+                Map.of("orders_a", List.of(pk), "orders_b", List.of(pk), "lines", List.of(pk), "extra", List.of(fkPk)));
+        var merged = result.outputs().get("merged");
+
+        assertThat(merged.fields().get("items")).isEqualTo(new NodeModelEvidence.Field(
+                TapstateType.ARRAY, NodeModelEvidence.Nullability.NON_NULL, NodeModelEvidence.Presence.REQUIRED, null));
+        assertThat(merged.fields().get("tag").presence()).isEqualTo(NodeModelEvidence.Presence.CONDITIONAL);
+        assertThat(merged.fields().get("tag").nullability()).isEqualTo(NodeModelEvidence.Nullability.NON_NULL);
+        assertThat(merged.fields().get("id").presence()).isEqualTo(NodeModelEvidence.Presence.REQUIRED);
+        assertThat(merged.fields().get("id").nullability()).isEqualTo(NodeModelEvidence.Nullability.NON_NULL);
+    }
+
+    @Test
+    void inlineViewPassesThroughFieldEvidenceAndCandidateKeys() {
+        var orders = source("db", "db", "orders", Map.of("id", "INT64 NOT NULL", "total", "DECIMAL NULL"));
+        var pk = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var view = new io.tapstate.core.model.ViewBlock.Inline("orders_view", FromRef.literal("db"), "id", null, null);
+        var graph = new PipelineResource("p", null, List.of(SourceRef.bare("db")), List.of(), view, null, null, null);
+
+        var result = NodeModelDerivation.deriveWithEvidence(graph, List.of(orders), Set.of("db"), Map.of(), false,
+                Map.of("db", List.of(pk)));
+        var viewEvidence = result.outputs().get("orders_view");
+        assertThat(viewEvidence.uncertainty()).isNull();
+        assertThat(viewEvidence.fields().get("id").origin()).isEqualTo(new NodeModelEvidence.Origin("db", "orders", "id"));
+        assertThat(viewEvidence.identities()).singleElement().satisfies(key -> assertThat(key.matches(List.of("id"))).isTrue());
+
+        var origin = new NodeModelDerivation.StreamOutput(orders.model(), NodeModelEvidence.source(orders, List.of(pk)));
+        var streamed = NodeModelDerivation.prepareEvidenceStreams(graph, List.of(orders), Set.of("db"))
+                .inputs(orders.stream(), origin, FromClause.list(FromRef.literal("orders_view"))).merged();
+        assertThat(streamed.evidence()).isEqualTo(viewEvidence);
+    }
+
+    @Test
+    void sqlJoinPreservesNonNullFactNullabilityEvenWhenCarrierCoerces() {
+        String sql = "SELECT f.id AS row_id, d.id AS dim_id FROM f LEFT JOIN d ON f.id = d.id";
+        var schema = List.of(new SourceColumn("id", TapstateType.INT64, true));
+        var compiled = SqlFrontEnd.derive(sql, List.of(new SourceTable("f", schema), new SourceTable("d", schema)));
+        var join = Step.inline("joined", FromClause.aliases(Map.of("f", FromRef.literal("fact"),
+                "d", FromRef.literal("dim"))), new TransformBody.Join(JoinEngine.BUILTIN, sql), null);
+        var graph = pipeline(List.of(SourceRef.bare("fact"), SourceRef.bare("dim")), List.of(join));
+        var fact = source("fact", "sales", "orders", Map.of("id", "INT64 NULL"));
+        var dim = source("dim", "sales", "customers", Map.of("id", "INT64 NULL"));
+        var pk = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+
+        var joined = NodeModelDerivation.deriveWithEvidence(graph, List.of(fact, dim), Set.of("fact", "dim"),
+                Map.of("joined", compiled), false, Map.of("fact", List.of(pk), "dim", List.of(pk))).outputs().get("joined");
+
+        assertThat(joined.fields().get("row_id").nullability()).isEqualTo(NodeModelEvidence.Nullability.NON_NULL);
+        assertThat(joined.fields().get("row_id").origin()).isNull();
+        assertThat(joined.fields().get("dim_id").nullability()).isEqualTo(NodeModelEvidence.Nullability.MAY_BE_NULL);
+        assertThat(joined.identities()).singleElement()
+                .satisfies(key -> assertThat(key.unavailable()).isEqualTo(NodeModelEvidence.Reason.INCOMPLETE_COMPONENTS));
+    }
+
+    @Test
+    void nestEmbeddedFieldsDetectDottedPathOverlapWithoutFalsePrefixMatches() {
+        var root = source("orders", "sales", "orders", Map.of("a", "INT64 NULL", "account_id", "INT64 NULL"));
+        var child = source("details", "sales", "details", Map.of("a.b", "STRING NOT NULL", "account", "STRING NOT NULL"));
+        var pk = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("a"), true);
+        var flat = new io.tapstate.core.model.Embed("det", Map.of("a", "account_id"), io.tapstate.core.model.EmbedAs.FLAT,
+                null, null, null, null, List.of());
+        var nest = Step.inline("nested", FromClause.aliases(Map.of("p", FromRef.literal("orders"), "det", FromRef.literal("details"))),
+                new TransformBody.Nest(null, null, new NestRoot("p", List.of("a"), null, null, List.of(flat))), null);
+        var graph = pipeline(List.of(SourceRef.bare("orders"), SourceRef.bare("details")), List.of(nest));
+        var model = NodeModelDerivation.deriveWithEvidence(graph, List.of(root, child), Set.of("orders", "details"),
+                Map.of(), false, Map.of("orders", List.of(pk))).outputs().get("nested");
+
+        assertThat(model.uncertainty()).isEqualTo(NodeModelEvidence.Reason.PARTIAL_EMBED_MODEL);
+        assertThat(model.fields().get("a").type()).isEqualTo(TapstateType.UNKNOWN);
+        assertThat(model.fields().get("a.b").type()).isEqualTo(TapstateType.UNKNOWN);
+        assertThat(model.identities()).singleElement()
+                .satisfies(key -> assertThat(key.unavailable()).isEqualTo(NodeModelEvidence.Reason.INCOMPLETE_COMPONENTS));
+        assertThat(model.fields().get("account_id").type()).isEqualTo(TapstateType.INT64);
+        assertThat(model.fields().get("account").type()).isEqualTo(TapstateType.STRING);
+    }
+
+    @Test
+    void nestRollupDirectionIgnoresUnavailableParentIdentities() {
+        var orders = source("orders", "sales", "orders", Map.of("id", "INT64 NULL"));
+        var lines = source("lines", "sales", "lines", Map.of("line_id", "INT64 NULL", "order_id", "INT64 NULL"));
+        var fees = source("fees", "sales", "fees", Map.of("fee_id", "INT64 NULL", "line_id", "INT64 NULL", "amount", "INT64 NOT NULL"));
+        var orderPk = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id"), true);
+        var unverifiedLineKey = new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.UNIQUE_INDEX, List.of("line_id"), false, false);
+        var feeEmbed = new io.tapstate.core.model.Embed("f", Map.of("line_id", "line_id"), io.tapstate.core.model.EmbedAs.OBJECT,
+                "fee", null, null, null, List.of());
+        var lineEmbed = new io.tapstate.core.model.Embed("l", Map.of("id", "order_id"), io.tapstate.core.model.EmbedAs.ARRAY,
+                "lines", null, null, null, null, List.of(feeEmbed),
+                Map.of("fee_total", new io.tapstate.core.model.RollupField(
+                        null, null, "$fee.amount", null, null, null, null, null, null, null, null)));
+        var nest = Step.inline("nested", FromClause.aliases(Map.of(
+                "o", FromRef.literal("orders"), "l", FromRef.literal("lines"), "f", FromRef.literal("fees"))),
+                new TransformBody.Nest(null, null, new NestRoot("o", List.of("id"), null, null, List.of(lineEmbed))), null);
+        var graph = pipeline(List.of(SourceRef.bare("orders"), SourceRef.bare("lines"), SourceRef.bare("fees")), List.of(nest));
+        var model = NodeModelDerivation.deriveWithEvidence(graph, List.of(orders, lines, fees),
+                Set.of("orders", "lines", "fees"), Map.of(), false,
+                Map.of("orders", List.of(orderPk), "lines", List.of(unverifiedLineKey))).outputs().get("nested");
+
+        assertThat(model.uncertainty()).isEqualTo(NodeModelEvidence.Reason.PARTIAL_EMBED_MODEL);
+        assertThat(model.fields().get("fee_total").type()).isEqualTo(TapstateType.UNKNOWN);
+    }
+
     private static NodeModelDerivation.Result derive(PipelineResource graph, List<NodeModelDerivation.SourceNode> sources) {
         return NodeModelDerivation.derive(graph, sources, Set.copyOf(graph.sourceIds()), Map.of(), false);
     }
