@@ -224,6 +224,10 @@ class PipelineApiTest {
         ResponseEntity<Map> created = client().post().uri("/api/pipelines")
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
                 .contentType(MediaType.APPLICATION_JSON).body(input).retrieve().toEntity(Map.class);
+        assertThat(created.getHeaders().getCacheControl()).contains("no-store", "no-transform");
+        ResponseEntity<Map> loaded = client().get().uri("/api/pipelines/metadata_round_trip")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).retrieve().toEntity(Map.class);
+        assertThat(loaded.getHeaders().getCacheControl()).contains("no-store", "no-transform");
         Map<String, Object> echoedMetadata = new LinkedHashMap<>((Map<String, Object>) created.getBody().get("metadata"));
         echoedMetadata.put("description", "updated through the browser");
         input.put("metadata", echoedMetadata);
@@ -235,6 +239,7 @@ class PipelineApiTest {
                     return ResponseEntity.status(response.getStatusCode()).headers(response.getHeaders())
                             .body(response.bodyTo(Map.class));
                 });
+        assertThat(replaced.getHeaders().getCacheControl()).contains("no-store", "no-transform");
         assertThat((Map<String, Object>) replaced.getBody().get("metadata"))
                 .containsOnlyKeys("labels", "description");
         assertThat(((Map<?, ?>) replaced.getBody().get("metadata")).get("description"))
@@ -325,8 +330,15 @@ class PipelineApiTest {
 
         assertThat(created.getStatusCode()).isEqualTo(HttpStatus.CREATED);
         assertThat(created.getHeaders().getETag()).isEqualTo("\"1\"");
+        assertThat(created.getHeaders().getCacheControl()).contains("no-store", "no-transform");
         assertThat(created.getBody()).containsEntry("mode", "dag").containsEntry("revision", 1);
         assertThat(created.getBody().get("updatedBy")).isInstanceOf(String.class);
+
+        ResponseEntity<Map> fetched = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .retrieve().toEntity(Map.class);
+        assertThat(fetched.getHeaders().getETag()).isEqualTo("\"1\"");
+        assertThat(fetched.getHeaders().getCacheControl()).contains("no-store", "no-transform");
 
         ResponseEntity<Map> replaced = client().put().uri("/api/pipelines/draft-p1/draft")
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
@@ -334,6 +346,7 @@ class PipelineApiTest {
                 .contentType(MediaType.APPLICATION_JSON).body(draft).retrieve().toEntity(Map.class);
         assertThat(replaced.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(replaced.getHeaders().getETag()).isEqualTo("\"2\"");
+        assertThat(replaced.getHeaders().getCacheControl()).contains("no-store", "no-transform");
         assertThat(replaced.getBody()).containsEntry("revision", 2);
 
         String overlayDraft = """
