@@ -282,6 +282,22 @@ public final class PipelineDraftService {
         return validateAndPrepare(pipelineId, candidate);
     }
 
+    /** Reads the saved authoring revision once and applies the same candidate-mode and marker checks as preview. */
+    public PipelineDraft modelCandidate(String id, long revision, PipelineDraft candidate) {
+        var saved = find(id).orElseThrow(() -> new TapstateException(PipelineDraftError.NOT_FOUND, Map.of("id", id), null));
+        if (saved.revision() != revision || candidate != null && candidate.revision() != revision) {
+            throw new TapstateException(PipelineDraftError.REVISION_CONFLICT, Map.of("id", id), null);
+        }
+        if (candidate == null) return saved;
+        if (!id.equals(candidate.pipelineId()) || candidate.mode() != saved.mode()) {
+            throw new TapstateException(PipelineDraftError.MODE_CONFLICT, Map.of("id", id), null);
+        }
+        validateNewWizardMarkers(saved.wizard(), candidate.wizard());
+        return new PipelineDraft(id, saved.schemaVersion(), revision, saved.mode(), candidate.name(), candidate.description(),
+                candidate.graph(), candidate.wizard(), saved.baseArtifactHash(), saved.publishedDraftRevision(),
+                saved.publishedArtifactHash(), saved.createdAt(), saved.updatedAt(), saved.updatedBy());
+    }
+
     /** Compiles an editor candidate in memory without saving a draft revision. */
     public PipelineResource previewCandidate(String pipelineId, PipelineDraft candidate) {
         Objects.requireNonNull(candidate, "candidate");
