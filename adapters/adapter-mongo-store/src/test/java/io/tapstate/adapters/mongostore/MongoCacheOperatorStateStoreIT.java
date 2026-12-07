@@ -68,7 +68,7 @@ class MongoCacheOperatorStateStoreIT {
             var rows = new LinkedHashMap<String, byte[]>();
             for (int i = 0; i < 260; i++) rows.put("order-" + i, new byte[]{(byte) i});
             writer.saveAll(at.mapName(), rows);
-            String pending = "订单\0待移交";
+            String pending = "\u8ba2\u5355\0\u5f85\u79fb\u4ea4";
             writer.saveWithRelease(at.mapName(), pending, new byte[]{7}, new byte[]{8});
             rows.put(pending, new byte[]{7});
             var empty = f.writer(peer);
