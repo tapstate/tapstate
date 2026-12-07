@@ -157,6 +157,74 @@ class BoundedPipelinePreviewIT {
         }
     }
 
+    @Test
+    void previewsGroupedAggregateFromAStoredWizardDraft(@TempDir Path directory) throws Exception {
+        try (var storage = PreparedNativeStore.create(); ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            Path source = Files.createDirectory(directory.resolve("source"));
+            Files.writeString(source.resolve("orders.csv"), """
+                    id,region,amount,status,updated_at
+                    o1,APAC,100,paid,2026-01-01T10:00:00Z
+                    o2,APAC,250,shipped,2026-01-02T10:00:00Z
+                    o3,EU,80,paid,2026-01-01T12:00:00Z
+                    """);
+            control.discoverSchema(SOURCE_ID, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+            String sourceYaml = """
+                    version: tapstate/v1
+                    kind: source
+                    id: preview_source
+                    connector: e2e_file
+                    config: { uri: "%s" }
+                    mode: cdc
+                    tables: [ orders ]
+                    """.formatted(source);
+            Path target = source.resolve("preview-target");
+            control.apply(Map.of("source.tap.yml", sourceYaml, "target.tap.yml", targetYaml(target)));
+
+            var root = Map.of("id", "root", "sourceId", SOURCE_ID, "table", "orders",
+                    "key", List.of("id"), "preTransforms", List.of());
+            var aggregateStep = Map.of("id", "sales_by_region", "type", "aggregate", "fields", Map.of(
+                    "groupBy", Map.of("region", "$region"),
+                    "fields", Map.of(
+                            "order_count", Map.of("count", true),
+                            "revenue", Map.of("sum", "=int(after.amount)"),
+                            "latest_status", Map.of("last", Map.of("value", "$status", "by", "$updated_at")))));
+            var output = Map.of("kind", "source", "config", Map.of(
+                    "sourceId", "preview_target",
+                    "table", "sales_by_region",
+                    "syncId", "preview_sync",
+                    "writeMode", "upsert",
+                    "onFullLoad", "clear"));
+            var draft = Map.<String, Object>of("pipelineId", PIPELINE_ID, "mode", "wizard", "name", "Sales",
+                    "wizard", Map.of("root", root, "related", List.of(), "transforms", List.of(aggregateStep),
+                            "output", output));
+            control.createPipelineDraft(PIPELINE_ID, draft);
+
+            var preview = control.sourceRequest("POST", "/api/pipelines/" + PIPELINE_ID + "/draft:preview",
+                    null, null, 200);
+            String pipelineDsl = (String) ((Map<?, ?>) JsonReader.parse(preview.body())).get("dsl");
+            var events = control.preview(PIPELINE_ID, "preview_sync", 3, SAMPLE_ID + "-wizard-aggregate", List.of(
+                    new ControlPlane.PreviewDraft("pipeline.tap.yml", pipelineDsl)));
+
+            assertThat(events).extracting(event -> event.get("kind"))
+                    .as("Wizard Aggregate preview events: %s", events).endsWith("result.completed", "run.completed");
+            List<?> rows = documents(payload(events, "result.completed"));
+            assertThat(rows).hasSize(2);
+            Map<?, ?> apac = documentBy(rows, "region", "APAC");
+            assertThat(((Number) apac.get("order_count")).longValue()).isEqualTo(2L);
+            assertThat(((Number) apac.get("revenue")).doubleValue()).isEqualTo(350.0);
+            assertThat(apac.get("latest_status")).isEqualTo("shipped");
+            Map<?, ?> eu = documentBy(rows, "region", "EU");
+            assertThat(((Number) eu.get("order_count")).longValue()).isEqualTo(1L);
+            assertThat(((Number) eu.get("revenue")).doubleValue()).isEqualTo(80.0);
+            assertThat(eu.get("latest_status")).isEqualTo("paid");
+            assertThat(target).doesNotExist();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"join", "nest"})
     void aMapAfterAStatefulStepMaterializesOnItsRenamedKey(String operator, @TempDir Path directory)
