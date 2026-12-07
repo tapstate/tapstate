@@ -488,6 +488,26 @@ class BasicGroupCardTest(DeliveryFixture):
         self.assertTrue(timing['content'].endswith(basic_card.REGRESSION_PARTIAL))
         self.assertTrue(link['content'].endswith('/actions/runs/3/attempts/1)'))
 
+    def test_report_transport_errors_defer_group_card_until_artifacts_can_be_read(self):
+        group = self.planned()[0]
+        job = {'name': 'basic / real-connectors / connector-witnesses (shard-1)', 'conclusion': 'success'}
+        artifact = {'name': 'basic-1-connector-results-shard-1', 'id': 9,
+                    'expired': False, 'size_in_bytes': 200}
+        archive = self.archive('failsafe', ['', '<skipped/>'])
+        with patch.object(notifier.batch, 'record', return_value=None), \
+                patch.object(notifier.batch, 'jobs', return_value=[job]), \
+                patch.object(basic_card, 'list_artifacts', side_effect=[
+                    subprocess.TimeoutExpired('listing', 30), [artifact], [artifact]]), \
+                patch.object(basic_card, 'download', side_effect=[
+                    subprocess.TimeoutExpired('download', 75), archive]):
+            for phase in ('listing', 'download'):
+                with self.subTest(phase=phase), self.assertRaisesRegex(subprocess.TimeoutExpired, phase):
+                    notifier.prepare_group('o/r', group, self.terminal())
+            recovered = notifier.prepare_group('o/r', group, self.terminal())
+        table = recovered['card']['body']['elements'][1]
+        self.assertEqual({'category': basic_card.CONNECTOR, 'passed': '1', 'failed': '0', 'skipped': '1'},
+                         table['rows'][2])
+
     def test_successful_shard_with_a_zero_case_report_is_not_a_missing_report(self):
         name = 'basic / reactor-regression / test-shards (e2e-1)'
         job = {'name': name, 'conclusion': 'success'}

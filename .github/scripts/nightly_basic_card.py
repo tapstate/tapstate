@@ -109,10 +109,7 @@ def collect(repo, run_id, jobs):
             shards[family, shard] = job['conclusion']
     counts = defaultdict(Counter)
     gaps = {'reactor-regression', 'connector'} - {family for family, _ in shards}
-    try:
-        artifacts = list_artifacts(repo, run_id)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return counts, {'reactor-regression', 'connector'}
+    artifacts = list_artifacts(repo, run_id)
 
     by_name = defaultdict(list)
     for artifact in artifacts:
@@ -125,9 +122,11 @@ def collect(repo, run_id, jobs):
             ids = by_name.get(f'basic-1-{family}-{kind}-{shard}', [])
             if len(ids) != 1:
                 continue
+            # Let the sender retry transport errors before reserving the card.
+            archive = download(repo, ids[0])
             try:
-                found, complete = shard_reports(download(repo, ids[0]), family == 'connector')
-            except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile):
+                found, complete = shard_reports(archive, family == 'connector')
+            except zipfile.BadZipFile:
                 continue
             if found:
                 return family, found, complete and kind == 'results' and conclusion == 'success'
