@@ -32,14 +32,12 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLSocketFactory;
-import javax.net.ssl.TrustManagerFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -63,10 +61,8 @@ class HostedMcpDraftAuthoringIT {
         KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
         generator.initialize(2048);
         KeyPair jwksKeys = generator.generateKeyPair();
-        TlsPair tls = createLocalhostTls(temp);
+        TlsMaterial tls = createLocalhostTls(temp);
 
-        SSLContext previousDefault = SSLContext.getDefault();
-        SSLSocketFactory previousFactory = HttpsURLConnection.getDefaultSSLSocketFactory();
         var executor = Executors.newFixedThreadPool(4);
         var cloud = HttpsServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         cloud.setHttpsConfigurator(new HttpsConfigurator(tls.serverContext()));
@@ -78,10 +74,16 @@ class HostedMcpDraftAuthoringIT {
             configureCloudProvider(cloud, jwksKeys, issuer, clusterId);
             cloud.start();
 
-            SSLContext.setDefault(tls.clientContext());
-            HttpsURLConnection.setDefaultSSLSocketFactory(tls.clientContext().getSocketFactory());
-
+            List<String> jvmOptions = List.of(
+                    "-Xmx768m",
+                    "-XX:ActiveProcessorCount=2",
+                    "-Djavax.net.ssl.trustStore=" + tls.keystorePath(),
+                    "-Djavax.net.ssl.trustStorePassword=fixture-only",
+                    "-Djavax.net.ssl.trustStoreType=PKCS12");
             List<String> arguments = List.of(
+                    "--tapstate.cluster.id=" + clusterId,
+                    "--tapstate.hz.member-port=0",
+                    "--tapstate.hz.jet.cooperative-thread-count=2",
                     "--tapstate.cloud.base-url=" + issuer,
                     "--tapstate.cloud.token=" + MACHINE_TOKEN,
                     "--tapstate.cloud.atlas-uri=" + storage.configurationUri(),
@@ -94,11 +96,14 @@ class HostedMcpDraftAuthoringIT {
                     "--tapstate.cloud.mcp.source-profiles.pilot-mysql.config.password=" + SECRET_PASSWORD,
                     "--SDK_STATUS_SENDER_ENABLED=false");
 
-            try (ServerHandle server = InProcessServer.startPrepared(storage, arguments);
+            try (RealProcessServer server = RealProcessServer.startPreparedInJvm(
+                    storage.configurationUri(), jvmOptions, ignoredPort -> arguments);
                     HttpClient http = HttpClient.newBuilder()
                             .followRedirects(HttpClient.Redirect.NEVER)
-                            .sslContext(tls.clientContext())
                             .build()) {
+                ControlPlane control = new ControlPlane(server.baseUrl());
+                String cookie = control.exchangeCloudCode(EXCHANGE_CODE);
+                storage.awaitBusiness(control);
                 URI mcpUri = server.baseUrl().resolve("/mcp");
 
                 // 1. Authenticated tool discovery exposes only the hosted catalog without session headers.
@@ -180,9 +185,6 @@ class HostedMcpDraftAuthoringIT {
                 assertThat(isToolError(staleReplace.body())).isTrue();
 
                 // 5. Console session verifies conditional If-None-Match 304 Not Modified on the stored revision.
-                ControlPlane control = new ControlPlane(server.baseUrl());
-                String cookie = control.exchangeCloudCode(EXCHANGE_CODE);
-                storage.awaitBusiness(control);
                 var conditionalProbe = HttpRequest.newBuilder(server.baseUrl().resolve("/api/pipelines/orders_sync/draft"))
                         .timeout(Duration.ofSeconds(15))
                         .header("Cookie", cookie)
@@ -202,11 +204,9 @@ class HostedMcpDraftAuthoringIT {
                         List.of("workload:read", "workload:write"));
                 assertThat(isToolError(published.body())).isFalse();
                 assertThat(structuredContent(published.body()).get("published")).isEqualTo(Boolean.TRUE);
-                assertThat(control.state("orders_sync")).isNotEqualTo( java.util.Optional.of(PipelineState.RUNNING));
+                assertThat(control.state("orders_sync")).isNotEqualTo(Optional.of(PipelineState.RUNNING));
             }
         } finally {
-            SSLContext.setDefault(previousDefault);
-            HttpsURLConnection.setDefaultSSLSocketFactory(previousFactory);
             cloud.stop(0);
             executor.shutdownNow();
         }
@@ -339,7 +339,7 @@ class HostedMcpDraftAuthoringIT {
         }
     }
 
-    private static TlsPair createLocalhostTls(Path temp) throws Exception {
+    private static TlsMaterial createLocalhostTls(Path temp) throws Exception {
         Path keystorePath = temp.resolve("localhost-https.p12");
         Process process = new ProcessBuilder(
                 Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
@@ -365,15 +365,7 @@ class HostedMcpDraftAuthoringIT {
         kmf.init(keyStore, "fixture-only".toCharArray());
         SSLContext serverContext = SSLContext.getInstance("TLS");
         serverContext.init(kmf.getKeyManagers(), null, null);
-
-        KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
-        trustStore.load(null, null);
-        trustStore.setCertificateEntry("fixture", keyStore.getCertificate("fixture"));
-        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        tmf.init(trustStore);
-        SSLContext clientContext = SSLContext.getInstance("TLS");
-        clientContext.init(null, tmf.getTrustManagers(), null);
-        return new TlsPair(serverContext, clientContext);
+        return new TlsMaterial(keystorePath, serverContext);
     }
 
     private static byte[] unsigned(byte[] value) {
@@ -395,6 +387,6 @@ class HostedMcpDraftAuthoringIT {
         }
     }
 
-    private record TlsPair(SSLContext serverContext, SSLContext clientContext) {
+    private record TlsMaterial(Path keystorePath, SSLContext serverContext) {
     }
 }
