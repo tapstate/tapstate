@@ -366,6 +366,91 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    @Test void firstReplicaBuildWaitsForADurableAnchorPastAnExpiredPrefix() {
+        withFixture(f -> {
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            var model = f.model();
+            stores.chains().requestTables(CHAIN, Set.of("orders"), f.capture);
+            assertThat(stores.chains().openEpoch(CHAIN, 0, f.capture)).hasValue(1);
+            stores.models().publish(model, f.capture);
+            assertThat(stores.chains().publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+
+            var controls = f.domain.srsReplicaControls(f.scope, ACTIVE);
+            var id = new SrsReplicaId(f.scope, "source", "capture", "sales", "", "orders");
+            var reserved = controls.reserveFirst(id, 1);
+            var placement = new SrsReplicaControl.Placement("a".repeat(64), "a".repeat(64));
+            var placed = reserved.place(placement);
+            assertThat(controls.placeDrained(Map.of(reserved, placed))).isTrue();
+            var chain = SystemCollections.SRS_CHAINS.on(f.database);
+            var chainKey = new Document("_id", CHAIN);
+            var beforeCheckpoint = chain.find(chainKey).first();
+            assertThatThrownBy(() -> controls.beginInitialBuild(placed, "writer", 1, CHAIN))
+                    .isInstanceOf(SrsReplicaControlStore.InitialBuildDeferred.class);
+            assertThat(controls.load(id)).contains(placed);
+            assertThat(chain.find(chainKey).first()).isEqualTo(beforeCheckpoint);
+
+            var quiet = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 0), "quiet"),
+                    Map.of("orders", new SrsTableCheckpoint(model.key(), -1)));
+            assertThat(stores.chains().checkpoint(CHAIN, 0, quiet, f.capture)).isPresent();
+            var now = Instant.now();
+            stores.log().storeAll(RING, 0, List.of(
+                    new SrsLogRecord("expired", Op.INSERT, now.minus(Duration.ofDays(2)).toEpochMilli(),
+                            null, Map.of("id", 1), 0, f.capture, 1),
+                    new SrsLogRecord("retained", Op.INSERT, now.toEpochMilli(),
+                            null, Map.of("id", 2), 0, f.capture, 1)));
+            var policy = stores.chains().setRetentionPolicy(CHAIN, 0, Map.of("orders", 1), false, f.capture).orElseThrow();
+            stores.log().trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture);
+            assertThat(stores.log().bounds(RING).trimmedThrough()).isZero();
+            assertThat(stores.log().load(RING, 0)).isEmpty();
+            var beforeDeferred = chain.find(chainKey).first();
+            assertThatThrownBy(() -> controls.beginInitialBuild(placed, "writer", 1, CHAIN))
+                    .isInstanceOf(SrsReplicaControlStore.InitialBuildDeferred.class);
+            assertThat(controls.load(id)).contains(placed);
+            assertThat(chain.find(chainKey).first()).isEqualTo(beforeDeferred);
+
+            var anchor = new SrsTableCheckpoint(model.key(), 0);
+            var current = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 1), "expired"),
+                    Map.of("orders", anchor));
+            assertThat(stores.chains().checkpoint(CHAIN, 1, current, f.capture)).isPresent();
+            var installed = controls.beginInitialBuild(placed, "writer", 1, CHAIN).orElseThrow();
+            assertThat(installed).isEqualTo(placed.startBuild("writer", 1, anchor));
+            assertThat(controls.load(id)).contains(installed);
+            var afterInstall = chain.find(chainKey).first();
+            assertThat(controls.beginInitialBuild(placed, "writer", 1, CHAIN)).contains(installed);
+            assertThat(controls.beginInitialBuild(placed, "other-writer", 1, CHAIN)).isEmpty();
+            assertThat(controls.load(id)).contains(installed);
+            assertThat(chain.find(chainKey).first()).isEqualTo(afterInstall);
+
+            stores.log().trim(RING, 1, f.capture);
+            assertThat(stores.log().bounds(RING).trimmedThrough()).isZero();
+            assertThat(stores.log().load(RING, 1)).isPresent();
+
+            var wrongBinding = new SrsReplicaId(f.scope, "source", "different-capture", "sales", "", "orders");
+            var other = controls.reserveFirst(wrongBinding, 1);
+            var beforeRefusal = chain.find(chainKey).first();
+            assertThatThrownBy(() -> controls.beginInitialBuild(other, "writer", 1, CHAIN))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            assertThat(controls.load(wrongBinding)).contains(other);
+            assertThat(chain.find(chainKey).first()).isEqualTo(beforeRefusal);
+
+            var later = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 2), "retained"),
+                    Map.of("orders", new SrsTableCheckpoint(model.key(), 1)));
+            assertThat(stores.chains().checkpoint(CHAIN, 2, later, f.capture)).isPresent();
+            var bounds = SystemCollections.SRS_LOG_BOUNDS.on(f.database);
+            assertThat(bounds.updateOne(new Document("_id", MongoSrsLogStore.boundsId(RING)),
+                    new Document("$set", new Document("largestSequence", 0L))).getModifiedCount()).isOne();
+            var anotherId = new SrsReplicaId(f.scope, "other-source", "capture", "sales", "", "orders");
+            var another = controls.reserveFirst(anotherId, 1);
+            var beforeInvalidCheckpoint = chain.find(chainKey).first();
+            assertThatThrownBy(() -> controls.beginInitialBuild(another, "writer", 1, CHAIN))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(controls.load(anotherId)).contains(another);
+            assertThat(chain.find(chainKey).first()).isEqualTo(beforeInvalidCheckpoint);
+        });
+    }
+
     @Test void logManagementUsesCommittedBatchesAndPrunesAnExpiredPrefixBeforeAnUnexpiredEvent() {
         withFixture(f -> {
             f.domain.prepareSrsLogManagement(f.scope, ACTIVE);

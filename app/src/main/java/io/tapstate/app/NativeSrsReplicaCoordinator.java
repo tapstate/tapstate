@@ -99,6 +99,8 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 home.put(id, null);
                 var previous = running.get(id);
                 boolean live = previous != null && !previous.job().getFuture().isDone();
+                boolean waitingForInitialAnchor = live && record.phase() == SrsReplicaControl.Phase.RESERVED
+                        && previous.failure(id.table()).filter(SrsReplicaControlStore.InitialBuildDeferred.class::isInstance).isPresent();
                 boolean replayPhase = record.phase() == SrsReplicaControl.Phase.CATCHING_UP
                         || record.phase() == SrsReplicaControl.Phase.READY;
                 boolean expired = replayPhase && (!live || previous.failure(id.table()).isPresent())
@@ -123,7 +125,8 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                     }
                     continue;
                 }
-                if (record.pendingWrite() != null || live && !replace && !record.handoffPending()) continue;
+                if (record.pendingWrite() != null
+                        || live && !replace && !record.handoffPending() && !waitingForInitialAnchor) continue;
                 if (replace && !record.placement().rebuilding()) {
                     String rebuild = CanonicalHash.ofText(record.placement().homeJob() + "/" + id.table() + "/" + (record.generation() + 1));
                     var assigned = record.place(new SrsReplicaControl.Placement(record.placement().homeJob(), rebuild));
@@ -278,7 +281,8 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         if (placementFailure != null) return placementFailure;
         var job = running.get(id);
         if (job == null) return null;
-        return job.failure(id.table()).map(cause -> {
+        return job.failure(id.table())
+                .filter(cause -> !(cause instanceof SrsReplicaControlStore.InitialBuildDeferred)).map(cause -> {
             if (cause instanceof TapstateException rejected && NativeSrsReplicaTable.isImageFailure(rejected.code())) {
                 // Render the replica projection's named facts without exposing the original connector failure.
                 return PipelineFailures.of(id.sourceId(), rejected, Map.of("truncated", true));

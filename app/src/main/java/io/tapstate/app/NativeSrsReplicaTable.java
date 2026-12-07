@@ -78,6 +78,10 @@ final class NativeSrsReplicaTable {
     }
 
     SrsReplicaControl beginBuild(SrsReplicaControl mapping, String owner, long keyVersion, ReplicaSource input) {
+        if (mapping.phase() == SrsReplicaControl.Phase.RESERVED) {
+            return controls.beginInitialBuild(mapping, owner, keyVersion, input.miningChain())
+                    .orElseThrow(() -> unavailable(input));
+        }
         var next = mapping.startBuild(owner, keyVersion, requireCheckpoint(mapping.id(), input));
         if (!controls.beginBuild(mapping, next)) throw unavailable(input);
         return next;

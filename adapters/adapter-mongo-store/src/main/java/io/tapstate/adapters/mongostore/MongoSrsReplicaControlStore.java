@@ -12,6 +12,7 @@ import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.SrsLogBounds;
 import io.tapstate.spi.store.SrsModelKey;
 import io.tapstate.spi.store.SrsReplicaControl;
 import io.tapstate.spi.store.SrsReplicaControlStore;
@@ -196,6 +197,45 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
     }
 
     @Override
+    public Optional<SrsReplicaControl> beginInitialBuild(SrsReplicaControl original, String writer,
+            long keyVersion, String miningChain) {
+        if (original.phase() != SrsReplicaControl.Phase.RESERVED) {
+            throw new IllegalArgumentException("initial replica build requires a reserved mapping");
+        }
+        return StoreIo.call(() -> transact(original.id(), true, session -> {
+            var held = load(session, original.id());
+            if (held != null && held.replayAnchor() != null
+                    && miningChain.equals(held.replayAnchor().model().miningChainId())
+                    && original.startBuild(writer, keyVersion, held.replayAnchor()).equals(held)) {
+                return Optional.of(held);
+            }
+            if (!original.equals(held)) return Optional.empty();
+
+            var chains = new MongoSrsChainStore(client, database, scope);
+            var root = reserveAnchorRoot(session, chains, original.id(), miningChain);
+            var chain = chains.state(session, root, true);
+            var checkpoint = chain.checkpoint();
+            if (!chain.servingTables().contains(original.id().table()) || checkpoint == null
+                    || checkpoint.position().order().epoch() != chain.epoch()) {
+                throw new InitialBuildDeferred();
+            }
+            var anchor = checkpoint.tables().get(original.id().table());
+            if (anchor == null) throw new InitialBuildDeferred();
+            if (!scope.cacheIncarnation().equals(anchor.model().cacheIncarnation())
+                    || !miningChain.equals(anchor.model().miningChainId())
+                    || !original.id().table().equals(anchor.model().table())) {
+                throw unreadable(original.id(), "replayAnchor", null);
+            }
+            var bounds = anchorBounds(session, anchor);
+            if (anchor.sequence() > bounds.largestSequence()) throw unreadable(original.id(), "replayAnchor", null);
+            if (anchor.sequence() < bounds.trimmedThrough()) throw new InitialBuildDeferred();
+
+            var replacement = original.startBuild(writer, keyVersion, anchor);
+            return install(session, original, replacement) ? Optional.of(replacement) : Optional.empty();
+        }));
+    }
+
+    @Override
     public boolean beginBuild(SrsReplicaControl original, SrsReplicaControl replacement) {
         if (replacement.generation() != original.generation() + 1 || replacement.replayAnchor() == null) {
             throw new IllegalArgumentException("replica build must install its next generation and replay anchor");
@@ -217,30 +257,40 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
             if (replacement.equals(held)) return true;
             if (!original.equals(held)) return false;
             if (protectAnchor) protectAnchor(session, replacement);
-            return controls.replaceOne(session, new Document(ID, id(original.id())).append(REVISION, original.revision()),
-                    document(replacement)).getModifiedCount() == 1;
+            return install(session, original, replacement);
         }));
     }
 
+    private boolean install(ClientSession session, SrsReplicaControl original, SrsReplicaControl replacement) {
+        return controls.replaceOne(session, new Document(ID, id(original.id())).append(REVISION, original.revision()),
+                document(replacement)).getModifiedCount() == 1;
+    }
+
     private void protectAnchor(ClientSession session, SrsReplicaControl replica) {
-        SrsTableCheckpoint anchor = replica.replayAnchor();
+        var anchor = replica.replayAnchor();
         var chains = new MongoSrsChainStore(client, database, scope);
-        var root = chains.reserveSnapshotPin(session, anchor.model().miningChainId());
-        if (root == null || !replica.id().captureBinding().equals(root.getString("captureId"))) {
-            throw unreadable(replica.id(), "captureBinding", null);
+        reserveAnchorRoot(session, chains, replica.id(), anchor.model().miningChainId());
+        var bounds = anchorBounds(session, anchor);
+        if (anchor.sequence() < bounds.trimmedThrough() || anchor.sequence() > bounds.largestSequence()) {
+            throw unreadable(replica.id(), "replayAnchor", null);
+        }
+    }
+
+    private static Document reserveAnchorRoot(ClientSession session, MongoSrsChainStore chains, SrsReplicaId replica,
+            String miningChain) {
+        var root = chains.reserveSnapshotPin(session, miningChain);
+        if (root == null || !replica.captureBinding().equals(root.getString("captureId"))) {
+            throw unreadable(replica, "captureBinding", null);
         }
         MongoSrsRecoveryControls.requireOrdinary(root);
+        return root;
+    }
+
+    private SrsLogBounds anchorBounds(ClientSession session, SrsTableCheckpoint anchor) {
         var model = new MongoSrsModelStore(client, database, scope).requireSnapshotReference(session, anchor.model());
         var bounds = SystemCollections.SRS_LOG_BOUNDS.on(database)
                 .find(session, new Document(ID, MongoSrsLogStore.boundsId(model.ringName()))).first();
-        if (bounds == null) {
-            if (anchor.sequence() != -1) throw unreadable(replica.id(), "replayAnchor", null);
-        } else {
-            var held = MongoSrsLogStore.decodeSplitBounds(bounds);
-            if (anchor.sequence() < held.trimmedThrough() || anchor.sequence() > held.largestSequence()) {
-                throw unreadable(replica.id(), "replayAnchor", null);
-            }
-        }
+        return bounds == null ? new SrsLogBounds(-1, -1) : MongoSrsLogStore.decodeSplitBounds(bounds);
     }
 
     static long limitOrdinaryTrim(ClientSession session, MongoDatabase database, CacheBusinessScope scope,

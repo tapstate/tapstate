@@ -28,6 +28,22 @@ public interface SrsReplicaControlStore {
         throw new UnsupportedOperationException("atomic replica placement is unavailable");
     }
 
+    /**
+     * Selects and protects the current durable replay anchor while installing a reserved mapping's first writer.
+     * A matching retry returns the installed control, and a different owner cannot take its place.
+     */
+    default Optional<SrsReplicaControl> beginInitialBuild(SrsReplicaControl original, String writer,
+            long keyVersion, String miningChain) {
+        throw new UnsupportedOperationException("transactional initial replica build is unavailable");
+    }
+
+    /** The reserved mapping still needs a checkpoint inside the retained replay window. */
+    final class InitialBuildDeferred extends RuntimeException {
+        public InitialBuildDeferred() {
+            super(null, null, false, false);
+        }
+    }
+
     /** Installs the build and protects its original replay anchor against ordinary compaction. */
     default boolean beginBuild(SrsReplicaControl original, SrsReplicaControl replacement) {
         return replace(original, replacement);
