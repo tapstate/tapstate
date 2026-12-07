@@ -852,8 +852,11 @@ final class MongoSinkPreparationStore implements SinkPreparationStore {
             if (tables == null || !tables.keySet().containsAll(entry.overrides())) throw rebuild(access.scope);
             var overrides = Set.copyOf(entry.overrides());
             for (var target : tables.values()) {
-                if (overrides.contains(target.key().target()) ? target.matchFields().isEmpty()
-                        : !target.matchFields().equals(entry.defaults())) throw unverified(target.key());
+                // Override tables require a non-empty selection; non-override tables must match defaults.
+                boolean invalid = overrides.contains(target.key().target())
+                        ? target.matchFields().isEmpty()
+                        : !target.matchFields().equals(entry.defaults());
+                if (invalid) throw unverified(target.key());
             }
         }
     }

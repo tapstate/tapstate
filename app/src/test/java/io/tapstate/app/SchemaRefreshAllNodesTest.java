@@ -350,6 +350,76 @@ class SchemaRefreshAllNodesTest {
         assertThat(store.artifacts().get("shared_output")).contains(parser.parse(changed));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void changingAReusableViewReverifiesStoredMatchFieldConsumersBeforeWriting(boolean typed) {
+        var store = new InMemoryStorePort();
+        var audit = new AuditGate(record -> {}, Clock.systemUTC());
+        var apply = new ApplyService(TapstateCatalog::load, store.artifacts(), audit, store.schemas(),
+                PlanAdvisories.none(), new StoreBackedDerivedSchemas(store, audit));
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse(DRAFTS.getFirst().content()));
+        var target = DRAFTS.get(1).content().replace("uri: u", "uri: 'mongodb://a/orders'");
+        store.artifacts().save(parser.parse(target));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: atlas-store
+                connector: mongodb
+                config:
+                  uri: 'mongodb://a/orders'
+                """));
+        discover(store, false);
+        String viewYaml = """
+                version: tapstate/v1
+                kind: view
+                id: shared_view
+                primary_key: id
+                storage:
+                  warm:
+                    collection: view_orders
+                """;
+        var original = parser.parse(viewYaml);
+        store.artifacts().save(original);
+        var consumer = parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: view_and_sync
+                source: orders_src
+                view:
+                  use: shared_view
+                  from: orders
+                serve:
+                  from: orders
+                  sync:
+                    - { id: out, source: views, match_fields: [id] }
+                """);
+        assertThat(apply.planDraftPublication("alice", consumer).artifacts()).hasSize(1);
+        store.artifacts().save(consumer);
+
+        String colliding = viewYaml.replace("collection: view_orders", "collection: orders");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> {
+            if (typed) apply.replace("alice", parser.parse(colliding), io.tapstate.core.model.canonical.CanonicalHash.of(original));
+            else apply.apply("alice", List.of(new ArtifactDraft("view", colliding)));
+        }).isInstanceOfSatisfying(io.tapstate.core.dsl.DslException.class,
+                error -> assertThat(error.path()).isEqualTo("out.orders.match_fields"));
+        assertThat(store.artifacts().get("shared_view")).contains(original);
+
+        String metadataOnly = viewYaml.replace("id: shared_view", "id: shared_view\nmetadata:\n  description: renamed");
+        assertThat(apply.plan(List.of(new ArtifactDraft("view", metadataOnly))).workspacePreconditions()).isEmpty();
+
+        String changedPrimaryKey = viewYaml.replace("primary_key: id", "primary_key: secret");
+        assertThat(apply.plan(List.of(new ArtifactDraft("view", changedPrimaryKey))).workspacePreconditions())
+                .containsKeys("view_and_sync", "orders_src", "views", "atlas-store");
+
+        String safeChange = viewYaml.replace("collection: view_orders", "collection: view_orders_v2");
+        var plan = apply.plan(List.of(new ArtifactDraft("view", safeChange)));
+        assertThat(plan.workspacePreconditions()).containsKeys("view_and_sync", "orders_src", "views", "atlas-store");
+        if (typed) apply.replace("alice", parser.parse(safeChange), io.tapstate.core.model.canonical.CanonicalHash.of(original));
+        else apply.apply("alice", List.of(new ArtifactDraft("view", safeChange)));
+        assertThat(store.artifacts().get("shared_view")).contains(parser.parse(safeChange));
+    }
+
     @Test
     void sharedMapUsesTheCapturedDefinitionForPublicationAndRechecksItOnStart() {
         var store = new InMemoryStorePort();
