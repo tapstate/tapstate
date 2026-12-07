@@ -3618,6 +3618,13 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/two-targets-follow-a-renamed-nest-key/spec.e2e.yml",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Both Nest destinations follow a renamed key through child deletion, reparenting, repeated root moves and deletion."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.RateIsUnknownUntilThereAreTwoSamplesIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aWatchOpensNotKnowingAndThenSaysANumberAndAOneShotStatusSaysOne"
