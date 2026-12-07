@@ -106,6 +106,14 @@ and an earlier pinned `source-sha` with a split policy. For older source revisio
 use the original full scope of the legacy, manual-only `nightly-test.yml`.
 Nightly stores Actions artifacts; publication and registration belong to release.
 
+An automated CI follow-up supplies a canonical UUID in `automation-key`,
+`scope=both` and an exact default-branch `source-sha`. The request cannot also
+select a daily slot or generation. Both source artifacts retain the same
+`automation_key` and actual tested source. Its title includes `Auto <UUID>`
+so a dispatcher can reconcile a request whose response was lost. These batches
+run Basic and Feature and produce no performance handoff or batch messages.
+The report consumer also excludes this explicit purpose during fallback recovery.
+
 Release requires complete first-attempt Basic and Feature evidence for the same
 pinned commit and the default upstream connector-input mode. It reuses eligible
 results, waits for active runs and dispatches whichever suites are missing under

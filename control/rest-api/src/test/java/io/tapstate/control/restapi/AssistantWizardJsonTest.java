@@ -7,6 +7,38 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.*;
 
 class AssistantWizardJsonTest {
+    @Test void anUnrelatedAssistantEditPreservesOrderedFallbacksInTheWireAndReturnedCandidate() {
+        var alternatives = List.of(Map.of("hub_id", "hub_ref"),
+                Map.of("legacy_id", "legacy_ref", "tenant", "tenant"));
+        var original = AssistantWizardJson.wire(view(List.of(relation("location", List.of()),
+                relation("other", List.of()))), Map.of());
+        var originalRows = AssistantWizardJson.list(original.get("related"));
+        AssistantWizardJson.object(AssistantWizardJson.object(originalRows.getFirst()).get("relation"))
+                .put("orOn", alternatives);
+
+        var proposal = AssistantWizardJson.view(original);
+        proposal.put("destinationTable", "archived_orders");
+        var candidate = AssistantWizardJson.wire(proposal, original);
+        var candidateRows = AssistantWizardJson.list(candidate.get("related"));
+        assertThat(AssistantWizardJson.object(AssistantWizardJson.object(candidateRows.getFirst()).get("relation")))
+                .containsEntry("orOn", alternatives);
+        assertThat(AssistantWizardJson.object(AssistantWizardJson.object(candidateRows.getLast()).get("relation")))
+                .doesNotContainKey("orOn");
+
+        var response = AssistantWizardJson.candidateView(candidate);
+        assertThat(response).containsEntry("destinationTable", "archived_orders");
+        var location = AssistantWizardJson.object(AssistantWizardJson.list(response.get("relations")).getFirst());
+        var groups = AssistantWizardJson.list(location.get("fallbackGroups"));
+        assertThat(groups).hasSize(2);
+        assertThat(AssistantWizardJson.list(AssistantWizardJson.object(groups.getFirst()).get("rows")))
+                .singleElement().satisfies(row -> assertThat(AssistantWizardJson.object(row))
+                        .containsEntry("childKey", "hub_id").containsEntry("parentKey", "hub_ref"));
+        assertThat(AssistantWizardJson.list(AssistantWizardJson.object(groups.getLast()).get("rows")))
+                .hasSize(2);
+        assertThat(AssistantWizardJson.candidateView(candidate)).isEqualTo(response);
+        assertThat(AssistantWizardJson.wire(response, original)).isEqualTo(candidate);
+    }
+
     @Test void viewRoundTripPreservesDomainFieldsAndNestedRelationKeys() {
         Map<String, Object> wizard = Map.of("root", Map.of("id", "root", "sourceId", "orders", "table", "orders", "key", List.of("id"), "preTransforms", List.of()),
                 "related", List.of(Map.of("id", "items", "parentId", "root", "sourceId", "orders", "table", "items", "preTransforms", List.of(),

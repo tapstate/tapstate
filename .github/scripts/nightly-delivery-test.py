@@ -96,6 +96,24 @@ class RoutingTest(DeliveryFixture):
             jobs.pop(0)
             self.assertEqual([], list(consumer.validated_intents('o/r', 3, 'main')))
 
+    def test_automated_full_run_does_not_supply_or_recover_private_reports(self):
+        sha = self.context['tested_sha']
+        identity = 'a0a0a0a0-1111-4222-8333-b4b4b4b4b4b4'
+        event = {'repository': {'default_branch': 'main'},
+                 'inputs': {'scope': 'both', 'source-sha': sha, 'automation-key': identity}}
+        with patch.object(notifier.chain, 'api') as read:
+            self.assertEqual([], notifier.message_plan('o/r', event, 3, sha, 'both', self.destinations))
+        read.assert_not_called()
+        run = {'id': 3, 'path': consumer.BATCH_WORKFLOW, 'head_branch': 'main', 'run_attempt': 1,
+               'head_repository': {'id': 42, 'full_name': 'o/r'}, 'event': 'workflow_dispatch',
+               'display_title': f'Nightly Test Batch (both) @ {sha} | Auto {identity}'}
+        with patch.object(consumer, 'github_run', return_value=run), \
+                patch.object(consumer, 'invoke') as artifacts, \
+                patch.object(consumer, 'message_plan') as rebuild:
+            self.assertEqual([], list(consumer.validated_intents('o/r', 3, 'main')))
+        artifacts.assert_not_called()
+        rebuild.assert_not_called()
+
     def test_single_manual_release_diagnostic_and_rerun_do_not_notify(self):
         for purpose, scope, attempt in [('manual', 'basic', 1), ('manual', 'feature', 1),
                                          ('release', 'both', 1), ('diagnostic', 'both', 1),
