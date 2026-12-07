@@ -101,6 +101,7 @@ jobs:
       - name: run them against a published release
         run: >
           mvn -B -pl e2e -am verify
+          -Dapi.version=1.44
           -Dtapstate.e2e.upgrade-lane=true
           -Dtapstate.e2e.old-binary-jar=${{ steps.old-binary.outputs.jar }}
           -Dtest=ZzzNoSuchSurefireSelector -Dsurefire.failIfNoSpecifiedTests=false
