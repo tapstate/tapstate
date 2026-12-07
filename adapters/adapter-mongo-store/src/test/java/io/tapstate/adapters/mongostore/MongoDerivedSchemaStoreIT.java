@@ -134,6 +134,62 @@ class MongoDerivedSchemaStoreIT {
     }
 
     @Test
+    void sweepExpiredRejectsCorruptEditModelWithDocumentUnreadable() {
+        withStore((history, rows) -> {
+            try (var client = MongoClients.create(REPLICA_SET.getReplicaSetUrl())) {
+                var collection = client.getDatabase(rows.getNamespace().getDatabaseName())
+                        .getCollection(rows.getNamespace().getCollectionName());
+                var edits = new MongoDraftModelStore(client, collection);
+                var old = java.util.Date.from(java.time.Instant.EPOCH);
+
+                // Non-document editModel values (scalar string and array).
+                String badTypeId = "a".repeat(64);
+                var badTypeKey = new Document("kind", "editModel").append("pipeline", "broken").append("id", badTypeId);
+                collection.insertOne(new Document("_id", badTypeKey)
+                        .append("editModel", "not-a-document")
+                        .append("completedAt", old));
+                assertThatThrownBy(() -> edits.sweepExpired(null))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE));
+                collection.updateOne(new Document("_id", badTypeKey),
+                        new Document("$set", new Document("editModel", java.util.List.of("not-a-document"))));
+                assertThatThrownBy(() -> edits.sweepExpired(null))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE));
+                collection.deleteOne(new Document("_id", badTypeKey));
+
+                // Expired document editModel missing node with a sealed head.
+                var head = new io.tapstate.spi.store.DraftModelStore.Refresh(1, java.util.UUID.randomUUID(), "1".repeat(64));
+                assertThat(edits.begin("broken", null, head)).isTrue();
+                assertThat(edits.sealManifest("broken", head)).isTrue();
+                String missingNodeId = "b".repeat(64);
+                var missingNodeKey = new Document("kind", "editModel").append("pipeline", "broken").append("id", missingNodeId);
+                collection.insertOne(new Document("_id", missingNodeKey)
+                        .append("editModel", new Document("table", "orders").append("input", "2".repeat(64)))
+                        .append("completedAt", old));
+                assertThatThrownBy(() -> edits.sweepExpired(null))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE));
+                collection.deleteOne(new Document("_id", missingNodeKey));
+
+                // Expired document editModel missing input while a matching slot is QUEUED.
+                var slot = new io.tapstate.spi.store.DraftModelStore.Output("target", "archive", "orders");
+                var queued = new io.tapstate.spi.store.DraftModelStore.Progress(slot, "2".repeat(64),
+                        java.util.UUID.randomUUID(), io.tapstate.spi.store.DraftModelStore.Phase.QUEUED, null, null, null);
+                assertThat(edits.recordProgress("broken", head, null, queued)).isTrue();
+                String missingInputId = "c".repeat(64);
+                collection.insertOne(new Document("_id", new Document("kind", "editModel")
+                        .append("pipeline", "broken").append("id", missingInputId))
+                        .append("editModel", new Document("node", "target").append("table", "archive").append("stream", "orders"))
+                        .append("completedAt", old));
+                assertThatThrownBy(() -> edits.sweepExpired(null))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE));
+            }
+        });
+    }
+
+    @Test
     void aRecordedDerivationReadsBackEqualThroughRealBson() {
         withStore((store, collection) -> {
             store.record("wide", "widen", columns("order_id", "INT64 NOT NULL", "name", "STRING NULL"),

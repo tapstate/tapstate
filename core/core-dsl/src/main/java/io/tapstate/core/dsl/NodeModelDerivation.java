@@ -389,6 +389,13 @@ public final class NodeModelDerivation {
          * Index a flow's resolved producers once. A stream fingerprint needs their order and grouping
          * (one regex may merge several producers), but only for producers on that stream's dependency path.
          */
+        public List<FromRef> activeReferences(List<FromRef> references, Set<String> active) {
+            List<FromRef> matched = references.stream()
+                    .filter(ref -> producers(ref).stream().anyMatch(active::contains))
+                    .toList();
+            return matched.isEmpty() ? List.copyOf(references) : matched;
+        }
+
         public java.util.function.Function<Set<String>, List<List<String>>> projectedInputs(List<FromRef> references) {
             return projectedInputs(references, java.util.function.Function.identity());
         }

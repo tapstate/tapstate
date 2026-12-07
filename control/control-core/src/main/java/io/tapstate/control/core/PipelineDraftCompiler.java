@@ -1163,10 +1163,10 @@ public final class PipelineDraftCompiler {
     private static FromRef graphInputRef(String value, Map<String, List<String>> inputRenames,
             GraphInputs graph, Map<String, Integer> occurrences, Map<String, Integer> used) {
         Objects.requireNonNull(value, "graph input reference");
-        if (graph.stepNodes().containsKey(value)) return FromRef.literal(value);
-        var aliasesBySource = graph.aliasesBySource();
         var candidates = inputRenames.get(value);
         if (candidates == null || candidates.isEmpty()) {
+            if (graph.stepNodes().containsKey(value)) return FromRef.literal(value);
+            var aliasesBySource = graph.aliasesBySource();
             if (aliasesBySource.isEmpty() || isRegexReference(value)) return graphFromRef(value);
             int dot = value.indexOf('.');
             String source = dot < 0 ? value : value.substring(0, dot);
