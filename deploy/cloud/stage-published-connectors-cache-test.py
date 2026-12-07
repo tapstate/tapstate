@@ -275,12 +275,93 @@ class CacheFillTest(unittest.TestCase):
             {key: value for key, value in record.items() if key != "lookup_at"})
         self.assertNotIn("secret-value", stderr.getvalue())
 
+    def test_hydrate_retries_first_404_with_dispatch_id_and_uses_its_verified_artifacts(self):
+        selection, run, download = self.hydrate_fixture()
+        address = "repos/owner/repo/actions/runs/9"
+        requests = iter([
+            '{"default_branch":"main"}', '{"workflow_run_id":9}',
+            subprocess.CalledProcessError(
+                1, "gh", output="HTTP/2.0 404 Not Found\nX-Github-Request-Id: 1234:ABCD:5678\n\n{}"),
+            "HTTP/2.0 200 OK\nX-Github-Request-Id: 1234:ABCD:5679\n\n" + json.dumps(run),
+        ])
+
+        def respond(arguments, **kwargs):
+            if arguments[:3] == ["gh", "run", "download"]:
+                return download(arguments)
+            response = next(requests)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        with patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main"}), \
+                patch.object(CACHE, "command", side_effect=respond) as command, \
+                patch.object(CACHE.time, "sleep") as sleep, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            CACHE.hydrate("owner/repo", 7, 1, "onprem", selection, self.cache)
+        calls = [call.args[0] for call in command.call_args_list]
+        self.assertEqual(1, sum("--method" in args for args in calls))
+        self.assertEqual([["gh", "api", address, "--include"]] * 2, calls[2:4])
+        self.assertTrue(all(args[:6] == ["gh", "run", "download", "9", "--repo", "owner/repo"]
+                            for args in calls[4:]))
+        self.assertEqual(len(self.fixture.selection), len(calls[4:]))
+        sleep.assert_called_once_with(5)
+        first, retry = stderr.getvalue().splitlines()
+        self.assertIn("first run lookup", first)
+        self.assertIn("run lookup retry", retry)
+        first, retry = [json.loads(line.split(": ", 1)[1]) for line in (first, retry)]
+        self.assertEqual((9, 404, "1234:ABCD:5678"),
+                         (first["child_run"], first["http_status"], first["github_request_id"]))
+        self.assertEqual((9, 200, "1234:ABCD:5679", 1),
+                         (retry["child_run"], retry["http_status"], retry["github_request_id"], retry["lookup_retry"]))
+        self.assertTrue(all(CACHE.verify_cached(entry, self.cache) for entry in self.fixture.selection))
+
+    def test_hydrate_stops_retrying_persistent_404_at_the_visibility_deadline(self):
+        selection, _, _ = self.hydrate_fixture()
+        refused = subprocess.CalledProcessError(1, "gh", output="HTTP/2.0 404 Not Found\n\n{}")
+        now = 100
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        with patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main"}), \
+                patch.object(CACHE, "command", side_effect=[
+                    '{"default_branch":"main"}', '{"workflow_run_id":9}', *[refused] * 6]) as command, \
+                patch.object(CACHE.time, "monotonic", side_effect=lambda: now), \
+                patch.object(CACHE.time, "sleep", side_effect=sleep), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                CACHE.hydrate("owner/repo", 7, 1, "onprem", selection, self.cache)
+        self.assertIs(refused, caught.exception)
+        self.assertEqual(125, now)
+        calls = [call.args[0] for call in command.call_args_list]
+        self.assertEqual(1, sum("--method" in args for args in calls))
+        self.assertEqual([["gh", "api", "repos/owner/repo/actions/runs/9", "--include"]] * 6, calls[2:])
+        self.assertEqual(6, len(stderr.getvalue().splitlines()))
+        self.assertFalse(list(self.cache.glob("*.jar")))
+
+    def test_hydrate_does_not_retry_a_404_after_a_successful_read(self):
+        selection, run, _ = self.hydrate_fixture()
+        run.update(status="queued", conclusion=None)
+        refused = subprocess.CalledProcessError(1, "gh", stderr="Not Found (HTTP 404)")
+        with patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main"}), \
+                patch.object(CACHE, "command", side_effect=[
+                    '{"default_branch":"main"}', '{"workflow_run_id":9}',
+                    "HTTP/2.0 200 OK\n\n" + json.dumps(run), refused]) as command, \
+                patch.object(CACHE.time, "sleep") as sleep, \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                CACHE.hydrate("owner/repo", 7, 1, "onprem", selection, self.cache)
+        self.assertIs(refused, caught.exception)
+        self.assertEqual(4, command.call_count)
+        sleep.assert_called_once_with(10)
+
     def test_hydrate_logs_http_and_transport_failures_without_an_extra_call(self):
         selection, _, _ = self.hydrate_fixture()
         for error, expected in (
             (subprocess.CalledProcessError(
-                1, "gh", output="HTTP/2.0 404 Not Found\nX-Github-Request-Id: 1234:ABCD:5678\n\nsecret-value",
-                stderr="secret-value"), {"http_status": 404, "github_request_id": "1234:ABCD:5678"}),
+                1, "gh", output="HTTP/2.0 403 Forbidden\nX-Github-Request-Id: 1234:ABCD:5678\n\nsecret-value",
+                stderr="secret-value"), {"http_status": 403, "github_request_id": "1234:ABCD:5678"}),
             (subprocess.CalledProcessError(1, "gh", stderr="dial tcp: connection reset by peer: secret-value"),
              {"transport_error": "connection"}),
             (subprocess.TimeoutExpired("gh", 60, output=b"secret-value"), {"transport_error": "timeout"}),

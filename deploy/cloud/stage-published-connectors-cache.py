@@ -24,6 +24,8 @@ PUBLISHED = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PUBLISHED)
 
 WORKFLOW = ".github/workflows/connector-cache-fill.yml"
+RUN_VISIBILITY_WINDOW = 30
+RUN_VISIBILITY_INTERVAL = 5
 CALLERS = frozenset({
     ".github/workflows/release.yml", ".github/workflows/nightly-test.yml",
     ".github/workflows/nightly-feature-test.yml", ".github/workflows/nightly-batch.yml",
@@ -93,7 +95,8 @@ def logged_run_lookup(arguments: list[str], context: dict) -> dict:
         diagnostic["transport_error"] = "cli_start_failure"
         raise
     finally:
-        print("connector cache first run lookup: " + json.dumps(diagnostic), file=sys.stderr)
+        label = "run lookup retry" if "lookup_retry" in context else "first run lookup"
+        print(f"connector cache {label}: " + json.dumps(diagnostic), file=sys.stderr)
 
 
 def api(repo: str, route: str, payload: dict | None = None, *, lookup: dict | None = None) -> dict:
@@ -105,6 +108,24 @@ def api(repo: str, route: str, payload: dict | None = None, *, lookup: dict | No
         return logged_run_lookup(arguments, lookup)
     output = command(arguments, input_text=json.dumps(payload) if payload is not None else None)
     return json.loads(output) if output.strip() else {}
+
+
+def first_fill_lookup(repo: str, run_id: int, context: dict, visibility_deadline: float | None) -> dict:
+    route = f"actions/runs/{run_id}"
+    retries = 0
+    while True:
+        lookup = dict(context, lookup_retry=retries) if retries else context
+        try:
+            return api(repo, route, lookup=lookup)
+        except subprocess.CalledProcessError as error:
+            diagnostic = {}
+            lookup_response(error.stdout or "", diagnostic)
+            # A successful dispatch can name a run before its detail endpoint can read it.
+            if (visibility_deadline is None or diagnostic.get("http_status") != 404
+                    or time.monotonic() + RUN_VISIBILITY_INTERVAL >= visibility_deadline):
+                raise
+            time.sleep(RUN_VISIBILITY_INTERVAL)
+            retries += 1
 
 
 def selection_name(profile: str, attempt: int) -> str:
@@ -207,10 +228,14 @@ def hydrate(repo: str, parent: int, attempt: int, profile: str, selection: Path,
     payload = {"ref": branch, "inputs": {"parent-run": str(parent), "parent-attempt": str(attempt),
                                        "profile": profile}, "return_run_details": True}
     started = time.monotonic()
+    deadline = started + wait_seconds
     run_id = None
+    visibility_deadline = None
     try:
         response = api(repo, f"actions/workflows/{WORKFLOW.rsplit('/', 1)[1]}/dispatches", payload)
         run_id = response.get("workflow_run_id")
+        if run_id is not None:
+            visibility_deadline = min(deadline, time.monotonic() + RUN_VISIBILITY_WINDOW)
     except subprocess.CalledProcessError as error:
         if any(f"(HTTP {status})" in (error.stderr or "") for status in (400, 401, 403, 404, 422, 429)):
             raise
@@ -218,7 +243,6 @@ def hydrate(repo: str, parent: int, attempt: int, profile: str, selection: Path,
     except subprocess.TimeoutExpired:
         # Reconcile a lost response without issuing a second dispatch.
         pass
-    deadline = started + wait_seconds
     first_lookup = True
     while time.monotonic() < deadline:
         if run_id is None:
@@ -230,21 +254,23 @@ def hydrate(repo: str, parent: int, attempt: int, profile: str, selection: Path,
             elif runs["total_count"] >= 100:
                 raise ValueError("Cannot reconcile a fill dispatch with a truncated run list")
         if run_id is not None:
-            lookup = None
             if first_lookup:
                 lookup = {"parent_run": parent, "parent_attempt": attempt, "profile": profile, "child_run": run_id}
                 source_sha = os.environ.get("TAPSTATE_CACHE_SOURCE_SHA", "")
                 if re.fullmatch(r"[0-9a-f]{40}", source_sha):
                     lookup["source_sha"] = source_sha
+                run = first_fill_lookup(repo, run_id, lookup, visibility_deadline)
                 first_lookup = False
-            run = api(repo, f"actions/runs/{run_id}", lookup=lookup)
-            if (run.get("path", "").split("@", 1)[0] != WORKFLOW or run.get("head_branch") != branch
+            else:
+                run = api(repo, f"actions/runs/{run_id}")
+            if (run.get("id") != run_id or run.get("path", "").split("@", 1)[0] != WORKFLOW
+                    or run.get("head_branch") != branch
                     or run.get("event") != "workflow_dispatch"):
                 raise ValueError("Connector fill response belongs to another run")
             if run.get("display_title") != title:
                 if (run["status"] != "completed" and run.get("display_title") == "Fill published connector cache"
-                        and time.monotonic() < started + 30):
-                    time.sleep(5)
+                        and time.monotonic() < started + RUN_VISIBILITY_WINDOW):
+                    time.sleep(RUN_VISIBILITY_INTERVAL)
                     continue
                 raise ValueError("Connector fill response belongs to another run")
             if run["status"] == "completed":
