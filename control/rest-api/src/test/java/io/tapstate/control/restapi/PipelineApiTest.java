@@ -357,6 +357,19 @@ class PipelineApiTest {
         assertThat(unchanged.getHeaders().getETag()).isEqualTo("\"2\"");
         assertThat(unchanged.getHeaders().getCacheControl()).contains("no-store");
 
+        ResponseEntity<Void> weakListMatch = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"1\", W/\"2\"")
+                .retrieve().toBodilessEntity();
+        assertThat(weakListMatch.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+
+        ResponseEntity<Map> quotedCommaWildcard = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"a,*,b\"")
+                .retrieve().toEntity(Map.class);
+        assertThat(quotedCommaWildcard.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(quotedCommaWildcard.getBody()).containsEntry("revision", 2);
+
         ResponseEntity<Map> refreshed = client().get().uri("/api/pipelines/draft-p1/draft")
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
                 .header(HttpHeaders.IF_NONE_MATCH, "\"1\"")

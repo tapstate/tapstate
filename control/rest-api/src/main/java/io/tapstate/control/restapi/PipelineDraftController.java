@@ -254,13 +254,51 @@ class PipelineDraftController {
 
     private static boolean etagMatches(String header, long revision) {
         String expected = etag(revision);
-        for (String candidate : header.split(",")) {
-            String trimmed = candidate.trim();
-            if ("*".equals(trimmed) || expected.equals(trimmed) || ("W/" + expected).equals(trimmed)) {
+        for (String candidate : splitEntityTags(header)) {
+            if ("*".equals(candidate) || expected.equals(candidate) || ("W/" + expected).equals(candidate)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static List<String> splitEntityTags(String header) {
+        List<String> tags = new java.util.ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        boolean inQuotes = false;
+        boolean escaped = false;
+        for (int i = 0; i < header.length(); i++) {
+            char ch = header.charAt(i);
+            if (escaped) {
+                current.append(ch);
+                escaped = false;
+                continue;
+            }
+            if (inQuotes && ch == '\\') {
+                current.append(ch);
+                escaped = true;
+                continue;
+            }
+            if (ch == '"') {
+                inQuotes = !inQuotes;
+                current.append(ch);
+                continue;
+            }
+            if (ch == ',' && !inQuotes) {
+                String token = current.toString().trim();
+                if (!token.isEmpty()) {
+                    tags.add(token);
+                }
+                current.setLength(0);
+                continue;
+            }
+            current.append(ch);
+        }
+        String trailing = current.toString().trim();
+        if (!trailing.isEmpty()) {
+            tags.add(trailing);
+        }
+        return tags;
     }
 
     private static void refuse(PipelineDraftMutation outcome, String id) {

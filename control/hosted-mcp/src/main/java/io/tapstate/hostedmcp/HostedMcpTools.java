@@ -129,8 +129,9 @@ final class HostedMcpTools {
                     + "without mutating state or contacting connectors.";
         }
         if (operation == ControlOperations.PIPELINE_DRAFT_PUBLISH) {
-            return "Atomically publish a reviewed Pipeline draft revision as a stopped Pipeline. "
-                    + "Requires workload:write. Never starts execution or contacts connectors.";
+            return "Atomically publish a reviewed Pipeline draft revision as a new stopped Pipeline. "
+                    + "Requires workload:write. Refuses republishing over an existing Pipeline and never starts "
+                    + "execution or contacts connectors.";
         }
         return operation.description();
     }
@@ -177,8 +178,6 @@ final class HostedMcpTools {
             Map<String, Object> props = new LinkedHashMap<>();
             props.put("pipelineId", string("Pipeline draft identifier"));
             props.put("revision", positiveInteger("Reviewed draft revision to publish"));
-            props.put("expectedArtifactHash", nullableString(
-                    "Optional applied Pipeline content hash precondition when republishing"));
             return object(List.of("pipelineId", "revision"), props, false);
         }
         throw new IllegalStateException("No input schema for hosted operation: " + operation.id());

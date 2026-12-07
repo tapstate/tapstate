@@ -3,9 +3,9 @@ package io.tapstate.e2e;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
+import io.tapstate.control.core.SourceError;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
-import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.RequiresDocker;
 import java.io.IOException;
 import java.net.InetAddress;
@@ -32,7 +32,6 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -55,8 +54,11 @@ class HostedMcpDraftAuthoringIT {
     private static final String SECRET_PASSWORD = "pilot-orders-secret-sentinel";
     private static final String EXCHANGE_CODE = "hosted-console-exchange-code";
 
+    @TempDir
+    Path temp;
+
     @Test
-    void hostedCredentialsEnforceScopesAuthorSnapshotDraftsAndPublishStoppedPipelines(@TempDir Path temp)
+    void hostedCredentialsEnforceScopesAuthorSnapshotDraftsAndPublishStoppedPipelines()
             throws Exception {
         KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
         generator.initialize(2048);
@@ -151,7 +153,12 @@ class HostedMcpDraftAuthoringIT {
                         "source_create",
                         Map.of("id", "crm_orders", "profileId", "pilot-mysql", "description", "Overwrite"),
                         List.of("workload:read", "workload:write"));
-                assertThat(isToolError(duplicateSource.body())).isTrue();
+                assertThat(isToolError(duplicateSource.body())).as(duplicateSource.body()).isTrue();
+                assertThat(structuredContent(duplicateSource.body()).get("code"))
+                        .isEqualTo(SourceError.ALREADY_EXISTS.code());
+                assertThat(control.artifact("crm_orders")).isPresent().get()
+                        .extracting(ControlPlane.StoredArtifact::contentHash)
+                        .isEqualTo(originalSourceHash);
 
                 // 4. Draft-first Pipeline authoring enforces revision CAS and supports conditional 304 checks.
                 Map<String, Object> graphV1 = Map.of(
@@ -216,9 +223,31 @@ class HostedMcpDraftAuthoringIT {
                         Map.of("pipelineId", "orders_sync", "revision", 2),
                         List.of("workload:read", "workload:write"));
                 assertThat(isToolError(published.body())).as(published.body()).isFalse();
-                assertThat(structuredContent(published.body()).get("published")).isEqualTo(Boolean.TRUE);
-                assertThat(structuredContent(published.body()).get("state")).isEqualTo("stopped");
-                assertThat(control.state("orders_sync")).isNotEqualTo(Optional.of(PipelineState.RUNNING));
+                Map<?, ?> publishedContent = structuredContent(published.body());
+                assertThat(publishedContent.get("published")).isEqualTo(Boolean.TRUE);
+                assertThat(publishedContent.get("state")).isEqualTo("stopped");
+                String publishedHash = (String) publishedContent.get("artifactHash");
+                assertThat(publishedHash).isNotBlank();
+                assertThat(control.artifact("orders_sync")).isPresent().get()
+                        .extracting(ControlPlane.StoredArtifact::contentHash)
+                        .isEqualTo(publishedHash);
+
+                var listProbe = HttpRequest.newBuilder(server.baseUrl().resolve("/api/pipelines"))
+                        .timeout(Duration.ofSeconds(15))
+                        .header("Cookie", cookie)
+                        .header("Origin", server.baseUrl().toString())
+                        .GET().build();
+                var listResponse = http.send(listProbe, HttpResponse.BodyHandlers.ofString());
+                assertThat(listResponse.statusCode()).as(listResponse.body()).isEqualTo(200);
+                List<?> items = (List<?>) ((Map<?, ?>) JsonReader.parse(listResponse.body())).get("items");
+                Map<?, ?> ordersItem = items.stream()
+                        .map(Map.class::cast)
+                        .filter(item -> "orders_sync".equals(item.get("id")))
+                        .findFirst()
+                        .orElseThrow();
+                assertThat(ordersItem.get("contentHash")).isEqualTo(publishedHash);
+                Map<?, ?> lifecycleStatus = (Map<?, ?>) ordersItem.get("status");
+                assertThat(lifecycleStatus.get("desiredState")).isNotEqualTo("RUNNING");
             }
         } finally {
             cloud.stop(0);

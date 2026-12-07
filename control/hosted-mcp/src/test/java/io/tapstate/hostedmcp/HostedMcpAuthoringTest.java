@@ -361,6 +361,17 @@ class HostedMcpAuthoringTest {
         assertThat(structured(applied).path("sources").get(0).path("id").asText()).isEqualTo("crm_orders");
         assertThat(structured(applied).path("sources").get(0).path("connector").asText()).isEqualTo("mysql");
         assertThat(applied.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD);
+
+        // 9. Republishing over an existing Pipeline is refused with ARTIFACT_CONFLICT to preserve first-publish semantics.
+        HttpResponse<String> republished = callTool("pipeline_draft_publish",
+                Map.of("pipelineId", "orders_sync", "revision", 2),
+                List.of("workload:read", "workload:write"), CLUSTER_A);
+        assertThat(republished.statusCode()).isEqualTo(200);
+        assertThat(isToolError(republished)).isTrue();
+        assertThat(structured(republished).path("code").asText())
+                .isEqualTo(PipelineDraftError.ARTIFACT_CONFLICT.code());
+        assertThat(CanonicalHash.of(artifacts.get("orders_sync").orElseThrow()))
+                .isEqualTo(pubResult.path("artifactHash").asText());
     }
 
     @Test

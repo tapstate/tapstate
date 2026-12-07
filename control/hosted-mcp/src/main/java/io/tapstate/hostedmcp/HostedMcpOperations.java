@@ -41,7 +41,7 @@ public final class HostedMcpOperations implements HostedMcpAccess {
     private static final Set<String> PIPELINE_GET_KEYS = Set.of("id");
     private static final Set<String> DRAFT_GET_KEYS = Set.of("pipelineId");
     private static final Set<String> DRAFT_PREVIEW_KEYS = Set.of("pipelineId", "revision");
-    private static final Set<String> DRAFT_PUBLISH_KEYS = Set.of("pipelineId", "revision", "expectedArtifactHash");
+    private static final Set<String> DRAFT_PUBLISH_KEYS = Set.of("pipelineId", "revision");
     private static final Pattern SAFE_CONSOLE_ID = Pattern.compile("[A-Za-z0-9._-]+");
 
     private final SourceProjectionService sources;
@@ -200,10 +200,9 @@ public final class HostedMcpOperations implements HostedMcpAccess {
         PipelineDraft draft = HostedMcpDraftJson.readForCreate(json, args, request.subject());
         enforceWriteDeadline(request);
         try {
-            PipelineDraftMutation outcome = drafts.create(request.subject(), draft);
-            refuse(outcome, draft.pipelineId());
-            PipelineDraft created = drafts.find(draft.pipelineId())
-                    .orElseThrow(() -> draftError(PipelineDraftError.NOT_FOUND, draft.pipelineId()));
+            PipelineDraftService.WriteResult outcome = drafts.createDraft(request.subject(), draft);
+            refuse(outcome.mutation(), draft.pipelineId());
+            PipelineDraft created = Objects.requireNonNull(outcome.draft(), "created draft");
             auditLog(request, ControlOperations.PIPELINE_DRAFT_CREATE, created.pipelineId(), "created");
             return draftMutationBody(created, request.callId());
         } catch (TapstateException failure) {
@@ -220,10 +219,10 @@ public final class HostedMcpOperations implements HostedMcpAccess {
                 json, args, pipelineId, expectedRevision + 1, request.subject());
         enforceWriteDeadline(request);
         try {
-            PipelineDraftMutation outcome = drafts.save(request.subject(), pipelineId, expectedRevision, replacement);
-            refuse(outcome, pipelineId);
-            PipelineDraft updated = drafts.find(pipelineId)
-                    .orElseThrow(() -> draftError(PipelineDraftError.NOT_FOUND, pipelineId));
+            PipelineDraftService.WriteResult outcome = drafts.saveDraft(
+                    request.subject(), pipelineId, expectedRevision, replacement);
+            refuse(outcome.mutation(), pipelineId);
+            PipelineDraft updated = Objects.requireNonNull(outcome.draft(), "updated draft");
             auditLog(request, ControlOperations.PIPELINE_DRAFT_REPLACE, updated.pipelineId(), "replaced");
             return draftMutationBody(updated, request.callId());
         } catch (TapstateException failure) {
@@ -237,11 +236,10 @@ public final class HostedMcpOperations implements HostedMcpAccess {
         rejectUnknownKeys(args, DRAFT_PUBLISH_KEYS);
         String pipelineId = requiredText(args, "pipelineId");
         long revision = positiveLong(args, "revision");
-        String expectedArtifactHash = optionalNullableString(args, "expectedArtifactHash");
         enforceWriteDeadline(request);
         try {
-            PipelineDraftService.PublishResult result = drafts.publish(
-                    pipelineId, revision, expectedArtifactHash, request.subject());
+            PipelineDraftService.PublishResult result = drafts.publishFirst(
+                    pipelineId, revision, request.subject());
             refuse(result.mutation(), pipelineId);
             auditLog(request, ControlOperations.PIPELINE_DRAFT_PUBLISH, pipelineId, "published");
             Map<String, Object> body = new LinkedHashMap<>();
@@ -375,17 +373,6 @@ public final class HostedMcpOperations implements HostedMcpAccess {
         }
         if (!(value instanceof String text) || text.isBlank()) {
             throw malformed(field + " must be a non-blank string");
-        }
-        return text;
-    }
-
-    private static String optionalNullableString(Map<String, Object> arguments, String field) {
-        Object value = arguments.get(field);
-        if (value == null) {
-            return null;
-        }
-        if (!(value instanceof String text) || text.isBlank()) {
-            throw malformed(field + " must be a non-blank string or null");
         }
         return text;
     }
