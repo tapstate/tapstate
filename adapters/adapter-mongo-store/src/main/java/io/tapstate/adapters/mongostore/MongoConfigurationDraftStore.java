@@ -88,7 +88,7 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
     }
 
     @Override public RevisionFeed watchRevisions() {
-        return new MongoDraftRevisionFeed(drafts, watchTiming);
+        return new MongoDraftRevisionFeed(client, drafts, watchTiming);
     }
 
     @Override public Optional<Long> deletedRevision(String id) {

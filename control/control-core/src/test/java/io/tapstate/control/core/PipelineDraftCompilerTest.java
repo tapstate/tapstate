@@ -19,6 +19,7 @@ import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.spi.store.PipelineDraft;
 import org.junit.jupiter.api.Test;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -539,6 +540,90 @@ class PipelineDraftCompilerTest {
         String canonical = new CanonicalWriter().write(compiled);
         assertThat(canonical).contains("soft_delete: is_deleted", "soft_delete: root_deleted");
         assertThat(new CanonicalWriter().write(compiler.compileCandidate(draft))).isEqualTo(canonical);
+    }
+
+    @Test
+    void compilesWizardAggregateAndUsesTheAggregateStepOutputNameForTargetRename() {
+        PipelineDraft template = wizardDraft();
+        Map<String, Object> aggregateFields = new LinkedHashMap<>();
+        aggregateFields.put("key", List.of("id"));
+        aggregateFields.put("where", "=after.status != 'cancelled'");
+        aggregateFields.put("groupBy", Map.of("region", "$region"));
+        aggregateFields.put("fields", Map.of(
+                "order_count", Map.of("count", true),
+                "revenue", Map.of("sum", "$amount", "default", 0)));
+        PipelineDraft.Output output = new PipelineDraft.Output("source", Map.of(
+                "sourceId", "warehouse",
+                "table", "sales_by_region",
+                "writeMode", "upsert",
+                "onFullLoad", "clear"));
+        PipelineDraft draft = withWizard(template, template.wizard().root(), List.of(),
+                List.of(new PipelineDraft.Transform("sales_by_region_agg", "aggregate", aggregateFields)),
+                output);
+
+        PipelineResource compiled = compiler.compile(draft);
+        Step.Inline step = (Step.Inline) compiled.transforms().getFirst();
+        ServeBlock.Inline serve = (ServeBlock.Inline) compiled.serve();
+
+        assertThat(step.id()).isEqualTo("sales_by_region_agg");
+        assertThat(step.body()).isInstanceOf(TransformBody.Aggregate.class);
+        TransformBody.Aggregate body = (TransformBody.Aggregate) step.body();
+        assertThat(body.key()).containsExactly("id");
+        assertThat(body.where()).isEqualTo("=after.status != 'cancelled'");
+        assertThat(body.groupBy()).containsEntry("region", "$region");
+        assertThat(body.fields()).containsKeys("order_count", "revenue");
+        assertThat(serve.from()).isEqualTo(FromClause.list(FromRef.literal("sales_by_region_agg")));
+        assertThat(serve.sync().getFirst().onFullLoad()).isEqualTo(io.tapstate.core.model.OnFullLoad.CLEAR);
+        assertThat(TableRename.apply("sales_by_region_agg", serve.sync().getFirst().rename()))
+                .isEqualTo("sales_by_region");
+        io.tapstate.core.dsl.AggregateStepRules.validate(List.of(compiled));
+        String canonical = new CanonicalWriter().write(compiled);
+        assertThat(new CanonicalWriter().write(new DslParser().parse(canonical))).isEqualTo(canonical);
+    }
+
+    @Test
+    void wizardAggregateWithoutClearFullLoadIsRefusedByAggregateRules() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft draft = withWizard(template, template.wizard().root(), List.of(),
+                List.of(new PipelineDraft.Transform("totals", "aggregate", Map.of(
+                        "fields", Map.of("order_count", Map.of("count", true))))),
+                template.wizard().output());
+
+        PipelineResource compiled = compiler.compile(draft);
+
+        assertThatThrownBy(() -> io.tapstate.core.dsl.AggregateStepRules.validate(List.of(compiled)))
+                .isInstanceOf(io.tapstate.core.common.TapstateException.class)
+                .hasMessageContaining("TS0500012");
+    }
+
+    @Test
+    void wizardRootAggregatePreTransformWithRelationsRenamesTheAssembledRootPreStepName() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Root originalRoot = template.wizard().root();
+        PipelineDraft.Transform rootAggregate = new PipelineDraft.Transform("agg_root", "aggregate", Map.of(
+                "key", List.of("id"),
+                "groupBy", Map.of("region", "$region"),
+                "fields", Map.of("order_count", Map.of("count", true))));
+        PipelineDraft.Root aggregatedRoot = new PipelineDraft.Root(
+                originalRoot.id(), originalRoot.sourceId(), originalRoot.table(),
+                List.of("region"), List.of(rootAggregate));
+        PipelineDraft.Related regionLookup = related(
+                "regions", originalRoot.id(), PipelineDraft.Shape.OBJECT, "region_info",
+                List.of("code"), List.of(new PipelineDraft.FieldPair("code", "region")));
+        PipelineDraft.Output output = new PipelineDraft.Output("source", Map.of(
+                "sourceId", "warehouse",
+                "table", "regional_sales_enriched",
+                "writeMode", "upsert",
+                "onFullLoad", "clear"));
+
+        PipelineResource compiled = compiler.compile(withWizard(
+                template, aggregatedRoot, List.of(regionLookup), List.of(), output));
+        ServeBlock.Inline serve = (ServeBlock.Inline) compiled.serve();
+        String rootPreStepId = originalRoot.id() + "__pre";
+
+        assertThat(TableRename.apply(rootPreStepId, serve.sync().getFirst().rename()))
+                .isEqualTo("regional_sales_enriched");
+        io.tapstate.core.dsl.AggregateStepRules.validate(List.of(compiled));
     }
 
     @Test
