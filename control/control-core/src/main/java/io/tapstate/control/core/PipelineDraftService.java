@@ -420,8 +420,19 @@ public final class PipelineDraftService {
 
     private static PublishResult publicationRefusal(PipelineDraftMutation outcome, FirstPublicationAttempt attempt,
             FirstPublicationAttempt.Phase phase, PipelineResource definition) {
-        if (attempt != null) attempt.failed(PipelineDraftError.forRefusal(outcome), phase, definition);
+        if (attempt != null) attempt.failed(refusalError(outcome), phase, definition);
         return new PublishResult(outcome, null, null);
+    }
+
+    public static PipelineDraftError refusalError(PipelineDraftMutation outcome) {
+        return switch (outcome) {
+            case NOT_FOUND -> PipelineDraftError.NOT_FOUND;
+            case ALREADY_EXISTS -> PipelineDraftError.ALREADY_EXISTS;
+            case REVISION_CONFLICT -> PipelineDraftError.REVISION_CONFLICT;
+            case MODE_CONFLICT -> PipelineDraftError.MODE_CONFLICT;
+            case ARTIFACT_CONFLICT -> PipelineDraftError.ARTIFACT_CONFLICT;
+            default -> throw new IllegalStateException("unexpected draft mutation: " + outcome);
+        };
     }
 
     private PipelineResource compile(String pipelineId, PipelineDraft draft) {

@@ -247,7 +247,7 @@ class PipelineDraftController {
                 || outcome == PipelineDraftMutation.DELETED || outcome == PipelineDraftMutation.PUBLISHED) {
             return;
         }
-        throw error(PipelineDraftError.forRefusal(outcome), id);
+        throw error(PipelineDraftService.refusalError(outcome), id);
     }
 
     private static TapstateException error(PipelineDraftError error, String id) {
