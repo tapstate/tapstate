@@ -125,6 +125,70 @@ class PreviewMaterializerSinkWriterFactoryTest {
     }
 
     @Test
+    void upsertsNullKeyValuesWhenTheStreamAllowsNullableGroupKeys() {
+        String mapName = mapName();
+        SinkWriter writer = new PreviewMaterializerSinkWriterFactory(
+                mapName, Map.of("by_region", List.of("region")), WriteMode.UPSERT, Set.of("by_region")).getEx();
+        Map<String, Object> nullRegionFirst = new java.util.LinkedHashMap<>();
+        nullRegionFirst.put("region", null);
+        nullRegionFirst.put("order_count", 1L);
+        Map<String, Object> nullRegionUpdated = new java.util.LinkedHashMap<>();
+        nullRegionUpdated.put("region", null);
+        nullRegionUpdated.put("order_count", 2L);
+
+        writer.write(List.of(
+                Envelope.insert(1L, "by_region", nullRegionFirst, null),
+                Envelope.insert(2L, "by_region", nullRegionUpdated, null),
+                Envelope.insert(3L, "by_region", Map.of("region", "EU", "order_count", 4L), null)))
+                .toCompletableFuture().join();
+
+        Map<String, String> rows = member.getMap(mapName);
+        assertThat(rows).hasSize(2);
+        assertThat(PreviewDocumentStorage.decode(rows.get("by_region:[null]")))
+                .containsEntry("region", null)
+                .containsEntry("order_count", 2L);
+        assertThat(PreviewDocumentStorage.decode(rows.get("by_region:[\"EU\"]")))
+                .containsEntry("region", "EU")
+                .containsEntry("order_count", 4L);
+        writer.close();
+    }
+
+    @Test
+    void aggregateStreamReplacesPriorFailureMarkersOnRecoveryWhileNonAggregateStreamMergesPartialUpdates() {
+        String mapName = mapName();
+        try (SinkWriter writer = new PreviewMaterializerSinkWriterFactory(
+                mapName,
+                Map.of("by_region", List.of("region"), "orders", List.of("id")),
+                WriteMode.UPSERT,
+                Set.of("by_region")).getEx()) {
+            writer.write(List.of(
+                    Envelope.insert(1L, "by_region", Map.of(
+                            "region", "EU",
+                            "order_count", 1L,
+                            "__tap", Map.of("aggregate", Map.of("code", "TS0500008"))), null),
+                    Envelope.insert(2L, "by_region", Map.of(
+                            "region", "EU",
+                            "order_count", 2L), null),
+                    Envelope.insert(3L, "orders", Map.of(
+                            "id", 10L,
+                            "region", "EU",
+                            "status", "open"), null),
+                    Envelope.update(4L, "orders", null, Map.of(
+                            "id", 10L,
+                            "status", "paid"), null)))
+                    .toCompletableFuture().join();
+        }
+
+        Map<String, String> rows = member.getMap(mapName);
+        assertThat(PreviewDocumentStorage.decode(rows.get("by_region:[\"EU\"]")))
+                .containsOnly(Map.entry("region", "EU"), Map.entry("order_count", 2L));
+        assertThat(PreviewDocumentStorage.decode(rows.get("orders:[10]")))
+                .containsEntry("id", 10L)
+                .containsEntry("region", "EU")
+                .containsEntry("status", "paid");
+    }
+
+    @Test
     void aCompositeKeyOverwriteRefusesUpsertInsteadOfCollapsingDistinctRows() {
         var source = new io.tapstate.spi.sink.TargetTable("orders", List.of(
                 new io.tapstate.spi.sink.TargetField("id", "INT", true),
