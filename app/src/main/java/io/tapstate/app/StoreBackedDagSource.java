@@ -3109,38 +3109,60 @@ final class StoreBackedDagSource implements DagSource {
 
     /** CONFIG can already contain the edit. Recover only the old selection, then prove the entire definition. */
     static PipelineResource retainedMatchDefinition(PipelineResource saved, SinkPreparationStore.StoppedBatch batch) {
+        var restored = retainedMatchDefinitionOrNull(saved, batch);
+        if (restored == null) throw ThreeLayerStorePort.refused();
+        return restored;
+    }
+
+    /**
+     * Reconstructs the exact pre-edit definition when only {@code match_fields} changed relative to
+     * {@code batch.authoring().pipelineHash()}, or returns {@code null} when other authoring parts changed.
+     */
+    static PipelineResource retainedMatchDefinitionOrNull(PipelineResource saved, SinkPreparationStore.StoppedBatch batch) {
         String originalHash = batch.authoring().pipelineHash();
         if (originalHash.equals(CanonicalHash.of(saved))) return saved;
+        if (!(saved.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) return null;
         var layouts = new HashMap<String, SinkPreparationStore.MatchLayout>();
         for (var entry : batch.layout()) {
-            if (layouts.put(entry.node(), entry) != null) throw ThreeLayerStorePort.refused();
+            if (layouts.put(entry.node(), entry) != null) return null;
         }
         var byNode = new HashMap<String, Map<String, List<String>>>();
         for (var receipt : batch.receipts()) {
             var key = receipt.input().key();
             if (key.purpose() != PipelineNode.Purpose.SYNC || !key.scope().pipelineId().equals(saved.id())) {
-                throw ThreeLayerStorePort.refused();
+                return null;
             }
             var tables = byNode.computeIfAbsent(key.nodeId(), ignored -> new HashMap<>());
-            if (tables.put(key.target(), receipt.input().matchFields()) != null) throw ThreeLayerStorePort.refused();
+            if (tables.put(key.target(), receipt.input().matchFields()) != null) return null;
         }
-        var restored = replaceMatchFields(saved, writer -> {
-            var node = syncNodeId(writer);
+        var writers = new ArrayList<SyncElement>();
+        for (var writer : serve.sync()) {
+            MatchFieldsRules.validateElement(writer, syncNodeId(writer));
+            var stripped = new SyncElement(writer.id(), writer.source(), writer.writeMode(), writer.rename(),
+                    writer.ddl(), writer.onFullLoad(), writer.execution());
+            var node = syncNodeId(stripped);
             var layout = layouts.remove(node);
-            if (layout == null) return writer;
+            if (layout == null) {
+                writers.add(stripped);
+                continue;
+            }
             var tables = byNode.get(node);
-            if (tables == null) throw ThreeLayerStorePort.refused();
+            if (tables == null) return null;
             var overrides = new LinkedHashMap<String, List<String>>();
             for (var table : layout.overrides()) {
                 var fields = tables.get(table);
-                if (fields == null || fields.isEmpty()) throw ThreeLayerStorePort.refused();
+                if (fields == null || fields.isEmpty()) return null;
                 overrides.put(table, fields);
             }
-            return new SyncElement(writer.id(), writer.source(), writer.writeMode(), writer.rename(), writer.ddl(),
-                    writer.onFullLoad(), writer.execution(), layout.defaults().isEmpty() ? null : layout.defaults(),
-                    overrides.isEmpty() ? null : overrides);
-        });
-        if (!layouts.isEmpty() || !originalHash.equals(CanonicalHash.of(restored))) throw ThreeLayerStorePort.refused();
+            writers.add(new SyncElement(stripped.id(), stripped.source(), stripped.writeMode(), stripped.rename(),
+                    stripped.ddl(), stripped.onFullLoad(), stripped.execution(),
+                    layout.defaults().isEmpty() ? null : layout.defaults(),
+                    overrides.isEmpty() ? null : overrides));
+        }
+        var restored = new PipelineResource(saved.id(), saved.metadata(), saved.sources(), saved.transforms(),
+                saved.view(), new ServeBlock.Inline(serve.id(), serve.from(), writers, serve.query(), serve.push()),
+                saved.settings(), saved.experimental());
+        if (!layouts.isEmpty() || !originalHash.equals(CanonicalHash.of(restored))) return null;
         return restored;
     }
 

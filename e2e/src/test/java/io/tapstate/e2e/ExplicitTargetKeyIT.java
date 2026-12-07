@@ -519,9 +519,16 @@ class ExplicitTargetKeyIT {
     }
 
     private static void startKeepingBothTargets(ControlPlane control) {
+        // Warm two pooled target data-browser instances before the 1.5s per-target start-check budget
+        // so high-latency managed Atlas endpoints do not cancel cold connector opens on every retry.
+        java.util.concurrent.CompletableFuture.allOf(
+                java.util.concurrent.CompletableFuture.runAsync(() -> control.collections("order_destination")),
+                java.util.concurrent.CompletableFuture.runAsync(() -> control.collections("order_destination"))).join();
         // A cold connector can time out for just one collection. Use the same complete report for both decisions.
+        var lastFindings = new java.util.concurrent.atomic.AtomicReference<Object>();
         Await.until("both target collections are visible to the initial checks", BOUND, () -> {
             var report = control.startChecks(PIPELINE);
+            lastFindings.set(report.get("findings"));
             var decisions = new ArrayList<Map<String, Object>>();
             for (var item : (List<?>) report.get("findings")) {
                 if (item instanceof Map<?, ?> finding && "CONFIRM".equals(finding.get("behavior"))) {
@@ -533,7 +540,7 @@ class ExplicitTargetKeyIT {
             var answer = control.start(PIPELINE, decisions, (String) report.get("contentHash"));
             assertThat(answer.status()).as("start keeping both targets").isEqualTo(200);
             return true;
-        }, () -> "expected keep decisions for both existing targets");
+        }, () -> "expected keep decisions for both existing targets, last findings=" + lastFindings.get());
     }
 
     private static void checkStoppedSyncPreparations(InProcessServer server, PreparedNativeStore storage,

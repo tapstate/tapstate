@@ -307,7 +307,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
 
     private List<SinkPreparationStore.Input> prepareRetainedSwitch(PipelineConvergencePass pass,
             ReadOnlyArtifactSnapshot snapshot, SourceModelSnapshot models, PipelinePreparationInputs inputs,
-            List<SinkPreparationStore.Input> targets) {
+            List<SinkPreparationStore.Input> targets, SinkPreparationStore.Key changed) {
         var scope = pass.scope();
         var id = scope.pipelineId();
         var prior = pass.claim();
@@ -335,7 +335,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             throw ThreeLayerStorePort.refused();
         }
         var candidate = StoredArtifacts.requirePipeline(snapshot, id);
-        var previous = StoreBackedDagSource.retainedMatchDefinition(candidate, baseline);
+        var previous = StoreBackedDagSource.retainedMatchDefinitionOrNull(candidate, baseline);
+        if (previous == null) {
+            throw StoreBackedDagSource.unverifiedSelection(id, changed.nodeId(), changed.target());
+        }
         var definitions = ReadOnlyArtifactSnapshot.overlay(snapshot, List.of(previous));
         var expanded = PipelineInlining.inline(previous, definitions);
         if (!(expanded.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) throw ThreeLayerStorePort.refused();

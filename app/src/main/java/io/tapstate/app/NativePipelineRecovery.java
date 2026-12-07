@@ -70,7 +70,8 @@ final class NativePipelineRecovery {
     }
     interface MatchChangeInspector {
         List<SinkPreparationStore.Input> inspect(PipelineConvergencePass pass, ReadOnlyArtifactSnapshot snapshot,
-                SourceModelSnapshot models, PipelinePreparationInputs inputs, List<SinkPreparationStore.Input> targets);
+                SourceModelSnapshot models, PipelinePreparationInputs inputs, List<SinkPreparationStore.Input> targets,
+                SinkPreparationStore.Key changed);
     }
 
     StoreBackedDagSource.CapturedStartGuard capturedStartGuard(MatchChangeInspector changes) {
@@ -136,7 +137,7 @@ final class NativePipelineRecovery {
                     || pass.metricState().stoppedStart().isEmpty()) {
                 throw StoreBackedDagSource.unverifiedSelection(id, changed.nodeId(), changed.target());
             }
-            var candidate = changes.inspect(pass, snapshot, retained, inputs, targets);
+            var candidate = changes.inspect(pass, snapshot, retained, inputs, targets, changed);
             return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained, candidate);
         }
         // A completed cache recovery keeps its pinned connectors across later ordinary restarts.
