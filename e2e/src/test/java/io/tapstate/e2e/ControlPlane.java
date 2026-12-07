@@ -430,12 +430,15 @@ final class ControlPlane {
     }
 
     /** A fault witness can wait through the driver's transaction retry window, preserving coded refusals. */
-    Optional<List<String>> artifactIdsIfConfigurationAvailable(Duration timeout) {
+    Optional<List<String>> artifactIdsIfConfigurationAvailable(Duration timeout, String... publishedUnavailableCodes) {
         HttpResponse<String> response = send(authedGet("/api/artifacts", timeout));
-        if (response.statusCode() == 503
-                && Set.of(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE.code(),
-                        io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code()).contains(codeOf(response.body()))) {
-            return Optional.empty();
+        if (response.statusCode() == 503) {
+            String code = codeOf(response.body());
+            if (io.tapstate.spi.store.IoError.STORE_UNAVAILABLE.code().equals(code)
+                    || io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code().equals(code)
+                    || java.util.Arrays.asList(publishedUnavailableCodes).contains(code)) {
+                return Optional.empty();
+            }
         }
         return Optional.of(artifactIds(response));
     }
