@@ -42,35 +42,40 @@ class RealMySqlToAtlasPipelineIT {
 
     @Test
     void atlasRefusesMissingRowsAndConflictsOnEachUniqueIndex() throws Exception {
-        String database = "ts_move_" + UUID.randomUUID().toString().replace("-", "");
+        String database = shortDatabaseName("ts_move_");
         ExplicitTargetKeyIT.verifyConditionalMoves(database, inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database));
     }
 
     @Test
     void orderedMatchFieldsKeepAtlasDocumentIdentityThroughFilterAndKeyChanges() throws Exception {
-        String database = "ts_match_" + UUID.randomUUID().toString().replace("-", "");
+        String database = shortDatabaseName("ts_match_");
         String targetUri = inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database);
         ExplicitTargetKeyIT.verifyOrders(database, targetUri, true, false);
     }
 
     @Test
     void nestedOrdersRetainAtlasIdentityAcrossBusinessAndRootKeyChanges() throws Exception {
-        String database = "ts_nest_" + UUID.randomUUID().toString().replace("-", "");
+        String database = shortDatabaseName("ts_nest_");
         ExplicitTargetKeyIT.verifyNestedOrders(database, inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database));
     }
 
     @Test
     void stoppedNestSwitchesOneAtlasTargetToTheCompoundKeyAfterRepair() throws Exception {
-        String database = "ts_switch_" + UUID.randomUUID().toString().replace("-", "");
+        String database = shortDatabaseName("ts_switch_");
         String targetUri = inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database);
         ExplicitTargetKeyIT.verifySharedNestMatchChange(database, targetUri);
     }
 
     @Test
     void confirmedAtlasNestMoveSurvivesACrashBeforeIntervalRetirement() throws Exception {
-        String database = "ts_retire_" + UUID.randomUUID().toString().replace("-", "");
+        String database = shortDatabaseName("ts_retire_");
         String targetUri = inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database);
         DefaultKeyMoveRecoveryIT.verifySharedNestRetirement(database, targetUri);
+    }
+
+    private static String shortDatabaseName(String prefix) {
+        // Managed Atlas tiers cap database names at 38 bytes.
+        return prefix + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
     }
 
     @ParameterizedTest(name = "{0}/REAL_PROCESS")
