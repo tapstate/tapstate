@@ -235,16 +235,34 @@ class NotificationTest(unittest.TestCase):
             for repeat, row in enumerate(rows[backlog], 1):
                 row["paired_arms"] = {
                     "first": {"status": "completed", "mode": "backlog-throughput",
-                              "backlog_completion": {"status": "eligible", "completion_ms": 2000,
-                                                     "confirmed_target_writes": 1000}},
+                              "backlog_completion": {"status": "eligible", "completion_ms": 300_060,
+                                                     "confirmed_target_writes": 29_699}},
                     "second": {"status": "completed", "mode": "backlog-throughput",
                                "backlog_completion": {"status": "eligible" if repeat == 1 else "insufficient",
                                                       "completion_ms": 3000, "confirmed_target_writes": 600}},
                 }
+            rows[backlog][0]["pressure_checks"] = [
+                {"arm": "first", "cycle": 1, "phase": "measurement", "offered_per_second": 90,
+                 "achieved_per_second": 26_999 / 300, "seconds": 300, "status": "passed"},
+            ]
+            rows[live][0]["pressure_checks"] = [
+                {"arm": "single", "cycle": 1, "phase": "measurement", "offered_per_second": 8,
+                 "achieved_per_second": 47 / 6, "seconds": 6, "status": "passed"},
+            ]
+            rows[live][1]["pressure_checks"] = [
+                {"arm": "single", "cycle": 1, "phase": "measurement", "offered_per_second": 8,
+                 "seconds": 6, "status": "incomplete-window"},
+            ]
             report["results"] = [row for case_rows in rows.values() for row in case_rows]
             summary = actions_report.summary(report, REPOSITORY)
-            self.assertIn("Avg sync rate (writes/s)", summary)
-            for case, expected in ((snapshot, "2,079.3"), (backlog, "first 500.0 · second 200.0 (1/2)"),
+            self.assertIn("Avg confirmed target writes/s", summary)
+            self.assertIn("each eligible snapshot or backlog repeat", summary)
+            self.assertIn("initial backlog and incoming changes", summary)
+            self.assertIn("| Offered source changes/s | Actual committed source changes/s | CDC window (s) |", summary)
+            self.assertIn(f"| {backlog} | 1 | first / 1 measurement | 90 | 90.0 | 300 |", summary)
+            self.assertIn(f"| {live} | 1 | single / 1 measurement | 8 | 7.83 | 6 |", summary)
+            self.assertIn(f"| {live} | 2 | single / 1 measurement | 8 | unavailable | 6 |", summary)
+            for case, expected in ((snapshot, "2,079.3"), (backlog, "first 99.0 · second 200.0 (1/2)"),
                                    (live, "unavailable")):
                 line = next(line for line in summary.splitlines() if line.startswith(f"| {case}@"))
                 self.assertTrue(line.endswith(f"| {expected} |"), line)
