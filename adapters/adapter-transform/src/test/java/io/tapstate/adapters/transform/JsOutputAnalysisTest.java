@@ -39,6 +39,22 @@ class JsOutputAnalysisTest {
         assertThat(output.after().fields().get("vip")).isEqualTo(VIP);
     }
 
+    @Test void negatingAnUnknownConditionPreservesBothImagesAndBothFilterOutcomes() {
+        var script = """
+                function filter(r) { return !r.before.vip; }
+                function process(r) {
+                    if (!r.after.vip) { r.after.discount = 1; }
+                    if (!r.before) { r.after.inserted = true; }
+                    return r;
+                }
+                """;
+        var result = JsOutputAnalysis.analyze(script, List.of(UPDATE)).getFirst().output();
+        assertThat(result.minEmissions()).isZero();
+        assertThat(result.maxEmissions()).isOne();
+        assertThat(result.after().fields()).doesNotContainKey("inserted");
+        assertThat(result.after().fields().get("discount").presence()).isEqualTo(Presence.CONDITIONAL);
+    }
+
     @Test void filterEffectsAndDeleteBeforeImageUseTheRuntimeOrder() {
         var script = """
                 function filter(r){if(r.before){r.before.seen=true;} return r.before.vip;}

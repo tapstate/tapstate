@@ -61,24 +61,63 @@ class NativeStoppedTerminalRecheckTest {
         verifyNoMoreInteractions(f.cache, f.intents, f.operators);
     }
 
+    private static final class Inspection {
+        final Fixture f = new Fixture();
+        final PipelineActuationOwnership ownership = mock(PipelineActuationOwnership.class);
+        final PipelineActuationOwnership.Control command = mock(PipelineActuationOwnership.Control.class);
+        final StateStore states = mock(StateStore.class);
+
+        Inspection() {
+            when(ownership.controlAfterPass(eq(SCOPE), eq(false), any())).thenReturn(command);
+            when(command.claim()).thenReturn(FENCE);
+            when(f.cache.pipelineStates(SCOPE)).thenReturn(states);
+            when(states.read("p")).thenReturn(Optional.of(CHECKPOINT));
+            var preparations = mock(PipelineStatePreparations.class);
+            var node = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
+                    FENCE.owner(), 1, 0, 1);
+            when(f.config.preparations()).thenReturn(preparations);
+            when(preparations.read("p")).thenReturn(Optional.of(new PipelinePreparation("p", 2,
+                    PipelinePreparation.Phase.COMPLETE, SCOPE, java.util.UUID.randomUUID().toString(), node)));
+            when(f.config.keyMoveWindows()).thenReturn(mock(PipelineKeyMoveWindows.class));
+        }
+
+        void invalidate(String change) {
+            switch (change) {
+                case "edit" -> when(f.config.configurationRevision()).thenReturn(2L);
+                case "checkpoint" -> when(states.read("p")).thenReturn(Optional.of(
+                        new CheckpointDoc("p", "STOPPED", 8, Instant.EPOCH)));
+                case "restart" -> when(f.intents.loadForActuation("p")).thenReturn(Optional.of(
+                        new PipelineIntentSnapshot(SCOPE, 13, new DesiredState("p", PipelineState.RUNNING, "revision", false))));
+                case "new-plan" -> when(f.plans.terminalAt(SCOPE, FENCE)).thenReturn(false);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"edit", "restart", "new-plan", "checkpoint"})
+    void ordinaryInspectionRejectsAChangedStopDuringComparison(String change) {
+        var inspection = new Inspection();
+        var compared = new java.util.concurrent.atomic.AtomicBoolean();
+        assertThatThrownBy(() -> inspection.f.recheck.inspectStopped(inspection.ownership, PROCESSED, 7,
+                (claim, guard, scan, requireStopped) -> {
+                    guard.run();
+                    compared.set(true);
+                    inspection.invalidate(change);
+                    return 1;
+                }))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+        assertThat(compared.get()).isTrue();
+        verify(inspection.command).close();
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"edit", "restart", "pending", "new-plan", "checkpoint", "takeover", "late-edit", "late-plan", "late-write"})
     void onlineInspectionDiscardsRowsIfTheStopOrOutputIsNoLongerSettled(String change) {
-        var f = new Fixture();
-        var ownership = mock(PipelineActuationOwnership.class);
-        var command = mock(PipelineActuationOwnership.Control.class);
-        when(ownership.controlAfterPass(eq(SCOPE), eq(false), any())).thenReturn(command);
-        when(command.claim()).thenReturn(FENCE);
-        var states = mock(StateStore.class);
-        when(f.cache.pipelineStates(SCOPE)).thenReturn(states);
-        when(states.read("p")).thenReturn(Optional.of(CHECKPOINT));
-        var preparations = mock(PipelineStatePreparations.class);
-        var node = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"),
-                FENCE.owner(), 1, 0, 1);
-        when(f.config.preparations()).thenReturn(preparations);
-        when(preparations.read("p")).thenReturn(Optional.of(new PipelinePreparation("p", 2,
-                PipelinePreparation.Phase.COMPLETE, SCOPE, java.util.UUID.randomUUID().toString(), node)));
-        when(f.config.keyMoveWindows()).thenReturn(mock(PipelineKeyMoveWindows.class));
+        var inspection = new Inspection();
+        var f = inspection.f;
+        var ownership = inspection.ownership;
+        var command = inspection.command;
         var visitor = mock(PipelineStoreViews.NestVisitor.class);
         if (change.equals("takeover")) {
             var next = mock(PipelineActuationOwnership.Control.class);
@@ -100,14 +139,7 @@ class NativeStoppedTerminalRecheckTest {
             call.getArgument(3, Runnable.class).run();
             call.getArgument(4, PipelineStoreViews.NestVisitor.class)
                     .accept(location, "key", new byte[]{1}, change.equals("pending"));
-            switch (change) {
-                case "edit" -> when(f.config.configurationRevision()).thenReturn(2L);
-                case "checkpoint" -> when(states.read("p")).thenReturn(Optional.of(
-                        new CheckpointDoc("p", "STOPPED", 8, Instant.EPOCH)));
-                case "restart" -> when(f.intents.loadForActuation("p")).thenReturn(Optional.of(
-                        new PipelineIntentSnapshot(SCOPE, 13, new DesiredState("p", PipelineState.RUNNING, "revision", false))));
-                case "new-plan" -> when(f.plans.terminalAt(SCOPE, FENCE)).thenReturn(false);
-            }
+            inspection.invalidate(change);
             return new MongoCacheDomain.StoppedNestReading(java.util.Map.of(location, 1L), () -> {
                 if (change.equals("late-write") && delivery.get()) throw ThreeLayerStorePort.refused();
             });
