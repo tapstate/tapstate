@@ -5,6 +5,7 @@ import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.sql.Expr;
 import io.tapstate.core.sql.Expressions;
 import io.tapstate.core.sql.JoinPlan;
@@ -16,6 +17,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /** Field provenance and row identity for an authored output. A candidate describes the source domain only. */
 public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> identities, Reason uncertainty) {
@@ -61,6 +63,13 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
             }
             return true;
         }
+
+        boolean matchesSet(List<String> fields) {
+            if (unavailable != null || fields.size() != outputNames.size()) return false;
+            var distinct = new LinkedHashSet<>(fields);
+            if (distinct.size() != fields.size()) return false;
+            return outputNames.stream().allMatch(component -> component.stream().anyMatch(distinct::contains));
+        }
     }
 
     public NodeModelEvidence {
@@ -97,7 +106,11 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
         if (inputs.size() == 1 && operator instanceof TransformBody.Unwind unwind) {
             return expanded(node, unwind, output, inputs.getFirst());
         }
-        if (inputs.size() == 1 && (operator instanceof TransformBody.Filter || operator instanceof TransformBody.Union)) return inputs.getFirst();
+        if (inputs.size() == 1 && (operator instanceof TransformBody.Filter
+                || operator instanceof TransformBody.Union
+                || operator instanceof ViewBlock.Inline)) {
+            return inputs.getFirst();
+        }
         if (inputs.size() == 1 && operator instanceof TransformBody.MapProjection map) {
             var input = inputs.getFirst();
             if (input.uncertainty == Reason.UNKNOWN_OUTPUT) return unknown();
@@ -121,7 +134,7 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
             }
             for (var name : names) {
                 var rule = rules.get(name);
-                var field = projectedField(name, output.columns().get(name), rule, input.fields);
+                var field = projectedField(name, output.columns().get(name), rule, input.fields, consumed);
                 fields.put(name, field);
                 String from = rule instanceof FieldRule.Rename rename && input.fields.containsKey(rename.sourceField())
                         ? rename.sourceField() : name;
@@ -134,7 +147,11 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
         if (inputs.stream().anyMatch(input -> input.uncertainty == Reason.UNKNOWN_OUTPUT)) return unknown();
         var fields = new LinkedHashMap<String, Field>();
         if (operator instanceof TransformBody.Union) {
-            output.columns().forEach((name, type) -> fields.put(name, unionField(name, type, inputs)));
+            var names = new LinkedHashSet<>(output.columns().keySet());
+            for (var input : inputs) names.addAll(input.fields.keySet());
+            for (var name : names) {
+                fields.put(name, unionField(name, output.columns().get(name), inputs));
+            }
         } else {
             output.columns().forEach((name, type) -> fields.put(name, fromType(type, Presence.UNKNOWN)));
         }
@@ -189,17 +206,17 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
         if ("append-only".equals(nest.root().mode())) {
             effective = List.of();
         } else if (declared != null && !declared.isEmpty()) {
-            effective = rootKeys.stream().filter(key -> key.matches(declared)).toList();
+            effective = rootKeys.stream().filter(key -> key.matchesSet(declared)).toList();
         } else {
             effective = rootKeys.stream().filter(key -> key.sourceIdentity.kind == Kind.PRIMARY_KEY).toList();
-            if (effective.isEmpty() && root.identities.size() == 1) effective = rootKeys;
+            if (effective.isEmpty() && rootKeys.size() == 1) effective = rootKeys;
         }
         var retained = new LinkedHashMap<String, List<String>>();
         root.fields.forEach((name, field) -> {
             if (field == fields.get(name)) retained.put(name, List.of(name));
         });
         if (effective.isEmpty() && uncertainty == null) uncertainty = Reason.OPERATOR_IDENTITY_UNPROVEN;
-        return new NodeModelEvidence(fields, project(effective, retained), uncertainty);
+        return new NodeModelEvidence(fields, project(effective.isEmpty() ? List.of() : root.identities, retained), uncertainty);
     }
 
     /** Flat children contribute their rendered fields only when a live child exists. */
@@ -209,14 +226,17 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
         boolean partial = false;
         for (var embed : embeds) {
             if (embed.as() == EmbedAs.ARRAY) {
+                partial |= degradeOverlapping(fields, embed.path());
                 fields.put(embed.path(), new Field(TapstateType.ARRAY, Nullability.NON_NULL, Presence.REQUIRED, null));
             } else if (embed.as() == EmbedAs.OBJECT) {
+                partial |= degradeOverlapping(fields, embed.path());
                 var prior = fields.get(embed.path());
                 fields.put(embed.path(), prior == null
                         ? new Field(TapstateType.MAP, Nullability.NON_NULL, Presence.CONDITIONAL, null)
                         : new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, prior.presence, null));
             }
             for (var entry : rollups.fields(embed).entrySet()) {
+                partial |= degradeOverlapping(fields, entry.getKey());
                 fields.put(entry.getKey(), entry.getValue());
                 partial |= entry.getValue().type() == TapstateType.UNKNOWN;
             }
@@ -229,17 +249,38 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
             partial |= child == null || child.uncertainty != null;
             partial |= addEmbeddedFields(contributed, embed.embed(), aliases, rollups);
             for (var entry : contributed.entrySet()) {
+                var name = entry.getKey();
                 var field = entry.getValue();
-                if (fields.containsKey(entry.getKey())) {
+                var overlapping = fields.keySet().stream().filter(existing -> pathsOverlap(existing, name)).toList();
+                if (!overlapping.isEmpty()) {
                     partial = true;
-                    fields.put(entry.getKey(), new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, Presence.UNKNOWN, null));
+                    var uncertain = new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, Presence.UNKNOWN, null);
+                    for (var existing : overlapping) fields.put(existing, uncertain);
+                    fields.put(name, uncertain);
                 } else {
-                    fields.put(entry.getKey(), new Field(field.type, field.nullability, Presence.CONDITIONAL, field.origin));
+                    fields.put(name, new Field(field.type, field.nullability, Presence.CONDITIONAL, field.origin));
                 }
             }
         }
 
         return partial;
+    }
+
+    private static boolean degradeOverlapping(Map<String, Field> fields, String path) {
+        var overlapping = fields.keySet().stream()
+                .filter(existing -> !existing.equals(path) && pathsOverlap(existing, path)).toList();
+        if (overlapping.isEmpty()) return false;
+        var uncertain = new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, Presence.UNKNOWN, null);
+        for (var existing : overlapping) fields.put(existing, uncertain);
+        return true;
+    }
+
+    private static boolean pathsOverlap(String left, String right) {
+        boolean leftShorter = left.length() <= right.length();
+        String shorter = leftShorter ? left : right;
+        String longer = leftShorter ? right : left;
+        return longer.startsWith(shorter)
+                && (longer.length() == shorter.length() || longer.charAt(shorter.length()) == '.');
     }
 
     private static Map<String, NodeModelEvidence> inputsByAlias(List<Input> inputs) {
@@ -266,10 +307,14 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
             if (column.from() instanceof Expr.Column read) {
                 var relation = aliases.get(read.ref().source());
                 var original = relation == null ? null : relation.fields.get(read.ref().column());
-                if (original != null && original.origin != null && Expressions.preservesColumnCarrier(original.type, column.type())) {
+                if (original != null) {
                     boolean fromFact = read.ref().source().equals(fact.name());
-                    field = new Field(column.type(), fromFact ? original.nullability : field.nullability, Presence.REQUIRED, original.origin);
-                    if (fromFact) copies.computeIfAbsent(read.ref().column(), ignored -> new ArrayList<>()).add(column.name());
+                    if (original.origin != null && Expressions.preservesColumnCarrier(original.type, column.type())) {
+                        field = new Field(column.type(), fromFact ? original.nullability : field.nullability, Presence.REQUIRED, original.origin);
+                        if (fromFact) copies.computeIfAbsent(read.ref().column(), ignored -> new ArrayList<>()).add(column.name());
+                    } else if (fromFact && original.nullability == Nullability.NON_NULL) {
+                        field = new Field(column.type(), Nullability.NON_NULL, Presence.REQUIRED, null);
+                    }
                 }
             }
             fields.put(column.name(), field);
@@ -295,13 +340,20 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
         return new NodeModelEvidence(Map.of(), List.of(), Reason.UNKNOWN_OUTPUT);
     }
 
-    private static Field projectedField(String name, String type, FieldRule rule, Map<String, Field> input) {
+    private static Field projectedField(String name, String type, FieldRule rule, Map<String, Field> input, Set<String> consumed) {
         if (rule == null) return input.getOrDefault(name, fromType(type, Presence.UNKNOWN));
         if (rule instanceof FieldRule.Rename rename) {
             var carried = input.get(rename.sourceField());
-            if (carried == null) return input.getOrDefault(name, fromType(type, Presence.UNKNOWN));
-            // An absent input property can leave the original output-named property in the projected row.
-            if (rename.sourceField().equals(name) || carried.presence == Presence.REQUIRED || !input.containsKey(name)) {
+            if (carried == null) {
+                if (input.containsKey(name) && !consumed.contains(name)) {
+                    // An undeclared source field can still be present at runtime and overwrite the target field.
+                    return new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, input.get(name).presence(), null);
+                }
+                return new Field(TapstateType.UNKNOWN, Nullability.UNKNOWN, Presence.UNKNOWN, null);
+            }
+            // An absent input property can leave an unconsumed output-named property in the projected row.
+            if (rename.sourceField().equals(name) || carried.presence == Presence.REQUIRED
+                    || !input.containsKey(name) || consumed.contains(name)) {
                 return carried;
             }
             var fallback = input.get(name);
@@ -315,12 +367,35 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
     private static Field unionField(String name, String type, List<NodeModelEvidence> inputs) {
         var contributing = inputs.stream().map(input -> input.fields.get(name)).filter(Objects::nonNull).toList();
         Presence presence;
-        if (contributing.size() < inputs.size()) presence = Presence.CONDITIONAL;
-        else if (contributing.stream().allMatch(field -> field.presence == Presence.REQUIRED)) presence = Presence.REQUIRED;
-        else presence = Presence.UNKNOWN;
+        if (contributing.size() < inputs.size()) {
+            presence = Presence.CONDITIONAL;
+        } else if (contributing.stream().allMatch(field -> field.presence == Presence.REQUIRED)) {
+            presence = Presence.REQUIRED;
+        } else if (contributing.stream().allMatch(field -> field.presence == Presence.REQUIRED
+                || field.presence == Presence.CONDITIONAL)) {
+            presence = Presence.CONDITIONAL;
+        } else {
+            presence = Presence.UNKNOWN;
+        }
         var origin = contributing.stream().map(Field::origin).distinct().toList();
-        var model = fromType(type, presence);
-        return new Field(model.type, model.nullability, presence, origin.size() == 1 ? origin.getFirst() : null);
+        TapstateType resolvedType;
+        if (type != null) {
+            resolvedType = DeclaredColumnType.typeOf(type);
+        } else {
+            var types = contributing.stream().map(Field::type).distinct().toList();
+            resolvedType = types.size() == 1 ? types.getFirst() : TapstateType.UNKNOWN;
+        }
+        Nullability nullability;
+        if (!contributing.isEmpty() && contributing.stream().allMatch(field -> field.nullability == Nullability.NON_NULL)) {
+            nullability = Nullability.NON_NULL;
+        } else if (contributing.stream().anyMatch(field -> field.nullability == Nullability.MAY_BE_NULL)) {
+            nullability = Nullability.MAY_BE_NULL;
+        } else if (contributing.isEmpty() && type != null) {
+            nullability = DeclaredColumnType.nullableOf(type) ? Nullability.MAY_BE_NULL : Nullability.NON_NULL;
+        } else {
+            nullability = Nullability.UNKNOWN;
+        }
+        return new Field(resolvedType, nullability, presence, origin.size() == 1 ? origin.getFirst() : null);
     }
 
     private static Field fromType(String type, Presence presence) {

@@ -108,6 +108,24 @@ class TargetModelResolverTest {
     }
 
     @Test
+    void sourceConstraintsDeduplicatesDuplicateUniqueIndexesAndGuardsDuplicatePrimaryKeyColumns() {
+        var fields = List.of(new SourceField("id", "bigint", TapstateType.INT64),
+                new SourceField("email", "varchar", TapstateType.STRING));
+        var dupIndexes = new SourceTable("orders", fields, List.of("id"), List.of(
+                new SourceIndex("uq_email_a", List.of("email"), true),
+                new SourceIndex("uq_email_b", List.of("email"), true)), null, List.of(List.of("email")));
+        var constraints = TargetModelResolver.sourceConstraints(dupIndexes);
+        assertThat(constraints).hasSize(2);
+        assertThat(constraints.get(0).fields()).containsExactly("id");
+        assertThat(constraints.get(1).fields()).containsExactly("email");
+
+        var malformedPk = new SourceTable("orders", fields, List.of("id", "id"), List.of(
+                new SourceIndex("uq_email", List.of("email"), true)), null, List.of(List.of("email")));
+        assertThat(TargetModelResolver.sourceConstraints(malformedPk)).singleElement()
+                .satisfies(identity -> assertThat(identity.fields()).containsExactly("email"));
+    }
+
+    @Test
     void legacy_qualified_rename_follows_the_source_model_name_for_an_assembled_stream() {
         TargetTable discovered = TargetModelResolver.toTargetTable(oneColumnTable("AA_0716"));
         var identity = new io.tapstate.spi.sink.UnwindIdentity(List.of("id"), "original_id");

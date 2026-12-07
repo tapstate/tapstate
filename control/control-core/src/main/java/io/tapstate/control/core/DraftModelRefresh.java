@@ -29,7 +29,7 @@ import java.util.function.Supplier;
 
 /** Materializes saved outputs; a valid immutable model can be shared even after an edit is undone. */
 public final class DraftModelRefresh {
-    private static final int RULE_VERSION = 2;
+    private static final int RULE_VERSION = 3;
     private final Duration lease;
     private final DraftModelStore store;
     private final Function<PipelineDraft, List<PlannedOutput>> planner;

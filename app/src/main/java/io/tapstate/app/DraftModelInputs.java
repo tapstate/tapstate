@@ -111,7 +111,15 @@ final class DraftModelInputs implements ArtifactStore {
         model.put("table", table.name());
         // Nest describes embedded output properties which the physical root table does not declare.
         var fields = new LinkedHashMap<String, TargetField>();
-        table.fields().forEach(field -> fields.put(field.name(), field));
+        for (var field : table.fields()) {
+            var ev = evidence.fields().get(field.name());
+            if (ev != null && (field.inferredType() != null && field.inferredType() != ev.type()
+                    || field.primaryKey() && ev.presence() == NodeModelEvidence.Presence.CONDITIONAL)) {
+                fields.put(field.name(), new TargetField(field.name(), null, false, ev.type()));
+            } else {
+                fields.put(field.name(), field);
+            }
+        }
         evidence.fields().forEach((name, field) -> fields.computeIfAbsent(name,
                 ignored -> new TargetField(name, null, false, field.type())));
         model.put("fields", fields.values());

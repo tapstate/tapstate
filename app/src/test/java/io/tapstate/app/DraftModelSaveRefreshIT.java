@@ -1137,7 +1137,7 @@ class DraftModelSaveRefreshIT {
         assertThat(number.get("nullability")).isEqualTo("NON_NULL");
         var id = (String) row.get("modelId");
         var snapshot = store.draftModels().get("sync", Set.of(id)).get(id);
-        assertThat(snapshot.ruleVersion()).isEqualTo(2);
+        assertThat(snapshot.ruleVersion()).isEqualTo(3);
         assertThat(io.tapstate.core.common.JsonReader.parse(snapshot.modelJson())).isEqualTo(model);
         var incomplete = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
                 candidate("billing", Map.of("order_no", Map.of("sourceField", "id"), "tenant", false)));

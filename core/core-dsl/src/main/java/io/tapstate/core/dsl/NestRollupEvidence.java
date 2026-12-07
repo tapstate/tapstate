@@ -77,9 +77,9 @@ final class NestRollupEvidence {
         if (parentKey == null || parentKey.isEmpty()) {
             var input = inputs.get(parent.from());
             if (input == null) return Direction.UNKNOWN;
-            var identities = input.identities();
-            var key = identities.stream().filter(candidate -> candidate.sourceIdentity().kind() == NodeModelEvidence.Kind.PRIMARY_KEY)
-                    .findFirst().orElse(identities.size() == 1 ? identities.getFirst() : null);
+            var available = input.identities().stream().filter(candidate -> candidate.unavailable() == null).toList();
+            var key = available.stream().filter(candidate -> candidate.sourceIdentity().kind() == NodeModelEvidence.Kind.PRIMARY_KEY)
+                    .findFirst().orElse(available.size() == 1 ? available.getFirst() : null);
             if (key == null || key.outputNames().stream().anyMatch(names -> names.size() != 1)) return Direction.UNKNOWN;
             parentKey = key.outputNames().stream().map(List::getFirst).toList();
         }
