@@ -1530,6 +1530,32 @@ class PipelineDraftCompilerTest {
         assertCompileFails(dagDraft(duplicateTargets), "graph has more than one target node");
     }
 
+    @Test
+    void connectedAliasedSourceReferenceTakesPrecedenceOverUnrelatedSameNamedStep() {
+        PipelineDraft.Graph graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("src_orders", "source", "crm", "orders", Map.of(), Map.of("sourceAlias", "input_orders")),
+                new PipelineDraft.Node("src_other", "source", "crm", "customers", Map.of(), Map.of("sourceAlias", "input_customers")),
+                new PipelineDraft.Node("other_transform", "filter", null, null,
+                        Map.of("expr", "true"), Map.of("stepId", "orders")),
+                new PipelineDraft.Node("order_filter", "filter", null, null,
+                        Map.of("from", "orders", "expr", "id > 0"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", null, Map.of(), Map.of())),
+                List.of(
+                        new PipelineDraft.Edge("e1", "src_other", "other_transform"),
+                        new PipelineDraft.Edge("e2", "src_orders", "order_filter"),
+                        new PipelineDraft.Edge("e3", "order_filter", "target")),
+                new PipelineDraft.Viewport(0, 0, 1));
+
+        PipelineResource compiled = compiler.compile(dagDraft(graph));
+        Step.Inline filterStep = compiled.transforms().stream()
+                .filter(Step.Inline.class::isInstance)
+                .map(Step.Inline.class::cast)
+                .filter(step -> "order_filter".equals(step.id()))
+                .findFirst()
+                .orElseThrow();
+        assertThat(filterStep.from()).isEqualTo(FromClause.list(FromRef.literal("input_orders.orders")));
+    }
+
     private static PipelineDraft.Related withPreTransforms(PipelineDraft.Related related,
             List<PipelineDraft.Transform> transforms) {
         return new PipelineDraft.Related(related.id(), related.parentId(), related.sourceId(), related.table(),

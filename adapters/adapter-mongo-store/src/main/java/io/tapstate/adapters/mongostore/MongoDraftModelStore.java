@@ -182,17 +182,54 @@ final class MongoDraftModelStore implements DraftModelStore {
         var expired = new Document("$and", List.of(new Document("$eq", List.of(new Document("$type", time), "date")),
                 new Document("$lte", List.of(time, cutoff))));
         var projection = new Document("editModel.node", 1).append("editModel.table", 1).append("editModel.stream", 1)
-                .append("editModel.input", 1).append("completedAt", 1).append("calculation.until", 1).append("cacheScope", 1).append("expired", expired);
+                .append("editModel.input", 1).append("editModelType", new Document("$type", "$editModel"))
+                .append("completedAt", 1).append("calculation.until", 1).append("cacheScope", 1).append("expired", expired);
         return rows.aggregate(session, List.of(new Document("$match", filter), new Document("$sort", new Document("_id", 1)),
                 new Document("$limit", KEYS_PER_QUERY), new Document("$project", projection))).into(new ArrayList<>());
+    }
+
+    record ModelHeader(Output output, String input) {}
+
+    private record SlotCandidate(Document row, String modelId, String input) {}
+
+    static Document keyDocument(Document row) {
+        try {
+            var key = row.get("_id", Document.class);
+            if (key == null || key.getString("pipeline") == null || key.getString("id") == null) {
+                throw invalid("editModel");
+            }
+            return key;
+        } catch (ClassCastException error) {
+            throw invalid("editModel");
+        }
+    }
+
+    static ModelHeader readModelHeader(Document row, String pipeline) {
+        String type = row.getString("editModelType");
+        if ("missing".equals(type)) return null;
+        if (!"object".equals(type)) throw invalid(pipeline);
+        try {
+            var model = row.get("editModel", Document.class);
+            var output = new Output(model.getString("node"), model.getString("table"), model.getString("stream"));
+            String input = model.getString("input");
+            if (input == null || input.isBlank()) throw invalid(pipeline);
+            return new ModelHeader(output, input);
+        } catch (IllegalArgumentException | ClassCastException | NullPointerException error) {
+            throw invalid(pipeline);
+        }
     }
 
     /** Compare all candidate slots to the current manifests within this store observation. */
     private List<Document> collectible(ClientSession session, List<Document> page) {
         var headKeys = new java.util.LinkedHashSet<Document>();
         for (var row : page) {
-            if (row.get("editModel") != null && Boolean.TRUE.equals(row.get("expired"))) {
-                headKeys.add(scope("editHead", row.get("_id", Document.class).getString("pipeline")));
+            var key = keyDocument(row);
+            String pipeline = key.getString("pipeline");
+            requireScope(row, pipeline);
+            if (!key(pipeline, key.getString("id")).equals(key)) throw invalid(pipeline);
+            var header = readModelHeader(row, pipeline);
+            if (header != null && Boolean.TRUE.equals(row.get("expired"))) {
+                headKeys.add(scope("editHead", pipeline));
             }
         }
         var heads = new LinkedHashMap<String, Head>();
@@ -205,21 +242,19 @@ final class MongoDraftModelStore implements DraftModelStore {
                 }
             }
         }
-        var slots = new LinkedHashMap<Document, List<Document>>();
+        var slots = new LinkedHashMap<Document, List<SlotCandidate>>();
         var removable = new ArrayList<Document>();
         for (var row : page) {
-            var key = row.get("_id", Document.class);
+            var key = keyDocument(row);
             String pipeline = key.getString("pipeline");
-            requireScope(row, pipeline);
-            if (!key(pipeline, key.getString("id")).equals(key)) throw invalid(pipeline);
-            var model = row.get("editModel", Document.class);
-            if (model != null && row.get("completedAt") == null) {
+            var header = readModelHeader(row, pipeline);
+            if (header != null && row.get("completedAt") == null) {
                 removable.add(row); // Older records get a full retention period on first observation.
                 continue;
             }
             if (!Boolean.TRUE.equals(row.get("expired"))) continue;
             removable.add(row);
-            if (model == null) continue;
+            if (header == null) continue;
             var head = heads.get(pipeline);
             if (head != null && !head.refresh().retired()) {
                 if (!head.sealed()) {
@@ -227,8 +262,8 @@ final class MongoDraftModelStore implements DraftModelStore {
                     removable.removeLast();
                     continue;
                 }
-                var slot = new Output(model.getString("node"), model.getString("table"), model.getString("stream"));
-                slots.computeIfAbsent(progressKey(pipeline, head.refresh(), output(slot)), ignored -> new ArrayList<>()).add(row);
+                slots.computeIfAbsent(progressKey(pipeline, head.refresh(), output(header.output())), ignored -> new ArrayList<>())
+                        .add(new SlotCandidate(row, key.getString("id"), header.input()));
             }
         }
         if (!slots.isEmpty()) {
@@ -237,14 +272,23 @@ final class MongoDraftModelStore implements DraftModelStore {
                 while (cursor.hasNext()) {
                     var current = cursor.next();
                     var key = current.get("_id", Document.class);
-                    requireScope(current, key.getString("pipeline"));
-                    var protectedId = current.getString("modelId");
-                    for (var row : slots.get(key)) {
-                        var pending = Phase.QUEUED.name().equals(current.getString("phase"))
-                                || Phase.DERIVING.name().equals(current.getString("phase"));
-                        if (row.get("_id", Document.class).getString("id").equals(protectedId)
-                                || pending && row.get("editModel", Document.class).getString("input").equals(current.getString("input"))) {
-                            removable.remove(row);
+                    String pipeline = key.getString("pipeline");
+                    requireScope(current, pipeline);
+                    String protectedId;
+                    String phase;
+                    String currentInput;
+                    try {
+                        protectedId = current.getString("modelId");
+                        phase = current.getString("phase");
+                        currentInput = current.getString("input");
+                    } catch (ClassCastException error) {
+                        throw invalid(pipeline);
+                    }
+                    var pending = Phase.QUEUED.name().equals(phase) || Phase.DERIVING.name().equals(phase);
+                    for (var candidate : slots.get(key)) {
+                        if (candidate.modelId().equals(protectedId)
+                                || pending && candidate.input().equals(currentInput)) {
+                            removable.remove(candidate.row());
                         }
                     }
                 }
@@ -264,7 +308,7 @@ final class MongoDraftModelStore implements DraftModelStore {
         var page = access(false, session -> {
             var headers = modelHeaders(session, filter);
             if (headers.isEmpty()) return new Page(null, List.of());
-            var last = headers.getLast().get("_id", Document.class);
+            var last = keyDocument(headers.getLast());
             var next = headers.size() < KEYS_PER_QUERY ? null : new SweepCursor(last.getString("pipeline"), last.getString("id"));
             return new Page(next, collectible(session, headers).stream().map(row -> row.get("_id", Document.class)).toList());
         });
@@ -274,7 +318,7 @@ final class MongoDraftModelStore implements DraftModelStore {
             var remove = new ArrayList<Document>();
             var date = new ArrayList<Document>();
             for (var row : collectible(session, modelHeaders(session, selected))) {
-                if (row.get("editModel") != null && row.get("completedAt") == null) date.add(row.get("_id", Document.class));
+                if ("object".equals(row.getString("editModelType")) && row.get("completedAt") == null) date.add(row.get("_id", Document.class));
                 else remove.add(row.get("_id", Document.class));
             }
             if (!date.isEmpty()) rows.updateMany(session, new Document("_id", new Document("$in", date)),
