@@ -320,7 +320,7 @@ class JsOutputAnalysisTest {
         );
         for (String script : cases) {
             var derived = io.tapstate.core.dsl.JsNodeModel.derive(script, ROW, OLD, JsOutputAnalysis::analyze);
-            assertThat(derived.retainedRowFields()).as("script must not retain id: %s", script).doesNotContain("id");
+            assertThat(derived.retainedRowFields().contains("id")).as("script must not retain id: %s", script).isFalse();
         }
     }
 
