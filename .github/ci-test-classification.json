@@ -2416,6 +2416,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.ColdRecoveryStartupAuthorityIT",
+      "nightly": "feature",
+      "reason": "F-COLLAB L3: Real member processes never reissue a consumed cold-start authority and retain the sole permit across a coordinator handoff until the original startup is proved."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.ColdViewsConnectorLoadingIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Exercises first use of a cold Atlas connector, checks private dependency loading and verifies live View statistics after an insert."

@@ -413,7 +413,7 @@ class ColdClusterRecoveryIT {
                         + ", reads = " + witness(pipeline.reads(), "reads", replacements)).toList().toString());
     }
 
-    private record InitialRead(String id, String mode, Path source, Path target, Path reads) {
+    record InitialRead(String id, String mode, Path source, Path target, Path reads) {
         static InitialRead create(Path directory, Path reads, String id, String mode) throws IOException {
             return new InitialRead(id, mode, Files.createDirectory(directory.resolve(id + "-source")),
                     Files.createDirectory(directory.resolve(id + "-target")), Files.createDirectory(reads.resolve(id)));
