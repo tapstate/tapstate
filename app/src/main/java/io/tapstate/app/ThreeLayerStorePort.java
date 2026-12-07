@@ -14,6 +14,7 @@ import java.util.function.Supplier;
 
 /** A fixed admitted cache owner; ordinary queries never acquire permission for unscoped runtime writes. */
 final class ThreeLayerStorePort implements StorePort {
+    private final boolean trackRunAttempts;
     private final MongoConfigurationDomain configuration;
     private final StorageRuntime.Bound bound;
     private final PipelineConvergencePass pass;
@@ -45,38 +46,45 @@ final class ThreeLayerStorePort implements StorePort {
         this(configuration, bound, (scope, revision, inputs) -> {
             if (inputs == null) prepare.accept(scope);
             else prepareCaptured.accept(scope, inputs);
-        }, null, null, deferFirstStart);
+        }, null, null, deferFirstStart, false);
     }
 
     ThreeLayerStorePort(MongoConfigurationDomain configuration, StorageRuntime.Bound bound, PrepareStart prepare) {
-        this(configuration, bound, prepare, null, null, true);
+        this(configuration, bound, prepare, false);
+    }
+
+    ThreeLayerStorePort(MongoConfigurationDomain configuration, StorageRuntime.Bound bound, PrepareStart prepare,
+            boolean trackRunAttempts) {
+        this(configuration, bound, prepare, null, null, true, trackRunAttempts);
     }
 
     private ThreeLayerStorePort(MongoConfigurationDomain configuration, StorageRuntime.Bound bound,
-            PrepareStart prepare, PipelineConvergencePass pass, Control control, boolean deferFirstStart) {
+            PrepareStart prepare, PipelineConvergencePass pass, Control control, boolean deferFirstStart,
+            boolean trackRunAttempts) {
         this.configuration = Objects.requireNonNull(configuration); this.bound = Objects.requireNonNull(bound);
         this.prepare = Objects.requireNonNull(prepare);
         this.pass = pass; this.control = control; this.deferFirstStart = deferFirstStart;
+        this.trackRunAttempts = trackRunAttempts;
         bound.requireBusiness();
     }
     ThreeLayerStorePort forPass(PipelineConvergencePass original) {
         original.requirePipeline(original.scope().pipelineId());
         if (!business().equals(new CacheBusinessScope(original.scope().clusterId(), original.scope().bindingVersion(),
                 original.scope().cacheIncarnation()))) throw refused();
-        return new ThreeLayerStorePort(configuration, bound, prepare, original, null, false);
+        return new ThreeLayerStorePort(configuration, bound, prepare, original, null, false, false);
     }
     ThreeLayerStorePort forControl(PipelineIntentScope scope, WorkloadClaimFence claim, Runnable guard) {
         Objects.requireNonNull(guard).run();
         if (!scope.equals(scope(scope.pipelineId())) || claim.key().type() != WorkloadClaimType.PIPELINE_ACTUATION
                 || !claim.key().resourceId().equals(scope.pipelineId()) || !claim.key().clusterId().equals(scope.clusterId())) throw refused();
-        return new ThreeLayerStorePort(configuration, bound, prepare, null, new Control(scope, claim, guard, null), false);
+        return new ThreeLayerStorePort(configuration, bound, prepare, null, new Control(scope, claim, guard, null), false, false);
     }
     ThreeLayerStorePort forUnpreparedControl(MongoConfigurationDomain.AuthoringModels models, WorkloadClaimFence node, Runnable guard) {
         var scope = models.scope();
         Objects.requireNonNull(guard).run();
         if (!scope.equals(scope(scope.pipelineId())) || node.key().type() != WorkloadClaimType.NODE_SESSION
                 || !node.key().clusterId().equals(scope.clusterId())) throw refused();
-        return new ThreeLayerStorePort(configuration, bound, prepare, null, new Control(scope, node, guard, models), false);
+        return new ThreeLayerStorePort(configuration, bound, prepare, null, new Control(scope, node, guard, models), false, false);
     }
     private void active() {
         bound.requireBusiness();
@@ -373,12 +381,18 @@ final class ThreeLayerStorePort implements StorePort {
     @Override public DesiredStore desired() {
         return new DesiredStore() {
             @Override public void save(DesiredState desired) {
+                save(desired, PipelineIntentStore.RunAnalytics.NONE);
+            }
+            @Override public void saveExplicitStart(DesiredState desired) {
+                save(desired, startAnalytics(Optional.empty()));
+            }
+            private void save(DesiredState desired, PipelineIntentStore.RunAnalytics analytics) {
                 var original = scope(desired.pipelineId());
                 var intents = configuration.intents().guardedBy(ThreeLayerStorePort.this::active);
                 var previous = intents.load(desired.pipelineId());
                 if (previous.isPresent() && !previous.orElseThrow().scope().equals(original)) throw refused();
                 submit(desired, original, previous.map(PipelineIntentSnapshot::desired),
-                        previous.map(PipelineIntentSnapshot::intentRevision).orElse(0L), Optional.empty(), false);
+                        previous.map(PipelineIntentSnapshot::intentRevision).orElse(0L), Optional.empty(), false, analytics);
             }
             @Override public Optional<StartEntry> startEntry(String pipeline) {
                 if (!deferFirstStart) return Optional.empty();
@@ -415,10 +429,14 @@ final class ThreeLayerStorePort implements StorePort {
                 saveStart(desired, original, Optional.empty());
             }
             @Override public boolean commitRetainedTransition(DesiredState desired, StartIntent original) {
+                return commitRetainedTransition(desired, original, false);
+            }
+            @Override public boolean commitRetainedTransition(DesiredState desired, StartIntent original, boolean stoppedAfterFailure) {
                 active();
                 var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
                 if (!scope.pipelineId().equals(desired.pipelineId())) throw refused();
-                submit(desired, scope, original.desired(), original.revision(), Optional.empty(), false);
+                submit(desired, scope, original.desired(), original.revision(), Optional.empty(), false,
+                        new PipelineIntentStore.RunAnalytics(null, trackRunAttempts && stoppedAfterFailure));
                 return true;
             }
             @Override public ClearingStopIntent readForClearingStop(String pipeline) {
@@ -439,11 +457,15 @@ final class ThreeLayerStorePort implements StorePort {
                         current.map(PipelineIntentSnapshot::intentRevision).orElse(0L)), prepared);
             }
             @Override public boolean commitClearingStop(DesiredState desired, ClearingStopIntent clearing) {
+                return commitClearingStop(desired, clearing, false);
+            }
+            @Override public boolean commitClearingStop(DesiredState desired, ClearingStopIntent clearing, boolean stoppedAfterFailure) {
                 active();
                 var original = clearing.original();
                 var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
                 var result = configuration.intents().guardedBy(ThreeLayerStorePort.this::active)
-                        .compareAndSetClearingStop(scope, original.revision(), desired);
+                        .compareAndSetClearingStop(scope, original.revision(), desired,
+                                new PipelineIntentStore.RunAnalytics(null, trackRunAttempts && stoppedAfterFailure));
                 return switch (result) {
                     case SAVED -> true;
                     case VERSION_CONFLICT -> throw new TapstateException(io.tapstate.control.core.PipelineError.VERSION_CONFLICT,
@@ -459,7 +481,8 @@ final class ThreeLayerStorePort implements StorePort {
                     throw refused();
                 return switch (configuration.commitRetainedStart(scope, original.revision(), desired, captured.inputs(),
                         ThreeLayerStorePort.this::active,
-                        () -> bound.cache().verifyRetainedTableSelection(scope, captured.inputs(), ThreeLayerStorePort.this::active))) {
+                        () -> bound.cache().verifyRetainedTableSelection(scope, captured.inputs(), ThreeLayerStorePort.this::active),
+                        startAnalytics(Optional.of(captured)))) {
                     case SAVED -> true;
                     case FALLBACK -> false;
                     case VERSION_CONFLICT -> throw new TapstateException(io.tapstate.control.core.PipelineError.VERSION_CONFLICT,
@@ -478,13 +501,14 @@ final class ThreeLayerStorePort implements StorePort {
                 if (defersStart(desired, original, captured)) {
                     var inputs = captured.orElseThrow();
                     if (!scope.equals(inputs.scope()) || !configuration.intents().guardedBy(ThreeLayerStorePort.this::active)
-                            .compareAndSetStart(scope, original.revision(), desired, inputs.inputs())) throw refused();
+                            .compareAndSetStart(scope, original.revision(), desired, inputs.inputs(), startAnalytics(captured))) throw refused();
                     return;
                 }
-                submit(desired, scope, original.desired(), original.revision(), captured, true);
+                submit(desired, scope, original.desired(), original.revision(), captured, true, startAnalytics(captured));
             }
             private void submit(DesiredState desired, PipelineIntentScope original, Optional<DesiredState> previous,
-                    long revision, Optional<StartPreparation> captured, boolean explicitStart) {
+                    long revision, Optional<StartPreparation> captured, boolean explicitStart,
+                    PipelineIntentStore.RunAnalytics analytics) {
                 // An immediate start may supersede an explicitly clearing stop before convergence.
                 // That same fenced intent must finish replacement before preparing the new selection.
                 boolean clearsFirst = desired.purgeState() && desired.reassemble()
@@ -505,9 +529,14 @@ final class ThreeLayerStorePort implements StorePort {
                 }
                 var intents = configuration.intents().guardedBy(ThreeLayerStorePort.this::active);
                 boolean committed = explicitStart && !clearsFirst
-                        ? intents.compareAndSetExplicitStart(original, revision, desired)
-                        : intents.compareAndSet(original, revision, desired);
+                        ? intents.compareAndSetExplicitStart(original, revision, desired, analytics)
+                        : intents.compareAndSet(original, revision, desired, analytics);
                 if (!committed) throw refused();
+            }
+            private PipelineIntentStore.RunAnalytics startAnalytics(Optional<StartPreparation> captured) {
+                return trackRunAttempts ? new PipelineIntentStore.RunAnalytics(Instant.now(), false,
+                        captured.map(StartPreparation::dimensions).orElse(PipelineRunAttempt.Dimensions.EMPTY))
+                        : PipelineIntentStore.RunAnalytics.NONE;
             }
             @Override public Optional<DesiredState> read(String pipeline) {
                 active(); return configuration.intents().load(pipeline).filter(value -> !value.deleted()).map(PipelineIntentSnapshot::desired);

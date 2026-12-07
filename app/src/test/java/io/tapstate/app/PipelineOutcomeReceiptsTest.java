@@ -14,6 +14,7 @@ import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineIntentStore;
+import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.PipelineStoreViews;
 import io.tapstate.spi.store.RequiredNoteOwner;
 import io.tapstate.spi.store.RequiredNoteScope;
@@ -186,8 +187,10 @@ class PipelineOutcomeReceiptsTest {
         var failed = new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 8, at);
         var laterFailure = new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 10, at.plusSeconds(1));
         String timeout = ConnectorErrorDefinitions.READ_TIMEOUT.code();
-        when(cache.pipelineTerminalFailureCode(eq(scope), eq(failed), any())).thenReturn(Optional.of(timeout));
-        when(cache.pipelineTerminalFailureCode(eq(scope), eq(laterFailure), any())).thenReturn(Optional.empty());
+        var attempt = PipelineRunAttempt.started(at.minusSeconds(3), null);
+        when(cache.pipelineTerminalAnalytics(eq(scope), eq(failed), any()))
+                .thenReturn(Optional.of(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, timeout)));
+        when(cache.pipelineTerminalAnalytics(eq(scope), eq(laterFailure), any())).thenReturn(Optional.empty());
 
         try (var publisher = new NativePipelineRunProgressPublisher(cache, mock(), mock(), () -> {}, member, mock())
                 .withOutcomes(new PipelineOutcomeReceipts(sender, Clock.fixed(at.plusSeconds(2), ZoneOffset.UTC)))) {
@@ -196,12 +199,37 @@ class PipelineOutcomeReceiptsTest {
             replay.getValue().accept(failed);
             verify(sender).pipeline(eq("task_run_failed"), eq(scope), eq(8L), eq(at), payload.capture(), any());
             assertThat(payload.getValue().get()).containsExactlyInAnyOrderEntriesOf(Map.of(
-                    "error_code", timeout, "error_category", "timeout", "failure_stage", "source_read"));
+                    "error_code", timeout, "error_category", "timeout", "failure_stage", "source_read",
+                    "operation_id", attempt.operationId().toString(), "attempt_id", attempt.attemptId().toString(),
+                    "retry_count", 0, "duration_ms", 3000L));
+            verify(sender).task(eq("task_run_start"), eq(attempt), eq(attempt.startedAt()), payload.capture(), any());
+            assertThat(payload.getValue().get()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    "operation_id", attempt.operationId().toString(), "attempt_id", attempt.attemptId().toString(),
+                    "retry_count", 0));
 
             replay.getValue().accept(laterFailure);
             verify(sender).pipeline(eq("task_run_failed"), eq(scope), eq(10L), eq(at.plusSeconds(1)), payload.capture(), any());
             assertThat(payload.getValue().get()).isEmpty();
         }
+    }
+
+    @Test void aRetryWithAnEarlierClockStillReportsItsOwnStartAndCapturedCategories() {
+        var at = Instant.now();
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var sender = mock(CloudProductOutcomes.class);
+        var receipts = new PipelineOutcomeReceipts(sender, Clock.fixed(at.plusSeconds(1), ZoneOffset.UTC));
+        var first = PipelineRunAttempt.started(at, null);
+        var retry = PipelineRunAttempt.started(at.minusSeconds(2), first,
+                new PipelineRunAttempt.Dimensions("mongodb", "mongodb-atlas", "view"));
+        receipts.start(scope, first, Map::of);
+        receipts.start(scope, retry, () -> CloudProductOutcomes.taskAttempt(retry, Map.of(), null));
+        receipts.start(scope, retry, Map::of);
+        ArgumentCaptor<Supplier<Map<String, Object>>> parameters = ArgumentCaptor.captor();
+        verify(sender).task(eq("task_run_start"), eq(first), eq(first.startedAt()), any(), any());
+        verify(sender).task(eq("task_run_start"), eq(retry), eq(retry.startedAt()), parameters.capture(), any());
+        assertThat(parameters.getValue().get()).containsAllEntriesOf(Map.of(
+                "source_type", "mongodb", "connector_type", "mongodb-atlas", "pipeline_type", "view",
+                "retry_count", 1, "operation_id", first.operationId().toString()));
     }
 
     @Test void classifiesOnlyKnownFailureStagesAndConfirmedTimeouts() {

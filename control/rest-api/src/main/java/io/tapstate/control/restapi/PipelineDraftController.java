@@ -9,6 +9,7 @@ import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftSummary;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
@@ -136,11 +137,11 @@ class PipelineDraftController {
 
     @Verb("pipeline-draft.publish")
     @PostMapping("/pipelines/{id}/draft:publish")
-    Map<String, Object> publish(@PathVariable("id") String id, @RequestBody Map<String, Object> body) {
+    Map<String, Object> publish(@PathVariable("id") String id, @RequestBody Map<String, Object> body, HttpServletRequest http) {
         long expected = number(body.get("revision"), "revision");
         String artifactHash = body.get("artifactHash") instanceof String value ? value : null;
         PipelineDraftService.PublishResult result = service().publish(
-                id, expected, artifactHash, AuthenticatedCaller.subject());
+                id, expected, artifactHash, AuthenticatedCaller.subject(), AnalyticsRetryHeaders.read(http));
         refuse(result.mutation(), id);
         return Map.of("pipelineId", id, "revision", expected, "artifactHash", result.artifactHash(),
                 "published", true, "warnings", result.warnings());

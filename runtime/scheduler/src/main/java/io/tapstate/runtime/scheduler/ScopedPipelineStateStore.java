@@ -20,6 +20,7 @@ import java.util.function.Supplier;
 public final class ScopedPipelineStateStore implements StateStore {
     private final PipelineIntentScope scope;
     private final long intentRevision;
+    private final PipelineRunAttempt runAttempt;
     private final Supplier<WorkloadClaimFence> originalClaim;
     private final PipelineStoreViews views;
     private final Runnable requireActive;
@@ -48,17 +49,19 @@ public final class ScopedPipelineStateStore implements StateStore {
     }
 
     public ScopedPipelineStateStore(PipelineIntentScope scope,Supplier<WorkloadClaimFence> originalClaim,PipelineStoreViews views,Runnable requireActive) {
-        this(scope, 0L, originalClaim, views, requireActive);
+        this(scope, 0L, null, originalClaim, views, requireActive);
     }
 
     public ScopedPipelineStateStore(PipelineIntentSnapshot intent, Supplier<WorkloadClaimFence> claim,
             PipelineStoreViews views, Runnable requireActive) {
-        this(intent.scope(), intent.intentRevision(), claim, views, requireActive);
+        this(intent.scope(), intent.intentRevision(), intent.runAttempt(), claim, views, requireActive);
     }
 
-    private ScopedPipelineStateStore(PipelineIntentScope scope, long revision, Supplier<WorkloadClaimFence> originalClaim,
+    private ScopedPipelineStateStore(PipelineIntentScope scope, long revision, PipelineRunAttempt runAttempt,
+            Supplier<WorkloadClaimFence> originalClaim,
             PipelineStoreViews views, Runnable requireActive) {
         this.intentRevision = revision;
+        this.runAttempt = runAttempt;
         this.scope = Objects.requireNonNull(scope,"scope"); this.originalClaim = Objects.requireNonNull(originalClaim,"originalClaim");
         this.views = Objects.requireNonNull(views,"views"); this.requireActive = Objects.requireNonNull(requireActive,"requireActive");
     }
@@ -98,7 +101,7 @@ public final class ScopedPipelineStateStore implements StateStore {
             ResumeMetrics.Transition transition) {
         var original = originalClaim.get();
         requirePipeline(id);
-        return committed(views.pipelineStates(scope, original, requireActive).transitionMetrics(id, epoch, next, at, transition));
+        return committed(writeStore(original).transitionMetrics(id, epoch, next, at, transition));
     }
 
     @Override public Optional<CheckpointDoc> read(String pipelineId) {
@@ -118,13 +121,13 @@ public final class ScopedPipelineStateStore implements StateStore {
     }
     @Override public CasOutcome compareAndSwap(String pipelineId,long epoch,String next,Instant at) {
         WorkloadClaimFence original = requireOriginalClaim();
-        requirePipeline(pipelineId); return committed(views.pipelineStates(scope,original,requireActive).compareAndSwap(pipelineId,epoch,next,at));
+        requirePipeline(pipelineId); return committed(writeStore(original).compareAndSwap(pipelineId,epoch,next,at));
     }
     @Override public CasOutcome compareAndSwap(String pipelineId,long epoch,String next,Instant at,WorkloadClaimFence supplied) {
         WorkloadClaimFence original = requireOriginalClaim();
         if (!original.equals(supplied)) throw fenced();
         requirePipeline(pipelineId);
-        return committed(views.pipelineStates(scope,original,requireActive).compareAndSwap(pipelineId,epoch,next,at));
+        return committed(writeStore(original).compareAndSwap(pipelineId,epoch,next,at));
     }
     @Override public CasOutcome recordLeaseRecovery(String pipelineId, CheckpointDoc expected,
             CheckpointDoc.LeaseRecovery recovery, Instant at) {
@@ -135,8 +138,13 @@ public final class ScopedPipelineStateStore implements StateStore {
     @Override public CasOutcome fail(String pipelineId, long expectedEpoch, Instant at, ObservationFailure failure) {
         var original = requireOriginalClaim();
         requirePipeline(pipelineId);
-        return committed(views.pipelineStates(scope, original, requireActive).fail(pipelineId, expectedEpoch, at, failure), failure);
+        return committed(writeStore(original).fail(pipelineId, expectedEpoch, at, failure), failure);
     }
+    private StateStore writeStore(WorkloadClaimFence original) {
+        return runAttempt == null ? views.pipelineStates(scope, original, requireActive)
+                : views.pipelineStates(scope, original, requireActive, runAttempt);
+    }
+
     private WorkloadClaimFence requireOriginalClaim() {
         return Objects.requireNonNull(originalClaim.get(), "originalClaim");
     }

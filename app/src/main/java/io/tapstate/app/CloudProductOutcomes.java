@@ -1,5 +1,7 @@
 package io.tapstate.app;
 
+import io.tapstate.control.core.AnalyticsRetry;
+
 import io.tapstate.cloud.sdk.ApiException;
 import io.tapstate.cloud.sdk.api.C2ClusterEventsApi;
 import io.tapstate.cloud.sdk.model.ClusterEventRequest;
@@ -14,6 +16,7 @@ import io.tapstate.core.model.PipelineResource;
 import io.tapstate.spi.store.ConnectionTestResult;
 import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineRunAttempt;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.apache.hc.core5.io.CloseMode;
@@ -23,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -95,9 +99,9 @@ final class CloudProductOutcomes implements AutoCloseable {
         submit(event, UUID.randomUUID().toString(), Instant.ofEpochMilli(result.testedAt()), parameters, null);
     }
 
-    RequestedTest beginConnectionTest(String connectorId) {
+    RequestedTest beginConnectionTest(String connectorId, AnalyticsRetry retry) {
         if (!transportAllowed) return null;
-        var attempt = new ProductAttempt();
+        var attempt = new ProductAttempt(retry);
         var dimensions = connectionDimensions(connectorId);
         submit("data_source_connection_start", attempt.id, attempt.startedAt, attempt.parameters(dimensions), null);
         return new RequestedTest() {
@@ -143,8 +147,17 @@ final class CloudProductOutcomes implements AutoCloseable {
         return Map.of("source_type", singleOrMixed(sources), "connector_type", singleOrMixed(connectors));
     }
 
+    static PipelineRunAttempt.Dimensions plannedTaskDimensions(PipelineResource pipeline,
+            Collection<io.tapstate.core.model.SourceResource> selected) {
+        var connectors = selected.stream().map(source -> connectorType(source.connector()))
+                .collect(Collectors.toUnmodifiableSet());
+        var sources = connectors.stream().map(CloudProductOutcomes::sourceType).collect(Collectors.toUnmodifiableSet());
+        return new PipelineRunAttempt.Dimensions(sources.isEmpty() ? null : singleOrMixed(sources),
+                connectors.isEmpty() ? null : singleOrMixed(connectors), pipelineType(pipeline));
+    }
+
     static Map<String, Object> taskFailureDimensions(String code) {
-        if (!ProductErrorModule.isRegistered(code)) return Map.of();
+        if (code == null || !ProductErrorModule.isRegistered(code)) return Map.of();
         if (ConnectorErrorDefinitions.READ_TIMEOUT.code().equals(code)) {
             return Map.of("error_code", code, "error_category", "timeout", "failure_stage", "source_read");
         }
@@ -196,10 +209,15 @@ final class CloudProductOutcomes implements AutoCloseable {
         return pipeline.serve() != null ? "serve" : "draft";
     }
 
-    FirstPublicationAttempt beginPipelineCreation() {
+    FirstPublicationAttempt beginPipelineCreation(AnalyticsRetry retry) {
+        return beginPipelineCreation(retry, null);
+    }
+
+    FirstPublicationAttempt beginPipelineCreation(AnalyticsRetry retry, PipelineResource definition) {
         if (!transportAllowed) return null;
-        var attempt = new ProductAttempt();
-        submit("pipeline_create_start", attempt.id, attempt.startedAt, attempt.parameters(Map.of("pipeline_type", "draft")), null);
+        var attempt = new ProductAttempt(retry);
+        String type = definition == null ? "draft" : pipelineType(definition);
+        submit("pipeline_create_start", attempt.id, attempt.startedAt, attempt.parameters(Map.of("pipeline_type", type)), null);
         return new FirstPublicationAttempt() {
             @Override public void created(PipelineResource definition) {
                 submit("pipeline_created", attempt.id, clock.instant(),
@@ -218,16 +236,22 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     private final class ProductAttempt {
-        private final String operationId = UUID.randomUUID().toString();
+        private final String operationId;
+        private final int retryCount;
         private final String id = UUID.randomUUID().toString();
         private final Instant startedAt = clock.instant();
         private final long startedNanos = System.nanoTime();
+
+        ProductAttempt(AnalyticsRetry retry) {
+            operationId = retry == null ? UUID.randomUUID().toString() : retry.operationId().toString();
+            retryCount = retry == null ? 0 : retry.retryCount();
+        }
 
         Map<String, Object> parameters(Map<String, Object> dimensions) {
             var params = new LinkedHashMap<>(dimensions);
             params.put("operation_id", operationId);
             params.put("attempt_id", id);
-            params.put("retry_count", 0);
+            params.put("retry_count", retryCount);
             return params;
         }
 
@@ -236,6 +260,29 @@ final class CloudProductOutcomes implements AutoCloseable {
 
     PipelineOutcomeReceipts pipelineReceipts() {
         return transportAllowed ? new PipelineOutcomeReceipts(this, clock) : null;
+    }
+
+    static Map<String, Object> taskAttempt(PipelineRunAttempt attempt, Map<String, Object> dimensions, Instant failureAt) {
+        if (attempt == null) return dimensions;
+        var params = new LinkedHashMap<String, Object>();
+        var planned = attempt.dimensions();
+        if (planned.sourceType() != null) params.put("source_type", planned.sourceType());
+        if (planned.connectorType() != null) params.put("connector_type", planned.connectorType());
+        if (planned.pipelineType() != null) params.put("pipeline_type", planned.pipelineType());
+        params.putAll(dimensions);
+        params.put("operation_id", attempt.operationId().toString());
+        params.put("attempt_id", attempt.attemptId().toString());
+        params.put("retry_count", attempt.retryCount());
+        if (failureAt != null) {
+            params.put("duration_ms", failureAt.isBefore(attempt.startedAt()) ? 0L
+                    : Duration.between(attempt.startedAt(), failureAt).toMillis());
+        }
+        return Map.copyOf(params);
+    }
+
+    void task(String event, PipelineRunAttempt attempt, Instant at,
+            Supplier<Map<String, Object>> parameters, Consumer<Delivery> receipt) {
+        submit(event, attempt.attemptId().toString(), at, parameters, receipt);
     }
 
     void pipeline(String event, PipelineIntentScope scope, long epoch, Instant at,

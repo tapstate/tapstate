@@ -106,6 +106,34 @@ class ApplyServiceTest {
     }
 
     @Test
+    void measuresCreatedPipelinesOnceAndRecordsATypedCreationRefusal() {
+        var calls = new ArrayList<String>();
+        var retry = new AnalyticsRetry(java.util.UUID.randomUUID(), 1);
+        service.onPipelineCreationAttempt((context, pipeline) -> {
+            calls.add(context == null ? "batch_start" : "retry_start");
+            return new PipelineDraftService.FirstPublicationAttempt() {
+                @Override public void created(PipelineResource definition) {
+                    calls.add("created");
+                }
+
+                @Override public void failed(io.tapstate.core.common.TapstateErrorCode code, Phase phase,
+                        PipelineResource definition) {
+                    assertThat(code).isEqualTo(PipelineError.ALREADY_EXISTS);
+                    assertThat(phase).isEqualTo(Phase.ARTIFACT_WRITE);
+                    calls.add("failed");
+                }
+            };
+        });
+        var batch = nestBatch(null);
+        service.apply("author", batch);
+        service.apply("author", batch);
+        var stored = store.get("nested_orders").orElseThrow();
+        assertThat(service.create("author", stored, ControlOperations.PIPELINE_CREATE, retry).write().appliedSuccessfully())
+                .isFalse();
+        assertThat(calls).containsExactly("batch_start", "created", "retry_start", "failed");
+    }
+
+    @Test
     void materializesThePreImageDefaultOnceAndPreservesAnExplicitFalse() {
         var probes = new AtomicInteger();
         ApplyService preImage = withPreImageProbe(probes, true, "boolean");
@@ -1403,12 +1431,24 @@ class ApplyServiceTest {
                 TapstateCatalog::load, store, new AuditGate(new FailingAuditStore(), FIXED_CLOCK),
                 new EmptySchemaStore(), PlanAdvisories.none(), SchemaDerivation.none());
 
-        Throwable t = catchThrowable(() -> refusing.apply("alice", List.of(draft(TGT_MG))));
+        var failures = new ArrayList<io.tapstate.core.common.TapstateErrorCode>();
+        refusing.onPipelineCreationAttempt((retry, pipeline) -> new PipelineDraftService.FirstPublicationAttempt() {
+            @Override public void created(PipelineResource definition) {
+                throw new AssertionError("an unaudited Pipeline cannot be created");
+            }
+
+            @Override public void failed(io.tapstate.core.common.TapstateErrorCode code, Phase phase,
+                    PipelineResource definition) {
+                failures.add(code);
+            }
+        });
+        Throwable t = catchThrowable(() -> refusing.apply("alice", nestBatch(null)));
 
         assertThat(t).isInstanceOf(TapstateException.class);
         assertThat(((TapstateException) t).code()).isEqualTo(ControlError.AUDIT_BLOCKED);
         assertThat(store.saveCount).as("an unaudited apply does not execute").isZero();
         assertThat(store.get("tgt_mg")).isEmpty();
+        assertThat(failures).containsExactly(ControlError.AUDIT_BLOCKED);
     }
 
     @Test

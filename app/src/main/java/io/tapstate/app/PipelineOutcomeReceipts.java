@@ -1,17 +1,21 @@
 package io.tapstate.app;
 
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineRunAttempt;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 /** One business runtime's first activation and latest retained terminal checkpoint per live pipeline. */
 final class PipelineOutcomeReceipts {
     private static final Duration REPORTING_WINDOW = Duration.ofHours(72);
+    private static final int RETAINED_TASK_OCCURRENCES = 8;
     private final CloudProductOutcomes sender;
     private final Clock clock;
     private final ConcurrentHashMap<String, History> histories = new ConcurrentHashMap<>();
@@ -35,6 +39,16 @@ final class PipelineOutcomeReceipts {
         if (history != null) history.terminal(event, epoch, at, parameters);
     }
 
+    void start(PipelineIntentScope scope, PipelineRunAttempt attempt, Supplier<Map<String, Object>> parameters) {
+        var history = history(scope);
+        if (history != null) history.task("task_run_start", attempt, attempt.startedAt(), parameters);
+    }
+
+    void rejectedStart(PipelineIntentScope scope, PipelineRunAttempt attempt, Instant at, Supplier<Map<String, Object>> parameters) {
+        var history = history(scope);
+        if (history != null) history.task("task_run_failed", attempt, at, parameters);
+    }
+
     void retain(Set<String> pipelineIds) {
         histories.keySet().retainAll(pipelineIds);
         Instant now = clock.instant();
@@ -52,14 +66,20 @@ final class PipelineOutcomeReceipts {
         final String event;
         final long epoch;
         final Instant at;
+        final PipelineRunAttempt attempt;
         private final Supplier<Map<String, Object>> readParameters;
         private Map<String, Object> parameters;
         Instant nextAttempt = Instant.MIN;
 
         Occurrence(String event, long epoch, Instant at, Supplier<Map<String, Object>> parameters) {
+            this(event, epoch, at, null, parameters);
+        }
+
+        Occurrence(String event, long epoch, Instant at, PipelineRunAttempt attempt, Supplier<Map<String, Object>> parameters) {
             this.event = event;
             this.epoch = epoch;
             this.at = at;
+            this.attempt = attempt;
             this.readParameters = parameters;
         }
 
@@ -71,9 +91,11 @@ final class PipelineOutcomeReceipts {
     }
 
     private final class History {
+        private record TaskOccurrence(String event, UUID attempt) {}
         final PipelineIntentScope scope;
         Occurrence activation;
         Occurrence terminal;
+        final LinkedHashMap<TaskOccurrence, Occurrence> tasks = new LinkedHashMap<>();
 
         History(PipelineIntentScope scope) { this.scope = scope; }
 
@@ -92,11 +114,23 @@ final class PipelineOutcomeReceipts {
             offer(terminal, clock.instant());
         }
 
+        synchronized void task(String event, PipelineRunAttempt attempt, Instant at, Supplier<Map<String, Object>> parameters) {
+            var key = new TaskOccurrence(event, attempt.attemptId());
+            var occurrence = tasks.computeIfAbsent(key, ignored -> new Occurrence(event, 0, at, attempt, parameters));
+            if (tasks.size() > RETAINED_TASK_OCCURRENCES) tasks.pollFirstEntry();
+            offer(occurrence, clock.instant());
+        }
+
         private void offer(Occurrence occurrence, Instant now) {
             if (now.isBefore(occurrence.nextAttempt) || occurrence.at.isBefore(now.minus(REPORTING_WINDOW))) return;
             occurrence.nextAttempt = Instant.MAX;
-            sender.pipeline(occurrence.event, scope, occurrence.epoch, occurrence.at,
-                    occurrence::parameters, result -> finish(occurrence, result));
+            if (occurrence.attempt == null) {
+                sender.pipeline(occurrence.event, scope, occurrence.epoch, occurrence.at,
+                        occurrence::parameters, result -> finish(occurrence, result));
+            } else {
+                sender.task(occurrence.event, occurrence.attempt, occurrence.at,
+                        occurrence::parameters, result -> finish(occurrence, result));
+            }
         }
 
         private synchronized void finish(Occurrence original, CloudProductOutcomes.Delivery result) {

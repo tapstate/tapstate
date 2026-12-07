@@ -443,7 +443,8 @@ class ControlPlaneConfiguration {
                 derivation, livePipelines, attribution, stateDatabasePolicy,
                 stateDatabasePolicy == StateDatabasePolicy.CLOUD ? DeploymentProfile.CLOUD : DeploymentProfile.ON_PREM,
                 connectorCatalogView::detail, connectionProbe);
-        return cloudProductOutcomes == null ? service : service.onPipelineCreatedWithDefinition(cloudProductOutcomes::created);
+        return cloudProductOutcomes == null ? service : service.onPipelineCreatedWithDefinition(cloudProductOutcomes::created)
+                .onPipelineCreationAttempt(cloudProductOutcomes::beginPipelineCreation);
     }
 
     /** Preserves the direct assembly seam used by focused on-prem wiring tests. */

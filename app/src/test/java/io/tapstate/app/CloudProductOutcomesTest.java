@@ -1,5 +1,7 @@
 package io.tapstate.app;
 
+import io.tapstate.control.core.AnalyticsRetry;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hazelcast.core.HazelcastInstance;
@@ -201,9 +203,10 @@ class CloudProductOutcomesTest {
         var settings = CloudRuntimeSettings.resolve(start(server));
         try {
             try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 8, Clock.systemUTC())) {
-                outcomes.beginPipelineCreation().failed(PipelineDraftError.ARTIFACT_CONFLICT,
+                var operation = java.util.UUID.randomUUID();
+                outcomes.beginPipelineCreation(new AnalyticsRetry(operation, 0)).failed(PipelineDraftError.ARTIFACT_CONFLICT,
                         FirstPublicationAttempt.Phase.ARTIFACT_WRITE, PIPELINE);
-                outcomes.beginPipelineCreation().created(PIPELINE);
+                outcomes.beginPipelineCreation(new AnalyticsRetry(operation, 1)).created(PIPELINE);
             }
             assertThat(requests).extracting(event -> event.path("type").asText()).containsExactly(
                     "cluster.product.pipeline_create_start", "cluster.product.pipeline_create_failed",
@@ -216,11 +219,12 @@ class CloudProductOutcomesTest {
                 assertThat(start.get("operation_id")).isEqualTo(terminal.get("operation_id"));
                 assertThat(start.get("attempt_id")).isEqualTo(terminal.get("attempt_id"));
                 assertThat(start.get("attempt_id")).isNotEqualTo(start.get("operation_id"));
-                assertThat(start.path("retry_count").asInt(-1)).isZero();
-                assertThat(terminal.path("retry_count").asInt(-1)).isZero();
+                assertThat(start.path("retry_count").asInt(-1)).isEqualTo(index / 2);
+                assertThat(terminal.path("retry_count").asInt(-1)).isEqualTo(index / 2);
                 assertThat(terminal.toString()).doesNotContain("private-", "test-token", settings.clusterId());
             }
             assertThat(failed.get("attempt_id")).isNotEqualTo(succeeded.get("attempt_id"));
+            assertThat(failed.get("operation_id")).isEqualTo(succeeded.get("operation_id"));
             assertThat(failed.path("error_code").asText()).isEqualTo(PipelineDraftError.ARTIFACT_CONFLICT.code());
             assertThat(failed.path("failure_stage").asText()).isEqualTo("artifact_write");
             assertThat(failed.path("duration_ms").asLong(-1)).isNotNegative();
@@ -236,10 +240,12 @@ class CloudProductOutcomesTest {
         var clock = Clock.fixed(testedAt.minusSeconds(1), ZoneOffset.UTC);
         try {
             try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 8, clock)) {
-                outcomes.beginConnectionTest("mongodb-atlas").completed(new ConnectionTestResult("private-source", "mongodb-atlas",
+                outcomes.beginConnectionTest("mongodb-atlas", null).completed(new ConnectionTestResult("private-source", "mongodb-atlas",
                         ConnectionTestResult.Outcome.PASSED, List.of(), testedAt.toEpochMilli()));
+                var operation = java.util.UUID.randomUUID();
+                int retries = 0;
                 for (String reason : List.of("3s", "cancelled")) {
-                    outcomes.beginConnectionTest("private-connector").refused(new TapstateException(ConnectorError.TEST_TIMEOUT,
+                    outcomes.beginConnectionTest("private-connector", new AnalyticsRetry(operation, retries++)).refused(new TapstateException(ConnectorError.TEST_TIMEOUT,
                             Map.of("connector", "private-connector", "timeout", reason), null));
                 }
             }
@@ -260,6 +266,9 @@ class CloudProductOutcomesTest {
             assertThat(requests.get(3).at("/payload/failure_stage").asText()).isEqualTo("connection_check");
             assertThat(requests.get(3).at("/payload/duration_ms").asLong(-1)).isNotNegative();
             assertThat(requests.get(5).at("/payload/error_category").asText()).isEqualTo("connection_check");
+            assertThat(requests.get(5).at("/payload/operation_id")).isEqualTo(requests.get(3).at("/payload/operation_id"));
+            assertThat(requests.get(5).at("/payload/attempt_id")).isNotEqualTo(requests.get(3).at("/payload/attempt_id"));
+            assertThat(requests.get(5).at("/payload/retry_count").asInt(-1)).isOne();
         } finally { server.stop(0); }
     }
 

@@ -374,7 +374,7 @@ class PipelineDraftServiceTest {
             }
         };
         publications.seed(draft(6, "alice", null, null, null, NOW, NOW));
-        var observed = new PipelineDraftService(publications).onFirstPublicationAttempt(() -> {
+        var observed = new PipelineDraftService(publications).onFirstPublicationAttempt(retry -> {
             events.add("start");
             return new PipelineDraftService.FirstPublicationAttempt() {
                 @Override public void created(PipelineResource definition) {
@@ -408,7 +408,7 @@ class PipelineDraftServiceTest {
             }
         };
         publications.seed(draft(6, "alice", null, null, null, NOW, NOW));
-        var observed = new PipelineDraftService(publications).onFirstPublicationAttempt(() -> new PipelineDraftService.FirstPublicationAttempt() {
+        var observed = new PipelineDraftService(publications).onFirstPublicationAttempt(retry -> new PipelineDraftService.FirstPublicationAttempt() {
             @Override public void created(PipelineResource definition) {
                 throw new AssertionError("unconfirmed creation sent a success event");
             }

@@ -44,6 +44,11 @@ public interface PipelineStoreViews {
 
     StateStore pipelineStates(PipelineIntentScope scope, WorkloadClaimFence original, Runnable requireActive);
 
+    default StateStore pipelineStates(PipelineIntentScope scope, WorkloadClaimFence original, Runnable requireActive,
+            PipelineRunAttempt attempt) {
+        return pipelineStates(scope, original, requireActive);
+    }
+
     ObservationStore pipelineObservations(PipelineIntentScope scope);
 
     ObservationStore pipelineObservations(PipelineIntentScope scope, WorkloadClaimFence original, Runnable requireActive);

@@ -100,24 +100,52 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     @Override public void observeTransitions(PipelineIntentSnapshot intent, ScopedPipelineStateStore store) {
         if (outcomes == null) return;
         store.observeCheckpoints((checkpoint, failure) -> reportTerminal(intent.scope(), checkpoint,
-                        () -> terminalParameters(intent, failure)),
+                        () -> terminalParameters(intent, checkpoint, failure)),
                 checkpoint -> reportTerminal(intent.scope(), checkpoint, () -> replayedFailureParameters(intent.scope(), checkpoint)));
     }
 
-    private Map<String, Object> terminalParameters(PipelineIntentSnapshot intent, ObservationFailure failure) {
-        var source = sourceDimensionsFor(intent);
-        if (failure == null) return source;
-        var parameters = new LinkedHashMap<String, Object>(source);
-        parameters.putAll(CloudProductOutcomes.taskFailureDimensions(failure.code()));
-        return Map.copyOf(parameters);
+    @Override public void requested(PipelineIntentSnapshot intent) {
+        var attempt = intent.runAttempt();
+        if (outcomes == null || attempt == null || attempt.stoppedAfterFailure()
+                || intent.desired().targetState() != PipelineState.RUNNING) return;
+        outcomes.start(intent.scope(), attempt, () -> CloudProductOutcomes.taskAttempt(attempt, sourceDimensionsFor(intent), null));
+    }
+
+    @Override public boolean tracksTaskAttempts() {
+        return outcomes != null;
+    }
+
+    @Override public void rejectedStart(PipelineIntentSnapshot intent, String code, Instant at) {
+        var attempt = intent.runAttempt();
+        if (outcomes == null || attempt == null) return;
+        requested(intent);
+        outcomes.rejectedStart(intent.scope(), attempt, at, () -> {
+            var parameters = new LinkedHashMap<>(CloudProductOutcomes.taskFailureDimensions(code));
+            parameters.put("failure_stage", "execution_start");
+            return CloudProductOutcomes.taskAttempt(attempt, parameters, at);
+        });
+    }
+
+    private Map<String, Object> terminalParameters(PipelineIntentSnapshot intent, CheckpointDoc checkpoint, ObservationFailure failure) {
+        var parameters = new LinkedHashMap<>(sourceDimensionsFor(intent));
+        if (failure != null) parameters.putAll(CloudProductOutcomes.taskFailureDimensions(failure.code()));
+        var failedAt = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? checkpoint.touchTime() : null;
+        var attempt = intent.runAttempt();
+        return CloudProductOutcomes.taskAttempt(attempt == null || attempt.stoppedAfterFailure() ? null : attempt,
+                Map.copyOf(parameters), failedAt);
     }
 
     private Map<String, Object> replayedFailureParameters(PipelineIntentScope pipeline, CheckpointDoc checkpoint) {
-        if (StateJson.parse(checkpoint.stateJson()) != PipelineState.FAILED) return Map.of();
         try {
-            return cache.pipelineTerminalFailureCode(pipeline, checkpoint, active)
-                    .map(CloudProductOutcomes::taskFailureDimensions)
-                    .orElseGet(Map::of);
+            var persisted = cache.pipelineTerminalAnalytics(pipeline, checkpoint, active);
+            if (persisted.isEmpty()) return Map.of();
+            var terminal = persisted.orElseThrow();
+            var attempt = terminal.attempt();
+            if (attempt != null) {
+                outcomes.start(pipeline, attempt, () -> CloudProductOutcomes.taskAttempt(attempt, Map.of(), null));
+            }
+            var failedAt = StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED ? checkpoint.touchTime() : null;
+            return CloudProductOutcomes.taskAttempt(attempt, CloudProductOutcomes.taskFailureDimensions(terminal.errorCode()), failedAt);
         } catch (RuntimeException unavailable) {
             LOG.debug("Could not verify the persisted task error code for analytics");
             return Map.of();

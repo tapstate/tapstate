@@ -4,6 +4,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
@@ -814,7 +815,14 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
 
     /** Reads the persisted cause code for the observed terminal epoch under the same execution fence. */
     public Optional<String> pipelineTerminalFailureCode(PipelineIntentScope scope, CheckpointDoc expected, Runnable active) {
-        return pipelineAccess(scope, null, active).terminalFailureCode(expected);
+        return pipelineTerminalAnalytics(scope, expected, active).map(PipelineTerminalAnalytics::errorCode);
+    }
+
+    public record PipelineTerminalAnalytics(PipelineRunAttempt attempt, String errorCode) {}
+
+    public Optional<PipelineTerminalAnalytics> pipelineTerminalAnalytics(PipelineIntentScope scope,
+            CheckpointDoc expected, Runnable active) {
+        return pipelineAccess(scope, null, active).terminalAnalytics(expected);
     }
 
     /** Reads the original checkpoint, prepared claim and business admission in one snapshot. */
@@ -869,8 +877,13 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     /** A write view retains exactly the original claim; a later pass opens its own view. */
     @Override public io.tapstate.spi.store.StateStore pipelineStates(io.tapstate.spi.store.PipelineIntentScope scope,
             io.tapstate.spi.store.WorkloadClaimFence original, Runnable requireActive) {
+        return pipelineStates(scope, original, requireActive, null);
+    }
+
+    @Override public io.tapstate.spi.store.StateStore pipelineStates(PipelineIntentScope scope, WorkloadClaimFence original,
+            Runnable requireActive, PipelineRunAttempt attempt) {
         return new MongoCachePipelineStateStore(pipelineAccess(scope, Objects.requireNonNull(original, ORIGINAL_ARGUMENT), requireActive),
-                claimOperations.structures);
+                claimOperations.structures, attempt);
     }
 
     /** Read observations and their existing checkpoint and claim fences in one CACHE snapshot. */

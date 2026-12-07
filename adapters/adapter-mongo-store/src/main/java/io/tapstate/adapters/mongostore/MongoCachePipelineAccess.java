@@ -110,17 +110,20 @@ final class MongoCachePipelineAccess {
         return readCheckpoint(structures, false, MongoStateStore::toCheckpoint);
     }
 
-    Optional<String> terminalFailureCode(CheckpointDoc expected) {
+    Optional<MongoCacheDomain.PipelineTerminalAnalytics> terminalAnalytics(CheckpointDoc expected) {
         requirePipeline(expected.pipelineId());
-        if (StateJson.parse(expected.stateJson()) != PipelineState.FAILED) return Optional.empty();
+        var actual = StateJson.parse(expected.stateJson());
+        if (actual != PipelineState.FAILED && actual != PipelineState.COMPLETED) return Optional.empty();
         return observationTransaction(session -> {
             var state = stateRow(session);
             var checkpoint = MongoStateStore.toCheckpoint(state);
             if (checkpoint.epoch() != expected.epoch() || !checkpoint.touchTime().equals(expected.touchTime())
                     || !checkpoint.stateJson().equals(expected.stateJson())) return Optional.empty();
             var claim = requirePreparedClaim(session, true);
-            var failure = MongoTerminalFailure.read(state, claim, expected.epoch());
-            return failure == null ? Optional.empty() : Optional.of(failure.code());
+            var attempt = MongoPipelineRunAttempt.terminal(state, claim, expected.epoch());
+            var failure = actual == PipelineState.FAILED ? MongoTerminalFailure.read(state, claim, expected.epoch()) : null;
+            return attempt == null && failure == null ? Optional.empty()
+                    : Optional.of(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, failure == null ? null : failure.code()));
         });
     }
 

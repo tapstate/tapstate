@@ -102,7 +102,7 @@ class ConnectionTestCoalescingTest {
         var f = new Fixture();
         var starts = new AtomicInteger();
         var failures = new AtomicInteger();
-        var service = f.service(refusal).onRequestedTest(connector -> {
+        var service = f.service(refusal).onRequestedTest((connector, retry) -> {
             assertThat(connector).isEqualTo("mongodb");
             starts.incrementAndGet();
             return new ConnectionTestService.RequestedTest() {
