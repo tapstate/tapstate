@@ -234,7 +234,7 @@ class KeylessTableIsRefusedAtApplyIT {
                 if (latest.get("model") instanceof Map<?, ?> && latest.get("modelId") instanceof String id
                         && !id.equals(previousId)) return latest;
             }
-            Thread.sleep(100);
+            Await.pauseBeforeNextPoll(Duration.ofMillis(100));
         }
         throw new AssertionError("saved target model did not refresh: " + latest);
     }
