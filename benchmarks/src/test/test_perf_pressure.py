@@ -83,3 +83,36 @@ class FixedPressureTest(unittest.TestCase):
         report["results"].pop()
         with self.assertRaisesRegex(ValueError, "Three complete repeats"):
             pressure.propose(report)
+
+
+    def test_regression_and_missing_window_stay_visible_in_the_same_case(self):
+        load = {"rate": 100, "measurement_seconds": 8, "workload_sha256": "fixture-workload"}
+        samples = [{"elapsed_ms": n * 1000, "lag": {"records": 9}, "confirmed": {"records": 0},
+                    "business_committed": 100 * n, "scored": True} for n in range(9)]
+        case = {"id": "paired", "tags": ["paired-control"], "workload_spec": {"fixed_pressure": {},
+                "scenario": {"parameters": {}}}}
+        entry = dict(load, case=case, repeats=3, scale="formal")
+        row = {"case_id": "paired", "case_version": 2, "definition_sha256": "definition",
+               "effective_load": load, "connector_sha256": "connector", "effective_input_rows": {"records": 10000},
+               "status": "completed"}
+        windows = [{"phase": "measurement", "samples": samples, "rate": 100, "seconds": 8}]
+        row["paired_arms"] = {"hot": dict(row, pressure_windows=windows), "uniform": dict(row)}
+        limits = {pressure.key(row, arm, name): {
+            "conditions": pressure.conditions(row, arm, "fixture"), "lag_events_per_input": 8,
+            "recovery_ms": 3000, "reference": {}
+        } for name, arm in row["paired_arms"].items()}
+
+        pressure.evaluate(row, entry, limits, "fixture")
+        self.assertEqual("failed", row["status"])
+        row.pop("pressure_checks")
+        pressure.evaluate(row, entry, limits, "fixture")
+        cases = pressure.case_coverage([dict(row, repeat=i) for i in (1, 2, 3)], [entry])
+        self.assertEqual({"reference_matched": True, "complete": False, "status": "regression",
+                          "automatic_verdict": True}, cases["paired"])
+        row.update(status="measurement-incomplete", last_stage="paired-operator", reason="uniform did not start")
+        row["paired_arms"]["uniform"].update(status="failed")
+        pressure.evaluate(row, entry, limits, "fixture")
+        self.assertEqual("paired-operator", row["last_stage"])
+        cases = pressure.case_coverage([dict(row, repeat=i) for i in (1, 2, 3)], [entry])
+        self.assertEqual({"reference_matched": False, "complete": False, "status": "regression",
+                          "automatic_verdict": True}, cases["paired"])
