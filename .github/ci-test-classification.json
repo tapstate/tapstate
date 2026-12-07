@@ -2572,6 +2572,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.HostedMcpDraftAuthoringIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L3 Hosted MCP runtime and Cloud storage coordination; byte-bound HTTPS JWKS credentials enforce read/write scopes, author encrypted Pipeline drafts with conditional 304 checks, and publish stopped Pipelines. hostedCredentialsEnforceScopesAuthorSnapshotDraftsAndPublishStoppedPipelines"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.IdlePipelineObservationIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. idleObservationsAdvanceThroughBatchedReadsAndContinueAfterCdc"
