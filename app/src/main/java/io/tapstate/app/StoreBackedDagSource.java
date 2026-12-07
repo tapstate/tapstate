@@ -1030,17 +1030,8 @@ final class StoreBackedDagSource implements DagSource {
             }
         }
         var aggregates = compiledAggregates(pipeline, sourceTargets, sources, joins);
-        var nestStores = new NestBinding.NestStores() {
-            @Override public boolean hasTypedPlacements() { return true; }
-            @Override public boolean hasReleaseRecovery() { return true; }
-            @Override public io.tapstate.runtime.engine.nest.NestStore<io.tapstate.runtime.engine.nest.ResolverState> forResolver(
-                    io.tapstate.runtime.engine.nest.NestVertex vertex) { throw inspectionOnly(); }
-            @Override public io.tapstate.runtime.engine.nest.NestStore<io.tapstate.runtime.engine.nest.RootAssembly> forAssembler(
-                    io.tapstate.runtime.engine.nest.NestVertex vertex) { throw inspectionOnly(); }
-            @Override public io.tapstate.runtime.engine.nest.NestStore<io.tapstate.runtime.engine.nest.ParkedSubtree> forParking(
-                    io.tapstate.runtime.engine.nest.NestVertex vertex) { throw inspectionOnly(); }
-        };
-        var nest = new NestBinding(operators.tables()::get, nestStores, (from, child) -> { throw inspectionOnly(); }, nestSettings)
+        var nest = new NestBinding(operators.tables()::get, INSPECTION_NEST_STORES,
+                (from, child) -> { throw inspectionOnly(); }, nestSettings)
                 .withCompiledSteps(pipeline.id(), operators.coordinates().compiledNests());
         var bindings = new DagBindings(key -> com.hazelcast.jet.core.ProcessorMetaSupplier.forceTotalParallelismOne(
                     com.hazelcast.jet.core.ProcessorSupplier.of((com.hazelcast.function.SupplierEx<com.hazelcast.jet.core.Processor>)
@@ -1067,6 +1058,18 @@ final class StoreBackedDagSource implements DagSource {
             return Optional.empty();
         }
     }
+
+    // Jet checks supplier serialization while the graph is drawn, including during inspection.
+    private static final NestBinding.NestStores INSPECTION_NEST_STORES = new NestBinding.NestStores() {
+        @Override public boolean hasTypedPlacements() { return true; }
+        @Override public boolean hasReleaseRecovery() { return true; }
+        @Override public io.tapstate.runtime.engine.nest.NestStore<io.tapstate.runtime.engine.nest.ResolverState> forResolver(
+                io.tapstate.runtime.engine.nest.NestVertex vertex) { throw inspectionOnly(); }
+        @Override public io.tapstate.runtime.engine.nest.NestStore<io.tapstate.runtime.engine.nest.RootAssembly> forAssembler(
+                io.tapstate.runtime.engine.nest.NestVertex vertex) { throw inspectionOnly(); }
+        @Override public io.tapstate.runtime.engine.nest.NestStore<io.tapstate.runtime.engine.nest.ParkedSubtree> forParking(
+                io.tapstate.runtime.engine.nest.NestVertex vertex) { throw inspectionOnly(); }
+    };
 
     private static IllegalStateException inspectionOnly() { return new IllegalStateException("a capacity inspection cannot execute"); }
 
