@@ -1,5 +1,7 @@
 package io.tapstate.e2e;
 
+import io.tapstate.testsupport.RequiresCloudReleaseInputs;
+
 import io.tapstate.testsupport.RequiresDocker;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;

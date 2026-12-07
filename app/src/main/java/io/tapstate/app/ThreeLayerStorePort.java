@@ -336,6 +336,7 @@ final class ThreeLayerStorePort implements StorePort {
     @Override public ArtifactStore artifacts() { active(); return configuration.artifacts(); }
     @Override public CatalogStore catalog() { active(); return configuration.catalog(); }
     @Override public PipelineLayoutStore layouts() { active(); return configuration.layouts(); }
+    @Override public DraftModelStore draftModels() { active(); return bound.cache().draftModels(business(), this::active); }
     @Override public PipelineDraftStore drafts() { active(); return configuration.drafts(); }
     @Override public SchemaStore schemas() { active(); return bound.cache().schemas(business(), this::active); }
     @Override public ConnectorRegistry connectors() { active(); return bound.cache().connectors(business(), this::active); }

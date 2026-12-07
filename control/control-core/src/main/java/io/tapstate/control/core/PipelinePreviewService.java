@@ -112,7 +112,7 @@ public final class PipelinePreviewService {
                     .toList();
             request = new PipelinePreviewRequest(
                     runId, principal, pipelineId, output.id(), rootLimit, sampleId, candidateHash,
-                    canonical, deadline);
+                    canonical, deadline, command.draftModel());
             spec = new PipelinePreviewExecutionSpec(
                     pipelineId, candidateHash, publicPipeline(pipeline, output), output.id(), output.kind(),
                     rootLimit, "best-effort", contexts(pipeline, resources));
