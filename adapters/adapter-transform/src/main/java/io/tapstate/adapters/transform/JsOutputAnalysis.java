@@ -114,8 +114,11 @@ public final class JsOutputAnalysis {
         Shape(Map<String, Field> source) { fields = new LinkedHashMap<>(source); }
     }
 
+    private Shape initialImage(Map<String, Field> fields) {
+        return fields == null ? null : shape(fields);
+    }
+
     private Shape shape(Map<String, Field> fields) {
-        if (fields == null) return null;
         charge(1 + fields.size());
         return new Shape(fields);
     }
@@ -132,7 +135,7 @@ public final class JsOutputAnalysis {
         Shape after;
         final Map<String, String> aliases = new HashMap<>();
         boolean ended;
-        Boolean filterVerdict;
+        Truth filterVerdict = Truth.UNKNOWN;
         int emissions;
 
         Path(Shape before, Shape after) { this.before = before; this.after = after; }
@@ -181,14 +184,14 @@ public final class JsOutputAnalysis {
     }
 
     private Analysis run(JsModelParser.Functions functions, Function process, Function filter) {
-        var initial = new Path(shape(event.before()), shape(event.after()));
+        var initial = new Path(initialImage(event.before()), initialImage(event.after()));
         List<Path> active = List.of(initial);
         boolean canDrop = false;
         if (filter != null) {
             var passing = new ArrayList<Path>();
             for (var path : walk(functions.filter().getBody(), active, filter)) {
-                if (!path.ended || !Boolean.TRUE.equals(path.filterVerdict)) canDrop = true;
-                if (path.ended && !Boolean.FALSE.equals(path.filterVerdict)) {
+                if (!path.ended || path.filterVerdict != Truth.TRUE) canDrop = true;
+                if (path.ended && path.filterVerdict != Truth.FALSE) {
                     path.ended = false;
                     path.aliases.clear();
                     passing.add(path);
@@ -216,10 +219,10 @@ public final class JsOutputAnalysis {
                 charge(1);
                 if (path.ended) next.add(path);
                 else if (statement instanceof IfNode branch) {
-                    Boolean test = truth(branch.getTest(), path, fn);
-                    if (!Boolean.FALSE.equals(test)) next.addAll(walk(branch.getPass(),
-                            List.of(test == null ? fork(path) : path), fn));
-                    if (!Boolean.TRUE.equals(test)) next.addAll(walk(branch.getFail(), List.of(path), fn));
+                    Truth test = truth(branch.getTest(), path, fn);
+                    if (test != Truth.FALSE) next.addAll(walk(branch.getPass(),
+                            List.of(test == Truth.UNKNOWN ? fork(path) : path), fn));
+                    if (test != Truth.TRUE) next.addAll(walk(branch.getFail(), List.of(path), fn));
                 } else if (statement instanceof BlockStatement nested) {
                     next.addAll(walk(nested.getBlock(), List.of(path), fn));
                 } else {
@@ -237,7 +240,7 @@ public final class JsOutputAnalysis {
     private void apply(Statement statement, Path path, Function fn) {
         if (statement instanceof ReturnNode ret) {
             var value = ret.getExpression();
-            if (fn.filter()) path.filterVerdict = value == null ? Boolean.FALSE : truth(value, path, fn);
+            if (fn.filter()) path.filterVerdict = value == null ? Truth.FALSE : truth(value, path, fn);
             else if (value != null && !nullLiteral(value)) emit(value, path, fn);
             path.ended = true;
         } else if (statement instanceof VarNode var && !var.isDestructuring() && !var.isFunctionDeclaration()) {
@@ -375,25 +378,38 @@ public final class JsOutputAnalysis {
         return expr instanceof AccessNode access && direct(access) && "op".equals(access.getProperty()) && named(access.getBase(), fn.record);
     }
 
-    private Boolean truth(Expression expr, Path path, Function fn) {
+    private enum Truth {
+        TRUE, FALSE, UNKNOWN;
+
+        static Truth of(boolean value) { return value ? TRUE : FALSE; }
+
+        Truth negate() {
+            return switch (this) {
+                case TRUE -> FALSE;
+                case FALSE -> TRUE;
+                case UNKNOWN -> UNKNOWN;
+            };
+        }
+    }
+
+    private Truth truth(Expression expr, Path path, Function fn) {
         if (expr instanceof UnaryNode unary && unary.isTokenType(TokenType.NOT)) {
-            Boolean operand = truth(unary.getExpression(), path, fn);
-            return operand == null ? null : !operand;
+            return truth(unary.getExpression(), path, fn).negate();
         }
         String image = imageName(expr, path, fn);
-        if (image != null) return path.image(image) != null;
+        if (image != null) return Truth.of(path.image(image) != null);
         if (expr instanceof LiteralNode<?> literal && !literal.isArray()) {
-            if (literal.getValue() instanceof Boolean value) return value;
-            if (literal.getValue() instanceof Number number) return number.doubleValue() != 0 && !Double.isNaN(number.doubleValue());
-            if (literal.isString()) return !literal.getString().isEmpty();
-            if (nullLiteral(expr)) return false;
+            if (literal.getValue() instanceof Boolean value) return Truth.of(value);
+            if (literal.getValue() instanceof Number number) return Truth.of(number.doubleValue() != 0 && !Double.isNaN(number.doubleValue()));
+            if (literal.isString()) return Truth.of(!literal.getString().isEmpty());
+            if (nullLiteral(expr)) return Truth.FALSE;
         }
         if (expr instanceof BinaryNode comparison && comparison.isTokenType(TokenType.EQ_STRICT)
                 && opMember(comparison.getLhs(), fn) && comparison.getRhs() instanceof LiteralNode<?> literal && literal.isString()) {
-            return event.op().equals(literal.getString());
+            return Truth.of(event.op().equals(literal.getString()));
         }
         read(expr, path, fn);
-        return null;
+        return Truth.UNKNOWN;
     }
 
     private void emit(Expression expr, Path path, Function fn) {
