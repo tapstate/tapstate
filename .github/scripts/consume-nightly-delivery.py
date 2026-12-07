@@ -52,6 +52,9 @@ def validated_intents(repo, run_id, branch, errors=None):
             or run.get('run_attempt') != 1
             or (run.get('head_repository') or {}).get('full_name') != repo):
         raise ValueError('Delivery source is not the first attempt of a default-branch Nightly batch')
+    if re.fullmatch(r'Nightly Test Batch \(both\) @ [a-f0-9]{40} \| Auto [a-f0-9-]{36}',
+                    run.get('display_title', '')):
+        return
     listing = invoke(['gh', 'api', f'repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100'])
     if listing['total_count'] > len(listing['artifacts']):
         listing = {'artifacts': [item for page in invoke(
