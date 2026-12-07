@@ -145,7 +145,7 @@ final class SelectedFilterBranches {
 
     private static boolean replayable(TransformBody body, Function<String, RowExpressions.RowInputs> analyze) {
         return switch (body) {
-            case TransformBody.Filter filter -> analyze.apply(filter.expr()).supportsImageReplay();
+            case TransformBody.Filter filter -> analyze.apply(filter.expr()).supportsFilterReplay();
             case TransformBody.MapProjection map -> map.fields().values().stream().noneMatch(rule ->
                     rule instanceof FieldRule.Computed computed
                             && !analyze.apply(computed.celExpr()).supportsImageReplay());

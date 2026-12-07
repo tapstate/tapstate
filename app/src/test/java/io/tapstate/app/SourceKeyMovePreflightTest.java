@@ -827,6 +827,47 @@ class SourceKeyMovePreflightTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {
+            "op == 'c' && after.active",
+            "op == 'd' ? before.active : op == 'u' && after.active",
+            "op != 'd' && after.active",
+            "ts >= 1 && after.active",
+            "before.active && after.active",
+            "has(schema.revision) && after.active"
+    })
+    void selectedFilterRejectsEventContextPredicatesBeforeWriting(String predicate) throws Exception {
+        var fixture = new Fixture();
+        WRITES.set(0);
+        targetWrite = new CompletableFuture<>();
+        var complete = Map.<String, Object>of("id", 10L, "tenant", "A", "active", true);
+        var change = Envelope.update(7, "orders", complete, complete, null)
+                .withPosition(new ChainPosition(new SourceOrder(1, 7), null));
+        var filter = Step.inline("visible", FromClause.list(FromRef.literal("input")),
+                new TransformBody.Filter(predicate), null);
+        var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")), List.of(filter), null,
+                new ServeBlock.Inline(null, FromClause.list(FromRef.literal("visible")),
+                        List.of(new SyncElement("selected", "other_target", null, null, null)), null, null), null, null);
+        var source = fixture.source(List.of("id"), List.of(change));
+        var keys = List.of("tenant", "id");
+        var constraints = new TargetKeyConstraints(List.of(keys), true, false,
+                Map.of("tenant", TapstateType.STRING, "id", TapstateType.INT64), true);
+        var bindings = new DagBindings(key -> source, step -> StoreBackedDagSource.transformPort(step, List.of()),
+                element -> new TargetFactory(constraints, true), ref -> List.of(((FromRef.Literal) ref).ref()));
+        var shape = new ExecutionShape(2, Map.of(), Map.of(), Map.of("serve.selected",
+                Map.of("orders", new SinkTarget("orders", keys, true))));
+        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, null, null, shape));
+        try {
+            var outcome = CompletableFuture.anyOf(job.getFuture(), targetWrite);
+            assertThatThrownBy(() -> outcome.get(20, TimeUnit.SECONDS))
+                    .hasStackTraceContaining("visible")
+                    .hasStackTraceContaining("TS0440019");
+            assertThat(WRITES.get()).isZero();
+        } finally {
+            cancelAndAwaitTermination(job);
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({"false,false,false", "true,false,false", "false,true,false", "false,false,true"})
     void selectedAndLegacyTargetsReceiveTheirOwnFilterVisibilityTransitions(
             boolean missingEarlierImage, boolean clockPayload, boolean parallelFilter) throws Exception {
@@ -860,7 +901,7 @@ class SourceKeyMovePreflightTest {
         }
         var finalFilter = Step.inline("final-filter", FromClause.list(FromRef.literal(stages.getLast().id())),
                 new TransformBody.Filter(missingEarlierImage ? "true"
-                        : "op == 'd' ? before.second : op == 'u' && after.second"), null);
+                        : "op == 'd' ? before.second : after.second"), null);
         stages.add(finalFilter);
         var pipeline = new PipelineResource("flow", null, List.of(SourceRef.bare("input")),
                 stages, null,

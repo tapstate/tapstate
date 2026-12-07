@@ -98,6 +98,50 @@ class MatchFieldsRulesTest {
         assertThat(error.path()).isEqualTo("sync[0].write_mode");
     }
 
+    @Test
+    void validateOutputAcceptsOnlyIntegerOrStringScalarMatchFields() {
+        var idField = new NodeModelEvidence.Field(io.tapstate.core.common.TapstateType.INT64,
+                NodeModelEvidence.Nullability.NON_NULL, NodeModelEvidence.Presence.REQUIRED, null);
+        var codeField = new NodeModelEvidence.Field(io.tapstate.core.common.TapstateType.STRING,
+                NodeModelEvidence.Nullability.NON_NULL, NodeModelEvidence.Presence.REQUIRED, null);
+        var validIdentity = new NodeModelEvidence.Candidate("src", "orders",
+                new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id", "code"), true),
+                List.of(), List.of(List.of("id"), List.of("code")), null);
+        var validModel = new NodeModelEvidence(Map.of("id", idField, "code", codeField), List.of(validIdentity), null);
+        MatchFieldsRules.validateOutput("serve.sync[0]", "orders", List.of("id", "code"), validModel);
+
+        Throwable missing = catchThrowable(() ->
+                MatchFieldsRules.validateOutput("serve.sync[0]", "orders", List.of("absent"), validModel));
+        assertThat(missing).isInstanceOfSatisfying(DslException.class, error -> {
+            assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+            assertThat(error.args()).containsEntry("expected", "a required non-null scalar output field with a known type");
+        });
+
+        for (var unsupported : List.of(
+                io.tapstate.core.common.TapstateType.BOOLEAN,
+                io.tapstate.core.common.TapstateType.DOUBLE,
+                io.tapstate.core.common.TapstateType.DECIMAL,
+                io.tapstate.core.common.TapstateType.BINARY,
+                io.tapstate.core.common.TapstateType.DATE,
+                io.tapstate.core.common.TapstateType.TIME,
+                io.tapstate.core.common.TapstateType.DATETIME,
+                io.tapstate.core.common.TapstateType.YEAR)) {
+            var field = new NodeModelEvidence.Field(unsupported,
+                    NodeModelEvidence.Nullability.NON_NULL, NodeModelEvidence.Presence.REQUIRED, null);
+            var candidate = new NodeModelEvidence.Candidate("src", "orders",
+                    new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("k"), true),
+                    List.of(), List.of(List.of("k")), null);
+            var model = new NodeModelEvidence(Map.of("k", field), List.of(candidate), null);
+            Throwable thrown = catchThrowable(() ->
+                    MatchFieldsRules.validateOutput("serve.sync[0]", "orders", List.of("k"), model));
+            assertThat(thrown).as("unsupported scalar type %s", unsupported)
+                    .isInstanceOfSatisfying(DslException.class, error -> {
+                        assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                        assertThat(error.args()).containsEntry("expected", "a required non-null integer or string output field");
+                    });
+        }
+    }
+
     private static void assertInvalid(SyncElement sync, String expectedPath) {
         Throwable thrown = catchThrowable(() -> Workspace.of(workspace(sync)));
 

@@ -168,6 +168,42 @@ class NativeRetainedSelectionGuardTest {
         verifyNoInteractions(f.captures);
     }
 
+    @Test
+    void generationSwitchAllowsCleanClearGenerationAndBlocksFullReplacementOrAppend() {
+        var f = new Fixture();
+        var preparations = mock(SinkPreparationStore.class);
+        when(f.pass.sinkPreparations(f.fence)).thenReturn(preparations);
+        var gen1 = new PipelineIntentScope("cluster", 1, "cache", "flow", 1);
+        var gen2 = new PipelineIntentScope("cluster", 1, "cache", "flow", 2);
+        var key = new SinkPreparationStore.Key(gen2, PipelineNode.Purpose.SYNC, "copy", "orders");
+        var clearFull = new SinkPreparationStore.Input(key, "a".repeat(64), OnFullLoad.CLEAR, true, List.of("id"), "b".repeat(64));
+        var appendFull = new SinkPreparationStore.Input(key, "a".repeat(64), OnFullLoad.APPEND, true, List.of("id"), "b".repeat(64));
+        var clearCdcOnly = new SinkPreparationStore.Input(key, "a".repeat(64), OnFullLoad.CLEAR, false, List.of("id"), "b".repeat(64));
+
+        assertThat(NativePipelineRecovery.canSwitchGeneration(f.pass, gen1, List.of(appendFull))).isTrue();
+        when(preparations.requiresFullReplacement()).thenReturn(false);
+        assertThat(NativePipelineRecovery.canSwitchGeneration(f.pass, gen2, List.of(clearFull))).isTrue();
+        assertThat(NativePipelineRecovery.canSwitchGeneration(f.pass, gen2, List.of(appendFull))).isFalse();
+        assertThat(NativePipelineRecovery.canSwitchGeneration(f.pass, gen2, List.of(clearCdcOnly))).isFalse();
+        assertThat(NativePipelineRecovery.canSwitchGeneration(f.pass, gen2, List.of())).isFalse();
+        when(preparations.requiresFullReplacement()).thenReturn(true);
+        assertThat(NativePipelineRecovery.canSwitchGeneration(f.pass, gen2, List.of(clearFull))).isFalse();
+    }
+
+    @Test
+    void selectedMongoConnectorsAndReplayableRowOutputAreConsistent() {
+        assertThat(StoreBackedDagSource.SELECTED_MONGO_CONNECTORS)
+                .containsExactlyInAnyOrder("mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb");
+        assertThat(StoreBackedDagSource.replayableRowOutput(new io.tapstate.core.model.TransformBody.Filter("after.active == true"))).isTrue();
+        assertThat(StoreBackedDagSource.replayableRowOutput(new io.tapstate.core.model.TransformBody.Filter("op == 'd' ? before.active : after.active"))).isTrue();
+        assertThat(StoreBackedDagSource.replayableRowOutput(new io.tapstate.core.model.TransformBody.Filter("op == 'c' && after.active"))).isFalse();
+        assertThat(StoreBackedDagSource.replayableRowOutput(new io.tapstate.core.model.TransformBody.Filter("ts > 0 && after.active"))).isFalse();
+        assertThat(StoreBackedDagSource.replayableRowOutput(new io.tapstate.core.model.TransformBody.MapProjection(
+                Map.of("k", io.tapstate.core.model.FieldRule.computed("ts"))))).isFalse();
+        assertThat(StoreBackedDagSource.replayableRowOutput(new io.tapstate.core.model.TransformBody.MapProjection(
+                Map.of("k", io.tapstate.core.model.FieldRule.computed("after.code"))))).isTrue();
+    }
+
     private static final class Fixture {
         final PipelineIntentScope scope = new PipelineIntentScope("cluster", 1, "cache", "flow", 1);
         final WorkloadClaimFence fence = new WorkloadClaimFence(

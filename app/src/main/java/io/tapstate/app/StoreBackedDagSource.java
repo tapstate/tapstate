@@ -499,12 +499,15 @@ final class StoreBackedDagSource implements DagSource {
         return serve.sync().stream().allMatch(element -> onFullLoad(element.onFullLoad()) == OnFullLoad.CLEAR);
     }
 
-    private static boolean replayableRowOutput(TransformBody body) {
+    static final Set<String> SELECTED_MONGO_CONNECTORS = Set.of(
+            "mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb");
+
+    static boolean replayableRowOutput(TransformBody body) {
         return switch (body) {
-            case TransformBody.Filter filter -> RowExpressions.supportsImageReplay(filter.expr());
+            case TransformBody.Filter filter -> RowExpressions.rowInputs(filter.expr()).supportsFilterReplay();
             case TransformBody.MapProjection map -> map.softDelete() == null && map.fields().values().stream()
                     .noneMatch(rule -> rule instanceof FieldRule.Computed computed
-                            && !RowExpressions.supportsImageReplay(computed.celExpr()));
+                            && RowExpressions.rowInputs(computed.celExpr()).requiresOriginalContext());
             default -> false;
         };
     }
@@ -519,7 +522,7 @@ final class StoreBackedDagSource implements DagSource {
             if (!nodes.add(syncNodeId(element))) return false;
             if (ddl(element.ddl()) != DdlPolicy.FAIL || writeMode(element.writeMode()) != WriteMode.UPSERT) return false;
             String connector = StoredArtifacts.requireSource(artifacts(), element.source()).connector();
-            if (!Set.of("mongodb", "mongodb-atlas").contains(connector)) return false;
+            if (!SELECTED_MONGO_CONNECTORS.contains(connector)) return false;
         }
         // Independent raw copies have one capture owner per source. Repeated aliases of one
         // physical source and projected multi-source routes still need a shared ownership proof.
@@ -2066,7 +2069,7 @@ final class StoreBackedDagSource implements DagSource {
             if (nativeUpsert && !selected) continue;
             if (writeMode(sync.writeMode()) != WriteMode.UPSERT || ddl(sync.ddl()) == DdlPolicy.APPLY) continue;
             var sink = StoredArtifacts.requireSource(artifacts(), sync.source());
-            if (Set.of("mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb").contains(sink.connector())) {
+            if (SELECTED_MONGO_CONNECTORS.contains(sink.connector())) {
                 nativeUpsert = true;
                 if (selected) selectedSinks.add(sync);
             }

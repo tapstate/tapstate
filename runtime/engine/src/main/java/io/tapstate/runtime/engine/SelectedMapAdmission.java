@@ -21,7 +21,7 @@ record SelectedMapAdmission(List<Step.Inline> steps, Set<String> omitted) {
         for (var step : steps) {
             if (step.body() instanceof TransformBody.Filter filter) {
                 var reads = analyze.apply(filter.expr());
-                if (!reads.supportsImageReplay() || !Collections.disjoint(unavailable, reads.columns())) return null;
+                if (!reads.supportsFilterReplay() || !Collections.disjoint(unavailable, reads.columns())) return null;
                 checked.add(step);
                 continue;
             }

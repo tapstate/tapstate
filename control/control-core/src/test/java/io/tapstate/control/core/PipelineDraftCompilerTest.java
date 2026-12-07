@@ -1499,6 +1499,49 @@ class PipelineDraftCompilerTest {
         assertCompileFails(dagDraft(duplicateTargets), "graph has more than one target node");
     }
 
+    @Test
+    void wizardKeepsArrayKeyAbsentOnObjectFlatAndKeyedArrayWhilePreservingExplicitArrayKey() {
+        assertThatThrownBy(() -> new PipelineDraft.Relation(
+                List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                PipelineDraft.Shape.FLAT, "", List.of("id"), List.of("stale_key")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("arrayKey");
+
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Root root = template.wizard().root();
+        PipelineDraft.Related objectRel = new PipelineDraft.Related("obj", "orders", "crm", "profiles",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                        PipelineDraft.Shape.OBJECT, "profile", List.of("id"), List.of()), List.of());
+        PipelineDraft.Related flatRel = new PipelineDraft.Related("flat", "orders", "crm", "flags",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                        PipelineDraft.Shape.FLAT, "", List.of("id"), List.of()), List.of());
+        PipelineDraft.Related keyedArray = new PipelineDraft.Related("arr-key", "orders", "crm", "lines",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                        PipelineDraft.Shape.ARRAY, "lines", List.of("line_no"), List.of()), List.of());
+        PipelineDraft.Related legacyArray = new PipelineDraft.Related("arr-legacy", "orders", "crm", "items",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                        PipelineDraft.Shape.ARRAY, "items", List.of("item_no"), List.of("item_no")), List.of());
+
+        PipelineResource compiled = compiler.compile(withWizard(template, root,
+                List.of(objectRel, flatRel, keyedArray, legacyArray), List.of(), template.wizard().output()));
+        TransformBody.Nest nest = (TransformBody.Nest) ((Step.Inline) compiled.transforms().getFirst()).body();
+        assertThat(nest.root().embed()).hasSize(4);
+        assertThat(nest.root().embed().get(0).arrayKey()).isNull();
+        assertThat(nest.root().embed().get(1).arrayKey()).isNull();
+        assertThat(nest.root().embed().get(2).arrayKey()).isNull();
+        assertThat(nest.root().embed().get(2).key()).containsExactly("line_no");
+        assertThat(nest.root().embed().get(3).arrayKey()).containsExactly("item_no");
+
+        String yaml = new io.tapstate.core.model.canonical.CanonicalWriter().write(compiled);
+        PipelineResource reparsed = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse(yaml);
+        TransformBody.Nest reparsedNest = (TransformBody.Nest) ((Step.Inline) reparsed.transforms().getFirst()).body();
+        assertThat(reparsedNest.root().embed().get(0).arrayKey()).isNull();
+        assertThat(reparsedNest.root().embed().get(1).arrayKey()).isNull();
+        assertThat(reparsedNest.root().embed().get(2).arrayKey()).isNull();
+        assertThat(reparsedNest.root().embed().get(3).arrayKey()).containsExactly("item_no");
+        assertThat(new io.tapstate.core.model.canonical.CanonicalWriter().write(reparsed)).isEqualTo(yaml);
+    }
+
     private static PipelineDraft.Related withPreTransforms(PipelineDraft.Related related,
             List<PipelineDraft.Transform> transforms) {
         return new PipelineDraft.Related(related.id(), related.parentId(), related.sourceId(), related.table(),

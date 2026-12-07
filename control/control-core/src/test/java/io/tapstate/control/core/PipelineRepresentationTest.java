@@ -710,6 +710,84 @@ class PipelineRepresentationTest {
                         "view:players_view", "target:mongodb_target:players_view", "mongodb_player"));
     }
 
+    @Test
+    void dagProjectionAppliesTargetRenameToPhysicalSourceTablesThroughInlineTransforms() {
+        PipelineResource multiTable = new PipelineResource(
+                "renamed_tables",
+                null,
+                List.of(SourceRef.bare("pg_src")),
+                List.of(Step.inline(
+                        "numbered",
+                        new FromClause.Flow(List.of(FromRef.literal("pg_src.orders"), FromRef.literal("pg_src.returns"))),
+                        new TransformBody.MapProjection(Map.of("order_no", FieldRule.rename("code"))),
+                        null)),
+                null,
+                new ServeBlock.Inline(
+                        "serve_renamed",
+                        FromClause.list(FromRef.literal("numbered")),
+                        List.of(new SyncElement("sync_live", "mongo_dst", WriteMode.UPSERT,
+                                new RenameSpec(null, null, "live_", null), null)),
+                        null,
+                        null),
+                null,
+                null);
+
+        PipelineView multiView = representation.toView(
+                multiTable,
+                "h".repeat(64),
+                List.of(new PipelineSourceSummary("pg_src", null, "postgres")));
+        assertThat(multiView.dag().nodes())
+                .filteredOn(node -> "target".equals(node.type()))
+                .containsExactly(new PipelineDagNode(
+                        "target:mongo_dst:live_orders",
+                        "target",
+                        "live_orders",
+                        "mongo_dst",
+                        List.of("live_orders", "live_returns")));
+
+        PipelineResource nested = new PipelineResource(
+                "nested_orders",
+                null,
+                List.of(SourceRef.bare("pg_src")),
+                List.of(
+                        Step.inline(
+                                "order_doc",
+                                FromClause.aliases(Map.of(
+                                        "o", FromRef.literal("pg_src.orders"),
+                                        "i", FromRef.literal("pg_src.items"))),
+                                new TransformBody.Nest(
+                                        null, null, null, null,
+                                        new NestRoot("o", List.of("id"), null, null, List.of())),
+                                null),
+                        Step.inline(
+                                "shaped",
+                                FromClause.list(FromRef.literal("order_doc")),
+                                new TransformBody.MapProjection(Map.of("ref", FieldRule.rename("code"))),
+                                null)),
+                null,
+                new ServeBlock.Inline(
+                        "serve_nested",
+                        FromClause.list(FromRef.literal("shaped")),
+                        List.of(new SyncElement("sync_doc", "mongo_dst", WriteMode.UPSERT,
+                                new RenameSpec(Map.of("orders", "customer_orders"), null, null, null), null)),
+                        null,
+                        null),
+                null,
+                null);
+
+        PipelineView nestedView = representation.toView(
+                nested,
+                "h".repeat(64),
+                List.of(new PipelineSourceSummary("pg_src", null, "postgres")));
+        assertThat(nestedView.dag().nodes())
+                .filteredOn(node -> "target".equals(node.type()))
+                .containsExactly(new PipelineDagNode(
+                        "target:mongo_dst:customer_orders",
+                        "target",
+                        "customer_orders",
+                        "mongo_dst"));
+    }
+
     private static PipelineResource pipeline(List<String> sourceIds) {
         return new PipelineResource(
                 "orders_sync",

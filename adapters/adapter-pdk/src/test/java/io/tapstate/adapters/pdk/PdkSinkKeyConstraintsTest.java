@@ -247,6 +247,61 @@ class PdkSinkKeyConstraintsTest {
         assertThat(result.uniqueKeys()).isEmpty();
     }
 
+    @Test
+    void verifyStoredKeysRejectsUnsupportedMatchFieldTypeWithCodedError(@TempDir Path directory) {
+        var target = new TargetTable("orders",
+                List.of(new TargetField("score", "double", false, TapstateType.DOUBLE)),
+                List.of(), null, List.of("score"));
+        try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(directory), Map.of())) {
+            assertThatThrownBy(() -> PdkSinkKeyConstraints.verifyStoredKeys(connector, List.of(target), null))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(failure.args()).containsEntry("connector", "mongodb").containsEntry("table", "orders");
+                    });
+        }
+    }
+
+    @Test
+    void mongoKeyMoveUsesCodedErrorsAndNeverUnsetsFieldsPresentInAfter(@TempDir Path directory) throws Throwable {
+        var target = new TargetTable("orders", TARGET.fields(), TARGET.indexes(), null, List.of("owner"));
+        var badEvent = io.tapdata.entity.event.dml.TapUpdateRecordEvent.create()
+                .table("orders").before(Map.of("owner", 1.5d)).after(Map.of("owner", "ok"));
+        assertThatThrownBy(() -> PdkMongoKeyMove.changes("mongodb", target, badEvent))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                    assertThat(failure.args()).containsEntry("connector", "mongodb").containsEntry("table", "orders");
+                });
+
+        var captured = new ArrayList<Map<String, Object>>();
+        try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(directory), Map.of())) {
+            connector.functions().supportExecuteCommandFunction((context, command, out) -> {
+                captured.add(command.getParams());
+                out.accept(new ExecuteResult<>().result(1L));
+            });
+            var presentAfter = io.tapdata.entity.event.dml.TapUpdateRecordEvent.create()
+                    .table("orders")
+                    .before(Map.of("owner", "old"))
+                    .after(Map.of("owner", "new", "tag", "fresh"))
+                    .removedFields(List.of("owner", "tag", "stale"));
+            var result = PdkMongoKeyMove.execute(connector, target, presentAfter);
+            assertThat(result.written()).isEqualTo(1L);
+            assertThat(captured).singleElement().satisfies(params -> {
+                @SuppressWarnings("unchecked")
+                var opObject = (Map<String, Object>) params.get("opObject");
+                assertThat(opObject.get("$unset")).isEqualTo(Map.of("stale", 1));
+            });
+
+            var unsetMatch = io.tapdata.entity.event.dml.TapUpdateRecordEvent.create()
+                    .table("orders")
+                    .before(Map.of("owner", "old"))
+                    .after(Map.of("id", 1L))
+                    .removedFields(List.of("owner"));
+            assertThatThrownBy(() -> PdkMongoKeyMove.execute(connector, target, unsetMatch))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED));
+        }
+    }
+
     private static Map<String, Object> index(String name, Map<String, Object> fields, Map<String, Object> extra) {
         var spec = new LinkedHashMap<String, Object>(extra);
         spec.put("name", name);

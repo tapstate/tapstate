@@ -10,6 +10,7 @@ import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TableRename;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.ViewBlock;
+import io.tapstate.core.sql.SqlFrontEnd;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -27,8 +28,10 @@ final class PipelineDagProjection {
         Objects.requireNonNull(sourceSummaries, "sourceSummaries");
         List<Step> transforms = pipeline.transforms() == null ? List.of() : pipeline.transforms();
         Map<String, String> upstreamNodes = new LinkedHashMap<>();
+        Map<String, Step> stepsById = new LinkedHashMap<>();
         for (Step transform : transforms) {
             upstreamNodes.put(transform.id(), transformNodeId(transform.id()));
+            stepsById.put(transform.id(), transform);
         }
         if (pipeline.view() != null) {
             String viewId = viewId(pipeline.view());
@@ -49,7 +52,7 @@ final class PipelineDagProjection {
                     sourceNodes, edges, usedEdgeIds, edgeCounts);
         }
         if (pipeline.serve() instanceof ServeBlock.Inline serve) {
-            addServeTerminals(serve, upstreamNodes, sourceSummaries, sourceNodes, targetNodes,
+            addServeTerminals(serve, stepsById, upstreamNodes, sourceSummaries, sourceNodes, targetNodes,
                     edges, usedEdgeIds, edgeCounts);
         }
 
@@ -173,6 +176,7 @@ final class PipelineDagProjection {
 
     private static void addServeTerminals(
             ServeBlock.Inline serve,
+            Map<String, Step> stepsById,
             Map<String, String> upstreamNodes,
             List<PipelineSourceSummary> sourceSummaries,
             Map<String, PipelineDagNode> sourceNodes,
@@ -182,7 +186,7 @@ final class PipelineDagProjection {
             Map<String, Integer> edgeCounts) {
         if (serve.sync() != null) {
             for (SyncElement sync : serve.sync()) {
-                List<String> sourceTables = tablesForTerminal(serve.from());
+                List<String> sourceTables = tablesForTerminal(serve.from(), stepsById);
                 List<String> targetTables = sourceTables.stream()
                         .map(table -> TableRename.apply(table, sync.rename()))
                         .toList();
@@ -264,12 +268,65 @@ final class PipelineDagProjection {
         return "view:" + id;
     }
 
-    private static List<String> tablesForTerminal(FromClause from) {
+    private static List<String> tablesForTerminal(FromClause from, Map<String, Step> stepsById) {
+        Set<String> tables = new LinkedHashSet<>();
+        collectTablesForClause(from, stepsById, new LinkedHashSet<>(), tables);
+        return List.copyOf(tables);
+    }
+
+    private static void collectTablesForClause(FromClause from, Map<String, Step> stepsById,
+            Set<String> visiting, Set<String> tables) {
         List<FromRef> refs = switch (from) {
             case FromClause.Flow flow -> flow.refs();
             case FromClause.Aliases aliases -> List.copyOf(aliases.aliases().values());
         };
-        return refs.stream().map(PipelineDagProjection::tableForTerminal).toList();
+        for (FromRef reference : refs) {
+            collectTablesForRef(reference, stepsById, visiting, tables);
+        }
+    }
+
+    private static void collectTablesForRef(FromRef reference, Map<String, Step> stepsById,
+            Set<String> visiting, Set<String> tables) {
+        if (!(reference instanceof FromRef.Literal literal)) {
+            tables.add(tableForTerminal(reference));
+            return;
+        }
+        String name = literal.ref();
+        Step step = stepsById.get(name);
+        if (!(step instanceof Step.Inline inline) || !visiting.add(name)) {
+            tables.add(tableForTerminal(reference));
+            return;
+        }
+        try {
+            switch (inline.body()) {
+                case TransformBody.Aggregate ignored -> tables.add(name);
+                case TransformBody.Nest nest -> {
+                    FromRef root = aliasRef(inline.from(), nest.root().from());
+                    if (root == null) tables.add(name);
+                    else collectTablesForRef(root, stepsById, visiting, tables);
+                }
+                case TransformBody.Join join -> {
+                    FromRef fact = joinFactRef(inline.from(), join.sql());
+                    if (fact == null) tables.add(name);
+                    else collectTablesForRef(fact, stepsById, visiting, tables);
+                }
+                default -> collectTablesForClause(inline.from(), stepsById, visiting, tables);
+            }
+        } finally {
+            visiting.remove(name);
+        }
+    }
+
+    private static FromRef aliasRef(FromClause from, String alias) {
+        return from instanceof FromClause.Aliases aliases && alias != null ? aliases.aliases().get(alias) : null;
+    }
+
+    private static FromRef joinFactRef(FromClause from, String sql) {
+        try {
+            return aliasRef(from, SqlFrontEnd.factSource(sql).name());
+        } catch (RuntimeException ignored) {
+            return null;
+        }
     }
 
     private static String tableForTerminal(FromRef reference) {

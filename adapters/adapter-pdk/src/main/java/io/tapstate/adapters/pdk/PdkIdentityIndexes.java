@@ -15,6 +15,10 @@ final class PdkIdentityIndexes {
     private static final Set<String> MYSQL = Set.of("mysql", "aws-rds-mysql", "aliyun-rds-mysql", "aliyun-rds-mariadb");
     private PdkIdentityIndexes() { }
 
+    static boolean isMysql(String connector) {
+        return MYSQL.contains(connector);
+    }
+
     static boolean supports(String connector) {
         return connector.equals("postgres") || MYSQL.contains(connector);
     }
