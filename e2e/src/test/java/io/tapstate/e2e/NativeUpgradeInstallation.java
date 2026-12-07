@@ -3,7 +3,11 @@ package io.tapstate.e2e;
 import com.github.dockerjava.api.exception.NotFoundException;
 import org.testcontainers.DockerClientFactory;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -161,7 +165,7 @@ final class NativeUpgradeInstallation implements AutoCloseable {
             } catch (InterruptedException | AssertionError failure) {
                 try {
                     retainInterruptedCommand(activity, output);
-                } catch (IOException retentionFailure) {
+                } catch (IOException | UncheckedIOException retentionFailure) {
                     failure.addSuppressed(retentionFailure);
                 }
                 throw failure;
@@ -175,8 +179,10 @@ final class NativeUpgradeInstallation implements AutoCloseable {
         Path scenes = Path.of(System.getProperty("tapstate.e2e.build-directory", "target"), "failure-scenes");
         Files.createDirectories(scenes);
         // CI uploads these files. Keep only known phase markers and coded diagnostics from raw output.
-        try (var lines = Files.lines(output)) {
-            var diagnostics = lines.flatMap(line -> SAFE_DIAGNOSTIC.matcher(line).results())
+        // A killed helper can leave a partial UTF-8 character. Decode with replacement.
+        try (var reader = new BufferedReader(new InputStreamReader(Files.newInputStream(output),
+                StandardCharsets.UTF_8))) {
+            var diagnostics = reader.lines().flatMap(line -> SAFE_DIAGNOSTIC.matcher(line).results())
                     .map(result -> result.group()).distinct().toList();
             Files.writeString(scenes.resolve(output.getFileName()),
                     "Interrupted or timed out: " + activity + "\n"
