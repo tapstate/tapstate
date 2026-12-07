@@ -338,11 +338,12 @@ public final class RowExpressions {
             }
             case CALL -> {
                 CelExpr.CelCall call = expr.call();
-                if (call.target().isEmpty()
+                CelExpr target = call.target().orElse(null);
+                if (target == null
                         && (call.function().equals("now") || call.function().equals(RowClock.TODAY))) {
                     yield false;
                 }
-                if (call.target().isPresent() && !isPureImageExpr(call.target().get(), allowedRow, boundVars)) {
+                if (target != null && !isPureImageExpr(target, allowedRow, boundVars)) {
                     yield false;
                 }
                 for (CelExpr arg : call.args()) {
@@ -439,12 +440,13 @@ public final class RowExpressions {
             case CALL -> {
                 CelExpr.CelCall del = delExpr.call();
                 CelExpr.CelCall live = liveExpr.call();
+                CelExpr delTarget = del.target().orElse(null);
+                CelExpr liveTarget = live.target().orElse(null);
                 if (!del.function().equals(live.function()) || del.args().size() != live.args().size()
-                        || del.target().isPresent() != live.target().isPresent()) {
+                        || (delTarget == null) != (liveTarget == null)) {
                     yield false;
                 }
-                if (del.target().isPresent()
-                        && !sameImageExpr(del.target().get(), live.target().get(), boundVars)) {
+                if (delTarget != null && !sameImageExpr(delTarget, liveTarget, boundVars)) {
                     yield false;
                 }
                 for (int i = 0; i < del.args().size(); i++) {
