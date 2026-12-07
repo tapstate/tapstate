@@ -2400,7 +2400,13 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.ColdClusterRecoveryIT",
       "nightly": "feature",
-      "reason": "F-DESIGN L3: The native cluster restores the prior RUNNING execution from its durable position and retains the stopped pipeline after all sessions expire."
+      "reason": "F-DESIGN L3: A complete cluster restart restores the retained position, finishes an interrupted initial load, starts a previously unpositioned CDC reader, and preserves the stopped pipeline."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ColdClusterUpgradeIT",
+      "nightly": "feature",
+      "reason": "F-COLLAB L3: The fixed published installation follows the same takeover contract after offline upgrade as after a whole-cluster restart."
     },
     {
       "module": "e2e",

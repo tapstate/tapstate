@@ -44,11 +44,12 @@
       ]
     },
     "direct-channel-start": {
-      "goal": "Resume at the settled source checkpoint while retaining any pending initial timestamp cutoff.",
-      "entry": "Original direct channel restart from its safe source token or an admitted manual resume token, applying its saved cutoff until a qualifying batch settles.",
+      "goal": "Resume at the safe source checkpoint while retaining any pending initial timestamp cutoff, or run the original read configuration after a proven unpositioned cold restart.",
+      "entry": "Restart the original direct channel from its safe source token or an admitted manual resume token, applying its saved cutoff until a qualifying batch settles. A proven first cold-restart successor with a never-positioned window opens at the original configured start.",
       "prerequisites": [
         "Original CACHE scope, claims and direct batch closure are intact.",
-        "The source can resume from the selected token. Records without a pending cutoff use their original position-only recovery."
+        "A retained token must still be accepted by the source.",
+        "Reopening an unpositioned window requires a matching issued cold-restart successor and the absence of any durable position, batch or ACK."
       ]
     },
     "pipeline-resume-metric-continuation": {
@@ -1479,7 +1480,7 @@
     },
     "direct-channel-start": {
       "atomicDomain": "CACHE",
-      "fencing": "Use the original scope, revision and workload fences in the same CACHE transaction. Save the pending cutoff with the initial anchor. Preserve it through heartbeat settlement and manual resume. Clear it in the transaction that settles the first qualifying batch and advances the source checkpoint."
+      "fencing": "Use the original scope, revision and workload fences in the same CACHE transaction. Verify an unpositioned cold-restart window against the exact issued successor in that transaction. Save a pending cutoff with the initial anchor, preserve it through heartbeat settlement and manual resume, and clear it when the first qualifying batch settles and advances the source checkpoint."
     },
     "auth": {
       "atomicDomain": "CACHE",
@@ -3666,14 +3667,14 @@
     {
       "id": "mongo.cache.direct_channel_offsets",
       "resourceVersion": 2,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "direct_channel_offsets"
       ],
-      "responsibility": "Private direct-channel original checkpoint, target ACK frontier and pending initial timestamp cutoff.",
+      "responsibility": "Private direct-channel original checkpoint, target ACK frontier and pending initial timestamp cutoff. A first cold-restart successor may open a new window with the original read configuration only when the retained window proves it never obtained a position or produced a batch or ACK. The same CACHE transaction verifies the original execution and exact issued successor against the recovery queue and fences both claims.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoDirectChannelStore"
       ],
@@ -3684,7 +3685,9 @@
       "consistency": "direct-channel-start",
       "growth": "Existing bounded progress per channel plus at most one ISO-8601 instant preserving full precision, present only while an initial cutoff is pending.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoDirectChannelStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoDirectChannelStoreIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/ColdClusterUpgradeIT.java"
       ]
     },
     {

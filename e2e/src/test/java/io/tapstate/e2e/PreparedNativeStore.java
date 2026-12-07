@@ -82,6 +82,32 @@ final class PreparedNativeStore implements AutoCloseable {
         return create("e2e", "e2e-password");
     }
 
+    static PreparedNativeStore createFromRelease(Path jar, Path directory) throws Exception {
+        var result = new PreparedNativeStore("e2e-" + UUID.randomUUID(), "e2e", "e2e-password", null,
+                SharedMongo::replicaSetUrl, false);
+        try {
+            var fixtureClasses = Path.of(NativeMongoStorageFixture.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            Path output = directory.resolve("released-storage.log");
+            var initializer = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                    "-Xmx256m", "-XX:ActiveProcessorCount=2", "-Dloader.path=" + fixtureClasses,
+                    "-Dloader.main=" + NativeMongoStorageFixture.class.getName(), "-cp", jar.toString(),
+                    "org.springframework.boot.loader.launch.PropertiesLauncher", result.configurationUri(),
+                    result.cacheUri(), result.cacheDatabase(), result.masterUri(), result.clusterId(),
+                    result.username(), result.password())
+                    .redirectErrorStream(true).redirectOutput(output.toFile()).start();
+            try {
+                if (!initializer.waitFor(45, java.util.concurrent.TimeUnit.SECONDS) || initializer.exitValue() != 0)
+                    throw new AssertionError("Released storage preparation failed: " + java.nio.file.Files.readString(output));
+            } finally {
+                if (initializer.isAlive()) initializer.destroyForcibly().waitFor();
+            }
+            return result;
+        } catch (Exception | Error failure) {
+            try { result.close(); } catch (RuntimeException cleanup) { failure.addSuppressed(cleanup); }
+            throw failure;
+        }
+    }
+
     /** Uses the scenario's own Mongo server so a fault reaches all three installed domains. */
     static PreparedNativeStore createOn(NetworkedMongo server) {
         return install("e2e-" + UUID.randomUUID(), "e2e", "e2e-password", null, server::uriForThisHost);

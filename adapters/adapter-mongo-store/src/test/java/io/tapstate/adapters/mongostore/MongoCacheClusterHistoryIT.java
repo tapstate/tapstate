@@ -124,7 +124,9 @@ class MongoCacheClusterHistoryIT {
                     var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(db);
                     var oldClaimId = new Document("_id", originalClaim.get("_id"));
                     claims.updateOne(oldClaimId, new Document("$set", new Document("leaseUntil", new Date(System.currentTimeMillis() + 60_000))));
-                    assertThatThrownBy(() -> preparation.prepare(cursor -> page(pipeline, cursor))).isInstanceOf(TapstateException.class);
+                    assertThatThrownBy(() -> preparation.prepare(cursor -> page(pipeline, cursor)))
+                            .isInstanceOfSatisfying(TapstateException.class,
+                                    failure -> assertThat(failure.code()).isEqualTo(StoreError.INITIALIZATION_REFUSED));
                     assertThat(schemas.find(schemaId).first()).isEqualTo(originalSchema);
                     assertThat(db.listCollectionNames().into(new ArrayList<>())).doesNotContain("cluster_recovery_queue");
                     claims.replaceOne(oldClaimId, originalClaim);
@@ -141,7 +143,12 @@ class MongoCacheClusterHistoryIT {
                     var journal = pending.get(MongoCacheClusterRecoveryPreparation.MARKER, Document.class);
                     assertThat(pending).containsEntry("installedVersion", version).containsEntry("phase", "PREPARING");
                     assertThat(journal).containsEntry("cursor", "orders").containsEntry("preparedCount", 1L);
-                    assertThatThrownBy(() -> cache.loadBusinessScope(original.businessScope())).isInstanceOf(TapstateException.class);
+                    assertThat(journal.getString("operationId")).isNotBlank();
+                    var queue = SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(db);
+                    assertThat(queue.find().first()).containsEntry("state", "IDLE").doesNotContainKeys("permitUntil", "successor");
+                    assertThatThrownBy(() -> cache.loadBusinessScope(original.businessScope()))
+                            .isInstanceOfSatisfying(TapstateException.class,
+                                    failure -> assertThat(failure.code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
 
                     preparation.prepare(cursor -> page(pipeline, cursor));
                     var completed = schemas.find(schemaId).first();
@@ -156,7 +163,6 @@ class MongoCacheClusterHistoryIT {
                     preparation.prepare(cursor -> page(pipeline, cursor));
                     assertThat(schemas.find(schemaId).first()).isEqualTo(completed);
 
-                    var queue = SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE.on(db);
                     assertThat(queue.deleteOne(new Document()).getDeletedCount()).isEqualTo(1);
                     assertThatThrownBy(() -> preparation.prepare(cursor -> page(pipeline, cursor))).isInstanceOf(TapstateException.class);
                     assertThat(queue.countDocuments()).isZero();

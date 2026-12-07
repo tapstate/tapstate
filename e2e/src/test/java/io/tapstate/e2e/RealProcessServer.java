@@ -399,9 +399,14 @@ final class RealProcessServer implements ServerHandle {
 
     static PreparedLaunch preparePrepared(String configurationUri, String listenAddress, Path stagingDirectory,
             IntFunction<List<String>> extraArguments, List<String> extraJvmOptions) {
+        return preparePrepared(configurationUri, listenAddress, stagingDirectory, extraArguments, extraJvmOptions, bootJar());
+    }
+
+    static PreparedLaunch preparePrepared(String configurationUri, String listenAddress, Path stagingDirectory,
+            IntFunction<List<String>> extraArguments, List<String> extraJvmOptions, Path jar) {
         var jvmOptions = new ArrayList<>(List.of("-Xmx768m", "-XX:ActiveProcessorCount=2"));
         jvmOptions.addAll(extraJvmOptions);
-        return prepare(configurationUri, null, bootJar(), listenAddress, jvmOptions, stagingDirectory, extraArguments, null);
+        return prepare(configurationUri, null, jar, listenAddress, jvmOptions, stagingDirectory, extraArguments, null);
     }
 
     private static PreparedLaunch prepare(String storeUri, String operatorStateDatabase, Path jar,

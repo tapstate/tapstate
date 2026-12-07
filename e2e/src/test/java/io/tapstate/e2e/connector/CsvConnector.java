@@ -311,7 +311,13 @@ public class CsvConnector implements TapConnector {
                 // source that names no position leaves that join to guesswork, which a snapshot followed by
                 // a tail refuses rather than papers over. Every stream-capable connector the ecosystem ships
                 // declares this -- the only ones that do not are its own benchmark fixtures.
-                .supportTimestampToStreamOffset((context, startTime) -> highWaterMarks(context, tableNames(context)))
+                .supportTimestampToStreamOffset((context, startTime) -> {
+                    Path holds = configuredDirectory(context, HOLD);
+                    if (holds != null) {
+                        waitWhileHeld(holds.resolve("offset"), holds.resolve("held-offset-" + ProcessHandle.current().pid()));
+                    }
+                    return highWaterMarks(context, tableNames(context));
+                })
                 .supportWriteRecord((context, events, table, consumer) ->
                         consumer.accept(write(context, events, table)))
                 .supportClearTable((context, event) -> clear(context, event.getTableId()))
@@ -462,6 +468,7 @@ public class CsvConnector implements TapConnector {
                 if (!(positions.get(table) instanceof Number saved) || saved.longValue() < 0 || saved.longValue() > ends.get(table))
                     throw new IllegalArgumentException("table offset is unavailable: " + table);
                 delivered.put(table, saved.longValue());
+                noteRead(context, "offsets", table, saved.longValue());
             }
         } else if (connection != null && Boolean.parseBoolean(String.valueOf(connection.getObject(START_AFTER_EXISTING_ROWS)))) {
             delivered.putAll(highWaterMarks(context, tables));
@@ -1239,7 +1246,7 @@ public class CsvConnector implements TapConnector {
      * A connection that named no witness directory notes nothing, so every other specification driving
      * this connector is untouched.
      */
-    private static void noteRead(TapConnectionContext context, String phase, String table, int rows) {
+    private static void noteRead(TapConnectionContext context, String phase, String table, long value) {
         Object configured = context.getConnectionConfig() == null
                 ? null
                 : context.getConnectionConfig().getObject(READ_WITNESS);
@@ -1247,8 +1254,9 @@ public class CsvConnector implements TapConnector {
             return;
         }
         long pid = ProcessHandle.current().pid();
-        Path ledger = Path.of(String.valueOf(configured)).resolve("reads-" + pid + ".tsv");
-        String line = pid + "\t" + phase + "\t" + table + "\t" + rows + System.lineSeparator();
+        String ledgerType = phase.equals("offsets") ? "offsets" : "reads";
+        Path ledger = Path.of(String.valueOf(configured)).resolve(ledgerType + "-" + pid + ".tsv");
+        String line = pid + "\t" + phase + "\t" + table + "\t" + value + System.lineSeparator();
         try {
             Files.createDirectories(ledger.getParent());
             try (FileOutputStream out = new FileOutputStream(ledger.toFile(), true)) {

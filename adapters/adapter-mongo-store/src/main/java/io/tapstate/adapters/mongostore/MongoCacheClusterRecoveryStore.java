@@ -302,15 +302,30 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
     }
 
     private Document startupRow(ClientSession session, PipelineIntentSnapshot intent, WorkloadClaimFence execution) {
-        var id = MongoPipelinePreparationFacts.scope(intent.scope());
-        var row = CACHE_CLUSTER_RECOVERY_QUEUE.on(database).find(session,
-                new Document("_id", id).append(STATE, State.STARTING.name())
-                        .append(INTENT, intent.intentRevision()).append(SUCCESSOR, execution.executionGeneration())
-                        .append(AUTHORITY, WorkloadClaimDocuments.stored(execution))).first();
+        return startupRow(session, intent.scope(), execution, new Document(INTENT, intent.intentRevision()));
+    }
+
+    private Document startupRow(ClientSession session, PipelineIntentScope scope, WorkloadClaimFence execution,
+            Document condition) {
+        var id = MongoPipelinePreparationFacts.scope(scope);
+        condition.append("_id", id).append(STATE, State.STARTING.name()).append(SUCCESSOR, execution.executionGeneration())
+                .append(AUTHORITY, WorkloadClaimDocuments.stored(execution));
+        var row = CACHE_CLUSTER_RECOVERY_QUEUE.on(database).find(session, condition).first();
         if (row == null) return null;
-        String preparation = capacity.fence(session, intent.scope(), execution);
-        if (!preparation.equals(row.get("preparationId"))) throw unreadable();
+        String preparation = capacity.fence(session, scope, execution);
+        if (!id.equals(row.get("scope")) || !preparation.equals(row.get("preparationId"))) throw unreadable();
         return row;
+    }
+
+    /** The caller holds the same CACHE transaction as the original channel and its new claims. */
+    boolean authorizesUnpositionedSuccessor(ClientSession session, PipelineIntentScope scope,
+            WorkloadClaimFence original, WorkloadClaimFence successor) {
+        if (successor.executionGeneration() - 1 != original.executionGeneration()) return false;
+        var row = startupRow(session, scope, successor, new Document("cause", Cause.FULL_CLUSTER_RESTART.name())
+                .append(ORIGINAL, original.executionGeneration()));
+        if (row == null) return false;
+        var item = decode(row);
+        return item.attempts() == 1 && row.get("startupFailure") == null;
     }
 
     @Override public boolean result(PipelineIntentSnapshot intent, WorkloadClaimFence execution, boolean started, String reason, Duration backoff) {
