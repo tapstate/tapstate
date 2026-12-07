@@ -23,7 +23,7 @@ import java.util.Objects;
 
 /** One committed emission per physical destination. A pending render never advances this state. */
 record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implements Serializable {
-    private static final int VERSION = 1;
+    private static final int FORMAT_VERSION = 1;
 
     static Map<String, Object> values(OutputTarget target, String stream, Map<String, Object> row) {
         var selected = new LinkedHashMap<String, Object>();
@@ -53,7 +53,7 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
     }
 
     NestOutputHistory {
-        if (version != VERSION) throw new IllegalArgumentException("unsupported Nest output history");
+        if (version != FORMAT_VERSION) throw new IllegalArgumentException("unsupported Nest output history");
         outputs = Map.copyOf(outputs);
         outputs.forEach((target, last) -> {
             if (last.visible() && !last.values().keySet().containsAll(target.key())) {
@@ -99,7 +99,7 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
     }
 
     static NestOutputHistory readFrom(ObjectInputStream in, int version) throws IOException, ClassNotFoundException {
-        if (version != VERSION) throw new InvalidObjectException("unsupported Nest output history");
+        if (version != FORMAT_VERSION) throw new InvalidObjectException("unsupported Nest output history");
         int count = readCount(in);
         if (count == 0) throw new InvalidObjectException("empty Nest output history");
         var outputs = new LinkedHashMap<OutputTarget, Last>();
@@ -151,7 +151,7 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
     }
 
     static NestOutputHistory initialized(Map<OutputTarget, Last> outputs) {
-        return new NestOutputHistory(VERSION, outputs);
+        return new NestOutputHistory(FORMAT_VERSION, outputs);
     }
 
     static NestOutputHistory fresh(List<OutputTarget> targets) {
@@ -219,7 +219,7 @@ record NestOutputHistory(int version, Map<OutputTarget, Last> outputs) implement
                 next.put(entry.getKey(), advance(entry.getKey(), positions, projected));
             }
         }
-        var history = new NestOutputHistory(VERSION, next);
+        var history = new NestOutputHistory(FORMAT_VERSION, next);
         if (before.isEmpty()) {
             if (projected == null || projected == document) return new Change(history, projected);
             return new Change(history, projected.withPositions(document.positions()));

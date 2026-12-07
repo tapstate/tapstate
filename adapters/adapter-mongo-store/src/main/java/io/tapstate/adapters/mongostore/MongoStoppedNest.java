@@ -10,6 +10,7 @@ import io.tapstate.spi.store.SinkPreparationStore;
 import java.security.MessageDigest;
 import java.util.function.Consumer;
 import java.util.function.BiConsumer;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.bson.Document;
@@ -37,7 +38,7 @@ final class MongoStoppedNest {
     }
 
     private record Replacement(MongoStoppedNest scan, Boundary before, OperatorPlacement root,
-            Map<OperatorPlacement, Long> counts, byte[] digest, Runnable active, Consumer<BiConsumer<String, byte[]>> replay)
+            Map<OperatorPlacement, Long> counts, String digest, Runnable active, Consumer<BiConsumer<String, byte[]>> replay)
             implements SinkPreparationStore.NestReplacement {}
 
     private static MessageDigest digest() {
@@ -67,7 +68,7 @@ final class MongoStoppedNest {
         }, before);
         if (!reading.counts().containsKey(root)) throw MongoCachePipelineAccess.claimFenced();
         return new MongoCacheDomain.StartingNestReading(reading,
-                new Replacement(opening, before, root, reading.counts(), hash.digest(), active, replay));
+                new Replacement(opening, before, root, reading.counts(), HexFormat.of().formatHex(hash.digest()), active, replay));
     }
 
     static void replace(ClientSession session, MongoCachePipelineAccess access, SinkPreparationStore.NestReplacement proof) {
@@ -92,7 +93,7 @@ final class MongoStoppedNest {
                         (map, key, state, pending) -> fingerprint(hash, key, state, pending));
                 if (count != image.counts().get(placement)) throw MongoCachePipelineAccess.claimFenced();
             }
-            if (!MessageDigest.isEqual(image.digest(), hash.digest())) throw MongoCachePipelineAccess.claimFenced();
+            if (!image.digest().equals(HexFormat.of().formatHex(hash.digest()))) throw MongoCachePipelineAccess.claimFenced();
         }
         new MongoCacheOperatorStateStore(image.scan().access, image.root()).replaceStoppedRoots(session, before.inventory(),
                 image.counts().get(image.root()), image.replay());

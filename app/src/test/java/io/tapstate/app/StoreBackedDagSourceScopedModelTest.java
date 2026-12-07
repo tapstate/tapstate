@@ -664,6 +664,78 @@ class StoreBackedDagSourceScopedModelTest {
         f.store.artifacts().save(pipeline); return new Fixture(f.store,pipeline,f.source,f.views);
     }
 
+    private static DagSource.StartPreparation prepareNativeRoster(Fixture f, PipelineResource pipeline, RequiredNoteStore notes) {
+        org.mockito.Mockito.when(notes.guardedBy(org.mockito.ArgumentMatchers.any())).thenReturn(notes);
+        org.mockito.Mockito.when(notes.open(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> new RequiredNoteScope(call.getArgument(0),5));
+        org.mockito.Mockito.when(notes.openPipelineScopes(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any())).thenCallRealMethod();
+        org.mockito.Mockito.when(notes.prepareOrigin(org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any())).thenAnswer(call -> call.getArgument(1));
+        var ref=new io.tapstate.adapters.pdk.ConnectorRef(List.of(),"synthetic.NotLoaded","2.0.8",null,null,"a".repeat(64),false);
+        var source=new StoreBackedDagSource(f.store,new StoreBackedDagSource.PdkSinkWriterBinder(notes,id -> ref));
+        var pass=new PipelineConvergencePass(new PipelineIntentSnapshot(SCOPE,1,new DesiredState("p",PipelineState.RUNNING,CanonicalHash.of(pipeline))),ORIGINAL,f.views,() -> {});
+        var prepared=source.prepareStart(pass,"default");f.views.current.set(advance(1));pass.advanced(advance(1));bindCapturedSources(prepared,pass);
+        prepared.plan().build(new ExecutionFence(SCOPE,advance(1)));
+        return prepared;
+    }
+
+    @Test void stoppedNestRequiresOneOriginalReceiptPerDestinationAndBothSourcePositions() {
+        var f = fixture(false);
+        var parser = new io.tapstate.core.dsl.DslParser();
+        var text = """
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [{id: src, srs: true}, {id: customers_src, srs: true}]
+                transforms:
+                  - id: doc
+                    type: nest
+                    from: {o: orders, c: customers}
+                    root:
+                      from: o
+                      key: [id]
+                      embed:
+                        - from: c
+                          on: {id: customer_ref}
+                          as: object
+                          path: customer
+                serve:
+                  from: doc
+                  sync:
+                    - {id: first, source: dest}
+                    - {id: peer, source: dest, rename: {prefix: copy_}}
+                """;
+        var pipeline = (PipelineResource) parser.parse(text);
+        f.store.artifacts().save(pipeline);
+        var id = new SourceField("id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        var ref = new SourceField("customer_ref", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        f.store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1,
+                new SourceModel(List.of(new SourceTable("orders", List.of(id, ref), List.of("id"), List.of())))));
+        f.store.schemas().save(new DiscoveredSourceModel("customers_src", "mysql", 1,
+                new SourceModel(List.of(new SourceTable("customers", List.of(id), List.of("id"), List.of())))));
+        var models = prepareNativeRoster(f, pipeline, mock(RequiredNoteStore.class)).sourceModels().orElseThrow();
+        var receipts = f.views.targetRosters.getFirst();
+        assertThat(receipts).hasSize(2);
+        var positions = mock(StoppedWriterCoverage.class);
+        var point = new io.tapstate.core.event.ChainPosition(new io.tapstate.core.event.SourceOrder(1, 8), "cut");
+        when(positions.confirmed("src", "orders")).thenReturn(point);
+        assertThatThrownBy(() -> f.source.stoppedNestOutputs(SCOPE, pipeline, models, receipts, "default", positions))
+                .isInstanceOf(TapstateException.class);
+        when(positions.confirmed("customers_src", "customers")).thenReturn(point);
+        var original = f.source.stoppedNestOutputs(SCOPE, pipeline, models, receipts.reversed(), "default", positions);
+        assertThat(original.confirmations()).containsOnlyKeys("orders", "customers");
+        var counts = Map.of(original.root(), 0L);
+        assertThat(original.candidates(visitor -> counts, (key, row) -> { throw new AssertionError(key); })).isEqualTo(counts);
+        assertThatThrownBy(() -> original.candidates(visitor -> Map.of(), (key, row) -> {}))
+                .isInstanceOf(TapstateException.class);
+        var selected = (PipelineResource) parser.parse(text.replace("id: first,", "id: first, match_fields: [id],"));
+        var next = f.source.stoppedNestCandidate(original, models, selected);
+        assertThat(next.inferred()).isFalse();
+        assertThat(next.tables().get("first").preparation().matchFields()).containsExactly("id");
+        assertThat(next.outputs()).extracting(output -> output.table()).containsExactlyInAnyOrder("orders", "copy_orders");
+        var duplicate = List.of(receipts.getFirst(), receipts.getFirst());
+        assertThatThrownBy(() -> f.source.stoppedNestOutputs(SCOPE, pipeline, models, duplicate, "default", positions))
+                .isInstanceOf(TapstateException.class);
+    }
+
     @Test void actualNativeDagFreezesAllTerminalModelsOnceUnderTheOriginalPass() {
         var f=fixture(false);
         var pipeline=(PipelineResource)new io.tapstate.core.dsl.DslParser().parse("""
@@ -679,15 +751,7 @@ class StoreBackedDagSourceScopedModelTest {
                 """);
         f.store.artifacts().save(pipeline);
         var notes=org.mockito.Mockito.mock(RequiredNoteStore.class);
-        org.mockito.Mockito.when(notes.guardedBy(org.mockito.ArgumentMatchers.any())).thenReturn(notes);
-        org.mockito.Mockito.when(notes.open(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> new RequiredNoteScope(call.getArgument(0),5));
-        org.mockito.Mockito.when(notes.openPipelineScopes(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any())).thenCallRealMethod();
-        org.mockito.Mockito.when(notes.prepareOrigin(org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any())).thenAnswer(call -> call.getArgument(1));
-        var ref=new io.tapstate.adapters.pdk.ConnectorRef(List.of(),"synthetic.NotLoaded","2.0.8",null,null,"a".repeat(64),false);
-        var source=new StoreBackedDagSource(f.store,new StoreBackedDagSource.PdkSinkWriterBinder(notes,id -> ref));
-        var pass=new PipelineConvergencePass(new PipelineIntentSnapshot(SCOPE,1,new DesiredState("p",PipelineState.RUNNING,CanonicalHash.of(pipeline))),ORIGINAL,f.views,() -> {});
-        var prepared=source.prepareStart(pass,"default");f.views.current.set(advance(1));pass.advanced(advance(1));bindCapturedSources(prepared,pass);
-        prepared.plan().build(new ExecutionFence(SCOPE,advance(1)));
+        prepareNativeRoster(f, pipeline, notes);
         assertThat(f.views.targetRosters).hasSize(1);var roster=f.views.targetRosters.getFirst();assertThat(roster).hasSize(2);
         assertThat(roster).extracting(input -> input.key().nodeId()).containsExactlyInAnyOrder("first","second");
         assertThat(roster).allSatisfy(input -> {assertThat(input.key().scope()).isEqualTo(SCOPE);assertThat(input.key().purpose()).isEqualTo(io.tapstate.core.model.PipelineNode.Purpose.SYNC);assertThat(input.key().target()).isEqualTo("orders");assertThat(input.modelHash()).matches("[a-f0-9]{64}");});

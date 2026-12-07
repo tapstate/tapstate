@@ -6,6 +6,7 @@ import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
@@ -96,16 +97,23 @@ final class StoppedNestStaging implements AutoCloseable {
             }
             if (!MessageDigest.isEqual(expected, digest.digest())) throw ThreeLayerStorePort.refused();
             file.position(0);
-            var input = new DataInputStream(new BufferedInputStream(Channels.newInputStream(file)));
-            for (long i = 0; i < count; i++) {
-                guard.run();
-                var address = new char[input.readInt()];
-                for (int j = 0; j < address.length; j++) address[j] = input.readChar();
-                byte[] state = new byte[input.readInt()];
-                input.readFully(state);
-                receiver.accept(new String(address), state);
+            // A retry needs the same channel at position zero, but a fresh read buffer.
+            var borrowed = new FilterInputStream(Channels.newInputStream(file)) {
+                @Override public void close() {
+                    // The staging owner closes the shared channel after the last transaction attempt.
+                }
+            };
+            try (var input = new DataInputStream(new BufferedInputStream(borrowed))) {
+                for (long i = 0; i < count; i++) {
+                    guard.run();
+                    var address = new char[input.readInt()];
+                    for (int j = 0; j < address.length; j++) address[j] = input.readChar();
+                    byte[] state = new byte[input.readInt()];
+                    input.readFully(state);
+                    receiver.accept(new String(address), state);
+                }
+                if (input.read() != -1) throw ThreeLayerStorePort.refused();
             }
-            if (input.read() != -1) throw ThreeLayerStorePort.refused();
             guard.run();
         } catch (IOException failure) {
             throw ioFailure(failure);

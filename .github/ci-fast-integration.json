@@ -1,4 +1,9 @@
 [
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStoreIT", "method": "openingNestRechecksBytesWhenOtherWritesAdvanceTheFence"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStoreIT", "method": "stoppedNestVisitsRegisteredRowsOnceAndDiscardsAnInterruptedScan"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStoreIT", "method": "stoppedNestRejectsSameSizeWritesAndNewCheckpointDuringLastBatch"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStoreIT", "method": "stoppedNestUsesOneSnapshotAcrossPlacementsAndRejectsBrokenReleaseMarkers"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStoreIT", "method": "stoppedNestRechecksExternalOwnershipAndNeverTreatsLostStateAsEmpty"},
   {"module": "app", "class": "io.tapstate.app.PipelineDirectPreparationIT", "method": "stoppedSnapshotSwitchVerifiesBothPrivateReadersBeforePublishing"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSinkPreparationStoreIT", "method": "aRejectedSecondMatchSelectionRollsBackTheWholeRosterBeforeRetry"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSinkPreparationStoreIT", "method": "matchingFieldsAreCheckedAcrossTheWholeRosterBeforeChangingAnyReceipt"},

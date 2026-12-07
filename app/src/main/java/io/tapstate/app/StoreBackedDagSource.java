@@ -3217,9 +3217,9 @@ final class StoreBackedDagSource implements DagSource {
         var coordinates = OperatorCoordinatePlan.compile(scope, pipeline, database, tables::get, Map.of(), nestSettings);
         var step = pipeline.transforms().getFirst().id();
         var owners = sourceIdByTable(pipeline, vertices);
-        var expected = stoppedNestTables(scope, pipeline, step, verified, owners, inferred);
+        var remaining = new HashMap<>(stoppedNestTables(scope, pipeline, step, verified, owners, inferred));
         for (var target : targets) {
-            var original = expected.get(target.key().nodeId());
+            var original = remaining.remove(target.key().nodeId());
             if (original == null || !original.preparation().equals(target)) {
                 throw unverifiedSelection(pipeline.id(), target.key().nodeId(), target.key().target());
             }
