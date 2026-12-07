@@ -501,6 +501,14 @@ check even when the node's default fields stay the same. If any table fails,
 the pipeline keeps its previous capture position and writer progress for all
 tables.
 
+When you change match fields and keep the saved position, each private reader
+must report a positioned heartbeat or change before the switch. A quiet source
+can reach the wait limit even while its log is intact. `TS0350014` names the
+source that timed out. All targets keep their previous match fields and capture
+positions, including those using shared capture in the same pipeline. Preserve
+the state, check connectivity and log coverage, and retry when the source is
+active. To resume under the old fields, restore the previous configuration.
+
 If startup rejected the edit before capture and you still have the original
 state, stop with `--keep-state`. Restore the previous selection, upstream
 field mappings and destination names. Check both `match_fields` and the

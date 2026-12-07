@@ -248,8 +248,12 @@ class DirectCaptureWriterTest {
                 readers.open(CONFIG, f.port);
                 if (!quiet) assertThatThrownBy(() -> f.listener.onBatch(List.of(row("a", 1)), Optional.empty()))
                         .isInstanceOf(TapstateException.class);
-                assertThatThrownBy(() -> readers.awaitReady(Duration.ZERO)).isInstanceOf(TapstateException.class);
-                assertThatThrownBy(readers::release).isInstanceOf(TapstateException.class);
+                var failure = catchThrowableOfType(TapstateException.class, () -> readers.awaitReady(Duration.ZERO));
+                assertThat(failure.code()).isEqualTo(quiet ? CaptureError.RETAINED_READER_TIMEOUT
+                        : CaptureError.RECOVERY_PROGRESS_UNPROVEN);
+                if (quiet) assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(
+                        Map.of("pipeline", "flow", "source", "input", "seconds", 0L));
+                assertThatThrownBy(readers::release).isSameAs(failure);
             }
             assertThat(f.source.closed).hasValue(1);
         }

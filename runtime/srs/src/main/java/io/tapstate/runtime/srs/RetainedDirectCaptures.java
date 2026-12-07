@@ -61,7 +61,13 @@ public final class RetainedDirectCaptures implements AutoCloseable {
             var reader = readers.get(entry.getKey());
             if (reader == null) throw abort(entry.getValue());
             while (!reader.positioned) {
-                if (remaining <= 0) throw abort(entry.getValue());
+                if (remaining <= 0) {
+                    failure = new TapstateException(CaptureError.RETAINED_READER_TIMEOUT,
+                            Map.of("pipeline", reader.state.context().scope().pipelineId(), "source", entry.getKey(),
+                                    "seconds", timeout.toSeconds()), null);
+                    notifyAll();
+                    throw failure;
+                }
                 try {
                     TimeUnit.NANOSECONDS.timedWait(this, remaining);
                 } catch (InterruptedException interrupted) {
