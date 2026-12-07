@@ -10,6 +10,16 @@ final class BenchmarkClock {
     private BenchmarkClock() {}
 
     record Sample(long beforeNanos, long epochMillis, long afterNanos) {
+        boolean admitsAcknowledgement(Sample acknowledgement, Sample observed) {
+            // The benchmark harness and its connector subprocess share the host monotonic clock.
+            return acknowledgement.beforeNanos() >= beforeNanos
+                    && acknowledgement.afterNanos() >= acknowledgement.beforeNanos()
+                    && acknowledgement.afterNanos() <= observed.afterNanos()
+                    && acknowledgement.epochMillis() >= epochMillis
+                    && acknowledgement.epochMillis() <= observed.epochMillis()
+                    && acknowledgement.consistentWith(this) && observed.consistentWith(acknowledgement);
+        }
+
         boolean consistentWith(Sample start) {
             long wallNanos = TimeUnit.MILLISECONDS.toNanos(epochMillis - start.epochMillis());
             long minimumNanos = beforeNanos - start.afterNanos();

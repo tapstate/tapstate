@@ -2922,7 +2922,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.OldBinaryRefusesNewStoreIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aBinaryFromTheReleaseLineWillNotOpenAStoreThisBuildHasMigrated"
+      "reason": "R-FEATURE: Extended integration contract; a published binary refuses CONFIG after a real maintenance activation and can read the restored backup. aBinaryFromTheReleaseLineWillNotOpenAStoreThisBuildHasMigrated"
     },
     {
       "module": "e2e",
@@ -3993,7 +3993,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.UpgradeFromPublishedImageIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aStoreTheReleasedBuildWroteBecomesWhatAFreshInstallOfThisBuildWouldHave"
+      "reason": "R-FEATURE: Extended integration contract; released native upgrade continues delivery, and the real legacy layout is refused without writes. aStoreTheReleasedBuildWroteBecomesWhatAFreshInstallOfThisBuildWouldHave, aRealLegacyStoreIsRefusedWithoutBeingChanged"
     },
     {
       "module": "e2e",
