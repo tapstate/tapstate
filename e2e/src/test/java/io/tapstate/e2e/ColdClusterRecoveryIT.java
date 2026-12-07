@@ -125,6 +125,25 @@ class ColdClusterRecoveryIT {
                     assertThat(files.count(pipeline.targetAddress(), "orders")).isZero();
                     initialReads.put(pipeline, control.executionGenerationOf(pipeline.id()).orElseThrow());
                 }
+                if (release == null) {
+                    var occupancy = SystemCollections.CACHE_CLUSTER_CAPACITY_OCCUPANCY.on(cache);
+                    var prior = new LinkedHashMap<String, Long>();
+                    prior.put("running", previous);
+                    initialReads.forEach((pipeline, generation) -> prior.put(pipeline.id(), generation));
+                    for (var execution : prior.entrySet()) {
+                        var filter = scope(execution.getKey());
+                        Await.until(execution.getKey() + " to persist native RUNNING for its original execution", WAIT,
+                                () -> occupancy.find(new Document(filter)
+                                        .append("nativeRunning.executionGeneration", execution.getValue())).first() != null,
+                                () -> String.valueOf(occupancy.find(filter).first()));
+                    }
+                } else {
+                    for (var pipeline : List.of("running", snapshot.id(), cdcOnly.id())) {
+                        Await.until(pipeline + " to have a live native job on the released servers", WAIT,
+                                () -> !control.membersCarryingPartOf(pipeline).isEmpty(),
+                                () -> "state = " + control.state(pipeline) + ", failure = " + control.failure(pipeline));
+                    }
+                }
                 assertThat(chainFor(cache, snapshot.id()).get("checkpoint", Document.class))
                         .containsEntry("sequence", SourceOrder.SNAPSHOT_SEQ);
                 assertThat(held(holds, "held-read-orders-", originals)).isTrue();
@@ -247,6 +266,8 @@ class ColdClusterRecoveryIT {
             });
             return pipelines.keySet().stream().allMatch(pipeline -> {
                 var row = queue.find(scope(pipeline.id())).first();
+                if (row != null && row.containsKey("cause") && !"FULL_CLUSTER_RESTART".equals(row.getString("cause")))
+                    throw new AssertionError(pipeline.id() + " was not admitted as a cold takeover: " + row);
                 return row != null && ("REBUILD_FAILED".equals(row.getString("state"))
                         || "RECOVERED".equals(row.getString("state"))
                         && files.fetch(pipeline.targetAddress(), "orders", Map.of("id", 5L)).isPresent());

@@ -395,11 +395,12 @@ cohort or reassembly, it keeps durable positions and goes through admission for 
    restart or a supported stopped upgrade. It selects a pipeline only when the durable record shows
    it actually ran in `RUNNING` before shutdown and the current intent still asks the same pipeline
    instance to run. Pipelines that were paused, stopped, completed or failed stay out of this list.
-3. A valid durable point is resumed. If no point was ever established, a snapshot task starts its
-   full load, and a full-load-plus-CDC task continues with CDC after that load. A CDC-only task uses
-   its configured source start position with zero snapshot reads. An expired or rejected recorded
-   point remains a coded failure with its original diagnostic information. Check the target after
-   native startup and source proof are accepted.
+3. Tapstate resumes from a valid durable position. A snapshot task with no saved progress starts its
+   full load from the beginning. A full-load-plus-CDC task that stopped before its first snapshot
+   row restarts the full load while preserving the initial CDC position. A CDC-only task that never
+   obtained a position uses its configured source start with zero snapshot reads. An expired or
+   rejected recorded point remains a coded failure with its original diagnostic information. Check
+   the target after native startup and source proof are accepted.
 
 The durable queue grants one startup issuance per eligible pipeline for this takeover. A confirmed failure is
 retained and lets the next eligible item proceed. A scan reuses the recorded outcome or pending
