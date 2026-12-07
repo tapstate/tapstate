@@ -125,6 +125,8 @@ def first_fill_lookup(repo: str, run_id: int, context: dict, visibility_deadline
                     or time.monotonic() + RUN_VISIBILITY_INTERVAL >= visibility_deadline):
                 raise
             time.sleep(RUN_VISIBILITY_INTERVAL)
+            if time.monotonic() >= visibility_deadline:
+                raise
             retries += 1
 
 

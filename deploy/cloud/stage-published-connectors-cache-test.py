@@ -340,6 +340,21 @@ class CacheFillTest(unittest.TestCase):
         self.assertEqual(6, len(stderr.getvalue().splitlines()))
         self.assertFalse(list(self.cache.glob("*.jar")))
 
+    def test_hydrate_does_not_start_another_lookup_if_the_runner_oversleeps(self):
+        selection, _, _ = self.hydrate_fixture()
+        refused = subprocess.CalledProcessError(1, "gh", output="HTTP/2.0 404 Not Found\n\n{}")
+        with patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main"}), \
+                patch.object(CACHE, "command", side_effect=[
+                    '{"default_branch":"main"}', '{"workflow_run_id":9}', refused, refused]) as command, \
+                patch.object(CACHE.time, "monotonic", side_effect=[100, 100, 100, 100, 113, 113]), \
+                patch.object(CACHE.time, "sleep") as sleep, \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                CACHE.hydrate("owner/repo", 7, 1, "onprem", selection, self.cache, wait_seconds=12)
+        self.assertIs(refused, caught.exception)
+        self.assertEqual(3, command.call_count)
+        sleep.assert_called_once_with(5)
+
     def test_hydrate_does_not_retry_a_404_after_a_successful_read(self):
         selection, run, _ = self.hydrate_fixture()
         run.update(status="queued", conclusion=None)
