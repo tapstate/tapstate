@@ -129,10 +129,6 @@ public final class JsOutputAnalysis {
             return base.get(name);
         }
 
-        boolean containsKey(String name) {
-            return get(name) != null;
-        }
-
         void put(String name, Field value) {
             overlay.put(name, value);
         }
@@ -396,8 +392,9 @@ public final class JsOutputAnalysis {
                 && !fn.bindings.contains(id.getName()) && call.getArgs().size() == 1) {
             var argument = call.getArgs().getFirst();
             var input = member(argument, path, fn);
-            if (input != null && input.name != null && input.shape.containsKey(input.name)) {
-                var type = input.shape.get(input.name).type();
+            var existing = input == null || input.name == null ? null : input.shape.get(input.name);
+            if (existing != null) {
+                var type = existing.type();
                 if (type == TapstateType.BOOLEAN || type == TapstateType.STRING || type == TapstateType.INT64
                         || type == TapstateType.DOUBLE || type == TapstateType.DECIMAL) {
                     return switch (id.getName()) {
