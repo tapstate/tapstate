@@ -773,7 +773,7 @@ final class StoreBackedDagSource implements DagSource {
                     }
                     var streamModels = edit.streamModels(inputs.stages, originFingerprint, logical, restored);
                     var original = declaredOutputColumns(base, columns);
-                    var produced = streamColumns(streamModels, terminal, stream, original);
+                    var produced = draftStreamColumns(streamModels, new FromClause.Flow(edit.activeReferences(branch.outputs(), path.carriers())), stream, original);
                     var published = produced == null ? null : targetAfterSteps(base, direct == null, original, produced);
                     return new DraftModelInputs.Materialized(published == null ? base : published, produced);
                 }).table();
@@ -1698,7 +1698,9 @@ final class StoreBackedDagSource implements DagSource {
             } catch (TapstateException unavailable) {
                 // A transient read failure must reach the worker retry loop, not become a
                 // durable model diagnostic for a draft whose inputs have not changed.
-                if (failures == null || editTerminal != null && unavailable.code() == IoError.STORE_UNAVAILABLE) throw unavailable;
+                if (failures == null || editTerminal != null && DraftModelPlanner.isTransientStoreFailure(unavailable)) {
+                    throw unavailable;
+                }
                 failures.computeIfAbsent(binding, ignored -> new ArrayList<>()).add(unavailable);
             }
         }
@@ -1979,6 +1981,18 @@ final class StoreBackedDagSource implements DagSource {
         }
         return original.withNumericTypes(numbers).withStringTypes(strings)
                 .withLegacyDecimalDeclarations(legacyDecimals);
+    }
+
+    private static NodeColumns draftStreamColumns(NodeModelDerivation.StreamModels models, FromClause from, String stream, NodeColumns origin) {
+        var streamModel = models.inputs(stream, origin, from);
+        // Missing sibling tables in a shared flow are reported independently in unresolved.
+        throwResolutionFailures(streamModel.resolutionFailures().stream()
+                .filter(failure -> failure.kind() != NodeModelDerivation.ResolutionFailureKind.SOURCE_TABLE_NOT_DISCOVERED)
+                .toList());
+        var inputs = streamModel.inputs();
+        if (inputs.isEmpty()) return null;
+        return inputs.size() == 1 ? inputs.values().iterator().next()
+                : NodeColumns.of(new TransformBody.Union(), inputs, null);
     }
 
     private static NodeColumns streamColumns(NodeModelDerivation.StreamModels models, FromClause from, String stream, NodeColumns origin) {
