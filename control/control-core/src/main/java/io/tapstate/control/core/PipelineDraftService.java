@@ -147,8 +147,8 @@ public final class PipelineDraftService {
         PipelineDraft created = new PipelineDraft(draft.pipelineId(), draft.schemaVersion(), 1, draft.mode(),
                 draft.name(), draft.description(), draft.graph(), draft.wizard(), baseArtifactHash, null, null,
                 now, now, draft.updatedBy());
-        PipelineDraftMutation outcome = store.create(created);
-        return new WriteResult(outcome, outcome == PipelineDraftMutation.CREATED ? created : null);
+        PipelineDraftStore.Created committed = store.createWithDraft(created);
+        return new WriteResult(committed.mutation(), committed.draft());
     }
 
     public PipelineDraftMutation create(String principal, PipelineDraft draft) {

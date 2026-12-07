@@ -3,6 +3,7 @@ package io.tapstate.e2e;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
+import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.control.core.SourceError;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
@@ -119,12 +120,17 @@ class HostedMcpDraftAuthoringIT {
                                 List.of("workload:read")));
                 assertThat(toolsList.statusCode()).as(toolsList.body()).isEqualTo(200);
                 assertThat(toolsList.headers().firstValue("Mcp-Session-Id")).isEmpty();
-                assertThat(toolsList.body())
-                        .contains("source_profile_list", "source_create",
+                assertThat(toolsList.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD);
+                @SuppressWarnings("unchecked")
+                List<Map<String, Object>> listedTools = (List<Map<String, Object>>)
+                        ((Map<?, ?>) ((Map<?, ?>) JsonReader.parse(toolsList.body())).get("result")).get("tools");
+                assertThat(listedTools).extracting(tool -> (String) tool.get("name"))
+                        .containsExactlyInAnyOrder(
+                                "source_list", "source_profile_list", "source_create",
+                                "pipeline_list", "pipeline_get",
                                 "pipeline_draft_list", "pipeline_draft_get",
                                 "pipeline_draft_create", "pipeline_draft_replace",
-                                "pipeline_draft_preview", "pipeline_draft_publish")
-                        .doesNotContain("artifact_apply", "pipeline_start", SECRET_HOST, SECRET_PASSWORD);
+                                "pipeline_draft_preview", "pipeline_draft_publish");
 
                 // 2. Read-only grants are challenged with HTTP 403 insufficient_scope on hosted write tools.
                 var readDenied = callTool(http, mcpUri, jwksKeys, issuer, clusterId,
@@ -198,6 +204,13 @@ class HostedMcpDraftAuthoringIT {
                                 "name", "Stale edit", "graph", graphV1),
                         List.of("workload:read", "workload:write"));
                 assertThat(isToolError(staleReplace.body())).as(staleReplace.body()).isTrue();
+                @SuppressWarnings("unchecked")
+                Map<String, Object> staleError = (Map<String, Object>) structuredContent(staleReplace.body());
+                assertThat(staleError).containsEntry("code", PipelineDraftError.REVISION_CONFLICT.code());
+                assertThat(control.pipelineDraft("orders_sync")).isPresent().get().satisfies(stored -> {
+                    assertThat(((Number) stored.get("revision")).longValue()).isEqualTo(2L);
+                    assertThat(stored).containsEntry("name", "Orders Sync v2");
+                });
 
                 // 5. Console session verifies conditional If-None-Match 304 Not Modified on the stored revision.
                 var conditionalProbe = HttpRequest.newBuilder(server.baseUrl().resolve("/api/pipelines/orders_sync/draft"))

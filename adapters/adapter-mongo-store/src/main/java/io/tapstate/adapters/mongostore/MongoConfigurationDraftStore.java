@@ -180,17 +180,21 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
     }
 
     @Override public PipelineDraftMutation create(PipelineDraft draft) {
+        return createWithDraft(draft).mutation();
+    }
+
+    @Override public Created createWithDraft(PipelineDraft draft) {
         PipelineDraft captured = codec.capture(Objects.requireNonNull(draft, "draft"));
         return transaction(session -> {
             Document current = drafts.find(session, new Document("_id", captured.pipelineId())).first();
             PipelineDraft candidate = captured;
             if (current != null) {
-                if (!deleted(current)) { codec.summary(current); return PipelineDraftMutation.ALREADY_EXISTS; }
+                if (!deleted(current)) { codec.summary(current); return new Created(PipelineDraftMutation.ALREADY_EXISTS, null); }
                 candidate = withRevision(captured, codec.tombstoneRevision(current) + 1);
             }
             Document encoded = codec.encode(candidate, session);
             drafts.replaceOne(session, new Document("_id", candidate.pipelineId()), encoded, new ReplaceOptions().upsert(true));
-            return PipelineDraftMutation.CREATED;
+            return new Created(PipelineDraftMutation.CREATED, candidate);
         });
     }
 

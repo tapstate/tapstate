@@ -16,6 +16,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
 import org.springframework.boot.web.servlet.ServletRegistrationBean;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
@@ -25,14 +26,21 @@ import org.springframework.security.oauth2.jwt.JwtTimestampValidator;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.context.SecurityContextHolderFilter;
+import org.springframework.web.client.RestTemplate;
 import tools.jackson.databind.json.JsonMapper;
 
 /** Explicit assembly entry point for the managed hosted MCP transport. */
 @Configuration(proxyBeanMethods = false)
 public class HostedMcpConfiguration {
+    static final Duration JWKS_HTTP_TIMEOUT = Duration.ofSeconds(3);
+
     @Bean
     HostedMcpCredentialVerifier hostedMcpCredentials(HostedMcpTrust trust) {
+        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
+        requestFactory.setConnectTimeout(JWKS_HTTP_TIMEOUT);
+        requestFactory.setReadTimeout(JWKS_HTTP_TIMEOUT);
         NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSetUri(trust.jwksUri().toString())
+                .restOperations(new RestTemplate(requestFactory))
                 .validateType(false).build();
         decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
                 new JwtTimestampValidator(), new JwtIssuerValidator(trust.issuer())));

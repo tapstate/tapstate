@@ -195,6 +195,11 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
 
     @Override
     public PipelineDraftMutation create(PipelineDraft draft) {
+        return createWithDraft(draft).mutation();
+    }
+
+    @Override
+    public Created createWithDraft(PipelineDraft draft) {
         Objects.requireNonNull(draft, "draft");
         return StoreIo.call(() -> {
             while (true) {
@@ -202,7 +207,7 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                 if (current == null) {
                     try {
                         drafts.insertOne(toDocument(draft));
-                        return PipelineDraftMutation.CREATED;
+                        return new Created(PipelineDraftMutation.CREATED, draft);
                     } catch (MongoException error) {
                         if (ErrorCategory.fromErrorCode(error.getCode()) != ErrorCategory.DUPLICATE_KEY) {
                             throw error;
@@ -211,14 +216,14 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                     }
                 }
                 if (!Boolean.TRUE.equals(current.getBoolean("deleted"))) {
-                    return PipelineDraftMutation.ALREADY_EXISTS;
+                    return new Created(PipelineDraftMutation.ALREADY_EXISTS, null);
                 }
                 long previousRevision = tombstoneRevision(current, draft.pipelineId());
                 PipelineDraft revived = withRevision(draft, previousRevision + 1);
                 Document filter = new Document("_id", draft.pipelineId())
                         .append(REVISION, previousRevision).append("deleted", true);
                 if (drafts.replaceOne(filter, toDocument(revived)).getMatchedCount() == 1) {
-                    return PipelineDraftMutation.CREATED;
+                    return new Created(PipelineDraftMutation.CREATED, revived);
                 }
             }
         });

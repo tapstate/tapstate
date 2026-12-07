@@ -552,6 +552,30 @@ class HostedMcpAuthoringTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void recreatingDeletedDraftReturnsCommittedTombstoneIncrementedRevision() {
+        var directAccess = application.getBean(HostedMcpAccess.class);
+        var writeReq = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user-a", "org-a", CLUSTER_A, "call-revive",
+                java.util.Set.of("workload:read", "workload:write"), clock.instant().plusSeconds(20));
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> first = (Map<String, Object>) directAccess.execute(
+                writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_CREATE,
+                Map.of("pipelineId", "revived_sync", "mode", "dag", "graph", Map.of()));
+        assertThat(first).containsEntry("revision", 1L);
+
+        directAccess.execute(writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_REPLACE,
+                Map.of("pipelineId", "revived_sync", "expectedRevision", 1, "mode", "dag", "graph", Map.of()));
+        assertThat(drafts.delete("revived_sync", 2)).isEqualTo(PipelineDraftMutation.DELETED);
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> recreated = (Map<String, Object>) directAccess.execute(
+                writeReq, io.tapstate.control.core.ControlOperations.PIPELINE_DRAFT_CREATE,
+                Map.of("pipelineId", "revived_sync", "mode", "dag", "graph", Map.of()));
+        assertThat(recreated).containsEntry("revision", 3L);
+    }
+
     private static void assertRefused(HostedMcpAccess access, HostedMcpCredentialVerifier.VerifiedRequest request,
             io.tapstate.control.core.Operation operation, Map<String, Object> args,
             io.tapstate.core.common.TapstateErrorCode expectedCode) {
@@ -737,12 +761,16 @@ class HostedMcpAuthoringTest {
     private static final class InMemoryDraftStore implements PipelineDraftStore {
         private final InMemoryArtifactStore artifacts;
         private final Map<String, PipelineDraft> entries = new LinkedHashMap<>();
+        private final Map<String, Long> tombstones = new LinkedHashMap<>();
 
         private InMemoryDraftStore(InMemoryArtifactStore artifacts) {
             this.artifacts = artifacts;
         }
 
-        void clear() { entries.clear(); }
+        void clear() {
+            entries.clear();
+            tombstones.clear();
+        }
 
         @Override
         public Optional<PipelineDraft> get(String pipelineId) {
@@ -758,11 +786,22 @@ class HostedMcpAuthoringTest {
 
         @Override
         public PipelineDraftMutation create(PipelineDraft draft) {
+            return createWithDraft(draft).mutation();
+        }
+
+        @Override
+        public Created createWithDraft(PipelineDraft draft) {
             if (entries.containsKey(draft.pipelineId())) {
-                return PipelineDraftMutation.ALREADY_EXISTS;
+                return new Created(PipelineDraftMutation.ALREADY_EXISTS, null);
             }
-            entries.put(draft.pipelineId(), draft);
-            return PipelineDraftMutation.CREATED;
+            Long tombstone = tombstones.remove(draft.pipelineId());
+            PipelineDraft stored = tombstone == null ? draft : new PipelineDraft(
+                    draft.pipelineId(), draft.schemaVersion(), tombstone + 1, draft.mode(),
+                    draft.name(), draft.description(), draft.graph(), draft.wizard(),
+                    draft.baseArtifactHash(), draft.publishedDraftRevision(), draft.publishedArtifactHash(),
+                    draft.createdAt(), draft.updatedAt(), draft.updatedBy());
+            entries.put(draft.pipelineId(), stored);
+            return new Created(PipelineDraftMutation.CREATED, stored);
         }
 
         @Override
@@ -780,6 +819,7 @@ class HostedMcpAuthoringTest {
             if (current == null) return PipelineDraftMutation.NOT_FOUND;
             if (current.revision() != expectedRevision) return PipelineDraftMutation.REVISION_CONFLICT;
             entries.remove(pipelineId);
+            tombstones.put(pipelineId, current.revision());
             return PipelineDraftMutation.DELETED;
         }
 

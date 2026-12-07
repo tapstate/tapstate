@@ -266,16 +266,9 @@ class PipelineDraftController {
         List<String> tags = new java.util.ArrayList<>();
         StringBuilder current = new StringBuilder();
         boolean inQuotes = false;
-        boolean escaped = false;
         for (int i = 0; i < header.length(); i++) {
             char ch = header.charAt(i);
-            if (escaped) {
-                current.append(ch);
-                escaped = false;
-            } else if (inQuotes && ch == '\\') {
-                current.append(ch);
-                escaped = true;
-            } else if (ch == '"') {
+            if (ch == '"') {
                 inQuotes = !inQuotes;
                 current.append(ch);
             } else if (ch == ',' && !inQuotes) {

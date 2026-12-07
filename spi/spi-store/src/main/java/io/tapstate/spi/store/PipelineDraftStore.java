@@ -52,6 +52,14 @@ public interface PipelineDraftStore {
 
     PipelineDraftMutation create(PipelineDraft draft);
 
+    record Created(PipelineDraftMutation mutation, PipelineDraft draft) {}
+
+    /** Commits a new draft and returns the stored representation, including any tombstone-incremented revision. */
+    default Created createWithDraft(PipelineDraft draft) {
+        PipelineDraftMutation mutation = create(draft);
+        return new Created(mutation, mutation == PipelineDraftMutation.CREATED ? draft : null);
+    }
+
     PipelineDraftMutation replace(String pipelineId, long expectedRevision, PipelineDraft replacement);
 
     /** Changes the publication base only when the stored draft still has the base that was read. */

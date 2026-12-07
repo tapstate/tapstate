@@ -363,6 +363,12 @@ class PipelineApiTest {
                 .retrieve().toBodilessEntity();
         assertThat(weakListMatch.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
 
+        ResponseEntity<Void> literalBackslashListMatch = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_NONE_MATCH, "\"old\\\", \"2\"")
+                .retrieve().toBodilessEntity();
+        assertThat(literalBackslashListMatch.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+
         ResponseEntity<Map> quotedCommaWildcard = client().get().uri("/api/pipelines/draft-p1/draft")
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
                 .header(HttpHeaders.IF_NONE_MATCH, "\"a,*,b\"")

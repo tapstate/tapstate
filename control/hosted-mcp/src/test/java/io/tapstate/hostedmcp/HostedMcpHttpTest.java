@@ -167,6 +167,10 @@ class HostedMcpHttpTest {
                 "2025-11-25");
         assertThat(badLimit.statusCode()).isEqualTo(200);
         assertThat(badLimit.body()).contains("isError", "true");
+
+        var productionVerifier = new HostedMcpConfiguration().hostedMcpCredentials(
+                new HostedMcpTrust(CLUSTER, ISSUER, URI.create(ISSUER + "/v1/api/jwks.json")));
+        assertThat(productionVerifier).isNotNull();
     }
 
     @Test
