@@ -511,16 +511,22 @@ class BasicGroupCardTest(DeliveryFixture):
                'head_repository': {'id': 1, 'full_name': 'o/r'}, 'event': 'workflow_dispatch',
                'display_title': 'unadmitted'}
         listing = {'total_count': 1, 'artifacts': [{'name': 'nightly-delivery-basic-1', 'expired': False}]}
+        artifacts = iter((candidate, group, group, group))
         def download(args, **kwargs):
             target = Path(args[args.index('--dir') + 1])
             target.mkdir()
-            (target / 'notification.json').write_text(json.dumps([candidate]))
+            (target / 'notification.json').write_text(json.dumps([next(artifacts)]))
         with patch.object(consumer, 'github_run', return_value=run), \
                 patch.object(consumer, 'invoke', return_value=listing), \
                 patch.object(consumer.subprocess, 'run', side_effect=download), \
-                patch.object(notifier.batch, 'record', side_effect=[None, (record, self.context['tested_sha'])]):
+                patch.object(notifier.batch, 'record', side_effect=[
+                    None, None, (record, self.context['tested_sha']),
+                    ({'run_id': 3, 'text_sha256': group['text_sha256']}, self.context['tested_sha']),
+                ]):
+            self.assertEqual([], list(consumer.validated_intents('o/r', 3, 'main')))
             self.assertEqual([], list(consumer.validated_intents('o/r', 3, 'main')))
             self.assertEqual([reserved], list(consumer.validated_intents('o/r', 3, 'main')))
+            self.assertEqual([group], list(consumer.validated_intents('o/r', 3, 'main')))
 
     def test_card_history_continues_past_the_first_page_and_rejects_missing_cursor(self):
         group = self.planned()[0]
@@ -610,6 +616,28 @@ class BasicGroupCardTest(DeliveryFixture):
         counts, complete = basic_card.shard_reports(archive.getvalue(), connector=False)
         self.assertEqual({}, counts)
         self.assertFalse(complete)
+
+    def test_interrupted_basic_uses_its_own_completion_without_feature_or_skipped_jobs(self):
+        self.results['basic']['conclusion'] = 'cancelled'
+        group = self.planned()[0]
+        jobs = [
+            {'name': 'basic / reactor-regression / test-shards (app-2)', 'conclusion': 'cancelled',
+             'completed_at': '2026-12-03T17:28:00Z'},
+            {'name': 'basic / verify-full-basic', 'conclusion': 'skipped',
+             'completed_at': '2026-12-03T17:30:00Z'},
+            {'name': 'feature / verify-full-feature', 'conclusion': 'failure',
+             'completed_at': '2026-12-03T17:45:00Z'},
+        ]
+        with patch.object(notifier.batch, 'record', return_value=None), \
+                patch.object(notifier.batch, 'jobs', side_effect=[jobs, jobs[1:]]), \
+                patch.object(basic_card, 'collect', return_value=({}, set())):
+            card = notifier.prepare_group('o/r', group, self.terminal())
+            unknown_time = notifier.prepare_group('o/r', group, self.terminal())
+        self.assertIn('01:28', card['text'])
+        self.assertNotIn('01:30', card['text'])
+        self.assertNotIn('01:45', card['text'])
+        self.assertIn(basic_card.CANCELLED, unknown_time['text'])
+        self.assertNotIn(basic_card.COMPLETED, unknown_time['text'])
 
     def test_retry_uses_exact_card_after_reports_disappear_and_keeps_legacy_receipts(self):
         group = self.planned()[0]

@@ -152,12 +152,14 @@ def card(repo, result, terminal, counts, gaps):
     slot = date.fromisoformat(result['batch_id'])
     heading = f'{slot.month} {MONTH} {slot.day} {DAY}'
     details = f'https://github.com/{repo}/actions/runs/{result["run_id"]}/attempts/{result["attempt"]}'
-    started = datetime.fromisoformat(terminal['run_started_at'].replace('Z', '+00:00'))
-    completed = datetime.fromisoformat(terminal['updated_at'].replace('Z', '+00:00'))
-    minutes = round((completed - started).total_seconds() / 60)
-    timing = [f'{completed.astimezone(chain.SHANGHAI):%H:%M} {COMPLETED}']
-    if minutes >= 0:
-        timing.append(ELAPSED.format(minutes=minutes))
+    timing = []
+    if terminal.get('updated_at'):
+        started = datetime.fromisoformat(terminal['run_started_at'].replace('Z', '+00:00'))
+        completed = datetime.fromisoformat(terminal['updated_at'].replace('Z', '+00:00'))
+        minutes = round((completed - started).total_seconds() / 60)
+        timing.append(f'{completed.astimezone(chain.SHANGHAI):%H:%M} {COMPLETED}')
+        if minutes >= 0:
+            timing.append(ELAPSED.format(minutes=minutes))
     interruption = {'cancelled': CANCELLED, 'timed_out': TIMED_OUT}.get(result['conclusion'])
     if interruption:
         timing.append(interruption)
@@ -182,7 +184,9 @@ def card(repo, result, terminal, counts, gaps):
     else:
         elements = [markdown(DOT.join((heading, UNAVAILABLE)))]
 
-    elements.extend((markdown(DOT.join(timing), text_size='notation'), markdown(f'[{DETAILS}]({details})')))
+    if timing:
+        elements.append(markdown(DOT.join(timing), text_size='notation'))
+    elements.append(markdown(f'[{DETAILS}]({details})'))
     return {'schema': '2.0', 'config': {'width_mode': 'default', 'summary': {'content': title}},
             'header': {'title': {'tag': 'plain_text', 'content': title}, 'template': 'green' if passed else 'red'},
             'body': {'padding': '12px', 'vertical_spacing': '8px', 'elements': elements}}

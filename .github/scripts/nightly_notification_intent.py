@@ -114,6 +114,14 @@ def prepare_group(repo, message, terminal):
     run_id = result['run_id']
     jobs = batch.jobs(repo, run_id)
     counts, gaps = basic_card.collect(repo, run_id, jobs)
+    if result['conclusion'] in ('cancelled', 'timed_out'):
+        # The workflow timestamp can include time spent waiting for other lanes.
+        completion = max((job['completed_at'] for job in jobs
+                          if job['name'].startswith('basic / ')
+                          and job['name'] != 'basic / notify-feishu'
+                          and job['conclusion'] not in ('skipped', None)
+                          and job.get('completed_at')), default=None)
+        terminal = {**terminal, 'updated_at': completion}
     return with_group_card(message, basic_card.card(repo, result, terminal, counts, gaps))
 
 

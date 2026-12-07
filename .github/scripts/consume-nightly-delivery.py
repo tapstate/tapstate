@@ -81,16 +81,9 @@ def validated_intents(repo, run_id, branch, errors=None):
                 for message in messages:
                     verify_message(message, lane, run_id)
                 if lane == 'basic':
-                    fixed = []
-                    for message in messages:
-                        saved = group_reservation(repo, message)
-                        if saved is None and 'card' not in message:
-                            fixed.append(message)
-                            continue
-                        reserved = reserved_group_message(message, saved)
-                        if reserved is not None:
-                            fixed.append(reserved)
-                    messages = fixed
+                    reserved = [reserved_group_message(message, group_reservation(repo, message))
+                                for message in messages]
+                    messages = [message for message in reserved if message is not None]
             except (KeyError, OSError, subprocess.SubprocessError, TypeError, ValueError) as error:
                 errors.append(f'{run_id} {lane}: {type(error).__name__}')
                 continue
