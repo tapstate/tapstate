@@ -4,6 +4,7 @@ import io.tapstate.cloud.sdk.ApiException;
 import io.tapstate.cloud.sdk.api.C2ClusterEventsApi;
 import io.tapstate.cloud.sdk.model.ClusterEventRequest;
 import io.tapstate.core.common.ConnectorErrorDefinitions;
+import io.tapstate.core.common.ProductErrorModule;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.spi.store.ConnectionTestResult;
@@ -101,6 +102,23 @@ final class CloudProductOutcomes implements AutoCloseable {
         if (connectors.isEmpty()) return Map.of();
         Set<String> sources = connectors.stream().map(CloudProductOutcomes::sourceType).collect(Collectors.toUnmodifiableSet());
         return Map.of("source_type", singleOrMixed(sources), "connector_type", singleOrMixed(connectors));
+    }
+
+    static Map<String, Object> taskFailureDimensions(String code) {
+        if (!ProductErrorModule.isRegistered(code)) return Map.of();
+        if (ConnectorErrorDefinitions.READ_TIMEOUT.code().equals(code)) {
+            return Map.of("error_code", code, "error_category", "timeout", "failure_stage", "source_read");
+        }
+        if (ConnectorErrorDefinitions.LOGMINER_PREFLIGHT_TIMEOUT.code().equals(code)) {
+            return Map.of("error_code", code, "error_category", "timeout", "failure_stage", "execution_start");
+        }
+        String stage = "execution";
+        if (ConnectorErrorDefinitions.READ_FAILED.code().equals(code)) {
+            stage = "source_read";
+        } else if (ConnectorErrorDefinitions.WRITE_FAILED.code().equals(code)) {
+            stage = "destination_write";
+        }
+        return Map.of("error_code", code, "failure_stage", stage);
     }
 
     private static String singleOrMixed(Set<String> values) {

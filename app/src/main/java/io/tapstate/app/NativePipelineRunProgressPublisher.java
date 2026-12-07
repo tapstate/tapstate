@@ -6,6 +6,7 @@ import io.tapstate.adapters.mongostore.MongoCachePipelineRunProgressStore.Execut
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
+import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.core.lifecycle.PipelineRunProgress;
 import io.tapstate.core.lifecycle.PipelineRunStage;
@@ -99,9 +100,17 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     @Override public void observeTransitions(PipelineIntentSnapshot intent, ScopedPipelineStateStore store) {
         if (outcomes == null) return;
         // A read can replay a previous run's checkpoint after a new intent was accepted.
-        Supplier<Map<String, Object>> parameters = () -> sourceDimensionsFor(intent);
-        store.observeCheckpoints(checkpoint -> reportTerminal(intent.scope(), checkpoint, parameters),
+        store.observeCheckpoints((checkpoint, failure) -> reportTerminal(intent.scope(), checkpoint,
+                        () -> terminalParameters(intent, failure)),
                 checkpoint -> reportTerminal(intent.scope(), checkpoint, Map::of));
+    }
+
+    private Map<String, Object> terminalParameters(PipelineIntentSnapshot intent, ObservationFailure failure) {
+        var source = sourceDimensionsFor(intent);
+        if (failure == null) return source;
+        var parameters = new LinkedHashMap<String, Object>(source);
+        parameters.putAll(CloudProductOutcomes.taskFailureDimensions(failure.code()));
+        return Map.copyOf(parameters);
     }
 
     private void reportTerminal(PipelineIntentScope pipeline, CheckpointDoc checkpoint, Supplier<Map<String, Object>> parameters) {

@@ -1,8 +1,10 @@
 package io.tapstate.app;
 
 import com.hazelcast.core.HazelcastInstance;
+import io.tapstate.core.common.ConnectorErrorDefinitions;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.core.model.PipelineNode;
@@ -23,6 +25,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
@@ -127,7 +130,7 @@ class PipelineOutcomeReceiptsTest {
         when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
         var sender = mock(CloudProductOutcomes.class);
         var store = mock(ScopedPipelineStateStore.class);
-        ArgumentCaptor<Consumer<CheckpointDoc>> checkpointWritten = ArgumentCaptor.captor();
+        ArgumentCaptor<BiConsumer<CheckpointDoc, ObservationFailure>> checkpointWritten = ArgumentCaptor.captor();
         ArgumentCaptor<Consumer<CheckpointDoc>> checkpointRead = ArgumentCaptor.captor();
         ArgumentCaptor<Supplier<Map<String, Object>>> payload = ArgumentCaptor.captor();
         ArgumentCaptor<Consumer<CloudProductOutcomes.Delivery>> delivery = ArgumentCaptor.captor();
@@ -137,7 +140,7 @@ class PipelineOutcomeReceiptsTest {
             publisher.observeTransitions(intent, store);
             verify(store).observeCheckpoints(checkpointWritten.capture(), checkpointRead.capture());
             var terminal = new CheckpointDoc("orders", StateJson.of(PipelineState.COMPLETED), 8, at);
-            checkpointWritten.getValue().accept(terminal);
+            checkpointWritten.getValue().accept(terminal, null);
             verify(sender).pipeline(eq("task_run_success"), eq(source), eq(8L), eq(at), payload.capture(), delivery.capture());
             var dimensions = payload.getValue().get();
             assertThat(dimensions).containsExactlyInAnyOrderEntriesOf(Map.of("source_type", "mongodb", "connector_type", "mongodb-atlas"));
@@ -150,9 +153,12 @@ class PipelineOutcomeReceiptsTest {
             assertThat(payload.getValue().get()).isEqualTo(dimensions);
             verify(intents).executionBindings(source);
 
-            checkpointWritten.getValue().accept(new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 9, at));
+            String timeout = ConnectorErrorDefinitions.READ_TIMEOUT.code();
+            checkpointWritten.getValue().accept(new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), 9, at),
+                    new ObservationFailure(timeout, Map.of("connector", "private", "timeout", "3s")));
             verify(sender).pipeline(eq("task_run_failed"), eq(source), eq(9L), eq(at), payload.capture(), any());
-            assertThat(payload.getValue().get()).isEmpty();
+            assertThat(payload.getValue().get()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    "error_code", timeout, "error_category", "timeout", "failure_stage", "source_read"));
         }
     }
 
@@ -162,5 +168,13 @@ class PipelineOutcomeReceiptsTest {
                 purpose, scope.stateGeneration());
         return new ConnectorRunBindings.Binding(node, purpose, connectorId, "1", "a".repeat(64),
                 new RequiredNoteScope(owner, 1), null, null);
+    }
+
+    @Test void classifiesOnlyKnownFailureStagesAndConfirmedTimeouts() {
+        assertThat(CloudProductOutcomes.taskFailureDimensions(ConnectorErrorDefinitions.WRITE_FAILED.code()))
+                .containsEntry("failure_stage", "destination_write").doesNotContainKey("error_category");
+        assertThat(CloudProductOutcomes.taskFailureDimensions(ConnectorErrorDefinitions.CAPTURE_FAILED.code()))
+                .containsEntry("failure_stage", "execution").doesNotContainKey("error_category");
+        assertThat(CloudProductOutcomes.taskFailureDimensions("SQL or secret timeout text")).isEmpty();
     }
 }
