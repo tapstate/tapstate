@@ -7,6 +7,7 @@ import java.util.Set;
 public final class IoErrorDefinitions {
     private static final ProductErrorDefinitionSet DEFINITIONS = new ProductErrorDefinitionSet(ProductErrorModule.IO);
     private static final String PIPELINE = "pipeline";
+    private static final String BYTES = "bytes";
 
     public static final ProductErrorDefinition STORE_UNAVAILABLE =
             DEFINITIONS.define(1, Severity.ERROR, Set.of("detail"));
@@ -53,9 +54,9 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition SRS_MODEL_UNAVAILABLE =
             DEFINITIONS.define(22, Severity.ERROR, Set.of("chain", "table", "version"));
     public static final ProductErrorDefinition SRS_MODEL_CAPACITY =
-            DEFINITIONS.define(23, Severity.ERROR, Set.of("chain", "bytes"));
+            DEFINITIONS.define(23, Severity.ERROR, Set.of("chain", BYTES));
     public static final ProductErrorDefinition SRS_FULL_PREPARATION_CAPACITY =
-            DEFINITIONS.define(24, Severity.ERROR, Set.of("chain", "bytes"));
+            DEFINITIONS.define(24, Severity.ERROR, Set.of("chain", BYTES));
     public static final ProductErrorDefinition SRS_FULL_PREPARATION_UNPROVEN =
             DEFINITIONS.define(25, Severity.ERROR, Set.of("chain"));
     public static final ProductErrorDefinition SRS_POSITION_MODEL_UNPROVEN =
@@ -83,7 +84,7 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition DOCUMENT_TOO_LARGE =
             DEFINITIONS.define(37, Severity.ERROR, Set.of("id"));
     public static final ProductErrorDefinition SINK_MODEL_CAPACITY =
-            DEFINITIONS.define(38, Severity.ERROR, Set.of(PIPELINE, "target", "bytes", "limit"));
+            DEFINITIONS.define(38, Severity.ERROR, Set.of(PIPELINE, "target", BYTES, "limit"));
     public static final ProductErrorDefinition CONNECTOR_UPLOAD_UNSETTLED =
             DEFINITIONS.define(39, Severity.ERROR, Set.of("hash", "attempt"));
     public static final ProductErrorDefinition SOURCE_IDENTITY_UNAVAILABLE =
@@ -116,6 +117,9 @@ public final class IoErrorDefinitions {
 
     public static final ProductErrorDefinition SYNC_MATCH_CHANGE_UNVERIFIED =
             DEFINITIONS.define(50, Severity.ERROR, Set.of(PIPELINE, "node", "table"));
+
+    public static final ProductErrorDefinition NEST_REPLACEMENT_CAPACITY =
+            DEFINITIONS.define(51, Severity.ERROR, Set.of(PIPELINE, "target", "roots", "maxRoots", BYTES, "maxBytes"));
 
     private IoErrorDefinitions() {}
 

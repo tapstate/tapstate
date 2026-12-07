@@ -198,7 +198,10 @@ public enum IoError implements TapstateErrorCode {
     SHARED_CDC_START_CHECKPOINT_UNPROVEN(IoErrorDefinitions.SHARED_CDC_START_CHECKPOINT_UNPROVEN),
 
     /** An existing prepared target cannot continue under a different ordered match key. */
-    SYNC_MATCH_CHANGE_UNVERIFIED(IoErrorDefinitions.SYNC_MATCH_CHANGE_UNVERIFIED);
+    SYNC_MATCH_CHANGE_UNVERIFIED(IoErrorDefinitions.SYNC_MATCH_CHANGE_UNVERIFIED),
+
+    /** Stopped Nest root replacement exceeds its bounded root-count or byte budget. */
+    NEST_REPLACEMENT_CAPACITY(IoErrorDefinitions.NEST_REPLACEMENT_CAPACITY);
 
     private final ProductErrorDefinition definition;
 

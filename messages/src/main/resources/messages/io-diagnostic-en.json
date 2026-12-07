@@ -202,5 +202,9 @@
   "TS0480050": {
     "message": "Pipeline '{pipeline}' stopped before writing to '{node}.{table}'. Tapstate could not verify a common source and target position for the requested match fields.",
     "solution": "If you kept the original state, restore the previous match fields, field mappings and target names. Before resuming, verify that the change log is complete from the saved position. If unsure, use a new pipeline to load a full snapshot into a separate target, reconcile the data and catch up on CDC before switching readers. After a reset, clear and reload all sync targets only if you intend to delete their contents."
+  },
+  "TS0480051": {
+    "message": "Stopped Nest state '{target}' for pipeline '{pipeline}' reached {roots} roots (limit {maxRoots}) and {bytes} bytes (limit {maxBytes}), exceeding the in-place replacement budget.",
+    "solution": "Keep the original pipeline state and rebuild from the source into a separate target, reconcile the data and catch up on CDC before switching readers. Clear and reload the pipeline only if you intend to replace the target contents."
   }
 }

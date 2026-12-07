@@ -51,24 +51,28 @@ class MongoStoppedNestFingerprintTest {
     void replacementBudgetAllowsBoundsAndRejectsOversizedRootCountOrByteVolumeWithCodedError() {
         MongoStoppedNest.requireReplacementBudget("flow", "ns_root", 10, 1024, 10, 1024);
 
-        assertThatThrownBy(() -> MongoStoppedNest.requireReplacementBudget("flow", "ns_root", 11, 1024, 10, 1024))
+        assertThatThrownBy(() -> MongoStoppedNest.requireReplacementBudget("flow", "ns_root", 11, 512, 10, 1024))
                 .isInstanceOfSatisfying(TapstateException.class, failure -> {
-                    assertThat(failure.code()).isEqualTo(IoError.SINK_MODEL_CAPACITY);
+                    assertThat(failure.code()).isEqualTo(IoError.NEST_REPLACEMENT_CAPACITY);
                     assertThat(failure.args())
                             .containsEntry("pipeline", "flow")
                             .containsEntry("target", "ns_root")
-                            .containsEntry("bytes", 11L)
-                            .containsEntry("limit", 10L);
+                            .containsEntry("roots", 11L)
+                            .containsEntry("maxRoots", 10L)
+                            .containsEntry("bytes", 512L)
+                            .containsEntry("maxBytes", 1024L);
                 });
 
         assertThatThrownBy(() -> MongoStoppedNest.requireReplacementBudget("flow", "ns_root", 10, 1025, 10, 1024))
                 .isInstanceOfSatisfying(TapstateException.class, failure -> {
-                    assertThat(failure.code()).isEqualTo(IoError.SINK_MODEL_CAPACITY);
+                    assertThat(failure.code()).isEqualTo(IoError.NEST_REPLACEMENT_CAPACITY);
                     assertThat(failure.args())
                             .containsEntry("pipeline", "flow")
                             .containsEntry("target", "ns_root")
+                            .containsEntry("roots", 10L)
+                            .containsEntry("maxRoots", 10L)
                             .containsEntry("bytes", 1025L)
-                            .containsEntry("limit", 1024L);
+                            .containsEntry("maxBytes", 1024L);
                 });
     }
 

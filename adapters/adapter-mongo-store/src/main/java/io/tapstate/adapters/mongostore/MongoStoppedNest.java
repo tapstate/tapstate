@@ -101,13 +101,13 @@ final class MongoStoppedNest {
 
     static void requireReplacementBudget(String pipelineId, String target, long roots, long bytes,
             long maxRoots, long maxBytes) {
-        if (roots > maxRoots) {
-            throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.SINK_MODEL_CAPACITY,
-                    Map.of("pipeline", pipelineId, "target", target, "bytes", roots, "limit", maxRoots), null);
-        }
-        if (bytes > maxBytes) {
-            throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.SINK_MODEL_CAPACITY,
-                    Map.of("pipeline", pipelineId, "target", target, "bytes", bytes, "limit", maxBytes), null);
+        if (roots > maxRoots || bytes > maxBytes) {
+            throw new io.tapstate.core.common.TapstateException(
+                    io.tapstate.spi.store.IoError.NEST_REPLACEMENT_CAPACITY,
+                    Map.of("pipeline", pipelineId, "target", target,
+                            "roots", roots, "maxRoots", maxRoots,
+                            "bytes", bytes, "maxBytes", maxBytes),
+                    null);
         }
     }
 
