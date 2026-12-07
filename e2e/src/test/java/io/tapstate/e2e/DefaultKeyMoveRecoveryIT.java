@@ -90,24 +90,36 @@ class DefaultKeyMoveRecoveryIT {
         verifyRecovery(Crash.SHARED_NEST_CONFIRMED, true);
     }
 
-    private void verifyRecovery(Crash crash) throws Exception {
+    private static void verifyRecovery(Crash crash) throws Exception {
         verifyRecovery(crash, false);
     }
 
-    private void verifyRecovery(Crash crash, boolean replaceToken) throws Exception {
+    private static void verifyRecovery(Crash crash, boolean replaceToken) throws Exception {
+        verifyRecovery(crash, replaceToken, "move_recovery_" + UUID.randomUUID().toString().replace("-", ""), null);
+    }
+
+    static void verifySharedNestRetirement(String database, String targetUri) throws Exception {
+        verifyRecovery(Crash.SHARED_NEST_CONFIRMED, false, database, targetUri);
+    }
+
+    private static void verifyRecovery(Crash crash, boolean replaceToken, String database, String externalUri)
+            throws Exception {
         boolean explicit = crash != Crash.INFERRED_UNACKED;
         boolean confirmed = crash.confirmed();
         boolean handover = crash == Crash.NEST_HANDOVER_UNACKED;
         DockerGate.require();
         String connector = explicit ? "mongodb-atlas" : "mongodb";
         RealConnectorGate.require("mysql", connector);
-        String suffix = UUID.randomUUID().toString().replace("-", "");
-        var mysql = SharedMySql.settings("move_recovery_" + suffix);
+        var mysql = SharedMySql.settings(database);
+        boolean profileTarget = externalUri == null;
         try (var connection = SharedMySql.connect(mysql); Statement sql = connection.createStatement();
-                var target = NetworkedMongo.startWithTestCommands();
-                var storage = (confirmed ? PreparedNativeStore.createOn(target) : PreparedNativeStore.create())
+                var faultServer = NetworkedMongo.startWithTestCommands();
+                var storage = (confirmed ? PreparedNativeStore.createOn(faultServer) : PreparedNativeStore.create())
                         .retainingConnectorDirectory();
-                var targetClient = MongoClients.create(target.uriForThisHost("move_recovery_" + suffix));
+                var targetClient = MongoClients.create(profileTarget ? faultServer.uriForThisHost(database) : externalUri);
+                AutoCloseable cleanup = () -> {
+                    if (externalUri != null) targetClient.getDatabase(database).drop();
+                };
                 var configClient = MongoClients.create(storage.configurationUri());
                 var cacheClient = MongoClients.create(storage.cacheUri())) {
             sql.execute(explicit
@@ -119,13 +131,13 @@ class DefaultKeyMoveRecoveryIT {
                 sql.execute("CREATE TABLE MOVE_ITEMS (ITEM_ID INT PRIMARY KEY, PARENT_ID INT NOT NULL)");
                 sql.executeUpdate("INSERT INTO MOVE_ITEMS VALUES (7, 101)");
             }
-            String database = "move_recovery_" + suffix;
-            String application = "move-recovery-" + suffix;
-            String targetUri = target.uriForThisHost(database) + "&appName=" + application;
+            String application = "move-recovery-" + database;
+            String targetUri = profileTarget ? faultServer.uriForThisHost(database) + "&appName=" + application : externalUri;
             var targetDatabase = targetClient.getDatabase(database);
             var rows = targetDatabase.getCollection(TABLE);
             if (explicit) prepareBusinessIndexes(targetDatabase);
-            var admin = targetClient.getDatabase("admin");
+            // Confirmed moves stall on CONFIG cleanup. The managed destination needs only ordinary data access.
+            var admin = (confirmed ? configClient : targetClient).getDatabase("admin");
             var windows = configClient.getDatabase(storage.configurationDatabase())
                     .getCollection("pipeline_key_move_windows");
             String originalBoot;
@@ -158,7 +170,7 @@ class DefaultKeyMoveRecoveryIT {
                     String followerDatabase = database + "_lagging";
                     var copy = targetClient.getDatabase(followerDatabase);
                     prepareBusinessIndexes(copy);
-                    control.apply(workspace(mysql, target.uriForThisHost(followerDatabase), follower,
+                    control.apply(workspace(mysql, faultServer.uriForThisHost(followerDatabase), follower,
                             "lagging-mongo", connector, crash));
                     control.lifecycle(follower, LifecycleVerb.START);
                     Await.until("second subscriber to land its snapshot", BOUND,
@@ -171,11 +183,11 @@ class DefaultKeyMoveRecoveryIT {
                             () -> "STOPPED".equals(control.pipelineStatus(follower).get("displayState")),
                             () -> control.pipelineStatus(follower).toString());
                 }
-                targetDatabase.runCommand(new Document("profile", 2));
+                if (profileTarget) targetDatabase.runCommand(new Document("profile", 2));
                 sql.executeUpdate("UPDATE MOVE_RECOVERY SET VAL=21 WHERE ID=1");
                 Await.until("the CDC canary to finish its real target command", BOUND,
                         () -> rows.countDocuments(new Document("ID", 1).append("VAL", 21)) == 1
-                                && targetWrites(targetDatabase, database, application) > 0,
+                                && (!profileTarget || targetWrites(targetDatabase, database, application) > 0),
                         () -> control.pipelineStatus(PIPELINE).toString());
                 var originalId = rows.find(new Document("ID", 1)).first().get("_id");
                 // A delete is attempted only after both durable floors cover this move. Hold it
@@ -247,7 +259,7 @@ class DefaultKeyMoveRecoveryIT {
             rows.insertOne(replacement);
             List<Document> preserved = rows.find().sort(new Document("ID", 1)).into(new ArrayList<>());
             assertThat(preserved).hasSize(2);
-            long writesBeforeRestart = targetWrites(targetDatabase, database, application);
+            long writesBeforeRestart = profileTarget ? targetWrites(targetDatabase, database, application) : 0;
             try (var restarted = Tiers.REAL_PROCESS.launch(storage)) {
                 var control = new ControlPlane(restarted.baseUrl());
                 storage.loginAndAwaitBusiness(control);
@@ -279,7 +291,7 @@ class DefaultKeyMoveRecoveryIT {
                 String rebuiltId = PIPELINE + "_rebuilt";
                 String rebuiltDatabase = database + "_rebuilt";
                 String rebuiltApplication = application + "-rebuilt";
-                String rebuiltUri = target.uriForThisHost(rebuiltDatabase) + "&appName=" + rebuiltApplication;
+                String rebuiltUri = faultServer.uriForThisHost(rebuiltDatabase) + "&appName=" + rebuiltApplication;
                 if (explicit) prepareBusinessIndexes(targetClient.getDatabase(rebuiltDatabase));
                 var rebuilt = targetClient.getDatabase(rebuiltDatabase).getCollection(TABLE);
                 control.apply(workspace(mysql, rebuiltUri, rebuiltId, "recovery-rebuilt-mongo", connector, crash));

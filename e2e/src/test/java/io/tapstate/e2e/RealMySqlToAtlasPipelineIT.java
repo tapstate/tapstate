@@ -66,6 +66,13 @@ class RealMySqlToAtlasPipelineIT {
         ExplicitTargetKeyIT.verifySharedNestMatchChange(database, targetUri);
     }
 
+    @Test
+    void confirmedAtlasNestMoveSurvivesACrashBeforeIntervalRetirement() throws Exception {
+        String database = "ts_retire_" + UUID.randomUUID().toString().replace("-", "");
+        String targetUri = inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database);
+        DefaultKeyMoveRecoveryIT.verifySharedNestRetirement(database, targetUri);
+    }
+
     @ParameterizedTest(name = "{0}/REAL_PROCESS")
     @EnumSource(AtlasRuntime.Mode.class)
     void mysqlSnapshotAndChangesReachAtlasAcrossAWholeJvmRestart(AtlasRuntime.Mode mode) throws Exception {
