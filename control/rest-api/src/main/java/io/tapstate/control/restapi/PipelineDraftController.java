@@ -70,7 +70,7 @@ class PipelineDraftController {
             var summary = service().findSummary(id);
             if (summary.isPresent() && etagMatches(ifNoneMatch, summary.orElseThrow().revision())) {
                 return ResponseEntity.status(HttpStatus.NOT_MODIFIED)
-                        .cacheControl(CacheControl.noStore())
+                        .cacheControl(CacheControl.noStore().noTransform())
                         .eTag(etag(summary.orElseThrow().revision()))
                         .build();
             }
@@ -90,8 +90,8 @@ class PipelineDraftController {
         PipelineDraft created = service().find(id).orElseThrow(() -> error(PipelineDraftError.NOT_FOUND, id));
         URI location = UriComponentsBuilder.fromPath("/api/pipelines/{id}/draft")
                 .buildAndExpand(id).encode().toUri();
-        return ResponseEntity.created(location)
-                .eTag(etag(created.revision())).body(PipelineDraftJson.write(json, created));
+        return ConditionalHttpHeaders.created(location, etag(created.revision()),
+                PipelineDraftJson.write(json, created));
     }
 
     @Verb("pipeline-draft.replace")
@@ -175,14 +175,11 @@ class PipelineDraftController {
                 AuthenticatedCaller.subject(), id, expected, (String) hash);
         refuse(outcome, id);
         PipelineDraft rebased = service().find(id).orElseThrow(() -> error(PipelineDraftError.NOT_FOUND, id));
-        return ResponseEntity.ok().eTag(etag(rebased.revision())).body(PipelineDraftJson.write(json, rebased));
+        return ConditionalHttpHeaders.ok(etag(rebased.revision()), PipelineDraftJson.write(json, rebased));
     }
 
     private ResponseEntity<Map<String, Object>> response(PipelineDraft draft) {
-        return ResponseEntity.ok()
-                .cacheControl(CacheControl.noStore())
-                .eTag(etag(draft.revision()))
-                .body(PipelineDraftJson.write(json, draft));
+        return ConditionalHttpHeaders.ok(etag(draft.revision()), PipelineDraftJson.write(json, draft));
     }
 
     private static Map<String, Object> summaryJson(PipelineDraftSummary draft) {

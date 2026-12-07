@@ -155,8 +155,12 @@ still request an exact backlog with `--backlog-events`. Recover the original
 paused 100,000-fact JOIN snapshot recipes at revision
 `6fd7d360a0d326638d42a1a7d99b49ebf9e05ad7`.
 
-The Actions report shows the offered and achieved business changes per second
-and the largest per-input lag in source changes awaiting target confirmation.
+The Fixed CDC pressure table in the Actions summary and its downloadable
+Markdown report shows the configured offered source changes per second and the
+actual committed source business changes per second in the listed CDC window.
+The JSON report records those rates as `offered_per_second` and
+`achieved_per_second` in `pressure_checks`. Peak lag is the largest per-input
+count of source changes awaiting target confirmation.
 A source below 98% of the requested rate leaves the pressure measurement incomplete.
 A lag above its reference limit must recover under continued input within the
 reference recovery time. For COPY slow-target, the target limit is released
@@ -178,6 +182,12 @@ must match the rate, fixture and measurement conditions. They contribute
 recovered intervals and sampling resolution to the recovery allowance while
 preserving the formal workload identity. A terminal spike alone cannot set
 the allowance. Review the cited reports before adopting new limits.
+
+The Coverage by case table shows average confirmed target writes per second
+for snapshot and backlog cases. Each eligible repeat divides its confirmed
+target writes by its measured completion time in seconds, then the report
+averages those rates per arm. The backlog completion interval includes writes
+for the initial backlog and the incoming changes covered by that measurement.
 
 The report artifact `performance-report-<attempt>` includes `report.json` and
 `report.md`. The input and batch artifact names also carry the attempt. Versioned entries in

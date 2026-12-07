@@ -568,6 +568,11 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
         if (relation.trackKeyChanges() != null) {
             relationDocument.append("trackKeyChanges", relation.trackKeyChanges());
         }
+        if (relation.orOn() != null) {
+            relationDocument.append("orOn", relation.orOn().stream().map(alternative -> alternative.entrySet().stream()
+                    .map(pair -> new Document("childField", pair.getKey()).append("parentField", pair.getValue()))
+                    .toList()).toList());
+        }
         return new Document("id", related.id()).append("parentId", related.parentId())
                 .append("sourceId", related.sourceId()).append("table", related.table())
                 .append("relation", relationDocument)
@@ -651,8 +656,26 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                         strings(relation.get("arrayKey")),
                         relation.get("rollup") instanceof Document rollup
                                 ? MongoCatalogStore.normalizeMap(rollup) : null,
-                        relation.get("trackKeyChanges") instanceof Boolean track ? track : null),
+                        relation.get("trackKeyChanges") instanceof Boolean track ? track : null,
+                        alternatives(relation.get("orOn"))),
                 transforms(document.get("preTransforms")));
+    }
+
+    private static List<Map<String, String>> alternatives(Object value) {
+        if (value == null) return null;
+        List<?> alternatives = (List<?>) value;
+        return alternatives.stream().map(alternative -> {
+            Map<String, String> mapping = new LinkedHashMap<>();
+            for (Object item : (List<?>) alternative) {
+                Document pair = asDocument(item);
+                String child = Objects.requireNonNull(pair.getString("childField"), "child field");
+                String parent = Objects.requireNonNull(pair.getString("parentField"), "parent field");
+                if (mapping.putIfAbsent(child, parent) != null) {
+                    throw new IllegalArgumentException("duplicate alternative child field");
+                }
+            }
+            return Collections.unmodifiableMap(mapping);
+        }).toList();
     }
 
     private static List<PipelineDraft.Transform> transforms(Object value) {

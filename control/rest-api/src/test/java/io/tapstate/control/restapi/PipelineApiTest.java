@@ -87,6 +87,9 @@ import io.tapstate.spi.store.PipelineDraftStore;
 import io.tapstate.spi.store.SchemaStore;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.Embed;
+import io.tapstate.core.model.Step;
+import io.tapstate.core.model.TransformBody;
 import io.tapstate.spi.store.TokenRecord;
 import io.tapstate.spi.store.TokenStore;
 import io.tapstate.spi.store.SessionRecord;
@@ -221,6 +224,10 @@ class PipelineApiTest {
         ResponseEntity<Map> created = client().post().uri("/api/pipelines")
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
                 .contentType(MediaType.APPLICATION_JSON).body(input).retrieve().toEntity(Map.class);
+        assertThat(created.getHeaders().getCacheControl()).contains("no-store", "no-transform");
+        ResponseEntity<Map> loaded = client().get().uri("/api/pipelines/metadata_round_trip")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).retrieve().toEntity(Map.class);
+        assertThat(loaded.getHeaders().getCacheControl()).contains("no-store", "no-transform");
         Map<String, Object> echoedMetadata = new LinkedHashMap<>((Map<String, Object>) created.getBody().get("metadata"));
         echoedMetadata.put("description", "updated through the browser");
         input.put("metadata", echoedMetadata);
@@ -232,6 +239,7 @@ class PipelineApiTest {
                     return ResponseEntity.status(response.getStatusCode()).headers(response.getHeaders())
                             .body(response.bodyTo(Map.class));
                 });
+        assertThat(replaced.getHeaders().getCacheControl()).contains("no-store", "no-transform");
         assertThat((Map<String, Object>) replaced.getBody().get("metadata"))
                 .containsOnlyKeys("labels", "description");
         assertThat(((Map<?, ?>) replaced.getBody().get("metadata")).get("description"))
@@ -322,8 +330,15 @@ class PipelineApiTest {
 
         assertThat(created.getStatusCode()).isEqualTo(HttpStatus.CREATED);
         assertThat(created.getHeaders().getETag()).isEqualTo("\"1\"");
+        assertThat(created.getHeaders().getCacheControl()).contains("no-store", "no-transform");
         assertThat(created.getBody()).containsEntry("mode", "dag").containsEntry("revision", 1);
         assertThat(created.getBody().get("updatedBy")).isInstanceOf(String.class);
+
+        ResponseEntity<Map> fetched = client().get().uri("/api/pipelines/draft-p1/draft")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .retrieve().toEntity(Map.class);
+        assertThat(fetched.getHeaders().getETag()).isEqualTo("\"1\"");
+        assertThat(fetched.getHeaders().getCacheControl()).contains("no-store", "no-transform");
 
         ResponseEntity<Map> replaced = client().put().uri("/api/pipelines/draft-p1/draft")
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
@@ -331,6 +346,7 @@ class PipelineApiTest {
                 .contentType(MediaType.APPLICATION_JSON).body(draft).retrieve().toEntity(Map.class);
         assertThat(replaced.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(replaced.getHeaders().getETag()).isEqualTo("\"2\"");
+        assertThat(replaced.getHeaders().getCacheControl()).contains("no-store", "no-transform");
         assertThat(replaced.getBody()).containsEntry("revision", 2);
 
         ResponseEntity<Void> unchanged = client().get().uri("/api/pipelines/draft-p1/draft")
@@ -1039,6 +1055,79 @@ class PipelineApiTest {
         assertThat(replaced.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(replaced.getBody()).containsEntry("revision", 2);
         assertThat(shapeOf(replaced.getBody())).isEqualTo("array");
+    }
+
+    @Test
+    void savesReloadsAndCompilesOrderedWizardNestAlternatives() {
+        String token = machineToken(Scope.WRITE);
+        String base = "/api/pipelines/wizard-nest-alternatives/draft";
+        String draft = """
+                {"pipelineId":"wizard-nest-alternatives","mode":"wizard","name":"Wallet",
+                 "wizard":{"root":{"id":"wallet","sourceId":"wallet-src","table":"wallet",
+                   "key":["id"],"preTransforms":[]},
+                   "related":[{"id":"location","parentId":"wallet","sourceId":"wallet-src",
+                     "table":"locations","relation":{"on":[{"childField":"code","parentField":"location_code"}],
+                       "orOn":[{"hub_id":"hub_location_id"},{"old_id":"old_location_id","tenant":"tenant"}],
+                       "shape":"object","path":"location","key":["id"]},"preTransforms":[]},
+                     {"id":"detail","parentId":"location","sourceId":"wallet-src",
+                      "table":"details","relation":{"on":[{"childField":"id","parentField":"detail_id"}],
+                        "shape":"object","path":"detail","key":["id"]},"preTransforms":[]}],
+                   "transforms":[],"output":{"kind":"atlas","config":{"sourceId":"target","table":"wallet_docs"}}}}
+                """;
+        var hub = Map.of("hub_id", "hub_location_id");
+        var legacy = Map.of("old_id", "old_location_id", "tenant", "tenant");
+
+        ResponseEntity<Map> created = client().post().uri(base)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON).body(draft).retrieve().toEntity(Map.class);
+        assertThat(created.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        assertThat(wizardRelation(created.getBody(), 0).get("orOn")).isEqualTo(List.of(hub, legacy));
+        assertThat(wizardRelation(created.getBody(), 1).containsKey("orOn")).isFalse();
+
+        String reordered = draft.replace(
+                "{\"hub_id\":\"hub_location_id\"},{\"old_id\":\"old_location_id\",\"tenant\":\"tenant\"}",
+                "{\"old_id\":\"old_location_id\",\"tenant\":\"tenant\"},{\"hub_id\":\"hub_location_id\"}");
+        client().put().uri(base).header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .header(HttpHeaders.IF_MATCH, "\"1\"")
+                .contentType(MediaType.APPLICATION_JSON).body(reordered).retrieve().toBodilessEntity();
+
+        ResponseEntity<Map> reloaded = client().get().uri(base)
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).retrieve().toEntity(Map.class);
+        assertThat(reloaded.getHeaders().getETag()).isEqualTo("\"2\"");
+        assertThat(wizardRelation(reloaded.getBody(), 0).get("orOn")).isEqualTo(List.of(legacy, hub));
+
+        Map savedPreview = client().post().uri(base + ":preview")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).retrieve().body(Map.class);
+        Embed saved = previewEmbed(savedPreview);
+        assertThat(saved.on()).containsExactlyEntriesOf(Map.of("code", "location_code"));
+        assertThat(saved.orOn()).containsExactly(legacy, hub);
+        assertThat(saved.embed()).singleElement().satisfies(child -> {
+            assertThat(child.from()).isEqualTo("detail");
+            assertThat(child.on()).containsExactlyEntriesOf(Map.of("id", "detail_id"));
+            assertThat(child.orOn()).isNull();
+        });
+
+        Map candidatePreview = client().post().uri(base + ":preview")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body("{\"revision\":2,\"candidate\":" + draft + "}")
+                .retrieve().body(Map.class);
+        assertThat(previewEmbed(candidatePreview).orOn()).containsExactly(hub, legacy);
+        Map unchanged = client().get().uri(base).header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .retrieve().body(Map.class);
+        assertThat(wizardRelation(unchanged, 0).get("orOn")).isEqualTo(List.of(legacy, hub));
+    }
+
+    private static Map<?, ?> wizardRelation(Map<?, ?> draft, int index) {
+        Map<?, ?> wizard = (Map<?, ?>) draft.get("wizard");
+        Map<?, ?> table = (Map<?, ?>) ((List<?>) wizard.get("related")).get(index);
+        return (Map<?, ?>) table.get("relation");
+    }
+
+    private static Embed previewEmbed(Map<?, ?> preview) {
+        PipelineResource artifact = (PipelineResource) new DslParser().parse((String) preview.get("dsl"));
+        Step.Inline step = (Step.Inline) artifact.transforms().getFirst();
+        return ((TransformBody.Nest) step.body()).root().embed().getFirst();
     }
 
     @Test

@@ -155,6 +155,8 @@ class SourceApiTest {
                 assertThat(response).doesNotContain(SECRET);
             }
             assertThat(fetched.getHeaders().getETag()).isEqualTo(created.getHeaders().getETag());
+            assertThat(created.getHeaders().getCacheControl()).contains("no-store", "no-transform");
+            assertThat(fetched.getHeaders().getCacheControl()).contains("no-store", "no-transform");
         }
         JsonNode listed = JSON.readTree(request("reader").get().uri("/api/sources")
                 .retrieve().body(String.class));
