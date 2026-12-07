@@ -379,6 +379,10 @@ final class InProcessServer implements ServerHandle {
         return synchronousPublishingPass(convergenceDriver());
     }
 
+    void awaitConvergenceIdle() {
+        awaitPublishingIdle(convergenceDriver());
+    }
+
     private Object convergenceDriver() {
         var passes = new java.util.ArrayList<Object>();
         for (var owner : refreshedContexts) {

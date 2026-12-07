@@ -1894,6 +1894,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.ARebuiltBoundedRunStaysCompletedIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A bounded run rebuilt by Resume after an SRS edit delivers its row and keeps its completed CACHE checkpoint on the next reconciliation pass."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.ARediscoveredColumnReachesThePipelineAtItsNextStartIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aColumnThatAppearsInTheSourceIsInTheTargetTheNextRunCreates"

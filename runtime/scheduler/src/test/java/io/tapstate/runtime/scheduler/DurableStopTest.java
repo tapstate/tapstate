@@ -18,6 +18,7 @@ import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -144,6 +145,35 @@ class DurableStopTest {
         assertThat(cache.checkpoint).isEqualTo(checkpoint(PipelineState.RUNNING, 6));
     }
 
+    @ParameterizedTest
+    @EnumSource(value = PipelineState.class, names = {"COMPLETED", "FAILED"})
+    void aRebuildingResumeLeavesTheReplacementTerminal(PipelineState terminal) {
+        cache.checkpoint = checkpoint(PipelineState.PAUSED, 3);
+        var resume = new PipelineIntentSnapshot(SCOPE, 2,
+                new DesiredState(ID, PipelineState.RUNNING, "edited", false, null, true));
+
+        assertThat(converge(resume).status()).isEqualTo(ConvergeStatus.CONVERGED);
+        assertThat(calls).containsExactly("reserve", "bind", "close", "acquire", "complete", "release", "replace", "start");
+        assertThat(cache.retained).isNull();
+
+        calls.clear();
+        var finished = checkpoint(terminal, 7);
+        cache.checkpoint = finished;
+        assertThat(converge(resume).checkpoint()).contains(finished);
+        assertThat(cache.checkpoint).isEqualTo(finished);
+        assertThat(calls).containsExactly(terminal == PipelineState.COMPLETED ? "retryCompletion" : "admitRebuild");
+    }
+
+    @Test
+    void aStartStillOwedAtTheCurrentEpochReplacesTheRunningJob() {
+        var start = new PipelineIntentSnapshot(SCOPE, 2,
+                new DesiredState(ID, PipelineState.RUNNING, "revision", false, null, true, 3L));
+
+        assertThat(converge(start).status()).isEqualTo(ConvergeStatus.CONVERGED);
+        assertThat(calls).containsExactly("reserve", "bind", "close", "acquire", "complete", "release", "replace", "start");
+        assertThat(cache.checkpoint).isEqualTo(checkpoint(PipelineState.RUNNING, 6));
+    }
+
     @Test
     void aClaimLostDuringReservationCannotCloseTheOriginalOrAcquireConfig() {
         cache.fenced = true;
@@ -167,7 +197,10 @@ class DurableStopTest {
             @Override public ObservationStore pipelineObservations(PipelineIntentScope scope, WorkloadClaimFence claim,
                     Runnable active) { throw new AssertionError(); }
         }, () -> {});
-        return converger.convergeScoped(intent, state, runtime, RebuildAdmission.never(), id -> {}, () -> true,
+        return converger.convergeScoped(intent, state, runtime, id -> {
+            calls.add("admitRebuild");
+            return false;
+        }, id -> {}, () -> true,
                 true, failure -> { throw new AssertionError(failure); }, config);
     }
 
@@ -294,6 +327,7 @@ class DurableStopTest {
         @Override public void pause(String id) { throw new AssertionError(); }
         @Override public void resume(String id) { throw new AssertionError(); }
         @Override public void stop(String id, boolean purge) { throw new AssertionError(); }
+        @Override public void retryCompletion(String id) { calls.add("retryCompletion"); }
         @Override public Optional<Throwable> failure(String id) { return Optional.empty(); }
         @Override public Optional<Throwable> lost(String id) { return Optional.empty(); }
         @Override public boolean isCarryingAJob(String id) { return false; }
