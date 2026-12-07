@@ -4,9 +4,11 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hazelcast.core.HazelcastInstance;
 import com.sun.net.httpserver.HttpServer;
+import io.tapstate.adapters.pdk.ConnectorError;
 import io.tapstate.control.core.PipelineDraftError;
 import io.tapstate.control.core.PipelineDraftService.FirstPublicationAttempt;
 import io.tapstate.core.common.ConnectorErrorDefinitions;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.core.model.FromRef;
@@ -17,11 +19,13 @@ import io.tapstate.runtime.scheduler.ScopedPipelineStateStore;
 import io.tapstate.spi.store.ConnectionTestResult;
 import io.tapstate.spi.store.PipelineStoreViews;
 import io.tapstate.spi.store.PipelineIntentScope;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -192,19 +196,8 @@ class CloudProductOutcomesTest {
     }
 
     @Test void pairsPipelineCreationStartsWithConfirmedResultsWithoutProductIdentifiers() throws Exception {
-        var json = new ObjectMapper();
         var requests = new CopyOnWriteArrayList<JsonNode>();
-        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/v1/api/clusters/012345678901234567890123/events", exchange -> {
-            try (exchange) {
-                var body = json.readTree(exchange.getRequestBody());
-                requests.add(body);
-                var reply = json.writeValueAsBytes(validReceipt(body));
-                exchange.getResponseHeaders().add("Content-Type", "application/json");
-                exchange.sendResponseHeaders(200, reply.length);
-                exchange.getResponseBody().write(reply);
-            }
-        });
+        var server = recordingProductServer(requests);
         var settings = CloudRuntimeSettings.resolve(start(server));
         try {
             try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 8, Clock.systemUTC())) {
@@ -233,6 +226,57 @@ class CloudProductOutcomesTest {
             assertThat(failed.path("duration_ms").asLong(-1)).isNotNegative();
             assertThat(succeeded.path("pipeline_type").asText()).isEqualTo("view");
         } finally { server.stop(0); }
+    }
+
+    @Test void pairsConnectionStartsWithConfirmedTimeoutAndOtherResults() throws Exception {
+        var requests = new CopyOnWriteArrayList<JsonNode>();
+        var server = recordingProductServer(requests);
+        var settings = CloudRuntimeSettings.resolve(start(server));
+        var testedAt = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        var clock = Clock.fixed(testedAt.minusSeconds(1), ZoneOffset.UTC);
+        try {
+            try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 8, clock)) {
+                outcomes.beginConnectionTest("mongodb-atlas").completed(new ConnectionTestResult("private-source", "mongodb-atlas",
+                        ConnectionTestResult.Outcome.PASSED, List.of(), testedAt.toEpochMilli()));
+                for (String reason : List.of("3s", "cancelled")) {
+                    outcomes.beginConnectionTest("private-connector").refused(new TapstateException(ConnectorError.TEST_TIMEOUT,
+                            Map.of("connector", "private-connector", "timeout", reason), null));
+                }
+            }
+            assertThat(requests).extracting(event -> event.path("type").asText()).containsExactly(
+                    "cluster.product.data_source_connection_start", "cluster.product.data_source_connection_success",
+                    "cluster.product.data_source_connection_start", "cluster.product.data_source_connection_failed",
+                    "cluster.product.data_source_connection_start", "cluster.product.data_source_connection_failed");
+            for (int index : List.of(0, 2, 4)) {
+                var start = requests.get(index).path("payload");
+                var outcome = requests.get(index + 1).path("payload");
+                for (String key : List.of("operation_id", "attempt_id", "retry_count", "source_type", "connector_type")) {
+                    assertThat(start.get(key)).isNotNull().isEqualTo(outcome.get(key));
+                }
+                assertThat(outcome.toString()).doesNotContain("private-", settings.clusterId());
+            }
+            assertThat(Instant.parse(requests.get(1).path("occurredAt").asText())).isEqualTo(testedAt);
+            assertThat(requests.get(3).at("/payload/error_category").asText()).isEqualTo("timeout");
+            assertThat(requests.get(3).at("/payload/failure_stage").asText()).isEqualTo("connection_check");
+            assertThat(requests.get(3).at("/payload/duration_ms").asLong(-1)).isNotNegative();
+            assertThat(requests.get(5).at("/payload/error_category").asText()).isEqualTo("connection_check");
+        } finally { server.stop(0); }
+    }
+
+    private static HttpServer recordingProductServer(List<JsonNode> requests) throws IOException {
+        var json = new ObjectMapper();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/api/clusters/012345678901234567890123/events", exchange -> {
+            try (exchange) {
+                var body = json.readTree(exchange.getRequestBody());
+                requests.add(body);
+                var reply = json.writeValueAsBytes(validReceipt(body));
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, reply.length);
+                exchange.getResponseBody().write(reply);
+            }
+        });
+        return server;
     }
 
     @ParameterizedTest

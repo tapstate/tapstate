@@ -3,10 +3,12 @@ package io.tapstate.app;
 import io.tapstate.cloud.sdk.ApiException;
 import io.tapstate.cloud.sdk.api.C2ClusterEventsApi;
 import io.tapstate.cloud.sdk.model.ClusterEventRequest;
+import io.tapstate.control.core.ConnectionTestService.RequestedTest;
 import io.tapstate.control.core.PipelineDraftService.FirstPublicationAttempt;
 import io.tapstate.core.common.ConnectorErrorDefinitions;
 import io.tapstate.core.common.ProductErrorModule;
 import io.tapstate.core.common.TapstateErrorCode;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.spi.store.ConnectionTestResult;
@@ -85,15 +87,50 @@ final class CloudProductOutcomes implements AutoCloseable {
     void connection(ConnectionTestResult result) {
         boolean passed = result.outcome() == ConnectionTestResult.Outcome.PASSED;
         String event = passed ? "data_source_connection_success" : "data_source_connection_failed";
-        String connector = connectorType(result.connectorId());
-        var parameters = new LinkedHashMap<String, Object>();
-        parameters.put("source_type", sourceType(connector));
-        parameters.put("connector_type", connector);
+        var parameters = new LinkedHashMap<>(connectionDimensions(result.connectorId()));
         if (!passed) {
             parameters.put("error_code", ConnectorErrorDefinitions.TEST_FAILED.code());
             parameters.put("failure_stage", "connection_check");
         }
         submit(event, UUID.randomUUID().toString(), Instant.ofEpochMilli(result.testedAt()), parameters, null);
+    }
+
+    RequestedTest beginConnectionTest(String connectorId) {
+        if (!transportAllowed) return null;
+        var attempt = new ProductAttempt();
+        var dimensions = connectionDimensions(connectorId);
+        submit("data_source_connection_start", attempt.id, attempt.startedAt, attempt.parameters(dimensions), null);
+        return new RequestedTest() {
+            @Override public void completed(ConnectionTestResult result) {
+                Instant testedAt = Instant.ofEpochMilli(result.testedAt());
+                Instant occurredAt = testedAt.isBefore(attempt.startedAt) ? attempt.startedAt : testedAt;
+                if (result.outcome() == ConnectionTestResult.Outcome.PASSED) {
+                    submit("data_source_connection_success", attempt.id, occurredAt, attempt.parameters(dimensions), null);
+                } else {
+                    failed(ConnectorErrorDefinitions.TEST_FAILED.code(), false, occurredAt);
+                }
+            }
+
+            @Override public void refused(TapstateException failure) {
+                var code = failure.code().code();
+                failed(code, ConnectorErrorDefinitions.TEST_TIMEOUT.code().equals(code)
+                        && !"cancelled".equals(failure.args().get("timeout")), clock.instant());
+            }
+
+            private void failed(String code, boolean confirmedTimeout, Instant occurredAt) {
+                var parameters = attempt.parameters(dimensions);
+                if (ProductErrorModule.isRegistered(code)) parameters.put("error_code", code);
+                parameters.put("failure_stage", "connection_check");
+                parameters.put("error_category", confirmedTimeout ? "timeout" : "connection_check");
+                parameters.put("duration_ms", attempt.durationMs());
+                submit("data_source_connection_failed", attempt.id, occurredAt, parameters, null);
+            }
+        };
+    }
+
+    private static Map<String, Object> connectionDimensions(String connectorId) {
+        String connector = connectorType(connectorId);
+        return Map.of("source_type", sourceType(connector), "connector_type", connector);
     }
 
     static Map<String, Object> executionSourceDimensions(ConnectorRunBindings bindings) {
@@ -162,18 +199,19 @@ final class CloudProductOutcomes implements AutoCloseable {
     FirstPublicationAttempt beginPipelineCreation() {
         if (!transportAllowed) return null;
         var attempt = new ProductAttempt();
-        submit("pipeline_create_start", attempt.id, attempt.startedAt, attempt.parameters("draft"), null);
+        submit("pipeline_create_start", attempt.id, attempt.startedAt, attempt.parameters(Map.of("pipeline_type", "draft")), null);
         return new FirstPublicationAttempt() {
             @Override public void created(PipelineResource definition) {
-                submit("pipeline_created", attempt.id, clock.instant(), attempt.parameters(pipelineType(definition)), null);
+                submit("pipeline_created", attempt.id, clock.instant(),
+                        attempt.parameters(Map.of("pipeline_type", pipelineType(definition))), null);
             }
 
             @Override public void failed(TapstateErrorCode code, Phase phase, PipelineResource definition) {
-                var parameters = attempt.parameters(definition == null ? "draft" : pipelineType(definition));
+                var parameters = attempt.parameters(Map.of("pipeline_type", definition == null ? "draft" : pipelineType(definition)));
                 if (ProductErrorModule.isRegistered(code.code())) parameters.put("error_code", code.code());
                 parameters.put("failure_stage", phase.name().toLowerCase(Locale.ROOT));
                 parameters.put("error_category", phase == Phase.REQUEST_VALIDATION ? "configuration" : "creation");
-                parameters.put("duration_ms", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - attempt.startedNanos));
+                parameters.put("duration_ms", attempt.durationMs());
                 submit("pipeline_create_failed", attempt.id, clock.instant(), parameters, null);
             }
         };
@@ -185,14 +223,15 @@ final class CloudProductOutcomes implements AutoCloseable {
         private final Instant startedAt = clock.instant();
         private final long startedNanos = System.nanoTime();
 
-        Map<String, Object> parameters(String pipelineType) {
-            var params = new LinkedHashMap<String, Object>();
+        Map<String, Object> parameters(Map<String, Object> dimensions) {
+            var params = new LinkedHashMap<>(dimensions);
             params.put("operation_id", operationId);
             params.put("attempt_id", id);
             params.put("retry_count", 0);
-            params.put("pipeline_type", pipelineType);
             return params;
         }
+
+        long durationMs() { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos); }
     }
 
     PipelineOutcomeReceipts pipelineReceipts() {

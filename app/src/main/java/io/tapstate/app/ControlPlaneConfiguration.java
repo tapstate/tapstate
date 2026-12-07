@@ -734,7 +734,8 @@ class ControlPlaneConfiguration {
                 guarded, testText, !candidate ? ignored -> java.util.Map.of()
                         : failure -> ConnectionDiagnosticCatalog.bundled().snapshot(failure,
                                 org.springframework.context.i18n.LocaleContextHolder.getLocale()));
-        return cloudProductOutcomes == null ? service : service.onPublishedResult(cloudProductOutcomes::connection);
+        return cloudProductOutcomes == null ? service : service.onPublishedResult(cloudProductOutcomes::connection)
+                .onRequestedTest(cloudProductOutcomes::beginConnectionTest);
     }
 
     @Bean
