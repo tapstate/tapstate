@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import nightly_chain as chain
+from nightly_batch_control import validate_automation_inputs
 
 
 def test_inputs(event, environment):
@@ -36,7 +37,12 @@ def source_record(event, environment, result):
     if environment.get('NIGHTLY_BATCH_SOURCE'):
         record['workflow'] = environment['GITHUB_WORKFLOW_REF'].split('@', 1)[0].split('/', 2)[-1]
         request = event.get('inputs') or {}
+        validate_automation_inputs(request)
         record['scope'] = request.get('scope', 'both')
+        if request.get('automation-key'):
+            if request['source-sha'] != result['sha']:
+                raise ValueError('Automated source record differs from the pinned request')
+            record['automation_key'] = request['automation-key']
         if request.get('daily-slot'):
             record['daily_slot'] = request['daily-slot']
             record['generation'] = int(request['generation'])

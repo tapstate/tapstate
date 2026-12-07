@@ -30,6 +30,7 @@ final class AssistantWizardJson {
     private static final String CHILD_KEY = "childKey";
     private static final String FIELDS = "fields";
     private static final String SOFT_DELETE = "softDelete";
+    private static final String OR_ON = "orOn";
     private AssistantWizardJson() { }
     static void validateViewShape(Map<String, Object> view) {
         requireList(view, "relations");
@@ -80,6 +81,10 @@ final class AssistantWizardJson {
         return (Map<String, Object>) raw;
     }
     static Map<String, Object> view(Map<String, Object> wire) {
+        return view(wire, false);
+    }
+
+    private static Map<String, Object> view(Map<String, Object> wire, boolean includeFallbacks) {
         Map<String, Object> root = object(wire.get("root"));
         Map<String, Object> config = object(object(wire.get(OUTPUT)).get(CONFIG));
         Map<String, Object> value = new LinkedHashMap<>();
@@ -89,7 +94,7 @@ final class AssistantWizardJson {
                 PRIMARY_KEY, String.join(", ", list(root.get("key")).stream().map(Object::toString).toList()),
                 "rowCount", "", "columns", List.of(), TRANSFORMS, readTransforms(root.get(PRE_TRANSFORMS))));
         List<Map<String, Object>> rows = list(wire.get("related")).stream().map(AssistantWizardJson::object).toList();
-        value.put("relations", readRelated(rows, rootId(root), text(root.get(TABLE)), 0));
+        value.put("relations", readRelated(rows, rootId(root), text(root.get(TABLE)), 0, includeFallbacks));
         value.put(TRANSFORMS, readTransforms(wire.get(TRANSFORMS)));
         value.put("destinationSourceId", text(config.get(SOURCE_ID)));
         value.put("destinationTable", text(config.get(TABLE)));
@@ -97,7 +102,7 @@ final class AssistantWizardJson {
         return value;
     }
     static Map<String, Object> candidateView(Map<String, Object> wire) {
-        Map<String, Object> candidate = view(wire);
+        Map<String, Object> candidate = view(wire, true);
         if (wire.containsKey(SOURCE_NODE_CONFIGS)) {
             candidate.put(SOURCE_NODE_CONFIGS, object(wire.get(SOURCE_NODE_CONFIGS)));
         }
@@ -109,7 +114,8 @@ final class AssistantWizardJson {
         return id.isBlank() ? "root" : id;
     }
 
-    private static List<Map<String, Object>> readRelated(List<Map<String, Object>> rows, String parent, String table, int depth) {
+    private static List<Map<String, Object>> readRelated(List<Map<String, Object>> rows, String parent,
+            String table, int depth, boolean includeFallbacks) {
         if (depth > PipelineDraftCompiler.MAX_WIZARD_RELATION_DEPTH
                 && rows.stream().anyMatch(row -> parent.equals(row.get("parentId")))) {
             throw new IllegalArgumentException("relation nesting is too deep");
@@ -130,18 +136,37 @@ final class AssistantWizardJson {
             node.put("parentTable", table); node.put("preProcessing", List.of());
             node.put(CONDITIONS, on.stream().map(AssistantWizardJson::object).map(pair -> Map.of(
                     CHILD_KEY, text(pair.get(CHILD_FIELD)), PARENT_KEY, text(pair.get(PARENT_FIELD)), "parentTable", table, "operator", "=")).toList());
+            if (includeFallbacks && relation.containsKey(OR_ON)) {
+                node.put("fallbackGroups", fallbackGroups(list(relation.get(OR_ON))));
+            }
             node.put(TRANSFORMS, readTransforms(row.get(PRE_TRANSFORMS)));
-            node.put("children", readRelated(rows, text(row.get("id")), text(row.get(TABLE)) + " · " + row.get("id"), depth + 1));
+            node.put("children", readRelated(rows, text(row.get("id")), text(row.get(TABLE)) + " · " + row.get("id"),
+                    depth + 1, includeFallbacks));
             result.add(node);
         }
         return result;
     }
+
+    private static List<Map<String, Object>> fallbackGroups(List<Object> alternatives) {
+        List<Map<String, Object>> groups = new ArrayList<>();
+        for (Object raw : alternatives) {
+            // Stable local IDs keep consecutive validations of the same candidate identical.
+            String groupId = "fallback-" + groups.size();
+            List<Map<String, String>> rows = new ArrayList<>();
+            object(raw).forEach((child, parent) -> rows.add(Map.of("id", groupId + "-" + rows.size(),
+                    CHILD_KEY, child, PARENT_KEY, text(parent))));
+            groups.add(Map.of("id", groupId, "rows", rows));
+        }
+        return groups;
+    }
+
     static Map<String, Object> wire(Map<String, Object> view, Map<String, Object> original) {
         Map<String, Object> root = object(view.get("root"));
         var oldRoot = object(original.get("root"));
         String rootId = rootId(oldRoot);
         List<Map<String, Object>> related = new ArrayList<>();
         writeRelated(list(view.get("relations")), rootId, related, 0);
+        retainFallbacks(original, related);
         Map<String, Object> oldOutput = object(original.get(OUTPUT));
         Map<String, Object> output = new LinkedHashMap<>(object(oldOutput.get(CONFIG)));
         output.put(SOURCE_ID, text(view.get("destinationSourceId"))); output.put(TABLE, text(view.get("destinationTable")));
@@ -156,6 +181,19 @@ final class AssistantWizardJson {
             candidate.put(SOURCE_NODE_CONFIGS, retainedConfigs(original, nextRoot, related));
         }
         return candidate;
+    }
+
+    private static void retainFallbacks(Map<String, Object> original, List<Map<String, Object>> related) {
+        Map<String, Object> byId = new LinkedHashMap<>();
+        for (Object raw : list(original.get("related"))) {
+            var row = object(raw);
+            Object alternatives = object(row.get("relation")).get(OR_ON);
+            if (alternatives != null) byId.put(text(row.get("id")), alternatives);
+        }
+        for (var row : related) {
+            Object alternatives = byId.get(text(row.get("id")));
+            if (alternatives != null) object(row.get("relation")).put(OR_ON, alternatives);
+        }
     }
     private static Map<String, Object> retainedConfigs(Map<String, Object> original,
             Map<String, Object> root, List<Map<String, Object>> related) {

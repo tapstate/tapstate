@@ -303,6 +303,17 @@ public final class PipelineDraftCompiler {
                             "related association contains duplicate child field: " + pair.childField());
                 }
             });
+            if (relation.orOn() != null) {
+                for (Map<String, String> alternative : relation.orOn()) {
+                    if (alternative.isEmpty()) {
+                        throw new IllegalArgumentException("relation alternative requires at least one association condition");
+                    }
+                    alternative.forEach((child, parent) -> {
+                        requiredText(child, "alternative child field");
+                        requiredText(parent, "alternative parent field");
+                    });
+                }
+            }
             List<String> key = relation.key().isEmpty() ? null : relation.key();
             List<String> arrayKey = relation.shape().holdsRows() ? relation.arrayKey() : null;
             EmbedAs shape = switch (relation.shape()) {
@@ -318,7 +329,7 @@ public final class PipelineDraftCompiler {
                     shape,
                     relation.shape().hasPath() ? relation.path() : null,
                     key, arrayKey, null, relation.tracksKeyChanges() ? Boolean.TRUE : null,
-                    embedsFor(related.id(), children), rollup));
+                    embedsFor(related.id(), children), rollup, relation.orOn()));
         }
         return result;
     }
