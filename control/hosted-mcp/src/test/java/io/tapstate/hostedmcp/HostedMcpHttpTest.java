@@ -69,7 +69,8 @@ class HostedMcpHttpTest {
         HttpResponse<String> response = post(LIST, credential(LIST, "tools/list", null, CLUSTER), "2025-11-25");
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.body())
-                .contains("source_list", "source_profile_list", "source_create",
+                .contains("source_list", "source_get", "source_profile_list",
+                        "source_create", "source_update",
                         "pipeline_list", "pipeline_get",
                         "pipeline_draft_list", "pipeline_draft_get",
                         "pipeline_draft_create", "pipeline_draft_replace",
@@ -81,7 +82,8 @@ class HostedMcpHttpTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {
-            "source_create", "pipeline_draft_create", "pipeline_draft_replace", "pipeline_draft_publish"
+            "source_create", "source_update",
+            "pipeline_draft_create", "pipeline_draft_replace", "pipeline_draft_publish"
     })
     void challengesReadOnlyCredentialsCallingAnyHostedWriteTool(String tool) throws Exception {
         byte[] body = ("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\","

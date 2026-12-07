@@ -126,7 +126,8 @@ class HostedMcpDraftAuthoringIT {
                         ((Map<?, ?>) ((Map<?, ?>) JsonReader.parse(toolsList.body())).get("result")).get("tools");
                 assertThat(listedTools).extracting(tool -> (String) tool.get("name"))
                         .containsExactlyInAnyOrder(
-                                "source_list", "source_profile_list", "source_create",
+                                "source_list", "source_get", "source_profile_list",
+                                "source_create", "source_update",
                                 "pipeline_list", "pipeline_get",
                                 "pipeline_draft_list", "pipeline_draft_get",
                                 "pipeline_draft_create", "pipeline_draft_replace",
@@ -168,6 +169,27 @@ class HostedMcpDraftAuthoringIT {
                 assertThat(control.artifact("crm_orders")).isPresent().get()
                         .extracting(ControlPlane.StoredArtifact::contentHash)
                         .isEqualTo(originalSourceHash);
+
+                var sourceFetched = callTool(http, mcpUri, jwksKeys, issuer, clusterId,
+                        "source_get", Map.of("id", "crm_orders"), List.of("workload:read"));
+                assertThat(isToolError(sourceFetched.body())).as(sourceFetched.body()).isFalse();
+                assertThat(sourceFetched.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
+
+                var sourceUpdated = callTool(http, mcpUri, jwksKeys, issuer, clusterId,
+                        "source_update",
+                        Map.of("id", "crm_orders", "expectedContentHash", originalSourceHash,
+                                "description", "Pilot orders scoped",
+                                "tables", List.of(Map.of("type", "spec", "name", "orders", "pk", List.of("id")))),
+                        List.of("workload:read", "workload:write"));
+                assertThat(isToolError(sourceUpdated.body())).as(sourceUpdated.body()).isFalse();
+                assertThat(sourceUpdated.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
+                @SuppressWarnings("unchecked")
+                Map<String, Object> updatedSourceResult = (Map<String, Object>) structuredContent(sourceUpdated.body());
+                String updatedSourceHash = (String) updatedSourceResult.get("contentHash");
+                assertThat(updatedSourceHash).isNotBlank().isNotEqualTo(originalSourceHash);
+                assertThat(control.artifact("crm_orders")).isPresent().get()
+                        .extracting(ControlPlane.StoredArtifact::contentHash)
+                        .isEqualTo(updatedSourceHash);
 
                 // 4. Draft-first Pipeline authoring enforces revision CAS and supports conditional 304 checks.
                 Map<String, Object> graphV1 = Map.of(

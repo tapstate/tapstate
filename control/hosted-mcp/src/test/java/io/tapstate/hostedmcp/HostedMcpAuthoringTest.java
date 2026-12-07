@@ -152,7 +152,7 @@ class HostedMcpAuthoringTest {
         HttpResponse<String> listed = callTool("source_profile_list", Map.of(), List.of("workload:read"), CLUSTER_A);
         assertThat(listed.statusCode()).isEqualTo(200);
         JsonNode profiles = structured(listed).path("items");
-        assertThat(profiles).hasSize(1);
+        assertThat(profiles).hasSize(2);
         assertThat(profiles.get(0).path("profileId").asText()).isEqualTo("pilot-mysql");
         assertThat(profiles.get(0).path("connector").asText()).isEqualTo("mysql");
         assertThat(profiles.get(0).path("mode").asText()).isEqualTo("snapshot");
@@ -576,6 +576,110 @@ class HostedMcpAuthoringTest {
         assertThat(recreated).containsEntry("revision", 3L);
     }
 
+    @Test
+    void readsAndUpdatesSnapshotSourcesWithTableSelectorsAndOptimisticLocking() throws Exception {
+        var scopes = List.of("workload:read", "workload:write");
+        var createdResp = callTool("source_create", Map.of(
+                "id", "adjustable_orders",
+                "profileId", "pilot-mysql",
+                "description", "Initial orders",
+                "tables", List.of(
+                        Map.of("type", "literal", "name", "orders"),
+                        Map.of("type", "regex", "pattern", "audit_.*"))),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(createdResp)).as(createdResp.body()).isFalse();
+        assertThat(createdResp.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
+        String hashV1 = structured(createdResp).path("contentHash").asString();
+        assertThat(hashV1).isNotBlank();
+
+        var fetchedResp = callTool("source_get", Map.of("id", "adjustable_orders"),
+                List.of("workload:read"), CLUSTER_A);
+        assertThat(isToolError(fetchedResp)).as(fetchedResp.body()).isFalse();
+        assertThat(fetchedResp.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
+        JsonNode fetched = structured(fetchedResp);
+        assertThat(fetched.path("contentHash").asString()).isEqualTo(hashV1);
+        assertThat(fetched.path("tables")).hasSize(2);
+
+        var updatedArgs = new LinkedHashMap<String, Object>();
+        updatedArgs.put("id", "adjustable_orders");
+        updatedArgs.put("expectedContentHash", hashV1);
+        updatedArgs.put("description", "Refined orders");
+        updatedArgs.put("tables", List.of(Map.of(
+                "type", "spec", "name", "orders", "filter", "status = 'PAID'", "pk", List.of("id"))));
+        var updatedResp = callTool("source_update", updatedArgs, scopes, CLUSTER_A);
+        assertThat(isToolError(updatedResp)).as(updatedResp.body()).isFalse();
+        assertThat(updatedResp.body()).doesNotContain(SECRET_HOST, SECRET_PASSWORD, "config");
+        JsonNode updated = structured(updatedResp);
+        String hashV2 = updated.path("contentHash").asString();
+        assertThat(hashV2).isNotBlank().isNotEqualTo(hashV1);
+        assertThat(updated.path("description").asString()).isEqualTo("Refined orders");
+        assertThat(updated.path("tables").get(0).path("filter").asString()).isEqualTo("status = 'PAID'");
+
+        SourceResource stored = (SourceResource) artifacts.get("adjustable_orders").orElseThrow();
+        assertThat(stored.config()).containsEntry("password", SECRET_PASSWORD).containsEntry("host", SECRET_HOST);
+
+        var staleResp = callTool("source_update", Map.of(
+                "id", "adjustable_orders", "expectedContentHash", hashV1, "description", "Stale"),
+                scopes, CLUSTER_A);
+        assertThat(isToolError(staleResp)).isTrue();
+        assertThat(structured(staleResp).path("code").asString()).isEqualTo(SourceError.VERSION_CONFLICT.code());
+
+        var switchedArgs = new LinkedHashMap<String, Object>();
+        switchedArgs.put("id", "adjustable_orders");
+        switchedArgs.put("expectedContentHash", hashV2);
+        switchedArgs.put("profileId", "replica-mysql");
+        switchedArgs.put("description", null);
+        switchedArgs.put("tables", null);
+        var switchedResp = callTool("source_update", switchedArgs, scopes, CLUSTER_A);
+        assertThat(isToolError(switchedResp)).as(switchedResp.body()).isFalse();
+        JsonNode switched = structured(switchedResp);
+        assertThat(switched.path("profileId").asString()).isEqualTo("replica-mysql");
+        assertThat(switched.has("description")).isFalse();
+        assertThat(switched.has("tables")).isFalse();
+    }
+
+    @Test
+    void refusesInvalidHostedSourceReadAndUpdateInputs() {
+        var directAccess = application.getBean(HostedMcpAccess.class);
+        var writeReq = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user-a", "org-a", CLUSTER_A, "call-src-val",
+                java.util.Set.of("workload:read", "workload:write"), clock.instant().plusSeconds(20));
+        var readReq = new HostedMcpCredentialVerifier.VerifiedRequest(
+                "user-a", "org-a", CLUSTER_A, "call-src-read",
+                java.util.Set.of("workload:read"), clock.instant().plusSeconds(20));
+
+        assertRefused(directAccess, readReq, io.tapstate.control.core.ControlOperations.SOURCE_GET,
+                Map.of("id", "missing_src"), SourceError.NOT_FOUND);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
+                Map.of("id", "missing_src", "expectedContentHash", "abc"), SourceError.NOT_FOUND);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
+                Map.of("id", "s", "expectedContentHash", "abc", "mode", "cdc"),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "s", "profileId", "pilot-mysql", "tables", "not-a-list"),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "s", "profileId", "pilot-mysql", "tables", List.of("bad-item")),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "s", "profileId", "pilot-mysql",
+                        "tables", List.of(Map.of("type", "spec", "name", "orders", "pk", "id"))),
+                ControlError.MALFORMED_REQUEST);
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_CREATE,
+                Map.of("id", "s", "profileId", "pilot-mysql",
+                        "tables", List.of(Map.of("type", "spec", "name", "orders", "pk", List.of(" ")))),
+                ControlError.MALFORMED_REQUEST);
+
+        artifacts.seed(new SourceResource("cdc_existing", null, "mysql",
+                Map.of("host", SECRET_HOST, "port", 3306, "database", "orders",
+                        "username", "pilot", "password", SECRET_PASSWORD),
+                io.tapstate.core.model.SourceMode.CDC, null, null, null, Map.of()));
+        String cdcHash = CanonicalHash.of(artifacts.get("cdc_existing").orElseThrow());
+        assertRefused(directAccess, writeReq, io.tapstate.control.core.ControlOperations.SOURCE_UPDATE,
+                Map.of("id", "cdc_existing", "expectedContentHash", cdcHash, "description", "blocked"),
+                ControlError.MALFORMED_REQUEST);
+    }
+
     private static void assertRefused(HostedMcpAccess access, HostedMcpCredentialVerifier.VerifiedRequest request,
             io.tapstate.control.core.Operation operation, Map<String, Object> args,
             io.tapstate.core.common.TapstateErrorCode expectedCode) {
@@ -687,7 +791,13 @@ class HostedMcpAuthoringTest {
                             "mysql",
                             Map.of("host", SECRET_HOST, "port", "3306", "database", "orders",
                                     "username", "pilot", "password", SECRET_PASSWORD),
-                            "Pilot MySQL database")));
+                            "Pilot MySQL database"),
+                    new HostedMcpSourceProfile(
+                            "replica-mysql",
+                            "mysql",
+                            Map.of("host", SECRET_HOST, "port", "3307", "database", "orders_ro",
+                                    "username", "pilot", "password", SECRET_PASSWORD),
+                            "Replica MySQL database")));
             return new HostedMcpOperations(sources, pipelines, draftService, auditGate, profiles,
                     clock, JsonMapper.builder().build(), () -> beforeWriteHook.get().run());
         }

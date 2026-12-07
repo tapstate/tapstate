@@ -27,8 +27,10 @@ final class HostedMcpTools {
 
     private static final List<Operation> OPERATIONS = List.of(
             ControlOperations.SOURCE_LIST,
+            ControlOperations.SOURCE_GET,
             SOURCE_PROFILE_LIST,
             ControlOperations.SOURCE_CREATE,
+            ControlOperations.SOURCE_UPDATE,
             ControlOperations.PIPELINE_LIST,
             ControlOperations.PIPELINE_GET,
             ControlOperations.PIPELINE_DRAFT_LIST,
@@ -39,12 +41,45 @@ final class HostedMcpTools {
             ControlOperations.PIPELINE_DRAFT_PUBLISH);
 
     private static final System.Logger LOG = System.getLogger(HostedMcpTools.class.getName());
+    private static final String TYPE = "type";
     private static final String TYPE_STRING = "string";
     private static final String TYPE_OBJECT = "object";
     private static final String DESCRIPTION = "description";
     private static final String PIPELINE_ID = "pipelineId";
     private static final String REVISION = "revision";
+    private static final String TABLES = "tables";
     private static final String PIPELINE_DRAFT_ID_DESC = "Pipeline draft identifier";
+    private static final Map<Operation, String> DESCRIPTIONS = Map.of(
+            ControlOperations.SOURCE_GET,
+            "Read one Source's connector, mode, optional description, table selectors, and contentHash "
+                    + "without disclosing connection settings or credentials.",
+            ControlOperations.SOURCE_CREATE,
+            "Create one snapshot Source from an operator-configured Cluster connection profile, optionally "
+                    + "declaring table selectors and a description. Requires workload:write. Rejects CDC mode "
+                    + "and custom connection settings; duplicate IDs preserve the existing Source.",
+            ControlOperations.SOURCE_UPDATE,
+            "Update an existing snapshot Source's table selectors, description, or operator-configured "
+                    + "connection profile using expectedContentHash optimistic concurrency control without "
+                    + "disclosing or accepting raw connection credentials. Requires workload:write.",
+            ControlOperations.PIPELINE_GET,
+            "Read one applied Pipeline's content hash, referenced Source summaries, and lifecycle state "
+                    + "without disclosing Source credentials.",
+            ControlOperations.PIPELINE_DRAFT_GET,
+            "Read one editable Pipeline draft, including its current revision, mode, graph or wizard "
+                    + "definition, and publication markers.",
+            ControlOperations.PIPELINE_DRAFT_CREATE,
+            "Create one editable Pipeline draft (DAG or Wizard) without publishing or starting execution. "
+                    + "Requires workload:write. Duplicate IDs preserve any existing draft or Pipeline.",
+            ControlOperations.PIPELINE_DRAFT_REPLACE,
+            "Edit an existing Pipeline draft using its expectedRevision precondition. Requires workload:write. "
+                    + "Refuses stale revisions with a conflict so concurrent Web Console edits are preserved.",
+            ControlOperations.PIPELINE_DRAFT_PREVIEW,
+            "Compile and validate one saved Pipeline draft revision into canonical tapstate/v1 DSL "
+                    + "without mutating state or contacting connectors.",
+            ControlOperations.PIPELINE_DRAFT_PUBLISH,
+            "Atomically publish a reviewed Pipeline draft revision as a new stopped Pipeline. "
+                    + "Requires workload:write. Refuses republishing over an existing Pipeline and never starts "
+                    + "execution or contacts connectors.");
     private final HostedMcpAccess access;
 
     HostedMcpTools(HostedMcpAccess access) {
@@ -113,37 +148,7 @@ final class HostedMcpTools {
     }
 
     private static String description(Operation operation) {
-        if (operation == ControlOperations.SOURCE_CREATE) {
-            return "Create one snapshot Source from an operator-configured Cluster connection profile. "
-                    + "Requires workload:write. Rejects CDC mode and custom connection settings; duplicate IDs "
-                    + "preserve the existing Source.";
-        }
-        if (operation == ControlOperations.PIPELINE_GET) {
-            return "Read one applied Pipeline's content hash, referenced Source summaries, and lifecycle state "
-                    + "without disclosing Source credentials.";
-        }
-        if (operation == ControlOperations.PIPELINE_DRAFT_GET) {
-            return "Read one editable Pipeline draft, including its current revision, mode, graph or wizard "
-                    + "definition, and publication markers.";
-        }
-        if (operation == ControlOperations.PIPELINE_DRAFT_CREATE) {
-            return "Create one editable Pipeline draft (DAG or Wizard) without publishing or starting execution. "
-                    + "Requires workload:write. Duplicate IDs preserve any existing draft or Pipeline.";
-        }
-        if (operation == ControlOperations.PIPELINE_DRAFT_REPLACE) {
-            return "Edit an existing Pipeline draft using its expectedRevision precondition. Requires workload:write. "
-                    + "Refuses stale revisions with a conflict so concurrent Web Console edits are preserved.";
-        }
-        if (operation == ControlOperations.PIPELINE_DRAFT_PREVIEW) {
-            return "Compile and validate one saved Pipeline draft revision into canonical tapstate/v1 DSL "
-                    + "without mutating state or contacting connectors.";
-        }
-        if (operation == ControlOperations.PIPELINE_DRAFT_PUBLISH) {
-            return "Atomically publish a reviewed Pipeline draft revision as a new stopped Pipeline. "
-                    + "Requires workload:write. Refuses republishing over an existing Pipeline and never starts "
-                    + "execution or contacts connectors.";
-        }
-        return operation.description();
+        return DESCRIPTIONS.getOrDefault(operation, operation.description());
     }
 
     private static Map<String, Object> inputSchema(Operation operation) {
@@ -155,16 +160,14 @@ final class HostedMcpTools {
         if (operation == SOURCE_PROFILE_LIST) {
             return object(List.of(), Map.of(), false);
         }
+        if (operation == ControlOperations.SOURCE_GET) {
+            return object(List.of("id"), Map.of("id", string("Source artifact identifier")), false);
+        }
         if (operation == ControlOperations.SOURCE_CREATE) {
-            Map<String, Object> props = new LinkedHashMap<>();
-            props.put("id", string("New Source artifact identifier"));
-            props.put("profileId", string("Operator-configured Cluster connection profile identifier"));
-            props.put("mode", Map.of(
-                    "type", TYPE_STRING,
-                    "enum", List.of("snapshot"),
-                    DESCRIPTION, "Source ingestion mode; hosted creation supports snapshot only"));
-            props.put(DESCRIPTION, string("Optional free-text Source description"));
-            return object(List.of("id", "profileId"), props, false);
+            return sourceCreateSchema();
+        }
+        if (operation == ControlOperations.SOURCE_UPDATE) {
+            return sourceUpdateSchema();
         }
         if (operation == ControlOperations.PIPELINE_GET) {
             return object(List.of("id"), Map.of("id", string("Applied Pipeline identifier")), false);
@@ -172,11 +175,9 @@ final class HostedMcpTools {
         if (operation == ControlOperations.PIPELINE_DRAFT_GET) {
             return object(List.of(PIPELINE_ID), Map.of(PIPELINE_ID, string(PIPELINE_DRAFT_ID_DESC)), false);
         }
-        if (operation == ControlOperations.PIPELINE_DRAFT_CREATE) {
-            return draftSchema(false);
-        }
-        if (operation == ControlOperations.PIPELINE_DRAFT_REPLACE) {
-            return draftSchema(true);
+        if (operation == ControlOperations.PIPELINE_DRAFT_CREATE
+                || operation == ControlOperations.PIPELINE_DRAFT_REPLACE) {
+            return draftSchema(operation == ControlOperations.PIPELINE_DRAFT_REPLACE);
         }
         if (operation == ControlOperations.PIPELINE_DRAFT_PREVIEW) {
             Map<String, Object> props = new LinkedHashMap<>();
@@ -185,12 +186,54 @@ final class HostedMcpTools {
             return object(List.of(PIPELINE_ID, REVISION), props, false);
         }
         if (operation == ControlOperations.PIPELINE_DRAFT_PUBLISH) {
-            Map<String, Object> props = new LinkedHashMap<>();
-            props.put(PIPELINE_ID, string(PIPELINE_DRAFT_ID_DESC));
-            props.put(REVISION, positiveInteger("Reviewed draft revision to publish"));
-            return object(List.of(PIPELINE_ID, REVISION), props, false);
+            return draftPublishSchema();
         }
         throw new IllegalStateException("No input schema for hosted operation: " + operation.id());
+    }
+
+    private static Map<String, Object> sourceCreateSchema() {
+        Map<String, Object> props = new LinkedHashMap<>();
+        props.put("id", string("New Source artifact identifier"));
+        props.put("profileId", string("Operator-configured Cluster connection profile identifier"));
+        props.put("mode", Map.of(
+                TYPE, TYPE_STRING,
+                "enum", List.of("snapshot"),
+                DESCRIPTION, "Source ingestion mode; hosted creation supports snapshot only"));
+        props.put(DESCRIPTION, nullableString("Optional free-text Source description"));
+        props.put(TABLES, sourceTablesSchema("Optional table selector array (literal, regex, or spec entries)"));
+        return object(List.of("id", "profileId"), props, false);
+    }
+
+    private static Map<String, Object> sourceUpdateSchema() {
+        Map<String, Object> props = new LinkedHashMap<>();
+        props.put("id", string("Existing Source artifact identifier"));
+        props.put("expectedContentHash", string("Current Source contentHash from source_get or source_create"));
+        props.put("profileId", nullableString(
+                "Optional operator-configured connection profile identifier; omit to keep existing connection"));
+        props.put("mode", Map.of(
+                TYPE, TYPE_STRING,
+                "enum", List.of("snapshot"),
+                DESCRIPTION, "Source ingestion mode; hosted updates support snapshot only"));
+        props.put(DESCRIPTION, nullableString(
+                "Optional free-text Source description; pass null to clear or omit to keep unchanged"));
+        props.put(TABLES, sourceTablesSchema(
+                "Optional table selector array (literal, regex, or spec entries); pass null to clear or omit to keep"));
+        return object(List.of("id", "expectedContentHash"), props, false);
+    }
+
+    private static Map<String, Object> sourceTablesSchema(String description) {
+        return Map.of(
+                "oneOf", List.of(
+                        Map.of(TYPE, "array", "items", Map.of(TYPE, TYPE_OBJECT)),
+                        Map.of(TYPE, "null")),
+                DESCRIPTION, description);
+    }
+
+    private static Map<String, Object> draftPublishSchema() {
+        Map<String, Object> props = new LinkedHashMap<>();
+        props.put(PIPELINE_ID, string(PIPELINE_DRAFT_ID_DESC));
+        props.put(REVISION, positiveInteger("Reviewed draft revision to publish"));
+        return object(List.of(PIPELINE_ID, REVISION), props, false);
     }
 
     private static Map<String, Object> draftSchema(boolean requireExpectedRevision) {
@@ -201,21 +244,21 @@ final class HostedMcpTools {
                     "Last read draft revision; write is refused if the draft has moved on"));
         }
         props.put("schemaVersion", Map.of(
-                "type", "integer",
+                TYPE, "integer",
                 "minimum", 1,
                 "maximum", 1,
                 DESCRIPTION, "Draft schema version (defaults to 1)"));
         props.put("mode", Map.of(
-                "type", TYPE_STRING,
+                TYPE, TYPE_STRING,
                 "enum", List.of("dag", "wizard"),
                 DESCRIPTION, "Authoring mode matching the Console builder"));
         props.put("name", nullableString("Optional display name"));
         props.put(DESCRIPTION, nullableString("Optional free-text description"));
         props.put("graph", Map.of(
-                "type", TYPE_OBJECT,
+                TYPE, TYPE_OBJECT,
                 DESCRIPTION, "DAG authoring payload (required when mode is dag, omitted when wizard)"));
         props.put("wizard", Map.of(
-                "type", TYPE_OBJECT,
+                TYPE, TYPE_OBJECT,
                 DESCRIPTION, "Wizard authoring payload (required when mode is wizard, omitted when dag)"));
         props.put("baseArtifactHash", nullableString("Optional base applied Pipeline content hash"));
         List<String> required = requireExpectedRevision
@@ -227,7 +270,7 @@ final class HostedMcpTools {
     private static Map<String, Object> object(
             List<String> required, Map<String, Object> properties, boolean additionalProperties) {
         Map<String, Object> schema = new LinkedHashMap<>();
-        schema.put("type", TYPE_OBJECT);
+        schema.put(TYPE, TYPE_OBJECT);
         schema.put("properties", properties);
         schema.put("additionalProperties", additionalProperties);
         if (!required.isEmpty()) {
@@ -237,14 +280,14 @@ final class HostedMcpTools {
     }
 
     private static Map<String, Object> string(String description) {
-        return Map.of("type", TYPE_STRING, "minLength", 1, DESCRIPTION, description);
+        return Map.of(TYPE, TYPE_STRING, "minLength", 1, DESCRIPTION, description);
     }
 
     private static Map<String, Object> nullableString(String description) {
-        return Map.of("oneOf", List.of(string(description), Map.of("type", "null")));
+        return Map.of("oneOf", List.of(string(description), Map.of(TYPE, "null")));
     }
 
     private static Map<String, Object> positiveInteger(String description) {
-        return Map.of("type", "integer", "minimum", 1, DESCRIPTION, description);
+        return Map.of(TYPE, "integer", "minimum", 1, DESCRIPTION, description);
     }
 }
