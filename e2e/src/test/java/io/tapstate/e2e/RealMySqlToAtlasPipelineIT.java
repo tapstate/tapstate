@@ -59,6 +59,13 @@ class RealMySqlToAtlasPipelineIT {
         ExplicitTargetKeyIT.verifyNestedOrders(database, inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database));
     }
 
+    @Test
+    void stoppedNestSwitchesOneAtlasTargetToTheCompoundKeyAfterRepair() throws Exception {
+        String database = "ts_switch_" + UUID.randomUUID().toString().replace("-", "");
+        String targetUri = inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database);
+        ExplicitTargetKeyIT.verifySharedNestMatchChange(database, targetUri);
+    }
+
     @ParameterizedTest(name = "{0}/REAL_PROCESS")
     @EnumSource(AtlasRuntime.Mode.class)
     void mysqlSnapshotAndChangesReachAtlasAcrossAWholeJvmRestart(AtlasRuntime.Mode mode) throws Exception {

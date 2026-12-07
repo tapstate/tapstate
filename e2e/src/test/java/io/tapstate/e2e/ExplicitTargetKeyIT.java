@@ -530,6 +530,10 @@ class ExplicitTargetKeyIT {
         verifyNestedOrders(database, targetUri, false, false, NestSelection.EXPLICIT, false);
     }
 
+    static void verifySharedNestMatchChange(String database, String targetUri) throws Exception {
+        verifyNestedOrders(database, targetUri, true, true, NestSelection.EXPLICIT, false);
+    }
+
     @ParameterizedTest
     @CsvSource({"false,false,false", "true,false,false", "true,true,false", "false,true,true", "true,true,true"})
     void nestedProjectionRetractsAndReentersByItsLastVisibleKey(boolean shared, boolean inferredPeer,
@@ -767,6 +771,17 @@ class ExplicitTargetKeyIT {
                 }
             } else {
                 resumeNestedOrders(control, storage, workspace, rows, peer, projected, shared, number);
+            }
+            if (projected && shared && selection == NestSelection.EXPLICIT) {
+                // A stale ID writer could find the same rows. Verify the peer adopted the business key as well.
+                try (var cache = MongoClients.create(storage.cacheUri())) {
+                    var receipts = cache.getDatabase(storage.cacheDatabase()).getCollection("sink_preparations");
+                    var inputs = receipts.find(new Document("_id.scope.pipelineId", PIPELINE).append("phase", "READY"))
+                            .map(row -> row.get("input", Document.class).getList("matchFields", String.class))
+                            .into(new ArrayList<>());
+                    assertThat(inputs).hasSize(2);
+                    assertThat(inputs.getFirst()).hasSize(2).isEqualTo(inputs.getLast());
+                }
             }
         }
     }
