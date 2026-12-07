@@ -17,7 +17,7 @@ import java.util.stream.Stream;
 final class StoppedKeyPairs implements AutoCloseable {
     record Identity(String node, String table, List<String> key, List<String> conflicts) {}
 
-    static final ValidationValues.Limits LIMITS = new ValidationValues.Limits(64 * 1024, 8192, 32);
+    static final ValidationValues.Limits LIMITS = new ValidationValues.Limits(64L * 1024, 8192, 32);
     private final String pipeline;
     private final Identity target;
     private final ValidationKeyBinding original;

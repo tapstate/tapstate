@@ -1,4 +1,11 @@
 [
+  {"module": "app", "class": "io.tapstate.app.PipelineDirectPreparationIT", "method": "stoppedSnapshotSwitchVerifiesBothPrivateReadersBeforePublishing"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSinkPreparationStoreIT", "method": "aRejectedSecondMatchSelectionRollsBackTheWholeRosterBeforeRetry"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSinkPreparationStoreIT", "method": "matchingFieldsAreCheckedAcrossTheWholeRosterBeforeChangingAnyReceipt"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSinkPreparationStoreIT", "method": "stoppedBatchPreservesUnusedDefaultsAndExplicitOverridesAcrossReopen"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSinkPreparationStoreIT", "method": "stoppedBatchChecksBothPhysicalReceiptsAndNoticesALostModelBody"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSinkPreparationStoreIT", "method": "stoppedBatchReservesTheSelectedFieldsInTheLastReadyReceiptBeforeDelivery"},
+  {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "droppingMatchFieldsRequiresACompletedReplacementEvenAcrossRepeatedResets"},
   {"module": "e2e", "class": "io.tapstate.app.AStorageTestExplainsItsOriginalFailureIT", "method": "authenticationAndPermissionsHaveDifferentEvidenceForTheSameSetup"},
   {"module": "e2e", "class": "io.tapstate.e2e.AuthoringRequiresItsOriginalGlobalScopeIT"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCacheDerivedSchemaStoreIT", "method": "sharedDraftCalculationsAdmitOneWorkerAndFenceExpiredAttempts"},

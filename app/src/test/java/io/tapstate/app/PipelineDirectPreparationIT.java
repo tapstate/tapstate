@@ -1012,8 +1012,15 @@ class PipelineDirectPreparationIT {
             assertThat(f.cacheDatabase.getCollection("snapshot_orders").find().first().getLong("order")).isZero();
         });
     }
-    @ParameterizedTest @ValueSource(booleans = {false, true})
-    void stoppedPrivateSwitchWaitsForBothReadersAndAllocatesTheirWindowsTogether(boolean snapshot) {
+    @Test void stoppedSnapshotSwitchVerifiesBothPrivateReadersBeforePublishing() {
+        stoppedPrivateSwitchWaitsForBothReadersAndAllocatesTheirWindowsTogether(true);
+    }
+
+    @Test void stoppedCdcOnlySwitchVerifiesBothPrivateReadersBeforePublishing() {
+        stoppedPrivateSwitchWaitsForBothReadersAndAllocatesTheirWindowsTogether(false);
+    }
+
+    private void stoppedPrivateSwitchWaitsForBothReadersAndAllocatesTheirWindowsTogether(boolean snapshot) {
         withFixture(f -> {
             var peer = source("peer", "second", null);
             var parser = new io.tapstate.core.dsl.DslParser();
