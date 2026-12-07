@@ -114,11 +114,21 @@ class UpgradeFromPublishedImageIT {
         try (var mongo = NetworkedMongo.start();
                 var client = MongoClients.create(mongo.uriForThisHost(database))) {
             var store = client.getDatabase(database);
-            var example = new Example("legacy");
+            Path data = Files.createDirectory(workspace.resolve("legacy-source"));
             try (var release = PublishedImageServer.start(
                     LEGACY_IMAGE, mongo.network(), mongo.uriForContainers(database), connector, workspace)) {
                 release.bootstrapFirstAdmin(USER, PASSWORD);
-                example.driveThrough(login(release));
+                var control = login(release);
+                control.apply(Map.of("legacy.tap.yml", """
+                        version: tapstate/v1
+                        kind: source
+                        id: legacy_file
+                        connector: e2e_file
+                        config: { uri: "%s" }
+                        mode: cdc
+                        tables: [orders]
+                        """.formatted(data)));
+                assertThat(control.artifact("legacy_file")).isPresent();
                 release.stopGracefully();
             }
             assertThat(new SystemMetaStore(store).installedVersion()).isEmpty();
