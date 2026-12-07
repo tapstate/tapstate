@@ -9,6 +9,7 @@ import io.tapstate.spi.store.DirectChannelProgress;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Opens asynchronous private readers at a verified stopped cut before allocating successor windows.
@@ -45,7 +46,7 @@ public final class RetainedDirectCaptures implements AutoCloseable {
             if (readers.putIfAbsent(config.node().nodeId(), reader) != null) throw abort(state);
         }
         try {
-            reader.subscription = Objects.requireNonNull(port.cdc(config, reader.start, reader));
+            reader.subscription.set(Objects.requireNonNull(port.cdc(config, reader.start, reader)));
         } catch (RuntimeException | Error error) {
             abort(state);
             throw error;
@@ -177,7 +178,7 @@ public final class RetainedDirectCaptures implements AutoCloseable {
         final CapturePort port;
         final DirectChannelProgress state;
         final CaptureStart.Resume start;
-        volatile Subscription subscription;
+        final AtomicReference<Subscription> subscription = new AtomicReference<>();
         CaptureStartedListener target;
         boolean anchored;
         boolean positioned;
@@ -238,7 +239,7 @@ public final class RetainedDirectCaptures implements AutoCloseable {
         @Override public void onAcknowledged(SourcePosition position) { target.onAcknowledged(position); }
         @Override public void onAcknowledgeFailed(Throwable error) { target.onAcknowledgeFailed(error); }
         @Override public void acknowledge(SourcePosition position) {
-            var source = subscription;
+            var source = subscription.get();
             if (released && source != null) source.acknowledge(position);
         }
 
@@ -246,9 +247,10 @@ public final class RetainedDirectCaptures implements AutoCloseable {
             synchronized (RetainedDirectCaptures.this) {
                 if (!released) abort(state);
             }
-            if (subscription != null) {
-                subscription.close();
-                subscription = null;
+            var source = subscription.get();
+            if (source != null) {
+                source.close();
+                subscription.set(null);
             }
         }
     }
