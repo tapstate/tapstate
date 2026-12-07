@@ -602,6 +602,86 @@ class BoundedPipelinePreviewExecutorTest {
         }
     }
 
+    @Test
+    void previewsAggregateFollowedByMapAndUnwindAndRefusesDownstreamFilter() throws Exception {
+        HazelcastInstance member = member("preview-aggregate-unwind");
+        InMemoryStorePort store = new InMemoryStorePort();
+        store.artifacts().save(new io.tapstate.core.model.SourceResource("orders_src", null, "mysql", Map.of("host", "h"),
+                io.tapstate.core.model.SourceMode.CDC, List.of(io.tapstate.core.model.TableRef.literal("orders")),
+                null, null));
+        store.artifacts().save(new io.tapstate.core.model.SourceResource("sales_dest", null, "mongodb", Map.of("uri", "m"),
+                null, null, null, null));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("orders_src", "mysql", 1L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders", List.of(
+                        new io.tapstate.spi.store.SourceField("id", "bigint", io.tapstate.core.common.TapstateType.INT64),
+                        new io.tapstate.spi.store.SourceField("region", "varchar", io.tapstate.core.common.TapstateType.STRING)),
+                        List.of("id"), List.of())))));
+        Step aggregate = Step.inline("by_region", FromClause.list(FromRef.literal("orders_src.orders")),
+                new TransformBody.Aggregate(List.of("id"), null, Map.of("region", "$region"),
+                        Map.of("order_count", io.tapstate.core.model.RollupField.of(
+                                io.tapstate.core.model.RollupFunction.COUNT, Boolean.TRUE, null, null, null))), null);
+        Step withTags = Step.inline("with_tags", FromClause.list(FromRef.literal("by_region")),
+                new TransformBody.MapProjection(Map.of(
+                        "tags", io.tapstate.core.model.FieldRule.computed("['tier1', 'tier2']"))), null);
+        Step expanded = Step.inline("expanded", FromClause.list(FromRef.literal("with_tags")),
+                new TransformBody.Unwind("tags", "tag_idx", Boolean.FALSE, null, null), null);
+        ServeBlock.Inline serve = new ServeBlock.Inline("target", FromRef.literal("expanded"),
+                List.of(new SyncElement("sales_tags", "sales_dest", WriteMode.UPSERT, null, null,
+                        io.tapstate.core.model.OnFullLoad.CLEAR)), null, null);
+        PipelineResource pipeline = new PipelineResource(".preview_agg_unwind", null,
+                List.of(SourceRef.spec("orders_src", true)), List.of(aggregate, withTags, expanded),
+                null, serve, null, null);
+
+        Step having = Step.inline("having", FromClause.list(FromRef.literal("by_region")),
+                new TransformBody.Filter("after.order_count > 1"), null);
+        ServeBlock.Inline filteredServe = new ServeBlock.Inline("target", FromRef.literal("having"),
+                List.of(new SyncElement("sales_filtered", "sales_dest", WriteMode.UPSERT, null, null,
+                        io.tapstate.core.model.OnFullLoad.CLEAR)), null, null);
+        PipelineResource filteredPipeline = new PipelineResource(".preview_agg_filter", null,
+                List.of(SourceRef.spec("orders_src", true)), List.of(aggregate, having),
+                null, filteredServe, null, null);
+
+        String sampleMap = "preview.samples." + UUID.randomUUID();
+        String resultMap = "preview.results." + UUID.randomUUID();
+        try {
+            List<Envelope> sampleRows = List.of(
+                    Envelope.read(1L, "orders", Map.of("id", 1L, "region", "EU"), Map.of())
+                            .withOrder(new io.tapstate.core.event.SourceOrder(0, 0)),
+                    Envelope.read(2L, "orders", Map.of("id", 2L, "region", "EU"), Map.of())
+                            .withOrder(new io.tapstate.core.event.SourceOrder(0, 1)));
+            member.<String, io.tapstate.runtime.engine.FiniteEnvelopeSourceProcessor.Sample>getMap(sampleMap)
+                    .put("orders_src", new io.tapstate.runtime.engine.FiniteEnvelopeSourceProcessor.Sample(sampleRows));
+
+            StoreBackedDagSource dagSource = new StoreBackedDagSource(store, NestSettings.defaults(), store.artifacts());
+            assertThatThrownBy(() -> dagSource.previewDag(
+                    filteredPipeline, sampleMap, resultMap, null, "preview-agg-filter-exec"))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(ActuationError.PREVIEW_REFUSED);
+                        assertThat(String.valueOf(error.args().get("reason"))).contains("having", "by_region");
+                    });
+
+            var dag = dagSource.previewDag(pipeline, sampleMap, resultMap, null, "preview-agg-unwind-exec");
+            member.getJet().newJob(dag).join();
+
+            Map<String, String> materialized = member.getMap(resultMap);
+            assertThat(materialized).hasSize(2);
+            assertThat(PreviewDocumentStorage.decode(materialized.get("by_region:[\"EU\",0]")))
+                    .containsEntry("region", "EU")
+                    .containsEntry("order_count", 2L)
+                    .containsEntry("tags", "tier1")
+                    .containsEntry("tag_idx", 0L);
+            assertThat(PreviewDocumentStorage.decode(materialized.get("by_region:[\"EU\",1]")))
+                    .containsEntry("region", "EU")
+                    .containsEntry("order_count", 2L)
+                    .containsEntry("tags", "tier2")
+                    .containsEntry("tag_idx", 1L);
+        } finally {
+            member.getMap(sampleMap).destroy();
+            member.getMap(resultMap).destroy();
+            member.shutdown();
+        }
+    }
+
     private static BoundedPipelinePreviewExecutor executor(HazelcastInstance member) {
         return new BoundedPipelinePreviewExecutor(unusedStore(), (ConnectorProvisioner) connectorId -> null,
                 member, NestSettings.defaults(), java.time.Clock.systemUTC());

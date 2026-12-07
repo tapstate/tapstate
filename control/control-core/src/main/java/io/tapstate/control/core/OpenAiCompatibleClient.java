@@ -344,6 +344,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                     + "Preserve config.map.softDelete exactly when present, including when fields is empty, unless the user asks to change or remove it. Use no leading or trailing whitespace for a new marker name. Remove the property to clear the soft-delete marker. "
                     + "For a union transform, config.union.from is an array of additional source-qualified table references such as sourceId.table. Use only tables in the supplied schema inventory and do not repeat an input already present in currentWizard. "
                     + "For a root-table row filter, add a filter step to root.transforms with a valid expression using the named field and value. "
+                    + "For an aggregate transform on a configured destination, preserve destinationOnFullLoad when already clear or fail; never set destinationOnFullLoad to clear without the user's explicit choice; if the destination is configured without clear or fail and the user did not specify a full-load policy, ask whether to clear or fail on full load before proposing. "
                     + "Use only the supplied PostgreSQL and MySQL source/table/field inventory. Never invent a missing field, value, table, or destination. "
                     + "If a necessary detail is missing, ask only for that detail instead of proposing a guess. "
                     + "Do not answer a concrete edit request with instructions for editing manually.";
@@ -422,13 +423,17 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                 "operator", Map.of(JSON_TYPE, JSON_STRING, "enum", List.of("="))), List.of("childKey", WIZARD_PARENT_KEY));
         Map<String, Object> relation = relationSchema(string, schemaArray(string), schemaArray(condition),
                 schemaArray(transform), 0);
-        return schemaObject(Map.of(
-                "root", root,
-                "relations", schemaArray(relation),
-                WIZARD_TRANSFORMS, schemaArray(transform),
-                "destinationSourceId", string,
-                "destinationTable", string,
-                "destinationWriteMode", string),
+        Map<String, Object> wizardProperties = new java.util.LinkedHashMap<>();
+        wizardProperties.put("root", root);
+        wizardProperties.put("relations", schemaArray(relation));
+        wizardProperties.put(WIZARD_TRANSFORMS, schemaArray(transform));
+        wizardProperties.put("destinationSourceId", string);
+        wizardProperties.put("destinationTable", string);
+        wizardProperties.put("destinationWriteMode", string);
+        wizardProperties.put("destinationOnFullLoad", Map.of(JSON_TYPE, JSON_STRING,
+                "enum", List.of("append", "clear", "fail"),
+                JSON_DESCRIPTION, "Optional destination full-load policy. Omit to preserve the existing policy; never set clear unless explicitly requested by the user."));
+        return schemaObject(wizardProperties,
                 List.of("root", "relations", WIZARD_TRANSFORMS, "destinationSourceId", "destinationTable", "destinationWriteMode"));
     }
 

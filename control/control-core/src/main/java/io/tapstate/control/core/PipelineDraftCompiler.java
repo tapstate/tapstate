@@ -41,6 +41,11 @@ public final class PipelineDraftCompiler {
     private static final DslParser ROLLUP_READER = new DslParser();
     private static final String TRANSFORM_UNION = "union";
     private static final String TRANSFORM_AGGREGATE = "aggregate";
+    private static final String FIELD_SOURCE_ID = "sourceId";
+    private static final String FIELD_DESTINATION_ID = "destinationId";
+    private static final String FIELD_SOURCE = "source";
+    private static final String FIELD_TABLE = "table";
+    private static final String FIELD_DESTINATION_TABLE = "destinationTable";
     private static final int MAX_GRAPH_NODES = 512;
     private static final int MAX_GRAPH_EDGES = 2048;
     private static final int MAX_GRAPH_DEPTH = 128;
@@ -85,41 +90,43 @@ public final class PipelineDraftCompiler {
         addUnionSources(wizard.transforms(), unionSources);
         var bindings = sourceBindings(inputSources, unionSources, wizard.sourceNodeConfigs(), Map.of());
 
-        LinkedHashMap<String, FromRef> aliases = new LinkedHashMap<>();
-        List<Step> steps = new ArrayList<>();
-        Map<String, String> outputAliases = new LinkedHashMap<>();
-        outputAliases.put(root.id(), compileBranch(root.id(), bindings.get(root.id()).binding() + "." + root.table(),
-                root.preTransforms(), aliases, steps, currentInputs));
+        WizardBranches branches = new WizardBranches(
+                new LinkedHashMap<>(), new ArrayList<>(), new LinkedHashMap<>(), new LinkedHashMap<>());
+        branches.outputAliases().put(root.id(), compileBranch(
+                root.id(), bindings.get(root.id()).binding() + "." + root.table(),
+                root.preTransforms(), branches.aliases(), branches.steps(), currentInputs));
+        compileRelatedBranches(wizard, root, bindings, currentInputs, branches);
 
-        Map<String, List<PipelineDraft.Related>> children = new LinkedHashMap<>();
-        compileRelatedBranches(wizard, root, bindings, aliases, steps, outputAliases, currentInputs, children);
-
-        String previous = compileWizardAssembly(draft, wizard, root, aliases, steps, outputAliases, children);
-        previous = compileWizardTransforms(wizard.transforms(), previous, steps, currentInputs);
-        String outputInputTable = wizardOutputInputTable(wizard, steps, root.table());
+        String previous = compileWizardAssembly(draft, wizard, root, branches);
+        previous = compileWizardTransforms(wizard.transforms(), previous, branches.steps(), currentInputs);
+        String outputInputTable = wizardOutputInputTable(wizard, branches.steps(), branches.outputAliases(), root);
         ServeBlock serve = allowIncompleteOutput && isIncompleteWizardOutput(wizard.output())
                 ? null : compileWizardOutput(wizard.output(), previous, outputInputTable);
         return new PipelineResource(draft.pipelineId(), metadata(draft),
-                sourceRefs(bindings, unionSources), steps, null, serve, null, Map.of());
+                sourceRefs(bindings, unionSources), branches.steps(), null, serve, null, Map.of());
+    }
+
+    private record WizardBranches(
+            LinkedHashMap<String, FromRef> aliases,
+            List<Step> steps,
+            Map<String, String> outputAliases,
+            Map<String, List<PipelineDraft.Related>> children) {
     }
 
     private static void compileRelatedBranches(
             PipelineDraft.Wizard wizard,
             PipelineDraft.Root root,
             Map<String, SourceRef> bindings,
-            LinkedHashMap<String, FromRef> aliases,
-            List<Step> steps,
-            Map<String, String> outputAliases,
             Set<String> currentInputs,
-            Map<String, List<PipelineDraft.Related>> children) {
+            WizardBranches branches) {
         for (PipelineDraft.Related related : wizard.related()) {
             if (!related.parentId().equals(root.id()) && !containsRelated(wizard.related(), related.parentId())) {
                 throw new IllegalArgumentException("related table parent does not exist: " + related.parentId());
             }
-            children.computeIfAbsent(related.parentId(), ignored -> new ArrayList<>()).add(related);
-            outputAliases.put(related.id(), compileBranch(related.id(),
-                    bindings.get(related.id()).binding() + "." + related.table(), related.preTransforms(), aliases, steps,
-                    currentInputs));
+            branches.children().computeIfAbsent(related.parentId(), ignored -> new ArrayList<>()).add(related);
+            branches.outputAliases().put(related.id(), compileBranch(related.id(),
+                    bindings.get(related.id()).binding() + "." + related.table(), related.preTransforms(),
+                    branches.aliases(), branches.steps(), currentInputs));
         }
     }
 
@@ -127,21 +134,18 @@ public final class PipelineDraftCompiler {
             PipelineDraft draft,
             PipelineDraft.Wizard wizard,
             PipelineDraft.Root root,
-            LinkedHashMap<String, FromRef> aliases,
-            List<Step> steps,
-            Map<String, String> outputAliases,
-            Map<String, List<PipelineDraft.Related>> children) {
+            WizardBranches branches) {
         if (wizard.related().isEmpty()) {
-            return outputAliases.get(root.id());
+            return branches.outputAliases().get(root.id());
         }
         if (root.key().isEmpty()) {
             throw new IllegalArgumentException("wizard root requires a document key when relations exist");
         }
-        List<Embed> embeds = embedsFor(root.id(), children);
+        List<Embed> embeds = embedsFor(root.id(), branches.children());
         String nestId = draft.pipelineId() + "__nest";
         TransformBody.Nest nest = new TransformBody.Nest(null, null,
                 new NestRoot(root.id(), root.key(), null, null, embeds));
-        steps.add(new Step.Inline(nestId, FromClause.aliases(aliases), nest, Map.of()));
+        branches.steps().add(new Step.Inline(nestId, FromClause.aliases(branches.aliases()), nest, Map.of()));
         return nestId;
     }
 
@@ -160,11 +164,11 @@ public final class PipelineDraftCompiler {
     }
 
     private static String wizardOutputInputTable(
-            PipelineDraft.Wizard wizard, List<Step> steps, String rootTable) {
+            PipelineDraft.Wizard wizard, List<Step> steps, Map<String, String> outputAliases, PipelineDraft.Root root) {
         if (!wizard.related().isEmpty()) {
-            return rootTable;
+            return preservesRootRows(root.preTransforms()) ? root.table() : outputAliases.get(root.id());
         }
-        String outputInputTable = rootTable;
+        String outputInputTable = root.table();
         for (Step step : steps) {
             if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
                 outputInputTable = step.id();
@@ -173,21 +177,33 @@ public final class PipelineDraftCompiler {
         return outputInputTable;
     }
 
+    private static boolean preservesRootRows(List<PipelineDraft.Transform> preTransforms) {
+        for (PipelineDraft.Transform transform : preTransforms) {
+            if (isNoOpMap(transform)) {
+                continue;
+            }
+            if (!"map".equals(transform.type()) && !"filter".equals(transform.type())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static boolean isIncompleteWizardOutput(PipelineDraft.Output output) {
         return output == null
-                || firstText(output.config(), "sourceId", "destinationId", "source") == null
-                || firstText(output.config(), "table", "destinationTable") == null;
+                || firstText(output.config(), FIELD_SOURCE_ID, FIELD_DESTINATION_ID, FIELD_SOURCE) == null
+                || firstText(output.config(), FIELD_TABLE, FIELD_DESTINATION_TABLE) == null;
     }
 
     private static ServeBlock compileWizardOutput(PipelineDraft.Output output, String from, String inputTable) {
         if (output == null) {
             throw new IllegalArgumentException("wizard output is required for publication");
         }
-        if (!"atlas".equals(output.kind()) && !"source".equals(output.kind())) {
+        if (!"atlas".equals(output.kind()) && !FIELD_SOURCE.equals(output.kind())) {
             throw new IllegalArgumentException("unsupported wizard output: " + output.kind());
         }
-        String destinationId = firstText(output.config(), "sourceId", "destinationId", "source");
-        String destinationTable = firstText(output.config(), "table", "destinationTable");
+        String destinationId = firstText(output.config(), FIELD_SOURCE_ID, FIELD_DESTINATION_ID, FIELD_SOURCE);
+        String destinationTable = firstText(output.config(), FIELD_TABLE, FIELD_DESTINATION_TABLE);
         if (destinationId == null || destinationTable == null) {
             throw new IllegalArgumentException("wizard output requires sourceId and table");
         }
@@ -210,8 +226,8 @@ public final class PipelineDraftCompiler {
         if (syncId != null) {
             return syncId;
         }
-        return firstText(config, "sourceId", "destinationId", "source") + "_"
-                + firstText(config, "table", "destinationTable");
+        return firstText(config, FIELD_SOURCE_ID, FIELD_DESTINATION_ID, FIELD_SOURCE) + "_"
+                + firstText(config, FIELD_TABLE, FIELD_DESTINATION_TABLE);
     }
 
     /** The id a graph's view node publishes its view under: the one it names, or the node's own. */

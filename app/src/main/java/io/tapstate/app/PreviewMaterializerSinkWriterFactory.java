@@ -150,7 +150,9 @@ final class PreviewMaterializerSinkWriterFactory implements SupplierEx<SinkWrite
             }
             String prior = rows.get(nextKey);
             long oldBytes = jsonBytes(prior);
-            String document = PreviewDocumentStorage.encode(mergeRow(prior, event.after(), event.removed()));
+            // Aggregate streams emit complete group snapshots, so a recovered row replaces any prior failure marker.
+            String priorForMerge = allowNullKeyValues ? null : prior;
+            String document = PreviewDocumentStorage.encode(mergeRow(priorForMerge, event.after(), event.removed()));
             long newBytes = PreviewDocumentStorage.encodedSize(document);
             requireWithinLimit(newBytes, oldBytes);
             putBounded(nextKey, document, oldBytes, newBytes);
@@ -180,7 +182,7 @@ final class PreviewMaterializerSinkWriterFactory implements SupplierEx<SinkWrite
                 String prior, Map<String, Object> after, Set<String> removed) {
             Map<String, Object> merged = new LinkedHashMap<>();
             if (prior != null) {
-                PreviewDocumentStorage.decode(prior).forEach((key, value) -> merged.put((String) key, value));
+                merged.putAll(PreviewDocumentStorage.decode(prior));
             }
             merged.putAll(after);
             removed.forEach(merged::remove);

@@ -107,6 +107,37 @@ class AssistantWizardJsonTest {
         assertThat(AssistantWizardJson.writeTransforms(candidate)).containsExactly(Map.of(
                 "id", "sales-by-region", "type", "aggregate", "fields", aggregate));
     }
+
+    @Test void roundTripsAndPreservesDestinationOnFullLoadWithoutAutoClearing() {
+        Map<String, Object> baseWizard = Map.of(
+                "root", Map.of("id", "root", "sourceId", "orders", "table", "orders", "key", List.of("id"), "preTransforms", List.of()),
+                "related", List.of(),
+                "transforms", List.of(),
+                "output", Map.of("kind", "atlas", "config", Map.of(
+                        "sourceId", "target", "table", "view", "inputTable", "orders",
+                        "writeMode", "upsert", "onFullLoad", "fail")));
+
+        Map<String, Object> readView = AssistantWizardJson.view(baseWizard);
+        assertThat(readView).containsEntry("destinationOnFullLoad", "fail");
+        assertThatCode(() -> AssistantWizardJson.validateViewShape(readView)).doesNotThrowAnyException();
+        assertThat(AssistantWizardJson.wire(readView, baseWizard)).isEqualTo(baseWizard);
+
+        Map<String, Object> omittedPolicyView = new LinkedHashMap<>(readView);
+        omittedPolicyView.remove("destinationOnFullLoad");
+        assertThat(AssistantWizardJson.wire(omittedPolicyView, baseWizard)).isEqualTo(baseWizard);
+
+        Map<String, Object> explicitClearView = new LinkedHashMap<>(readView);
+        explicitClearView.put("destinationOnFullLoad", "clear");
+        Map<String, Object> clearedOutput = AssistantWizardJson.object(
+                AssistantWizardJson.object(AssistantWizardJson.wire(explicitClearView, baseWizard).get("output")).get("config"));
+        assertThat(clearedOutput).containsEntry("onFullLoad", "clear");
+
+        Map<String, Object> invalidPolicyView = new LinkedHashMap<>(readView);
+        invalidPolicyView.put("destinationOnFullLoad", "drop");
+        assertThatThrownBy(() -> AssistantWizardJson.validateViewShape(invalidPolicyView))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("destinationOnFullLoad");
+    }
     @Test void mapTransformsRoundTripLiteralRenameComputeAndDeleteValues() {
         Map<String, Object> wizard = Map.of("root", Map.of("id", "root", "sourceId", "orders", "table", "orders", "key", List.of("id"), "preTransforms", List.of()),
                 "related", List.of(),

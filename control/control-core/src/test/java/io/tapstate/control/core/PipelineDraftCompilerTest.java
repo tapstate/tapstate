@@ -444,6 +444,36 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void wizardRootAggregatePreTransformWithRelationsRenamesTheAssembledRootPreStepName() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Root originalRoot = template.wizard().root();
+        PipelineDraft.Transform rootAggregate = new PipelineDraft.Transform("agg_root", "aggregate", Map.of(
+                "key", List.of("id"),
+                "groupBy", Map.of("region", "$region"),
+                "fields", Map.of("order_count", Map.of("count", true))));
+        PipelineDraft.Root aggregatedRoot = new PipelineDraft.Root(
+                originalRoot.id(), originalRoot.sourceId(), originalRoot.table(),
+                List.of("region"), List.of(rootAggregate));
+        PipelineDraft.Related regionLookup = related(
+                "regions", originalRoot.id(), PipelineDraft.Shape.OBJECT, "region_info",
+                List.of("code"), List.of(new PipelineDraft.FieldPair("code", "region")));
+        PipelineDraft.Output output = new PipelineDraft.Output("source", Map.of(
+                "sourceId", "warehouse",
+                "table", "regional_sales_enriched",
+                "writeMode", "upsert",
+                "onFullLoad", "clear"));
+
+        PipelineResource compiled = compiler.compile(withWizard(
+                template, aggregatedRoot, List.of(regionLookup), List.of(), output));
+        ServeBlock.Inline serve = (ServeBlock.Inline) compiled.serve();
+        String rootPreStepId = originalRoot.id() + "__pre";
+
+        assertThat(TableRename.apply(rootPreStepId, serve.sync().getFirst().rename()))
+                .isEqualTo("regional_sales_enriched");
+        io.tapstate.core.dsl.AggregateStepRules.validate(List.of(compiled));
+    }
+
+    @Test
     void rejectsWizardSoftDeleteWhenTheMarkerIsAlsoDeclaredUnderFields() {
         PipelineDraft template = wizardDraft();
         assertCompileFails(withWizard(template, template.wizard().root(), List.of(),

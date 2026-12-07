@@ -592,28 +592,43 @@ class GroupStageTest {
         assertThat(store.first(k1, end, OrderedStateStore.End.HIGHEST))
                 .map(OrderedStateStore.Entry::key).contains(k3);
         assertThat(store.first(end, new byte[]{0x05}, OrderedStateStore.End.LOWEST)).isEmpty();
+        assertThat(store.first(end, k1, OrderedStateStore.End.LOWEST)).isEmpty();
 
         assertThat(store.scan(k1, end, null, 2))
                 .extracting(OrderedStateStore.Entry::key).containsExactly(k1, k2);
         assertThat(store.scan(k1, end, k1, 1))
                 .extracting(OrderedStateStore.Entry::key).containsExactly(k2);
+        assertThat(store.scan(k2, end, k1, 10))
+                .extracting(OrderedStateStore.Entry::key).containsExactly(k2, k3);
+        assertThat(store.scan(k1, end, end, 10)).isEmpty();
+        assertThat(store.scan(k1, end, new byte[]{0x09}, 10)).isEmpty();
+        assertThat(store.scan(end, k1, null, 10)).isEmpty();
 
         store.commit(List.of(), List.of(k2));
         assertThat(store.loadAll(List.of(k2)).get(0)).isNull();
         assertThat(store.scan(k1, end, null, 10))
                 .extracting(OrderedStateStore.Entry::key).containsExactly(k1, k3);
 
-        assertThatThrownBy(() -> store.commit(List.of(
+        List<OrderedStateStore.Entry> duplicateSaves = List.of(
                 new OrderedStateStore.Entry(k1, new byte[]{1}),
-                new OrderedStateStore.Entry(k1, new byte[]{2})), List.of()))
+                new OrderedStateStore.Entry(k1, new byte[]{2}));
+        List<byte[]> emptyDeletes = List.of();
+        assertThatThrownBy(() -> store.commit(duplicateSaves, emptyDeletes))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> store.commit(List.of(), List.of(k1, k1)))
+
+        List<OrderedStateStore.Entry> emptySaves = List.of();
+        List<byte[]> duplicateDeletes = List.of(k1, k1);
+        assertThatThrownBy(() -> store.commit(emptySaves, duplicateDeletes))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> store.commit(List.of(
-                new OrderedStateStore.Entry(k1, new byte[]{1})), List.of(k1)))
+
+        List<OrderedStateStore.Entry> overlappingSaves = List.of(new OrderedStateStore.Entry(k1, new byte[]{1}));
+        List<byte[]> overlappingDeletes = List.of(k1);
+        assertThatThrownBy(() -> store.commit(overlappingSaves, overlappingDeletes))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> store.commit(List.of(
-                new OrderedStateStore.Entry(k1, new byte[(int) (16L * 1024 * 1024) + 1])), List.of()))
+
+        List<OrderedStateStore.Entry> oversizedSaves = List.of(
+                new OrderedStateStore.Entry(k1, new byte[(int) (16L * 1024 * 1024) + 1]));
+        assertThatThrownBy(() -> store.commit(oversizedSaves, emptyDeletes))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 }

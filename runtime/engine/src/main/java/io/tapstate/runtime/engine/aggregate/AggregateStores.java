@@ -92,6 +92,9 @@ public interface AggregateStores extends Serializable {
 
         @Override
         public synchronized Optional<Entry> first(byte[] from, byte[] to, End end) {
+            if (Arrays.compareUnsigned(from, to) >= 0) {
+                return Optional.empty();
+            }
             var range = entries.subMap(from, true, to, false);
             var found = end == End.LOWEST ? range.firstEntry() : range.lastEntry();
             return Optional.ofNullable(found)
@@ -100,9 +103,12 @@ public interface AggregateStores extends Serializable {
 
         @Override
         public synchronized List<Entry> scan(byte[] from, byte[] to, byte[] after, int limit) {
-            var range = after == null
-                    ? entries.subMap(from, true, to, false)
-                    : entries.subMap(after, false, to, false);
+            if (Arrays.compareUnsigned(from, to) >= 0
+                    || (after != null && Arrays.compareUnsigned(after, to) >= 0)) {
+                return List.of();
+            }
+            boolean useFrom = after == null || Arrays.compareUnsigned(after, from) < 0;
+            var range = entries.subMap(useFrom ? from : after, useFrom, to, false);
             List<Entry> page = new ArrayList<>();
             for (var entry : range.entrySet()) {
                 if (page.size() == limit) {

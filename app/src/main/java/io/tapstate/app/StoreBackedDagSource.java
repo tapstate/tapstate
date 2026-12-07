@@ -667,6 +667,9 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, CompiledJoin> compiled = compiledJoins(pipeline, sourceTables);
         boolean hasAggregate = pipeline.transforms() != null
                 && pipeline.transforms().stream().anyMatch(step -> AggregateSteps.of(step) != null);
+        if (hasAggregate) {
+            refusePreviewFiltersOverAggregates(pipeline);
+        }
         Map<String, AggregateStepSpec> aggregates = hasAggregate
                 ? compiledAggregates(pipeline, sourceTargets(vertices), vertices, compiled)
                 : Map.of();
@@ -698,6 +701,38 @@ final class StoreBackedDagSource implements DagSource {
                 compiled.isEmpty() ? null : joinBinding(compiled),
                 aggregateBinding);
         return PipelineDagBuilder.build(pipeline, bindings, null, null, trace);
+    }
+
+    private static void refusePreviewFiltersOverAggregates(PipelineResource pipeline) {
+        Map<String, Step.Inline> steps = inlineStepsById(pipeline);
+        for (Step step : pipeline.transforms()) {
+            if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Filter) {
+                String upstreamAggregate = aggregateUpstreamOf(inline.from(), steps, new LinkedHashSet<>());
+                if (upstreamAggregate != null) {
+                    throw previewRefused("filter step '" + step.id() + "' cannot read aggregate step '"
+                            + upstreamAggregate + "'; filtering aggregate output is not supported");
+                }
+            }
+        }
+    }
+
+    private static String aggregateUpstreamOf(
+            FromClause from, Map<String, Step.Inline> steps, Set<String> visited) {
+        for (FromRef ref : refsOf(from)) {
+            for (Step.Inline upstream : referencedSteps(ref, steps)) {
+                if (!visited.add(upstream.id())) {
+                    continue;
+                }
+                if (upstream.body() instanceof TransformBody.Aggregate) {
+                    return upstream.id();
+                }
+                String above = aggregateUpstreamOf(upstream.from(), steps, visited);
+                if (above != null) {
+                    return above;
+                }
+            }
+        }
+        return null;
     }
 
     private NestBinding previewNestBinding(
@@ -2688,6 +2723,11 @@ final class StoreBackedDagSource implements DagSource {
                 if (!visiting.add(upstream.id())) {
                     continue;
                 }
+                if (upstream.body() instanceof TransformBody.Aggregate aggregate) {
+                    visiting.remove(upstream.id());
+                    mergeParentKey(stepId, keys, upstream.id(), ParentKeyState.aggregate(aggregate));
+                    continue;
+                }
                 var above = parentKeyCandidates(stepId, upstream.from(), steps, sourceTables, visiting);
                 visiting.remove(upstream.id());
                 above.forEach((stream, state) ->
@@ -2717,6 +2757,16 @@ final class StoreBackedDagSource implements DagSource {
             Set<String> fields = new HashSet<>(table.primaryKey());
             table.fields().forEach(field -> fields.add(field.name()));
             return new ParentKeyState(table.primaryKey().stream().map(Set::of).toList(),
+                    fields::contains, fields::contains);
+        }
+
+        static ParentKeyState aggregate(TransformBody.Aggregate aggregate) {
+            List<String> outputKey = aggregate.groupBy().isEmpty()
+                    ? List.of(AggregateStepSpec.GLOBAL_KEY)
+                    : List.copyOf(aggregate.groupBy().keySet());
+            Set<String> fields = new HashSet<>(outputKey);
+            fields.addAll(aggregate.fields().keySet());
+            return new ParentKeyState(outputKey.stream().map(Set::of).toList(),
                     fields::contains, fields::contains);
         }
 
