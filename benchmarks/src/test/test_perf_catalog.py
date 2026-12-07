@@ -43,16 +43,19 @@ class PerfCatalogTest(unittest.TestCase):
 
     def test_scheduled_primary_coverage_partitions_the_formal_catalog(self):
         code = """
-import actions_run, catalog, pressure, report, runner, workloads
+import actions_run, catalog, report, runner, workloads
 cases = catalog.build_catalog()["cases"]
 paused = catalog.read_json(actions_run.SCHEDULED_PAUSES)
 selected = [case for case in cases if f"{case['id']}@{case['case_version']}" not in paused]
 entries, unavailable = workloads.resolve(selected, catalog.read_json(catalog.BENCHMARKS / "cases/formal-workloads.json"),
                             runner.LOAD_DEFAULTS.keys())
 assert not unavailable, unavailable
-missing = [{"case_id": entry["case"]["id"], "status": "missing"} for entry in entries]
-snapshots = report.snapshot_coverage(missing, entries, {})
-cdc = pressure.case_coverage(missing, entries)
+manifest = {"batches": [{"index": 0, "entries": entries}], "unallocated": [],
+            "selected_ids": [case["id"] for case in selected], "identity": {},
+            "environment": "ubuntu-24.04-x64-op"}
+manifest["manifest_sha256"] = catalog.digest(manifest)
+result = report.reconcile(manifest, [])
+snapshots, cdc = result["snapshot_coverage"], result["cdc_coverage"]
 assert (len(snapshots), len(cdc), len(snapshots.keys() & cdc.keys())) == (38, 29, 0)
 assert "join.lifecycle.release.standard" in cdc
 """
