@@ -380,6 +380,42 @@ class MongoPipelineDraftStoreIT {
         }
     }
 
+    @Test
+    void watchRevisionsSeesConcurrentCreateWithoutGap() throws Exception {
+        try (MongoClient client = MongoClients.create(REPLICA_SET.getReplicaSetUrl());
+             var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var database = client.getDatabase(REPLICA_SET.database("tapstate_draft_watch_race_it"));
+            var drafts = database.getCollection("pipeline_drafts");
+            var artifacts = database.getCollection("artifacts");
+            drafts.drop();
+            artifacts.drop();
+            var store = new MongoPipelineDraftStore(client, drafts, artifacts, new ModelWatchTiming(250, 0));
+            for (int i = 0; i < 60; i++) {
+                String id = "race-" + i;
+                var gate = new java.util.concurrent.CyclicBarrier(2);
+                var writer = pool.submit(() -> {
+                    gate.await();
+                    assertThat(store.create(draft(id, 1, PipelineDraft.Mode.DAG))).isEqualTo(PipelineDraftMutation.CREATED);
+                    return null;
+                });
+                var reader = pool.<Boolean>submit(() -> {
+                    gate.await();
+                    try (var feed = store.watchRevisions()) {
+                        long deadline = System.nanoTime() + java.time.Duration.ofSeconds(2).toNanos();
+                        while (System.nanoTime() < deadline) {
+                            for (var notice : feed.poll()) {
+                                if (id.equals(notice.pipelineId())) return true;
+                            }
+                        }
+                        return false;
+                    }
+                });
+                writer.get();
+                assertThat(reader.get()).as("missed concurrent create on iteration %d (%s)", i, id).isTrue();
+            }
+        }
+    }
+
     private static Fixture fixture(MongoClient client, String databaseName) {
         var database = client.getDatabase(REPLICA_SET.database(databaseName));
         var drafts = database.getCollection("pipeline_drafts");

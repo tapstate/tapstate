@@ -141,6 +141,8 @@ import io.tapstate.core.event.Envelope;
  */
 final class StoreBackedDagSource implements DagSource {
 
+    private static final String AGGREGATE_STEP_PREFIX = "aggregate step '";
+
     private final StorePort storePort;
     private final ArtifactStore artifactStore;
     private final java.util.function.BiFunction<String, SourceResource, SourceModel> modelInputs;
@@ -933,17 +935,29 @@ final class StoreBackedDagSource implements DagSource {
 
     DAG previewDag(PipelineResource pipeline, String sampleMap, String materializerMap, DagTraceBinding trace,
             String previewExecutionId, DraftPreviewModels editModels) {
-        if (pipeline.transforms() != null
-                && pipeline.transforms().stream().anyMatch(step -> AggregateSteps.of(step) != null)) {
-            // A preview keeps no state behind it, and an aggregate step has nowhere else to keep its groups.
-            throw previewRefused("a pipeline with an aggregate step cannot be previewed");
-        }
         Map<String, SourceVertex> vertices = sourceVertices(pipeline);
         Map<String, String> sourceKeyByTable = sourceKeyByTable(vertices);
         Map<String, List<String>> sourceKeysById = sourceKeysById(vertices);
         Set<String> stepIds = stepIds(pipeline);
         Map<String, SourceVertex> sourceTables = sourceTablesByName(vertices);
         Map<String, CompiledJoin> compiled = compiledJoins(pipeline, sourceTables);
+        boolean hasAggregate = pipeline.transforms() != null
+                && pipeline.transforms().stream().anyMatch(step -> AggregateSteps.of(step) != null);
+        if (hasAggregate) {
+            refusePreviewFiltersOverAggregates(pipeline);
+        }
+        Map<String, AggregateStepSpec> aggregates = hasAggregate
+                ? compiledAggregates(pipeline, sourceTargets(vertices), vertices, compiled)
+                : Map.of();
+        AggregateBinding aggregateBinding = !hasAggregate ? null : new AggregateBinding(step -> {
+            AggregateStepSpec spec = aggregates.get(step.id());
+            if (spec == null) {
+                throw previewRefused(AGGREGATE_STEP_PREFIX + step.id()
+                        + "' cannot be previewed because the columns reaching it are not known");
+            }
+            return spec;
+        }, AggregateStores.ephemeral(), ReplayFloorFactory.NONE,
+                io.tapstate.runtime.engine.aggregate.AggregateProcessor.Sweep.DEFAULT);
         Map<String, List<String>> outputKeys = editModels == null ? previewTargetKeys(pipeline, vertices,
                 sourceKeyByTable, sourceKeysById, stepIds, compiled) : editModels.keys();
         boolean viewOutput = pipeline.view() instanceof ViewBlock.Inline;
@@ -954,14 +968,47 @@ final class StoreBackedDagSource implements DagSource {
                 step -> transformBinding(step, inlineStepsById(pipeline), vertices,
                         sourceKeyByTable, sourceKeysById, stepIds, previewExecutionId),
                 element -> new PreviewMaterializerSinkWriterFactory(
-                        materializerMap, sinkKeys, previewWriteMode(element.writeMode())),
+                        materializerMap, sinkKeys, previewWriteMode(element.writeMode()), aggregates.keySet()),
                 ref -> upstreams(ref, sourceKeyByTable, sourceKeysById, vertices, stepIds),
                 sourceKeysById::get,
                 view -> new PreviewMaterializerSinkWriterFactory(
-                        materializerMap, viewKeys, io.tapstate.spi.sink.WriteMode.UPSERT),
+                        materializerMap, viewKeys, io.tapstate.spi.sink.WriteMode.UPSERT, aggregates.keySet()),
                 previewNestBinding(pipeline, sourceTables),
-                compiled.isEmpty() ? null : joinBinding(compiled));
+                compiled.isEmpty() ? null : joinBinding(compiled),
+                aggregateBinding);
         return PipelineDagBuilder.build(pipeline, bindings, null, null, trace);
+    }
+
+    private static void refusePreviewFiltersOverAggregates(PipelineResource pipeline) {
+        Map<String, Step.Inline> steps = inlineStepsById(pipeline);
+        for (Step step : pipeline.transforms()) {
+            if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Filter) {
+                String upstreamAggregate = aggregateUpstreamOf(inline.from(), steps, new LinkedHashSet<>());
+                if (upstreamAggregate != null) {
+                    throw previewRefused("filter step '" + step.id() + "' cannot read aggregate step '"
+                            + upstreamAggregate + "'; filtering aggregate output is not supported");
+                }
+            }
+        }
+    }
+
+    private static String aggregateUpstreamOf(
+            FromClause from, Map<String, Step.Inline> steps, Set<String> visited) {
+        for (FromRef ref : refsOf(from)) {
+            for (Step.Inline upstream : referencedSteps(ref, steps)) {
+                if (!visited.add(upstream.id())) {
+                    continue;
+                }
+                if (upstream.body() instanceof TransformBody.Aggregate) {
+                    return upstream.id();
+                }
+                String above = aggregateUpstreamOf(upstream.from(), steps, visited);
+                if (above != null) {
+                    return above;
+                }
+            }
+        }
+        return null;
     }
 
     private NestBinding previewNestBinding(
@@ -2681,13 +2728,13 @@ final class StoreBackedDagSource implements DagSource {
         // Aggregate state is committed under the execution's claim; a run bound to no execution has none.
         AggregateStores aggregateStores = manifest != null ? AggregateStores.bound(manifest)
                 : (member, step, kind) -> {
-                    throw new IllegalStateException("aggregate step '" + step
+                    throw new IllegalStateException(AGGREGATE_STEP_PREFIX + step
                             + "' needs operator state bound to an execution, and this run has none");
                 };
         AggregateBinding aggregateBinding = new AggregateBinding(step -> {
             AggregateStepSpec spec = aggregates.get(step.id());
             if (spec == null) {
-                throw new IllegalStateException("aggregate step '" + step.id()
+                throw new IllegalStateException(AGGREGATE_STEP_PREFIX + step.id()
                         + "' was not compiled: the columns reaching it are not known");
             }
             return spec;
@@ -2992,6 +3039,11 @@ final class StoreBackedDagSource implements DagSource {
                 if (!visiting.add(upstream.id())) {
                     continue;
                 }
+                if (upstream.body() instanceof TransformBody.Aggregate aggregate) {
+                    visiting.remove(upstream.id());
+                    mergeParentKey(stepId, keys, upstream.id(), ParentKeyState.aggregate(aggregate));
+                    continue;
+                }
                 var above = parentKeyCandidates(stepId, upstream.from(), steps, sourceTables, visiting);
                 visiting.remove(upstream.id());
                 above.forEach((stream, state) ->
@@ -3021,6 +3073,16 @@ final class StoreBackedDagSource implements DagSource {
             Set<String> fields = new HashSet<>(table.primaryKey());
             table.fields().forEach(field -> fields.add(field.name()));
             return new ParentKeyState(table.primaryKey().stream().map(Set::of).toList(),
+                    fields::contains, fields::contains);
+        }
+
+        static ParentKeyState aggregate(TransformBody.Aggregate aggregate) {
+            List<String> outputKey = aggregate.groupBy().isEmpty()
+                    ? List.of(AggregateStepSpec.GLOBAL_KEY)
+                    : List.copyOf(aggregate.groupBy().keySet());
+            Set<String> fields = new HashSet<>(outputKey);
+            fields.addAll(aggregate.fields().keySet());
+            return new ParentKeyState(outputKey.stream().map(Set::of).toList(),
                     fields::contains, fields::contains);
         }
 

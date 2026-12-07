@@ -2,6 +2,9 @@ package io.tapstate.control.core;
 
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.OnFullLoad;
+import io.tapstate.core.model.Step;
+import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
@@ -339,10 +342,15 @@ public final class PipelineDraftService {
         String upstream = candidate.transforms() == null || candidate.transforms().isEmpty()
                 ? draft.wizard().root().sourceId() + "." + draft.wizard().root().table()
                 : candidate.transforms().getLast().id();
-        // The DSL requires a view or serve block. This disposable view exists only on the validation copy.
+        boolean hasAggregate = candidate.transforms() != null && candidate.transforms().stream()
+                .anyMatch(step -> step instanceof Step.Inline inline
+                        && inline.body() instanceof TransformBody.Aggregate);
+        // The DSL requires a view or serve block. This disposable view exists only on the validation copy;
+        // unfinished drafts have not configured a destination policy yet, so aggregate candidates validate with clear.
         String validationViewId = "assistant_validation_" + UUID.randomUUID().toString().replace("-", "");
         ViewBlock view = new ViewBlock.Inline(validationViewId,
-                FromRef.literal(upstream), "assistant_validation_key", null);
+                FromRef.literal(upstream), "assistant_validation_key", null,
+                null, hasAggregate ? OnFullLoad.CLEAR : null);
         return new PipelineResource(candidate.id(), candidate.metadata(), candidate.sources(),
                 candidate.transforms(), view, candidate.serve(), candidate.settings(), candidate.experimental());
     }
