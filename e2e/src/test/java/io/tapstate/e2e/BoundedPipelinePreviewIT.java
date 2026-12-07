@@ -213,14 +213,14 @@ class BoundedPipelinePreviewIT {
                     .as("Wizard Aggregate preview events: %s", events).endsWith("result.completed", "run.completed");
             List<?> rows = documents(payload(events, "result.completed"));
             assertThat(rows).hasSize(2);
-            Map<?, ?> apac = documentBy(rows, "region", "APAC");
+            Map<String, Object> apac = documentBy(rows, "region", "APAC");
             assertThat(((Number) apac.get("order_count")).longValue()).isEqualTo(2L);
             assertThat(((Number) apac.get("revenue")).doubleValue()).isEqualTo(350.0);
-            assertThat(apac.get("latest_status")).isEqualTo("shipped");
-            Map<?, ?> eu = documentBy(rows, "region", "EU");
+            assertThat(apac).containsEntry("latest_status", "shipped");
+            Map<String, Object> eu = documentBy(rows, "region", "EU");
             assertThat(((Number) eu.get("order_count")).longValue()).isEqualTo(1L);
             assertThat(((Number) eu.get("revenue")).doubleValue()).isEqualTo(80.0);
-            assertThat(eu.get("latest_status")).isEqualTo("paid");
+            assertThat(eu).containsEntry("latest_status", "paid");
             assertThat(target).doesNotExist();
         }
     }
@@ -690,9 +690,10 @@ class BoundedPipelinePreviewIT {
         return (List<?>) result.get("documents");
     }
 
-    private static Map<?, ?> documentBy(List<?> documents, String key, Object value) {
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> documentBy(List<?> documents, String key, Object value) {
         return documents.stream()
-                .map(Map.class::cast)
+                .map(entry -> (Map<String, Object>) entry)
                 .filter(document -> value.equals(document.get(key)))
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("no preview document matched " + key + "=" + value));

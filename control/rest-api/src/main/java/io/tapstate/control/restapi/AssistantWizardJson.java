@@ -31,6 +31,7 @@ final class AssistantWizardJson {
     private static final String FIELDS = "fields";
     private static final String SOFT_DELETE = "softDelete";
     private static final String OR_ON = "orOn";
+    private static final String UNION = "union";
     private AssistantWizardJson() { }
     static void validateViewShape(Map<String, Object> view) {
         requireList(view, "relations");
@@ -60,9 +61,9 @@ final class AssistantWizardJson {
     private static void validateTransforms(List<?> transforms) {
         for (Object raw : transforms) {
             Map<String, Object> transform = requireObject(raw);
-            if ("union".equals(transform.get("type"))) {
+            if (UNION.equals(transform.get("type"))) {
                 Map<String, Object> config = requireObject(transform.get(CONFIG));
-                requireList(requireObject(config.get("union")), "from");
+                requireList(requireObject(config.get(UNION)), "from");
                 continue;
             }
             if (!"map".equals(transform.get("type"))) continue;
@@ -300,7 +301,7 @@ final class AssistantWizardJson {
     }
     private static Map<String, Object> writeTransform(Map<String, Object> step) {
         String type = text(step.get("type"));
-        if (!List.of("filter", "map", "unwind", "js", "union", "aggregate").contains(type)) throw new IllegalArgumentException("unsupported transform kind");
+        if (!List.of("filter", "map", "unwind", "js", UNION, "aggregate").contains(type)) throw new IllegalArgumentException("unsupported transform kind");
         Map<String, Object> config = object(object(step.get(CONFIG)).get(type));
         var wire = Map.<String, Object>of("id", candidateId(step.get("id")), "type", type,
                 FIELDS, writeTransformFields(type, config));

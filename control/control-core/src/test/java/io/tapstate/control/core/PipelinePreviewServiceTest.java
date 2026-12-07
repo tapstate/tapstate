@@ -255,15 +255,19 @@ class PipelinePreviewServiceTest {
         List<?> contexts = (List<?>) compiled.payload().get("contexts");
 
         assertThat(contexts).anySatisfy(value -> {
-            Map<?, ?> context = (Map<?, ?>) value;
-            assertThat(context.get("id")).isEqualTo("transform:by_region");
-            assertThat(context.get("countEffect")).isEqualTo("aggregate");
-            assertThat(context.get("pointerPatterns")).isEqualTo(List.of("/region", "/order_count", "/revenue"));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> context = (Map<String, Object>) value;
+            assertThat(context)
+                    .containsEntry("id", "transform:by_region")
+                    .containsEntry("countEffect", "aggregate")
+                    .containsEntry("pointerPatterns", List.of("/region", "/order_count", "/revenue"));
         }).anySatisfy(value -> {
-            Map<?, ?> context = (Map<?, ?>) value;
-            assertThat(context.get("id")).isEqualTo("transform:totals");
-            assertThat(context.get("countEffect")).isEqualTo("aggregate");
-            assertThat(context.get("pointerPatterns")).isEqualTo(List.of("/aggregate", "/order_count", "/revenue"));
+            @SuppressWarnings("unchecked")
+            Map<String, Object> context = (Map<String, Object>) value;
+            assertThat(context)
+                    .containsEntry("id", "transform:totals")
+                    .containsEntry("countEffect", "aggregate")
+                    .containsEntry("pointerPatterns", List.of("/aggregate", "/order_count", "/revenue"));
         });
         session.cancel();
     }

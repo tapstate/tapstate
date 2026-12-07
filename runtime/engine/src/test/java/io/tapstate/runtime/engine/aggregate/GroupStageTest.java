@@ -1,6 +1,7 @@
 package io.tapstate.runtime.engine.aggregate;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.tapstate.core.dsl.aggregate.Accumulator;
 import io.tapstate.core.dsl.aggregate.AggregateStepSpec;
@@ -561,5 +562,58 @@ class GroupStageTest {
 
         assertThat(outcome.group()).isEmpty();
         assertThat(outcome.values()).containsEntry("rows", 2L).containsEntry("most", 9L);
+    }
+
+    @Test
+    void ephemeralStoreHonorsOrderedReadWriteDeleteScanAndBounds() {
+        OrderedStateStore store = AggregateStores.ephemeral().open(null, "agg", null);
+        byte[] k1 = new byte[]{0x01};
+        byte[] k2 = new byte[]{0x02};
+        byte[] k3 = new byte[]{0x03};
+        byte[] end = new byte[]{0x04};
+        assertThat(store.commitLimit().operations()).isEqualTo(10_000);
+        assertThat(store.commitLimit().bytes()).isEqualTo(16L * 1024 * 1024);
+
+        store.commit(List.of(
+                new OrderedStateStore.Entry(k1, new byte[]{10}),
+                new OrderedStateStore.Entry(k2, new byte[]{20}),
+                new OrderedStateStore.Entry(k3, new byte[]{30})), List.of());
+
+        List<byte[]> loaded = store.loadAll(List.of(k1, new byte[]{0x09}, k3));
+        assertThat(loaded).hasSize(3);
+        assertThat(loaded.get(0)).containsExactly(10);
+        assertThat(loaded.get(1)).isNull();
+        assertThat(loaded.get(2)).containsExactly(30);
+        loaded.get(0)[0] = 99;
+        assertThat(store.loadAll(List.of(k1)).get(0)).containsExactly(10);
+
+        assertThat(store.first(k1, end, OrderedStateStore.End.LOWEST))
+                .map(OrderedStateStore.Entry::key).contains(k1);
+        assertThat(store.first(k1, end, OrderedStateStore.End.HIGHEST))
+                .map(OrderedStateStore.Entry::key).contains(k3);
+        assertThat(store.first(end, new byte[]{0x05}, OrderedStateStore.End.LOWEST)).isEmpty();
+
+        assertThat(store.scan(k1, end, null, 2))
+                .extracting(OrderedStateStore.Entry::key).containsExactly(k1, k2);
+        assertThat(store.scan(k1, end, k1, 1))
+                .extracting(OrderedStateStore.Entry::key).containsExactly(k2);
+
+        store.commit(List.of(), List.of(k2));
+        assertThat(store.loadAll(List.of(k2)).get(0)).isNull();
+        assertThat(store.scan(k1, end, null, 10))
+                .extracting(OrderedStateStore.Entry::key).containsExactly(k1, k3);
+
+        assertThatThrownBy(() -> store.commit(List.of(
+                new OrderedStateStore.Entry(k1, new byte[]{1}),
+                new OrderedStateStore.Entry(k1, new byte[]{2})), List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> store.commit(List.of(), List.of(k1, k1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> store.commit(List.of(
+                new OrderedStateStore.Entry(k1, new byte[]{1})), List.of(k1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> store.commit(List.of(
+                new OrderedStateStore.Entry(k1, new byte[(int) (16L * 1024 * 1024) + 1])), List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

@@ -134,6 +134,8 @@ import io.tapstate.core.event.Envelope;
  */
 final class StoreBackedDagSource implements DagSource {
 
+    private static final String AGGREGATE_STEP_PREFIX = "aggregate step '";
+
     private final StorePort storePort;
     private final ArtifactStore artifactStore;
     private final java.util.function.BiFunction<String, SourceResource, SourceModel> modelInputs;
@@ -671,7 +673,7 @@ final class StoreBackedDagSource implements DagSource {
         AggregateBinding aggregateBinding = !hasAggregate ? null : new AggregateBinding(step -> {
             AggregateStepSpec spec = aggregates.get(step.id());
             if (spec == null) {
-                throw previewRefused("aggregate step '" + step.id()
+                throw previewRefused(AGGREGATE_STEP_PREFIX + step.id()
                         + "' cannot be previewed because the columns reaching it are not known");
             }
             return spec;
@@ -2375,13 +2377,13 @@ final class StoreBackedDagSource implements DagSource {
         // Aggregate state is committed under the execution's claim; a run bound to no execution has none.
         AggregateStores aggregateStores = manifest != null ? AggregateStores.bound(manifest)
                 : (member, step, kind) -> {
-                    throw new IllegalStateException("aggregate step '" + step
+                    throw new IllegalStateException(AGGREGATE_STEP_PREFIX + step
                             + "' needs operator state bound to an execution, and this run has none");
                 };
         AggregateBinding aggregateBinding = new AggregateBinding(step -> {
             AggregateStepSpec spec = aggregates.get(step.id());
             if (spec == null) {
-                throw new IllegalStateException("aggregate step '" + step.id()
+                throw new IllegalStateException(AGGREGATE_STEP_PREFIX + step.id()
                         + "' was not compiled: the columns reaching it are not known");
             }
             return spec;

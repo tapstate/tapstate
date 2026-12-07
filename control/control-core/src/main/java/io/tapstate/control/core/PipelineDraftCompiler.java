@@ -39,6 +39,8 @@ public final class PipelineDraftCompiler {
 
     /** Reads a relation's rollup fields under the same rules as a written nest embed's. */
     private static final DslParser ROLLUP_READER = new DslParser();
+    private static final String TRANSFORM_UNION = "union";
+    private static final String TRANSFORM_AGGREGATE = "aggregate";
     private static final int MAX_GRAPH_NODES = 512;
     private static final int MAX_GRAPH_EDGES = 2048;
     private static final int MAX_GRAPH_DEPTH = 128;
@@ -90,6 +92,26 @@ public final class PipelineDraftCompiler {
                 root.preTransforms(), aliases, steps, currentInputs));
 
         Map<String, List<PipelineDraft.Related>> children = new LinkedHashMap<>();
+        compileRelatedBranches(wizard, root, bindings, aliases, steps, outputAliases, currentInputs, children);
+
+        String previous = compileWizardAssembly(draft, wizard, root, aliases, steps, outputAliases, children);
+        previous = compileWizardTransforms(wizard.transforms(), previous, steps, currentInputs);
+        String outputInputTable = wizardOutputInputTable(wizard, steps, root.table());
+        ServeBlock serve = allowIncompleteOutput && isIncompleteWizardOutput(wizard.output())
+                ? null : compileWizardOutput(wizard.output(), previous, outputInputTable);
+        return new PipelineResource(draft.pipelineId(), metadata(draft),
+                sourceRefs(bindings, unionSources), steps, null, serve, null, Map.of());
+    }
+
+    private static void compileRelatedBranches(
+            PipelineDraft.Wizard wizard,
+            PipelineDraft.Root root,
+            Map<String, SourceRef> bindings,
+            LinkedHashMap<String, FromRef> aliases,
+            List<Step> steps,
+            Map<String, String> outputAliases,
+            Set<String> currentInputs,
+            Map<String, List<PipelineDraft.Related>> children) {
         for (PipelineDraft.Related related : wizard.related()) {
             if (!related.parentId().equals(root.id()) && !containsRelated(wizard.related(), related.parentId())) {
                 throw new IllegalArgumentException("related table parent does not exist: " + related.parentId());
@@ -99,43 +121,62 @@ public final class PipelineDraftCompiler {
                     bindings.get(related.id()).binding() + "." + related.table(), related.preTransforms(), aliases, steps,
                     currentInputs));
         }
+    }
 
-        String previous;
+    private static String compileWizardAssembly(
+            PipelineDraft draft,
+            PipelineDraft.Wizard wizard,
+            PipelineDraft.Root root,
+            LinkedHashMap<String, FromRef> aliases,
+            List<Step> steps,
+            Map<String, String> outputAliases,
+            Map<String, List<PipelineDraft.Related>> children) {
         if (wizard.related().isEmpty()) {
-            previous = outputAliases.get(root.id());
-        } else {
-            if (root.key().isEmpty()) {
-                throw new IllegalArgumentException("wizard root requires a document key when relations exist");
-            }
-            List<Embed> embeds = embedsFor(root.id(), children);
-            String nestId = draft.pipelineId() + "__nest";
-            TransformBody.Nest nest = new TransformBody.Nest(null, null,
-                    new NestRoot(root.id(), root.key(), null, null, embeds));
-            steps.add(new Step.Inline(nestId, FromClause.aliases(aliases), nest, Map.of()));
-            previous = nestId;
+            return outputAliases.get(root.id());
         }
-        for (PipelineDraft.Transform transform : wizard.transforms()) {
+        if (root.key().isEmpty()) {
+            throw new IllegalArgumentException("wizard root requires a document key when relations exist");
+        }
+        List<Embed> embeds = embedsFor(root.id(), children);
+        String nestId = draft.pipelineId() + "__nest";
+        TransformBody.Nest nest = new TransformBody.Nest(null, null,
+                new NestRoot(root.id(), root.key(), null, null, embeds));
+        steps.add(new Step.Inline(nestId, FromClause.aliases(aliases), nest, Map.of()));
+        return nestId;
+    }
+
+    private static String compileWizardTransforms(
+            List<PipelineDraft.Transform> transforms, String previous, List<Step> steps, Set<String> currentInputs) {
+        String current = previous;
+        for (PipelineDraft.Transform transform : transforms) {
             if (isNoOpMap(transform)) {
                 continue;
             }
-            Step step = compileTransform(transform, previous, currentInputs);
+            Step step = compileTransform(transform, current, currentInputs);
             steps.add(step);
-            previous = step.id();
+            current = step.id();
         }
-        String outputInputTable = root.table();
-        if (wizard.related().isEmpty()) {
-            for (Step step : steps) {
-                if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
-                    outputInputTable = step.id();
-                }
+        return current;
+    }
+
+    private static String wizardOutputInputTable(
+            PipelineDraft.Wizard wizard, List<Step> steps, String rootTable) {
+        if (!wizard.related().isEmpty()) {
+            return rootTable;
+        }
+        String outputInputTable = rootTable;
+        for (Step step : steps) {
+            if (step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Aggregate) {
+                outputInputTable = step.id();
             }
         }
-        ServeBlock serve = allowIncompleteOutput && (wizard.output() == null
-                || firstText(wizard.output().config(), "sourceId", "destinationId", "source") == null
-                || firstText(wizard.output().config(), "table", "destinationTable") == null)
-                ? null : compileWizardOutput(wizard.output(), previous, outputInputTable);
-        return new PipelineResource(draft.pipelineId(), metadata(draft),
-                sourceRefs(bindings, unionSources), steps, null, serve, null, Map.of());
+        return outputInputTable;
+    }
+
+    private static boolean isIncompleteWizardOutput(PipelineDraft.Output output) {
+        return output == null
+                || firstText(output.config(), "sourceId", "destinationId", "source") == null
+                || firstText(output.config(), "table", "destinationTable") == null;
     }
 
     private static ServeBlock compileWizardOutput(PipelineDraft.Output output, String from, String inputTable) {
@@ -336,7 +377,7 @@ public final class PipelineDraftCompiler {
 
     private static Step compileTransform(PipelineDraft.Transform transform, String previous,
             Set<String> currentInputs) {
-        if ("union".equals(transform.type())) {
+        if (TRANSFORM_UNION.equals(transform.type())) {
             List<String> additionalInputs = wizardUnionInputs(transform.fields());
             if (additionalInputs.stream().anyMatch(currentInputs::contains)) {
                 throw new IllegalArgumentException("wizard union input duplicates an existing pipeline input");
@@ -351,7 +392,7 @@ public final class PipelineDraftCompiler {
         TransformBody body = switch (transform.type()) {
             case "map" -> wizardMapProjection(transform);
             case "filter" -> new TransformBody.Filter(requiredText(transform.fields(), "expr"));
-            case "js", "unwind", "aggregate" -> wizardTransformBody(transform);
+            case "js", "unwind", TRANSFORM_AGGREGATE -> wizardTransformBody(transform);
             default -> throw new IllegalArgumentException("unsupported wizard transform: " + transform.type());
         };
         return Step.inline(transform.id(), from, body, Map.of());
@@ -402,7 +443,7 @@ public final class PipelineDraftCompiler {
 
     private static void addUnionSources(List<PipelineDraft.Transform> transforms, Set<String> sourceIds) {
         for (PipelineDraft.Transform transform : transforms) {
-            if ("union".equals(transform.type())) {
+            if (TRANSFORM_UNION.equals(transform.type())) {
                 wizardUnionInputs(transform.fields()).forEach(input -> sourceIds.add(input.substring(0, input.indexOf('.'))));
             }
         }
@@ -642,7 +683,7 @@ public final class PipelineDraftCompiler {
             }
             return;
         }
-        if ("aggregate".equals(node.type())) {
+        if (TRANSFORM_AGGREGATE.equals(node.type())) {
             tables.add(graphStepId(node));
             return;
         }
@@ -756,7 +797,7 @@ public final class PipelineDraftCompiler {
 
     private static boolean isGraphTransform(PipelineDraft.Node node) {
         return switch (node.type()) {
-            case "map", "filter", "js", "unwind", "union", "join", "nest", "aggregate" -> true;
+            case "map", "filter", "js", "unwind", TRANSFORM_UNION, "join", "nest", TRANSFORM_AGGREGATE -> true;
             default -> "transform".equals(node.metadata().get("editorKind"));
         };
     }
