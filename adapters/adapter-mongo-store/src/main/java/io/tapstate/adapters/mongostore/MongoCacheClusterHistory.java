@@ -81,6 +81,36 @@ final class MongoCacheClusterHistory {
         return root;
     }
 
+    boolean registryMissingForReset(ClientSession session, CacheBusinessScope scope, String preparationId) {
+        if (CACHE_CLUSTER_NODE_REGISTRY.on(database).find(session, new Document("_id", scope.clusterId())).first() == null)
+            return true;
+        var root = requireRoot(session, CACHE_CLUSTER_NODE_REGISTRY, scope.clusterId(), clusterScope(scope), preparationId);
+        requireCounter(root, "rowCount");
+        var rows = new Document("scope", clusterScope(scope)).append("_id.nodeId", new Document("$exists", true));
+        long actual = CACHE_CLUSTER_NODE_REGISTRY.on(database).countDocuments(session, rows);
+        if (actual > root.getLong("rowCount")) throw unreadable("nodeRegistry");
+        return actual < root.getLong("rowCount");
+    }
+
+    void addMissingPipelineHistory(ClientSession session, io.tapstate.spi.store.PipelinePreparation pipeline,
+                                   java.util.Set<String> missing) {
+        var scope = MongoPipelinePreparationFacts.scope(pipeline.scope());
+        var key = new Document("_id", scope);
+        var capacity = CACHE_CLUSTER_CAPACITY_OCCUPANCY.on(database).find(session, key).first();
+        if (capacity == null) {
+            missing.add(CACHE_CLUSTER_CAPACITY_OCCUPANCY.collectionName());
+        } else {
+            capacity = requireRoot(session, CACHE_CLUSTER_CAPACITY_OCCUPANCY, scope, scope, pipeline.preparationId());
+            if (Long.valueOf(1).equals(capacity.get("receiptCount")) && !capacity.containsKey("reservation"))
+                missing.add(CACHE_CLUSTER_CAPACITY_OCCUPANCY.collectionName());
+            else MongoCacheClusterCapacityStore.reservation(capacity);
+        }
+        if (CACHE_CLUSTER_RECOVERY_QUEUE.on(database).find(session, key).first() == null)
+            missing.add(CACHE_CLUSTER_RECOVERY_QUEUE.collectionName());
+        else MongoCacheClusterRecoveryStore.decode(requireRoot(session, CACHE_CLUSTER_RECOVERY_QUEUE,
+                scope, scope, pipeline.preparationId()));
+    }
+
     Document registry(ClientSession session, CacheBusinessScope scope, String preparationId) {
         var registry = requireRoot(session, CACHE_CLUSTER_NODE_REGISTRY, scope.clusterId(), clusterScope(scope), preparationId);
         requireCounter(registry, "rowCount");

@@ -3,6 +3,8 @@ package io.tapstate.adapters.mongostore;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.*;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.*;
@@ -109,6 +111,112 @@ class MongoStorageRecoveryCommandsIT {
             }
         });
     }
+
+    @Test void historyResetRechecksConfirmationAndFreezesOnlyItsAffectedConfiguration() {
+        withConfiguration(f -> {
+            f.prepareAdministrator();
+            var commands = (MongoStorageRecoveryCommands) f.domain.recoveryCommands();
+            var initial = f.domain.bindings().cachePreparation().orElseThrow();
+            var scope = f.scope();
+            var pipelineScope = new PipelineIntentScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation(), "a", 1);
+            var stopped = new DesiredState("a", PipelineState.STOPPED, CanonicalHash.of(pipeline("a")), false, null, false, null);
+            assertThat(f.domain.intents().compareAndSet(pipelineScope, 0, stopped)).isTrue();
+            var first = commands.plan(scope, f.historyResetManifest(), null, null);
+            var planned = commands.historyReset(scope, first.operationId()).orElseThrow();
+            assertThat(planned.step()).isEqualTo(MongoClusterHistoryResetControl.Step.PLANNED);
+            assertThat(planned.original()).isEqualTo(initial);
+            assertThat(f.domain.bindings().cachePreparation()).contains(initial);
+            var unrelated = new SourceResource("unrelated", null, SOURCE.connector(), SOURCE.config(), SOURCE.mode(), SOURCE.tables(), null, null);
+            f.domain.artifacts().save(unrelated);
+            assertThatThrownBy(() -> commands.confirm(first)).isInstanceOf(TapstateException.class);
+            var refreshed = commands.plan(scope, f.historyResetManifest(), first.operationId(), null);
+            assertThat(refreshed.operationId()).isEqualTo(first.operationId());
+            assertThat(refreshed.planHash()).isNotEqualTo(first.planHash());
+
+            try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                var independent = (MongoStorageRecoveryCommands) reopened.recoveryCommands();
+                var confirmed = independent.confirm(refreshed);
+                assertThat(independent.historyReset(scope, first.operationId()).orElseThrow().step())
+                        .isEqualTo(MongoClusterHistoryResetControl.Step.CONFIRMED);
+                assertThat(commands.find(scope, first.operationId())).contains(confirmed);
+                assertThat(SystemCollections.STORAGE_RECOVERY.on(f.database).find().first())
+                        .containsEntry("revision", 3L).containsEntry("authGeneration", 1L)
+                        .containsEntry("phase", "INITIAL_PREPARATION");
+                assertThat(reopened.bindings().cachePreparation()).contains(initial);
+            }
+
+            long confirmedRevision = f.domain.configurationRevision();
+            var edited = new SourceResource(SOURCE.id(), new Metadata(Map.of(), "changed"), SOURCE.connector(), SOURCE.config(),
+                    SOURCE.mode(), SOURCE.tables(), null, null);
+            assertThatThrownBy(() -> f.domain.artifacts().replace(SOURCE.id(), CanonicalHash.of(SOURCE), edited))
+                    .isInstanceOfSatisfying(TapstateException.class, refused -> assertThat(refused.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+            assertThatThrownBy(() -> f.domain.artifacts().save(pipeline("c")))
+                    .isInstanceOfSatisfying(TapstateException.class, refused -> assertThat(refused.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+            assertThatThrownBy(() -> f.domain.intents().compareAndSet(pipelineScope, 1, stopped))
+                    .isInstanceOfSatisfying(TapstateException.class, refused -> assertThat(refused.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+            assertThatThrownBy(() -> ((MongoStorageBindingStore) f.domain.bindings()).reserveAuthenticationRecovery(initial))
+                    .isInstanceOfSatisfying(TapstateException.class, refused -> assertThat(refused.code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
+            assertThat(f.domain.configurationRevision()).isEqualTo(confirmedRevision);
+            var editedUnrelated = new SourceResource(unrelated.id(), new Metadata(Map.of(), "changed"), unrelated.connector(), unrelated.config(),
+                    unrelated.mode(), unrelated.tables(), null, null);
+            f.domain.artifacts().replace(unrelated.id(), CanonicalHash.of(unrelated), editedUnrelated);
+            assertThat(f.domain.artifacts().get(unrelated.id())).contains(editedUnrelated);
+            assertThat(f.domain.intents().load("a").orElseThrow().intentRevision()).isEqualTo(1);
+            assertThat(f.domain.artifacts().get("c")).isEmpty();
+        });
+    }
+
+    @Test void historyResetAllocatesOneIncarnationThenHandsOffToSeparateStoppedRecovery() {
+        withConfiguration(f -> {
+            f.prepareAdministrator();
+            var commands = (MongoStorageRecoveryCommands) f.domain.recoveryCommands();
+            var originalScope = f.scope();
+            var plan = commands.plan(originalScope, f.historyResetManifest(), null, null);
+            commands.confirm(plan);
+            var confirmed = commands.historyReset(originalScope, plan.operationId()).orElseThrow();
+            assertThatThrownBy(() -> commands.allocateHistoryResetAuth(confirmed)).isInstanceOf(TapstateException.class);
+            // These receipt coordinates exercise the CONFIG handoff only. The CACHE commands independently prove them.
+            var retired = commands.recordHistoryResetRetired(confirmed, 0L);
+            assertThat(commands.recordHistoryResetRetired(confirmed, 0L)).isEqualTo(retired);
+            var sealed = commands.recordHistoryResetSeal(retired, 6L);
+            try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster"); var threads = Executors.newFixedThreadPool(2)) {
+                var independent = (MongoStorageRecoveryCommands) reopened.recoveryCommands();
+                assertThat(independent.historyReset(originalScope, plan.operationId())).contains(sealed);
+                var start = new CountDownLatch(1);
+                var one = threads.submit(() -> { start.await(); return commands.allocateHistoryResetAuth(sealed); });
+                var two = threads.submit(() -> { start.await(); return independent.allocateHistoryResetAuth(sealed); });
+                start.countDown();
+                var allocated = one.get(15, TimeUnit.SECONDS);
+                assertThat(two.get(15, TimeUnit.SECONDS)).isEqualTo(allocated);
+                assertThat(allocated.target().authScope().authGeneration()).isEqualTo(2);
+                assertThat(allocated.target().authScope().cacheIncarnation()).isNotEqualTo(originalScope.cacheIncarnation());
+                assertThat(SystemCollections.STORAGE_RECOVERY.on(f.database).find().first())
+                        .containsEntry("revision", 5L).containsEntry("phase", "AUTH_RECOVERY_PREPARING");
+
+                var currentScope = allocated.target().authScope();
+                assertThat(independent.historyReset(currentScope, plan.operationId())).contains(allocated);
+                assertThatThrownBy(() -> ((MongoStorageBindingStore) f.domain.bindings()).publishAuthenticationRecovery(allocated.target()))
+                        .isInstanceOfSatisfying(TapstateException.class, refused -> assertThat(refused.code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
+                assertThatThrownBy(() -> commands.completeHistoryReset(allocated, confirmed.original())).isInstanceOf(TapstateException.class);
+                var complete = independent.completeHistoryReset(allocated, allocated.target());
+                assertThat(commands.completeHistoryReset(allocated, allocated.target())).isEqualTo(complete);
+                assertThat(commands.find(currentScope, plan.operationId())).contains(complete.plan());
+                assertThat(SystemCollections.STORAGE_RECOVERY.on(f.database).find().first())
+                        .containsEntry("revision", 6L).containsEntry("phase", "AUTH_RECOVERY_READY");
+                assertThat(f.domain.intents().load("a")).isEmpty();
+                assertThat(f.domain.intents().load("b")).isEmpty();
+
+                var asserted = f.domain.cacheRecoveries().inspectCluster(currentScope);
+                var stopped = f.manifest(new Selection(Extent.CLUSTER, Set.of()), Set.of("a", "b"),
+                        CacheRecoveryStore.clusterDependencyHash(currentScope, asserted));
+                assertThatThrownBy(() -> commands.plan(currentScope, stopped, null, null)).isInstanceOf(TapstateException.class);
+                var next = commands.plan(currentScope, stopped, null, plan.operationId());
+                assertThat(next.previousOperationId()).isEqualTo(plan.operationId());
+                assertThat(commands.current(currentScope)).contains(next);
+                assertThat(commands.find(currentScope, plan.operationId())).contains(complete.plan());
+            }
+        });
+    }
     @Test void anAuthorizationFailureAfterProtectedWritesRollsBackThePlanAndRevision() {
         withConfiguration(f -> {
             long revision = f.domain.configurationRevision(); var calls = new AtomicInteger();
@@ -191,6 +299,8 @@ class MongoStorageRecoveryCommandsIT {
             var running=new Plan(plan.operationId(),plan.previousOperationId(),auth,manifest,plan.planHash(),plan.controlRevision(),Phase.RUNNING);
             assertThatThrownBy(() -> f.domain.recoveryCommands().complete(running)).isInstanceOfSatisfying(TapstateException.class,
                     failure -> assertThat(failure.code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
+            assertThatThrownBy(() -> f.domain.recoveryCommands().plan(auth, f.historyResetManifest(), null, null))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
             assertThat(table.find().first()).isEqualTo(before);assertThat(f.domain.configurationRevision()).isEqualTo(revision);
         });
     }
@@ -262,16 +372,29 @@ class MongoStorageRecoveryCommandsIT {
                 assertThat(writer.write(parsed)).isEqualTo(writer.write(pipeline("a")));
                 domain.artifacts().saveAll(List.of(SOURCE, pipeline("a"), pipeline("b")));
                 scenario.run(new Fixture(domain, db, settings));
-            } finally { db.drop(); }
+            } finally {
+                db.drop();
+                assertThat(admin.listDatabaseNames().into(new ArrayList<>())).doesNotContain(db.getName());
+            }
         } catch (Exception failure) { throw new AssertionError(failure); }
     }
     private record Fixture(MongoConfigurationDomain domain, MongoDatabase database, MongoConnectionSettings settings) {
         CacheAuthScope scope() { return domain.bindings().cachePreparation().orElseThrow().authScope(); }
+        void prepareAdministrator() {
+            domain.firstAdmin().create(domain.firstAdmin().load().orElseThrow().scope(), new User("admin", "fixture-hash", "admin"));
+        }
         Manifest manifest(Selection selection, Set<String> affected, String dependencyHash) {
             var hashes = new TreeMap<String,String>();
             for (String id : affected) hashes.put(id, CanonicalHash.of(domain.artifacts().get(id).orElseThrow()));
             for (String id : List.of("source", "views")) hashes.put(id, CanonicalHash.of(domain.artifacts().get(id).orElseThrow()));
             return new Manifest(selection, affected, hashes, dependencyHash, domain.configurationRevision());
+        }
+        Manifest historyResetManifest() {
+            var definitions = manifest(new Selection(Extent.CLUSTER, Set.of()), Set.of("a", "b"), "a".repeat(64));
+            var inventory = new ClusterHistoryResetInventory(Map.of("cache", List.of("cache_identity", "schema_migrations")),
+                    Set.of("cluster_recovery_queue"), "b".repeat(64));
+            return new Manifest(new Selection(Extent.CLUSTER_HISTORY_RESET, Set.of()), definitions.affectedPipelineIds(),
+                    definitions.definitionHashes(), definitions.dependencyHash(), definitions.configurationRevision(), null, inventory);
         }
     }
     @FunctionalInterface private interface Scenario { void run(Fixture fixture) throws Exception; }

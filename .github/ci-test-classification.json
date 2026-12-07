@@ -148,6 +148,12 @@
     },
     {
       "module": "adapters/adapter-mongo-store",
+      "class": "io.tapstate.adapters.mongostore.MongoCacheHistoryResetIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: Original CACHE writers must lose their authority at the sealed replacement and a substituted physical namespace must refuse retirement."
+    },
+    {
+      "module": "adapters/adapter-mongo-store",
       "class": "io.tapstate.adapters.mongostore.MongoCacheMetadataStoresIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. warmPhysicalProofsKeepLiveIdentityChecksAndExpireBeforeTenSecondsOfDrift, legacyClaimsDoNotUseCatalogOrWritePreparationRecords"

@@ -139,9 +139,11 @@ public final class StorageControlDispatcher {
                         input.optionalUuid("operationId"), input.optionalUuid("previousOperationId")));
             }
             case "storage.recovery.confirm" -> {
-                input.only("operationId", "planHash", "controlRevision", "confirmed");
-                if (!Boolean.TRUE.equals(input.values.get("confirmed"))) throw malformed();
-                yield recovery(available(recoveries).confirm(caller.subject(), caller.cache(), active, input.uuid("operationId"), input.hash("planHash"), input.number("controlRevision", 1), true));
+                input.only("operationId", "planHash", "controlRevision", "confirmed", "oldWritersIsolated");
+                boolean isolated = Boolean.TRUE.equals(input.values.get("oldWritersIsolated"));
+                if (!Boolean.TRUE.equals(input.values.get("confirmed")) || input.values.containsKey("oldWritersIsolated") && !isolated) throw malformed();
+                yield recovery(available(recoveries).confirm(caller.subject(), caller.cache(), active, input.uuid("operationId"),
+                        input.hash("planHash"), input.number("controlRevision", 1), true, isolated));
             }
             case "storage.recovery.status" -> {
                 input.only("operationId"); String id = input.uuid("operationId");
@@ -242,6 +244,12 @@ public final class StorageControlDispatcher {
         out.put("phase", plan.phase().name()); out.put("scope", plan.manifest().selection().extent().name());
         if(plan.manifest().selection().extent()==StorageRecoveryCommands.Extent.SHARED_SRS) {
             out.put("canonicalChain",plan.manifest().selection().canonicalChain());out.put("physicalChain",plan.manifest().selection().physicalChain());
+        }
+        var reset = plan.manifest().historyReset();
+        if (reset != null) {
+            out.put("missingResources", new ArrayList<>(reset.missingResources()));
+            out.put("cacheDatabaseCount", reset.namespaces().size());
+            out.put("historyResetRequires", List.of("ISOLATE_OLD_WRITERS", "REAUTHENTICATE", "CONFIRM_ALL_STOPPED", "CONFIRM_FULL_PER_PIPELINE"));
         }
         out.put("pipelineIds", new ArrayList<>(plan.manifest().selection().pipelineIds())); out.put("affectedPipelineIds", new ArrayList<>(plan.manifest().affectedPipelineIds()));
         out.put("definitionHashes", plan.manifest().definitionHashes()); out.put("dependencyHash", plan.manifest().dependencyHash());

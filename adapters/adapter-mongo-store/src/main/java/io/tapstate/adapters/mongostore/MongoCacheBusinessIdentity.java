@@ -95,7 +95,9 @@ final class MongoCacheBusinessIdentity {
                 Map.of("installed", String.valueOf(version), "supported", String.valueOf(MongoCacheClusterRecoveryPreparation.VERSION)), null);
         if (version < 1 || !MongoCacheIdentity.READY.equals(schema.get("phase"))) throw businessFenced();
         if (MongoCacheClusterRecoveryPreparation.published(schema)) {
-            MongoCacheClusterRecoveryPreparation.requireMarker(schema, scope, MongoCacheIdentity.READY);
+            var marker = MongoCacheClusterRecoveryPreparation.requireMarker(schema, scope, MongoCacheIdentity.READY);
+            if ("HISTORY_RESET".equals(marker.get("origin")))
+                MongoCacheHistoryReset.requireBusinessReceipt(identity, scope, marker.getString("operationId"));
         } else if (schema.containsKey(MongoCacheClusterRecoveryPreparation.MARKER)) throw unreadable();
         if (version == MongoValidationSchema.VERSION || schema.containsKey("validation")) {
             if (!(schema.get("validation") instanceof Document value)) throw unreadable();

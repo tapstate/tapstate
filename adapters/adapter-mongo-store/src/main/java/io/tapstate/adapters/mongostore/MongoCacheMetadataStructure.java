@@ -84,6 +84,13 @@ final class MongoCacheMetadataStructure {
         prepareInTransaction(session, requireActive, List.of(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS));
     }
 
+    /** The reset inventory already established which of the four history namespaces survived. */
+    void prepareMissingHistoryInTransaction(ClientSession session, Set<String> retained, Runnable active) {
+        var missing = MongoCacheClusterHistory.TABLES.stream()
+                .filter(table -> !retained.contains(table.collectionName())).toList();
+        prepareInTransaction(session, active, missing);
+    }
+
     private void prepareInTransaction(ClientSession session, Runnable requireActive, List<SystemCollections> tables) {
         Objects.requireNonNull(session, "session"); Objects.requireNonNull(requireActive, "requireActive");
         if (!session.hasActiveTransaction()) throw new IllegalStateException("metadata preparation requires its owner's transaction");

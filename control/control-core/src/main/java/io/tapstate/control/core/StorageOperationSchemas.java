@@ -36,10 +36,12 @@ final class StorageOperationSchemas {
         defs.put("StorageSetupActivateRequest", object(List.of("operationId", "generation", "bindingVersion"),
                 Map.of("operationId", text(), "generation", positive(), "bindingVersion", positive())));
         defs.put("StorageRecoveryPlanRequest", object(List.of("scope", "pipelineIds"), Map.of(
-                "scope", choice("PIPELINE", "CLUSTER"), "pipelineIds", Map.of("type", "array", "items", text(), "maxItems", 64), "operationId", text(), "previousOperationId", text())));
+                "scope", choice("PIPELINE", "CLUSTER", "CLUSTER_HISTORY_RESET"), "pipelineIds", Map.of("type", "array", "items", text(), "maxItems", 64), "operationId", text(), "previousOperationId", text())));
         defs.put("StorageRecoveryConfirmRequest", object(List.of("operationId", "planHash", "controlRevision", "confirmed"), Map.of(
                 "operationId", text(), "planHash", text(), "controlRevision", positive(),
-                "confirmed", Map.of("type", "boolean", "const", true))));
+                "confirmed", Map.of("type", "boolean", "const", true),
+                "oldWritersIsolated", Map.of("type", "boolean", "const", true,
+                        "description", "Required for a Cluster history reset. Confirms isolation of all old members, in-flight writes and uncontrolled DDL."))));
         defs.put("StorageRecoveryStatusRequest", operation());
         defs.put("ConfigurationExportRequest", object(List.of("resourceIds", "usernames", "transferKey"), Map.of(
                 "resourceIds", Map.of("type", "array", "items", text(), "maxItems", 64),
@@ -88,7 +90,7 @@ final class StorageOperationSchemas {
         defs.put("StorageStatusResult", object(requiredSnapshot, snapshot));
         var recovery = new LinkedHashMap<String,Object>();
         recovery.put("operationId", text()); recovery.put("previousOperationId", Map.of("anyOf", List.of(text(), Map.of("type", "null"))));
-        recovery.put("phase", choice("PLANNED", "CONFIRMED", "RUNNING", "COMPLETE")); recovery.put("scope", choice("PIPELINE", "CLUSTER"));
+        recovery.put("phase", choice("PLANNED", "CONFIRMED", "RUNNING", "COMPLETE")); recovery.put("scope", choice("PIPELINE", "CLUSTER", "CLUSTER_HISTORY_RESET"));
         recovery.put("pipelineIds", Map.of("type", "array", "items", text())); recovery.put("affectedPipelineIds", Map.of("type", "array", "items", text()));
         recovery.put("definitionHashes", stringMap()); recovery.put("dependencyHash", text()); recovery.put("configurationRevision", nonnegative());
         recovery.put("controlRevision", positive()); recovery.put("planHash", text()); recovery.put("clusterId", text()); recovery.put("bindingVersion", positive());
@@ -96,7 +98,11 @@ final class StorageOperationSchemas {
         recovery.put("preflightCurrent",Map.of("type","boolean"));
         recovery.put("targetPolicies",Map.of("type","array","items",object(List.of("node","source","policy"),Map.of("node",text(),"source",text(),"policy",choice("APPEND","CLEAR","FAIL")))));
         recovery.put("executionErrorCode",Map.of("anyOf",List.of(text(),Map.of("type","null"))));
-        var recoveryResult = object(List.copyOf(recovery.keySet()), recovery);
+        var requiredRecovery = List.copyOf(recovery.keySet());
+        recovery.put("missingResources", Map.of("type", "array", "items", text()));
+        recovery.put("cacheDatabaseCount", positive());
+        recovery.put("historyResetRequires", Map.of("type", "array", "items", text()));
+        var recoveryResult = object(requiredRecovery, recovery);
         defs.put("StorageRecoveryPlanResult", recoveryResult); defs.put("StorageRecoveryConfirmResult", recoveryResult);
         defs.put("StorageRecoveryStatusResult", Map.of("anyOf", List.of(recoveryResult, object(List.of("operationId", "phase"),
                 Map.of("operationId", text(), "phase", choice("UNKNOWN"))))));

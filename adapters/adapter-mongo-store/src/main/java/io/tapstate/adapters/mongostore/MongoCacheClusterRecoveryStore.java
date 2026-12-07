@@ -506,7 +506,7 @@ final class MongoCacheClusterRecoveryStore implements ClusterRecoveryStore {
                 .append(ATTEMPTS, row.get(ATTEMPTS));
     }
 
-    private static Item decode(Document row) {
+    static Item decode(Document row) {
         if ("IDLE".equals(row.get(STATE))) return null;
         try {
             return new Item(Cause.valueOf(row.getString("cause")), State.valueOf(row.getString(STATE)), row.getLong(INTENT),

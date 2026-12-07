@@ -33,6 +33,12 @@ class StorageControlDispatcherTest {
                 StorageSetupService.Layer.CACHE, StorageControlDispatcher.Health.AVAILABLE, StorageSetupService.Layer.MASTER, StorageControlDispatcher.Health.AVAILABLE), List.of("storage.recovery.plan"), false);
         final StorageRecoveryService recovery = new StorageRecoveryService(recoveries, new StorageRecoveryService.Inspector() {
             @Override public StorageRecoveryCommands.Manifest inspect(CacheAuthScope scope, StorageRecoveryCommands.Selection selection) {
+                if (selection.extent() == StorageRecoveryCommands.Extent.CLUSTER_HISTORY_RESET) {
+                    var inventory = new ClusterHistoryResetInventory(Map.of("private-cache-name", List.of("cache_identity")),
+                            Set.of("cluster_recovery_queue"), "b".repeat(64));
+                    return new StorageRecoveryCommands.Manifest(selection, Set.of("pipeline"), Map.of("pipeline", "a".repeat(64)),
+                            inventory.fingerprint(), 5, null, inventory);
+                }
                 if(selection.extent()==StorageRecoveryCommands.Extent.SHARED_SRS) {
                     var business=new CacheBusinessScope(scope.clusterId(),scope.bindingVersion(),scope.cacheIncarnation());var owner=new WorkloadOwner("node","boot");
                     var previous=new CapturePreparation(business,CapturePreparation.Mode.SHARED_SRS,selection.physicalChain(),"capture","mc-"+"a".repeat(64),UUID.randomUUID().toString(),selection.canonicalChain(),UUID.randomUUID().toString());
@@ -134,6 +140,24 @@ class StorageControlDispatcherTest {
         assertThat(f.recoveries.plan.manifest().selection()).isEqualTo(new StorageRecoveryCommands.Selection(StorageRecoveryCommands.Extent.SHARED_SRS,Set.of(),"canonical","old-physical"));
         var query=dispatcher.dispatch("storage.recovery.status",f.admin(),Map.of("operationId",result.get("operationId")));
         assertThat(query).containsEntry("physicalChain","old-physical");assertThat(JsonWriter.write(query)).doesNotContain("captureFence","sourceIdentityHash");
+    }
+
+    @Test void historyResetNeedsExplicitIsolationAndDoesNotDisclosePhysicalCacheNames() {
+        var f = new Fixture();
+        var dispatcher = f.dispatcher();
+        var planned = dispatcher.dispatch("storage.recovery.plan", f.admin(),
+                Map.of("scope", "CLUSTER_HISTORY_RESET", "pipelineIds", List.of()));
+        assertThat(planned).containsEntry("missingResources", List.of("cluster_recovery_queue"))
+                .containsEntry("cacheDatabaseCount", 1).containsEntry("affectedPipelineIds", List.of("pipeline"));
+        assertThat(JsonWriter.write(planned)).doesNotContain("private-cache-name", "cache_identity");
+        var confirmation = new LinkedHashMap<>(Map.<String, Object>of("operationId", planned.get("operationId"),
+                "planHash", planned.get("planHash"), "controlRevision", planned.get("controlRevision"), "confirmed", true));
+        assertThatThrownBy(() -> dispatcher.dispatch("storage.recovery.confirm", f.admin(), confirmation))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_SCOPE_CONFLICT));
+        assertThat(f.recoveries.confirms).isZero();
+        confirmation.put("oldWritersIsolated", true);
+        assertThat(dispatcher.dispatch("storage.recovery.confirm", f.admin(), confirmation)).containsEntry("phase", "CONFIRMED");
+        assertThat(f.recoveries.confirms).isEqualTo(1);
     }
     @Test void malformedSharedCoordinatesAndInventedAffectedPipelinesNeverReachPlanning() {
         var f=new Fixture();var dispatcher=f.dispatcher();

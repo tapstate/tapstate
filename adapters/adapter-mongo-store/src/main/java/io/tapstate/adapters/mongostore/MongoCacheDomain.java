@@ -158,6 +158,43 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         businessActive(); loadAuthScope(expected); requireAuthOnlyRecovery(expected);
     }
 
+    io.tapstate.spi.store.ClusterHistoryResetInventory inspectClusterHistoryReset(CachePreparation original,
+            List<io.tapstate.spi.store.PipelinePreparation> pipelines, Runnable active) {
+        return historyReset(active).inspect(original, pipelines);
+    }
+
+    long retireClusterHistoryReset(CachePreparation original, String operation,
+            io.tapstate.spi.store.ClusterHistoryResetInventory inventory,
+            List<io.tapstate.spi.store.PipelinePreparation> pipelines, Runnable active) {
+        return historyReset(active).retire(original, operation, inventory, pipelines);
+    }
+
+    long sealClusterHistoryReset(CachePreparation original, String operation,
+            io.tapstate.spi.store.ClusterHistoryResetInventory inventory, Runnable active) {
+        return historyReset(active).seal(original, operation, inventory);
+    }
+
+    CachePreparation replaceClusterHistoryReset(CachePreparation source, CachePreparation target, String operation,
+            io.tapstate.spi.store.ClusterHistoryResetInventory inventory, long sealedRevision, Runnable active) {
+        return historyReset(active).replace(source, target, operation, inventory, sealedRevision);
+    }
+
+    boolean hasHistoryResetReplacement(CachePreparation target, String operation,
+            io.tapstate.spi.store.ClusterHistoryResetInventory inventory, Runnable active) {
+        return historyReset(active).hasReplacement(target, operation, inventory);
+    }
+
+    void prepareClusterHistoryResetBusiness(CachePreparation business, String operation,
+            io.tapstate.spi.store.ClusterHistoryResetInventory inventory, long configurationRevision,
+            String validationOperation, Runnable active) {
+        historyReset(active).prepareBusiness(business, operation, inventory, configurationRevision, validationOperation);
+    }
+
+    private MongoCacheHistoryReset historyReset(Runnable active) {
+        return new MongoCacheHistoryReset(client, database, rateRetention, targetFingerprint, operatorDatabases,
+                () -> { businessActive(); active.run(); });
+    }
+
     void prepareConfirmedInitialBusiness(io.tapstate.spi.store.CachePreparation original, Runnable active) {
         active.run(); loadAuthScope(original.authScope());
         facts(original.authScope()).beginConfirmedBusiness(original.operationId(), active, () -> requireAuthOnlyRecovery(original.authScope()));

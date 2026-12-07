@@ -534,8 +534,24 @@ class MongoCacheClusterHistoryIT {
                 var successorHolder = claims.acquirePipeline(first.scope(), peer, 1, ttl).claim();
                 assertThat(queue.discover(firstIntent, WorkloadClaimFence.from(successorHolder), cold).orElseThrow().sequence())
                         .isEqualTo(firstItem.sequence());
-                assertThatThrownBy(() -> claims.advanceExecution(successorHolder, 1, nodes))
-                        .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+                var protectedTables = List.of(SystemCollections.CACHE_WORKLOAD_CLAIMS,
+                        SystemCollections.CACHE_PIPELINE_STATE, SystemCollections.CACHE_CLUSTER_CAPACITY_OCCUPANCY,
+                        SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE);
+                var beforeReplay = protectedTables.stream().map(table -> table.on(db).find()
+                        .sort(new Document("_id", 1)).into(new ArrayList<>())).toList();
+                var replayCommands = new ArrayList<String>();
+                MongoCommandObservation.COLLECTIONS.set((command, collection) -> replayCommands.add(command + ":" + collection));
+                try {
+                    assertThatThrownBy(() -> claims.advanceExecution(successorHolder, 1, nodes))
+                            .isInstanceOfSatisfying(TapstateException.class,
+                                    failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+                } finally {
+                    MongoCommandObservation.COLLECTIONS.remove();
+                }
+                assertThat(replayCommands).containsSubsequence("findAndModify:workload_claims", "update:pipeline_state",
+                        "abortTransaction:").doesNotContain("commitTransaction:");
+                assertThat(protectedTables.stream().map(table -> table.on(db).find()
+                        .sort(new Document("_id", 1)).into(new ArrayList<>())).toList()).isEqualTo(beforeReplay);
                 assertThat(queue.ready(secondIntent, bFence, members, demand)).isTrue();
                 var next = claims.advanceExecution(b, 1, nodes).orElseThrow();
                 assertThat(queue.result(secondIntent, WorkloadClaimFence.from(next), false, "original-failure", Duration.ZERO)).isFalse();
@@ -553,6 +569,7 @@ class MongoCacheClusterHistoryIT {
                 });
             } finally {
                 db.drop();
+                assertThat(client.listDatabaseNames().into(new ArrayList<>())).doesNotContain(db.getName());
             }
         }
     }

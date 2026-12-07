@@ -37,6 +37,8 @@ final class MongoCacheClusterRecoveryPreparation {
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
     private static final Set<String> MARKER_FIELDS = Set.of(
             "operationId", "scope", "sourceVersion", "configurationRevision", PHASE, "cursor", "preparedCount");
+    private static final Set<String> RESET_FIELDS = Set.of(
+            "operationId", "scope", "origin", "configurationRevision", PHASE, "cursor", "preparedCount");
 
     record Page(long revision, List<PipelinePreparation> pipelines, boolean lifecyclePending) { }
 
@@ -116,7 +118,7 @@ final class MongoCacheClusterRecoveryPreparation {
             identity.requireStoppedClaims(session, scope);
             long count = marker.getLong("preparedCount");
             for (var pipeline : page.pipelines()) {
-                if (prepared(session, pipeline)) {
+                if (prepared(session, database, scope, pipeline)) {
                     roots.seedPipeline(session, pipeline.scope(), pipeline.preparationId());
                     count = Math.incrementExact(count);
                 }
@@ -168,7 +170,7 @@ final class MongoCacheClusterRecoveryPreparation {
             checked = Math.addExact(checked, transaction(session -> {
                 long count = 0;
                 for (var pipeline : page.pipelines()) {
-                    if (prepared(session, pipeline)) {
+                    if (prepared(session, database, scope, pipeline)) {
                         if (check != Check.SOURCE) roots.requirePipeline(session, pipeline.scope(), pipeline.preparationId());
                         count++;
                     }
@@ -179,7 +181,7 @@ final class MongoCacheClusterRecoveryPreparation {
         }
     }
 
-    private boolean prepared(ClientSession session, PipelinePreparation pipeline) {
+    static boolean prepared(ClientSession session, MongoDatabase database, CacheBusinessScope scope, PipelinePreparation pipeline) {
         if (pipeline.phase() == PipelinePreparation.Phase.UNASSIGNED) return false;
         if (!scope.clusterId().equals(pipeline.scope().clusterId())
                 || scope.bindingVersion() != pipeline.scope().bindingVersion()
@@ -245,17 +247,29 @@ final class MongoCacheClusterRecoveryPreparation {
 
     static boolean published(Document schema) { return schema != null && Integer.valueOf(VERSION).equals(schema.get(VERSION_FIELD)); }
 
+    static Document resetMarker(CacheBusinessScope scope, String operation, long revision) {
+        return new Document("operationId", operation).append("scope", MongoValidationControlStore.scope(scope))
+                .append("origin", "HISTORY_RESET").append("configurationRevision", revision)
+                .append(PHASE, READY).append("cursor", null).append("preparedCount", 0L);
+    }
+
     static Document requireMarker(Document schema, CacheBusinessScope scope, String phase) {
         if (!(schema.get(MARKER) instanceof Document marker)
-                || !MARKER_FIELDS.equals(marker.keySet()) || !phase.equals(marker.get(PHASE)) || !phase.equals(schema.get(PHASE))
+                || !phase.equals(marker.get(PHASE)) || !phase.equals(schema.get(PHASE))
                 || !MongoValidationControlStore.scope(scope).equals(marker.get("scope"))
                 || !(marker.get("operationId") instanceof String operation) || operation.isBlank()
-                || !(marker.get("sourceVersion") instanceof Integer source) || source < 1 || source > 2
                 || !(marker.get("configurationRevision") instanceof Long revision) || revision < 0
                 || !(marker.get("preparedCount") instanceof Long count) || count < 0
-                || marker.get("cursor") != null && !(marker.get("cursor") instanceof String)
-                || (PREPARING.equals(phase) ? !Integer.valueOf(source).equals(schema.get(VERSION_FIELD)) : !published(schema)))
+                || marker.get("cursor") != null && !(marker.get("cursor") instanceof String))
             throw unreadable(MARKER);
+        if (marker.containsKey("origin")) {
+            if (!RESET_FIELDS.equals(marker.keySet()) || !READY.equals(phase) || !published(schema)
+                    || !resetMarker(scope, operation, revision).equals(marker)) throw unreadable(MARKER);
+        } else if (!MARKER_FIELDS.equals(marker.keySet())
+                || !(marker.get("sourceVersion") instanceof Integer source) || source < 1 || source > 2
+                || (PREPARING.equals(phase) ? !Integer.valueOf(source).equals(schema.get(VERSION_FIELD)) : !published(schema))) {
+            throw unreadable(MARKER);
+        }
         return marker;
     }
 

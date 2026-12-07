@@ -536,6 +536,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             if (!held.scope().equals(original.scope())) throw fenced();
             var next = change.apply(session, held);
             if (!next.equals(held)) {
+                requireHistoryResetAllowsIntentWrite(session, original.scope().pipelineId());
                 ConfigurationVersion.advance(session, versions, client);
                 MongoPipelineStateMappings.writeConnectorBindings(session, database, mapping, next);
             }
@@ -554,6 +555,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             }
             var pending = requirePending(held, startIntentRevision);
             if ((pending.phase() == ConnectorRunBindings.Phase.PUBLISHED) != published) throw fenced();
+            requireHistoryResetAllowsIntentWrite(session, scope.pipelineId());
             ConfigurationVersion.advance(session, versions, client);
             MongoPipelineStateMappings.writeConnectorBindings(session, database, mapping,
                     new ConnectorRunBindings(scope, held.effectiveIntentRevision(), held.effective(), null));
@@ -637,6 +639,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
 
             var version = MongoStartConfigRead.row(snapshot, "version", ConfigurationVersion.ID);
             if (version.isEmpty()) return fallback;
+            requireHistoryResetAllowsIntentWrite(MongoStartConfigRead.boundedRow(snapshot, "recovery", "cluster"), pipeline);
             // Read the original CACHE generation before committing the guarded CONFIG intent.
             verifyRetainedSources.run();
             ConfigurationVersion.advanceStart(session, versions, database, version.orElseThrow(), schema.orElse(null), snapshot);
@@ -693,6 +696,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             var receipt = new Document("formatVersion", 1).append("scope", MongoPipelinePreparationFacts.scope(scope))
                     .append("stopRevision", live.intentRevision()).append("intentRevision", revision)
                     .append("result", (cleared ? FirstClearResult.CLEARED : FirstClearResult.UNPROVEN).name());
+            requireHistoryResetAllowsIntentWrite(session, scope.pipelineId());
             ConfigurationVersion.advance(session, versions, client);
             if (mappings.updateOne(session, mapping, new Document("$set", new Document(FIRST_CLEAR, receipt))
                     .append("$inc", new Document("noteWriteFence", 1L))).getMatchedCount() != 1) throw fenced();
@@ -924,6 +928,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                         && !retainsRun(held, desired)) return ClearingStopWrite.VERSION_CONFLICT;
             }
             if (desired == null && current != null && Boolean.TRUE.equals(current.get("deleted"))) return ClearingStopWrite.SAVED;
+            requireHistoryResetAllowsIntentWrite(session, scope.pipelineId());
             ConfigurationVersion.advance(session, versions, client);
             if (artifact != null && desired != null && desired.targetState() == PipelineState.STOPPED && desired.purgeState()
                     && preparationPhase(scope, generation) == PipelinePreparation.Phase.COMPLETE) {
@@ -932,6 +937,16 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             writeIntent(session, scope, revision, desired, pending, current, generation, explicitStart);
             return ClearingStopWrite.SAVED;
         });
+    }
+
+    private void requireHistoryResetAllowsIntentWrite(ClientSession session, String pipeline) {
+        var root = SystemCollections.STORAGE_RECOVERY.on(database).find(session, new Document("_id", "cluster")).first();
+        requireHistoryResetAllowsIntentWrite(root, pipeline);
+    }
+
+    private static void requireHistoryResetAllowsIntentWrite(Document root, String pipeline) {
+        if (root != null && MongoClusterHistoryResetControl.activePlan(root)
+                .filter(plan -> plan.manifest().affectedPipelineIds().contains(pipeline)).isPresent()) throw fenced();
     }
 
     /** A registered clear can be acknowledged again, but only an unregistered clear can be carried into Start. */
