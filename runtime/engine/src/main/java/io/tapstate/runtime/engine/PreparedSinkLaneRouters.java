@@ -9,6 +9,7 @@ import io.tapstate.spi.sink.TargetKeyConstraints;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 
 /** Prepares once, then distributes the same target equality evidence to every router in the execution. */
@@ -21,11 +22,12 @@ final class PreparedSinkLaneRouters implements ProcessorMetaSupplier {
     private final TargetPreparationGroup group;
     private final ChainAxes axes;
     private final Map<Integer, List<String>> chains;
+    private final Set<String> assembledStreams;
     private transient ProcessorMetaSupplier delegate;
     private transient Context context;
 
     private PreparedSinkLaneRouters(String node, Map<String, SinkTarget> targets, PreparesTargets preparation, TargetPreparationGroup group,
-            ChainAxes axes, Map<Integer, List<String>> chains) {
+            ChainAxes axes, Map<Integer, List<String>> chains, Set<String> assembledStreams) {
         this.node = Objects.requireNonNull(node, "node");
         this.targets = Map.copyOf(targets);
         this.preparation = Objects.requireNonNull(preparation, "preparation");
@@ -33,14 +35,20 @@ final class PreparedSinkLaneRouters implements ProcessorMetaSupplier {
         this.axes = axes;
         this.chains = chains == null ? Map.of() : chains.entrySet().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
                 Map.Entry::getKey, entry -> List.copyOf(entry.getValue())));
+        this.assembledStreams = assembledStreams == null ? Set.of() : Set.copyOf(assembledStreams);
     }
 
     static ProcessorMetaSupplier of(String node, Map<String, SinkTarget> targets, PreparesTargets preparation, TargetPreparationGroup group,
             ChainAxes axes, Map<Integer, List<String>> chains, int plannedMembers) {
+        return of(node, targets, preparation, group, axes, chains, plannedMembers, Set.of());
+    }
+
+    static ProcessorMetaSupplier of(String node, Map<String, SinkTarget> targets, PreparesTargets preparation, TargetPreparationGroup group,
+            ChainAxes axes, Map<Integer, List<String>> chains, int plannedMembers, Set<String> assembledStreams) {
         if (!preparation.supportsParallelKeyMoves()) {
             throw new IllegalArgumentException("sink does not support inspected parallel key moves");
         }
-        return PlannedMembersGuard.of(new PreparedSinkLaneRouters(node, targets, preparation, group, axes, chains),
+        return PlannedMembersGuard.of(new PreparedSinkLaneRouters(node, targets, preparation, group, axes, chains, assembledStreams),
                 plannedMembers);
     }
 
@@ -52,7 +60,8 @@ final class PreparedSinkLaneRouters implements ProcessorMetaSupplier {
         var targetTables = targets;
         var chainAxes = axes;
         var inputChains = chains;
-        SupplierEx<Processor> processors = () -> new SinkLaneRouter(name, targetTables, evidence, chainAxes, inputChains);
+        var assembled = assembledStreams;
+        SupplierEx<Processor> processors = () -> new SinkLaneRouter(name, targetTables, evidence, chainAxes, inputChains, assembled);
         delegate = ProcessorMetaSupplier.of(ProcessorSupplier.of(processors));
         delegate.init(context);
     }

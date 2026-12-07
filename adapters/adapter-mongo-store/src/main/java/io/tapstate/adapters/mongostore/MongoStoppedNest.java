@@ -37,6 +37,9 @@ final class MongoStoppedNest {
         return scan(client, active, visitor, current(true));
     }
 
+    private static final long MAX_REPLACEMENT_ROOTS = 50_000L;
+    private static final long MAX_REPLACEMENT_BYTES = 128L * 1024 * 1024;
+
     private record Replacement(MongoStoppedNest scan, Boundary before, OperatorPlacement root,
             Map<OperatorPlacement, Long> counts, String digest, Runnable active, Consumer<BiConsumer<String, byte[]>> replay)
             implements SinkPreparationStore.NestReplacement {}
@@ -46,29 +49,87 @@ final class MongoStoppedNest {
         catch (java.security.NoSuchAlgorithmException unavailable) { throw new IllegalStateException(unavailable); }
     }
 
-    // Frame opaque UTF-16 keys and byte arrays. Inventory order and per-placement counts bind each row to its map.
-    private static void fingerprint(MessageDigest digest, String key, byte[] state, boolean pending) {
-        if (pending) throw MongoCachePipelineAccess.claimFenced();
-        digest.update(java.nio.ByteBuffer.allocate(8).putInt(key.length()).putInt(state.length).array());
-        for (int i = 0; i < key.length(); i++) {
-            digest.update((byte) (key.charAt(i) >>> 8));
-            digest.update((byte) key.charAt(i));
+    /**
+     * Order-independent 256-bit multiset sum of per-record SHA-256 digests paired with record count.
+     * Unsorted placement cursor scans can return the same documents in a different physical order after
+     * a primary stepdown or compaction without any logical state mutation.
+     */
+    static final class Fingerprint {
+        private final int[] sum = new int[8];
+        private long count;
+
+        void add(OperatorPlacement placement, String key, byte[] state, boolean pending) {
+            if (pending) throw MongoCachePipelineAccess.claimFenced();
+            var hash = digest();
+            updateText(hash, placement.database());
+            updateText(hash, placement.stepId());
+            updateText(hash, placement.pathId());
+            updateText(hash, placement.namespace());
+            updateText(hash, key);
+            hash.update(java.nio.ByteBuffer.allocate(4).putInt(state.length).array());
+            hash.update(state);
+            byte[] entry = hash.digest();
+            long carry = 0;
+            for (int i = 7; i >= 0; i--) {
+                int offset = i * 4;
+                long lane = ((entry[offset] & 0xffL) << 24)
+                        | ((entry[offset + 1] & 0xffL) << 16)
+                        | ((entry[offset + 2] & 0xffL) << 8)
+                        | (entry[offset + 3] & 0xffL);
+                long total = (sum[i] & 0xffff_ffffL) + lane + carry;
+                sum[i] = (int) total;
+                carry = total >>> 32;
+            }
+            count++;
         }
-        digest.update(state);
+
+        private static void updateText(MessageDigest hash, String text) {
+            hash.update(java.nio.ByteBuffer.allocate(4).putInt(text.length()).array());
+            for (int i = 0; i < text.length(); i++) {
+                hash.update((byte) (text.charAt(i) >>> 8));
+                hash.update((byte) text.charAt(i));
+            }
+        }
+
+        String hex() {
+            var encoded = java.nio.ByteBuffer.allocate(40);
+            for (int word : sum) encoded.putInt(word);
+            encoded.putLong(count);
+            return HexFormat.of().formatHex(encoded.array());
+        }
+    }
+
+    static void requireReplacementBudget(String pipelineId, String target, long roots, long bytes,
+            long maxRoots, long maxBytes) {
+        if (roots > maxRoots) {
+            throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.SINK_MODEL_CAPACITY,
+                    Map.of("pipeline", pipelineId, "target", target, "bytes", roots, "limit", maxRoots), null);
+        }
+        if (bytes > maxBytes) {
+            throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.SINK_MODEL_CAPACITY,
+                    Map.of("pipeline", pipelineId, "target", target, "bytes", bytes, "limit", maxBytes), null);
+        }
     }
 
     MongoCacheDomain.StartingNestReading starting(MongoClient client, Runnable active, PipelineStoreViews.NestVisitor visitor,
             OperatorPlacement root, Consumer<BiConsumer<String, byte[]>> replay) {
         var opening = new MongoStoppedNest(access, epoch, PipelineState.RUNNING);
         var before = opening.current(true);
-        var hash = digest();
+        var hash = new Fingerprint();
+        var rootStats = new long[2];
         var reading = opening.scan(client, active, (placement, key, state, pending) -> {
-            fingerprint(hash, key, state, pending);
+            hash.add(placement, key, state, pending);
+            if (root.equals(placement)) {
+                rootStats[0]++;
+                rootStats[1] += state.length + 2L * key.length();
+                requireReplacementBudget(access.scope.pipelineId(), root.namespace(),
+                        rootStats[0], rootStats[1], MAX_REPLACEMENT_ROOTS, MAX_REPLACEMENT_BYTES);
+            }
             visitor.accept(placement, key, state, pending);
         }, before);
         if (!reading.counts().containsKey(root)) throw MongoCachePipelineAccess.claimFenced();
         return new MongoCacheDomain.StartingNestReading(reading,
-                new Replacement(opening, before, root, reading.counts(), HexFormat.of().formatHex(hash.digest()), active, replay));
+                new Replacement(opening, before, root, reading.counts(), hash.hex(), active, replay));
     }
 
     static void replace(ClientSession session, MongoCachePipelineAccess access, SinkPreparationStore.NestReplacement proof) {
@@ -84,16 +145,16 @@ final class MongoStoppedNest {
             if (current.checkpointFence() <= before.checkpointFence() || current.writes() <= before.writes()) {
                 throw MongoCachePipelineAccess.claimFenced();
             }
-            var hash = digest();
+            var hash = new Fingerprint();
             for (var location : current.inventory().getList("placements", Document.class)) {
                 var placement = MongoOperatorInventory.placement(access.scope, location);
                 if (placement.resource() != OperatorPlacement.Resource.NEST_STATE) continue;
                 var store = new MongoCacheOperatorStateStore(image.scan().access, placement);
                 long count = store.inspectStopped(session, current.inventory(), image.active(),
-                        (map, key, state, pending) -> fingerprint(hash, key, state, pending));
+                        (map, key, state, pending) -> hash.add(map, key, state, pending));
                 if (count != image.counts().get(placement)) throw MongoCachePipelineAccess.claimFenced();
             }
-            if (!image.digest().equals(HexFormat.of().formatHex(hash.digest()))) throw MongoCachePipelineAccess.claimFenced();
+            if (!image.digest().equals(hash.hex())) throw MongoCachePipelineAccess.claimFenced();
         }
         new MongoCacheOperatorStateStore(image.scan().access, image.root()).replaceStoppedRoots(session, before.inventory(),
                 image.counts().get(image.root()), image.replay());

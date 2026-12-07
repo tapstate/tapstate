@@ -48,11 +48,17 @@ final class SinkLaneClaims implements java.io.Serializable {
     private final SinkTarget target;
     private final TargetKeyConstraints constraints;
     private final List<List<String>> secondary;
+    private final boolean assembled;
 
     SinkLaneClaims(String node, String stream, SinkTarget target, TargetKeyConstraints constraints) {
+        this(node, stream, target, constraints, false);
+    }
+
+    SinkLaneClaims(String node, String stream, SinkTarget target, TargetKeyConstraints constraints, boolean assembled) {
         this.node = node;
         this.target = target;
         this.constraints = constraints;
+        this.assembled = assembled;
         var keys = new ArrayList<>(constraints.uniqueKeys());
         if (target.explicitMatchFields()) {
             requireSelectedKey(node, stream, target, constraints);
@@ -65,12 +71,18 @@ final class SinkLaneClaims implements java.io.Serializable {
 
     static Map<String, SinkLaneClaims> prepare(String node, Map<String, SinkTarget> targets,
             Map<String, TargetKeyConstraints> evidence) {
+        return prepare(node, targets, evidence, Set.of());
+    }
+
+    static Map<String, SinkLaneClaims> prepare(String node, Map<String, SinkTarget> targets,
+            Map<String, TargetKeyConstraints> evidence, Set<String> assembledStreams) {
         var byStream = new LinkedHashMap<String, SinkLaneClaims>();
         var byTable = new HashMap<String, SinkLaneClaims>();
         targets.forEach((stream, target) -> {
             if (!target.keyed()) return;
             var claims = new SinkLaneClaims(node, stream, target,
-                    evidence.getOrDefault(stream, TargetKeyConstraints.unknown()));
+                    evidence.getOrDefault(stream, TargetKeyConstraints.unknown()),
+                    assembledStreams.contains(stream));
             var previous = byTable.putIfAbsent(target.table(), claims);
             if (previous != null && (!sharesSelectedKey(previous.target, target) || !claims.samePhysicalProof(previous))) {
                 throw RoutingKeys.unknownTargetOrder(node, stream);
@@ -176,7 +188,10 @@ final class SinkLaneClaims implements java.io.Serializable {
     private boolean ordersByTable(Envelope e) {
         if (e.before() == null) return false;
         boolean deleting = e.op() == Op.DELETE;
-        if (!deleting && (e.op() != Op.UPDATE || differs(e, target.keyColumns()))) return false;
+        // Assembled outputs (such as Nest) carry logical history keys in before, never target-only
+        // secondary unique columns. Table-order the move when only secondary old values are omitted.
+        boolean allowsAssembledMove = assembled && target.explicitMatchFields();
+        if (!deleting && (e.op() != Op.UPDATE || (!allowsAssembledMove && differs(e, target.keyColumns())))) return false;
         // describe always claims the complete primary key, even when a secondary tuple is absent.
         boolean omitted = false;
         for (var columns : secondary) {

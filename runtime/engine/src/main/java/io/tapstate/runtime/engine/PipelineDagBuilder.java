@@ -377,6 +377,7 @@ public final class PipelineDagBuilder {
         // drain independently, so a later position can land before an earlier one - the same reading an
         // assembly needs, and for the same reason.
         boolean assembled = shape.anyNative();
+        Set<String> assembledStreams = new LinkedHashSet<>();
         // Jet rejects two edges that share a source or destination ordinal, so every edge takes the
         // next free ordinal on each of its endpoints; a fan-in (union) and a fan-out (multi-sink)
         // then wire without collision.
@@ -411,7 +412,7 @@ public final class PipelineDagBuilder {
         List<SinkNode> logicalSinks = guardPeerClears(sinkNodes(pipeline, bindings), shape);
         var selected = selectedPaths(pipeline, bindings, logicalSinks, rawSources, shape, trace);
         var assembledStages = new HashMap<String, String>();
-        if (bindings.nest() != null) {
+        if (trace == null && bindings.nest() != null) {
             bindings.nest().compiledPlan().ifPresent(plan -> plan.steps().forEach((id, nest) ->
                     nest.stages().forEach(stage -> assembledStages.put(stage.node(), id))));
         }
@@ -465,6 +466,7 @@ public final class PipelineDagBuilder {
                     if (chains != null) {
                         chains.assembled(step.id(), nestUpstream(inline.from(), bindings));
                     }
+                    assembledStreams.add(step.id());
                     assembled = true;
                     continue;
                 }
@@ -491,6 +493,7 @@ public final class PipelineDagBuilder {
                     if (chains != null) {
                         chains.assembled(step.id(), nestUpstream(inline.from(), bindings));
                     }
+                    assembledStreams.add(step.id());
                     assembled = true;
                     continue;
                 }
@@ -528,6 +531,7 @@ public final class PipelineDagBuilder {
                         // The rows it sends are rows of its own, never rows a source read.
                         chains.assembled(name, upstream);
                     }
+                    assembledStreams.add(name);
                     connect(dag, verticesOf(upstream, byKey), vertex, outboundOrdinal, inboundOrdinal, shape);
                     attachTraceInputs(dag, name, step.from(), bindings, byKey, trace,
                             outboundOrdinal, inboundOrdinal, shape);
@@ -560,7 +564,7 @@ public final class PipelineDagBuilder {
         for (SinkNode sink : sinks) {
             verticesOf(sink.upstream(), byKey).forEach(upstream -> drawn.feeds(sink.name(), upstream.getName()));
             if (shape.isNative(sink.name())) {
-                drawNativeSink(dag, sink, sinkAck, axes, chains, shape, byKey, outboundOrdinal, inboundOrdinal,
+                drawNativeSink(dag, sink, sinkAck, axes, chains, assembledStreams, shape, byKey, outboundOrdinal, inboundOrdinal,
                         startsTheRun ? roster : null);
                 drawn.add(sink.name(), ROUTE_VERTEX_PREFIX + sink.name());
                 drawn.add(sink.name(), sink.name());
@@ -946,7 +950,7 @@ public final class PipelineDagBuilder {
      * the two edges - each of which carries every chain the sink receives.
      */
     private static void drawNativeSink(DAG dag, SinkNode sink, SinkAckFactory sinkAck, ChainAxes axes,
-            PipelineChains chains, ExecutionShape shape, Map<String, Vertex> byKey,
+            PipelineChains chains, Set<String> assembledStreams, ExecutionShape shape, Map<String, Vertex> byKey,
             Map<Vertex, Integer> outboundOrdinal, Map<Vertex, Integer> inboundOrdinal,
             SinkAckFactory.RunWriters startsTheRun) {
         String name = sink.name();
@@ -956,9 +960,11 @@ public final class PipelineDagBuilder {
         var ingress = RoutingKeys.forSink(name, targets, coordinated);
         var writerLane = RoutingKeys.forSink(name, targets, false);
         var inputs = chains == null ? null : chains.perOrdinal(sink.upstream());
+        var assembledOutputs = chains == null ? Map.<String, List<String>>of() : chains.assembledOutputs(sink.upstream());
+        Set<String> sinkAssembled = chains != null ? assembledOutputs.keySet() : assembledStreams;
         ProcessorMetaSupplier routing = coordinated
                 ? PreparedSinkLaneRouters.of(name, targets, sink.coordination().preparation(), sink.group(), axes, inputs,
-                        shape.plannedMembers())
+                        shape.plannedMembers(), sinkAssembled)
                 : SinkRouter.metaSupplier(targets, axes, inputs, shape.plannedMembers());
         Vertex router = dag.newVertex(ROUTE_VERTEX_PREFIX + name, routing).localParallelism(local);
         for (Vertex upstream : verticesOf(sink.upstream(), byKey)) {
@@ -974,7 +980,7 @@ public final class PipelineDagBuilder {
         ProcessorMetaSupplier writers = SinkProcessor.nativeMetaSupplier(name, sink.writers(),
                 sinkAck, () -> SettledFloor.forRoutedWriter(axes, SettledFloor.DEFAULT_MAX_ENTRIES_PER_CHAIN), edges,
                 shape.plannedMembers(), sink.batch().effectiveMaxRecords(), sink.batch().effectiveMaxWaitMillis(),
-                chains == null ? Map.of() : chains.assembledOutputs(sink.upstream()), targets, coordinated);
+                assembledOutputs, targets, coordinated);
         if (!coordinated) writers = preparingTargets(writers, sink, targets);
         if (startsTheRun != null) {
             writers = WriterRunStart.of(writers, sinkAck, startsTheRun);

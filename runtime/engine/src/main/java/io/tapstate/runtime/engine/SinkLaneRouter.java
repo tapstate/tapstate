@@ -56,8 +56,13 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
 
     SinkLaneRouter(String node, Map<String, SinkTarget> targets, Map<String, TargetKeyConstraints> evidence,
             ChainAxes axes, Map<Integer, List<String>> chains) {
+        this(node, targets, evidence, axes, chains, Set.of());
+    }
+
+    SinkLaneRouter(String node, Map<String, SinkTarget> targets, Map<String, TargetKeyConstraints> evidence,
+            ChainAxes axes, Map<Integer, List<String>> chains, Set<String> assembledStreams) {
         spread = SinkRouter.spreadStreamsOf(targets);
-        claims = SinkLaneClaims.prepare(node, targets, evidence);
+        claims = SinkLaneClaims.prepare(node, targets, evidence, assembledStreams);
         bounds = axes == null ? null : new LevelBounds(chains, axes, this::lowestHeld);
     }
 

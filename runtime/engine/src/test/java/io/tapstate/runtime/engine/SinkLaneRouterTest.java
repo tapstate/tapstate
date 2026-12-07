@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -253,6 +254,48 @@ class SinkLaneRouterTest {
                     .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                             error -> assertThat(error.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN));
             assertThat(f.drain(SinkRouter.BY_KEY)).isEmpty();
+        }
+    }
+
+    @Test
+    void assembledExplicitMatchMoveWithOmittedTargetOnlySecondaryKeyUsesTableOrdering() throws Exception {
+        var match = List.of("tenant", "order_no");
+        var target = new SinkTarget("orders", match, true);
+        var constraints = new TargetKeyConstraints(
+                List.of(match, List.of("invoice_code"), List.of("_id")), true, true,
+                Map.of("tenant", TapstateType.STRING, "order_no", TapstateType.INT64, "invoice_code", TapstateType.STRING),
+                true);
+        var move = Envelope.update(10, "order_doc",
+                Map.of("tenant", "t1", "order_no", 10L),
+                Map.of("tenant", "t1", "order_no", 11L, "invoice_code", "INV-2"), null)
+                .withOrder(new SourceOrder(1, 10));
+        var later = Envelope.update(11, "order_doc",
+                Map.of("tenant", "t1", "order_no", 99L, "invoice_code", "INV-9"),
+                Map.of("tenant", "t1", "order_no", 99L, "invoice_code", "INV-9"), null)
+                .withOrder(new SourceOrder(1, 11));
+
+        // Non-assembled stream still refuses omitted old secondary values on a key move.
+        try (var plain = fixture(Map.of("order_doc", target), Map.of("order_doc", constraints),
+                AXES, Map.of(0, List.of("orders")), 8, Set.of())) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    plain.router.process(0, new TestInbox(List.of(move))))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(EngineError.TARGET_KEY_ORDER_UNKNOWN));
+        }
+
+        // Assembled explicit-match stream serializes the move via table-ordered fencing.
+        try (var f = fixture(Map.of("order_doc", target), Map.of("order_doc", constraints),
+                AXES, Map.of(0, List.of("orders")), 8, Set.of("order_doc"))) {
+            f.router.process(0, new TestInbox(List.of(move, later)));
+            var initial = f.drain(SinkRouter.BY_KEY);
+            assertThat(initial).isNotEmpty().allSatisfy(item -> assertThat(item).isInstanceOf(SinkLaneCommand.Fence.class));
+            for (var fence : initial) f.ack((SinkLaneCommand.Fence) fence);
+            var moveCmd = f.onlyMove();
+            assertThat(moveCmd.row()).isSameAs(move);
+            f.ack(moveCmd);
+            var afterMove = f.drain(SinkRouter.BY_KEY);
+            assertThat(afterMove).containsExactly(later);
+            assertThat(f.router.complete()).isTrue();
         }
     }
 
@@ -713,7 +756,12 @@ class SinkLaneRouterTest {
 
     private static Fixture fixture(Map<String, SinkTarget> targets, Map<String, TargetKeyConstraints> constraints,
             ChainAxes axes, Map<Integer, List<String>> chains, int capacity) throws Exception {
-        var router = new SinkLaneRouter("copy", targets, constraints, axes, chains);
+        return fixture(targets, constraints, axes, chains, capacity, Set.of());
+    }
+
+    private static Fixture fixture(Map<String, SinkTarget> targets, Map<String, TargetKeyConstraints> constraints,
+            ChainAxes axes, Map<Integer, List<String>> chains, int capacity, Set<String> assembledStreams) throws Exception {
+        var router = new SinkLaneRouter("copy", targets, constraints, axes, chains, assembledStreams);
         var out = new TestOutbox(new int[] {capacity, capacity}, capacity);
         router.openReplies(first);
         router.init(out, new TestProcessorContext());
