@@ -55,9 +55,12 @@ running latency trends in Nightly. The PR assertions cover operation counts.
 
 The JS parser and output-model unit tests cover field presence, nullability and
 the output of each emit or return. The draft HTTP case verifies how those fields
-reach a target selector. The e2e shard also runs the existing
-`a-script-reshapes-the-assembled-document` example to verify the actual documents
-written by a script after Nest, including the rewrite produced by a child insert.
+reach a target selector. PR and main run `a-script-emits-two-distinct-rows`
+with the built-in file connector in both execution modes. It checks the two
+row images captured by successive emits and the final count after returning
+null. Nightly runs the MySQL and MongoDB example
+`a-script-reshapes-the-assembled-document` with the published connectors to
+verify the document rewritten by a child insert after Nest.
 
 ## Hundred-table verification
 
