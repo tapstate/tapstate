@@ -161,7 +161,12 @@ public final class PdkSinkPort implements SinkPort {
         }
         PdkConnector connector = sharing.acquire(config.node(), purpose, config.connectorId(), ref, identity,
                 () -> started(config, ref, drive));
-        Runnable letGo = () -> sharing.release(config.node(), purpose, config.connectorId(), ref, identity);
+        var released = new java.util.concurrent.atomic.AtomicBoolean();
+        Runnable letGo = () -> {
+            if (released.compareAndSet(false, true)) {
+                sharing.release(config.node(), purpose, config.connectorId(), ref, identity);
+            }
+        };
         try {
             return writerOver(connector, config, targets, letGo);
         } catch (Throwable t) {
@@ -175,14 +180,15 @@ public final class PdkSinkPort implements SinkPort {
     private PdkSinkWriter writerOver(PdkConnector connector, SinkConfig config, Map<String, TargetTable> targets,
             Runnable letGo) {
         WriteRecordFunction write = requireWriteFunction(connector.functions().getWriteRecordFunction());
+        PdkSinkWriter writer = null;
         try {
-            PdkSinkWriter writer = new PdkSinkWriter(connector, write, config, targets, stateStore, true, letGo, purpose,preparations,plannedIdentities,operationObserver)
+            writer = new PdkSinkWriter(connector, write, config, targets, stateStore, true, letGo, purpose,preparations,plannedIdentities,operationObserver)
                     .withCatalogFallback(catalogFallback);
             writer.prepareTargets();
             return writer;
-        } catch (TapstateException e) {
-            throw e;
         } catch (Throwable t) {
+            if (writer != null) writer.close();
+            if (t instanceof TapstateException e) throw e;
             throw PdkSinkWriter.writeFailed(connector.connectorId(), t);
         }
     }
@@ -400,22 +406,25 @@ public final class PdkSinkPort implements SinkPort {
             connector.close();
             throw e;
         }
+        PdkSinkWriter writer = null;
         try {
             connector.underLoader(() -> {
                 initialize(connector);
                 return null;
             });
-            PdkSinkWriter writer = new PdkSinkWriter(connector, write, config, targets, stateStore, preparedAhead, null, purpose,preparations,plannedIdentities,operationObserver)
+            writer = new PdkSinkWriter(connector, write, config, targets, stateStore, preparedAhead, null, purpose,preparations,plannedIdentities,operationObserver)
                     .withCatalogFallback(catalogFallback);
             writer.prepareTargets();
             return writer;
-        } catch (TapstateException e) {
-            operationObserver.close();connector.stopQuietly();
-            connector.close();
-            throw e;
         } catch (Throwable t) {
-            operationObserver.close();connector.stopQuietly();
-            connector.close();
+            if (writer != null) {
+                writer.close();
+            } else {
+                operationObserver.close();
+                connector.stopQuietly();
+                connector.close();
+            }
+            if (t instanceof TapstateException e) throw e;
             throw PdkSinkWriter.writeFailed(connector.connectorId(), t);
         }
     }

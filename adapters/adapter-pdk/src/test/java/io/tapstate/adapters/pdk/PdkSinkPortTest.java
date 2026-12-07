@@ -79,6 +79,45 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void failedWriterOpenClosesWriterAndReleasesSharedLeaseOnce(@TempDir Path dir) throws Exception {
+        var failInitJar = Synthetic.lifecycleSinkThatFailsToStart(dir, dir.resolve("open-lifecycle.txt"));
+        var closedObservers = new AtomicInteger();
+        var observer = new io.tapstate.spi.capture.SourceOperationObserver() {
+            @Override public void completed(Capability capability, Throwable failure) {}
+            @Override public void close() { closedObservers.incrementAndGet(); }
+        };
+        var failInitPort = new PdkSinkPort(provisioner(failInitJar, "synthetic.FailingLifecycleSink"))
+                .withOperationObserver(observer);
+        assertThatThrownBy(() -> failInitPort.open(configWithTarget(target())))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ConnectorError.WRITE_FAILED));
+        assertThat(closedObservers).hasValue(1);
+
+        var countingJar = Synthetic.countingSink(dir);
+        var invalidDecimal = new TargetTable("t1", List.of(new TargetField("amount", "decimal", false,
+                io.tapstate.core.common.TapstateType.DECIMAL)));
+        var unsharedPort = new PdkSinkPort(provisioner(countingJar, "synthetic.CountingSink"))
+                .withOperationObserver(observer);
+        assertThatThrownBy(() -> unsharedPort.open(configWithTarget(invalidDecimal), Map.of("t1", invalidDecimal)))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ConnectorError.WRITE_FAILED));
+        assertThat(closedObservers).hasValue(2);
+
+        var shareSafeRef = new ConnectorRef(List.of(countingJar), "synthetic.CountingSink", "2.0.8", null, null,
+                "b".repeat(64), true);
+        var sharing = new SharedSinkConnectors();
+        var node = new io.tapstate.core.model.PipelineNode("flow", "sink");
+        var sharedPort = new PdkSinkPort(id -> shareSafeRef, null, sharing)
+                .withOperationObserver(observer);
+        var sharedConfig = new SinkConfig("demo", Map.of(), WriteMode.UPSERT, DdlPolicy.FAIL, null, node);
+        assertThatThrownBy(() -> sharedPort.openPrepared(sharedConfig, Map.of("t1", invalidDecimal)))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ConnectorError.WRITE_FAILED));
+        assertThat(sharing.holders(node, "demo", shareSafeRef)).isZero();
+        assertThat(closedObservers).hasValue(3);
+    }
+
+    @Test
     void targetPreparationReportsItsActualInitializationFailure(@TempDir Path dir) throws Exception {
         var jar=Synthetic.lifecycleSinkThatFailsToStart(dir,dir.resolve("lifecycle.txt"));
         var observed=new java.util.ArrayList<Throwable>();

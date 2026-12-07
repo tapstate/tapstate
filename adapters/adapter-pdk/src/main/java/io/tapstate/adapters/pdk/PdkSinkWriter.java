@@ -396,12 +396,18 @@ final class PdkSinkWriter implements SinkWriter {
         for (Map.Entry<String, List<TapRecordEvent>> entry : rowsByTable.entrySet()) {
             List<TapRecordEvent> rows = entry.getValue();
             TargetTable target = projectedTarget(entry.getKey(), targets.get(entry.getKey()));
-            var models = target == null ? null : tableModel(entry.getKey(), target);
-            TapTable table = models == null ? TargetTapTable.bare(rows.get(0).getTableId()) : models.write();
-            if (target != null && target.hasDeferredDecimal()) {
-                prepareDeferredTarget(entry.getKey(), target, models.structure());
+            TapTable table;
+            if (target == null) {
+                table = TargetTapTable.bare(rows.get(0).getTableId());
+                preparation.prepareForWrite(null, table);
             } else {
-                preparation.prepareForWrite(target, models == null ? table : models.structure());
+                var models = tableModel(entry.getKey(), target);
+                table = models.write();
+                if (target.hasDeferredDecimal()) {
+                    prepareDeferredTarget(entry.getKey(), target, models.structure());
+                } else {
+                    preparation.prepareForWrite(target, models.structure());
+                }
             }
             if (target != null) {
                 // The connector receives both a table model and record events; its write path may
