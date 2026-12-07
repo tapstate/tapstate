@@ -41,7 +41,8 @@ public final class DraftNodeModels {
         var view = store.readNodes(draft.pipelineId(), draft.revision(), nodes, table);
         var results = new ArrayList<Item>();
         var missing = new java.util.LinkedHashSet<>(nodes);
-        if (view.isPresent()) {
+        boolean sealed = view.map(DraftModelStore.ReadView::manifestComplete).orElse(false);
+        if (sealed) {
             var captured = view.orElseThrow();
             for (var row : captured.progress()) {
                 var snapshot = row.modelId() == null ? null : captured.models().get(row.modelId());
@@ -53,7 +54,7 @@ public final class DraftNodeModels {
         String limit = PipelineDraftCompiler.graphModelDiagnostic(draft);
         for (String id : missing) {
             String diagnostic = known.contains(id) ? limit : "unknown-draft-node";
-            if (table != null && diagnostic == null && view.map(DraftModelStore.ReadView::manifestComplete).orElse(false)) continue;
+            if (table != null && diagnostic == null && sealed) continue;
             results.add(item(new Output(id, table, null), diagnostic == null ? Phase.QUEUED : Phase.BLOCKED,
                     null, null, diagnostic));
         }

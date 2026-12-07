@@ -5,6 +5,7 @@ import com.oracle.js.parser.Parser;
 import com.oracle.js.parser.ParserException;
 import com.oracle.js.parser.ScriptEnvironment;
 import com.oracle.js.parser.Source;
+import com.oracle.js.parser.ir.EmptyNode;
 import com.oracle.js.parser.ir.FunctionNode;
 import com.oracle.js.parser.ir.LexicalContext;
 import com.oracle.js.parser.ir.Node;
@@ -21,10 +22,18 @@ final class JsModelParser {
 
     static final class Refused extends RuntimeException {
         final Diagnostic problem;
+        final Integer line;
+        final Integer column;
 
         Refused(Diagnostic problem, String message) {
+            this(problem, message, null, null);
+        }
+
+        Refused(Diagnostic problem, String message, Integer line, Integer column) {
             super(message, null, false, false);
             this.problem = problem;
+            this.line = line;
+            this.column = column;
         }
     }
 
@@ -40,7 +49,7 @@ final class JsModelParser {
             return entryPoints(program);
         } catch (ParserException invalid) {
             throw new Refused(Diagnostic.SYNTAX, "invalid JavaScript at line " + invalid.getLineNumber()
-                    + ", column " + invalid.getColumnNumber());
+                    + ", column " + invalid.getColumnNumber(), invalid.getLineNumber(), invalid.getColumnNumber());
         } catch (StackOverflowError tooDeep) {
             // The parser descends before providing an AST to our visitor.
             throw limit("JavaScript nesting exceeds the model analysis limit");
@@ -51,6 +60,7 @@ final class JsModelParser {
         FunctionNode process = null;
         FunctionNode filter = null;
         for (var statement : program.getBody().getStatements()) {
+            if (statement instanceof EmptyNode) continue;
             if (!(statement instanceof VarNode declaration) || !declaration.isFunctionDeclaration()
                     || !(declaration.getInit() instanceof FunctionNode function) || !function.hasSimpleParameterList()
                     || function.isAsync() || function.isGenerator()) {

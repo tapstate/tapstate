@@ -1,5 +1,6 @@
 package io.tapstate.core.dsl;
 
+import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.ServeBlock;
@@ -85,6 +86,9 @@ public final class MatchFieldsRules {
                         default -> false;
                     }) {
                 throw invalid(path, name, "a required non-null scalar output field with a known type");
+            }
+            if (field.type() != TapstateType.INT64 && field.type() != TapstateType.STRING) {
+                throw invalid(path, name, "a required non-null integer or string output field");
             }
         }
         if (evidence.identities().stream().noneMatch(candidate -> candidate.matches(fields))) {

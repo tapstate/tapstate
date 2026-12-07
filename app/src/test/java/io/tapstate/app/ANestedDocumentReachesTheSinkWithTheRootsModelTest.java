@@ -128,6 +128,35 @@ class ANestedDocumentReachesTheSinkWithTheRootsModelTest {
     }
 
     @Test
+    void mapOverwritingNestRootPrimaryKeyWithEmbeddedFieldReconcilesRenderedFieldsAndIndexes() {
+        String definition = PARSED_PIPELINE.replace("serve:\n  from: order_doc\n", """
+                  - id: project
+                    type: map
+                    from: order_doc
+                    fields: { id: $items }
+                serve:
+                  from: project
+                """);
+        var store = parsedStore(definition);
+        var pipeline = (PipelineResource) store.artifacts().get(PIPELINE).orElseThrow();
+        var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+        var source = new StoreBackedDagSource(store, capturing(new AtomicReference<>())).forDraftModels(inputs);
+        var branch = new io.tapstate.control.core.PipelineDraftCompiler.ModelBranch(pipeline, List.of(FromRef.literal("project")), null);
+        var output = source.draftModelOutputs("target", branch, inputs, null).getFirst();
+        assertThat(output.diagnostic()).isNull();
+        var model = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(output.deriveJson().get());
+        assertThat((List<?>) model.get("candidateKeys")).isEmpty();
+        assertThat((List<?>) model.get("indexes")).isEmpty();
+        var fieldEvidence = (Map<?, ?>) model.get("fieldEvidence");
+        assertThat(((Map<?, ?>) fieldEvidence.get("id")).get("type")).isEqualTo("ARRAY");
+        var renderedFields = ((List<?>) model.get("fields")).stream().map(Map.class::cast).toList();
+        assertThat(renderedFields).filteredOn(field -> "id".equals(field.get("name"))).singleElement().satisfies(id -> {
+            assertThat(id.get("inferredType")).isEqualTo("ARRAY");
+            assertThat(id.get("primaryKey")).isEqualTo(false);
+        });
+    }
+
+    @Test
     void aMapAfterNestPublishesItsProjectedFieldsTypesAndKeyToTheSyncTarget() {
         String pipeline = PARSED_PIPELINE.replace("serve:\n  from: order_doc\n", """
                   - id: project

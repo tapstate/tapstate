@@ -1364,7 +1364,7 @@ class DraftModelSaveRefreshIT {
         assertThat(number.get("nullability")).isEqualTo("NON_NULL");
         var id = (String) row.get("modelId");
         var snapshot = store.draftModels().get("sync", Set.of(id)).get(id);
-        assertThat(snapshot.ruleVersion()).isEqualTo(2);
+        assertThat(snapshot.ruleVersion()).isEqualTo(3);
         assertThat(io.tapstate.core.common.JsonReader.parse(snapshot.modelJson())).isEqualTo(model);
         var incomplete = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
                 candidate("billing", Map.of("order_no", Map.of("sourceField", "id"), "tenant", false)));
@@ -1421,6 +1421,8 @@ class DraftModelSaveRefreshIT {
         var problems = (Map<?, ?>) ((Map<?, ?>) unknown.get("scriptExits")).get("project");
         var insert = (Map<?, ?>) problems.get("INSERT");
         assertThat(insert.get("diagnostic")).isEqualTo("SYNTAX");
+        assertThat(((Number) insert.get("line")).intValue()).isEqualTo(1);
+        assertThat(((Number) insert.get("column")).intValue()).isEqualTo(19);
         assertThat(insert.get("detail").toString()).contains("line", "column");
     }
 

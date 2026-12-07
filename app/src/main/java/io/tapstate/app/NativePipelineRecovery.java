@@ -134,7 +134,7 @@ final class NativePipelineRecovery {
             if (!retireCovered(pass)) throw PipelineKeyMoveWindows.unresolved(id);
             var changed = changedTarget(pipeline, targets, layout);
             if (changed == null) return new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), retained, targets);
-            if (changes == null || scope.stateGeneration() != 1
+            if (changes == null || !canSwitchGeneration(pass, scope, targets)
                     || pass.metricState().stoppedStart().isEmpty()) {
                 throw StoreBackedDagSource.unverifiedSelection(id, changed.nodeId(), changed.target());
             }
@@ -183,6 +183,15 @@ final class NativePipelineRecovery {
 
     // Opening a capture replaces its writer evidence. Check the frozen roster before that happens,
     // then let the normal preparation transaction verify the complete physical plan again.
+    static boolean canSwitchGeneration(PipelineConvergencePass pass, PipelineIntentScope scope,
+            List<SinkPreparationStore.Input> targets) {
+        if (scope.stateGeneration() == 1) return true;
+        if (pass.sinkPreparations(pass.claim()).requiresFullReplacement()) return false;
+        var syncs = targets.stream().filter(target -> target.key().purpose() == PipelineNode.Purpose.SYNC).toList();
+        return !syncs.isEmpty()
+                && syncs.stream().allMatch(target -> target.fullLoad() && target.policy() == OnFullLoad.CLEAR);
+    }
+
     static void requireOriginalMatchFields(PipelineResource pipeline, List<SinkPreparationStore.Input> targets) {
         var changed = changedTarget(pipeline, targets, List.of());
         if (changed != null) throw StoreBackedDagSource.unverifiedSelection(pipeline.id(), changed.nodeId(), changed.target());

@@ -14,7 +14,13 @@ import java.util.Set;
 final class PdkSinkKeyConstraints {
     private PdkSinkKeyConstraints() { }
 
-    /** At first adoption only. A unique MongoDB index can contain both "42" and the integer 42. */
+    /**
+     * At first adoption only (skipped on later starts once the table records a {@code READY}
+     * preparation receipt). A unique MongoDB index can contain both {@code "42"} and the integer
+     * {@code 42}; checking this executes a synchronous {@code $expr} scan with {@code $limit: 1}
+     * over existing documents, so first-adoption startup latency scales with pre-populated
+     * collection size when all stored keys are valid.
+     */
     static void verifyStoredKeys(PdkConnector connector, List<TargetTable> existing,
             PdkSinkPreparations preparations) throws Throwable {
         if (existing.isEmpty()) return;
@@ -27,7 +33,9 @@ final class PdkSinkKeyConstraints {
                 var allowed = switch (field.inferredType()) {
                     case INT64 -> List.of("int", "long");
                     case STRING -> List.of("string");
-                    case null, default -> throw new IllegalStateException("unverified match field " + field.name());
+                    case null, default -> throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                            Map.of("connector", connector.connectorId(), "table", target.name(),
+                                    "detail", "unsupported match_fields type for field " + field.name()), null);
                 };
                 valid.add(Map.of("$in", List.of(Map.of("$type", "$" + field.name()), allowed)));
             }

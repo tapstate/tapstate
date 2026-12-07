@@ -17,16 +17,29 @@ class JsModelParserTest {
     }
 
     @Test void distinguishesInvalidSyntaxFromCodeWhoseEffectsAreUnknown() {
-        refused("function process( {", Diagnostic.SYNTAX);
+        assertThatThrownBy(() -> JsModelParser.parse("function process( {"))
+                .isInstanceOfSatisfying(JsModelParser.Refused.class, refused -> {
+                    assertThat(refused.problem).isEqualTo(Diagnostic.SYNTAX);
+                    assertThat(refused.line).isEqualTo(1);
+                    assertThat(refused.column).isEqualTo(19);
+                });
         refused("throw new Error('top-level sentinel'); function process(r) {return r;}", Diagnostic.UNSUPPORTED);
         refused("async function process(r) {return r;}", Diagnostic.UNSUPPORTED);
         refused("function process(r){} function process(r){return r;}", Diagnostic.UNSUPPORTED);
+    }
+
+    @Test void acceptsTopLevelEmptySemicolonsBesideEntryPoints() {
+        var functions = JsModelParser.parse(";function filter(r){return true;};function process(r){return r;};");
+        assertThat(functions.filter().getName()).isEqualTo("filter");
+        assertThat(functions.process().getName()).isEqualTo("process");
     }
 
     @Test void boundsSourceSizeAndAstTraversal() {
         refused(" ".repeat(JsModelParser.MAX_SOURCE_CHARS + 1), Diagnostic.LIMIT);
         refused("function process(r){" + "r.a=1;".repeat(1_200) + "return r;}", Diagnostic.LIMIT);
         refused("function process(r){return r" + ".a".repeat(200) + ";}", Diagnostic.LIMIT);
+        // Deep parenthesized nesting triggers StackOverflowError inside the parser before visitor traversal.
+        refused("function process(r){return " + "(".repeat(12_000) + "1" + ")".repeat(12_000) + ";}", Diagnostic.LIMIT);
     }
 
     private static void refused(String source, Diagnostic problem) {

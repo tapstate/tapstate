@@ -100,7 +100,8 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
         try {
             List<TapTable> tables = drive(connector);
             return toSourceModel(tables, countRows ? counts(connector, tables) : Map.of(), null,
-                    MYSQL_CONNECTOR.equals(connector.connector().getClass().getName()));
+                    PdkIdentityIndexes.isMysql(connector.connectorId())
+                            || MYSQL_CONNECTOR.equals(connector.connector().getClass().getName()));
         } finally {
             connector.stopQuietly();
             connector.close();

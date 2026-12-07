@@ -13,7 +13,7 @@ public final class PdkMysqlRetention {
     private PdkMysqlRetention() {}
 
     public static boolean retained(ConnectionConfig source, ConnectorRef ref, String token) {
-        if (!"mysql".equals(source.connectorId()) || token == null || token.isBlank()) return false;
+        if (!PdkIdentityIndexes.isMysql(source.connectorId()) || token == null || token.isBlank()) return false;
         try (var connector = PdkConnector.open(source.connectorId(), ref, source.settings())) {
             return connector.underLoader(() -> {
                 var value = ConnectorOffsetCodec.fromToken(source.connectorId(), token,

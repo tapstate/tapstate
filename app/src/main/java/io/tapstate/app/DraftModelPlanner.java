@@ -4,10 +4,12 @@ import io.tapstate.control.core.DraftModelRefresh.PlannedOutput;
 import io.tapstate.control.core.DraftTableModels;
 import io.tapstate.control.core.PipelineDraftCompiler;
 import io.tapstate.control.core.PipelineDraftCompiler.ModelBranch;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.runtime.engine.nest.NestSettings;
 import io.tapstate.runtime.srs.SourcePlacement;
 import io.tapstate.spi.store.DraftModelStore.Output;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.StorePort;
 
@@ -77,6 +79,9 @@ final class DraftModelPlanner {
                 sourceIds.addAll(branch.pipeline().sourceIds());
             } catch (IllegalArgumentException incomplete) {
                 result.add(unresolved(id, "incomplete-draft-node"));
+            } catch (TapstateException failure) {
+                if (isTransientStoreFailure(failure)) throw failure;
+                result.add(unresolved(id, failure.code().code()));
             }
         }
         inputs.captureDefinitions(sourceIds);
@@ -86,9 +91,24 @@ final class DraftModelPlanner {
                 result.addAll(captured.draftModelOutputs(id, branch, inputs, table));
             } catch (IllegalArgumentException incomplete) {
                 result.add(unresolved(id, "incomplete-draft-node"));
+            } catch (StoreBackedDagSource.NestAliasConflictException conflict) {
+                result.add(unresolved(id, "conflicting-nest-alias"));
+            } catch (TapstateException failure) {
+                if (isTransientStoreFailure(failure)) throw failure;
+                result.add(unresolved(id, failure.code().code()));
             }
         });
         return DraftTableModels.withSummaries(result);
+    }
+
+    private static boolean isTransientStoreFailure(TapstateException failure) {
+        var code = failure.code();
+        return code == IoError.STORE_UNAVAILABLE
+                || code == IoError.STORE_UNAUTHORIZED
+                || code == IoError.STORE_QUOTA_EXCEEDED
+                || code == IoError.SCHEMA_READ_CONTENTION
+                || code == IoError.CACHE_AUTH_FENCED
+                || code == IoError.CACHE_BUSINESS_FENCED;
     }
 
     private static List<PlannedOutput> blocked(Set<String> selected, Set<String> known, String diagnostic) {

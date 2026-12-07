@@ -457,7 +457,8 @@ public final class PipelineDraftCompiler {
                 }
             }
             List<String> key = relation.key().isEmpty() ? null : relation.key();
-            List<String> arrayKey = relation.arrayKey().isEmpty() ? null : relation.arrayKey();
+            List<String> arrayKey = relation.shape().holdsRows() && !relation.arrayKey().isEmpty()
+                    ? relation.arrayKey() : null;
             EmbedAs shape = switch (relation.shape()) {
                 case FLAT -> EmbedAs.FLAT;
                 case OBJECT -> EmbedAs.OBJECT;

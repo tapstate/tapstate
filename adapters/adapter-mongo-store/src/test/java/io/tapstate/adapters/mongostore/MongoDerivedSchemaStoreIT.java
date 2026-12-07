@@ -77,6 +77,63 @@ class MongoDerivedSchemaStoreIT {
     }
 
     @Test
+    void legacyConcurrentClaimsForDistinctModelsDoNotFailWithBusyBeforeHeadExists() {
+        withStore((history, rows) -> {
+            try (var client = MongoClients.create(REPLICA_SET.getReplicaSetUrl())) {
+                var edits = new MongoDraftModelStore(client, client.getDatabase(rows.getNamespace().getDatabaseName())
+                        .getCollection(rows.getNamespace().getCollectionName()));
+                int workers = 8;
+                var ready = new java.util.concurrent.CountDownLatch(workers);
+                var go = new java.util.concurrent.CountDownLatch(1);
+                var results = new java.util.concurrent.CopyOnWriteArrayList<io.tapstate.spi.store.DraftModelStore.Claim>();
+                try (var pool = java.util.concurrent.Executors.newFixedThreadPool(workers)) {
+                    var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+                    for (int i = 0; i < workers; i++) {
+                        String modelId = String.format("%064x", i + 1);
+                        futures.add(pool.submit(() -> {
+                            ready.countDown();
+                            try {
+                                go.await();
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                            results.add(edits.claim("fresh-pipeline", 1, modelId,
+                                    java.util.UUID.randomUUID(), java.time.Duration.ofMinutes(1)));
+                        }));
+                    }
+                    assertThat(ready.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                    go.countDown();
+                    for (var future : futures) future.get(20, java.util.concurrent.TimeUnit.SECONDS);
+                }
+                assertThat(results).hasSize(workers)
+                        .allMatch(claim -> claim == io.tapstate.spi.store.DraftModelStore.Claim.ACQUIRED);
+            } catch (Exception failure) {
+                throw new AssertionError(failure);
+            }
+        });
+    }
+
+    @Test
+    void stagesRejectsCorruptEditModelWithDocumentUnreadable() {
+        withStore((history, rows) -> {
+            try (var client = MongoClients.create(REPLICA_SET.getReplicaSetUrl())) {
+                var collection = client.getDatabase(rows.getNamespace().getDatabaseName())
+                        .getCollection(rows.getNamespace().getCollectionName());
+                var edits = new MongoDraftModelStore(client, collection);
+                String modelId = "f".repeat(64);
+                collection.insertOne(new Document("_id", new Document("kind", "editModel")
+                        .append("pipeline", "broken").append("id", modelId))
+                        .append("editStageV1", "stage-payload")
+                        .append("editModel", "not-a-document"));
+                assertThatThrownBy(() -> edits.stages("broken", java.util.Set.of(modelId)))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE));
+            }
+        });
+    }
+
+    @Test
     void aRecordedDerivationReadsBackEqualThroughRealBson() {
         withStore((store, collection) -> {
             store.record("wide", "widen", columns("order_id", "INT64 NOT NULL", "name", "STRING NULL"),

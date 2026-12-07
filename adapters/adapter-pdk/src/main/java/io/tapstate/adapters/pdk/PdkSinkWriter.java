@@ -358,7 +358,7 @@ final class PdkSinkWriter implements SinkWriter {
             TapRecordEvent encoded = encode(mode == WriteMode.APPEND ? asInsert(row) : row, target);
             verifyDocumentKeys(identity, row, encoded);
             if (selectedDocumentKey(target) && encoded instanceof TapUpdateRecordEvent update
-                    && PdkMongoKeyMove.changes(target, update)) {
+                    && PdkMongoKeyMove.changes(connector.connectorId(), target, update)) {
                 if (records.size() != 1) throw new IllegalStateException("A MongoDB key move requires an isolated write");
                 move = update;
             }

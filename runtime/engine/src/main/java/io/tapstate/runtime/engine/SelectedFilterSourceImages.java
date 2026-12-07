@@ -48,7 +48,7 @@ final class SelectedFilterSourceImages {
                     input.putAll(demands);
                     var predicate = RowExpressions.rowInputs(filter.expr());
                     var reads = new EarlierInputs(List.copyOf(predicate.columns()), List.of());
-                    var need = predicate.supportsImageReplay() ? Need.FILTER_FIELDS : Need.PREVIOUS_FILTER_RESULT;
+                    var need = predicate.supportsFilterReplay() ? Need.FILTER_FIELDS : Need.PREVIOUS_FILTER_RESULT;
                     demands.keySet().forEach(demand -> input.put(new Demand(demand.stream(), step.id(), need), reads));
                 }
                 case TransformBody.MapProjection map -> {
