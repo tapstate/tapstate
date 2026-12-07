@@ -708,6 +708,23 @@ class NotificationTest(unittest.TestCase):
         self.assertIn("steps.notification-intent.outcome == 'success'", send)
         self.assertIn("steps.health.outcome == 'success'", send)
 
+    def test_one_formal_comparison_gap_creates_a_delivery_without_a_regression(self):
+        case_id = "filter.snapshot.basic.large"
+        report = {"errors": [], "case_counts": {"completed": 1}, "selected_ids": [case_id],
+                  "case_context": {case_id: {"suites": ["operators"], "version": 2, "profile": "large"}},
+                  "case_verdicts": {case_id: {"execution": "completed", "comparison": "unavailable", "metrics": []}},
+                  "snapshot_coverage": {case_id: {"comparable": False, "complete": False,
+                                                 "automatic_verdict": False, "reasons": ["reference-unavailable"]}},
+                  "environment": "fixture", "results": []}
+        health = {"status": "reported", "report": report, "due_at": "2026-12-07T01:06:00+08:00"}
+        active, _ = notifications.signals(health)
+        self.assertEqual({f"comparison-gap:{case_id}"}, set(active))
+        card = json.dumps(notifications.card(health, list(active.values()), "https://example.com"))
+        self.assertIn("Comparison gaps 1", card)
+        self.assertIn("Regression assessment unavailable", card)
+        report["snapshot_coverage"][case_id].update(comparable=True, complete=True, reasons=[])
+        self.assertEqual({}, notifications.signals(health)[0])
+
     def test_registered_run_still_appears_in_health_without_a_second_sender(self):
         nightly, run, now = scheduled(21)
         with tempfile.TemporaryDirectory() as directory:

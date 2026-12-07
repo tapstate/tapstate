@@ -396,6 +396,13 @@ def prepare(output, repository, branch, *, now=None, managed=False):
     eligible = {key: signal for key, signal in active.items()
                 if key not in pending or (isinstance(pending[key], dict) and notifications.escalated(pending[key], signal))}
     notices, next_state = notifications.changes(confirmed, eligible, healthy - pending.keys())
+    report = health.get("report") or {}
+    if "snapshot_coverage" in report or "cdc_coverage" in report:
+        # A settled slot suppresses polling of the same run. Distinct runs each get their case alerts.
+        per_run = {"comparison", "execution", "comparison-gap", "pressure-regression"}
+        notices = [item for item in notices if item.get("recovered") or item["kind"] not in per_run]
+        notices.extend(item for item in active.values() if item["kind"] in per_run)
+
     runner.write_json(output / "health.json", {**check, **observe_run(health, now), "pending_delivery": pending})
     settled = (health["status"] in {"reported", "report-removed-after-rerun"}
                or health["status"] in notifications.WORKFLOW_ANOMALIES)

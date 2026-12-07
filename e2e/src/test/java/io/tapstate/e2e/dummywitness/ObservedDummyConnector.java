@@ -30,9 +30,11 @@ import java.util.function.Consumer;
 public final class ObservedDummyConnector implements TapConnector {
     private final TapConnector delegate;
     private final Path witness;
+    private final boolean countsOnly;
 
     public ObservedDummyConnector() {
         var loader = getClass().getClassLoader();
+        countsOnly = loader.getResource("dummy-counts-only.txt") != null;
         try (var path = loader.getResourceAsStream("dummy-witness-path.txt")) {
             delegate = loader.loadClass("io.tapdata.dummy.DummyConnector")
                     .asSubclass(TapConnector.class).getDeclaredConstructor().newInstance();
@@ -45,6 +47,17 @@ public final class ObservedDummyConnector implements TapConnector {
     @Override
     public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecs) {
         delegate.registerCapabilities(functions, codecs);
+        if (countsOnly) {
+            var write = functions.getWriteRecordFunction();
+            functions.supportWriteRecord((context, events, table, consumer) ->
+                    write.writeRecord(context, events, table, result -> {
+                        boolean successful = result.getErrorMap() == null || result.getErrorMap().isEmpty();
+                        append((successful ? String.valueOf(result.getInsertedCount()) : "error")
+                                + "\t" + System.currentTimeMillis());
+                        consumer.accept(result);
+                    }));
+            return;
+        }
         var batch = functions.getBatchReadFunction();
         functions.supportBatchRead((context, table, offset, size, consumer) ->
                 batch.batchRead(context, table, offset, size, (events, next) -> {
@@ -123,7 +136,7 @@ public final class ObservedDummyConnector implements TapConnector {
         return new TreeMap<>(row).toString();
     }
 
-    private void append(String line) {
+    private synchronized void append(String line) {
         // The capture thread can be interrupted on stop. Observe its exit without consuming the interrupt.
         try (var out = new FileOutputStream(witness.toFile(), true)) {
             out.write((line + "\n").getBytes(StandardCharsets.UTF_8));

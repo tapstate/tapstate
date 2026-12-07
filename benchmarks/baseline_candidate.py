@@ -56,12 +56,23 @@ def check_case(case_id, previous, case, measurement, source):
     by_repeat = {row["repeat"]: row for row in rows}
     batches = measurement["batch_evidence"]
     runner = batches[str(measurement["case_context"][case_id]["batch"])]
+    snapshot = current["conditions"].get("mode") == "snapshot" and (
+        "snapshot_tier" in current["conditions"]["runner"] or "architecture" in runner
+    )
+    if snapshot:
+        require(set(by_repeat) == {1, 2, 3} and "snapshot_tier" in current["conditions"]["runner"],
+                f"{case_id}: use three formal repeats with qualified hosted runner evidence.")
     require(rows and len(by_repeat) == len(rows) and all(row["status"] == "completed" and not row.get("memory_failures")
             and row["code_sha"] == source["sha"] and report.matches_reference(
-                {**row, "runner": {key: runner[key] for key in ("cpu", "runner_image", "mongo_images")}}, current)
+                {**row, "runner": report.runner_identity(row, runner, snapshot=snapshot)}, current, source=True)
             for row in rows), f"{case_id}: the accepted repeats do not match the reference conditions.")
     measured = False
     for name, arm in current["arms"].items():
+        if snapshot:
+            require(all(report.snapshot_qualified(report.arms_for(row)[name]) for row in rows)
+                    and any(group["availability"] == "measured" and len(group["samples"]) == 3
+                            for group in arm["metrics"].get("completion_ms", [])),
+                    f"{case_id}/{name}: three qualified Snapshot completion samples are required.")
         for metric, groups in arm["metrics"].items():
             for group in groups:
                 if group["availability"] != "measured":

@@ -211,13 +211,9 @@ class BenchmarkRunIT {
     private static void runDummy(BsonDocument entry, Path artifact, Path folder, Evidence evidence, boolean diagnostic)
             throws IOException, URISyntaxException {
         Path seeds = Files.createDirectory(folder.resolve(diagnostic ? "witness-input" : "runtime-input"));
-        Path witness = folder.resolve("dummy-content.tsv");
+        Path witness = folder.resolve(diagnostic ? "dummy-content.tsv" : "dummy-acknowledgements.tsv");
         Path jar = seeds.resolve("dummy-connector.jar");
-        if (diagnostic) {
-            Files.write(jar, ObservedDummyConnectorJar.build(Files.readAllBytes(artifact), witness));
-        } else {
-            Files.copy(artifact, jar);
-        }
+        Files.write(jar, ObservedDummyConnectorJar.build(Files.readAllBytes(artifact), witness, !diagnostic));
         int rows = number(entry, "rows");
         long startup = System.nanoTime();
         try (var storage = PreparedNativeStore.create();
@@ -238,6 +234,7 @@ class BenchmarkRunIT {
                 if (!diagnostic) {
                     evidence.phase("startup", startup);
                 }
+                var clock = BenchmarkClock.sample();
                 long measurement = System.nanoTime();
                 control.lifecycle(PIPELINE, LifecycleVerb.START);
                 waitFor(entry, "Dummy snapshot completion",
@@ -248,7 +245,7 @@ class BenchmarkRunIT {
                             "scope", "separate-observer-run"));
                     evidence.phase("content_witness", startup);
                 } else {
-                    evidence.measure(measurement, rows, rows);
+                    recordDummyCompletion(evidence, witness, clock, measurement, rows);
                     evidence.result.put("snapshot_landed", control.initialLoad(PIPELINE).orElseThrow());
                     evidence.result.put("runtime_metrics", control.metrics(PIPELINE));
                     evidence.result.put("op_rss_peak_kib", peaks.peakKiB());
@@ -257,6 +254,33 @@ class BenchmarkRunIT {
                 saveProcess(server, folder.resolve(diagnostic ? "dummy-witness.log" : "op.log"));
             }
         }
+    }
+
+    private static void recordDummyCompletion(Evidence evidence, Path witness, BenchmarkClock.Sample start,
+            long measurement, int expectedRows) throws IOException {
+        long confirmed = 0;
+        long lastAcknowledgement = 0;
+        try (var reader = Files.newBufferedReader(witness)) {
+            for (String line; (line = reader.readLine()) != null;) {
+                String[] fields = line.split("\t", -1);
+                if (fields[0].equals("error")) throw new Unverified("Dummy target did not acknowledge a batch");
+                confirmed += Long.parseLong(fields[0]);
+                lastAcknowledgement = Math.max(lastAcknowledgement, Long.parseLong(fields[1]));
+            }
+        }
+        var observed = BenchmarkClock.sample();
+        if (confirmed != expectedRows || lastAcknowledgement <= start.epochMillis()
+                || lastAcknowledgement > observed.epochMillis() || !observed.consistentWith(start)) {
+            throw new Unverified("Dummy target acknowledged " + confirmed + " of " + expectedRows
+                    + " expected rows or its completion clock could not be verified");
+        }
+        evidence.measure(measurement, expectedRows, confirmed);
+        evidence.result.put("snapshot_probe", Map.of("protocol", "dummy-snapshot-pdk-ack-count-v1",
+                "ack_file", witness.getFileName().toString()));
+        evidence.result.put("snapshot_completion", Map.of("status", "eligible", "clock_resolution_ms", 1,
+                "started_epoch_ms", start.epochMillis(), "final_target_ack_epoch_ms", lastAcknowledgement,
+                "confirmed_target_writes", confirmed, "completion_ms", lastAcknowledgement - start.epochMillis()));
+        evidence.result.put("measurement_status", "eligible");
     }
 
     private static void verifyDummy(Path witness, int count) throws IOException {

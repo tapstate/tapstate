@@ -116,7 +116,7 @@ def collect(inputs, artifacts, attempt, job_results, *, jobs=(), artifact_index=
     reference, baseline_status = read_baseline(inputs, run, manifest)
     if manifest and not manifest["unallocated"] and not seed_failure:
         batch_conditions = {
-            int(index): {key: evidence[key] for key in ("cpu", "runner_image", "mongo_images") if key in evidence}
+            int(index): {key: evidence[key] for key in ("cpu", "runner_image", "mongo_images", "cpu_count", "architecture", "memory_mib", "java") if key in evidence}
             for index, evidence in batch_evidence.items()
         }
         result = report.reconcile(manifest, measurements, reference, baseline_status=baseline_status,
@@ -201,6 +201,34 @@ def read_baseline(inputs, run, manifest):
     return baseline.load(None)
 
 
+def primary_comparison_gaps(result, *, include_legacy=False):
+    gaps = {}
+    formal_ids = {row["case_id"] for row in result.get("results", []) if row.get("scale") == "formal"}
+    primary = {**result.get("snapshot_coverage", {}), **result.get("cdc_coverage", {})}
+    for case_id, case in result.get("case_verdicts", {}).items():
+        if case_id in primary:
+            evidence = primary[case_id]
+            if not evidence["complete"]:
+                gaps[case_id] = evidence.get("reasons") or [
+                    "insufficient-window-evidence" if evidence.get("reference_matched") else "reference-unavailable"
+                ]
+        elif (include_legacy and case_id in formal_ids and case.get("comparison") == "unavailable"
+              and case.get("comparison_reasons")):
+            reasons = [reason for reason in case["comparison_reasons"]
+                       if reason not in {"insufficient-rule-or-repeat-evidence", "comparison-rules-unavailable"}]
+            if reasons:
+                gaps[case_id] = reasons
+    return gaps
+
+
+def automatic_verdict_count(result):
+    primary = {**result.get("snapshot_coverage", {}), **result.get("cdc_coverage", {})}
+    return sum(fact["automatic_verdict"] for fact in primary.values()) + sum(
+        case["comparison"] in {"normal", "suspected-regression"}
+        for case_id, case in result.get("case_verdicts", {}).items() if case_id not in primary
+    )
+
+
 def comparison_coverage(case):
     if case["comparison"] != "unavailable":
         return "comparable"
@@ -221,6 +249,7 @@ def batch_details(folder, name, index):
     patterns = {
         "runner_image": r"^Image (.+)$",
         "cpu": r"^Model name:\s*(.+)$",
+        "architecture": r"^Architecture:\s*(.+)$",
         "cpu_count": r"^CPU\(s\):\s+(\d+)",
         "memory_mib": r"^Mem:\s+(\d+)",
         "available_disk": r"^Filesystem[^\n]*\n\S+\s+\S+\s+\S+\s+(\S+)",
@@ -312,7 +341,11 @@ def summary(result, repository):
     nightly = timeline.get("nightly")
     counts = result["case_counts"]
     coverage = result["comparison_coverage"]
+    eligible = automatic_verdict_count(result)
     planned = len(result["selected_ids"])
+    snapshots = result.get("snapshot_coverage", {})
+    cdc = result.get("cdc_coverage", {})
+    cdc_counts = Counter(fact["status"] for fact in cdc.values())
     failed = counts.get("failed", 0)
     suspected = result["comparison_counts"].get("suspected-regression", 0)
     missing = len({row["case_id"] for row in result["results"] if row["status"] == "missing"})
@@ -344,7 +377,15 @@ def summary(result, repository):
         f"{counts.get('not-run', 0)} not run · {missing} with missing repeat evidence |",
         f"| Execution | {counts.get('completed', 0)} completed · **{failed} failed** |",
         f"| Comparison | {coverage.get('comparable', 0)} comparable · {coverage.get('incomparable', 0)} incomparable · "
-        f"{coverage.get('unavailable', 0)} unavailable · **{suspected} suspected regressions** |",
+        f"{coverage.get('unavailable', 0)} unavailable · "
+        + (f"**{suspected} suspected regressions**" if eligible else "**Regression assessment unavailable**") + " |",
+        f"| Automatic regression assessment | {eligible}/{planned} |",
+        *([f"| Snapshot primary comparisons | {sum(fact['comparable'] for fact in snapshots.values())}/{len(snapshots)} |"]
+          if snapshots else []),
+        *([f"| CDC pressure | {sum(fact['reference_matched'] for fact in cdc.values())}/{len(cdc)} reference matches · "
+           f"{sum(fact['complete'] for fact in cdc.values())}/{len(cdc)} complete comparisons · "
+           f"{cdc_counts['passed']} passed · {cdc_counts['regression']} regressions · "
+           f"{cdc_counts['pending-observation']} pending · {cdc_counts['insufficient-evidence']} insufficient |"] if cdc else []),
         "",
         f"[Execution failures ({failed})](#case-execution-failures) · "
         f"[Suspected regressions ({suspected})](#suspected-performance-regressions)",

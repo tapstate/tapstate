@@ -42,7 +42,7 @@ def summarize(rows, policy):
     for row in rows:
         for arm, comparisons in row["comparisons"].get("arms", {}).items():
             for metric, sample in comparisons.items():
-                if metric in rules:
+                if metric in rules and sample.get("automatic_eligible", True):
                     observations[arm, metric].append(sample)
     verdicts = []
     for (arm, metric), samples in sorted(observations.items()):
