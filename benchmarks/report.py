@@ -75,6 +75,7 @@ def reconcile(manifest, summaries, baseline=None, *, baseline_status=None, batch
         fallback = {"case_id": key[0], "case_version": entry["case"]["case_version"],
                     "repeat": key[1], "status": "missing"}
         row = {**fallback, **rows.get(key, {})}
+        pressure.restore_legacy_regression(row, entry)
         observed = row if key in rows else None
         if observed and batch_conditions and baseline and baseline.get("schema_version") == baseline_schema.SOURCE_SCHEMA:
             observed = {**row, "runner": runner_identity(
@@ -170,15 +171,18 @@ def snapshot_qualified(arm):
 def matches_execution(row, profile, case, *, partial=False):
     if row.get("environment_profile") != profile:
         return False
+    expected_heap = row.get("effective_load", {}).get("op_heap_limit_mib")
     arms = row.get("paired_arms")
     if arms is None:
-        return "paired-control" not in case.get("tags", [])
+        return ("paired-control" not in case.get("tags", [])
+                and (expected_heap is None or row.get("op_heap_limit_mib") == expected_heap))
     if not isinstance(arms, dict) or not arms:
         return False
     if "paired-control" in case.get("tags", []) and (len(arms) > 2 if partial else len(arms) != 2):
         return False
     arm_fields = ("case_id", "environment_profile", "code_sha", "run_id", "repeat", *CASE_CONDITIONS)
     return all(isinstance(arm, dict) and (partial or arm.get("status") == "completed")
+               and (expected_heap is None or arm.get("op_heap_limit_mib") == expected_heap)
                and all(arm.get(field) == row.get(field) for field in arm_fields) for arm in arms.values())
 
 
