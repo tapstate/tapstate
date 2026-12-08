@@ -854,7 +854,8 @@ class OpenAiCompatibleClientTest {
                         .containsEntry("items", Map.of("type", "string"));
                 assertThat(String.valueOf(arrayKey.get("description")))
                         .containsIgnoringCase("deprecated")
-                        .contains("preserve existing arrayKey on unchanged relations");
+                        .contains("preserve existing arrayKey on unchanged relations",
+                                "set an empty array to clear it when primaryKey is set");
                 relation = (Map<String, Object>)
                         ((Map<String, Object>) relationProperties.get("children")).get("items");
             }

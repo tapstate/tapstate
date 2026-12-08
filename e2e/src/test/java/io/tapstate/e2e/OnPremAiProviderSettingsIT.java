@@ -317,7 +317,7 @@ class OnPremAiProviderSettingsIT {
                 assertThat(candidate.get("destinationMatchFields")).isEqualTo(List.of("tenant_id", "order_no"));
                 var proposedRelation = (Map<?, ?>) ((List<?>) candidate.get("relations")).getFirst();
                 assertThat(proposedRelation.get("primaryKey")).isEqualTo(List.of("item_id"));
-                assertThat(proposedRelation.containsKey("arrayKey")).isFalse();
+                assertThat(proposedRelation.get("arrayKey")).isEqualTo(List.of());
                 assertThat(((Map<?, ?>) proposal.get("diff")).get("after")).asString()
                         .contains("match_fields:", "tenant_id", "order_no", "item_id")
                         .doesNotContain("array_key", "arrayKey");

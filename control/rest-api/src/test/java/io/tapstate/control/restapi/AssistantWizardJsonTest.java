@@ -385,6 +385,20 @@ class AssistantWizardJsonTest {
                     AssistantWizardJson.list(AssistantWizardJson.wire(replacedProposal, original).get("related"))
                             .getFirst()).get("relation"));
             assertThat(replacedRelation).containsEntry("arrayKey", List.of("line_no"));
+
+            Map<String, Object> cleared = new LinkedHashMap<>(itemView);
+            cleared.put("arrayKey", List.of());
+            Map<String, Object> clearedProposal = new LinkedHashMap<>(proposal);
+            clearedProposal.put("relations", List.of(cleared));
+            Map<String, Object> clearedWire = AssistantWizardJson.wire(clearedProposal, original);
+            Map<String, Object> clearedRelation = AssistantWizardJson.object(AssistantWizardJson.object(
+                    AssistantWizardJson.list(clearedWire.get("related")).getFirst()).get("relation"));
+            assertThat(clearedRelation).containsEntry("key", relationKey).containsEntry("arrayKey", List.of());
+
+            Map<String, Object> clearedCandidate = AssistantWizardJson.candidateView(clearedWire);
+            assertThat(AssistantWizardJson.object(AssistantWizardJson.list(clearedCandidate.get("relations")).getFirst()))
+                    .containsEntry("arrayKey", List.of());
+            assertThat(AssistantWizardJson.wire(clearedCandidate, original)).isEqualTo(clearedWire);
         }
     }
     @Test void mapTransformsRoundTripLiteralRenameComputeAndDeleteValues() {

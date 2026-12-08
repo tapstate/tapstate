@@ -1172,7 +1172,7 @@ class PipelineAssistantControllerTest {
         Map<String, Object> preservedRelation = AssistantWizardJson.object(
                 AssistantWizardJson.list(preservedCandidate.get("relations")).getFirst());
         assertThat(preservedRelation).containsEntry("primaryKey", List.of("item_id"))
-                .doesNotContainKey("arrayKey");
+                .containsEntry("arrayKey", List.of());
         String preservedDsl = String.valueOf(AssistantWizardJson.object(preserved.get("diff")).get("after"));
         assertThat(preservedDsl).contains("match_fields:", "tenant_id", "order_no", "item_id")
                 .doesNotContain("array_key");
@@ -1342,6 +1342,22 @@ class PipelineAssistantControllerTest {
             assertThat(candidateRelation).containsEntry("arrayKey", List.of("item_id"));
             assertThat(String.valueOf(AssistantWizardJson.object(result.get("diff")).get("after")))
                     .contains("arrayKey: [item_id]", "orders_copy");
+
+            if (!relationKey.isEmpty()) {
+                Map<String, Object> clearedItem = new java.util.LinkedHashMap<>(itemView);
+                clearedItem.put("arrayKey", List.of());
+                Map<String, Object> clearedProposal = new java.util.LinkedHashMap<>(proposal);
+                clearedProposal.put("relations", List.of(clearedItem));
+                Map<String, Object> clearedResult = controller.validate("orders", 1, clearedProposal);
+                assertThat(clearedResult).containsEntry("valid", true);
+                assertThat(String.valueOf(AssistantWizardJson.object(clearedResult.get("diff")).get("after")))
+                        .doesNotContain("arrayKey");
+                Map<String, Object> revalidated = controller.validate("orders", 1,
+                        AssistantWizardJson.object(clearedResult.get("candidateWizard")));
+                assertThat(revalidated).containsEntry("valid", true);
+                assertThat(String.valueOf(AssistantWizardJson.object(revalidated.get("diff")).get("after")))
+                        .doesNotContain("arrayKey");
+            }
         }
     }
     @Test void unfinishedDestinationStillAllowsAFilterProposalWithoutSaving() {
