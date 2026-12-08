@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -33,9 +34,10 @@ final class NodeEngineAlertSource implements AutoCloseable {
     private final Clock clock;
     private final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1,
             task -> ShutdownAwait.daemon(task, "tapstate-node-engine-observer"));
-    private volatile Map<AlarmKey.Resource, AlertStore.NodeEvidence> evidence = Map.of();
+    private final AtomicReference<Map<AlarmKey.Resource, AlertStore.NodeEvidence>> evidence =
+            new AtomicReference<>(Map.of());
     private AlertNodeLifecycleStore store;
-    private volatile AlertNodeLifecycleStore.Row own;
+    private final AtomicReference<AlertNodeLifecycleStore.Row> own = new AtomicReference<>();
     private volatile boolean closing;
 
     NodeEngineAlertSource(HazelcastInstance member, NodeSessionLease session, ClusterMembershipGate membership,
@@ -69,22 +71,24 @@ final class NodeEngineAlertSource implements AutoCloseable {
         if (closing) return;
         active.run();
         var stop = observations.observe();
-        if (own == null) {
+        var retained = own.get();
+        if (retained == null) {
             var ready = observations.ready();
             if (ready.isEmpty() || !member.getLifecycleService().isRunning() || !membership.businessEligible()) return;
             var original = ready.orElseThrow();
             var request = registration.apply(original);
             if (store == null) store = stores.get();
-            own = store.register(request, clock.instant(), () -> requireReady(original));
+            retained = store.register(request, clock.instant(), () -> requireReady(original));
+            own.set(retained);
         }
-        var original = own.registration();
+        var original = retained.registration();
         if (stop.isPresent()) {
             var observed = stop.orElseThrow();
             if (!original.session().equals(observed.original())) throw ThreeLayerStorePort.refused();
             var proof = new AlertStore.NodeEvidence(original.key().resource(), original.key().nodeId(),
                     original.key().bootId(), original.membershipRevision(), original.producerIncarnation(),
-                    this::requireRetained, true, own.revision(), null);
-            evidence = Map.of(proof.resource(), proof);
+                    this::requireRetained, true, retained.revision(), null);
+            evidence.set(Map.of(proof.resource(), proof));
             runtime.sharedResourceInput(proof.resource(), BuiltinAlarmTypes.ENGINE_UNAVAILABLE, 0,
                     original.producerIncarnation(), proof.requireCurrent(),
                     new AlertInput.Conditions(clock.instant(), AlertSignal.Condition.BAD,
@@ -106,7 +110,7 @@ final class NodeEngineAlertSource implements AutoCloseable {
                     () -> requireReady(original.session()), false, prior.revision(), original.key().bootId());
             available.put(proof.resource(), proof);
         }
-        evidence = Map.copyOf(available);
+        evidence.set(Map.copyOf(available));
         for (var proof : available.values())
             runtime.sharedResourceInput(proof.resource(), BuiltinAlarmTypes.ENGINE_UNAVAILABLE, 0,
                     proof.producerIncarnation(), proof.requireCurrent(),
@@ -114,14 +118,14 @@ final class NodeEngineAlertSource implements AutoCloseable {
     }
 
     private Optional<AlertStore.NodeEvidence> evidence(AlarmKey.Resource resource) {
-        return Optional.ofNullable(evidence.get(resource));
+        return Optional.ofNullable(evidence.get().get(resource));
     }
 
     Optional<NodeEngineObservations.Stop> stop() { return observations.stop(); }
 
     private void requireRetained() {
         active.run();
-        if (closing || own == null || observations.stop().isEmpty()) throw ThreeLayerStorePort.refused();
+        if (closing || own.get() == null || observations.stop().isEmpty()) throw ThreeLayerStorePort.refused();
     }
 
     private void requireReady(WorkloadClaimFence original) {
@@ -133,7 +137,7 @@ final class NodeEngineAlertSource implements AutoCloseable {
     void orderlyShutdown() {
         closing = true;
         observations.orderlyShutdown();
-        evidence = Map.of();
+        evidence.set(Map.of());
         timer.shutdownNow();
     }
 

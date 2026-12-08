@@ -426,7 +426,7 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         slots.keySet().retainAll(Set.copyOf(ids));
     }
     /** Independent of convergence and of exporter callbacks; ordinary startup never prepares old storage. */
-    private volatile NativeValidationAlertFacts validationFacts;
+    private final AtomicReference<NativeValidationAlertFacts> validationFacts = new AtomicReference<>();
     private java.util.function.Consumer<io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationSuccessCompletion> validationReclaim;
     private java.net.URI validationCloudOrigin;
     private String validationCompletionCursor;
@@ -437,7 +437,7 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
             java.net.URI cloudOrigin){
         validationReclaim=Objects.requireNonNull(reclaim);
         validationCloudOrigin=cloudOrigin;
-        validationFacts=Objects.requireNonNull(facts);
+        validationFacts.set(Objects.requireNonNull(facts));
     }
 
     void start(){
@@ -602,10 +602,10 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         if(legacyBindingUnavailable)legacyBindingsUnavailable=true;
         if(retained.next()==null){legacyBindingsUnavailable=legacyBindingsInScan;legacyScanComplete=true;}
         reconciliationCursor.set(retained.next());
-        if (validationFacts != null && all.stream().anyMatch(rule -> rule.enabled()
+        if (validationFacts.get() != null && all.stream().anyMatch(rule -> rule.enabled()
                 && BuiltinAlarmTypes.VALIDATION_FAILED.equals(rule.typeId())))
             publishValidationFailures();
-        if(validationFacts!=null)progressValidationCompletions(resolved);
+        if (validationFacts.get() != null) progressValidationCompletions(resolved);
         boolean missing=all.stream().anyMatch(r->r.header().active()&&r.enabled()&&r.metric()==null
                 &&!resolved.providers().contains(resolved.catalog().types().stream().filter(t->t.id().equals(r.typeId())).findFirst().orElseThrow().providerId()));
         if(!unavailableRules.isEmpty())failure.compareAndSet(previousFailure,new Failure(AlertError.INVALID_CONFIGURATION.code(),Map.of("field","evaluationHost","reason","rule-capability-unavailable")));
@@ -670,7 +670,7 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         return new AlertInput.Conditions(observedAt, condition, trace);
     }
     private void progressValidationCompletions(Services resolved){
-        var page=validationFacts.successes(validationCompletionCursor,4);
+        var page=validationFacts.get().successes(validationCompletionCursor,4);
         if(page.isEmpty())validationCompletionCursor=null;
         for(var completion:page){
             validationCompletionCursor=completion.key();
@@ -717,7 +717,7 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
             try{store.advanceValidationDeliveries(start,endedAt);}
             catch(TapstateException unavailable){collectionUnavailable("validation-success-admission");}
         }
-        if(status.recovery()!=null&&validationFacts.snapshot().complete())recoverValidation(resolved,completion,status.recovery());
+        if(status.recovery()!=null&&validationFacts.get().snapshot().complete())recoverValidation(resolved,completion,status.recovery());
     }
 
     private void recoverValidation(Services resolved,io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationSuccessCompletion completion,
@@ -737,7 +737,7 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
                 var bindingRule=rule.orElseThrow();
                 Runnable current=()->{
                     active.run();
-                    if(!validationFacts.snapshot().complete()
+                    if(!validationFacts.get().snapshot().complete()
                             ||pendingValidationFailure(start.task(),List.of(bindingRule),state.stream().toList()))
                         throw refused("validation-failure-publication-pending");
                 };
@@ -755,7 +755,7 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
 
     private boolean pendingValidationFailure(io.tapstate.spi.store.ValidationReportAdmission.Task task,
             List<? extends AlertConfiguration.Definition> definitions,List<AlertStore.Stored<AlertStateRecord.Head>> states){
-        for(var fact:validationFacts.snapshot().failures()){
+        for(var fact:validationFacts.get().snapshot().failures()){
             if(!fact.occurrence().task().equals(task))continue;
             var input=validationFailureInput(fact);
             for(var definition:definitions){
@@ -785,7 +785,7 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
     }
 
     private void publishValidationFailures() {
-        var failures=validationFacts.snapshot().failures();
+        var failures=validationFacts.get().snapshot().failures();
         for (int i=0; i<Math.min(8,failures.size()); i++) {
             var failure=failures.get(Math.floorMod(validationOffset++,failures.size()));
             validationInput(validationFailureInput(failure),null,null);
