@@ -242,7 +242,7 @@ public final class ApplyService {
      * also retains the stored resources that completed their reference closure.
      */
     public CandidateWorkspacePlan planCandidateWorkspace(List<ArtifactDraft> drafts) {
-        return planCandidateWorkspace(drafts, ValidationScope.OFFLINE);
+        return planCandidateWorkspace(drafts, ValidationScope.OFFLINE, true);
     }
 
     /**
@@ -252,10 +252,19 @@ public final class ApplyService {
      * unsaved Pipeline candidate.
      */
     public CandidateWorkspacePlan planPreviewWorkspace(List<ArtifactDraft> drafts) {
-        return planCandidateWorkspace(drafts, ValidationScope.ONLINE_SOURCE);
+        return planCandidateWorkspace(drafts, ValidationScope.ONLINE_SOURCE, false);
     }
 
-    private CandidateWorkspacePlan planCandidateWorkspace(List<ArtifactDraft> drafts, ValidationScope scope) {
+    /**
+     * Validates a configuration import batch under the online source capability gate while also
+     * enforcing explicit target match-field proofs before admission.
+     */
+    CandidateWorkspacePlan planImportWorkspace(List<ArtifactDraft> drafts) {
+        return planCandidateWorkspace(drafts, ValidationScope.ONLINE_SOURCE, true);
+    }
+
+    private CandidateWorkspacePlan planCandidateWorkspace(
+            List<ArtifactDraft> drafts, ValidationScope scope, boolean verifyMatchFields) {
         Objects.requireNonNull(drafts, "drafts");
         List<Resource> resources = new ArrayList<>();
         List<Set<String>> declaredFields = new ArrayList<>();
@@ -293,10 +302,10 @@ public final class ApplyService {
             var inventory = store.draftPublicationInventory(pipeline);
             if (inventory.isPresent()) {
                 return planResourcesAndWorkspace(resources, preconditions, scope,
-                        publicationReads(pipeline, inventory.orElseThrow(), true), false);
+                        publicationReads(pipeline, inventory.orElseThrow(), true), verifyMatchFields);
             }
         }
-        return planResourcesAndWorkspace(resources, preconditions, scope, null, scope != ValidationScope.ONLINE_SOURCE);
+        return planResourcesAndWorkspace(resources, preconditions, scope, null, verifyMatchFields);
     }
 
     private MergedSource mergeSource(SourceResource submitted, Set<String> fields) {

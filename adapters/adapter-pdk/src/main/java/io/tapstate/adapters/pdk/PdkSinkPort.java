@@ -181,18 +181,24 @@ public final class PdkSinkPort implements SinkPort {
             Runnable letGo) {
         WriteRecordFunction write = requireWriteFunction(connector.functions().getWriteRecordFunction());
         PdkSinkWriter writer = new PdkSinkWriter(connector, write, config, targets, stateStore, true, letGo, purpose,preparations,plannedIdentities,operationObserver);
-        boolean handedOff = false;
         try {
             writer.withCatalogFallback(catalogFallback);
             writer.prepareTargets();
-            handedOff = true;
             return writer;
         } catch (Throwable t) {
-            if (t instanceof TapstateException e) throw e;
-            throw PdkSinkWriter.writeFailed(connector.connectorId(), t);
-        } finally {
-            if (!handedOff) writer.close();
+            throw closeOnOpenFailure(connector, writer, t);
         }
+    }
+
+    private static TapstateException closeOnOpenFailure(PdkConnector connector, PdkSinkWriter writer, Throwable t) {
+        TapstateException failure = t instanceof TapstateException e
+                ? e : PdkSinkWriter.writeFailed(connector.connectorId(), t);
+        try {
+            writer.close();
+        } catch (RuntimeException closeFailure) {
+            failure.addSuppressed(closeFailure);
+        }
+        return failure;
     }
 
     /** A connector opened and started for the writers that will share it, stopped again if it fails to start. */
@@ -422,17 +428,12 @@ public final class PdkSinkPort implements SinkPort {
             if (t instanceof TapstateException e) throw e;
             throw PdkSinkWriter.writeFailed(connector.connectorId(), t);
         }
-        boolean handedOff = false;
         try {
             writer.withCatalogFallback(catalogFallback);
             writer.prepareTargets();
-            handedOff = true;
             return writer;
         } catch (Throwable t) {
-            if (t instanceof TapstateException e) throw e;
-            throw PdkSinkWriter.writeFailed(connector.connectorId(), t);
-        } finally {
-            if (!handedOff) writer.close();
+            throw closeOnOpenFailure(connector, writer, t);
         }
     }
 

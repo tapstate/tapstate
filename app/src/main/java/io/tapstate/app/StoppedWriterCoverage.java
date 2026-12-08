@@ -137,6 +137,8 @@ record StoppedWriterCoverage(Map<String, DirectChannelProgress> direct, Map<Stri
                 if (confirmed.token() == null || confirmed.order().epoch() != cursor.snapshotEpoch()
                         || !confirmed.token().equals(cursor.cdcStartPosition())) throw ThreeLayerStorePort.refused();
             } else if (!WriterFrontier.confirmedAt(landed).equals(confirmed)) throw ThreeLayerStorePort.refused();
+            // A stopped match-key comparison requires one common cutoff across every writer.
+            // Refuse fail-closed if any faster lane already durably wrote past confirmed.
             for (var writer : run.progressFor(table).values()) {
                 if (writer.lastTokened() != null) requireCovered(confirmed, writer.lastTokened());
             }

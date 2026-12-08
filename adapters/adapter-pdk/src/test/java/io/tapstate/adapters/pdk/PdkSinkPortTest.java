@@ -118,6 +118,57 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void failedWriterOpenPreservesPrimaryFailureWhenWriterCloseAlsoThrows(@TempDir Path dir) throws Exception {
+        var countingJar = Synthetic.countingSink(dir);
+        var invalidDecimal = new TargetTable("t1", List.of(new TargetField("amount", "decimal", false,
+                io.tapstate.core.common.TapstateType.DECIMAL)));
+        var closeBoom = new IllegalStateException("observer close failed");
+        var throwingObserver = new io.tapstate.spi.capture.SourceOperationObserver() {
+            @Override public void completed(Capability capability, Throwable failure) {}
+            @Override public void close() { throw closeBoom; }
+        };
+
+        var unsharedPort = new PdkSinkPort(provisioner(countingJar, "synthetic.CountingSink"))
+                .withOperationObserver(throwingObserver);
+        assertThatThrownBy(() -> unsharedPort.open(configWithTarget(invalidDecimal), Map.of("t1", invalidDecimal)))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.WRITE_FAILED);
+                    assertThat(failure.getSuppressed()).containsExactly(closeBoom);
+                });
+
+        var shareSafeRef = new ConnectorRef(List.of(countingJar), "synthetic.CountingSink", "2.0.8", null, null,
+                "c".repeat(64), true);
+        var sharing = new SharedSinkConnectors();
+        var node = new io.tapstate.core.model.PipelineNode("flow", "sink");
+        var sharedPort = new PdkSinkPort(id -> shareSafeRef, null, sharing)
+                .withOperationObserver(throwingObserver);
+        var sharedConfig = new SinkConfig("demo", Map.of(), WriteMode.UPSERT, DdlPolicy.FAIL, null, node);
+        assertThatThrownBy(() -> sharedPort.openPrepared(sharedConfig, Map.of("t1", invalidDecimal)))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.WRITE_FAILED);
+                    assertThat(failure.getSuppressed()).containsExactly(closeBoom);
+                });
+        assertThat(sharing.holders(node, "demo", shareSafeRef)).isZero();
+
+        var codedFailure = new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                Map.of("connector", "demo", "table", "t1", "detail", "bad key"), null);
+        io.tapstate.spi.store.KeyedStateStore failingState = new io.tapstate.spi.store.KeyedStateStore() {
+            @Override public java.util.Optional<byte[]> load(String namespace, String key) { throw codedFailure; }
+            @Override public void save(String namespace, String key, byte[] state) { throw codedFailure; }
+            @Override public java.util.Optional<byte[]> saveIfAbsent(String namespace, String key, byte[] state) { throw codedFailure; }
+            @Override public void delete(String namespace, String key) { throw codedFailure; }
+            @Override public void dropNamespace(String namespace) { throw codedFailure; }
+            @Override public long count(String namespace) { throw codedFailure; }
+        };
+        var unsharedCoded = new PdkSinkPort(provisioner(countingJar, "synthetic.CountingSink"), failingState)
+                .withOperationObserver(throwingObserver);
+        var codedConfig = new SinkConfig("demo", Map.of(), WriteMode.UPSERT, DdlPolicy.FAIL, target(), node);
+        assertThatThrownBy(() -> unsharedCoded.open(codedConfig, Map.of("t1", target())))
+                .isSameAs(codedFailure)
+                .satisfies(failure -> assertThat(failure.getSuppressed()).containsExactly(closeBoom));
+    }
+
+    @Test
     void targetPreparationReportsItsActualInitializationFailure(@TempDir Path dir) throws Exception {
         var jar=Synthetic.lifecycleSinkThatFailsToStart(dir,dir.resolve("lifecycle.txt"));
         var observed=new java.util.ArrayList<Throwable>();
