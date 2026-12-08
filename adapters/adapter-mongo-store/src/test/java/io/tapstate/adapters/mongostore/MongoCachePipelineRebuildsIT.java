@@ -1065,7 +1065,7 @@ class MongoCachePipelineRebuildsIT {
             var firstRebuild = f.pending(0);
             var firstReceipt = f.rebuilds().prepare(firstRebuild, f.node, TTL, AT);
             f.configuration.rebuilds().complete(firstReceipt);
-            assertThat(f.claim().containsKey("pipelineRebuild")).isTrue();
+            assertThat(f.claim()).containsKey("pipelineRebuild");
             var gen2Scope = firstRebuild.request().targetScope();
             var gen2Acquired = f.domain.workloadClaims(f.business).acquirePipeline(gen2Scope, OWNER, 1, TTL).claim();
             var gen2Claim = f.domain.workloadClaims(f.business).advanceExecution(
@@ -1094,7 +1094,7 @@ class MongoCachePipelineRebuildsIT {
             assertThat(f.configuration.intents().compareAndSet(gen3Scope, tombstone.intentRevision(),
                     new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(pipeline), true))).isTrue();
             var secondRebuild = f.pending(f.state().getLong("epoch"));
-            assertThat(f.claim().containsKey("pipelineRebuild")).isFalse();
+            assertThat(f.claim()).doesNotContainKey("pipelineRebuild");
             var secondReceipt = f.rebuilds().prepare(secondRebuild, f.node, TTL, AT);
             var completed = f.configuration.rebuilds().complete(secondReceipt);
             assertThat(completed.scope().stateGeneration()).isEqualTo(4);
