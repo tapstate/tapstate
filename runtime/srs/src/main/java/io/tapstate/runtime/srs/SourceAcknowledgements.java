@@ -105,7 +105,9 @@ public final class SourceAcknowledgements implements AutoCloseable {
         var awaiting = new java.util.concurrent.atomic.AtomicReference<>(opening);
         var one = new Followed(chainId, () -> {
             requireActive.run();
-            var state = chains.load(chainId).orElseThrow(() -> new io.tapstate.core.common.TapstateException(
+            var observed = chains.readForSourceAck(chainId);
+            if (observed.frozen()) return Optional.empty();
+            var state = observed.state().orElseThrow(() -> new io.tapstate.core.common.TapstateException(
                     io.tapstate.spi.store.IoError.SRS_CHECKPOINT_UNPROVEN, java.util.Map.of("chain",chainId),null));
             requireActive.run();
             if (!chainId.equals(state.miningChainId()) || state.epoch() != epoch) throw new io.tapstate.core.common.TapstateException(

@@ -13,6 +13,7 @@ import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
@@ -34,6 +35,77 @@ class MongoSrsChainStoreIT {
     private static final String CHAIN = "chain-a";
     private static final String ORDERS = "orders";
     private static final String QUIET = "quiet";
+
+    @ParameterizedTest
+    @CsvSource({"false,true", "true,true", "false,false"})
+    void recoveryConsumeAndRevokeCompeteWithoutEditingTheOriginalOffset(boolean quarantined, boolean race) {
+        withBusiness(f -> {
+            var claims = new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()));
+            var acquired = claims.acquire(new WorkloadClaimKey(SCOPE.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, "retry-pipeline"),
+                    new WorkloadOwner("retry-node", "retry-boot"), 1, Duration.ofSeconds(60)).claim();
+            var live = claims.advanceExecution(acquired, 1, Set.of(acquired.owner().nodeId())).orElseThrow();
+            var writer = WorkloadClaimFence.from(live);
+            var context = new SrsConsumerContext(new SrsConsumerKey(CHAIN, "retry-pipeline", "source"), 1);
+            var member = new SrsConsumerMembership(context, 1, false, Set.of(ORDERS), writer);
+            var records = new MongoSrsConsumerRecords(SCOPE);
+            var membership = records.membership(member);
+            var cursor = records.cursor(member, records.initial(context.key(), Set.of(ORDERS)), 0);
+            var original = MongoSrsChainStore.initialRow(SCOPE, CHAIN, "retention", f.fence());
+            original.put("epoch", 1L);
+            original.put("consumerCount", 1L);
+            original.put("consumerRevision", 1L);
+            SystemCollections.SRS_CHAINS.on(f.database()).replaceOne(new Document("_id", CHAIN), original);
+            SystemCollections.SRS_CONSUMERS.on(f.database()).insertOne(membership);
+            SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(f.database()).insertOne(cursor);
+            var pipeline = new PipelineIntentScope(SCOPE.clusterId(), SCOPE.bindingVersion(), SCOPE.cacheIncarnation(), "retry-pipeline", 1);
+            var request = new SrsKeyMoveRecovery.Reservation(CHAIN, UUID.randomUUID(), pipeline, ORDERS, original.getLong("modelWriteFence"), 1,
+                    0, 0, -1, io.tapstate.core.model.canonical.CanonicalHash.ofText(new Document("membership", membership).append("offset", cursor).toJson()),
+                    io.tapstate.core.model.canonical.CanonicalHash.ofText(original.toJson()), quarantined);
+            var recovery = f.chains().keyMoveRecovery();
+            assertThatThrownBy(() -> recovery.prepare(request, f.fence(), () -> {})).isInstanceOf(TapstateException.class);
+            assertThat(SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(f.database()).find().first()).isEqualTo(cursor);
+            // The fixture enables the CACHE side only to exercise this transaction protocol.
+            SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(f.database()).updateOne(new Document("_id", "business"),
+                    new Document("$set", new Document("keyMoveRecoveryVersion", 1)));
+            var prepared = recovery.prepare(request, f.fence(), () -> {});
+            assertThat(recovery.prepare(request, f.fence(), () -> {})).isEqualTo(prepared);
+            assertThat(f.chains().readForSourceAck(CHAIN).frozen()).isEqualTo(quarantined);
+            if (!quarantined) assertThat(f.chains().load(CHAIN)).isPresent();
+            else assertThatThrownBy(() -> f.chains().load(CHAIN)).isInstanceOf(TapstateException.class);
+            var seal = new SrsKeyMoveRecovery.Seal(UUID.randomUUID(), "c".repeat(64), new SourceOrder(1, 0), 0, f.fence());
+            var sealed = recovery.seal(prepared, seal, f.fence(), () -> {});
+            var candidate = new SrsKeyMoveRecovery.Candidate(UUID.randomUUID(), writer, "one-retry");
+            var offsets = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(f.database());
+            var address = new Document("_id", cursor.get("_id"));
+            offsets.updateOne(address, new Document("$inc", new Document("revision", 1L)));
+            assertThatThrownBy(() -> recovery.attach(sealed, candidate, () -> {})).isInstanceOf(TapstateException.class);
+            offsets.replaceOne(address, cursor);
+            var attached = recovery.attach(sealed, candidate, () -> {});
+            if (!race) {
+                var consumed = recovery.consume(attached, () -> {});
+                assertThat(recovery.consume(attached, () -> {})).isEqualTo(consumed);
+                var claim = new Document("ownerNodeId", writer.owner().nodeId());
+                var writes = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()).updateOne(claim,
+                        new Document("$set", new Document("leaseUntil", new java.util.Date(0))));
+                assertThat(writes.getMatchedCount()).isEqualTo(1);
+                assertThatThrownBy(() -> recovery.consume(attached, () -> {})).isInstanceOf(TapstateException.class);
+                assertThatThrownBy(() -> recovery.consume(consumed, () -> {})).isInstanceOf(TapstateException.class);
+                assertThat(recovery.read(CHAIN)).contains(consumed);
+                assertThat(offsets.find(address).first()).isEqualTo(cursor);
+                return;
+            }
+            try (var threads = Executors.newFixedThreadPool(2)) {
+                var outcomes = threads.invokeAll(List.<java.util.concurrent.Callable<Boolean>>of(
+                        () -> { try { recovery.consume(attached, () -> {}); return true; } catch (TapstateException lost) { return false; } },
+                        () -> { try { recovery.revoke(attached, () -> {}); return true; } catch (TapstateException lost) { return false; } }));
+                assertThat(outcomes.stream().filter(result -> { try { return result.get(); } catch (Exception failure) { throw new AssertionError(failure); } }).count()).isEqualTo(1);
+            }
+            var current = recovery.read(CHAIN).orElseThrow();
+            assertThat(current.phase()).isIn(SrsKeyMoveRecovery.Phase.CONSUMED, SrsKeyMoveRecovery.Phase.REVOKED);
+            assertThat(current.reservation()).isEqualTo(request);
+            assertThat(SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(f.database()).find().first()).isEqualTo(cursor);
+        });
+    }
 
     @ParameterizedTest @ValueSource(strings = {"cluster", "binding"})
     void pendingFullOriginCannotReferToAnotherConfigurationScope(String coordinate) {

@@ -50,6 +50,8 @@ import java.util.function.LongConsumer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The core-API projected source over a per-table change ring: a {@code ProcessorMetaSupplier} that tails the
@@ -760,6 +762,98 @@ class SrsSourceProcessorTest {
             });
         } finally {
             hz.getUserContext().remove(SnapshotBuffer.USER_CONTEXT_KEY);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aDeferredSuffixEmitsNeitherItsFirstRowNorItsWatermarkUntilTheApprovedPrefixIsSettled(boolean newEpoch)
+            throws Exception {
+        String ring = "direct.pending-recovery-handover";
+        var buffer = new SnapshotBuffer();
+        for (int sequence = 1; sequence <= 2; sequence++) {
+            buffer.append(PIPELINE, ring, Envelope.insert(sequence, "orders", Map.of("id", sequence), null)
+                    .withPosition(new ChainPosition(new SourceOrder(newEpoch ? sequence : 1, sequence), null)));
+        }
+        hz.getUserContext().put(SnapshotBuffer.USER_CONTEXT_KEY, buffer);
+        try {
+            var settled = new java.util.concurrent.atomic.AtomicBoolean();
+            var admitted = new ArrayList<Long>();
+            SourceChangeGuard.Factory guard = context -> new SourceChangeGuard() {
+                @Override public int admissiblePrefix(java.util.Collection<Envelope> rows) {
+                    if (settled.get()) return rows.size();
+                    return (int) rows.stream().takeWhile(row -> row.position().order().seq() <= 1).count();
+                }
+
+                @Override public void beforeBatch(Iterable<Envelope> rows) {
+                    admitted.add(rows.iterator().next().position().order().seq());
+                }
+
+                @Override public void poll() {}
+            };
+            var meta = SrsSourceProcessor.directMetaSupplier(PIPELINE, ring, "orders", 1L, RECORDED_STAMP,
+                    SourcePlacement.anyMember(), 8, guard);
+            withOneSlotOutbox(meta, (processor, outbox) -> {
+                List<Object> emitted = new ArrayList<>();
+                for (int pass = 0; pass < 12; pass++) {
+                    processor.complete();
+                    outbox.drainQueueAndReset(0, emitted, false);
+                }
+                assertThat(admitted).containsExactly(1L);
+                assertThat(emitted).hasSize(2);
+                assertThat(emitted.getLast()).isInstanceOf(Watermark.class);
+
+                settled.set(true);
+                for (int pass = 0; pass < 6; pass++) {
+                    processor.complete();
+                    outbox.drainQueueAndReset(0, emitted, false);
+                }
+                assertThat(admitted).containsExactly(1L, 2L);
+                assertThat(emitted.stream().map(item -> item instanceof Watermark ? "bound"
+                        : "row-" + ((Envelope) item).position().order().seq()))
+                        .containsExactly("row-1", "bound", "row-2", "bound");
+            });
+        } finally {
+            hz.getUserContext().remove(SnapshotBuffer.USER_CONTEXT_KEY);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void anApprovedReaderRejectsALaterDurableFloorOrALaterActualConfirmation(boolean floorMoved) throws Exception {
+        String ring = "srs.fixed-recovery-start";
+        var log = new io.tapstate.spi.store.SrsLogStore() {
+            @Override public long largestSequence(String name) { throw new AssertionError("Opened a log at the wrong position"); }
+            @Override public java.util.Optional<io.tapstate.spi.store.SrsLogRecord> load(String name, long sequence) {
+                throw new AssertionError("Read from a log at the wrong position");
+            }
+            @Override public void store(String name, long sequence, io.tapstate.spi.store.SrsLogRecord value) { throw new AssertionError(); }
+            @Override public void storeAll(String name, long sequence, List<io.tapstate.spi.store.SrsLogRecord> values) { throw new AssertionError(); }
+            @Override public void trim(String name, long through) { throw new AssertionError(); }
+        };
+        hz.getUserContext().put(CaptureRunUnit.SRS_LOG_USER_CONTEXT_KEY, log);
+        var cursor = new AtomicInteger();
+        try {
+            SrsReadCursorPublisherFactory publisher = new SrsReadCursorPublisherFactory() {
+                @Override public LongConsumer resolve(HazelcastInstance member) { return sequence -> cursor.incrementAndGet(); }
+                @Override public RecoveryProgress recoveryProgress(HazelcastInstance member) {
+                    long floor = floorMoved ? 10 : 9;
+                    var confirmed = new ChainPosition(new SourceOrder(1, 10), "later");
+                    return new RecoveryProgress(java.util.OptionalLong.of(floor), java.util.Optional.of(confirmed));
+                }
+            };
+            SourceChangeGuard.Factory guard = context -> new SourceChangeGuard() {
+                @Override public java.util.OptionalLong fixedReplayAfter() { return java.util.OptionalLong.of(9); }
+                @Override public void beforeBatch(Iterable<Envelope> rows) { throw new AssertionError("A later cursor was admitted"); }
+                @Override public void poll() {}
+            };
+            var meta = SrsSourceProcessor.metaSupplier(PIPELINE, ring, "orders", StartFrom.earliest(), 9L, 1L,
+                    publisher, RECORDED_STAMP, SourcePlacement.anyMember(), 4, guard);
+            assertThatThrownBy(() -> withOneSlotOutbox(meta, (processor, outbox) -> processor.complete()))
+                    .hasStackTraceContaining(CaptureError.RECOVERY_LOG_GAP.code());
+            assertThat(cursor).hasValue(0);
+        } finally {
+            hz.getUserContext().remove(CaptureRunUnit.SRS_LOG_USER_CONTEXT_KEY);
         }
     }
 

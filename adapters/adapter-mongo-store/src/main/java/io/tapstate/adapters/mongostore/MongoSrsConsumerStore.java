@@ -964,6 +964,7 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                     .requireSnapshotReference(session,pending.models().get(table));
             safe=Math.min(safe,model.ddlSequence()-1);
         }
+        safe = MongoSrsKeyMoveRecovery.trimLimit(held.root(), safe);
         if (safe >= 0) chains.replace(session,held.root(),new Document(held.root()));
         requireActive.run(); return safe;
     }

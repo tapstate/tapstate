@@ -21,6 +21,8 @@ import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineRunAttempt;
 import io.tapstate.spi.store.PipelineIntentStore;
+import io.tapstate.spi.store.PipelineKeyMoveRecovery;
+import io.tapstate.spi.store.PipelineKeyMoveWindows;
 import io.tapstate.spi.store.PipelinePreparation;
 import io.tapstate.spi.store.PipelinePreparationInputs;
 import io.tapstate.spi.store.PipelineStateMapping;
@@ -33,6 +35,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
+import java.time.Instant;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
@@ -90,6 +94,224 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         return new MongoPipelineIntentStore(client, client.getDatabase(intents.getNamespace().getDatabaseName()), clusterId, bindings, notes,
                 () -> { requireActive.run(); additional.run(); });
     }
+    @Override public PipelineKeyMoveRecovery keyMoveRecovery() {
+        return new RecoveryReceipts();
+    }
+
+    private final class RecoveryReceipts implements PipelineKeyMoveRecovery {
+        private final List<SystemCollections> physicalCollections = List.of(SystemCollections.PIPELINE_INTENTS,
+                SystemCollections.PIPELINE_KEY_MOVE_WINDOWS, SystemCollections.SCHEMA_MIGRATIONS,
+                SystemCollections.STORAGE_SETUP, SystemCollections.CONFIG_CLUSTER_IDENTITY);
+
+        @Override public ConfigurationIdentity configurationIdentity(PipelineIntentScope scope) {
+            Objects.requireNonNull(scope);
+            return StoreIo.call(() -> {
+                requireActive.run();
+                var namespaces = new java.util.LinkedHashMap<String, UUID>();
+                for (var collection : physicalCollections) {
+                    var information = database.listCollections(org.bson.BsonDocument.class)
+                            .filter(new Document("name", collection.collectionName())).first();
+                    if (information == null || !information.isDocument("info") || !information.getDocument("info").isBinary("uuid")) throw fenced();
+                    namespaces.put(collection.collectionName(), information.getDocument("info").getBinary("uuid").asUuid());
+                }
+                var setup = SystemCollections.STORAGE_SETUP.on(database).find(new Document("_id", "cluster")).first();
+                if (setup == null) throw fenced();
+                var result = new ConfigurationIdentity(new io.tapstate.spi.store.StorageSetupScope(setup.getString("clusterId"),
+                        setup.getString("installationId"), setup.getString("operationId"), setup.getLong("generation")), namespaces);
+                transaction(session -> { requireConfigurationIdentity(session, scope, result); return null; });
+                return result;
+            });
+        }
+
+        @Override public Optional<Receipt> read(String pipeline, UUID operation) {
+            requireId(pipeline); Objects.requireNonNull(operation);
+            return transaction(session -> {
+                var row = intents.find(session, new Document("_id", pipeline)).first();
+                if (row == null) return Optional.empty();
+                decodeCurrent(session, row);
+                var result = MongoKeyMoveRecoveryReceipts.read(row).stream()
+                        .filter(value -> value.preparation().operation().equals(operation)).findFirst();
+                result.ifPresent(receipt -> requireConfigurationIdentity(session, receipt.preparation().scope(), receipt.preparation().configuration()));
+                return result;
+            });
+        }
+
+        @Override public Receipt begin(Preparation preparation) {
+            Objects.requireNonNull(preparation);
+            return transaction(session -> {
+                requireConfigurationIdentity(session, preparation.scope(), preparation.configuration());
+                var row = recoveryIntent(session, preparation.scope(), true);
+                var values = MongoKeyMoveRecoveryReceipts.read(row);
+                var existing = values.stream().filter(value -> value.preparation().operation().equals(preparation.operation())).findFirst();
+                if (existing.isPresent()) {
+                    if (!existing.get().preparation().equals(preparation)) throw fenced();
+                    return existing.get();
+                }
+                if (values.size() >= 8 || values.stream().anyMatch(value -> value.phase() != Phase.SETTLED)
+                        || row.getLong("intentRevision") != preparation.intentRevision()
+                        || !PipelineState.STOPPED.name().equals(row.get("targetState"))
+                        || !Boolean.FALSE.equals(row.get("purgeState"))) throw fenced();
+                requireWindow(session, preparation.window());
+                var next = new Receipt(preparation, 1, Phase.PREPARING, null, null, null, null, null);
+                var replacements = new ArrayList<>(values); replacements.add(next);
+                save(session, row, replacements);
+                return next;
+            });
+        }
+
+        @Override public Receipt prepared(Receipt expected, Evidence evidence) {
+            Objects.requireNonNull(evidence);
+            return update(expected, (session, row, current) -> {
+                if (current.phase() == Phase.PREPARED && evidence.equals(current.evidence())) return current;
+                requireExpected(current, expected, Phase.PREPARING);
+                requireWindow(session, current.preparation().window());
+                return next(current, Phase.PREPARED, evidence, null, null, null, null);
+            });
+        }
+
+        @Override public Receipt confirm(Receipt expected, String approvalDigest, String approvedBy, Instant verifiedAt) {
+            if (approvalDigest == null || !approvalDigest.matches("[0-9a-f]{64}") || approvedBy == null
+                    || approvedBy.isBlank() || approvedBy.length() > 256) throw new IllegalArgumentException("Invalid recovery approval");
+            Objects.requireNonNull(verifiedAt);
+            return update(expected, (session, row, current) -> {
+                if (current.phase().ordinal() >= Phase.COMMITTED.ordinal()) {
+                    if (!approvalDigest.equals(current.approvalDigest()) || !approvedBy.equals(current.approvedBy())) throw fenced();
+                    return current;
+                }
+                requireExpected(current, expected, Phase.PREPARED);
+                recoveryIntent(session, current.preparation().scope(), true);
+                if (!verifiedAt.isBefore(current.preparation().expiresAt())
+                        || verifiedAt.isBefore(current.preparation().preparedAt())
+                        || row.getLong("intentRevision") != current.preparation().intentRevision()
+                        || !PipelineState.STOPPED.name().equals(row.get("targetState"))
+                        || !Boolean.FALSE.equals(row.get("purgeState"))) throw fenced();
+                var scope = current.preparation().scope();
+                var generation = requireScope(session, scope, false);
+                if (MongoPipelinePreparationFacts.decode(scope.pipelineId(), generation, clusterId).phase() != PipelinePreparation.Phase.COMPLETE)
+                    throw fenced();
+                requireWindow(session, current.preparation().window());
+                long intentRevision = row.getLong("intentRevision");
+                if (intentRevision >= Long.MAX_VALUE - 1) throw fenced();
+                row.put("intentRevision", intentRevision + 1);
+                row.put("targetState", PipelineState.RUNNING.name());
+                row.put("purgeState", false);
+                row.put("reassemble", false);
+                row.put("rebuiltAtStateEpoch", null);
+                if (SystemCollections.PIPELINE_KEY_MOVE_WINDOWS.on(database)
+                        .deleteOne(session, MongoKeyMoveWindowStore.encode(current.preparation().window())).getDeletedCount() != 1) throw fenced();
+                return next(current, Phase.COMMITTED, current.evidence(), approvalDigest, approvedBy, null, null);
+            });
+        }
+
+        @Override public Receipt bind(Receipt expected, Candidate candidate) {
+            Objects.requireNonNull(candidate);
+            return update(expected, (session, row, current) -> {
+                if (current.phase() == Phase.BOUND && candidate.equals(current.candidate())) return current;
+                requireExpected(current, expected, Phase.COMMITTED);
+                if (!PipelineState.RUNNING.name().equals(row.get("targetState"))
+                        || row.getLong("intentRevision") != current.preparation().intentRevision() + 1) throw fenced();
+                return next(current, Phase.BOUND, current.evidence(), current.approvalDigest(), current.approvedBy(), candidate, null);
+            });
+        }
+
+        @Override public Receipt settled(Receipt expected, Candidate candidate, Instant verifiedAt) {
+            Objects.requireNonNull(candidate); Objects.requireNonNull(verifiedAt);
+            return update(expected, (session, row, current) -> {
+                if (current.phase() == Phase.SETTLED && candidate.equals(current.candidate())) return current;
+                requireExpected(current, expected, Phase.BOUND);
+                if (!candidate.equals(current.candidate()) || verifiedAt.isBefore(current.preparation().preparedAt())) throw fenced();
+                return next(current, Phase.SETTLED, current.evidence(), current.approvalDigest(), current.approvedBy(), candidate, verifiedAt);
+            });
+        }
+
+        private Receipt update(Receipt expected, ReceiptChange change) {
+            Objects.requireNonNull(expected);
+            return transaction(session -> {
+                requireConfigurationIdentity(session, expected.preparation().scope(), expected.preparation().configuration());
+                var row = recoveryIntent(session, expected.preparation().scope(), false);
+                var originals = MongoKeyMoveRecoveryReceipts.read(row);
+                var current = originals.stream().filter(value -> value.preparation().operation().equals(expected.preparation().operation()))
+                        .findFirst().orElseThrow(MongoPipelineIntentStore::fenced);
+                if (!current.preparation().equals(expected.preparation())) throw fenced();
+                var next = change.apply(session, row, current);
+                if (next.equals(current)) return next;
+                var replacements = new ArrayList<>(originals);
+                replacements.set(replacements.indexOf(current), next);
+                save(session, row, replacements);
+                return next;
+            });
+        }
+
+        private Document recoveryIntent(ClientSession session, PipelineIntentScope scope, boolean requireEnabled) {
+            var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database).find(session, new Document("_id", "config")).first();
+            if (schema == null || !Integer.valueOf(5).equals(schema.get("installedVersion"))) throw fenced();
+            var activation = schema.get("keyMoveRecovery", Document.class);
+            if (activation == null || !(requireEnabled ? Set.of("ACTIVE") : Set.of("ACTIVE", "DISABLED")).contains(activation.get("phase")))
+                throw fenced();
+            var required = new Document("version", 1).append("phase", activation.getString("phase")).append("clusterId", scope.clusterId())
+                    .append("bindingVersion", scope.bindingVersion()).append("cacheIncarnation", scope.cacheIncarnation());
+            if (!required.equals(activation)) throw fenced();
+            var row = intents.find(session, new Document("_id", scope.pipelineId())).first();
+            if (row == null || decodeCurrent(session, row).deleted() || !decode(row).scope().equals(scope)) throw fenced();
+            requireScope(session, scope, true);
+            return row;
+        }
+
+        private void requireConfigurationIdentity(ClientSession session, PipelineIntentScope scope, ConfigurationIdentity expected) {
+            if (!scope.clusterId().equals(expected.installation().clusterId())
+                    || !expected.collections().keySet().equals(physicalCollections.stream()
+                            .map(SystemCollections::collectionName).collect(java.util.stream.Collectors.toSet()))) throw fenced();
+            Document setup = null;
+            for (var collection : physicalCollections) {
+                String id = collection == SystemCollections.PIPELINE_INTENTS || collection == SystemCollections.PIPELINE_KEY_MOVE_WINDOWS
+                        ? scope.pipelineId() : collection == SystemCollections.SCHEMA_MIGRATIONS ? "config" : "cluster";
+                Document response;
+                try {
+                    response = database.runCommand(session, new Document("find", collection.collectionName())
+                            .append("collectionUUID", new org.bson.BsonBinary(expected.collections().get(collection.collectionName())))
+                            .append("filter", new Document("_id", id)).append("limit", 1).append("singleBatch", true));
+                } catch (com.mongodb.MongoException changedNamespace) {
+                    if (changedNamespace.getCode() == 361 || changedNamespace.getCode() == 26) throw fenced();
+                    throw changedNamespace;
+                }
+                var values = response.get("cursor", Document.class).getList("firstBatch", Document.class);
+                if (collection == SystemCollections.STORAGE_SETUP) setup = values.isEmpty() ? null : values.getFirst();
+            }
+            var original = expected.installation();
+            if (setup == null || !original.clusterId().equals(setup.get("clusterId"))
+                    || !original.installationId().equals(setup.get("installationId"))
+                    || !original.operationId().equals(setup.get("operationId"))
+                    || !Long.valueOf(original.generation()).equals(setup.get("generation"))) throw fenced();
+        }
+
+        private void save(ClientSession session, Document row, List<Receipt> values) {
+            var original = intents.find(session, new Document("_id", row.getString("_id"))).first();
+            MongoKeyMoveRecoveryReceipts.put(row, values);
+            ConfigurationVersion.advance(session, versions, client);
+            if (intents.replaceOne(session, original, row).getMatchedCount() != 1)
+                throw new IllegalStateException("Recovery receipt changed within one CONFIG snapshot");
+        }
+
+        private void requireWindow(ClientSession session, PipelineKeyMoveWindows.Window expected) {
+            var held = SystemCollections.PIPELINE_KEY_MOVE_WINDOWS.on(database)
+                    .find(session, new Document("_id", expected.scope().pipelineId())).first();
+            if (!MongoKeyMoveWindowStore.encode(expected).equals(held)) throw fenced();
+        }
+
+        private void requireExpected(Receipt current, Receipt expected, Phase phase) {
+            if (!current.equals(expected) || current.phase() != phase) throw fenced();
+        }
+
+        private Receipt next(Receipt old, Phase phase, Evidence evidence, String digest, String actor, Candidate candidate, Instant settled) {
+            if (old.revision() >= Long.MAX_VALUE - 1) throw fenced();
+            return new Receipt(old.preparation(), old.revision() + 1, phase, evidence, digest, actor, candidate, settled);
+        }
+    }
+
+    @FunctionalInterface
+    private interface ReceiptChange {
+        PipelineKeyMoveRecovery.Receipt apply(ClientSession session, Document row, PipelineKeyMoveRecovery.Receipt current);
+    }
     @Override public Optional<PipelineIntentSnapshot> load(String pipelineId) {
         requireId(pipelineId);
         return transaction(session -> loadInTransaction(session, pipelineId));
@@ -118,6 +340,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
     void rebindStopped(ClientSession session, io.tapstate.spi.store.PipelineCacheRecovery recovery, String pipelineHash) {
         var target = recovery.targetScope();
+        MongoKeyMoveRecoveryReceipts.requireAbsent(intents.find(session, new Document("_id", target.pipelineId())).first());
         var previous = loadRetainedInTransaction(session, target.pipelineId());
         if (previous.filter(PipelineIntentSnapshot::deleted).isPresent() || pipelineHash == null || !pipelineHash.matches("[0-9a-f]{64}")) throw fenced();
         long revision = previous.map(PipelineIntentSnapshot::intentRevision).orElse(0L);
@@ -129,6 +352,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         else if (intents.replaceOne(session, new Document("_id", target.pipelineId()).append("intentRevision", revision), stopped).getMatchedCount() != 1) throw fenced();
     }
     void stopForSharedRecovery(ClientSession session,PipelineIntentScope scope,String pipelineHash) {
+        MongoKeyMoveRecoveryReceipts.requireAbsent(intents.find(session, new Document("_id", scope.pipelineId())).first());
         var current=loadInTransaction(session,scope.pipelineId()).orElseThrow(MongoPipelineIntentStore::fenced);
         if(current.deleted() || !current.scope().equals(scope) || current.intentRevision()>=Long.MAX_VALUE-1
                 || pipelineHash==null || !pipelineHash.matches("[0-9a-f]{64}"))throw fenced();
@@ -226,6 +450,9 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         if (admitted.isEmpty() || !admitted.orElseThrow().businessScope().equals(new io.tapstate.spi.store.CacheBusinessScope(
                 scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation()))) throw unreadable();
         if (snapshot.deleted() || row.containsKey(FAILURE)) return ActuationAttempt.ABSENT;
+        if (snapshot.desired().targetState() == PipelineState.RUNNING
+                && MongoKeyMoveRecoveryReceipts.read(row).stream().anyMatch(value -> value.phase() != PipelineKeyMoveRecovery.Phase.SETTLED))
+            throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
         Document mapping = currentMapping.get();
         var identity = MongoPipelineStateMappings.decode(scope.pipelineId(), mapping);
         if (identity.phase() != PipelineStateMapping.Phase.ACTIVE) return ActuationAttempt.ABSENT;
@@ -1044,6 +1271,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     private void writeIntent(ClientSession session, PipelineIntentScope scope, long revision, DesiredState desired,
             PipelinePreparationInputs pending, Document current, Document generation, boolean explicitStart, RunAnalytics analytics) {
         Document replacement = header(scope, revision + 1, desired == null);
+        retainRecoveries(current, replacement, desired);
         if (desired != null) replacement.append("targetState", desired.targetState().name()).append("revision", desired.revision())
                 .append("purgeState", desired.purgeState()).append("assemblyRevision", desired.assemblyRevision())
                 .append("reassemble", desired.reassemble()).append("rebuiltAtStateEpoch", desired.rebuiltAtStateEpoch());
@@ -1099,12 +1327,14 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
     static void recreate(ClientSession session,MongoDatabase database,PipelineIntentScope old,PipelineIntentScope next) {
         var table=SystemCollections.PIPELINE_INTENTS.on(database);var row=table.find(session,new Document("_id",old.pipelineId())).first();if(row==null)return;
+        MongoKeyMoveRecoveryReceipts.requireAbsent(row);
         if(!(row.get("intentRevision") instanceof Long revision) || revision<1 || revision>=Long.MAX_VALUE-1
                 || !row.equals(header(old,revision,true)))throw unreadable();
         if(table.replaceOne(session,new Document("_id",old.pipelineId()).append("intentRevision",revision),header(next,revision+1,true)).getMatchedCount()!=1)throw fenced();
     }
 
     void retire(ClientSession session,PipelineIntentScope original) {
+        MongoKeyMoveRecoveryReceipts.requireAbsent(intents.find(session, new Document("_id", original.pipelineId())).first());
         var held=loadInTransaction(session,original.pipelineId());if(held.isEmpty())return;
         var prior=held.orElseThrow();if(!prior.scope().equals(original) || prior.intentRevision()>=Long.MAX_VALUE-1)throw fenced();
         if(prior.deleted())return;
@@ -1114,6 +1344,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
 
     /** Only the original controlled rebuild transaction may re-scope and consume an already carried-out command. */
     long completeRebuild(ClientSession session, PipelineIntentSnapshot original, PipelineIntentScope target) {
+        MongoKeyMoveRecoveryReceipts.requireAbsent(intents.find(session, new Document("_id", original.scope().pipelineId())).first());
         var current = loadInTransaction(session, original.scope().pipelineId()).orElseThrow(MongoPipelineIntentStore::fenced);
         if (!current.equals(original) || original.deleted() || original.intentRevision() >= Long.MAX_VALUE - 1
                 || !target.pipelineId().equals(original.scope().pipelineId()) || target.stateGeneration() != original.scope().stateGeneration() + 1
@@ -1177,7 +1408,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
     PipelineIntentSnapshot decode(Document row) {
         try {
-            if (!(row.get("deleted") instanceof Boolean deleted) || !Integer.valueOf(1).equals(row.get("formatVersion"))
+            boolean recoveryFormat = Integer.valueOf(2).equals(row.get("formatVersion")) && row.containsKey(MongoKeyMoveRecoveryReceipts.FIELD);
+            if (!(row.get("deleted") instanceof Boolean deleted) || !(Integer.valueOf(1).equals(row.get("formatVersion")) || recoveryFormat)
                     || !(row.get("intentRevision") instanceof Long revision) || !(row.get("bindingVersion") instanceof Long binding)
                     || !(row.get("stateGeneration") instanceof Long generation) || !clusterId.equals(row.get("clusterId"))) throw unreadable();
             validateFields(row, deleted);
@@ -1188,6 +1420,14 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
     private static void validateFields(Document row, boolean deleted) {
         var fields = new HashSet<>(HEADER);
+        if (Integer.valueOf(2).equals(row.get("formatVersion"))) {
+            fields.add(MongoKeyMoveRecoveryReceipts.FIELD);
+            MongoKeyMoveRecoveryReceipts.read(row);
+            if (row.containsKey("keyMoveWriteFence")) {
+                fields.add("keyMoveWriteFence");
+                if (!(row.get("keyMoveWriteFence") instanceof Long fence) || fence < 0 || fence == Long.MAX_VALUE) throw unreadable();
+            }
+        }
         if (!deleted) fields.addAll(BODY);
         if (!deleted && row.containsKey(PREPARATION)) {
             fields.add(PREPARATION);
@@ -1200,6 +1440,17 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             }
         }
         if (!fields.equals(row.keySet())) throw unreadable();
+    }
+
+    private static void retainRecoveries(Document current, Document replacement, DesiredState desired) {
+        var recoveries = MongoKeyMoveRecoveryReceipts.read(current);
+        if (recoveries.isEmpty()) return;
+        boolean active = recoveries.stream().anyMatch(value -> value.phase() != PipelineKeyMoveRecovery.Phase.SETTLED);
+        if (desired == null || desired.purgeState() || desired.reassemble() || desired.rebuiltAtStateEpoch() != null
+                || active && desired.targetState() != PipelineState.STOPPED)
+            throw PipelineKeyMoveWindows.unresolved(current.getString("_id"));
+        MongoKeyMoveRecoveryReceipts.put(replacement, recoveries);
+        if (current.containsKey("keyMoveWriteFence")) replacement.put("keyMoveWriteFence", current.get("keyMoveWriteFence"));
     }
 
     private static DesiredState decodeDesired(Document row, PipelineIntentScope scope) {

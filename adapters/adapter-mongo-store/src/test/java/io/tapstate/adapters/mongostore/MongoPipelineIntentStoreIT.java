@@ -50,6 +50,130 @@ class MongoPipelineIntentStoreIT {
             .withCommand("--replSet", "docker-rs", "--setParameter", "enableTestCommands=1");
     private static final String HASH = CanonicalHash.of(pipeline());
 
+    @Test
+    void recoveryConfirmationAtomicallyReleasesOnlyItsWindowAndKeepsTheOriginalScope() {
+        withConfiguration((domain, database, scope) -> {
+            readyForActuation(domain, database, scope);
+            assertThat(domain.intents().compareAndSet(scope, 1, intent(PipelineState.STOPPED, false, false, null))).isTrue();
+            var stream = new io.tapstate.spi.store.PipelineKeyMoveWindows.Stream("chain", "source", "orders", null);
+            var window = domain.keyMoveWindows().arm(scope, 41, "old", stream,
+                    new io.tapstate.spi.store.PipelineKeyMoveWindows.Range(1, 7, 9), null, () -> {});
+            var now = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+            var recovery = domain.intents().keyMoveRecovery();
+            var preparation = new io.tapstate.spi.store.PipelineKeyMoveRecovery.Preparation(scope, 2, window,
+                    UUID.randomUUID(), "original-root", 5, now, now.plusSeconds(86_400), recovery.configurationIdentity(scope));
+            assertThatThrownBy(() -> recovery.begin(preparation)).satisfies(MongoPipelineIntentStoreIT::fenced);
+            enableRecovery(database, scope);
+            var begun = recovery.begin(preparation);
+            assertThat(recovery.begin(preparation)).isEqualTo(begun);
+            assertThatThrownBy(() -> domain.intents().compareAndSet(scope, 2, intent(PipelineState.RUNNING, false, false, null)))
+                    .isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> domain.intents().remove(scope, 2)).isInstanceOf(TapstateException.class);
+            var evidence = new io.tapstate.spi.store.PipelineKeyMoveRecovery.Evidence(UUID.randomUUID(), UUID.randomUUID(),
+                    UUID.randomUUID(), "a".repeat(64), 256, 2);
+            var sealed = recovery.prepared(begun, evidence);
+            assertThat(recovery.prepared(begun, evidence)).isEqualTo(sealed);
+            var replacement = domain.keyMoveWindows();
+            assertThatThrownBy(() -> replacement.arm(scope, 41, "old", stream,
+                    new io.tapstate.spi.store.PipelineKeyMoveWindows.Range(1, 10, 10), window, () -> {}))
+                    .isInstanceOf(TapstateException.class);
+            var approved = recovery.confirm(sealed, "b".repeat(64), "operator", now.plusSeconds(1));
+            assertThat(recovery.confirm(sealed, "b".repeat(64), "operator", now.plusSeconds(1))).isEqualTo(approved);
+            assertThat(replacement.read(scope.pipelineId())).isEmpty();
+            assertThatThrownBy(() -> domain.intents().loadForActuation(scope.pipelineId()))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.KEY_MOVE_RECOVERY_UNCERTAIN));
+            assertThatThrownBy(() -> domain.intents().readForActuation(scope.pipelineId()))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.KEY_MOVE_RECOVERY_UNCERTAIN));
+            var started = domain.intents().load(scope.pipelineId()).orElseThrow();
+            assertThat(started.scope()).isEqualTo(scope);
+            assertThat(started.intentRevision()).isEqualTo(3);
+            assertThat(started.desired().purgeState()).isFalse();
+            assertThat(started.desired().reassemble()).isFalse();
+            assertThat(started.desired().targetState()).isEqualTo(PipelineState.RUNNING);
+            assertThatThrownBy(() -> recovery.confirm(sealed, "c".repeat(64), "operator", now.plusSeconds(1)))
+                    .satisfies(MongoPipelineIntentStoreIT::fenced);
+            assertThat(recovery.read(scope.pipelineId(), preparation.operation())).contains(approved);
+            var candidate = new io.tapstate.spi.store.PipelineKeyMoveRecovery.Candidate(UUID.randomUUID(), 42, "new-run");
+            var bound = recovery.bind(approved, candidate);
+            assertThatThrownBy(() -> domain.intents().loadForActuation(scope.pipelineId()))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.KEY_MOVE_RECOVERY_UNCERTAIN));
+            var successor = replacement.arm(scope, candidate.executionId(), candidate.activation(), stream,
+                    new io.tapstate.spi.store.PipelineKeyMoveWindows.Range(2, 10, 10), null, () -> {});
+            assertThat(recovery.confirm(sealed, "b".repeat(64), "operator", now.plusSeconds(1))).isEqualTo(bound);
+            assertThat(replacement.read(scope.pipelineId())).contains(successor);
+            var done = recovery.settled(bound, candidate, now.plusSeconds(2));
+            assertThat(recovery.read(scope.pipelineId(), preparation.operation())).contains(done);
+            assertThat(domain.intents().compareAndSet(scope, 3, intent(PipelineState.STOPPED, false, false, null))).isTrue();
+            assertThat(recovery.read(scope.pipelineId(), preparation.operation())).contains(done);
+            assertThatThrownBy(() -> domain.intents().remove(scope, 4)).isInstanceOf(TapstateException.class);
+            assertThat(replacement.read(scope.pipelineId())).contains(successor);
+        });
+    }
+
+    @Test
+    void aChangedWindowMakesConfirmationRollbackWithoutLosingItsPreparedReceipt() {
+        withConfiguration((domain, database, scope) -> {
+            readyForActuation(domain, database, scope);
+            assertThat(domain.intents().compareAndSet(scope, 1, intent(PipelineState.STOPPED, false, false, null))).isTrue();
+            var stream = new io.tapstate.spi.store.PipelineKeyMoveWindows.Stream("chain", "source", "orders", null);
+            var window = domain.keyMoveWindows().arm(scope, 41, "old", stream,
+                    new io.tapstate.spi.store.PipelineKeyMoveWindows.Range(1, 7, 9), null, () -> {});
+            var now = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+            var preparation = new io.tapstate.spi.store.PipelineKeyMoveRecovery.Preparation(scope, 2, window,
+                    UUID.randomUUID(), "original-root", 5, now, now.plusSeconds(86_400), domain.intents().keyMoveRecovery().configurationIdentity(scope));
+            enableRecovery(database, scope);
+            var recovery = domain.intents().keyMoveRecovery();
+            var sealed = recovery.prepared(recovery.begin(preparation), new io.tapstate.spi.store.PipelineKeyMoveRecovery.Evidence(
+                    UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), "a".repeat(64), 256, 2));
+            var windows = SystemCollections.PIPELINE_KEY_MOVE_WINDOWS.on(database);
+            windows.updateOne(new Document("_id", scope.pipelineId()), new Document("$set", new Document("revision", UUID.randomUUID().toString())));
+            var original = windows.find().first();
+            assertThatThrownBy(() -> recovery.confirm(sealed, "b".repeat(64), "operator", now.plusSeconds(1)))
+                    .satisfies(MongoPipelineIntentStoreIT::fenced);
+            assertThat(windows.find().first()).isEqualTo(original);
+            assertThat(recovery.read(scope.pipelineId(), preparation.operation())).contains(sealed);
+            assertThat(domain.intents().load(scope.pipelineId()).orElseThrow().desired().targetState()).isEqualTo(PipelineState.STOPPED);
+        });
+    }
+
+    private static void enableRecovery(MongoDatabase database, PipelineIntentScope scope) {
+        SystemCollections.SCHEMA_MIGRATIONS.on(database).updateOne(new Document("_id", "config"),
+                new Document("$set", new Document("installedVersion", 5).append("keyMoveRecovery",
+                        new Document("version", 1).append("phase", "ACTIVE").append("clusterId", scope.clusterId())
+                                .append("bindingVersion", scope.bindingVersion()).append("cacheIncarnation", scope.cacheIncarnation()))));
+    }
+
+    @Test
+    void identicalDocumentsInAReplacementNamespaceCannotReleaseTheOriginalWindow() {
+        withConfiguration((domain, database, scope) -> {
+            readyForActuation(domain, database, scope);
+            assertThat(domain.intents().compareAndSet(scope, 1, intent(PipelineState.STOPPED, false, false, null))).isTrue();
+            var stream = new io.tapstate.spi.store.PipelineKeyMoveWindows.Stream("chain", "source", "orders", null);
+            var window = domain.keyMoveWindows().arm(scope, 41, "old", stream,
+                    new io.tapstate.spi.store.PipelineKeyMoveWindows.Range(1, 7, 9), null, () -> {});
+            var recovery = domain.intents().keyMoveRecovery();
+            var now = java.time.Instant.now();
+            var preparation = new io.tapstate.spi.store.PipelineKeyMoveRecovery.Preparation(scope, 2, window,
+                    UUID.randomUUID(), "original-root", 5, now, now.plusSeconds(86_400), recovery.configurationIdentity(scope));
+            enableRecovery(database, scope);
+            var sealed = recovery.prepared(recovery.begin(preparation), new io.tapstate.spi.store.PipelineKeyMoveRecovery.Evidence(
+                    UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), "a".repeat(64), 256, 2));
+            var savedIntent = SystemCollections.PIPELINE_INTENTS.on(database).find().first();
+            var windows = SystemCollections.PIPELINE_KEY_MOVE_WINDOWS.on(database);
+            var savedWindow = windows.find().first();
+            windows.drop();
+            database.createCollection(SystemCollections.PIPELINE_KEY_MOVE_WINDOWS.collectionName());
+            windows.insertOne(savedWindow);
+            assertThatThrownBy(() -> recovery.confirm(sealed, "b".repeat(64), "operator", now.plusSeconds(1)))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(windows.find().first()).isEqualTo(savedWindow);
+            assertThat(SystemCollections.PIPELINE_INTENTS.on(database).find().first()).isEqualTo(savedIntent);
+        });
+    }
+
     private static io.tapstate.spi.store.PipelineKeyMoveWindows.Range point(io.tapstate.core.event.SourceOrder order) {
         return new io.tapstate.spi.store.PipelineKeyMoveWindows.Range(order.epoch(), order.seq(), order.seq());
     }

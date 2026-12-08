@@ -3262,10 +3262,13 @@
       ],
       "responsibility": "Latest desired Pipeline intent and its current deferred first-start rejection. An optional pair of document identifier and field name for DOCUMENT_UNREADABLE is written with the rejection under the same CONFIG transaction and intent fence. Retry replaces the previous rejection. Existing records without the pair retain generic diagnostics. Upgrade requires all readers to support the optional pair before it is written. Older binaries reject intent records containing startFailureParams, so program-only rollback against retained CONFIG data containing such records is unsupported. To roll back, restore the pre-upgrade CONFIG backup together with the older binary. For a prepared active generation, an accepted clearing Stop protects its exact applied Pipeline revision and transitive authoring dependencies. The intent, scope and CONFIG authoring version authorize protection in the same transaction as artifact mutations. An old unregistered clearing intent whose root definition drifted cannot resume by applying its recorded root revision when the original dependency versions cannot be proven. The refusal leaves the original intent and generation intact and does not reserve writes to dependencies on the basis of the drifted definition. A same-revision Start may carry the clearing request until registration. Repeated clearing requests retain the current operation. The completion transaction consumes the clearing flag and lifts the authoring protection. The rule uses the existing intent fields without adding a record, field, or index. BSON v2 can retain a one-time recovery operation and the exact original key-move window. Existing v1 records keep their semantics. Preparation reserves one evidence slot under the stopped intent revision and original storage identity. Confirmation atomically records the authorized receipt, removes exactly the matched window and records a position-preserving Start in one majority CONFIG transaction. Physical replay and permission remain independently verified in CACHE. Cancellation, handover and acknowledgement of a CACHE terminal receipt are fenced on the same intent and operation. An unknown or consumed execution outcome remains protected. The existing rollback procedure for earlier intent formats does not apply after recovery activation. Compatible rollback preserves the full v2 receipt and history.",
       "writers": [
-        "io.tapstate.adapters.mongostore.MongoPipelineIntentStore"
+        "io.tapstate.adapters.mongostore.MongoPipelineIntentStore",
+        "io.tapstate.adapters.mongostore.MongoKeyMoveRecoveryReceipts"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.MongoPipelineIntentStore"
+        "io.tapstate.adapters.mongostore.MongoPipelineIntentStore",
+        "io.tapstate.adapters.mongostore.MongoKeyMoveRecoveryReceipts",
+        "io.tapstate.adapters.mongostore.MongoConfigurationArtifactStore"
       ],
       "recovery": "configuration-backup",
       "consistency": "config",
@@ -3287,10 +3290,12 @@
       ],
       "responsibility": "Hold one unresolved key-move interval per pipeline with the original generation and source bounds. Stores no business images or target commit receipts. Verify the fresh-install capability before the first admission. A legacy installation can read an empty interval without creating the collection, and refuses moves before dispatch. A missing collection on an enabled installation stops recovery. The v1 window format is retained. An authorized release matches the original CONFIG and CACHE binding, Pipeline generation, execution, activation, revision and complete ranges. It runs in the same CONFIG transaction as the recovery receipt and Start intent. Ordinary retirement still requires both coverage proofs. Restore an unconsumed original snapshot only after CACHE revocation and with no successor window in the same CONFIG transaction. Assign a fresh revision to the restored window. Recovery arm, retirement and cross-epoch handover contend on the active intent and window.",
       "writers": [
-        "io.tapstate.adapters.mongostore.MongoKeyMoveWindowStore"
+        "io.tapstate.adapters.mongostore.MongoKeyMoveWindowStore",
+        "io.tapstate.adapters.mongostore.MongoPipelineIntentStore"
       ],
       "readers": [
-        "io.tapstate.adapters.mongostore.MongoKeyMoveWindowStore"
+        "io.tapstate.adapters.mongostore.MongoKeyMoveWindowStore",
+        "io.tapstate.adapters.mongostore.MongoPipelineIntentStore"
       ],
       "recovery": "pipeline-key-move-window",
       "consistency": "pipeline-key-move-window",
@@ -3367,7 +3372,8 @@
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations",
         "io.tapstate.adapters.mongostore.MongoValidationControlStore",
         "io.tapstate.adapters.mongostore.MongoValidationCachePreparations",
-        "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparation"
+        "io.tapstate.adapters.mongostore.MongoCacheBusinessPreparation",
+        "io.tapstate.adapters.mongostore.MongoSrsKeyMoveRecoveryStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCachePipelineRebuilds",
@@ -3376,7 +3382,8 @@
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations",
         "io.tapstate.adapters.mongostore.MongoValidationControlStore",
         "io.tapstate.adapters.mongostore.MongoValidationCachePreparations",
-        "io.tapstate.adapters.mongostore.MongoCacheBusinessIdentity"
+        "io.tapstate.adapters.mongostore.MongoCacheBusinessIdentity",
+        "io.tapstate.adapters.mongostore.MongoSrsKeyMoveRecoveryStore"
       ],
       "recovery": "shared-srs-replacement-workload_claims",
       "consistency": "shared-srs-cache",
@@ -3390,7 +3397,8 @@
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationSchemaIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoValidationIndependentPreparationIT.java",
-        "e2e/src/test/java/io/tapstate/e2e/AClaimCannotRecreateItsDroppedCacheCollectionIT.java"
+        "e2e/src/test/java/io/tapstate/e2e/AClaimCannotRecreateItsDroppedCacheCollectionIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsChainStoreIT.java"
       ]
     },
     {
@@ -3406,11 +3414,13 @@
       "responsibility": "Capture chain membership, actual source checkpoints, one bounded pending explicit-full model baseline and its monotonic restriction against unproven source-position edits. A shared CDC handoff opens a versioned physical chain from the old consumer's acknowledged source position. A new chain uses its own sequence space and a first serving epoch above the transferred Pipeline order floor. For an original shared chain at epoch zero, the first serving epoch is published only after the same source session initializes and discovers the serving selection, with the live capture claim and current consumer revision still required. Source position sampling and stream delivery follow publication and model preparation. A failure before publication leaves the chain unopened. An opened chain without proof of prior progress continues to refuse automatic reopening. BSON v3 active roots retain one original physical chain recovery hold or quarantine with immutable sealed facts and fenced candidate state. Existing v1 active and v2 cancelled or retired roots keep their meaning. Attach, consume, revoke, settle, expire, append and trim coordinate by exact root identity and revision in separate majority CACHE transactions. A cold tail is quarantined before opening a successor epoch. Ordinary reader visibility and producer source acknowledgement remain fenced until the exact complete physical tail is settled. A cancelled or unprovable tail remains isolated unless the original state can be proven without ever opening a successor epoch. Record an immutable SETTLED receipt in the transaction that releases the verified operation's extra pins and quarantine. Safe ordinary append can then continue even before CONFIG acknowledges the receipt.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsChainStore",
-        "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
+        "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations",
+        "io.tapstate.adapters.mongostore.MongoSrsKeyMoveRecoveryStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoSrsChainStore",
-        "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
+        "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations",
+        "io.tapstate.adapters.mongostore.MongoSrsKeyMoveRecoveryStore"
       ],
       "recovery": "versioned-srs-chains",
       "consistency": "versioned-srs-chains",

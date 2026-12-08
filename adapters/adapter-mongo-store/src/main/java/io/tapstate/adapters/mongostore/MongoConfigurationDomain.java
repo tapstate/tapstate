@@ -68,7 +68,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     private static final List<SystemCollections> DISPLAY_FOREIGN_KINDS = List.of(
             SystemCollections.TRANSFORM_DEFINITIONS, SystemCollections.VIEW_DEFINITIONS, SystemCollections.SERVE_DEFINITIONS);
     static final String LAYOUT = "three-layer-v1";
-    static final int SCHEMA_VERSION = MongoFirstClearingStopSchema.VERSION;
+    static final int SCHEMA_VERSION = MongoKeyMoveRecoverySchema.VERSION;
     private final MongoConnection connection;
     private final MongoConfigurationArtifactStore artifacts;
     private final MongoConfigurationCatalogStore catalog;
@@ -1217,7 +1217,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             var code = sameGeneration
                     ? MongoPipelineIntentStore.startFailure(intent) : Optional.<IoError>empty();
             var params = code.map(value -> MongoPipelineIntentStore.startFailureParams(intent, value)).orElseGet(Map::of);
-            var firstClear = installedSchemaVersion == MongoFirstClearingStopSchema.VERSION && sameGeneration
+            var firstClear = installedSchemaVersion >= MongoFirstClearingStopSchema.VERSION && sameGeneration
                     && preparation.phase() != PipelinePreparation.Phase.COMPLETE
                     ? MongoPipelineIntentStore.firstClear(row, snapshot).orElse(null) : null;
             return new PipelineDisplayHeader(mapping, preparation, Optional.of(snapshot.desired()), Optional.empty(), recovering,
@@ -1769,7 +1769,7 @@ public final class MongoConfigurationDomain implements AutoCloseable {
 
     public io.tapstate.spi.store.PipelineKeyMoveWindows keyMoveWindows() {
         requireOpen();
-        return new MongoKeyMoveWindowStore(connection.database(), this::requireOpen);
+        return new MongoKeyMoveWindowStore(connection.client(), connection.database(), this::requireOpen);
     }
 
     public io.tapstate.spi.store.PipelineIntentStore intents() {

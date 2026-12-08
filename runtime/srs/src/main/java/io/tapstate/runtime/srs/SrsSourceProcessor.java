@@ -108,6 +108,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     private SrsLogStore log;
     private ChainPosition confirmed;
     private Long recoveryAfter;
+    private java.util.OptionalLong fixedReplayAfter = java.util.OptionalLong.empty();
     private LongConsumer cursor;
     private SrsRingReader reader;
     private SrsEventModelVerifier modelVerifier = SrsEventModelVerifier.NONE;
@@ -201,6 +202,9 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     private void initialize(Context context) {
         this.timer = StageTimer.of(stage(), context);
         this.arrivals = SourceArrivals.of(context);
+        if (changeGuard != null) fixedReplayAfter = changeGuard.fixedReplayAfter();
+        if (fixedReplayAfter.isPresent() && (ringTail == null || bounded))
+            throw invalidReplayStart(fixedReplayAfter.getAsLong());
         // Take what the capture side has already buffered for this ring before opening the ring reader, so
         // the source emits every snapshot row (op r, no source position) ahead of the first cdc change -- the
         // ordering that keeps a stale snapshot from landing at the sink after a newer change of the same key.
@@ -217,6 +221,8 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
             // Asked before the first drain, so what it says about the load having been started on is about
             // earlier instances and never about this one.
             SnapshotBuffer.SnapshotState load = buffered.snapshotState(pipelineId, ringName);
+            if (fixedReplayAfter.isPresent() && load.declared())
+                throw invalidReplayStart(fixedReplayAfter.getAsLong());
             awaitingSnapshot = !load.handedOver();
             vouchesForSnapshot = !load.begun();
             // A declared load owes its bound once it has been handed over, whether or not it holds a row: a
@@ -230,7 +236,11 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
             holding = true;
             nextLookNanos = System.nanoTime();
         }
-        drainBuffered();
+        if (fixedReplayAfter.isPresent()) {
+            buffered = null;
+        } else {
+            drainBuffered();
+        }
         if (ringTail != null) {
             // Both of these are local lookups. Where the reader starts is not -- it is a guarded operation on
             // the ring -- and it is deliberately left to the first pass below. Asking for it here would put
@@ -253,6 +263,14 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
                 throw new TapstateException(CaptureError.RECOVERY_LOG_GAP,Map.of("ring",ringName,"sequence",recovery.getAsLong(),
                         "reason","the original saved recovery floor moved backwards"),null);
             confirmed = progress.confirmed().orElse(null);
+            if (fixedReplayAfter.isPresent()) {
+                long exact = fixedReplayAfter.getAsLong();
+                SourceOrder confirmedOrder = confirmed == null ? null : confirmed.order();
+                if (exact < -1 || exact == Long.MAX_VALUE || log == null || !Objects.equals(ringTail.resumeAfter(), exact)
+                        || recovery.isEmpty() || recovery.getAsLong() != exact || confirmedOrder == null
+                        || (confirmedOrder.seq() != exact && !(exact == -1 && confirmedOrder.seq() == SourceOrder.SNAPSHOT_SEQ)))
+                    throw invalidReplayStart(exact);
+            }
         }
         Object observer = context.hazelcastInstance().getUserContext().get(SourceInitialLoadObserver.USER_CONTEXT_KEY);
         Object readiness = context.hazelcastInstance().getUserContext().get(ChangeStreamReadyObserver.USER_CONTEXT_KEY);
@@ -404,12 +422,20 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
                                 ring, recoveryAfter, confirmed, cursor, ringName, log)
                         : SrsRingReader.from(ring, ringTail.start(), cursor, null, ringName, log);
             }
+            if (fixedReplayAfter.isPresent() && reader.nextReadSequence() != fixedReplayAfter.getAsLong() + 1) {
+                throw invalidReplayStart(fixedReplayAfter.getAsLong());
+            }
             refused = false;
             return true;
         } catch (RingWriteRefusedException refusal) {
             waitOut(refusal);
             return false;
         }
+    }
+
+    private TapstateException invalidReplayStart(long sequence) {
+        return new TapstateException(CaptureError.RECOVERY_LOG_GAP, Map.of("ring", ringName, "sequence", sequence,
+                "reason", "the reader cannot use the exact approved confirmed position"), null);
     }
 
     /**
@@ -628,6 +654,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         boolean directCdc = ringTail == null && !bounded && stamp != null && !awaitingSnapshot && !snapshotBoundDue;
         if (!pending.isEmpty() && admittedRows == 0) {
             admittedRows = changeGuard == null && sourceImages == null ? pending.size() : admitEpoch();
+            if (admittedRows == 0) return false;
         }
         while (admittedRows > 0) {
             Envelope row = pending.peek();
@@ -638,11 +665,11 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
             } else if (!tryEmit(row)) return false;
             pending.remove();
             admittedRows--;
-            boolean epochEnded = admittedRows == 0 && !pending.isEmpty();
-            if (epochEnded || directCdc && ++directRowsSinceBound == readBatch) {
+            boolean prefixEnded = admittedRows == 0 && !pending.isEmpty();
+            if (prefixEnded || directCdc && ++directRowsSinceBound == readBatch) {
                 directRowsSinceBound = 0;
                 if (!snapshotBoundDue && row.position() != null && row.position().order() != null) stampAt(row.position().order());
-                if (!announce() || epochEnded) return false;
+                if (!announce() || prefixEnded) return false;
             }
         }
         directRowsSinceBound = 0;
@@ -656,8 +683,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         var last = pending.getLast().position();
         if (first != null && last != null && first.order() != null && last.order() != null
                 && first.order().epoch() == last.order().epoch()) {
-            validateBeforeAdmission(pending);
-            return pending.size();
+            return validateBeforeAdmission(pending);
         }
         var prefix = new java.util.ArrayList<Envelope>();
         SourceOrder boundary = null;
@@ -669,13 +695,17 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
             }
             prefix.add(row);
         }
-        validateBeforeAdmission(prefix);
-        return prefix.size();
+        return validateBeforeAdmission(prefix);
     }
 
-    private void validateBeforeAdmission(Iterable<Envelope> rows) {
-        if (sourceImages != null) rows.forEach(sourceImages::validate);
-        if (changeGuard != null) changeGuard.beforeBatch(rows);
+    private int validateBeforeAdmission(java.util.Collection<Envelope> rows) {
+        int admitted = changeGuard == null ? rows.size() : changeGuard.admissiblePrefix(rows);
+        if (admitted < 0 || admitted > rows.size()) throw new IllegalStateException("Invalid source admission prefix");
+        if (admitted == 0) return 0;
+        var accepted = admitted == rows.size() ? rows : rows.stream().limit(admitted).toList();
+        if (sourceImages != null) accepted.forEach(sourceImages::validate);
+        if (changeGuard != null) changeGuard.beforeBatch(accepted);
+        return admitted;
     }
 
     /**

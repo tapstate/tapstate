@@ -78,6 +78,10 @@ public final class MongoSrsChainStore implements SrsChainStore {
         this.log = new MongoSrsLogStore(client, SystemCollections.SRS_EVENTS.on(database), SystemCollections.SRS_LOG_BOUNDS.on(database),
                 SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database), models);
     }
+    public io.tapstate.spi.store.SrsKeyMoveRecovery keyMoveRecovery() {
+        return new MongoSrsKeyMoveRecoveryStore(client, database, scope, requireActive, requireStructure, this);
+    }
+
     @Override public MongoSrsChainStore guardedBy(Runnable additional) {
         Objects.requireNonNull(additional, "requireActive");
         return new MongoSrsChainStore(client, database, scope, () -> { requireActive.run(); additional.run(); }, requireStructure, appendLease,controlProofs);
@@ -114,6 +118,20 @@ public final class MongoSrsChainStore implements SrsChainStore {
             return Optional.of(readState(session,row,true));
         });
     }
+    @Override public SourceAckRead readForSourceAck(String chain) {
+        requireName(chain);
+        return transaction(session -> {
+            Document row = root(session, chain);
+            if (row == null) {
+                if (hasRetainedFacts(session, chain)) throw unproven(chain);
+                return SourceAckRead.observed(Optional.empty());
+            }
+            controlState(row, scope, new MongoSrsModelContexts(database, scope));
+            if (MongoSrsKeyMoveRecovery.quarantine(row)) return SourceAckRead.suspended();
+            return SourceAckRead.observed(Optional.of(readState(session, row, true)));
+        });
+    }
+
     @Override public SrsChainState requestTables(String chain, Set<String> tables, WorkloadClaimFence fence) {
         requireName(chain); Set<String> captured = tables(tables);
         return changingChain(() -> transaction(session -> {

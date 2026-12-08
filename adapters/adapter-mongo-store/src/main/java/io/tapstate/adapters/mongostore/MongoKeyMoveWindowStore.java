@@ -6,6 +6,8 @@ import com.mongodb.ReadPreference;
 import com.mongodb.WriteConcern;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.MongoClient;
+import com.mongodb.TransactionOptions;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.spi.store.IoError;
@@ -26,13 +28,23 @@ final class MongoKeyMoveWindowStore implements PipelineKeyMoveWindows {
     private final MongoDatabase database;
     private final MongoCollection<Document> rows;
     private final Runnable active;
+    private final MongoClient client;
+    private final boolean recoveryInstallation;
 
     MongoKeyMoveWindowStore(MongoDatabase database, Runnable active) {
+        this(null, database, active);
+    }
+
+    MongoKeyMoveWindowStore(MongoClient client, MongoDatabase database, Runnable active) {
+        this.client = client;
         this.database = database;
         this.rows = SystemCollections.PIPELINE_KEY_MOVE_WINDOWS.on(database)
                 .withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.LINEARIZABLE)
                 .withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
         this.active = active;
+        var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database).find(new Document("_id", "config"))
+                .projection(new Document("installedVersion", 1)).first();
+        recoveryInstallation = schema != null && Integer.valueOf(5).equals(schema.get("installedVersion"));
     }
 
     @Override public Optional<Window> read(String pipelineId) {
@@ -101,6 +113,7 @@ final class MongoKeyMoveWindowStore implements PipelineKeyMoveWindows {
 
     @Override public Window arm(PipelineIntentScope scope, long executionId, String activation, Stream stream, Range changes,
             Window lastAdmission, Runnable verifyAuthority) {
+        if (recoveryInstallation) return armRecovery(scope, executionId, activation, stream, changes, verifyAuthority);
         return StoreIo.call(() -> {
             // A matching revision proves both the identity and all bounds used for this replacement.
             // Most batches extend their own last admission without a second round trip.
@@ -168,15 +181,69 @@ final class MongoKeyMoveWindowStore implements PipelineKeyMoveWindows {
             if (!range.coveredBy(resumable.get(entry.getKey())) || !range.coveredBy(settled.get(entry.getKey()))) return false;
         }
         active.run();
+        if (recoveryInstallation) {
+            return recoveryTransaction(observed.scope().pipelineId(), session -> {
+                MongoKeyMoveRecoveryReceipts.touchWindowFence(session, database, observed.scope().pipelineId(),
+                        observed.executionId(), observed.activation());
+                return rows.deleteOne(session, encode(observed)).getDeletedCount() == 1;
+            });
+        }
         // Match the complete observed interval, including its revision. Reopen and extension both change it.
         return StoreIo.call(() -> rows.deleteOne(encode(observed)).getDeletedCount() == 1);
+    }
+
+    private Window armRecovery(PipelineIntentScope scope, long execution, String activation, Stream stream, Range changes,
+            Runnable verifyAuthority) {
+        return recoveryTransaction(scope.pipelineId(), session -> {
+            if (!installed(scope.pipelineId())) throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
+            MongoKeyMoveRecoveryReceipts.touchWindowFence(session, database, scope.pipelineId(), execution, activation);
+            var original = rows.find(session, new Document("_id", scope.pipelineId())).first();
+            var ranges = new LinkedHashMap<Stream, Range>();
+            if (original != null) {
+                var previous = decode(original);
+                if (!previous.scope().equals(scope) || previous.executionId() != execution || !previous.activation().equals(activation))
+                    throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
+                ranges.putAll(previous.ranges());
+            }
+            ranges.merge(stream, changes, (old, next) -> {
+                if (old.epoch() != next.epoch()) throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
+                return new Range(old.epoch(), Math.min(old.first(), next.first()), Math.max(old.last(), next.last()));
+            });
+            var next = new Window(scope, execution, activation, UUID.randomUUID(), ranges);
+            if (original == null) {
+                var result = database.runCommand(session, new Document("insert", rows.getNamespace().getCollectionName())
+                        .append("collectionUUID", requireCollection(scope.pipelineId())).append("documents", java.util.List.of(encode(next))));
+                if (!Integer.valueOf(1).equals(result.get("n")) || result.containsKey("writeErrors"))
+                    throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
+            }
+            else if (rows.replaceOne(session, original, encode(next)).getMatchedCount() != 1)
+                throw new IllegalStateException("Key move window changed within one CONFIG snapshot");
+            verifyAuthority.run();
+            return next;
+        });
+    }
+
+    private <T> T recoveryTransaction(String pipeline, java.util.function.Function<com.mongodb.client.ClientSession, T> work) {
+        if (client == null) throw PipelineKeyMoveWindows.unresolved(pipeline);
+        return StoreIo.call(() -> {
+            active.run();
+            try (var session = client.startSession()) {
+                return session.withTransaction(() -> {
+                    active.run();
+                    T result = work.apply(session);
+                    active.run();
+                    return result;
+                }, TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
+                        .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build());
+            }
+        });
     }
 
     private static Document match(Window window) {
         return new Document("_id", window.scope().pipelineId()).append("revision", window.revision().toString());
     }
 
-    private static Document encode(Window window) {
+    static Document encode(Window window) {
         var scope = window.scope();
         var ranges = window.ranges().entrySet().stream().sorted(Map.Entry.comparingByKey(java.util.Comparator
                 .comparing(Stream::chain).thenComparing(Stream::source).thenComparing(Stream::table)
@@ -190,7 +257,7 @@ final class MongoKeyMoveWindowStore implements PipelineKeyMoveWindows {
                 .append("activation", window.activation()).append("ranges", ranges);
     }
 
-    private static Window decode(Document row) {
+    static Window decode(Document row) {
         try {
             if (row.getInteger("formatVersion") != 1) throw new IllegalArgumentException();
             var scope = new PipelineIntentScope(row.getString("clusterId"), row.getLong("bindingVersion"),

@@ -32,6 +32,10 @@ final class MongoSrsRecoveryControls {
         try {
             if (root == null) throw unreadable();
             if (!root.containsKey("recoveryControl")) {
+                if (root.containsKey(MongoSrsKeyMoveRecovery.FIELD)) {
+                    MongoSrsKeyMoveRecovery.read(root);
+                    return Optional.empty();
+                }
                 if (!Integer.valueOf(1).equals(root.get("formatVersion"))) throw unreadable();
                 return Optional.empty();
             }
@@ -48,7 +52,7 @@ final class MongoSrsRecoveryControls {
 
     static Document originalControlRoot(Document root) {
         var control = read(root);
-        if (control.isEmpty()) return root;
+        if (control.isEmpty()) return MongoSrsKeyMoveRecovery.original(root);
         var original = new Document(root);
         original.remove("recoveryControl");
         original.put("formatVersion", 1);
@@ -56,7 +60,7 @@ final class MongoSrsRecoveryControls {
     }
 
     static void requireOrdinary(Document root) {
-        if (read(root).isPresent()) {
+        if (read(root).isPresent() || MongoSrsKeyMoveRecovery.quarantine(root)) {
             if (!(root.get("captureId") instanceof String capture) || capture.isBlank()) throw unreadable();
             throw MongoCapturePreparationFacts.history(capture);
         }

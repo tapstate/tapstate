@@ -9,6 +9,10 @@ import java.util.Set;
 
 /** Configuration-owned latest intents; cache epochs are meaningful only within the captured scope. */
 public interface PipelineIntentStore {
+    default PipelineKeyMoveRecovery keyMoveRecovery() {
+        throw new io.tapstate.core.common.TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+    }
+
     /** Every transaction callback attempt retains and rechecks this original authorization. */
     PipelineIntentStore guardedBy(Runnable requireActive);
 

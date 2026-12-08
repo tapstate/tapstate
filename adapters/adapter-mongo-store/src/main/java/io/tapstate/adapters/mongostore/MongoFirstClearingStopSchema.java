@@ -38,7 +38,8 @@ final class MongoFirstClearingStopSchema {
 
     static int componentVersion(Document schema) {
         if (schema == null || !(schema.get("installedVersion") instanceof Integer installed)) throw unreadable();
-        if (installed == VERSION) {
+        MongoKeyMoveRecoverySchema.requireSupported(schema);
+        if (installed == VERSION || installed == MongoKeyMoveRecoverySchema.VERSION) {
             if (!(schema.get(COMPONENT_VERSION) instanceof Integer component) || component < 1 || component > 3
                     || !(schema.get(ENABLEMENT) instanceof Document marker)
                     || !(marker.get("clusterId") instanceof String cluster) || cluster.isBlank()
@@ -51,7 +52,8 @@ final class MongoFirstClearingStopSchema {
     }
 
     static Document validationVersionUpdate(Document schema) {
-        return new Document(Integer.valueOf(VERSION).equals(schema.get("installedVersion"))
+        return new Document((Integer.valueOf(VERSION).equals(schema.get("installedVersion"))
+                || Integer.valueOf(MongoKeyMoveRecoverySchema.VERSION).equals(schema.get("installedVersion")))
                 ? COMPONENT_VERSION : "installedVersion", MongoValidationSchema.preparedConfigurationVersion(schema));
     }
 

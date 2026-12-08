@@ -14,6 +14,27 @@ public interface SrsChainStore {
     /** Loads the chain and its exact checkpoint models without synthesizing schema history. */
     Optional<SrsChainState> load(String miningChainId);
 
+    /** A published checkpoint and any recovery freeze must come from the same durable root read. */
+    default SourceAckRead readForSourceAck(String miningChainId) {
+        return SourceAckRead.observed(load(miningChainId));
+    }
+
+    record SourceAckRead(boolean frozen, Optional<SrsChainState> state) {
+        public SourceAckRead {
+            java.util.Objects.requireNonNull(state);
+            if (frozen && state.isPresent())
+                throw new IllegalArgumentException("A frozen source must not expose a checkpoint to acknowledge");
+        }
+
+        public static SourceAckRead observed(Optional<SrsChainState> state) {
+            return new SourceAckRead(false, state);
+        }
+
+        public static SourceAckRead suspended() {
+            return new SourceAckRead(true, Optional.empty());
+        }
+    }
+
     /** Unions requests under the original live capture claim; an older narrow callback cannot certify them. */
     SrsChainState requestTables(String miningChainId, Set<String> tables, WorkloadClaimFence originalCaptureFence);
 

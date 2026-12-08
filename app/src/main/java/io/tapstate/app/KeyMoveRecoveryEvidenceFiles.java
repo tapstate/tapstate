@@ -74,6 +74,22 @@ final class KeyMoveRecoveryEvidenceFiles {
         verifyVolume();
     }
 
+    Proof publishManifest(Identity identity, KeyMoveRecoveryManifest manifest, Runnable requirePreparing) throws IOException {
+        if (!identity.operation().equals(manifest.header().operation()))
+            throw new IOException("Evidence manifest belongs to a different operation");
+        return publish(identity, manifest.encode(), manifest.entries().size(), requirePreparing);
+    }
+
+    KeyMoveRecoveryManifest readManifest(Proof proof, KeyMoveRecoveryManifest.Header expectedHeader,
+            Runnable requireRead) throws IOException {
+        var manifest = KeyMoveRecoveryManifest.decode(read(proof, requireRead));
+        if (!proof.identity().operation().equals(expectedHeader.operation())
+                || !manifest.header().equals(expectedHeader) || manifest.entries().size() != proof.entries()) {
+            throw new IOException("Evidence manifest does not match the approved replay range");
+        }
+        return manifest;
+    }
+
     Proof publish(Identity id, byte[] manifest, int entries, Runnable requirePreparing) throws IOException {
         if (manifest.length > MAX_BYTES) throw new IOException("Evidence exceeds its byte limit");
         byte[] content = manifest.clone();
@@ -233,7 +249,7 @@ final class KeyMoveRecoveryEvidenceFiles {
             throw new IOException("Evidence must contain one header and all declared entries");
     }
 
-    private static String digest(byte[] content) {
+    static String digest(byte[] content) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content));
         } catch (NoSuchAlgorithmException missing) {

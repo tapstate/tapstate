@@ -470,6 +470,7 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
     /** The caller has already advanced the CONFIG version in this transaction. */
     private void requireClearingInputsUnchanged(ClientSession session, List<ArtifactWrite> writes, Set<String> removals) {
         if (writes.isEmpty() && removals.isEmpty()) return;
+        requireRecoveryInputsUnchanged(session, writes, removals);
         var clearing = SystemCollections.PIPELINE_INTENTS.on(database)
                 .find(session, new Document("purgeState", true).append("deleted", false)).into(new ArrayList<>());
         if (clearing.isEmpty()) return;
@@ -487,6 +488,27 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
         Map<String, Optional<Document>> known = new HashMap<>();
         for (var intent : pending) {
             requireClearingIntentUnchanged(session, intent, cluster, replacements, removals, known);
+        }
+    }
+
+    private void requireRecoveryInputsUnchanged(ClientSession session, List<ArtifactWrite> writes, Set<String> removals) {
+        var recoveries = SystemCollections.PIPELINE_INTENTS.on(database).find(session,
+                new Document(MongoKeyMoveRecoveryReceipts.FIELD,
+                        new Document("$elemMatch", new Document("phase", new Document("$ne", "SETTLED")))))
+                .into(new ArrayList<>());
+        Map<String, List<Resource>> replacements = new LinkedHashMap<>();
+        for (var write : writes) replacements.computeIfAbsent(write.resource().id(), ignored -> new ArrayList<>()).add(write.resource());
+        Map<String, Optional<Document>> known = new HashMap<>();
+        for (var intent : recoveries) {
+            if (MongoKeyMoveRecoveryReceipts.read(intent).stream()
+                    .noneMatch(value -> value.phase() != io.tapstate.spi.store.PipelineKeyMoveRecovery.Phase.SETTLED)) continue;
+            String id = intent.getString("_id");
+            Document row = find(session, id);
+            if (row == null || !Objects.equals(intent.get("revision"), row.get("contentHash")) || removals.contains(id)
+                    || replacements.getOrDefault(id, List.of()).stream()
+                            .anyMatch(candidate -> !CanonicalHash.of(candidate).equals(row.get("contentHash"))))
+                throw io.tapstate.spi.store.PipelineKeyMoveWindows.unresolved(id);
+            requireClearingClosurePreserved(session, decode(row), false, replacements, removals, known);
         }
     }
 

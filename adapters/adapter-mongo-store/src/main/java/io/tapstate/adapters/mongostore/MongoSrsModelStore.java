@@ -119,6 +119,7 @@ public final class MongoSrsModelStore implements SrsModelStore {
                 state = MongoSrsChainStore.decode(chain, scope, contexts);
             }
             if (!fence.key().resourceId().equals(chain.get("captureId"))) throw claimFenced();
+            if (MongoSrsKeyMoveRecovery.pins(chain)) return 0;
             var checkpoint = state.checkpoint();
             var protectedKeys = new java.util.HashSet<>(pinned);
             if(state.pendingFreshFull()!=null)protectedKeys.addAll(state.pendingFreshFull().models().values());

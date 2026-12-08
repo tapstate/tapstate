@@ -13,6 +13,18 @@ class MongoFirstClearingStopSchemaTest {
     private static final String CLUSTER = "cluster";
 
     @Test
+    void recoveryInstallationRetainsTheEarlierComponentAndClearingContracts() {
+        var schema = MongoFirstClearingStopSchema.enablement(CLUSTER, 2).append("installedVersion", 5)
+                .append("keyMoveRecovery", new Document("version", 1).append("phase", "PREPARING")
+                        .append("clusterId", CLUSTER).append("bindingVersion", 1L).append("cacheIncarnation", "cache"));
+        assertThat(MongoFirstClearingStopSchema.enabled(schema, CLUSTER)).isTrue();
+        assertThat(MongoFirstClearingStopSchema.componentVersion(schema)).isEqualTo(2);
+        assertThat(MongoFirstClearingStopSchema.validationVersionUpdate(schema).keySet()).containsExactly("componentVersion");
+        assertUnreadable(new Document(schema).append("keyMoveRecovery", null), CLUSTER);
+        assertUnreadable(new Document(schema).append("keyMoveRecovery", new Document("phase", "ACTIVE")), CLUSTER);
+    }
+
+    @Test
     void activationKeepsTheComponentVersionAndIsBoundToTheOriginalCluster() {
         var legacy = new Document("installedVersion", 2);
         var activated = Document.parse("""

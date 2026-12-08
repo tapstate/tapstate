@@ -8,6 +8,7 @@ import io.tapstate.spi.capture.Subscription;
 import io.tapstate.spi.store.DurableSourceRead;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsMeta;
+import io.tapstate.spi.store.SrsChainStore.SourceAckRead;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -86,6 +87,24 @@ class SourceAcknowledgementsTest {
         assertThat(health.failure()).isEmpty();
     }
 
+    @Test void frozenRecoveryAcknowledgesNothingEvenWhenTheProducerHasACheckpoint() {
+        var frozen = new AtomicBoolean(true);
+        var reads = new AtomicInteger();
+        var chains = new NativeChains(() -> { throw new AssertionError("ACK bypassed the recovery root read"); }, () -> {
+            reads.incrementAndGet();
+            return frozen.get() ? SourceAckRead.suspended()
+                    : SourceAckRead.observed(Optional.of(nativeState(3, "settled")));
+        });
+        followed = acknowledgements.follow(chains, CHAIN, 3, tail, health, () -> {});
+        assertThat(tail.told).isEmpty();
+        assertThat(health.consecutiveAcknowledgeFailures()).isZero();
+
+        frozen.set(false);
+        handOver();
+        assertThat(tail.told).containsExactly("settled");
+        assertThat(reads.get()).isGreaterThanOrEqualTo(2);
+    }
+
     @Test void revocationDuringNativeCheckpointReadCannotReachTheOriginalSource() {
         var active = new AtomicBoolean(true);
         var chains = new NativeChains(() -> { active.set(false); return Optional.of(nativeState(3,"late")); });
@@ -146,7 +165,15 @@ class SourceAcknowledgementsTest {
                 previous == null ? null : java.time.Instant.EPOCH, 0, 0);
     }
 
-    private record NativeChains(java.util.function.Supplier<Optional<io.tapstate.spi.store.SrsChainState>> read) implements io.tapstate.spi.store.SrsChainStore {
+    private record NativeChains(java.util.function.Supplier<Optional<io.tapstate.spi.store.SrsChainState>> read,
+            java.util.function.Supplier<SourceAckRead> ackRead) implements io.tapstate.spi.store.SrsChainStore {
+        NativeChains(java.util.function.Supplier<Optional<io.tapstate.spi.store.SrsChainState>> read) {
+            this(read, null);
+        }
+        @Override public SourceAckRead readForSourceAck(String chain) {
+            assertThat(chain).isEqualTo(CHAIN);
+            return ackRead == null ? io.tapstate.spi.store.SrsChainStore.super.readForSourceAck(chain) : ackRead.get();
+        }
         @Override public Optional<io.tapstate.spi.store.SrsChainState> load(String chain) { assertThat(chain).isEqualTo(CHAIN); return read.get(); }
         @Override public io.tapstate.spi.store.SrsChainStore guardedBy(Runnable guard) { throw new AssertionError(); }
         @Override public io.tapstate.spi.store.SrsChainState prepare(String c,String r,io.tapstate.spi.store.WorkloadClaimFence f) { throw new AssertionError(); }
