@@ -191,14 +191,22 @@ public final class PdkSinkPort implements SinkPort {
     }
 
     private static TapstateException closeOnOpenFailure(PdkConnector connector, PdkSinkWriter writer, Throwable t) {
-        TapstateException failure = t instanceof TapstateException e
-                ? e : PdkSinkWriter.writeFailed(connector.connectorId(), t);
+        Throwable primary = t;
         try {
-            writer.close();
-        } catch (RuntimeException closeFailure) {
-            failure.addSuppressed(closeFailure);
+            TapstateException failure = t instanceof TapstateException e
+                    ? e : PdkSinkWriter.writeFailed(connector.connectorId(), t);
+            primary = failure;
+            return failure;
+        } catch (Throwable unwrapped) {
+            primary = unwrapped;
+            throw unwrapped;
+        } finally {
+            try {
+                writer.close();
+            } catch (RuntimeException closeFailure) {
+                primary.addSuppressed(closeFailure);
+            }
         }
-        return failure;
     }
 
     /** A connector opened and started for the writers that will share it, stopped again if it fails to start. */
